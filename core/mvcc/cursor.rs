@@ -2038,11 +2038,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         panic!("RowKey::Record requires Index cursor type");
                     };
                     if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
+                        match crate::types::index_rowid(sortable_key.key.get_payload()) {
+                            Some(rowid) => Some(rowid),
+                            None => {
                                 crate::bail_parse_error!("Failed to parse rowid from index record")
                             }
                         }
@@ -2216,7 +2214,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         let row_id = match key {
             BTreeKey::TableRowId((rowid, _)) => RowID::new(self.table_id, RowKey::Int(*rowid)),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
                     panic!("BTreeKey::IndexKey requires Index cursor type");
                 };
@@ -2245,7 +2243,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 )
             }
             MvccCursorType::Index(_) => {
-                let BTreeKey::IndexKey(_) = key else {
+                let (BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_)) = key else {
                     return Err(LimboError::InternalError(
                         "Index cursor requires an IndexKey".to_string(),
                     )

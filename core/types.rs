@@ -15,8 +15,8 @@ use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
-    write_varint,
+    read_integer, read_short_varint, read_value, read_value_serial_type, read_varint,
+    try_read_integer, varint_len, write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -1644,24 +1644,6 @@ mod immutable_record {
     /// inline capacity makes each move of the vector a larger copy.
     pub type InlineValues<'a> = SmallVec<[ValueRef<'a>; 8]>;
 
-    fn values_range(payload: &[u8], range: std::ops::Range<usize>) -> Result<Vec<ValueRef<'_>>> {
-        let mut iter = iter(payload)?;
-        let mut values = Vec::try_with_capacity_ext(range.end - range.start)?;
-        if let Some(value) = iter.nth(range.start) {
-            values.push(value?);
-        } else {
-            return Ok(values);
-        }
-        for _ in range.start + 1..range.end {
-            if let Some(value) = iter.next() {
-                values.push(value?);
-            } else {
-                break;
-            }
-        }
-        Ok(values)
-    }
-
     fn two_values(
         payload: &[u8],
         idx1: usize,
@@ -1772,6 +1754,56 @@ mod immutable_record {
         iter.last()
     }
 
+    /// The rowid that ends the record `payload` of an index entry. None when the
+    /// last value is not an integer.
+    pub(crate) fn index_rowid(payload: &[u8]) -> Option<i64> {
+        integer_at_end(payload).or_else(|| match last_value(payload) {
+            Some(Ok(ValueRef::Numeric(Numeric::Integer(rowid)))) => Some(rowid),
+            _ => None,
+        })
+    }
+
+    /// Reads the integer that ends a record from the ends of its header and its data, without a
+    /// walk over the other columns, as sqlite3VdbeIdxRowid does. None when the last value is not
+    /// an integer, and when the end of the header can be a part of a longer serial type.
+    // The loops of an index search call this function for each entry with an equal first column.
+    #[inline(always)]
+    pub(crate) fn integer_at_end(payload: &[u8]) -> Option<i64> {
+        let (header_size, _) = read_varint(payload).ok()?;
+        let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
+        // The serial type of an integer is one byte. The last byte of the
+        // header is a serial type only when the byte before it ends a varint.
+        let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
+            return None;
+        };
+        if before >= 0x80 {
+            return None;
+        }
+        let size = get_serial_type_size(u64::from(serial_type)).ok()?;
+        let value = &data[data.len().checked_sub(size)?..];
+        try_read_integer(value, serial_type).map(|(value, _)| value)
+    }
+
+    /// The first value of a record if it is an integer, and the header size
+    /// and the first serial type take one byte each, as in most index keys.
+    /// Else None, also for a record that is not valid: the general
+    /// comparison then gives the order or the error. This function makes no
+    /// error value, because an error value adds code to each inlined copy
+    /// of the comparison.
+    #[inline(always)]
+    pub(crate) fn first_integer(payload: &[u8]) -> Option<i64> {
+        let &[header_size, serial_type, ..] = payload else {
+            return None;
+        };
+        // A header size of 0x80 or more takes more than one byte, and a
+        // header of fewer than two bytes has no serial type.
+        if !(2..0x80).contains(&header_size) {
+            return None;
+        }
+        let data = payload.get(usize::from(header_size)..)?;
+        try_read_integer(data, serial_type).map(|(value, _)| value)
+    }
+
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
         if unlikely(payload.is_empty()) {
             return Err(LimboError::InternalError("Record is invalidated".into()));
@@ -1835,14 +1867,6 @@ mod immutable_record {
         // Don't use this in performance critical paths, prefer using `iter()` instead
         pub fn get_values(&self) -> Result<Vec<ValueRef<'_>>> {
             values(self.get_payload())
-        }
-
-        // Don't use this in performance critical paths, prefer using `iter()` instead
-        pub(crate) fn get_values_range(
-            &self,
-            range: std::ops::Range<usize>,
-        ) -> Result<Vec<ValueRef<'_>>> {
-            values_range(self.get_payload(), range)
         }
 
         // Idx values must be sorted ascending
@@ -1973,11 +1997,6 @@ mod immutable_record {
         #[inline]
         pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
-        }
-
-        #[inline]
-        pub(crate) fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
         }
 
         #[inline]
@@ -2221,6 +2240,7 @@ mod immutable_record {
     }
 }
 
+pub(crate) use immutable_record::{first_integer, index_rowid, integer_at_end};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -3080,6 +3100,16 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
     }
 }
 
+/// Returns true if a cell with this order goes after the position of the seek.
+#[inline(always)]
+pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) -> bool {
+    match seek_op.iteration_direction() {
+        // An index can have several cells that are equal to the key.
+        IterationDirection::Forwards => cell_vs_key.is_ge(),
+        IterationDirection::Backwards => cell_vs_key.is_gt(),
+    }
+}
+
 /// Optimized integer-first record comparison function.
 ///
 /// This function is an optimized version of `compare_payload_generic()` for the
@@ -3313,7 +3343,10 @@ where
 /// Thus this function does not need the code of the full UTF-8 validation and
 /// of the errors, and [compare_payload_string] keeps a small stack frame.
 #[inline(always)]
-fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_first_text_binary(
+    left_packed: &[u8],
+    rhs: &[u8],
+) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
     if serial_type < 13 || serial_type & 1 == 0 {
@@ -3326,18 +3359,6 @@ fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp:
         return None;
     }
     Some(lhs.cmp(rhs))
-}
-
-/// The value and the length of a varint of one or two bytes at the start of
-/// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
-/// `buf` that is too short.
-#[inline(always)]
-fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
-    match *buf {
-        [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
-        [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
-        _ => None,
-    }
 }
 
 /// [compare_payload_string] for the records that its fast path does not
@@ -4512,6 +4533,44 @@ mod tests {
         assert_eq!(values[4], ValueRef::Blob(&[1, 2, 3]));
         assert_eq!(values[5], ValueRef::from_i64(0));
         assert_eq!(values[6], ValueRef::from_i64(1));
+    }
+
+    #[test]
+    fn index_rowid_reads_each_integer_size_after_each_serial_type_size() {
+        let rowids = [0, 1, 2, 7, 23, 31, 39, 47].into_iter().flat_map(|bits| {
+            let first = 1_i64 << bits;
+            [first - 1, first, -first, -first - 1]
+        });
+        for rowid in rowids.chain([i64::MAX, i64::MIN]) {
+            // The serial types of these texts take one, two and three bytes.
+            for text_len in [0, 1, 57, 58, 8185, 8186] {
+                let text = Value::build_text("a".repeat(text_len));
+                let rowid_value = Value::from_i64(rowid);
+                for values in [
+                    [&text, &rowid_value].as_slice(),
+                    [&Value::Null, &text, &Value::from_i64(1), &rowid_value].as_slice(),
+                ] {
+                    let record = ImmutableRecord::from_values(values.iter().copied(), values.len());
+                    assert_that!(index_rowid(record.unwrap().get_payload()))
+                        .described_as(format!("rowid {rowid}, text length {text_len}"))
+                        .is_equal_to(Some(rowid));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_rowid_is_none_when_the_last_value_is_no_integer() {
+        for last in [
+            Value::Null,
+            Value::from_f64(1.5),
+            Value::build_text("a"),
+            Value::from_blob(vec![0; 200]),
+        ] {
+            let values = [&Value::from_i64(5), &last];
+            let record = ImmutableRecord::from_values(values, values.len()).unwrap();
+            assert_that!(index_rowid(record.get_payload())).is_none();
+        }
     }
 
     #[test]

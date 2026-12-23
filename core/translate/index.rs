@@ -654,15 +654,23 @@ pub(super) fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
     } else {
+        // The rowid is the last key of the sort, as in SQLite. Then the records
+        // come out of the sorter in the exact order of the index, and each one
+        // goes to the end of the index.
         let order_collations_nulls = idx
             .columns
             .iter()
             .map(|c| (c.order, c.collation.clone(), c.nulls_order))
+            .chain(std::iter::once((
+                SortOrder::Asc,
+                CollationSeq::for_internal_values(),
+                None,
+            )))
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
                 cursor_id: sorter_cursor_id,
-                columns: columns.len(),
+                columns: columns.len() + 1,
                 order_collations_nulls,
             }),
         });
@@ -832,7 +840,7 @@ pub(super) fn emit_refill_index(
             record_reg: content_reg,
             unpacked_start: None,
             unpacked_count: None,
-            flags: IdxInsertFlags::new().use_seek(false),
+            flags: IdxInsertFlags::new().append(true),
         });
         program.emit_insn(Insn::SorterNext {
             cursor_id: sorter_cursor_id,

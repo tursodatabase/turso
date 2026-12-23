@@ -18,6 +18,7 @@ pub(crate) use vtab::{ModuleFactory, NativeCursor, NativeTable};
 use crate::function::ExternalFunc;
 use crate::sync::Arc;
 use crate::types::Cursor;
+use crate::vdbe::registers::Registers;
 use crate::{Database, OpenOptions, Result};
 
 pub enum ExtensionState {
@@ -124,13 +125,13 @@ pub(crate) fn close_cursors(cursors: &mut [Option<Cursor>]) {
     }
 }
 
-pub(crate) fn abort_aggregates(registers: &mut [crate::Register]) {
-    for register in registers.iter_mut() {
+pub(crate) fn abort_aggregates(registers: &mut Registers) {
+    for index in 0..registers.len() {
         if matches!(
-            register,
+            registers[index],
             crate::Register::Aggregate(crate::types::AggContext::Native(_))
         ) {
-            register.set_null();
+            registers.set_null(index);
         }
     }
 }

@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4                  p5  comment
-   0  Init            0  23   0                       0  Start at 23
+   0  Init            0  21   0                       0  Start at 21
    1  OpenEphemeral   0   1   0                       0  cursor=0 is_table=true
    2  OpenRead        1   2   0  k(4,B,B,B)           0  table=t, root=2, iDb=0
    3  Rewind          1   8   0                       0  Rewind table t
@@ -23,24 +23,22 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    6    Insert        0   2   1  ephemeral_scratch    6  intkey=r[1] data=r[2]
    7  Next            1   4   0                       1
    8  OpenWrite       1   2   0                       0  root=2; iDb=0
-   9  Rewind          0  22   0                       0  Rewind table ephemeral(ephemeral_scratch)
+   9  Rewind          0  20   0                       0  Rewind table ephemeral(ephemeral_scratch)
   10    RowId         0   3   0                       0  r[3]=ephemeral(ephemeral_scratch).rowid
-  11    NotExists     1  21   3                       0
+  11    NotExists     1  19   3                       0
   12    Column        1   0   4                       0  r[4]=t.a
   13    Affinity      4   3   0                       0  r[4..7] = D, D, D
   14    ColumnRange   1   0   7  3                    0  r[7..9]=t.a..c
   15    MakeRecord    4   3  10                       0  r[10]=mkrec(r[4..6])
-  16    NotExists     1  21   3                       0
-  17    Delete        1   0   0  t                    0
-  18    Insert        1  10   3  t                    3  intkey=r[3] data=r[10]
-  19    ResetOnce    21   0   0                       0  clear once flags before 21
-  20    Program       5  21   2  trigger subprogram   0  subprogram=trigger subprogram
-  21  Next            0  10   0                       1
-  22  Halt            0   0   0                       0
-  23  Transaction     0   2   3                       0  iDb=0 tx_mode=Write
-  24  Integer         2   5   0                       0  r[5]=2
-  25  Integer         3   6   0                       0  r[6]=3
-  26  Goto            0   1   0                       0
+  16    Insert        1  10   3  t                    0  intkey=r[3] data=r[10]
+  17    ResetOnce    19   0   0                       0  clear once flags before 19
+  18    Program       5  19   2  trigger subprogram   0  subprogram=trigger subprogram
+  19  Next            0  10   0                       1
+  20  Halt            0   0   0                       0
+  21  Transaction     0   2   3                       0  iDb=0 tx_mode=Write
+  22  Integer         2   5   0                       0  r[5]=2
+  23  Integer         3   6   0                       0  r[6]=3
+  24  Goto            0   1   0                       0
    0  Init            0   1   0                       0  Start at 1
    1  OpenWrite       0   3   0                       0  root=3; iDb=0
    2  Param           1   5   0                       0  r[5]=caller_parameter(1)
@@ -50,7 +48,5 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    6  Affinity        3   1   0                       0  r[3..4] = D
    7  MakeRecord      3   1   4                       0  r[4]=mkrec(r[3..3])
    8  Insert          0   4   2  log                  8  intkey=r[2] data=r[4]
-   9  Goto            0  10   0                       0
-  10  Goto            0  11   0                       0
-  11  ResetCount      0   0   0                       0
-  12  Halt            0   0   0  trigger              0
+   9  ResetCount      0   0   0                       0
+  10  Halt            0   0   0  trigger              0

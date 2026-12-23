@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4              p5  comment
-   0  Init            0  35   0                   0  Start at 35
+   0  Init            0  33   0                   0  Start at 33
    1  InitCoroutine   2   9   2                   0
    2  OpenRead        0   2   0  k(6,B,B,B,B,B)   0  table=t, root=2, iDb=0
    3  Rewind          0   8   0                   0  Rewind table t
@@ -27,10 +27,10 @@ addr  opcode         p1  p2  p3  p4              p5  comment
   10    Yield         2  15   0                   0
   11    MakeRecord    3   2   5                   0  r[5]=mkrec(r[3..4])
   12    NewRowid      2   6   0                   0  r[6]=rowid
-  13    Insert        2   5   6                   6  intkey=r[6] data=r[5]
+  13    Insert        2   5   6                   4  intkey=r[6] data=r[5]
   14  Goto            0  10   0                   0
   15  OpenWrite       1   2   0                   0  root=2; iDb=0
-  16  Rewind          2  32   0                   0  Rewind  ephemeral(t)
+  16  Rewind          2  31   0                   0  Rewind  ephemeral(t)
   17    Null          0   8   0                   0  r[8]=NULL
   18    Null          0   9   0                   0  r[9]=NULL
   19    Column        2   1  10                   0  r[10]=ephemeral(t).c
@@ -44,11 +44,9 @@ addr  opcode         p1  p2  p3  p4              p5  comment
   27    Affinity     12   1   0                   0  r[12..13] = D
   28    MakeRecord    8   4  13                   0  r[13]=mkrec(r[8..11])
   29    Insert        1  13   7  t                8  intkey=r[7] data=r[13]
-  30    Goto          0  31   0                   0
-  31  Next            2  17   0                   0
-  32  Close           2   0   0                   0
-  33  Goto            0  34   0                   0
-  34  Halt            0   0   0                   0
-  35  Transaction     0   2   1                   0  iDb=0 tx_mode=Write
-  36  Integer         2  16   0                   0  r[16]=2
-  37  Goto            0   1   0                   0
+  30  Next            2  17   0                   0
+  31  Close           2   0   0                   0
+  32  Halt            0   0   0                   0
+  33  Transaction     0   2   1                   0  iDb=0 tx_mode=Write
+  34  Integer         2  16   0                   0  r[16]=2
+  35  Goto            0   1   0                   0

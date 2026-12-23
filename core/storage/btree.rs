@@ -8,7 +8,7 @@ use tracing::{instrument, Level};
 use turso_macros::spec;
 
 use super::{
-    pager::PageRef,
+    pager::{IndexCells, PageRef},
     sqlite3_ondisk::{IndexInteriorCell, OverflowCell, MINIMUM_CELL_SIZE},
 };
 use crate::alloc::{TursoFromIterator, TursoSliceExt, TursoVecExt};
@@ -16,29 +16,31 @@ use crate::alloc::{TursoFromIterator, TursoSliceExt, TursoVecExt};
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::inject_io_yield;
 use crate::{
+    ast::SortOrder,
     io::CompletionGroup,
     io_yield_one,
     schema::{BTreeTable, Index},
     storage::{
-        pager::{BtreePageAllocMode, Pager},
+        pager::{BtreeFreeSpaceFields, BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
-            payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
-            PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
-            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
-            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-            FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
-            LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
+            payload_overflows, read_short_varint, read_u32, read_varint, read_varint_len,
+            varint_len, write_varint, BTreeCell, DatabaseHeader, PageContent, PageSize, PageType,
+            TableInteriorCell, CELL_PTR_SIZE_BYTES, FREELIST_LEAF_PTR_SIZE,
+            FREELIST_TRUNK_HEADER_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+            FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+            INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
+            LEFT_CHILD_PTR_SIZE_BYTES,
         },
         state_machines::{
             AdvanceState, CountState, EmptyTableState, MoveToRightState, MoveToState, RewindState,
-            SeekEndState, SeekToLastState,
+            SeekToLastState,
         },
     },
     translate::plan::IterationDirection,
     turso_assert,
     types::{
-        find_compare, get_tie_breaker_from_seek_op, IOCompletions, IndexInfo, RecordCompare,
-        SeekResult,
+        compare_first_text_binary, find_compare, get_tie_breaker_from_seek_op, is_after_seek,
+        IOCompletions, IndexInfo, RecordCompare, SeekResult,
     },
     util::IOExt,
     vdbe::Register,
@@ -48,8 +50,8 @@ use crate::{
     numeric::Numeric,
     return_corrupt, return_if_io,
     types::{
-        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef,
-        InlineValues, SeekKey, SeekOp, Value, ValueRef,
+        compare_immutable_iter, first_integer, index_rowid, integer_at_end, AsValueRef, IOResult,
+        ImmutableRecord, ImmutableRecordRef, InlineValues, SeekKey, SeekOp, Value, ValueRef,
     },
     LimboError, Result,
 };
@@ -62,15 +64,14 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::BinaryHeap,
     fmt::Debug,
-    ops::ControlFlow,
+    ops::Range,
     pin::Pin,
     sync::Arc,
 };
 
-/// Maximum number of key values to store on the stack when converting registers to ValueRefs
-/// during seeking. Since we use a SmallVec it'll gracefully fall back to heap allocating beyond
-/// this threshold.
-const STACK_ALLOC_KEY_VALS_MAX: usize = 16;
+/// The values of the key of a seek. A key with more than 16 values uses the heap.
+/// Fill it in its place: the compiler copies all its bytes when `collect` returns it.
+type KeyValues<'a> = SmallVec<[ValueRef<'a>; 16]>;
 
 #[inline(always)]
 fn write_varint_to_vec(value: u64, payload: &mut crate::alloc::Vec<u8>) -> Result<()> {
@@ -209,15 +210,12 @@ struct DestroyInfo {
 enum DeleteState {
     Start,
     DeterminePostBalancingSeekKey,
-    LoadPage {
-        post_balancing_seek_key: Option<CursorContext>,
-    },
     FindCell {
         post_balancing_seek_key: Option<CursorContext>,
     },
     ClearOverflowPages {
         cell_idx: usize,
-        cell: BTreeCell,
+        first_overflow_page: Option<u32>,
         original_child_pointer: Option<u32>,
         post_balancing_seek_key: Option<CursorContext>,
     },
@@ -464,6 +462,9 @@ impl std::ops::Deref for PinGuard {
 pub enum BTreeKey<'a> {
     TableRowId((i64, Option<&'a ImmutableRecord>)),
     IndexKey(ImmutableRecordRef<'a>),
+    /// A key that is not in the index: the caller looked for it. Thus an insert does not compare
+    /// it with the entry under the cursor to find out if it must overwrite this entry.
+    NewIndexKey(ImmutableRecordRef<'a>),
 }
 
 impl<'a> BTreeKey<'a> {
@@ -482,7 +483,7 @@ impl<'a> BTreeKey<'a> {
     fn get_record(&self) -> Option<ImmutableRecordRef<'_>> {
         match self {
             BTreeKey::TableRowId((_, record)) => record.map(|record| record.as_record_ref()),
-            BTreeKey::IndexKey(record) => Some(record.reborrow()),
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => Some(record.reborrow()),
         }
     }
 
@@ -490,7 +491,7 @@ impl<'a> BTreeKey<'a> {
     fn maybe_rowid(&self) -> Option<i64> {
         match self {
             BTreeKey::TableRowId((rowid, _)) => Some(*rowid),
-            BTreeKey::IndexKey(_) => None,
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => None,
         }
     }
 
@@ -498,7 +499,7 @@ impl<'a> BTreeKey<'a> {
     fn to_rowid(&self) -> i64 {
         match self {
             BTreeKey::TableRowId((rowid, _)) => *rowid,
-            BTreeKey::IndexKey(_) => {
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => {
                 panic!("BTreeKey::to_rowid called on IndexKey")
             }
         }
@@ -599,7 +600,7 @@ impl CursorContext {
     fn seek_eq_only(key: &BTreeKey<'_>) -> Self {
         let key = match key {
             BTreeKey::TableRowId((rowid, _)) => CursorContextKey::TableRowId(*rowid),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let payload = crate::types::value_blob_from_slice(record.get_payload())
                     .expect(crate::alloc::ALLOC_ERR_MSG);
                 let owned = ImmutableRecord::from_bin_record(payload);
@@ -626,17 +627,87 @@ pub(crate) enum CursorValidState {
     RequireAdvance(IterationDirection),
 }
 
+/// A binary search on an index page. It is complete when `min_cell_idx` is more than
+/// `max_cell_idx`: the position of the key is then between these two cells.
 #[derive(Debug, Clone, Copy)]
-struct InteriorPageBinarySearchState {
+struct IndexPageSearch {
     min_cell_idx: isize,
     max_cell_idx: isize,
-    nearest_matching_cell: Option<usize>,
+    /// The search found a cell that is equal to the key.
     eq_seen: bool,
+}
+
+impl IndexPageSearch {
+    /// Compares cells with the key until the search is complete or comes to a cell that needs a
+    /// complete compare. `compare_first_column` compares the first column of a record with the
+    /// first column of the key, or returns None if it does not know the order.
+    ///
+    /// Most compares of a search end here. This loop does not use the cursor and has no error
+    /// path, thus the compiler can keep most of its values in registers. For the same reason, it is
+    /// not inlined.
+    #[inline(never)]
+    fn compare_first_columns(
+        &mut self,
+        cells: &IndexCells,
+        other_columns: OtherKeyColumns,
+        sort_order: SortOrder,
+        seek_op: SeekOp,
+        compare_first_column: impl Fn(&[u8]) -> Option<Ordering>,
+    ) {
+        let is_ascending = sort_order == SortOrder::Asc;
+        let mut min = self.min_cell_idx;
+        let mut max = self.max_cell_idx;
+        while min <= max {
+            let cell_idx = (min + max) >> 1;
+            let Some(payload) = cells.payload_without_overflow(cell_idx as usize) else {
+                break;
+            };
+            let Some(order) = compare_first_column(payload) else {
+                break;
+            };
+            let is_after_key = if order.is_ne() {
+                order.is_gt() == is_ascending
+            } else {
+                let order = match other_columns {
+                    OtherKeyColumns::None => Ordering::Equal,
+                    OtherKeyColumns::Rowid(rowid) => match integer_at_end(payload) {
+                        Some(cell_rowid) => cell_rowid.cmp(&rowid),
+                        None => break,
+                    },
+                    OtherKeyColumns::Unknown => break,
+                };
+                if order.is_ne() {
+                    order.is_gt()
+                } else {
+                    let order = get_tie_breaker_from_seek_op(seek_op);
+                    self.eq_seen |= order.is_eq();
+                    is_after_seek(order, seek_op)
+                }
+            };
+            if is_after_key {
+                max = cell_idx - 1;
+            } else {
+                min = cell_idx + 1;
+            }
+        }
+        self.min_cell_idx = min;
+        self.max_cell_idx = max;
+    }
+}
+
+/// The columns of the key of a seek after its first column.
+#[derive(Clone, Copy)]
+enum OtherKeyColumns {
+    None,
+    /// The key is an entry of an index on one column.
+    Rowid(i64),
+    /// The search needs a complete compare for a cell with the same first column.
+    Unknown,
 }
 
 struct LeafSearchOutcome {
     cell_index: i32,
-    has_record: Option<bool>,
+    has_record: bool,
     result: SeekResult,
 }
 
@@ -646,47 +717,31 @@ enum CurrentTableLeafSeek {
     NotFoundAtEnd,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LeafPageBinarySearchState {
-    min_cell_idx: isize,
-    max_cell_idx: isize,
-    nearest_matching_cell: Option<usize>,
-    /// Indicates if we have seen an exact match during the downwards traversal of the btree.
-    /// This is only needed in index seeks, in cases where we need to determine whether we call
-    /// an additional next()/prev() to fetch a matching record from an interior node. We will not
-    /// do that if both are true:
-    /// 1. We have not seen an EQ during the traversal
-    /// 2. We are looking for an exact match ([SeekOp::GE] or [SeekOp::LE] with eq_only: true)
-    eq_seen: bool,
-    /// In multiple places, we do a seek that checks for an exact match (SeekOp::EQ) in the tree.
-    /// In those cases, we need to know where to land if we don't find an exact match in the leaf page.
-    /// For non-eq-only conditions (GT, LT, GE, LE), this is pretty simple:
-    /// - If we are looking for GT/GE and don't find a match, we should end up beyond the end of the page (idx=cell count).
-    /// - If we are looking for LT/LE and don't find a match, we should end up before the beginning of the page (idx=-1).
-    ///
-    /// For eq-only conditions (GE { eq_only: true } or LE { eq_only: true }), we need to know where to land if we don't find an exact match.
-    /// For GE, we want to land at the first cell that is greater than the seek key.
-    /// For LE, we want to land at the last cell that is less than the seek key.
-    /// This is because e.g. when we attempt to insert rowid 666, we first check if it exists.
-    /// If it doesn't, we want to land in the place where rowid 666 WOULD be inserted.
-    target_cell_when_not_found: i32,
-}
-
 #[derive(Debug)]
 /// State used for seeking
+///
+/// `eq_seen` indicates if we have seen an exact match during the downwards traversal of the btree.
+/// This is only needed in index seeks, in cases where we need to determine whether we call
+/// an additional next()/prev() to fetch a matching record from an interior node. We will not
+/// do that if both are true:
+/// 1. We have not seen an EQ during the traversal
+/// 2. We are looking for an exact match ([SeekOp::GE] or [SeekOp::LE] with eq_only: true)
 enum CursorSeekState {
     Start,
     MovingBetweenPages {
         eq_seen: bool,
     },
+    /// The search on an interior page of an index waits for an overflow page.
     InteriorPageBinarySearch {
-        state: InteriorPageBinarySearchState,
+        search: IndexPageSearch,
     },
     FoundLeaf {
         eq_seen: bool,
     },
+    /// The search on a leaf page of an index waits for an overflow page.
     LeafPageBinarySearch {
-        state: LeafPageBinarySearchState,
+        search: IndexPageSearch,
+        eq_seen: bool,
     },
 }
 
@@ -958,8 +1013,6 @@ pub struct BTreeCursor {
     advance_state: AdvanceState,
     /// State machine for [BTreeCursor::count]
     count_state: CountState,
-    /// State machine for [BTreeCursor::seek_end]
-    seek_end_state: SeekEndState,
     /// State machine for [BTreeCursor::move_to]
     move_to_state: MoveToState,
     /// Whether the next call to [BTreeCursor::next()] should be a no-op.
@@ -1361,7 +1414,6 @@ impl BTreeCursor {
             rewind_state: RewindState::Start,
             advance_state: AdvanceState::Start,
             count_state: CountState::Start,
-            seek_end_state: SeekEndState::Start,
             move_to_state: MoveToState::Start,
             skip_advance: false,
             reusable_cell_payload: crate::alloc::vec![],
@@ -2151,178 +2203,95 @@ impl BTreeCursor {
         }
     }
 
+    /// The rowid of a new last row, if the cursor still is on the last leaf page of the table, as
+    /// it is after the insert of the last row. The cursor then is after the last row, where the
+    /// new row goes. `None` means that the caller must look for the last row.
+    #[inline]
+    pub(crate) fn rowid_after_last_row_of_current_page(&mut self) -> Option<i64> {
+        let (MoveToRightState::Start, Some(rightmost_page_id)) = self.move_to_right_state else {
+            return None;
+        };
+        let page = self.stack.top_ref();
+        if page.get().id() != rightmost_page_id {
+            return None;
+        }
+        let contents = page.get_contents();
+        let cell_count = contents.cell_count();
+        let new_rowid = match cell_count.checked_sub(1) {
+            Some(last_row) => {
+                let last_rowid = contents.cell_table_leaf_read_rowid(last_row).ok()?;
+                last_rowid.checked_add(1)?
+            }
+            // The table is empty, as the queue of a recursive CTE often is.
+            None if !self.stack.has_parent() => 1,
+            None => return None,
+        };
+        self.clear_saved_seek();
+        self.invalidate_record();
+        self.set_has_record(false);
+        self.read_overflow_state = None;
+        self.stack.set_cell_index(cell_count as i32);
+        Some(new_rowid)
+    }
+
     /// Specialized version of move_to() for table btrees.
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
+        // The left child of a cell has the rowids up to the rowid of the cell. Thus the search goes
+        // to the left child of the first cell that has at least this rowid.
+        let lowest_rowid = match seek_op {
+            SeekOp::GE { .. } | SeekOp::LE { .. } => rowid,
+            SeekOp::GT => rowid.saturating_add(1),
+            SeekOp::LT => rowid.saturating_sub(1),
+        };
         loop {
-            let (old_top_idx, is_leaf, cell_count) = {
-                let page = self.stack.top_ref();
-                let contents = page.get_contents();
-                (
-                    self.stack.current(),
-                    contents.is_leaf(),
-                    contents.cell_count(),
-                )
-            };
-
-            if is_leaf {
+            let contents = self.stack.top_ref().get_contents();
+            if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
                 return Ok(IOResult::Done(()));
             }
-
-            if matches!(
-                self.seek_state,
-                CursorSeekState::Start | CursorSeekState::MovingBetweenPages { .. }
-            ) {
-                let eq_seen = match &self.seek_state {
-                    CursorSeekState::MovingBetweenPages { eq_seen } => *eq_seen,
-                    _ => false,
-                };
-                let min_cell_idx = 0;
-                let max_cell_idx = cell_count as isize - 1;
-                let nearest_matching_cell = None;
-
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch {
-                    state: InteriorPageBinarySearchState {
-                        min_cell_idx,
-                        max_cell_idx,
-                        nearest_matching_cell,
-                        eq_seen,
-                    },
-                };
-            }
-
-            let CursorSeekState::InteriorPageBinarySearch { state } = &self.seek_state else {
-                unreachable!("we must be in an interior binary search state");
-            };
-
-            let mut state = *state;
-
-            let control =
-                self.tablebtree_move_inner(rowid, seek_op, old_top_idx, cell_count, &mut state)?;
-            // Persist state if inner function didn't change seek_state to something else (e.g., MovingBetweenPages)
-            if matches!(
-                self.seek_state,
-                CursorSeekState::InteriorPageBinarySearch { .. }
-            ) {
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch { state };
-            }
-            match control {
-                ControlFlow::Continue(_) => {}
-                ControlFlow::Break(result) => {
-                    return Ok(result);
+            let (mut start, mut end) = (0, contents.cell_count());
+            while start < end {
+                // As in SQLite, the lower one of two middle cells.
+                let middle = (start + end - 1) / 2;
+                if contents.cell_table_interior_read_rowid(middle)? < lowest_rowid {
+                    start = middle + 1;
+                } else {
+                    end = middle;
                 }
             }
+            return_if_io!(self.push_child_page(start, false));
         }
     }
 
-    fn tablebtree_move_inner(
-        &mut self,
-        rowid: i64,
-        seek_op: SeekOp,
-        old_top_idx: usize,
-        cell_count: usize,
-        state: &mut InteriorPageBinarySearchState,
-    ) -> Result<ControlFlow<IOResult<()>>> {
-        // The compares need no I/O, so narrow the range on this page in one
-        // go. The caller persists the state once afterwards, before the child
-        // page read below, which is the only step here that can yield.
-        {
-            let contents = self.stack.get_page_contents_at_level(old_top_idx).unwrap();
-            if matches!(seek_op, SeekOp::GE { .. } | SeekOp::LE { .. }) {
-                tablebtree_search_interior::<true>(contents, rowid, seek_op, state)?;
-            } else {
-                tablebtree_search_interior::<false>(contents, rowid, seek_op, state)?;
-            }
-
-            #[inline]
-            fn tablebtree_search_interior<const INCLUSIVE: bool>(
-                contents: &PageContent,
-                rowid: i64,
-                seek_op: SeekOp,
-                state: &mut InteriorPageBinarySearchState,
-            ) -> Result<()> {
-                let mut min = state.min_cell_idx;
-                let mut max = state.max_cell_idx;
-                while min <= max {
-                    let cur_cell_idx = (min + max) >> 1;
-                    let cell_rowid =
-                        contents.cell_table_interior_read_rowid(cur_cell_idx as usize)?;
-                    let is_on_left = if INCLUSIVE {
-                        cell_rowid >= rowid
-                    } else {
-                        match seek_op {
-                            SeekOp::GT => cell_rowid > rowid,
-                            SeekOp::GE { .. } | SeekOp::LE { .. } => cell_rowid >= rowid,
-                            SeekOp::LT => cell_rowid + 1 >= rowid,
-                        }
-                    };
-                    if is_on_left {
-                        state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                        max = cur_cell_idx - 1;
-                    } else {
-                        min = cur_cell_idx + 1;
-                    }
-                }
-                state.min_cell_idx = min;
-                state.max_cell_idx = max;
-                Ok(())
-            }
-        }
-
-        if let Some(nearest_matching_cell) = state.nearest_matching_cell {
-            let left_child_page = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_interior_read_left_child_page(nearest_matching_cell)?;
-            // On `IO(spill_c)` we keep `seek_state` at
-            // `InteriorPageBinarySearch` (the caller persists `state` to
-            // it after we return), so re-entry retries this same step
-            // with no double-push and no cell-index drift.
-            match self.read_page(left_child_page as i64)? {
-                IOResult::Done((mem_page, c)) => {
-                    self.stack.set_cell_index(nearest_matching_cell as i32);
-                    self.stack.push(mem_page)?;
-                    self.seek_state = CursorSeekState::MovingBetweenPages {
-                        eq_seen: state.eq_seen,
-                    };
-                    if let Some(c) = c {
-                        return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                IOResult::IO(IOCompletions(spill_c)) => {
-                    return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))));
-                }
-            }
-        }
-        match self
-            .stack
-            .get_page_contents_at_level(old_top_idx)
-            .unwrap()
-            .rightmost_pointer()?
-        {
-            Some(right_most_pointer) => match self.read_page(right_most_pointer as i64)? {
-                IOResult::Done((mem_page, c)) => {
-                    self.stack.set_cell_index(cell_count as i32 + 1);
-                    self.stack.push(mem_page)?;
-                    self.seek_state = CursorSeekState::MovingBetweenPages {
-                        eq_seen: state.eq_seen,
-                    };
-                    if let Some(c) = c {
-                        return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                }
-                IOResult::IO(IOCompletions(spill_c)) => {
-                    Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))))
-                }
-            },
-            None => {
-                unreachable!("we shall not go back up! The only way is down the slope");
-            }
-        }
+    /// Pushes the left child of the cell `cell_idx` of the interior page at the top of the stack,
+    /// or the rightmost child if the page has no such cell. The parent stays at this cell for both
+    /// seek directions (see `PageStack::node_states`).
+    ///
+    /// If the cache must spill a page before it can read the child, the cursor does not change.
+    /// The next call then searches the parent page again.
+    fn push_child_page(&mut self, cell_idx: usize, eq_seen: bool) -> IOResultOr<()> {
+        let contents = self.stack.top_ref().get_contents();
+        let cell_count = contents.cell_count();
+        let (child_page, parent_cell_idx) = if cell_idx < cell_count {
+            (
+                contents.cell_interior_read_left_child_page(cell_idx)?,
+                cell_idx,
+            )
+        } else {
+            let rightmost_child = contents
+                .rightmost_pointer()?
+                .expect("an interior page has a rightmost child");
+            (rightmost_child, cell_count + 1)
+        };
+        let (child, completion) = return_if_io!(self.read_page(child_page as i64));
+        self.stack.set_cell_index(parent_cell_idx as i32);
+        self.stack.push(child)?;
+        self.seek_state = CursorSeekState::MovingBetweenPages { eq_seen };
+        Ok(match completion {
+            Some(c) => IOResult::IO(IOCompletions(c)),
+            None => IOResult::Done(()),
+        })
     }
 
     /// Specialized version of move_to() for index btrees.
@@ -2370,10 +2339,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_move_to_unpacked: index_info required");
 
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = KeyValues::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         self.indexbtree_move_to_internal(cmp, record_comparer, &key_values)
     }
@@ -2385,252 +2354,32 @@ impl BTreeCursor {
         key_values: &[ValueRef<'_>],
     ) -> IOResultOr<()> {
         tracing::debug!("Using record comparison strategy: {:?}", record_comparer);
-        let tie_breaker = get_tie_breaker_from_seek_op(cmp);
-
         loop {
-            let (old_top_idx, is_leaf, cell_count) = {
-                let page = self.stack.top_ref();
-                let contents = page.get_contents();
-                (
-                    self.stack.current(),
-                    contents.is_leaf(),
-                    contents.cell_count(),
-                )
-            };
-
-            if is_leaf {
-                let eq_seen = match &self.seek_state {
-                    CursorSeekState::MovingBetweenPages { eq_seen } => *eq_seen,
-                    _ => false,
-                };
+            let eq_seen = matches!(
+                self.seek_state,
+                CursorSeekState::MovingBetweenPages { eq_seen: true }
+            );
+            let contents = self.stack.top_ref().get_contents();
+            if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen };
                 return Ok(IOResult::Done(()));
             }
-
-            if matches!(
-                self.seek_state,
-                CursorSeekState::Start | CursorSeekState::MovingBetweenPages { .. }
-            ) {
-                let eq_seen = match &self.seek_state {
-                    CursorSeekState::MovingBetweenPages { eq_seen } => *eq_seen,
-                    _ => false,
-                };
-                let min_cell_idx = 0;
-                let max_cell_idx = cell_count as isize - 1;
-                let nearest_matching_cell = None;
-
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch {
-                    state: InteriorPageBinarySearchState {
-                        min_cell_idx,
-                        max_cell_idx,
-                        nearest_matching_cell,
-                        eq_seen,
-                    },
-                };
-            }
-
-            let CursorSeekState::InteriorPageBinarySearch { state } = &self.seek_state else {
-                unreachable!(
-                    "we must be in an interior binary search state, got {:?}",
-                    self.seek_state
-                );
+            let mut search = match self.seek_state {
+                CursorSeekState::InteriorPageBinarySearch { search } => search,
+                _ => IndexPageSearch {
+                    min_cell_idx: 0,
+                    max_cell_idx: contents.cell_count() as isize - 1,
+                    eq_seen,
+                },
             };
-
-            let mut state = *state;
-
-            let control = self.indexbtree_move_to_inner(
-                cmp,
-                old_top_idx,
-                cell_count,
-                record_comparer,
-                key_values,
-                tie_breaker,
-                &mut state,
-            )?;
-            // Persist state if inner function didn't change seek_state to something else (e.g., MovingBetweenPages)
-            if matches!(
-                self.seek_state,
-                CursorSeekState::InteriorPageBinarySearch { .. }
-            ) {
-                self.seek_state = CursorSeekState::InteriorPageBinarySearch { state };
-            }
-            match control {
-                ControlFlow::Continue(_) => {}
-                ControlFlow::Break(result) => {
-                    return Ok(result);
-                }
-            }
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn indexbtree_move_to_inner(
-        &mut self,
-        cmp: SeekOp,
-        old_top_idx: usize,
-        cell_count: usize,
-        record_comparer: RecordCompare,
-        key_values: &[ValueRef<'_>],
-        tie_breaker: Ordering,
-        state: &mut InteriorPageBinarySearchState,
-    ) -> Result<ControlFlow<IOResult<()>>> {
-        // Compare cells until the range is exhausted: only an overflow key
-        // read can yield here, and it returns before the range changes, so
-        // re-entry retries the same cell. The caller persists the state once
-        // per call instead of once per compare.
-        let payload_limits = self.payload_limits;
-        while state.min_cell_idx <= state.max_cell_idx {
-            let cur_cell_idx = (state.min_cell_idx + state.max_cell_idx) >> 1; // rustc generates extra insns for (min+max)/2 due to them being isize. we know min&max are >=0 here.
-            self.stack.set_cell_index(cur_cell_idx as i32);
-
-            let (payload, payload_size, first_overflow_page) = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
-
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if res.is_io() {
-                    return Ok(ControlFlow::Break(res));
-                }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
-            } else {
-                payload
-            };
-
-            let (target_leaf_page_is_in_left_subtree, is_eq) = {
-                let interior_cell_vs_index_key = record_comparer.compare_payload(
-                    cell_payload,
-                    key_values,
-                    self.index_info
-                        .as_ref()
-                        .expect("indexbtree_move_to: index_info required"),
-                    tie_breaker,
-                )?;
-
-                // in sqlite btrees left child pages have <= keys.
-                // in general, in forwards iteration we want to find the first key that matches the seek condition.
-                // in backwards iteration we want to find the last key that matches the seek condition.
-                //
-                // Logic table for determining if target leaf page is in left subtree.
-                // For index b-trees this is a bit more complicated since the interior cells contain payloads (the key is the payload).
-                // and for non-unique indexes there might be several cells with the same key.
-                //
-                // Forwards iteration (looking for first match in tree):
-                // OP  | Current Cell vs Seek Key  | Action?  | Explanation
-                // GT  | >                         | go left  | First > key could be exactly this one, or in left subtree
-                // GT  | = or <                    | go right | First > key must be in right subtree
-                // GE  | >                         | go left  | First >= key could be exactly this one, or in left subtree
-                // GE  | =                         | go left  | First >= key could be exactly this one, or in left subtree
-                // GE  | <                         | go right | First >= key must be in right subtree
-                //
-                // Backwards iteration (looking for last match in tree):
-                // OP  | Current Cell vs Seek Key  | Action?  | Explanation
-                // LE  | >                         | go left  | Last <= key must be in left subtree
-                // LE  | =                         | go right | Last <= key is either this one, or somewhere to the right of this one. So we need to go right to make sure
-                // LE  | <                         | go right | Last <= key must be in right subtree
-                // LT  | >                         | go left  | Last < key must be in left subtree
-                // LT  | =                         | go left  | Last < key must be in left subtree since we want strictly less than
-                // LT  | <                         | go right | Last < key could be exactly this one, or in right subtree
-                //
-                // No iteration (point query):
-                // EQ  | >                         | go left  | First = key must be in left subtree
-                // EQ  | =                         | go left  | First = key could be exactly this one, or in left subtree
-                // EQ  | <                         | go right | First = key must be in right subtree
-
-                (
-                    match cmp {
-                        SeekOp::GT => interior_cell_vs_index_key.is_gt(),
-                        SeekOp::GE { .. } => interior_cell_vs_index_key.is_ge(),
-                        SeekOp::LE { .. } => interior_cell_vs_index_key.is_gt(),
-                        SeekOp::LT => interior_cell_vs_index_key.is_ge(),
-                    },
-                    interior_cell_vs_index_key.is_eq(),
-                )
-            };
-
-            if is_eq {
-                state.eq_seen = true;
-            }
-
-            if target_leaf_page_is_in_left_subtree {
-                state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                state.max_cell_idx = cur_cell_idx - 1;
-            } else {
-                state.min_cell_idx = cur_cell_idx + 1;
-            }
-        }
-
-        let Some(leftmost_matching_cell) = state.nearest_matching_cell else {
-            match self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .rightmost_pointer()?
+            if let IOResult::IO(io) =
+                self.search_index_page(cmp, record_comparer, key_values, &mut search)?
             {
-                Some(right_most_pointer) => {
-                    // On `IO(spill_c)` keep seek_state at the binary
-                    // search so re-entry retries this same step. None
-                    // of the cursor mutations have happened yet.
-                    match self.read_page(right_most_pointer as i64)? {
-                        IOResult::Done((mem_page, c)) => {
-                            self.stack.set_cell_index(cell_count as i32 + 1);
-                            self.stack.push(mem_page)?;
-                            self.seek_state = CursorSeekState::MovingBetweenPages {
-                                eq_seen: state.eq_seen,
-                            };
-                            if let Some(c) = c {
-                                return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                            }
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        IOResult::IO(IOCompletions(spill_c)) => {
-                            return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))));
-                        }
-                    }
-                }
-                None => {
-                    unreachable!("we shall not go back up! The only way is down the slope");
-                }
+                self.seek_state = CursorSeekState::InteriorPageBinarySearch { search };
+                return Ok(IOResult::IO(io));
             }
-        };
-        let left_child_page = self
-            .stack
-            .get_page_contents_at_level(old_top_idx)
-            .unwrap()
-            .cell_interior_read_left_child_page(leftmost_matching_cell)?;
-        // The parent stays at this cell for both seek directions (see
-        // `PageStack::node_states`).
-        //
-        // On `IO(spill_c)` we MUST NOT mutate `cell_idx` — see the Done branch.
-        {
-            let page = self.stack.get_page_at_level(old_top_idx).unwrap();
-            turso_assert!(
-                page.get().id() != left_child_page as usize,
-                "corrupt: current page and left child page are the same",
-                { "cell": leftmost_matching_cell, "page_id": page.get().id() }
-            );
+            return_if_io!(self.push_child_page(search.min_cell_idx as usize, search.eq_seen));
         }
-
-        match self.read_page(left_child_page as i64)? {
-            IOResult::Done((mem_page, c)) => {
-                self.stack.set_cell_index(leftmost_matching_cell as i32);
-                self.stack.push(mem_page)?;
-                self.seek_state = CursorSeekState::MovingBetweenPages {
-                    eq_seen: state.eq_seen,
-                };
-                if let Some(c) = c {
-                    return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(c))));
-                }
-            }
-            IOResult::IO(IOCompletions(spill_c)) => {
-                return Ok(ControlFlow::Break(IOResult::IO(IOCompletions(spill_c))));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
     }
 
     /// Specialized version of do_seek() for table btrees that uses binary search instead
@@ -2646,11 +2395,7 @@ impl BTreeCursor {
                 }
             }
         } else {
-            matches!(
-                self.seek_state,
-                CursorSeekState::MovingBetweenPages { .. }
-                    | CursorSeekState::InteriorPageBinarySearch { .. }
-            )
+            matches!(self.seek_state, CursorSeekState::MovingBetweenPages { .. })
         };
         if search_tree {
             return_if_io!(self.move_to(SeekKey::TableRowId(rowid), seek_op));
@@ -2670,25 +2415,12 @@ impl BTreeCursor {
                 self.set_has_record(false);
                 return Ok(IOResult::Done(SeekResult::NotFound));
             }
-            self.start_table_leaf_search(cell_count, seek_op);
         }
 
-        let CursorSeekState::LeafPageBinarySearch { state } = &self.seek_state else {
-            unreachable!("we must be in a leaf binary search state");
-        };
-
-        let mut search = *state;
-        let outcome = Self::tablebtree_leaf_search(
-            rowid,
-            seek_op,
-            self.stack.top_ref().get_contents(),
-            &mut search,
-        )?;
-        self.seek_state = CursorSeekState::LeafPageBinarySearch { state: search };
+        let outcome =
+            Self::tablebtree_leaf_search(rowid, seek_op, self.stack.top_ref().get_contents())?;
         self.stack.set_cell_index(outcome.cell_index);
-        if let Some(has_record) = outcome.has_record {
-            self.has_record = has_record;
-        }
+        self.has_record = outcome.has_record;
         Ok(IOResult::Done(outcome.result))
     }
 
@@ -2706,7 +2438,7 @@ impl BTreeCursor {
         {
             return Ok(CurrentTableLeafSeek::SearchFromRoot);
         }
-        self.start_seek_on_current_table_leaf(rowid, seek_op)
+        self.start_seek_on_current_table_leaf(rowid)
     }
 
     /// The part of [Self::try_start_seek_on_current_table_leaf] after the
@@ -2716,195 +2448,86 @@ impl BTreeCursor {
     /// before it are inlined: a cursor that is not on a row fails them, and
     /// a call for each such seek costs more than the checks.
     #[inline(never)]
-    fn start_seek_on_current_table_leaf(
-        &mut self,
-        rowid: i64,
-        seek_op: SeekOp,
-    ) -> Result<CurrentTableLeafSeek> {
-        let (seek, cell_count) = {
-            let page = self.stack.top_ref();
-            turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
-            let contents = page.get_contents();
-            if !contents.is_table() || !contents.is_leaf() {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            }
-            let cell_count = contents.cell_count();
-            if cell_count == 0 {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            }
-            let last_rowid = contents.cell_table_leaf_read_rowid(cell_count - 1)?;
-            let seek = if rowid > last_rowid {
-                if self.ancestor_pages_have_more_children() {
-                    return Ok(CurrentTableLeafSeek::SearchFromRoot);
-                }
-                turso_debug_assert!(
-                    (0..cell_count).all(|i| contents
-                        .cell_table_leaf_read_rowid(i)
-                        .is_ok_and(|cell_rowid| cell_rowid < rowid)),
-                    "a rowid past the last cell must be past every cell"
-                );
-                CurrentTableLeafSeek::NotFoundAtEnd
-            } else if rowid >= contents.cell_table_leaf_read_rowid(0)? {
+    fn start_seek_on_current_table_leaf(&mut self, rowid: i64) -> Result<CurrentTableLeafSeek> {
+        let page = self.stack.top_ref();
+        turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
+        let contents = page.get_contents();
+        if !contents.is_table() || !contents.is_leaf() {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        let cell_count = contents.cell_count();
+        if cell_count == 0 {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        let last_rowid = contents.cell_table_leaf_read_rowid(cell_count - 1)?;
+        if rowid <= last_rowid {
+            return Ok(if rowid >= contents.cell_table_leaf_read_rowid(0)? {
                 CurrentTableLeafSeek::SearchCurrentLeaf
             } else {
-                return Ok(CurrentTableLeafSeek::SearchFromRoot);
-            };
-            (seek, cell_count)
-        };
-
-        match seek {
-            CurrentTableLeafSeek::SearchCurrentLeaf => {
-                self.start_table_leaf_search(cell_count, seek_op);
-                Ok(CurrentTableLeafSeek::SearchCurrentLeaf)
-            }
-            CurrentTableLeafSeek::NotFoundAtEnd => {
-                self.stack.set_cell_index(cell_count as i32);
-                self.has_record = false;
-                Ok(CurrentTableLeafSeek::NotFoundAtEnd)
-            }
-            CurrentTableLeafSeek::SearchFromRoot => unreachable!(),
+                CurrentTableLeafSeek::SearchFromRoot
+            });
         }
-    }
-
-    fn start_table_leaf_search(&mut self, cell_count: usize, seek_op: SeekOp) {
-        self.seek_state = CursorSeekState::LeafPageBinarySearch {
-            state: LeafPageBinarySearchState {
-                min_cell_idx: 0,
-                max_cell_idx: cell_count as isize - 1,
-                nearest_matching_cell: None,
-                eq_seen: false,
-                target_cell_when_not_found: match seek_op.iteration_direction() {
-                    IterationDirection::Forwards => cell_count as i32,
-                    IterationDirection::Backwards => -1,
-                },
-            },
-        };
+        if self.ancestor_pages_have_more_children() {
+            return Ok(CurrentTableLeafSeek::SearchFromRoot);
+        }
+        turso_debug_assert!(
+            (0..cell_count).all(|i| contents
+                .cell_table_leaf_read_rowid(i)
+                .is_ok_and(|cell_rowid| cell_rowid < rowid)),
+            "a rowid past the last cell must be past every cell"
+        );
+        self.stack.set_cell_index(cell_count as i32);
+        self.has_record = false;
+        Ok(CurrentTableLeafSeek::NotFoundAtEnd)
     }
 
     fn tablebtree_leaf_search(
         rowid: i64,
         seek_op: SeekOp,
         contents: &PageContent,
-        state: &mut LeafPageBinarySearchState,
     ) -> Result<LeafSearchOutcome> {
-        if matches!(seek_op, SeekOp::GE { eq_only: true }) {
-            return leaf_search::<true>(rowid, seek_op, contents, state);
+        let cell_count = contents.cell_count();
+        // The cells before `start` have lower rowids, and the cells from `end` have higher rowids.
+        let (mut start, mut end) = (0, cell_count);
+        let mut equal = false;
+        while start < end {
+            // As in SQLite, the lower one of two middle cells.
+            let middle = (start + end - 1) / 2;
+            match contents.cell_table_leaf_read_rowid(middle)?.cmp(&rowid) {
+                Ordering::Less => start = middle + 1,
+                Ordering::Greater => end = middle,
+                Ordering::Equal => {
+                    start = middle;
+                    equal = true;
+                    break;
+                }
+            }
+        }
+        let start = start as i32;
+        let cell_index = match seek_op {
+            SeekOp::GE { .. } => start,
+            SeekOp::GT => start + i32::from(equal),
+            SeekOp::LE { .. } => start - i32::from(!equal),
+            SeekOp::LT => start - 1,
+        };
+        let has_record = cell_index >= 0 && cell_index < cell_count as i32;
+        let result = if seek_op.eq_only() {
+            if equal {
+                SeekResult::Found
+            } else {
+                SeekResult::NotFound
+            }
+        } else if has_record {
+            SeekResult::Found
         } else {
-            return leaf_search::<false>(rowid, seek_op, contents, state);
-        }
-
-        #[inline]
-        fn leaf_search<const EXACT_FORWARD: bool>(
-            rowid: i64,
-            seek_op: SeekOp,
-            contents: &PageContent,
-            state: &mut LeafPageBinarySearchState,
-        ) -> Result<LeafSearchOutcome> {
-            let seek_op = if EXACT_FORWARD {
-                SeekOp::GE { eq_only: true }
-            } else {
-                seek_op
-            };
-            let iter_dir = seek_op.iteration_direction();
-            let mut min = state.min_cell_idx;
-            let mut max = state.max_cell_idx;
-            while min <= max {
-                // Both indices are nonnegative. This avoids signed division for the midpoint.
-                let cur_cell_idx = (min + max) >> 1;
-                let cell_rowid = contents.cell_table_leaf_read_rowid(cur_cell_idx as usize)?;
-
-                let cmp = cell_rowid.cmp(&rowid);
-
-                let found = if EXACT_FORWARD {
-                    cell_rowid == rowid
-                } else {
-                    match seek_op {
-                        SeekOp::GT => cmp.is_gt(),
-                        SeekOp::GE { eq_only: true } => cmp.is_eq(),
-                        SeekOp::GE { eq_only: false } => cmp.is_ge(),
-                        SeekOp::LE { eq_only: true } => cmp.is_eq(),
-                        SeekOp::LE { eq_only: false } => cmp.is_le(),
-                        SeekOp::LT => cmp.is_lt(),
-                    }
-                };
-
-                if found && seek_op.eq_only() {
-                    state.min_cell_idx = min;
-                    state.max_cell_idx = max;
-                    return Ok(LeafSearchOutcome {
-                        cell_index: cur_cell_idx as i32,
-                        has_record: Some(true),
-                        result: SeekResult::Found,
-                    });
-                }
-
-                if found {
-                    state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                    match iter_dir {
-                        IterationDirection::Forwards => {
-                            max = cur_cell_idx - 1;
-                        }
-                        IterationDirection::Backwards => {
-                            min = cur_cell_idx + 1;
-                        }
-                    }
-                } else if cmp.is_gt() {
-                    if !EXACT_FORWARD && matches!(seek_op, SeekOp::GE { eq_only: true }) {
-                        state.target_cell_when_not_found =
-                            state.target_cell_when_not_found.min(cur_cell_idx as i32);
-                    }
-                    max = cur_cell_idx - 1;
-                } else if EXACT_FORWARD || cmp.is_lt() {
-                    if matches!(seek_op, SeekOp::LE { eq_only: true }) {
-                        state.target_cell_when_not_found =
-                            state.target_cell_when_not_found.max(cur_cell_idx as i32);
-                    }
-                    min = cur_cell_idx + 1;
-                } else {
-                    match iter_dir {
-                        IterationDirection::Forwards => {
-                            min = cur_cell_idx + 1;
-                        }
-                        IterationDirection::Backwards => {
-                            max = cur_cell_idx - 1;
-                        }
-                    }
-                }
-            }
-
-            state.min_cell_idx = min;
-            state.max_cell_idx = max;
-            if EXACT_FORWARD {
-                state.target_cell_when_not_found = min as i32;
-            }
-            let target_cell_when_not_found = state.target_cell_when_not_found;
-            if !EXACT_FORWARD {
-                if let Some(nearest_matching_cell) = state.nearest_matching_cell {
-                    return Ok(LeafSearchOutcome {
-                        cell_index: nearest_matching_cell as i32,
-                        has_record: Some(true),
-                        result: SeekResult::Found,
-                    });
-                }
-            }
             // A range seek may find its match on the next leaf.
-            Ok(if seek_op.eq_only() {
-                LeafSearchOutcome {
-                    cell_index: target_cell_when_not_found,
-                    has_record: Some(
-                        target_cell_when_not_found >= 0
-                            && target_cell_when_not_found < contents.cell_count() as i32,
-                    ),
-                    result: SeekResult::NotFound,
-                }
-            } else {
-                LeafSearchOutcome {
-                    cell_index: target_cell_when_not_found,
-                    has_record: None,
-                    result: SeekResult::TryAdvance,
-                }
-            })
-        }
+            SeekResult::TryAdvance
+        };
+        Ok(LeafSearchOutcome {
+            cell_index,
+            has_record,
+            result,
+        })
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -2944,11 +2567,10 @@ impl BTreeCursor {
             .as_ref()
             .expect("indexbtree_seek_unpacked: index_info required");
 
-        // SmallVec stores up to MAX_STACK_KEY_VALUES on the stack, spilling to heap only if exceeded
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
-            .iter()
-            .map(|r| r.get_value().as_value_ref())
-            .collect();
+        let mut key_values = KeyValues::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         tracing::debug!(
             "Using record comparison strategy for seek: {:?}",
@@ -2963,243 +2585,186 @@ impl BTreeCursor {
         record_comparer: RecordCompare,
         key_values: &[ValueRef<'_>],
     ) -> IOResultOr<SeekResult> {
-        if matches!(
-            self.seek_state,
-            CursorSeekState::Start
-                | CursorSeekState::MovingBetweenPages { .. }
-                | CursorSeekState::InteriorPageBinarySearch { .. }
-        ) {
-            if matches!(self.seek_state, CursorSeekState::Start) {
-                if let Some(c) = return_if_io!(self.move_to_root_nonblock()) {
-                    return Ok(IOResult::IO(IOCompletions(c)));
-                }
-            }
-            return_if_io!(self.indexbtree_move_to_internal(seek_op, record_comparer, key_values));
-            let CursorSeekState::FoundLeaf { eq_seen } = &self.seek_state else {
-                unreachable!(
-                    "We must still be in FoundLeaf state after indexbtree_move_to_internal, got: {:?}",
-                    self.seek_state
-                );
-            };
-            let eq_seen = *eq_seen;
-            let page = self.stack.top_ref();
-
-            let contents = page.get_contents();
-            let cell_count = contents.cell_count();
-            if cell_count == 0 {
-                // Match table seeks: an empty leaf never has a current record.
-                self.set_has_record(false);
-                return Ok(IOResult::Done(SeekResult::NotFound));
-            }
-
-            let min = 0;
-            let max = cell_count as isize - 1;
-
-            // If iter dir is forwards, we want the first cell that matches;
-            // If iter dir is backwards, we want the last cell that matches.
-            let nearest_matching_cell = None;
-
-            self.seek_state = CursorSeekState::LeafPageBinarySearch {
-                state: LeafPageBinarySearchState {
-                    min_cell_idx: min,
-                    max_cell_idx: max,
-                    nearest_matching_cell,
-                    eq_seen,
-                    target_cell_when_not_found: match seek_op.iteration_direction() {
-                        IterationDirection::Forwards => cell_count as i32,
-                        IterationDirection::Backwards => -1,
-                    },
-                },
-            };
-        }
-
-        let CursorSeekState::LeafPageBinarySearch { state } = &self.seek_state else {
-            unreachable!(
-                "we must be in a leaf binary search state, got: {:?}",
-                self.seek_state
-            );
-        };
-
-        let old_top_idx = self.stack.current();
-
-        let mut state = *state;
-
-        let result = self.indexbtree_seek_inner(
-            seek_op,
-            old_top_idx,
-            key_values,
-            record_comparer,
-            &mut state,
-        )?;
-        // The search state goes back to the cursor once per call, not once
-        // per compare, as for the interior pages: only an overflow key read
-        // yields, and it returns before the range changes, so re-entry
-        // retries the same cell.
-        self.seek_state = CursorSeekState::LeafPageBinarySearch { state };
-        Ok(result)
-    }
-
-    fn indexbtree_seek_inner(
-        &mut self,
-        seek_op: SeekOp,
-        old_top_idx: usize,
-        key_values: &[ValueRef<'_>],
-        record_comparer: RecordCompare,
-        state: &mut LeafPageBinarySearchState,
-    ) -> IOResultOr<SeekResult> {
-        if matches!(seek_op, SeekOp::GE { eq_only: true }) {
-            self.indexbtree_seek_impl::<true>(
-                seek_op,
-                old_top_idx,
-                key_values,
-                record_comparer,
-                state,
-            )
-        } else {
-            self.indexbtree_seek_impl::<false>(
-                seek_op,
-                old_top_idx,
-                key_values,
-                record_comparer,
-                state,
-            )
-        }
-    }
-
-    fn indexbtree_seek_impl<const EXACT_FORWARD: bool>(
-        &mut self,
-        seek_op: SeekOp,
-        old_top_idx: usize,
-        key_values: &[ValueRef<'_>],
-        record_comparer: RecordCompare,
-        state: &mut LeafPageBinarySearchState,
-    ) -> IOResultOr<SeekResult> {
-        let seek_op = if EXACT_FORWARD {
-            SeekOp::GE { eq_only: true }
-        } else {
-            seek_op
-        };
-        let iter_dir = seek_op.iteration_direction();
-        let eq_seen = state.eq_seen;
-        let payload_limits = self.payload_limits;
-        loop {
-            let min = state.min_cell_idx;
-            let max = state.max_cell_idx;
-            if min > max {
-                if let Some(nearest_matching_cell) = state.nearest_matching_cell {
-                    self.stack.set_cell_index(nearest_matching_cell as i32);
-                    self.set_has_record(true);
-
-                    return Ok(IOResult::Done(SeekResult::Found));
-                } else {
-                    // set cursor to the position where which would hold the op-boundary if it were present
-                    let target_cell = state.target_cell_when_not_found;
-                    self.stack.set_cell_index(target_cell);
-                    let has_record = target_cell >= 0
-                        && target_cell
-                            < self
-                                .stack
-                                .get_page_contents_at_level(old_top_idx)
-                                .unwrap()
-                                .cell_count() as i32;
-                    self.has_record = has_record;
-
-                    // Similar logic as in tablebtree_seek(), but for indexes.
-                    // The difference is that since index keys are not necessarily unique, we need to TryAdvance
-                    // even when eq_only=true and we have seen an EQ match up in the tree in an interior node.
-                    if seek_op.eq_only() && !eq_seen {
-                        return Ok(IOResult::Done(SeekResult::NotFound));
+        let (mut search, eq_seen) = match self.seek_state {
+            CursorSeekState::LeafPageBinarySearch { search, eq_seen } => (search, eq_seen),
+            _ => {
+                if matches!(self.seek_state, CursorSeekState::Start) {
+                    if let Some(c) = return_if_io!(self.move_to_root_nonblock()) {
+                        return Ok(IOResult::IO(IOCompletions(c)));
                     }
-                    return Ok(IOResult::Done(SeekResult::TryAdvance));
-                };
-            }
-
-            let cur_cell_idx = (min + max) >> 1; // rustc generates extra insns for (min+max)/2 due to them being isize. we know min&max are >=0 here.
-            self.stack.set_cell_index(cur_cell_idx as i32);
-
-            let (payload, payload_size, first_overflow_page) = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
-
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if let IOResult::IO(io) = res {
-                    return Ok(IOResult::IO(io));
                 }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
-            } else {
-                payload
-            };
+                return_if_io!(self.indexbtree_move_to_internal(
+                    seek_op,
+                    record_comparer,
+                    key_values
+                ));
+                let CursorSeekState::FoundLeaf { eq_seen } = self.seek_state else {
+                    unreachable!(
+                        "We must still be in FoundLeaf state after indexbtree_move_to_internal, got: {:?}",
+                        self.seek_state
+                    );
+                };
+                let cell_count = self.stack.top_ref().get_contents().cell_count();
+                if cell_count == 0 {
+                    // Match table seeks: an empty leaf never has a current record.
+                    self.set_has_record(false);
+                    return Ok(IOResult::Done(SeekResult::NotFound));
+                }
+                let search = IndexPageSearch {
+                    min_cell_idx: 0,
+                    max_cell_idx: cell_count as isize - 1,
+                    eq_seen: false,
+                };
+                (search, eq_seen)
+            }
+        };
+        if let IOResult::IO(io) =
+            self.search_index_page(seek_op, record_comparer, key_values, &mut search)?
+        {
+            self.seek_state = CursorSeekState::LeafPageBinarySearch { search, eq_seen };
+            return Ok(IOResult::IO(io));
+        }
 
-            let (cmp, found) = compare_cell_with_key(
-                cell_payload,
+        // If there is no match, the cursor goes to the place where the key would be: an insert
+        // uses this position.
+        let cell_idx = match seek_op.iteration_direction() {
+            IterationDirection::Forwards => search.min_cell_idx,
+            IterationDirection::Backwards => search.max_cell_idx,
+        };
+        self.stack.set_cell_index(cell_idx as i32);
+        let cell_count = self.stack.top_ref().get_contents().cell_count();
+        self.has_record = cell_idx >= 0 && cell_idx < cell_count as isize;
+        let found = if seek_op.eq_only() {
+            search.eq_seen
+        } else {
+            self.has_record
+        };
+        Ok(IOResult::Done(if found {
+            SeekResult::Found
+        } else if seek_op.eq_only() && !eq_seen {
+            SeekResult::NotFound
+        } else {
+            // The match can be on the next page. As index keys are not necessarily unique, this is
+            // also possible for eq_only=true if an interior page had a cell equal to the key.
+            SeekResult::TryAdvance
+        }))
+    }
+
+    /// Continues `search` on the index page at the top of the stack until it is complete.
+    ///
+    /// For a forward seek, the first cell that is not before the key is then at `min_cell_idx`. For
+    /// a backward seek, the last cell that is not after the key is at `max_cell_idx`. In an interior
+    /// page, the next page of the seek is the left child of the cell at `min_cell_idx`, or the
+    /// rightmost child if there is no such cell: the child has the entries between the two cells.
+    fn search_index_page(
+        &mut self,
+        seek_op: SeekOp,
+        record_comparer: RecordCompare,
+        key_values: &[ValueRef<'_>],
+        search: &mut IndexPageSearch,
+    ) -> IOResultOr<()> {
+        let index_info = self
+            .index_info
+            .as_ref()
+            .expect("search_index_page: index_info required");
+        let other_columns = match (&index_info.key_info[..], key_values) {
+            (_, [_]) => OtherKeyColumns::None,
+            ([_, rowid_info], [_, ValueRef::Numeric(Numeric::Integer(rowid))])
+                if index_info.has_rowid && rowid_info.sort_order == SortOrder::Asc =>
+            {
+                OtherKeyColumns::Rowid(*rowid)
+            }
+            _ => OtherKeyColumns::Unknown,
+        };
+        let sort_order = index_info.key_info[0].sort_order;
+        let page_level = self.stack.current();
+        let cells = self
+            .stack
+            .top_ref()
+            .get_contents()
+            .index_cells(&self.payload_limits)?;
+        let mut first_columns_decide = true;
+        loop {
+            if first_columns_decide {
+                match (record_comparer, key_values.first()) {
+                    (RecordCompare::Int { rhs_first_value }, _) => {
+                        search.compare_first_columns(
+                            &cells,
+                            other_columns,
+                            sort_order,
+                            seek_op,
+                            move |payload| Some(first_integer(payload)?.cmp(&rhs_first_value)),
+                        );
+                    }
+                    (RecordCompare::String, Some(ValueRef::Text(text))) => {
+                        let text = text.as_bytes();
+                        search.compare_first_columns(
+                            &cells,
+                            other_columns,
+                            sort_order,
+                            seek_op,
+                            move |payload| compare_first_text_binary(payload, text),
+                        );
+                    }
+                    (RecordCompare::String | RecordCompare::Generic, _) => {}
+                }
+            }
+            if search.min_cell_idx > search.max_cell_idx {
+                return Ok(IOResult::Done(()));
+            }
+            let cell_idx = (search.min_cell_idx + search.max_cell_idx) >> 1;
+            let payload = match cells.payload_without_overflow(cell_idx as usize) {
+                Some(payload) => payload,
+                None => {
+                    match return_if_io!(self.read_index_cell_payload(page_level, cell_idx as usize))
+                    {
+                        Some(payload) => payload,
+                        None => self
+                            .get_immutable_record()
+                            .expect("the overflow read filled the reusable record")
+                            .get_payload(),
+                    }
+                }
+            };
+            let cell_vs_key = record_comparer.compare_payload(
+                payload,
                 key_values,
-                seek_op,
-                &record_comparer,
                 self.index_info
                     .as_ref()
-                    .expect("indexbtree_seek: index_info required"),
+                    .expect("search_index_page: index_info required"),
+                get_tie_breaker_from_seek_op(seek_op),
             )?;
-            if found {
-                state.nearest_matching_cell.replace(cur_cell_idx as usize);
-                match iter_dir {
-                    IterationDirection::Forwards => {
-                        state.max_cell_idx = cur_cell_idx - 1;
-                    }
-                    IterationDirection::Backwards => {
-                        state.min_cell_idx = cur_cell_idx + 1;
-                    }
-                }
-            } else if cmp.is_gt() {
-                if matches!(seek_op, SeekOp::GE { eq_only: true }) {
-                    state.target_cell_when_not_found =
-                        state.target_cell_when_not_found.min(cur_cell_idx as i32);
-                }
-                state.max_cell_idx = cur_cell_idx - 1;
-            } else if cmp.is_lt() {
-                if matches!(seek_op, SeekOp::LE { eq_only: true }) {
-                    state.target_cell_when_not_found =
-                        state.target_cell_when_not_found.max(cur_cell_idx as i32);
-                }
-                state.min_cell_idx = cur_cell_idx + 1;
+            search.eq_seen |= cell_vs_key.is_eq();
+            // The first column was not sufficient for this cell. This is often also true for the
+            // cells near it, unless the complete key is equal.
+            first_columns_decide = cell_vs_key.is_eq();
+            if is_after_seek(cell_vs_key, seek_op) {
+                search.max_cell_idx = cell_idx - 1;
             } else {
-                match iter_dir {
-                    IterationDirection::Forwards => {
-                        state.min_cell_idx = cur_cell_idx + 1;
-                    }
-                    IterationDirection::Backwards => {
-                        state.max_cell_idx = cur_cell_idx - 1;
-                    }
-                }
+                search.min_cell_idx = cell_idx + 1;
             }
         }
+    }
 
-        #[inline(always)]
-        fn compare_cell_with_key(
-            payload: &[u8],
-            key_values: &[ValueRef],
-            seek_op: SeekOp,
-            record_comparer: &RecordCompare,
-            index_info: &IndexInfo,
-        ) -> Result<(Ordering, bool)> {
-            let tie_breaker = get_tie_breaker_from_seek_op(seek_op);
-            let cmp =
-                record_comparer.compare_payload(payload, key_values, index_info, tie_breaker)?;
-
-            let found = match seek_op {
-                SeekOp::GT => cmp.is_gt(),
-                SeekOp::GE { eq_only: true } => cmp.is_eq(),
-                SeekOp::GE { eq_only: false } => cmp.is_ge(),
-                SeekOp::LE { eq_only: true } => cmp.is_eq(),
-                SeekOp::LE { eq_only: false } => cmp.is_le(),
-                SeekOp::LT => cmp.is_lt(),
-            };
-            Ok((cmp, found))
-        }
+    /// The payload of an index cell that [IndexCells::payload_without_overflow] does not give.
+    /// `None` means that the cell has overflow pages: its payload is in the record of the cursor.
+    #[cold]
+    #[inline(never)]
+    fn read_index_cell_payload(
+        &mut self,
+        page_level: usize,
+        cell_idx: usize,
+    ) -> IOResultOr<Option<&'static [u8]>> {
+        let (payload, payload_size, first_overflow_page) = self
+            .stack
+            .get_page_contents_at_level(page_level)
+            .unwrap()
+            .cell_read_payload_ptr(cell_idx, self.payload_limits)?;
+        let Some(next_page) = first_overflow_page else {
+            return Ok(IOResult::Done(Some(payload)));
+        };
+        return_if_io!(self.process_overflow_read(payload, next_page, payload_size));
+        Ok(IOResult::Done(None))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -3263,6 +2828,103 @@ impl BTreeCursor {
         }
     }
 
+    /// Does an insert in one step if it needs no I/O and no balance: it overwrites the cell with the
+    /// same rowid, or it puts a new cell into a leaf page that has room for it. An entry that the
+    /// index holds already needs no write. A cell with overflow pages is not possible. If one step is
+    /// not sufficient, it returns false, and the B-tree has no changes.
+    #[spec(
+        requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
+        ensures: |out| !matches!(out, Ok(true)) || self.index_insert_landed(bkey),
+    )]
+    #[inline(never)]
+    fn insert_in_one_step(&mut self, bkey: &BTreeKey) -> Result<bool> {
+        if !matches!(self.state, CursorState::None) || self.needs_restore() {
+            return Ok(false);
+        }
+        let page = self.stack.top_ref();
+        let contents = page.get_contents();
+        let mut header = contents.btree_free_space_fields();
+        // The cursor of an empty table can be before the first cell.
+        let cell_idx = self.stack.current_cell_index().max(0) as usize;
+        let is_last = cell_idx >= header.cell_count;
+        let limits = &self.payload_limits;
+        let (rowid, payload, max_local) = match bkey {
+            BTreeKey::TableRowId((rowid, Some(record))) => {
+                (Some(*rowid), record.get_payload(), limits.max_local_table)
+            }
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
+                (None, record.get_payload(), limits.max_local_index)
+            }
+            BTreeKey::TableRowId((_, None)) => return Ok(false),
+        };
+        if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
+            || !contents.overflow_cells.is_empty()
+            || payload.len() > max_local
+        {
+            return Ok(false);
+        }
+        let mut cell_size = varint_len(payload.len() as u64) + payload.len();
+        self.pager.add_dirty(page)?;
+        if let Some(rowid) = rowid {
+            cell_size += varint_len(rowid as u64);
+            if !is_last {
+                let old_cell = contents.cell_table_leaf_read_header(cell_idx)?;
+                if old_cell.rowid == rowid {
+                    if old_cell.payload_size == payload.len() as u64 {
+                        Self::overwrite_content(page, old_cell.payload_start, payload)?;
+                        return Ok(true);
+                    }
+                    if !self.drop_cell_to_replace(contents, cell_idx, cell_size)? {
+                        return Ok(false);
+                    }
+                    header = contents.btree_free_space_fields();
+                }
+            }
+        } else if !is_last && matches!(bkey, BTreeKey::IndexKey(_)) {
+            // The index often holds the same entry already, for example in a UNION.
+            let cells = contents.index_cells(limits)?;
+            return Ok(cells.payload_without_overflow(cell_idx) == Some(payload));
+        }
+
+        let usable_space = self.usable_space();
+        let Some(cell) = add_cell(contents, header, cell_idx, cell_size, usable_space)? else {
+            return Ok(false);
+        };
+        let mut payload_start = write_varint(cell, payload.len() as u64);
+        if let Some(rowid) = rowid {
+            payload_start += write_varint(&mut cell[payload_start..], rowid as u64);
+        }
+        cell[payload_start..].copy_from_slice(payload);
+        debug_validate_cells!(contents, usable_space);
+        self.stack.set_cell_index(cell_idx as i32);
+        Ok(true)
+    }
+
+    /// Drops the cell at `cell_idx`, which a cell of `new_size` bytes replaces, if the page needs
+    /// no balance with the new cell and the old cell has no overflow pages. Otherwise, it changes
+    /// nothing and returns false.
+    fn drop_cell_to_replace(
+        &self,
+        contents: &mut PageContent,
+        cell_idx: usize,
+        new_size: usize,
+    ) -> Result<bool> {
+        let usable_space = self.usable_space();
+        let (cell_start, cell_len, first_overflow_page) =
+            contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+        let free_space = compute_free_space(contents, usable_space)? + cell_len;
+        let new_size = new_size.max(MINIMUM_CELL_SIZE);
+        if first_overflow_page.is_some() || new_size > free_space {
+            return Ok(false);
+        }
+        // A leaf that is the root has no siblings, so it can be almost empty.
+        if is_too_empty(free_space - new_size, usable_space) && self.stack.has_parent() {
+            return Ok(false);
+        }
+        drop_cell_in_region(contents, cell_idx, (cell_start, cell_len), usable_space)?;
+        Ok(true)
+    }
+
     /// Insert a record into the btree.
     /// If the insert operation overflows the page, it will be split and the btree will be balanced.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -3303,7 +2965,9 @@ impl BTreeCursor {
 
                     // if the cell index is less than the total cells, check: if its an existing
                     // rowid, we are going to update / overwrite the cell
-                    if cell_idx < page.get_contents().cell_count() {
+                    if cell_idx < page.get_contents().cell_count()
+                        && !matches!(bkey, BTreeKey::NewIndexKey(_))
+                    {
                         let cell = page.get_contents().cell_get(cell_idx, usable_space)?;
                         match cell {
                             BTreeCell::TableLeafCell(tbl_leaf) => {
@@ -3454,7 +3118,7 @@ impl BTreeCursor {
                     let overflows = !page.get_contents().overflow_cells.is_empty();
                     let underflows = !overflows && {
                         let free_space = compute_free_space(page.get_contents(), usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        is_too_empty(free_space, usable_space)
                     };
                     let CursorState::Write(write_state) = &mut self.state else {
                         panic!("expected write state");
@@ -3513,16 +3177,20 @@ impl BTreeCursor {
     }
 
     /// Returns true when an index key can go into the slot of the cursor: the cell before the
-    /// slot is less than the key and the cell at the slot is not less than the key. The insert
-    /// code puts the new cell at the slot and does not seek, so the slot must be correct.
+    /// slot is less than the key and the cell at the slot is not less than the key. It is greater
+    /// than a key that is not in the index. The insert code puts the new cell at the slot and does
+    /// not seek, so the slot must be correct.
     /// A cell with overflow pages is not compared. Only the specs use this function.
     #[cfg(anodized_panic)]
     fn index_insert_slot_fits(&self, bkey: &BTreeKey) -> bool {
-        let (BTreeKey::IndexKey(record), Some((page, key_info, cell_idx))) =
-            (bkey, self.spec_top_index_page())
+        let (
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record),
+            Some((page, key_info, cell_idx)),
+        ) = (bkey, self.spec_top_index_page())
         else {
             return true;
         };
+        let is_new = matches!(bkey, BTreeKey::NewIndexKey(_));
         let usable_space = self.usable_space();
         let key = record.get_payload();
         let slot = cell_idx.max(0) as usize;
@@ -3533,7 +3201,11 @@ impl BTreeCursor {
         slot <= page.cell_count()
             && (slot == 0 || cmp_at(slot - 1).is_none_or(|ord| ord == Ordering::Greater))
             && (slot == page.cell_count()
-                || cmp_at(slot).is_none_or(|ord| ord != Ordering::Greater))
+                || cmp_at(slot).is_none_or(|ord| match ord {
+                    Ordering::Less => true,
+                    Ordering::Equal => !is_new,
+                    Ordering::Greater => false,
+                }))
     }
 
     /// Returns true when, after an index insert, the cursor points at a cell equal to the key
@@ -3545,7 +3217,7 @@ impl BTreeCursor {
     /// before it deletes the old row with the same key columns.
     #[cfg(anodized_panic)]
     fn index_insert_landed(&self, bkey: &BTreeKey) -> bool {
-        let BTreeKey::IndexKey(record) = bkey else {
+        let (BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record)) = bkey else {
             return true;
         };
         let Some((page, key_info, cell_idx)) = self.spec_top_index_page() else {
@@ -3627,7 +3299,8 @@ impl BTreeCursor {
                         let page = current_page.get_contents();
                         let free_space = compute_free_space(page, usable_space)?;
                         let this_level_is_already_balanced = page.overflow_cells.is_empty()
-                            && (!self.stack.has_parent() || free_space * 3 <= usable_space * 2);
+                            && (!self.stack.has_parent()
+                                || !is_too_empty(free_space, usable_space));
                         if this_level_is_already_balanced {
                             if self.stack.current() > next_balance_depth {
                                 while self.stack.current() > next_balance_depth {
@@ -4113,6 +3786,21 @@ impl BTreeCursor {
                     let parent_min_local =
                         payload_overflow_threshold_min(parent_page_type, usable_space);
 
+                    // The new cell is the last cell of the rightmost page of an index. Then more cells
+                    // will probably follow at the same place, as in CREATE INDEX or an insert of
+                    // increasing keys. An append to a table usually uses balance_quick.
+                    let appends_cell = matches!(parent_page_type, PageType::IndexInterior) && {
+                        let last_sibling = balance_info.sibling_count - 1;
+                        let last_page = balance_info.pages_to_balance[last_sibling]
+                            .as_ref()
+                            .unwrap()
+                            .get_contents();
+                        balance_info.first_divider_cell + last_sibling
+                            == parent_contents.cell_count()
+                            && matches!(last_page.overflow_cells.as_slice(), [cell]
+                                if cell.index == last_page.cell_count())
+                    };
+
                     // 1. Collect cell data from divider cells, and count the total number of cells to be distributed.
                     // The count includes: all cells and overflow cells from the sibling pages, and divider cells from the parent page,
                     // excluding the rightmost divider, which will not be dropped from the parent; instead it will be updated at the end.
@@ -4244,30 +3932,12 @@ impl BTreeCursor {
                     {
                         let old_page = old_page.as_ref().unwrap();
                         let old_page_contents = old_page.get_contents();
-                        let page_type = old_page_contents.page_type()?;
-                        let max_local = payload_overflow_threshold_max(page_type, usable_space);
-                        let min_local = payload_overflow_threshold_min(page_type, usable_space);
-                        let cell_count = old_page_contents.cell_count();
-                        let cell_pointer_array_offset =
-                            old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
-                        for cell_idx in 0..cell_count {
-                            let cell_pointer = old_page_contents.read_u16_no_offset(
-                                cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
-                            );
-                            let (cell_start, cell_len, _) = old_page_contents
-                                .cell_get_raw_region_at(
-                                    cell_pointer as usize,
-                                    usable_space,
-                                    max_local,
-                                    min_local,
-                                    page_type,
-                                )?;
-                            let buf = old_page_contents.as_ptr();
-                            let cell_buf = &mut buf[cell_start..cell_start + cell_len];
-                            // TODO(pere): make this reference and not copy
-                            cell_array.cell_payloads.push(to_static_buf(cell_buf));
-                        }
+                        collect_cells(
+                            old_page_contents,
+                            usable_space,
+                            &mut cell_array.cell_payloads,
+                        )?;
                         // Insert overflow cells into correct place
                         let offset = total_cells_inserted;
                         for overflow_cell in old_page_contents.overflow_cells.iter_mut() {
@@ -4589,7 +4259,10 @@ impl BTreeCursor {
                             let would_not_improve_balance =
                                 size_right_page + cell_right_size + (CELL_PTR_SIZE_BYTES as i64)
                                     > size_left_page - (cell_left_size + pointer_size);
-                            if size_right_page != 0 && would_not_improve_balance {
+                            // For appended cells, the pages on the left stay full, as with
+                            // BTREE_BULKLOAD in SQLite. If the siblings shared their free space,
+                            // the next few cells would need the next balance.
+                            if size_right_page != 0 && (appends_cell || would_not_improve_balance) {
                                 break;
                             }
 
@@ -5002,19 +4675,21 @@ impl BTreeCursor {
                                 )
                             };
                             let page = pages_to_balance_new[page_idx].as_ref().unwrap();
-                            tracing::debug!("pre_edit_page(page={})", page.get().id());
                             let page_contents = page.get_contents();
-                            edit_page(
-                                page_contents,
-                                start_old_cells,
-                                start_new_cells,
-                                number_new_cells,
-                                cell_array,
-                                usable_space,
-                            )?;
+                            let keeps_its_cells = start_new_cells == start_old_cells
+                                && number_new_cells == page_contents.cell_count()
+                                && page_contents.overflow_cells.is_empty();
+                            if !keeps_its_cells {
+                                rebuild_page(
+                                    page_contents,
+                                    &cell_array.cell_payloads
+                                        [start_new_cells..start_new_cells + number_new_cells],
+                                    usable_space,
+                                )?;
+                            }
                             debug_validate_cells!(page_contents, usable_space);
                             tracing::trace!(
-                                "edit_page page={} cells={}",
+                                "rebuild_page page={} cells={}",
                                 page.get().id(),
                                 page_contents.cell_count()
                             );
@@ -7203,7 +6878,7 @@ impl CursorTrait for BTreeCursor {
                 };
                 Ok(IOResult::Done(Some(cell.rowid)))
             } else {
-                index_rowid(self)
+                rowid_of_index_entry(self)
             }
         } else {
             Ok(IOResult::Done(None))
@@ -7216,19 +6891,18 @@ impl CursorTrait for BTreeCursor {
         }
 
         #[inline(never)]
-        fn index_rowid(cursor: &mut BTreeCursor) -> IOResultOr<Option<i64>> {
+        fn rowid_of_index_entry(cursor: &mut BTreeCursor) -> IOResultOr<Option<i64>> {
             if !cursor.has_rowid() {
                 return Ok(IOResult::Done(None));
             }
             let Some(payload) = return_if_io!(cursor.record_payload()) else {
                 return Ok(IOResult::Done(None));
             };
-            let rowid = match crate::types::ValueIterator::new(payload)?.last() {
-                Some(Ok(ValueRef::Numeric(Numeric::Integer(rowid)))) => rowid,
-                _ => unreachable!(
+            let rowid = index_rowid(payload).unwrap_or_else(|| {
+                unreachable!(
                     "index where has_rowid() is true should have an integer rowid as the last value"
-                ),
-            };
+                )
+            });
             Ok(IOResult::Done(Some(rowid)))
         }
     }
@@ -7326,7 +7000,13 @@ impl CursorTrait for BTreeCursor {
         self.reset_blob_cache();
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
-        return_if_io!(self.insert_into_page(key));
+        if !self.insert_in_one_step(key)? {
+            return_if_io!(self.insert_into_page(key));
+        }
+        // The write read the old cell, which noted its payload position, and the
+        // new cell can be at another place on the page. SQLite sets
+        // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
+        self.invalidate_record();
         self.invalidate_count_cache();
         if key.maybe_rowid().is_some() {
             self.set_has_record(true);
@@ -7338,15 +7018,14 @@ impl CursorTrait for BTreeCursor {
     /// Delete state machine flow:
     /// 1. Start -> check if the rowid to be delete is present in the page or not. If not we early return
     /// 2. DeterminePostBalancingSeekKey -> determine the key to seek to after balancing.
-    /// 3. LoadPage -> load the page.
-    /// 4. FindCell -> find the cell to be deleted in the page.
-    /// 5. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
+    /// 3. FindCell -> find the cell to be deleted in the page.
+    /// 4. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
     /// if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
-    /// 6. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
-    /// 7. Balancing -> perform balancing
-    /// 8. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.
-    /// 9. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
-    /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
+    /// 5. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
+    /// 6. Balancing -> perform balancing
+    /// 7. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.
+    /// 8. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
+    /// 9. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
         self.noted_payload = NotedPayload::NONE;
         self.reset_blob_cache();
@@ -7385,14 +7064,25 @@ impl CursorTrait for BTreeCursor {
                         return Ok(IOResult::Done(()));
                     }
 
+                    if self.delete_from_leaf_without_balance()? {
+                        self.stack.retreat();
+                        self.state = CursorState::None;
+                        return Ok(IOResult::Done(()));
+                    }
                     self.state = CursorState::Delete(DeleteState::DeterminePostBalancingSeekKey);
                 }
 
                 DeleteState::DeterminePostBalancingSeekKey => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
-                        self.state = CursorState::Delete(DeleteState::LoadPage {
+                    let may_need_balancing = delete_may_need_balancing(
+                        page.get_contents(),
+                        cell_idx,
+                        usable_space,
+                        !self.stack.has_parent(),
+                    )?;
+                    if !may_need_balancing {
+                        self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
                         continue;
@@ -7418,16 +7108,8 @@ impl CursorTrait for BTreeCursor {
                         }
                     };
 
-                    self.state = CursorState::Delete(DeleteState::LoadPage {
-                        post_balancing_seek_key: Some(target_key),
-                    });
-                }
-
-                DeleteState::LoadPage {
-                    post_balancing_seek_key,
-                } => {
                     self.state = CursorState::Delete(DeleteState::FindCell {
-                        post_balancing_seek_key: post_balancing_seek_key.take(),
+                        post_balancing_seek_key: Some(target_key),
                     });
                 }
 
@@ -7461,15 +7143,18 @@ impl CursorTrait for BTreeCursor {
 
                     self.state = CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
-                        cell,
+                        first_overflow_page: cell.first_overflow_page(),
                         original_child_pointer,
                         post_balancing_seek_key: post_balancing_seek_key.take(),
                     });
                 }
 
-                DeleteState::ClearOverflowPages { cell, .. } => {
-                    let cell = cell.clone();
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
+                DeleteState::ClearOverflowPages {
+                    first_overflow_page,
+                    ..
+                } => {
+                    let first_overflow_page = *first_overflow_page;
+                    return_if_io!(self.clear_overflow_pages(first_overflow_page));
 
                     let CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
@@ -7494,6 +7179,16 @@ impl CursorTrait for BTreeCursor {
                         });
                     } else {
                         drop_cell(contents, cell_idx, usable_space)?;
+
+                        // Without a key, delete_may_need_balancing found that the page needs no
+                        // balancing: it computes the exact free space of a leaf after the
+                        // delete. So the delete is done, except that we need to retreat, so that
+                        // the next call to BTreeCursor::next() lands at the next record.
+                        if post_balancing_seek_key.is_none() {
+                            self.stack.retreat();
+                            self.state = CursorState::None;
+                            return Ok(IOResult::Done(()));
+                        }
 
                         self.state = CursorState::Delete(DeleteState::CheckNeedsBalancing {
                             btree_depth: self.stack.current(),
@@ -7629,7 +7324,7 @@ impl CursorTrait for BTreeCursor {
                     let leaf_underflows = {
                         let leaf_contents = page.get_contents();
                         let free_space = compute_free_space(leaf_contents, usable_space)?;
-                        free_space * 3 > usable_space * 2
+                        is_too_empty(free_space, usable_space)
                     };
 
                     let interior_overflows_or_underflows = {
@@ -7646,7 +7341,7 @@ impl CursorTrait for BTreeCursor {
                             true
                         } else {
                             let free_space = compute_free_space(interior_contents, usable_space)?;
-                            free_space * 3 > usable_space * 2
+                            is_too_empty(free_space, usable_space)
                         }
                     };
 
@@ -8208,41 +7903,12 @@ impl CursorTrait for BTreeCursor {
         if self.valid_state == CursorValidState::Invalid {
             return Ok(IOResult::Done(()));
         }
-        loop {
-            match self.seek_end_state {
-                SeekEndState::Start => {
-                    self.clear_saved_seek();
-                    let c = return_if_io!(self.move_to_root_nonblock());
-                    self.seek_end_state = SeekEndState::ProcessPage;
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                SeekEndState::ProcessPage => {
-                    let mem_page = self.stack.top_ref();
-                    let contents = mem_page.get_contents();
-                    if contents.is_leaf() {
-                        // set cursor just past the last cell to append
-                        self.stack.set_cell_index(contents.cell_count() as i32);
-                        self.seek_end_state = SeekEndState::Start;
-                        return Ok(IOResult::Done(()));
-                    }
-
-                    match contents.rightmost_pointer()? {
-                        Some(right_most_pointer) => {
-                            let (child, c) =
-                                return_if_io!(self.read_page(right_most_pointer as i64));
-                            self.stack.set_cell_index(contents.cell_count() as i32 + 1); // invalid on interior
-                            self.stack.push(child)?;
-                            if let Some(c) = c {
-                                io_yield_one!(c);
-                            }
-                        }
-                        None => unreachable!("interior page must have rightmost pointer"),
-                    }
-                }
-            }
-        }
+        self.clear_saved_seek();
+        return_if_io!(self.move_to_rightmost());
+        // set cursor just past the last cell to append
+        let cell_count = self.stack.top_ref().get_contents().cell_count();
+        self.stack.set_cell_index(cell_count as i32);
+        Ok(IOResult::Done(()))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -8276,6 +7942,32 @@ impl CursorTrait for BTreeCursor {
 }
 
 impl BTreeCursor {
+    /// Deletes the cell under the cursor if this is possible in one step: the cell is in a leaf
+    /// page and has no overflow pages, and the page needs no balance after the delete. Otherwise,
+    /// it changes nothing and returns false.
+    fn delete_from_leaf_without_balance(&self) -> Result<bool> {
+        let contents = self.stack.top_ref().get_contents();
+        let cell_idx = self.stack.current_cell_index() as usize;
+        if !contents.is_leaf()
+            || !contents.overflow_cells.is_empty()
+            || cell_idx >= contents.cell_count()
+        {
+            return Ok(false);
+        }
+        let usable_space = self.usable_space();
+        let (cell_start, cell_len, first_overflow_page) =
+            contents.cell_get_raw_region_and_overflow(cell_idx, usable_space)?;
+        if first_overflow_page.is_some() {
+            return Ok(false);
+        }
+        let is_root = !self.stack.has_parent();
+        if leaf_delete_needs_balancing(contents, cell_len, usable_space, is_root)? {
+            return Ok(false);
+        }
+        drop_cell_in_region(contents, cell_idx, (cell_start, cell_len), usable_space)?;
+        Ok(true)
+    }
+
     /// Index btree: yields IO for overflow chains. Allocates to the actual
     /// payload size so wide-key indexes don't keep a page-sized buffer per
     /// saved cursor.
@@ -9814,385 +9506,165 @@ fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
     unsafe { std::mem::transmute::<&mut [u8], &'static mut [u8]>(buf) }
 }
 
+/// Adds the cells of `page` to `cells`, without the overflow cells of the page.
+///
+/// A balance collects the cells of three pages. Thus there is one loop for each page type, and
+/// this function is not inlined: the compiler keeps the values of the loop on the stack when it
+/// inlines the loop into the balance.
+#[inline(never)]
+fn collect_cells(
+    page: &PageContent,
+    usable_space: usize,
+    cells: &mut crate::alloc::Vec<&'static mut [u8]>,
+) -> Result<()> {
+    let page_type = page.page_type()?;
+    let max_local = payload_overflow_threshold_max(page_type, usable_space);
+    // The size of the payload and of the varint before it. `None` for a payload on overflow pages.
+    let payload_size = |cell: &[u8]| {
+        let (payload_size, len) = read_short_varint(cell)?;
+        (payload_size as usize <= max_local).then_some((payload_size as usize, len))
+    };
+    return match page_type {
+        PageType::IndexLeaf => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell)?;
+            Some(len + payload_size)
+        }),
+        PageType::IndexInterior => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+            Some(LEFT_CHILD_PTR_SIZE_BYTES + len + payload_size)
+        }),
+        PageType::TableLeaf => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell)?;
+            let rowid_len = read_varint_len(cell.get(len..)?).ok()?;
+            Some(len + rowid_len + payload_size)
+        }),
+        PageType::TableInterior => collect(page, usable_space, cells, |cell| {
+            let rowid_len = read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?;
+            Some(LEFT_CHILD_PTR_SIZE_BYTES + rowid_len)
+        }),
+    };
+
+    /// `size_of_cell` gives the size of the cell at the start of a slice. `None` means that the
+    /// cell has overflow pages or is corrupt.
+    #[inline(always)]
+    fn collect(
+        page: &PageContent,
+        usable_space: usize,
+        cells: &mut crate::alloc::Vec<&'static mut [u8]>,
+        size_of_cell: impl Fn(&[u8]) -> Option<usize>,
+    ) -> Result<()> {
+        let (cell_pointers_start, cell_pointers_len) = page.cell_pointer_array_offset_and_size();
+        let cell_pointers = page.as_ptr()[cell_pointers_start..][..cell_pointers_len]
+            .chunks_exact(CELL_PTR_SIZE_BYTES);
+        let buf = page.as_ptr();
+        // The loop writes to elements that exist, because a push has a check of the capacity.
+        let first_cell = cells.len();
+        cells.resize_with(first_cell + cell_pointers.len(), Default::default);
+        for (cell_idx, (cell, cell_pointer)) in cells[first_cell..]
+            .iter_mut()
+            .zip(cell_pointers)
+            .enumerate()
+        {
+            let start = u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize;
+            let size = buf.get(start..).and_then(|cell| {
+                let size = size_of_cell(cell)?.max(MINIMUM_CELL_SIZE);
+                (size <= cell.len()).then_some(size)
+            });
+            let size = match size {
+                Some(size) => size,
+                None => size_of_unusual_cell(page, cell_idx, usable_space)?,
+            };
+            *cell = to_static_buf(&mut buf[start..start + size]);
+        }
+        Ok(())
+    }
+
+    /// The size of a cell with overflow pages, or the error of a corrupt cell.
+    #[cold]
+    #[inline(never)]
+    fn size_of_unusual_cell(
+        page: &PageContent,
+        cell_idx: usize,
+        usable_space: usize,
+    ) -> Result<usize> {
+        let (_, size) = page.cell_get_raw_region(cell_idx, usable_space)?;
+        Ok(size)
+    }
+}
+
+/// Makes `cells` the only cells of `page`. As rebuildPage in SQLite, it writes them in their order,
+/// from the end of the page to its start, so that the page has no freeblocks and no fragmented
+/// bytes.
 #[spec(
     // Only balance_non_root calls this function, and page 1 is always a root page.
     requires: page.offset() == 0,
-    captures: [
-        cell_array_copies(cell_array, start_new_cells, number_new_cells) as expected,
-        page_layout_consistent(page, usable_space, None) as ok0,
-    ],
+    captures: cells.iter().map(|cell| cell.to_vec()).collect::<Vec<_>>() as expected,
     ensures: [
-        |out| out.is_err() || page.cell_count() == number_new_cells,
+        |out| out.is_err() || page.cell_count() == expected.len(),
         |out| out.is_err() || page_cells_match(page, 0, &expected, usable_space),
-        |out| !ok0 || out.is_err() || page_layout_consistent(page, usable_space, None),
+        |out| out.is_err() || page_layout_consistent(page, usable_space, None),
     ],
 )]
-fn edit_page(
+#[inline(never)]
+fn rebuild_page(
     page: &mut PageContent,
-    start_old_cells: usize,
-    start_new_cells: usize,
-    number_new_cells: usize,
-    cell_array: &CellArray,
+    cells: &[&'static mut [u8]],
     usable_space: usize,
 ) -> Result<()> {
-    tracing::debug!(
-        "edit_page start_old_cells={} start_new_cells={} number_new_cells={} cell_array={}",
-        start_old_cells,
-        start_new_cells,
-        number_new_cells,
-        cell_array.cell_payloads.len()
-    );
-    let end_old_cells = start_old_cells + page.cell_count() + page.overflow_cells.len();
-    let end_new_cells = start_new_cells + number_new_cells;
-    let mut count_cells = page.cell_count();
-    if start_old_cells < start_new_cells {
-        debug_validate_cells!(page, usable_space);
-        let number_to_shift = page_free_array(
-            page,
-            start_old_cells,
-            start_new_cells - start_old_cells,
-            cell_array,
-            usable_space,
-        )?;
-        // shift pointers left
-        shift_cells_left(page, count_cells, number_to_shift);
-        count_cells -= number_to_shift;
-        debug_validate_cells!(page, usable_space);
-    }
-    if end_new_cells < end_old_cells {
-        debug_validate_cells!(page, usable_space);
-        let number_tail_removed = page_free_array(
-            page,
-            end_new_cells,
-            end_old_cells - end_new_cells,
-            cell_array,
-            usable_space,
-        )?;
-        turso_assert_greater_than_or_equal!(count_cells, number_tail_removed);
-        count_cells -= number_tail_removed;
-        debug_validate_cells!(page, usable_space);
-    }
-    // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
-    let mut defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
-    // TODO: add to start
-    if start_new_cells < start_old_cells {
-        let count = number_new_cells.min(start_old_cells - start_new_cells);
-        page_insert_array(
-            &mut defragmented_page,
-            start_new_cells,
-            count,
-            cell_array,
-            0,
-            usable_space,
-        )?;
-        count_cells += count;
-    }
-    // TODO: overflow cells
-    debug_validate_cells!(defragmented_page.0, usable_space);
-    for i in 0..defragmented_page.0.overflow_cells.len() {
-        let overflow_cell = &defragmented_page.0.overflow_cells[i];
-        // cell index in context of new list of cells that should be in the page
-        if start_old_cells + overflow_cell.index >= start_new_cells {
-            let cell_idx = start_old_cells + overflow_cell.index - start_new_cells;
-            if cell_idx < number_new_cells {
-                count_cells += 1;
-                page_insert_array(
-                    &mut defragmented_page,
-                    start_new_cells + cell_idx,
-                    1,
-                    cell_array,
-                    cell_idx,
-                    usable_space,
-                )?;
-            }
+    let cell_pointers_start = page.cell_pointer_array_offset();
+    let cell_pointers_end = cell_pointers_start + cells.len() * CELL_PTR_SIZE_BYTES;
+    let buf = &mut page.as_ptr()[..usable_space];
+    let buf_start = buf.as_ptr() as usize;
+    // Some of the cells are in this page, which the loops write to, so they are read from a copy.
+    let old_page = SmallVec::<[u8; PageSize::DEFAULT as usize]>::from_slice(buf);
+
+    // The cell pointers have a loop of their own, because a loop for the pointers and the cells
+    // has more values than the CPU has registers.
+    let mut content_area = usable_space;
+    if let Some(cell_pointers) = buf.get_mut(cell_pointers_start..cell_pointers_end) {
+        let cell_pointers = cell_pointers.chunks_exact_mut(CELL_PTR_SIZE_BYTES);
+        for (cell, cell_pointer) in cells.iter().zip(cell_pointers) {
+            content_area = content_area.saturating_sub(cell.len().max(MINIMUM_CELL_SIZE));
+            cell_pointer.copy_from_slice(&(content_area as u16).to_be_bytes());
         }
     }
-    debug_validate_cells!(defragmented_page.0, usable_space);
-    // TODO: append cells to end
-    page_insert_array(
-        &mut defragmented_page,
-        start_new_cells + count_cells,
-        number_new_cells - count_cells,
-        cell_array,
-        count_cells,
-        usable_space,
-    )?;
-    debug_validate_cells!(defragmented_page.0, usable_space);
-    // TODO: noverflow
-    page.write_cell_count(number_new_cells as u16);
-    Ok(())
-}
+    if unlikely(content_area < cell_pointers_end) {
+        return_corrupt!("rebuild_page: the cells do not fit in the page");
+    }
 
-/// Shifts the cell pointers in the B-tree page to the left by a specified number of positions.
-///
-/// # Parameters
-/// - `page`: A mutable reference to the `PageContent` representing the B-tree page.
-/// - `count_cells`: The total number of cells currently in the page.
-/// - `number_to_shift`: The number of cell pointers to shift to the left.
-///
-/// # Behavior
-/// This function modifies the cell pointer array within the page by copying memory regions.
-/// It shifts the pointers starting from `number_to_shift` to the beginning of the array,
-/// effectively removing the first `number_to_shift` pointers.
-fn shift_cells_left(page: &mut PageContent, count_cells: usize, number_to_shift: usize) {
-    let buf = page.as_ptr();
-    let (start, _) = page.cell_pointer_array_offset_and_size();
-    buf.copy_within(
-        start + (number_to_shift * 2)..start + (count_cells * 2),
-        start,
-    );
-}
-
-// The cell offsets below are relative to page.offset(), and free_cell_range expects offsets
-// from the start of the page. They are the same only when page.offset() is 0.
-#[spec(requires: page.offset() == 0)]
-fn page_free_array(
-    page: &mut PageContent,
-    first: usize,
-    count: usize,
-    cell_array: &CellArray,
-    usable_space: usize,
-) -> Result<usize> {
-    tracing::debug!("page_free_array {}..{}", first, first + count);
-    let buf = &mut page.as_ptr()[page.offset()..usable_space];
-    let buf_range = buf.as_ptr_range();
-    let mut number_of_cells_removed = 0;
-    let mut number_of_cells_buffered = 0;
-    let mut buffered_cells_offsets: [usize; 10] = [0; 10];
-    let mut buffered_cells_ends: [usize; 10] = [0; 10];
-    for i in first..first + count {
-        let cell = &cell_array.cell_payloads[i];
-        let cell_pointer = cell.as_ptr_range();
-        // check if not overflow cell
-        if cell_pointer.start >= buf_range.start && cell_pointer.start < buf_range.end {
-            turso_assert!(
-                cell_pointer.end >= buf_range.start && cell_pointer.end <= buf_range.end,
-                "whole cell should be inside the page"
-            );
-            // TODO: remove pointer too
-            let offset = cell_pointer.start as usize - buf_range.start as usize;
-            let len = cell_pointer.end as usize - cell_pointer.start as usize;
-            turso_assert_greater_than!(len, 0, "cell size should be greater than 0");
-            let end = offset + len;
-
-            /* Try to merge the current cell with a contiguous buffered cell to reduce the number of
-             * `free_cell_range()` operations. Break on the first merge to avoid consuming too much time,
-             * `free_cell_range()` will try to merge contiguous cells anyway. */
-            let mut j = 0;
-            while j < number_of_cells_buffered {
-                // If the buffered cell is immediately after the current cell
-                if buffered_cells_offsets[j] == end {
-                    // Merge them by updating the buffered cell's offset to the current cell's offset
-                    buffered_cells_offsets[j] = offset;
-                    break;
-                // If the buffered cell is immediately before the current cell
-                } else if buffered_cells_ends[j] == offset {
-                    // Merge them by updating the buffered cell's end offset to the current cell's end offset
-                    buffered_cells_ends[j] = end;
-                    break;
-                }
-                j += 1;
-            }
-            // If no cells were merged
-            if j >= number_of_cells_buffered {
-                // If the buffered cells array is full, flush the buffered cells using `free_cell_range()` to empty the array
-                if number_of_cells_buffered >= buffered_cells_offsets.len() {
-                    for j in 0..number_of_cells_buffered {
-                        free_cell_range(
-                            page,
-                            buffered_cells_offsets[j],
-                            buffered_cells_ends[j] - buffered_cells_offsets[j],
-                            usable_space,
-                        )?;
-                    }
-                    number_of_cells_buffered = 0; // Reset array counter
-                }
-                // Buffer the current cell
-                buffered_cells_offsets[number_of_cells_buffered] = offset;
-                buffered_cells_ends[number_of_cells_buffered] = end;
-                number_of_cells_buffered += 1;
-            }
-            number_of_cells_removed += 1;
+    // Cells that are adjacent in the old page stay adjacent, so one copy moves all of them. This is
+    // their range in the old page. Their new place starts at `cell_start`.
+    let mut moved_cells = 0..0;
+    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, cell_start: usize| {
+        if moved_cells.start != cell_start {
+            buf[cell_start..cell_start + moved_cells.len()].copy_from_slice(&old_page[moved_cells]);
+        }
+    };
+    let mut cell_start = usable_space;
+    for cell in cells {
+        let cell_size = cell.len().max(MINIMUM_CELL_SIZE);
+        let old_offset = (cell.as_ptr() as usize).wrapping_sub(buf_start);
+        let is_in_page = old_offset < usable_space;
+        if is_in_page && old_offset + cell_size == moved_cells.start {
+            moved_cells.start = old_offset;
+            cell_start -= cell_size;
+            continue;
+        }
+        move_cells(buf, moved_cells, cell_start);
+        cell_start -= cell_size;
+        if is_in_page {
+            moved_cells = old_offset..old_offset + cell_size;
+        } else {
+            moved_cells = 0..0;
+            buf[cell_start..cell_start + cell.len()].copy_from_slice(cell);
         }
     }
-    for j in 0..number_of_cells_buffered {
-        free_cell_range(
-            page,
-            buffered_cells_offsets[j],
-            buffered_cells_ends[j] - buffered_cells_offsets[j],
-            usable_space,
-        )?;
-    }
-    page.write_cell_count(page.cell_count() as u16 - number_of_cells_removed as u16);
-    Ok(number_of_cells_removed)
-}
+    move_cells(buf, moved_cells, cell_start);
 
-/// A proof type that guarantees a page has been defragmented.
-///
-/// This type can only be constructed by calling [`defragment_page_for_insert`],
-/// which ensures the page has been defragmented before any insert operations.
-/// Functions like [`page_insert_array`] require this type to enforce at compile-time
-/// that defragmentation has occurred.
-struct DefragmentedPage<'a>(&'a mut PageContent);
-
-impl std::ops::Deref for DefragmentedPage<'_> {
-    type Target = PageContent;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl std::ops::DerefMut for DefragmentedPage<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0
-    }
-}
-
-/// Insert multiple cells into a page in a single batch operation.
-///
-/// This is an optimized version that avoids O(N²) complexity by:
-/// 1. Computing total space needed upfront
-/// 2. Allocating all space at once
-/// 3. Copying all cell payloads sequentially
-/// 4. Shifting existing cell pointers once
-/// 5. Writing all new cell pointers in one pass
-/// 6. Updating cell count once
-#[spec(
-    captures: [
-        page.cell_count() as count0,
-        cell_array_copies(cell_array, first, count) as expected,
-        page_layout_consistent(page, _usable_space, None) as ok0,
-    ],
-    ensures: [
-        |out| out.is_err() || page.cell_count() == count0 + count,
-        |out| out.is_err() || page_cells_match(page, start_insert, &expected, _usable_space),
-        |out| !ok0 || out.is_err() || page_layout_consistent(page, _usable_space, None),
-    ],
-)]
-fn page_insert_array(
-    page: &mut DefragmentedPage,
-    first: usize,
-    count: usize,
-    cell_array: &CellArray,
-    start_insert: usize,
-    _usable_space: usize,
-) -> Result<()> {
-    if count == 0 {
-        return Ok(());
-    }
-
-    tracing::debug!(
-        "page_insert_array(first={}, count={}, start_insert={}, cell_count={}, page_type={:?})",
-        first,
-        count,
-        start_insert,
-        page.cell_count(),
-        page.page_type().ok()
-    );
-
-    turso_assert!(first <= cell_array.cell_payloads.len(), "first OOB");
-    turso_assert!(
-        count <= cell_array.cell_payloads.len().saturating_sub(first),
-        "first+count OOB"
-    );
-    // Calculate total space needed for all cell payloads
-    // We read from cell_array at indices [first, first+count)
-    let mut total_payload_size: usize = 0;
-    for i in 0..count {
-        let payload = &cell_array.cell_payloads[first + i];
-        let cell_size = payload.len().max(MINIMUM_CELL_SIZE);
-        total_payload_size += cell_size;
-    }
-
-    // Total space needed includes cell pointers
-    let total_ptr_space = count.checked_mul(CELL_PTR_SIZE_BYTES).ok_or_else(|| {
-        mark_unlikely();
-        LimboError::Corrupt("page_insert_array: ptr space overflow".into())
-    })?;
-
-    // After defragmentation, all free space is in the unallocated region
-    // between the cell pointer array and the cell content area.
-    let current_cell_count = page.cell_count();
-    let mut cell_content_area = page.cell_content_area() as usize;
-    let unallocated_start = page.unallocated_region_start();
-    turso_assert!(
-        start_insert <= current_cell_count,
-        "start_insert beyond cell_count"
-    );
-    turso_assert!(
-        // we cast to u16 later so assert no overflow
-        current_cell_count + count <= u16::MAX as usize,
-        "cell_count overflow"
-    );
-    // Verify we have enough space
-    // The new cell pointers will extend the cell pointer array by `total_ptr_space`
-    // The new cell content will reduce cell_content_area by `total_payload_size`
-    let new_unallocated_start =
-        unallocated_start
-            .checked_add(total_ptr_space)
-            .ok_or_else(|| {
-                mark_unlikely();
-                LimboError::Corrupt("page_insert_array: unalloc start overflow".into())
-            })?;
-    let new_cell_content_area = cell_content_area
-        .checked_sub(total_payload_size)
-        .ok_or_else(|| {
-            mark_unlikely();
-            LimboError::Corrupt("page_insert_array: payload underflow".to_string())
-        })?;
-
-    turso_assert!(
-        new_unallocated_start <= new_cell_content_area,
-        "page_insert_array: not enough space for pointers and payloads in unallocated region",
-        { "total_ptr_space": total_ptr_space, "total_payload_size": total_payload_size, "unallocated_start": unallocated_start, "cell_content_area": cell_content_area, "unallocated_region_size": cell_content_area - unallocated_start }
-    );
-
-    let buf = page.as_ptr();
-    let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
-
-    // Shift existing cell pointers to make room for new ones
-    // We're inserting `count` cells at position `start_insert`, so we need to shift
-    // all cell pointers from position `start_insert` onwards to the right by `count * 2` bytes
-    if start_insert < current_cell_count {
-        let cells_to_shift = current_cell_count - start_insert;
-        let shift_src_start = cell_pointer_array_start + (start_insert * CELL_PTR_SIZE_BYTES);
-        let shift_dst_start = shift_src_start + total_ptr_space;
-        let shift_size = cells_to_shift * CELL_PTR_SIZE_BYTES;
-        buf.copy_within(
-            shift_src_start..shift_src_start + shift_size,
-            shift_dst_start,
-        );
-    }
-
-    // Allocate space for all cells and write payloads + pointers
-    // We allocate space from the content area (which grows downward)
-    // Read from cell_array[first..first+count], insert at page positions [start_insert..start_insert+count]
-    for i in 0..count {
-        let payload = &cell_array.cell_payloads[first + i];
-        let cell_size = payload.len().max(MINIMUM_CELL_SIZE);
-
-        // Allocate space for this cell (grow content area downward)
-        cell_content_area = cell_content_area.checked_sub(cell_size).ok_or_else(|| {
-            mark_unlikely();
-            LimboError::Corrupt("page_insert_array: cell allocation underflow".to_string())
-        })?;
-
-        // Copy cell payload
-        buf[cell_content_area..cell_content_area + payload.len()].copy_from_slice(payload);
-
-        // Write cell pointer at position (start_insert + i)
-        let ptr_offset = cell_pointer_array_start + ((start_insert + i) * CELL_PTR_SIZE_BYTES);
-        page.write_u16_no_offset(ptr_offset, cell_content_area as u16);
-    }
-
-    // Update page header
-    page.write_cell_content_area(cell_content_area);
-    page.write_cell_count((current_cell_count + count) as u16);
-
-    debug_validate_cells!(page, _usable_space);
+    page.write_cell_count(cells.len() as u16);
+    page.write_cell_content_area(content_area);
+    page.write_first_freeblock(0);
+    page.write_fragmented_bytes_count(0);
     Ok(())
 }
 
@@ -10512,24 +9984,6 @@ fn defragment_page_full(page: &PageContent, usable_space: usize) -> Result<()> {
     defragment_page(page, usable_space, -1)
 }
 
-/// Defragment a page and return a proof that can be used with [`page_insert_array`].
-///
-/// This is the entry point for defragmentation when you need to perform insert
-/// operations afterward. The returned [`DefragmentedPage`] proves at compile-time
-/// that defragmentation has occurred.
-///
-/// For defragmentation without the type-state proof (e.g., in `allocate_cell_space`),
-/// use [`defragment_page`] directly.
-#[inline]
-fn defragment_page_for_insert(
-    page: &mut PageContent,
-    usable_space: usize,
-    max_frag_bytes: isize,
-) -> Result<DefragmentedPage<'_>> {
-    defragment_page(page, usable_space, max_frag_bytes)?;
-    Ok(DefragmentedPage(page))
-}
-
 /// Defragment a page. This means packing all the cells to the end of the page.
 #[spec(
     captures: [
@@ -10802,17 +10256,13 @@ fn _insert_into_cell(
         { "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cells.len(), "page_type": format!("{:?}", page.page_type()) }
     );
     let already_has_overflow = !page.overflow_cells.is_empty();
-    let free = compute_free_space(page, usable_space)?;
-    let enough_space = if already_has_overflow && !allow_regular_insert_despite_overflow {
-        false
+    let new_cell = if already_has_overflow && !allow_regular_insert_despite_overflow {
+        None
     } else {
-        // otherwise, we need to check if we have enough space.
-        // allocate_cell_space() never allocates less than MINIMUM_CELL_SIZE
-        // bytes, so a smaller payload must reserve that much or the cell
-        // content area slides into the cell pointer array.
-        payload.len().max(MINIMUM_CELL_SIZE) + CELL_PTR_SIZE_BYTES <= free
+        let header = page.btree_free_space_fields();
+        add_cell(page, header, cell_idx, payload.len(), usable_space)?
     };
-    if !enough_space {
+    let Some(new_cell) = new_cell else {
         #[cfg(debug_assertions)]
         {
             if let Some(overflow_cell) = page.overflow_cells.last() {
@@ -10834,45 +10284,8 @@ fn _insert_into_cell(
             page.overflow_cells.try_push(overflow_cell)
         )?;
         return Ok(());
-    }
-    turso_assert_less_than_or_equal!(
-        cell_idx,
-        page.cell_count(),
-        "cell_idx > cell_count without overflow cells"
-    );
-
-    let new_cell_data_pointer = allocate_cell_space(page, payload.len(), usable_space, free)?;
-    tracing::debug!(
-        "insert_into_cell(idx={}, pc={}, size={})",
-        cell_idx,
-        new_cell_data_pointer,
-        payload.len()
-    );
-    turso_assert_less_than_or_equal!(new_cell_data_pointer as usize + payload.len(), usable_space);
-    let buf = page.as_ptr();
-
-    // copy data
-    buf[new_cell_data_pointer as usize..new_cell_data_pointer as usize + payload.len()]
-        .copy_from_slice(payload);
-    //  memmove(pIns+2, pIns, 2*(pPage->nCell - i));
-    let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
-    let cell_pointer_cur_idx = cell_pointer_array_start + (CELL_PTR_SIZE_BYTES * cell_idx);
-
-    // move existing pointers forward by CELL_PTR_SIZE_BYTES...
-    let n_cells_forward = page.cell_count() - cell_idx;
-    let n_bytes_forward = CELL_PTR_SIZE_BYTES * n_cells_forward;
-    if n_bytes_forward > 0 {
-        buf.copy_within(
-            cell_pointer_cur_idx..cell_pointer_cur_idx + n_bytes_forward,
-            cell_pointer_cur_idx + CELL_PTR_SIZE_BYTES,
-        );
-    }
-    // ...and insert new cell pointer at the current index
-    page.write_u16_no_offset(cell_pointer_cur_idx, new_cell_data_pointer);
-
-    // update cell count
-    let new_n_cells = (page.cell_count() + 1) as u16;
-    page.write_cell_count(new_n_cells);
+    };
+    new_cell.copy_from_slice(payload);
     debug_validate_cells!(page, usable_space);
     Ok(())
 }
@@ -10886,6 +10299,51 @@ fn insert_into_cell(
     _insert_into_cell(page, payload, cell_idx, usable_space, false)
 }
 
+/// Adds a cell of `size` bytes at `cell_idx` of a page, if the page has room for it. `header` has
+/// the present header fields of the page. Returns the bytes of the new cell, which the caller must
+/// write. If the page has no room, returns None and does not change the page.
+#[inline(always)]
+fn add_cell(
+    page: &PageContent,
+    header: BtreeFreeSpaceFields,
+    cell_idx: usize,
+    size: usize,
+    usable_space: usize,
+) -> Result<Option<&mut [u8]>> {
+    let pointers_start = page.offset() + header.header_size;
+    let pointers_end = pointers_start + CELL_PTR_SIZE_BYTES * header.cell_count;
+    let content_start = header.cell_content_area as usize;
+    // allocate_cell_space() never allocates less than MINIMUM_CELL_SIZE bytes, so a smaller cell
+    // must reserve that much or the cell content area slides into the cell pointer array.
+    let allocated_size = size.max(MINIMUM_CELL_SIZE);
+    let cell_start = if header.first_freeblock == 0
+        && pointers_end + CELL_PTR_SIZE_BYTES + allocated_size <= content_start
+        && content_start <= usable_space
+    {
+        page.write_cell_content_area(content_start - allocated_size);
+        content_start - allocated_size
+    } else {
+        let free_space = compute_free_space(page, usable_space)?;
+        if allocated_size + CELL_PTR_SIZE_BYTES > free_space {
+            return Ok(None);
+        }
+        allocate_cell_space(page, size, usable_space, free_space)? as usize
+    };
+    turso_assert_less_than_or_equal!(
+        cell_idx,
+        header.cell_count,
+        "the cell must go after a cell of the page"
+    );
+    let buf = page.as_ptr();
+    let pointer = pointers_start + CELL_PTR_SIZE_BYTES * cell_idx;
+    if cell_idx < header.cell_count {
+        buf.copy_within(pointer..pointers_end, pointer + CELL_PTR_SIZE_BYTES);
+    }
+    page.write_u16_no_offset(pointer, cell_start as u16);
+    page.write_cell_count((header.cell_count + 1) as u16);
+    Ok(Some(&mut buf[cell_start..cell_start + size]))
+}
+
 /// Normally in [insert_into_cell()], if a page already has overflow cells, all
 /// new insertions are also added to the overflow cells vector.
 /// The amount of free space is the sum of:
@@ -10895,7 +10353,6 @@ fn insert_into_cell(
 ///      are not in use due to e.g. deletions)
 /// Free blocks can be zero, meaning the "real free space" that can be used to allocate is expected
 /// to be between first cell byte and end of cell pointer area.
-#[allow(unused_assignments)]
 #[inline(always)]
 fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> {
     // TODO(pere): maybe free space is not calculated correctly with offset
@@ -10921,47 +10378,15 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
     let mut free_space_bytes = cell_content_area_start + header.num_frag_free_bytes as usize;
 
     // #3 is computed by iterating over the freeblocks linked list
-    let mut cur_freeblock_ptr = header.first_freeblock as usize;
-    if cur_freeblock_ptr > 0 {
-        if unlikely(cur_freeblock_ptr < cell_content_area_start) {
+    let first_freeblock = header.first_freeblock as usize;
+    if first_freeblock > 0 {
+        if unlikely(first_freeblock < cell_content_area_start) {
             return_corrupt!(
-                "compute_free_space: first freeblock before content area: first_freeblock={cur_freeblock_ptr} cell_content_area_start={cell_content_area_start}"
+                "compute_free_space: first freeblock before content area: first_freeblock={first_freeblock} cell_content_area_start={cell_content_area_start}"
             );
         }
 
-        let mut next = 0usize;
-        let mut size = 0usize;
-        loop {
-            if unlikely(cur_freeblock_ptr + 4 > usable_space) {
-                return_corrupt!(
-                    "compute_free_space: freeblock header out of bounds: cur_freeblock_ptr={cur_freeblock_ptr} usable_space={usable_space}"
-                );
-            }
-            next = page.read_u16_no_offset(cur_freeblock_ptr) as usize; // first 2 bytes in freeblock = next freeblock pointer
-            size = page.read_u16_no_offset(cur_freeblock_ptr + 2) as usize; // next 2 bytes in freeblock = size of current freeblock
-            if unlikely(size < 4) {
-                return_corrupt!(
-                    "compute_free_space: freeblock too small: cur_freeblock_ptr={cur_freeblock_ptr} size={size}"
-                );
-            }
-            if unlikely(cur_freeblock_ptr + size > usable_space) {
-                return_corrupt!(
-                    "compute_free_space: freeblock extends beyond page: cur_freeblock_ptr={cur_freeblock_ptr} size={size} usable_space={usable_space}"
-                );
-            }
-            free_space_bytes += size;
-
-            if next == 0 {
-                break;
-            }
-            // Freeblocks are in order from left to right on the page.
-            if unlikely(next <= cur_freeblock_ptr + size + 3) {
-                return_corrupt!(
-                    "compute_free_space: freeblocks list not in ascending order: cur_freeblock_ptr={cur_freeblock_ptr} size={size} next={next}"
-                );
-            }
-            cur_freeblock_ptr = next;
-        }
+        free_space_bytes += freeblocks_size(page, first_freeblock, usable_space)?;
     }
 
     if unlikely(free_space_bytes > usable_space) {
@@ -10976,6 +10401,53 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
     }
 
     Ok(free_space_bytes - first_cell)
+}
+
+/// The sum of the sizes of the freeblocks in the list that starts at `cur_freeblock_ptr`.
+///
+/// A page can have many freeblocks. This function is not inlined, because the compiler keeps the
+/// values of the loop on the stack when it inlines the loop into a large function.
+#[inline(never)]
+fn freeblocks_size(
+    page: &PageContent,
+    mut cur_freeblock_ptr: usize,
+    usable_space: usize,
+) -> Result<usize> {
+    let mut total_size = 0;
+    loop {
+        if unlikely(cur_freeblock_ptr + 4 > usable_space) {
+            return_corrupt!(
+                "compute_free_space: freeblock header out of bounds: cur_freeblock_ptr={cur_freeblock_ptr} usable_space={usable_space}"
+            );
+        }
+        // The first 2 bytes are the next freeblock pointer, and the next 2 bytes are the size of
+        // the current freeblock.
+        let freeblock_header = page.read_u32_no_offset(cur_freeblock_ptr);
+        let next = (freeblock_header >> 16) as usize;
+        let size = (freeblock_header & 0xffff) as usize;
+        if unlikely(size < 4) {
+            return_corrupt!(
+                "compute_free_space: freeblock too small: cur_freeblock_ptr={cur_freeblock_ptr} size={size}"
+            );
+        }
+        if unlikely(cur_freeblock_ptr + size > usable_space) {
+            return_corrupt!(
+                "compute_free_space: freeblock extends beyond page: cur_freeblock_ptr={cur_freeblock_ptr} size={size} usable_space={usable_space}"
+            );
+        }
+        total_size += size;
+
+        if next == 0 {
+            return Ok(total_size);
+        }
+        // Freeblocks are in order from left to right on the page.
+        if unlikely(next <= cur_freeblock_ptr + size + 3) {
+            return_corrupt!(
+                "compute_free_space: freeblocks list not in ascending order: cur_freeblock_ptr={cur_freeblock_ptr} size={size} next={next}"
+            );
+        }
+        cur_freeblock_ptr = next;
+    }
 }
 
 /// Allocate space for a cell on a page.
@@ -11322,19 +10794,46 @@ pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space:
     ((usable_space - 12) * 32 / 255) - 23
 }
 
-/// Same rule as `sqlite3BtreeDelete`: an interior delete may always need balancing, and a leaf
-/// delete needs it when the freed cell and its 2-byte cell pointer leave more than 2/3 of the page free.
+/// Same rule as `sqlite3BtreeDelete`: an interior delete may always need balancing.
 fn delete_may_need_balancing(
     page: &PageContent,
     cell_idx: usize,
     usable_space: usize,
+    is_root: bool,
 ) -> Result<bool> {
-    if !page.is_leaf() || page.cell_count() == 1 || !page.overflow_cells.is_empty() {
+    if !page.is_leaf() || !page.overflow_cells.is_empty() {
         return Ok(true);
     }
     let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    leaf_delete_needs_balancing(page, cell_len, usable_space, is_root)
+}
+
+/// Whether a leaf page needs a balance after the delete of a cell of `cell_len` bytes. This is
+/// true when the delete makes the page empty, or when the freed cell and its 2-byte cell pointer
+/// leave more than 2/3 of the page free. A leaf that is the root has no siblings, so it can
+/// become empty.
+#[inline(always)]
+fn leaf_delete_needs_balancing(
+    page: &PageContent,
+    cell_len: usize,
+    usable_space: usize,
+    is_root: bool,
+) -> Result<bool> {
+    if is_root {
+        return Ok(false);
+    }
+    if page.cell_count() == 1 {
+        return Ok(true);
+    }
     let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
-    Ok(free_space_after_delete * 3 > usable_space * 2)
+    Ok(is_too_empty(free_space_after_delete, usable_space))
+}
+
+/// Whether a page that is not the root needs a balance because of its `free_space`. As in
+/// `balance` of SQLite, this is true when more than 2/3 of the page is free.
+#[inline]
+fn is_too_empty(free_space: usize, usable_space: usize) -> bool {
+    free_space * 3 > usable_space * 2
 }
 
 /// Drop a cell from a page.
@@ -11355,7 +10854,17 @@ fn delete_may_need_balancing(
     ],
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
-    let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    let cell_region = page.cell_get_raw_region(cell_idx, usable_space)?;
+    drop_cell_in_region(page, cell_idx, cell_region, usable_space)
+}
+
+/// [drop_cell] for a caller that has the region of the cell already.
+fn drop_cell_in_region(
+    page: &mut PageContent,
+    cell_idx: usize,
+    (cell_start, cell_len): (usize, usize),
+    usable_space: usize,
+) -> Result<()> {
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
         shift_pointers_left(page, cell_idx);
@@ -11441,16 +10950,6 @@ fn page_cell_bytes(page: &PageContent, usable_space: usize) -> Option<Vec<Vec<u8
             let (start, len) = page.cell_get_raw_region(i, usable_space).ok()?;
             page.as_ptr().get(start..start + len).map(<[u8]>::to_vec)
         })
-        .collect()
-}
-
-/// Copies of `count` cell payloads of `cell_array`, starting at `first`. Only the specs use this
-/// function.
-#[cfg(anodized_panic)]
-fn cell_array_copies(cell_array: &CellArray, first: usize, count: usize) -> Vec<Vec<u8>> {
-    cell_array.cell_payloads[first..first + count]
-        .iter()
-        .map(|cell| cell.to_vec())
         .collect()
 }
 
@@ -12198,10 +11697,6 @@ mod tests {
                 .try_start_seek_on_current_table_leaf(last_rowid, SeekOp::GE { eq_only: true })
                 .unwrap(),
             CurrentTableLeafSeek::SearchCurrentLeaf
-        ));
-        assert!(matches!(
-            cursor.seek_state,
-            CursorSeekState::LeafPageBinarySearch { .. }
         ));
         assert!(matches!(
             cursor
@@ -13104,7 +12599,8 @@ mod tests {
             while page_contents.cell_count() > 1 {
                 let cell_idx = rng.random_range(0..page_contents.cell_count());
                 let predicted =
-                    delete_may_need_balancing(page_contents, cell_idx, usable_space).unwrap();
+                    delete_may_need_balancing(page_contents, cell_idx, usable_space, false)
+                        .unwrap();
                 drop_cell(page_contents, cell_idx, usable_space).unwrap();
                 let free_space = compute_free_space(page_contents, usable_space).unwrap();
                 assert_eq!(predicted, free_space * 3 > usable_space * 2);
@@ -13114,7 +12610,8 @@ mod tests {
                     predicted_no_balancing += 1;
                 }
             }
-            assert!(delete_may_need_balancing(page_contents, 0, usable_space).unwrap());
+            assert!(delete_may_need_balancing(page_contents, 0, usable_space, false).unwrap());
+            assert!(!delete_may_need_balancing(page_contents, 0, usable_space, true).unwrap());
         }
 
         assert!(predicted_no_balancing > 0);
@@ -14921,14 +14418,17 @@ mod tests {
         out
     }
 
-    /// Inserts rows 1..=3 and deletes row 2. The delete underflows the root
-    /// leaf, so the cursor is re-seeked onto row 3 and told that its next
-    /// next() must stay there.
+    /// Inserts rows 1..=3 and deletes row 2. Rows 1 and 2 are on one leaf page
+    /// and row 3 is on the next. The delete underflows the first leaf page, so
+    /// the cursor is re-seeked onto row 3 after the balance and told that its
+    /// next next() must stay there.
     fn three_rows_with_middle_deleted() -> (Arc<Pager>, i64, BTreeCursor) {
         let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
-        for rowid in 1..=3 {
-            insert_record(&mut cursor, &pager, rowid, Value::from_i64(rowid)).unwrap();
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(1)).unwrap();
+        for rowid in 2..=3 {
+            let large = Value::Text(Text::new("x".repeat(3000)));
+            insert_record(&mut cursor, &pager, rowid, large).unwrap();
         }
         run_until_done(
             || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
@@ -15651,80 +15151,80 @@ mod tests {
     }
 
     #[test]
-    fn test_free_array() {
+    fn rebuild_page_writes_own_cells_and_cells_of_siblings() {
         let (mut rng, seed) = rng_from_time_or_env();
         tracing::info!("seed={}", seed);
 
-        const ITERATIONS: usize = 10000;
+        const ITERATIONS: usize = 2000;
         for _ in 0..ITERATIONS {
-            let mut cell_array = CellArray {
-                cell_payloads: crate::alloc::vec![],
-                cell_count_per_page_cumulative: [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
-            };
-            let mut cells_cloned = Vec::new();
             let (pager, _) = empty_btree();
-            let page_type = PageType::TableLeaf;
-            let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
-            btree_init_page(&page, page_type, 0, pager.usable_space());
+            let usable_space = pager.usable_space();
+            let mut cells: Vec<&'static mut [u8]> = Vec::new();
+            // Three siblings, with cells in a random physical order and with holes between them.
+            let pages: Vec<PageRef> = (0..3)
+                .map(|_| {
+                    let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+                    btree_init_page(&page, PageType::TableLeaf, 0, usable_space);
+                    let max_size = [20, 200, 1024][rng.next_u64() as usize % 3];
+                    loop {
+                        let size = rng.next_u64() % max_size;
+                        let contents = page.get_contents();
+                        if compute_free_space(contents, usable_space).unwrap() < size as usize + 20
+                        {
+                            break;
+                        }
+                        let cell_idx = rng.next_u64() % (contents.cell_count() as u64 + 1);
+                        insert_cell(cell_idx, size as u16, page.clone(), pager.clone());
+                        if rng.next_u64() % 4 == 0 {
+                            let contents = page.get_contents();
+                            let cell_idx = rng.next_u64() as usize % contents.cell_count();
+                            drop_cell(contents, cell_idx, usable_space).unwrap();
+                        }
+                    }
+                    let contents = page.get_contents();
+                    for cell_idx in 0..contents.cell_count() {
+                        let (start, len) = contents
+                            .cell_get_raw_region(cell_idx, usable_space)
+                            .unwrap();
+                        cells.push(to_static_buf(&mut contents.as_ptr()[start..start + len]));
+                    }
+                    page
+                })
+                .collect();
 
-            let mut size = (rng.next_u64() % 100) as u16;
-            let mut i = 0;
-            // add a bunch of cells
-            while compute_free_space(page.get_contents(), pager.usable_space()).unwrap()
-                >= size as usize + 10
-            {
-                insert_cell(i, size, page.clone(), pager.clone());
-                i += 1;
-                size = (rng.next_u64() % 1024) as u16;
+            // The middle page gets a random range of all cells.
+            let first = rng.next_u64() as usize % cells.len();
+            let mut free_space = usable_space - LEAF_PAGE_HEADER_SIZE_BYTES;
+            let mut end = first;
+            while end < cells.len() && rng.next_u64() % 64 != 0 {
+                let size = cells[end].len() + CELL_PTR_SIZE_BYTES;
+                if size > free_space {
+                    break;
+                }
+                free_space -= size;
+                end += 1;
             }
+            let expected: Vec<Vec<u8>> = cells[first..end].iter().map(|c| c.to_vec()).collect();
+            let contents = pages[1].get_contents();
+            rebuild_page(contents, &cells[first..end], usable_space).unwrap();
 
-            // Create cell array with references to cells inserted
-            let contents = page.get_contents();
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                cell_array
-                    .cell_payloads
-                    .push(to_static_buf(&mut buf[start..start + len]));
-                cells_cloned.push(buf[start..start + len].to_vec());
-            }
-
-            debug_validate_cells!(contents, pager.usable_space());
-
-            // now free a prefix or suffix of cells added
-            let cells_before_free = contents.cell_count();
-            let size = rng.next_u64() as usize % cells_before_free;
-            let prefix = rng.next_u64() % 2 == 0;
-            let start = if prefix {
-                0
-            } else {
-                contents.cell_count() - size
-            };
-            let removed =
-                page_free_array(contents, start, size, &cell_array, pager.usable_space()).unwrap();
-            // shift if needed
-            if prefix {
-                shift_cells_left(contents, cells_before_free, removed);
-            }
-
-            assert_eq!(removed, size);
-            assert_eq!(contents.cell_count(), cells_before_free - size);
             #[cfg(debug_assertions)]
-            debug_validate_cells_core(contents, pager.usable_space());
-            // check cells are correct
-            let mut cell_idx_cloned = if prefix { size } else { 0 };
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                let cell_in_page = &buf[start..start + len];
-                let cell_in_array = &cells_cloned[cell_idx_cloned];
-                assert_eq!(cell_in_page, cell_in_array);
-                cell_idx_cloned += 1;
-            }
+            debug_validate_cells_core(contents, usable_space);
+            let actual: Vec<Vec<u8>> = (0..contents.cell_count())
+                .map(|cell_idx| {
+                    let (start, len) = contents
+                        .cell_get_raw_region(cell_idx, usable_space)
+                        .unwrap();
+                    contents.as_ptr()[start..start + len].to_vec()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                compute_free_space(contents, usable_space).unwrap(),
+                free_space
+            );
+            assert_eq!(contents.first_freeblock(), 0);
+            assert_eq!(contents.num_frag_free_bytes(), 0);
         }
     }
 

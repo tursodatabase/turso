@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode             p1  p2  p3  p4                 p5  comment
-   0  Init                0  31   0                      0  Start at 31
+   0  Init                0  30   0                      0  Start at 30
    1  Null                0   1   0                      0  r[1]=NULL
    2  OpenRead            0   6   0  k(2,NoCase)         0  index=sqlite_autoindex_p_nocase_1, root=6, iDb=0
    3  String8             0   3   0  a                   0  r[3]='a'
@@ -25,10 +25,10 @@ addr  opcode             p1  p2  p3  p4                 p5  comment
    8    Next              0   5   0                      0
    9    OpenWrite         1   5   0                      0  root=5; iDb=0
   10    OpenWrite         0   6   0                      0  root=6; iDb=0
-  11      RowSetRead      1  30   4                      0
-  12      NotExists       1  29   4                      0
+  11      RowSetRead      1  29   4                      0
+  12      NotExists       1  28   4                      0
   13      Column          1   0   5                      0  r[5]=p_nocase.k
-  14        IsNull        5  24   0                      0  if (r[5]==NULL) goto 24
+  14        IsNull        5  23   0                      0  if (r[5]==NULL) goto 23
   15        OpenRead      2   7   0  k(2,B)              0  =c_nocase, root=7, iDb=0
   16        Rewind        2  23   0                      0  Rewind  c_nocase
   17          Column      2   0   6                      0  r[6]=c_nocase.k
@@ -37,16 +37,15 @@ addr  opcode             p1  p2  p3  p4                 p5  comment
   20          Goto        0  22   0                      0
   21          FkCounter   1   0   0                      0
   22        Next          2  17   0                      0
-  23        Close         2   0   0                      0
-  24        Column        1   0   7                      0  r[7]=p_nocase.k
-  25        RowId         1   8   0                      0  r[8]=p_nocase.rowid
-  26        IdxDelete     0   7   2                      1
-  27        Delete        1   0   0  p_nocase            0
-  28        Program       5  29   1  fk set null         0  subprogram=fk set null
-  29      Goto            0  11   0                      0
-  30      Halt            0   0   0                      0
-  31      Transaction     0   2  12                      0  iDb=0 tx_mode=Write
-  32      Goto            0   1   0                      0
+  23        Column        1   0   7                      0  r[7]=p_nocase.k
+  24        RowId         1   8   0                      0  r[8]=p_nocase.rowid
+  25        IdxDelete     0   7   2                      1
+  26        Delete        1   0   0  p_nocase            0
+  27        Program       5  28   1  fk set null         0  subprogram=fk set null
+  28      Goto            0  11   0                      0
+  29      Halt            0   0   0                      0
+  30      Transaction     0   2  12                      0  iDb=0 tx_mode=Write
+  31      Goto            0   1   0                      0
    0      Init            0   1   0                      0  Start at 1
    1      OpenEphemeral   0   1   0                      0  cursor=0 is_table=true
    2      OpenRead        1   7   0  k(2,B)              0  table=c_nocase, root=7, iDb=0
@@ -60,42 +59,36 @@ addr  opcode             p1  p2  p3  p4                 p5  comment
   10    Next              1   4   0                      1
   11    OpenWrite         1   7   0                      0  root=7; iDb=0
   12    OpenWrite         2   8   0                      0  root=8; iDb=0
-  13    Rewind            0  51   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  13    Rewind            0  45   0                      0  Rewind table ephemeral(ephemeral_scratch)
   14    RowId             0   7   0                      0  r[7]=ephemeral(ephemeral_scratch).rowid
-  15    NotExists         1  50   7                      0
+  15    NotExists         1  44   7                      0
   16    Null              0   8   0                      0  r[8]=NULL
   17    Affinity          8   1   0                      0  r[8..9] = B
   18    Copy              8   9   0                      0  r[9]=r[8]
   19    Copy              7  10   0                      0  r[10]=r[7]
-  20    Affinity          9   1   0                      0  r[9..10] = B
-  21    MakeRecord        9   2   6                      0  r[6]=mkrec(r[9..10]); for c_nocase_k
-  22    FkIfZero         33   0   0                      0
-  23    Column            1   0  11                      0  r[11]=c_nocase.k
-  24    IsNull           11  33   0                      0  if (r[11]==NULL) goto 33
-  25    OpenRead          3   6   0  k(2,NoCase)         0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
-  26    Copy             11  12   0                      0  r[12]=r[11]
-  27    Affinity         12   1   0                      0  r[12..13] = B
-  28    Found             3  32  12                      0  if found goto 32
-  29    Close             3   0   0                      0
-  30    FkIfZero         32   0   0                      0
-  31    FkCounter        -1   0   0                      0
-  32    Close             3   0   0                      0
-  33    IsNull            8  42   0                      0  if (r[8]==NULL) goto 42
-  34    OpenRead          4   6   0  k(2,NoCase)         0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
-  35    Copy              8  13   0                      0  r[13]=r[8]
-  36    Affinity         13   1   0                      0  r[13..14] = B
-  37    Found             4  40  13                      0  if found goto 40
-  38    FkCounter         1   0   0                      0
-  39    Goto              0  40   0                      0
-  40    Close             4   0   0                      0
-  41    Goto              0  42   0                      0
-  42    Column            1   0  14                      0  r[14]=c_nocase.k
-  43    RowId             1  15   0                      0  r[15]=c_nocase.rowid
-  44    IdxDelete         2  14   2                      1
-  45    IdxInsert         2   6   9                      2  key=r[6]
-  46    MakeRecord        8   1  16                      0  r[16]=mkrec(r[8..8])
-  47    NotExists         1  50   7                      0
-  48    Delete            1   0   0  c_nocase            0
-  49    Insert            1  16   7  c_nocase            3  intkey=r[7] data=r[16]
-  50  Next                0  14   0                      1
-  51  Halt                0   0   0  fk action           0
+  20    MakeRecord        9   2   6                      0  r[6]=mkrec(r[9..10]); for c_nocase_k
+  21    FkIfZero         30   0   0                      0
+  22    Column            1   0  11                      0  r[11]=c_nocase.k
+  23    IsNull           11  30   0                      0  if (r[11]==NULL) goto 30
+  24    OpenRead          3   6   0  k(2,NoCase)         0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
+  25    Copy             11  12   0                      0  r[12]=r[11]
+  26    Affinity         12   1   0                      0  r[12..13] = B
+  27    Found             3  30  12                      0  if found goto 30
+  28    FkIfZero         30   0   0                      0
+  29    FkCounter        -1   0   0                      0
+  30    IsNull            8  38   0                      0  if (r[8]==NULL) goto 38
+  31    OpenRead          4   6   0  k(2,NoCase)         0  =sqlite_autoindex_p_nocase_1, root=6, iDb=0
+  32    Copy              8  13   0                      0  r[13]=r[8]
+  33    Affinity         13   1   0                      0  r[13..14] = B
+  34    Found             4  37  13                      0  if found goto 37
+  35    FkCounter         1   0   0                      0
+  36    Goto              0  37   0                      0
+  37    Goto              0  38   0                      0
+  38    Column            1   0  14                      0  r[14]=c_nocase.k
+  39    RowId             1  15   0                      0  r[15]=c_nocase.rowid
+  40    IdxDelete         2  14   2                      1
+  41    IdxInsert         2   6   9                      2  key=r[6]
+  42    MakeRecord        8   1  16                      0  r[16]=mkrec(r[8..8])
+  43    Insert            1  16   7  c_nocase            0  intkey=r[7] data=r[16]
+  44  Next                0  14   0                      1
+  45  Halt                0   0   0  fk action           0

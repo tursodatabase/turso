@@ -1,0 +1,77 @@
+@database :memory:
+
+# SQLite does not scan an index for an UPDATE if it cannot seek in the index. So an
+# UPDATE without WHERE updates the rows in rowid order, also when an index has all the
+# columns that the UPDATE reads. The order decides which row OR IGNORE keeps, and if a
+# UNIQUE constraint fails.
+
+test update-or-ignore-of-all-rows-updates-lowest-rowid-first {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 1), (2, 20, 2), (3, 10, 3);
+    UPDATE OR IGNORE t SET u = 99 + a * 0;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|99
+    2|20|2
+    3|10|3
+}
+
+# Rows 2 and 3 get the key that the row before them had, so rowid order has no conflict.
+test update-of-all-rows-assigns-unique-keys-in-rowid-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 20), (2, 20, 10), (3, 10, 5);
+    UPDATE t SET u = a;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|30
+    2|20|20
+    3|10|10
+}
+
+test update-or-ignore-indexed-by-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 1), (2, 20, 2), (3, 10, 3);
+    UPDATE OR IGNORE t INDEXED BY t_a SET u = 99 + a * 0;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|1
+    2|20|2
+    3|10|99
+}
+
+# SQLite seeks in the index for the terms that follow, so it updates the rows in index
+# order.
+
+test update-or-ignore-where-not-null-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 1), (2, 20, 2), (3, 10, 3), (4, NULL, 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE a IS NOT NULL;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|1
+    2|20|2
+    3|10|99
+    4||4
+}
+
+test update-or-ignore-where-like-prefix-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 'abz', 1), (2, 'aby', 2), (3, 'abx', 3), (4, 'x', 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE a LIKE 'ab%';
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|abz|1
+    2|aby|2
+    3|abx|99
+    4|x|4
+}

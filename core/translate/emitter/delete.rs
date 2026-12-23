@@ -19,7 +19,7 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_child_key_in_parent_form,
+            build_index_affinity_string, close_probe_cursor, emit_child_key_in_parent_form,
             emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
             open_read_table, ForeignKeyActions,
         },
@@ -600,12 +600,12 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
         });
 
         // Parent FOUND, no decrement
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         program.emit_insn(Insn::Goto { target_pc: done });
 
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
+        close_probe_cursor(program, fk_ref, pcur);
         emit_on_missing(program, done);
         program.preassign_label_to_next_insn(done);
     } else {
@@ -642,10 +642,10 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             num_regs: n,
         });
         program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
         emit_on_missing(program, ok);
         program.preassign_label_to_next_insn(ok);
-        program.emit_insn(Insn::Close { cursor_id: icur });
+        close_probe_cursor(program, fk_ref, icur);
     }
     program.preassign_label_to_next_insn(skip_decrement);
     Ok(())
@@ -751,32 +751,31 @@ fn emit_delete_insns<'a>(
         }
     };
 
-    // Capture iteration index key values BEFORE deleting the main table row,
-    // since the main table cursor will be invalidated after deletion.
-    let iteration_idx_delete_ctx = if let Some(index) = iteration_index {
-        let iteration_index_cursor =
-            program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                index,
-                reg_offset,
-                start_reg + reg_offset,
-            )?;
+    // The scan of a B-tree index leaves its cursor on the entry of this row, so Delete needs no
+    // key. An index method needs the key, which must be read before the row is deleted.
+    let index_method_key = match iteration_index {
+        Some(index) if index.index_method.is_some() => {
+            let num_regs = index.columns.len() + 1;
+            let start_reg = program.alloc_registers(num_regs);
+            for reg_offset in 0..index.columns.len() {
+                emit_index_column_value_old_image(
+                    program,
+                    &t_ctx.resolver,
+                    table_references,
+                    main_table_cursor_id,
+                    internal_id,
+                    index,
+                    reg_offset,
+                    start_reg + reg_offset,
+                )?;
+            }
+            program.emit_insn(Insn::RowId {
+                cursor_id: main_table_cursor_id,
+                dest: start_reg + num_regs - 1,
+            });
+            Some((start_reg, num_regs))
         }
-        program.emit_insn(Insn::RowId {
-            cursor_id: main_table_cursor_id,
-            dest: start_reg + num_regs - 1,
-        });
-        Some((iteration_index_cursor, start_reg, num_regs))
-    } else {
-        None
+        _ => None,
     };
 
     emit_delete_row_common(
@@ -796,14 +795,22 @@ fn emit_delete_insns<'a>(
         checks_fks,
     )?;
 
-    // Delete from the iteration index after deleting from the main table,
-    // using the key values captured above.
-    if let Some((iteration_index_cursor, start_reg, num_regs)) = iteration_idx_delete_ctx {
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: iteration_index_cursor,
-            raise_error_if_no_matching_entry: true,
+    // Delete from the iteration index after deleting from the main table.
+    if let Some(index) = iteration_index {
+        let cursor_id = program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
+        program.emit_insn(match index_method_key {
+            Some((start_reg, num_regs)) => Insn::IdxDelete {
+                start_reg,
+                num_regs,
+                cursor_id,
+                raise_error_if_no_matching_entry: true,
+            },
+            None => Insn::Delete {
+                cursor_id,
+                table_name: index.name.as_str().into(),
+                // The change counter counts the row of the table, and not its index entries.
+                is_part_of_update: true,
+            },
         });
     }
     Ok(())

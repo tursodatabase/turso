@@ -15,7 +15,7 @@ use crate::storage::{
     sqlite3_ondisk::{
         self, parse_wal_frame_header, DatabaseHeader, OverflowCell, PageSize, PageType,
         CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
-        MINIMUM_CELL_SIZE,
+        LEFT_CHILD_PTR_SIZE_BYTES, MINIMUM_CELL_SIZE,
     },
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
@@ -55,7 +55,7 @@ use super::sqlite3_ondisk::{
     FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
     FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
 };
-use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
+use super::sqlite3_ondisk::{read_short_varint, read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
 use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER};
 
@@ -257,6 +257,36 @@ mod page_inner {
     }
 }
 
+/// The cells of an index page, without the values of the page header that are the same for each
+/// cell. It is valid as long as the page is alive and does not change.
+pub(super) struct IndexCells {
+    page: &'static [u8],
+    /// The offset of the cell pointer array.
+    cell_pointers: usize,
+    /// The size of the pointer to the left child page at the start of each cell.
+    child_pointer_size: usize,
+    /// The size of the largest payload that has no overflow pages.
+    max_local: usize,
+}
+
+impl IndexCells {
+    /// The payload of the cell `cell_idx`. `None` for a cell with overflow pages and for a
+    /// corrupt cell: [`PageInner::cell_read_payload_ptr`] reads the first and reports the second.
+    #[inline(always)]
+    pub(super) fn payload_without_overflow(&self, cell_idx: usize) -> Option<&'static [u8]> {
+        let pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
+        let cell = u16::from_be_bytes(*self.page.get(pointer..)?.first_chunk()?) as usize;
+        let size_start = cell + self.child_pointer_size;
+        let (size, size_len) = read_short_varint(self.page.get(size_start..)?)?;
+        let size = size as usize;
+        if size > self.max_local {
+            return None;
+        }
+        let start = size_start + size_len;
+        self.page.get(start..start + size)
+    }
+}
+
 impl PageInner {
     /// Removes the overflow cells and frees their list. Without this, a page
     /// in the cache keeps the capacity of the list after a balance, and most
@@ -321,15 +351,16 @@ impl PageInner {
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
-        u16::from_be_bytes([buf[pos], buf[pos + 1]])
+        // One slice, and so one bounds check and one load.
+        let bytes = &self.as_ptr()[pos..pos + 2];
+        u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
-        u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+        let bytes = &self.as_ptr()[pos..pos + 4];
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
@@ -653,6 +684,27 @@ impl PageInner {
     ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
         let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
         Ok((payload, payload_size, first_overflow))
+    }
+
+    /// The cells of this index page, for a binary search.
+    #[inline(always)]
+    pub(super) fn index_cells(&self, limits: &PayloadLimits) -> crate::Result<IndexCells> {
+        let child_pointer_size = match self.page_type()? {
+            PageType::IndexInterior => LEFT_CHILD_PTR_SIZE_BYTES,
+            PageType::IndexLeaf => 0,
+            page_type => {
+                return Err(LimboError::Corrupt(format!(
+                    "expected an index page, got {page_type:?}"
+                )))
+            }
+        };
+        Ok(IndexCells {
+            // SAFETY: valid as long as page is alive
+            page: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(self.as_ptr()) },
+            cell_pointers: self.offset() + self.header_size(),
+            child_pointer_size,
+            max_local: limits.max_local_index,
+        })
     }
 
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
@@ -1538,7 +1590,7 @@ enum HeaderRefState {
     Start,
     CreateHeader {
         page: PageRef,
-        completion: Option<Completion>,
+        completion: Completion,
     },
 }
 
@@ -2175,44 +2227,43 @@ impl Pager {
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
-        loop {
-            let state = self.header_ref_state.read().clone();
-            tracing::trace!("read_header_page - {:?}", state);
-            match state {
-                HeaderRefState::Start => {
-                    // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
-                    }
+        let state = self.header_ref_state.read().clone();
+        tracing::trace!("read_header_page - {:?}", state);
+        match state {
+            HeaderRefState::Start => {
+                // If db is not initialized, return the in-memory page
+                if let Some(page1) = self.shared.initial_page_1() {
+                    return Ok(IOResult::Done(page1));
+                }
 
-                    // On spill `return_if_io!` propagates IO up unchanged so
-                    // re-entry resumes here via the pager's `pending_reads`
-                    // memoization (no duplicate disk read).
-                    let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
-                    *self.header_ref_state.write() = HeaderRefState::CreateHeader {
-                        page,
-                        completion: c.clone(),
-                    };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                HeaderRefState::CreateHeader { page, completion } => {
-                    // Check if the read failed (e.g., due to checksum/decryption error)
-                    if let Some(ref c) = completion {
-                        if let Some(err) = c.get_error() {
-                            *self.header_ref_state.write() = HeaderRefState::Start;
-                            return Err(err.into());
-                        }
-                    }
+                // On spill `return_if_io!` propagates IO up unchanged so
+                // re-entry resumes here via the pager's `pending_reads`
+                // memoization (no duplicate disk read).
+                let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
+                // Each statement reads the header, and page 1 usually is in the cache.
+                let Some(c) = c else {
                     turso_assert!(page.is_loaded(), "page should be loaded");
-                    turso_assert!(
-                        page.get().id() == DatabaseHeader::PAGE_ID,
-                        "incorrect header page id"
-                    );
-                    *self.header_ref_state.write() = HeaderRefState::Start;
                     return Ok(IOResult::Done(page));
+                };
+                *self.header_ref_state.write() = HeaderRefState::CreateHeader {
+                    page,
+                    completion: c.clone(),
+                };
+                io_yield_one!(c);
+            }
+            HeaderRefState::CreateHeader { page, completion } => {
+                // Check if the read failed (e.g., due to checksum/decryption error)
+                if let Some(err) = completion.get_error() {
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    return Err(err.into());
                 }
+                turso_assert!(page.is_loaded(), "page should be loaded");
+                turso_assert!(
+                    page.get().id() == DatabaseHeader::PAGE_ID,
+                    "incorrect header page id"
+                );
+                *self.header_ref_state.write() = HeaderRefState::Start;
+                Ok(IOResult::Done(page))
             }
         }
     }
@@ -4084,8 +4135,21 @@ impl Pager {
         );
         self.subjournal_page_if_required(page)?;
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
+        let page_id = page.get().id();
+        // All pagers use the same page 1 until the database is initialized. Its flag can come from
+        // another pager.
+        if page.is_dirty() && !page.is_spilled() && page_id != DatabaseHeader::PAGE_ID {
+            turso_debug_assert!(
+                self.dirty_pages.read().contains(page_id as u32),
+                "a dirty page must be in the set of dirty pages",
+                { "page_id": page_id }
+            );
+            // A spill in progress does not write this change.
+            page.clear_wal_tag();
+            return Ok(());
+        }
         let mut dirty_pages = self.dirty_pages.write();
-        dirty_pages.insert(page.get().id() as u32);
+        dirty_pages.insert(page_id as u32);
         // Notify cache before marking dirty (page was evictable, now it won't be)
         // Only notify if page wasn't already dirty, or if it was spilled
         // State before set_dirty():
@@ -4093,7 +4157,7 @@ impl Pager {
         // - dirty + spilled page: evictable -> set_dirty() clears spilled and makes it unevictable
         // - dirty + not spilled page: already unevictable -> no cache accounting change
         if !page.is_dirty() || page.is_spilled() {
-            let key = PageCacheKey::new(page.get().id());
+            let key = PageCacheKey::new(page_id);
             self.page_cache.write().notify_page_dirty(key);
         }
         page.set_dirty();
@@ -6928,7 +6992,7 @@ mod tests {
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
-            completion: Some(completion),
+            completion,
         };
         pager.reset_checkpoint_state();
         pager.io.block(|| pager.with_header(|_| ())).unwrap();
