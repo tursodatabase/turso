@@ -2176,6 +2176,22 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
             .unwrap(),
         vec![vec![Value::from_i64(43)], vec![Value::from_i64(92)]]
     );
+
+    // DROP TABLE frees the table of a C module, also when a rollback undoes the DROP.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE c_store").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    for sql in [
+        "SELECT * FROM c_store",
+        "INSERT INTO c_store VALUES (5)",
+        "ALTER TABLE c_store RENAME TO c_store2",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string().contains("destroyed by DROP TABLE"),
+            "{sql}: {err}"
+        );
+    }
 }
 
 #[test]
