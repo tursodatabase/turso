@@ -39,8 +39,8 @@ use crate::{
     translate::plan::IterationDirection,
     turso_assert,
     types::{
-        compare_first_text_binary, find_compare, get_tie_breaker_from_seek_op, IOCompletions,
-        IndexInfo, RecordCompare, SeekResult,
+        compare_first_text_binary, find_compare, get_tie_breaker_from_seek_op, is_after_seek,
+        IOCompletions, IndexInfo, RecordCompare, SeekResult,
     },
     util::IOExt,
     vdbe::Register,
@@ -641,8 +641,7 @@ struct IndexPageSearch {
 impl IndexPageSearch {
     /// Compares cells with the key until the search is complete or comes to a cell that needs a
     /// complete compare. `compare_first_column` compares the first column of a record with the
-    /// first column of the key, or returns None if it does not know the order. `rowid` is the rest
-    /// of the key, if the key is an entry of an index on one column.
+    /// first column of the key, or returns None if it does not know the order.
     ///
     /// Most compares of a search end here. This loop does not use the cursor and has no error
     /// path, thus the compiler can keep most of its values in registers. For the same reason, it is
@@ -651,8 +650,9 @@ impl IndexPageSearch {
     fn compare_first_columns(
         &mut self,
         cells: &IndexCells,
+        other_columns: OtherKeyColumns,
         sort_order: SortOrder,
-        rowid: Option<i64>,
+        seek_op: SeekOp,
         compare_first_column: impl Fn(&[u8]) -> Option<Ordering>,
     ) {
         let is_ascending = sort_order == SortOrder::Asc;
@@ -669,9 +669,20 @@ impl IndexPageSearch {
             let is_after_key = if order.is_ne() {
                 order.is_gt() == is_ascending
             } else {
-                match (rowid, integer_at_end(payload)) {
-                    (Some(rowid), Some(cell_rowid)) if cell_rowid != rowid => cell_rowid > rowid,
-                    _ => break,
+                let order = match other_columns {
+                    OtherKeyColumns::None => Ordering::Equal,
+                    OtherKeyColumns::Rowid(rowid) => match integer_at_end(payload) {
+                        Some(cell_rowid) => cell_rowid.cmp(&rowid),
+                        None => break,
+                    },
+                    OtherKeyColumns::Unknown => break,
+                };
+                if order.is_ne() {
+                    order.is_gt()
+                } else {
+                    let order = get_tie_breaker_from_seek_op(seek_op);
+                    self.eq_seen |= order.is_eq();
+                    is_after_seek(order, seek_op)
                 }
             };
             if is_after_key {
@@ -683,6 +694,16 @@ impl IndexPageSearch {
         self.min_cell_idx = min;
         self.max_cell_idx = max;
     }
+}
+
+/// The columns of the key of a seek after its first column.
+#[derive(Clone, Copy)]
+enum OtherKeyColumns {
+    None,
+    /// The key is an entry of an index on one column.
+    Rowid(i64),
+    /// The search needs a complete compare for a cell with the same first column.
+    Unknown,
 }
 
 struct LeafSearchOutcome {
@@ -2644,12 +2665,20 @@ impl BTreeCursor {
         key_values: &[ValueRef<'_>],
         search: &mut IndexPageSearch,
     ) -> IOResultOr<()> {
-        let tie_breaker = get_tie_breaker_from_seek_op(seek_op);
-        // An index can have several cells that are equal to the key.
-        let lowest_order_after = match seek_op.iteration_direction() {
-            IterationDirection::Forwards => Ordering::Equal,
-            IterationDirection::Backwards => Ordering::Greater,
+        let index_info = self
+            .index_info
+            .as_ref()
+            .expect("search_index_page: index_info required");
+        let other_columns = match (&index_info.key_info[..], key_values) {
+            (_, [_]) => OtherKeyColumns::None,
+            ([_, rowid_info], [_, ValueRef::Numeric(Numeric::Integer(rowid))])
+                if index_info.has_rowid && rowid_info.sort_order == SortOrder::Asc =>
+            {
+                OtherKeyColumns::Rowid(*rowid)
+            }
+            _ => OtherKeyColumns::Unknown,
         };
+        let sort_order = index_info.key_info[0].sort_order;
         let page_level = self.stack.current();
         let cells = self
             .stack
@@ -2658,31 +2687,26 @@ impl BTreeCursor {
             .index_cells(&self.payload_limits)?;
         let mut first_columns_decide = true;
         loop {
-            let index_info = self
-                .index_info
-                .as_ref()
-                .expect("search_index_page: index_info required");
             if first_columns_decide {
-                let sort_order = index_info.key_info[0].sort_order;
-                let rowid = match (&index_info.key_info[..], key_values) {
-                    ([_, rowid_info], [_, ValueRef::Numeric(Numeric::Integer(rowid))])
-                        if index_info.has_rowid && rowid_info.sort_order == SortOrder::Asc =>
-                    {
-                        Some(*rowid)
-                    }
-                    _ => None,
-                };
                 match (record_comparer, key_values.first()) {
                     (RecordCompare::Int { rhs_first_value }, _) => {
-                        search.compare_first_columns(&cells, sort_order, rowid, move |payload| {
-                            Some(first_integer(payload)?.cmp(&rhs_first_value))
-                        });
+                        search.compare_first_columns(
+                            &cells,
+                            other_columns,
+                            sort_order,
+                            seek_op,
+                            move |payload| Some(first_integer(payload)?.cmp(&rhs_first_value)),
+                        );
                     }
                     (RecordCompare::String, Some(ValueRef::Text(text))) => {
                         let text = text.as_bytes();
-                        search.compare_first_columns(&cells, sort_order, rowid, move |payload| {
-                            compare_first_text_binary(payload, text)
-                        });
+                        search.compare_first_columns(
+                            &cells,
+                            other_columns,
+                            sort_order,
+                            seek_op,
+                            move |payload| compare_first_text_binary(payload, text),
+                        );
                     }
                     (RecordCompare::String | RecordCompare::Generic, _) => {}
                 }
@@ -2710,13 +2734,13 @@ impl BTreeCursor {
                 self.index_info
                     .as_ref()
                     .expect("search_index_page: index_info required"),
-                tie_breaker,
+                get_tie_breaker_from_seek_op(seek_op),
             )?;
             search.eq_seen |= cell_vs_key.is_eq();
             // The first column was not sufficient for this cell. This is often also true for the
             // cells near it, unless the complete key is equal.
             first_columns_decide = cell_vs_key.is_eq();
-            if cell_vs_key >= lowest_order_after {
+            if is_after_seek(cell_vs_key, seek_op) {
                 search.max_cell_idx = cell_idx - 1;
             } else {
                 search.min_cell_idx = cell_idx + 1;

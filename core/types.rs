@@ -3100,6 +3100,16 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
     }
 }
 
+/// Returns true if a cell with this order goes after the position of the seek.
+#[inline(always)]
+pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) -> bool {
+    match seek_op.iteration_direction() {
+        // An index can have several cells that are equal to the key.
+        IterationDirection::Forwards => cell_vs_key.is_ge(),
+        IterationDirection::Backwards => cell_vs_key.is_gt(),
+    }
+}
+
 /// Optimized integer-first record comparison function.
 ///
 /// This function is an optimized version of `compare_payload_generic()` for the
