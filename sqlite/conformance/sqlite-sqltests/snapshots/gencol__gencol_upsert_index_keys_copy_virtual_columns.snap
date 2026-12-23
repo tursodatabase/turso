@@ -15,7 +15,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4      p5  comment
-   0  Init            0  76   0           0  Start at 76
+   0  Init            0  74   0           0  Start at 74
    1  OpenWrite       2   2   0           0  root=2; iDb=0
    2  OpenWrite       0   4   0           0  root=4; iDb=0
    3  OpenWrite       1   3   0           0  root=3; iDb=0
@@ -49,48 +49,46 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   31  MakeRecord     13   2  18           0  r[18]=mkrec(r[13..14]); for sqlite_autoindex_t_1
   32  IdxInsert       1  18  13           2  key=r[18]
   33  Insert          2   8   2  t        8  intkey=r[2] data=r[8]
-  34  Goto            0  75   0           0
-  35  SeekRowid       2   1  75           0  if (r[1]!=cursor 2 for table t.rowid) goto 75
-  36  RowId           2  19   0           0  r[19]=t.rowid
-  37  ColumnRange     2   1  20  2        0  r[20..21]=t.a..b
-  38  Copy           20  24   0           0  r[24]=r[20]
-  39  Copy           21  25   0           0  r[25]=r[21]
-  40  Add            24  25  22           0  r[22]=r[24]+r[25]
-  41  Copy           20  26   0           0  r[26]=r[20]
-  42  Multiply       26  12  23           0  r[23]=r[26]*r[12]
-  43  Copy           19  27   4           0  r[27]=r[19]
-  44  Copy           19  32   4           0  r[32]=r[19]
-  45  Integer         7  33   0           0  r[33]=7
-  46  Affinity       32   3   0           0  r[32..35] = D, D, D
-  47  Copy           33  37   0           0  r[37]=r[33]
-  48  Copy           34  38   0           0  r[38]=r[34]
-  49  Add            37  38  35           0  r[35]=r[37]+r[38]
-  50  Copy           33  39   0           0  r[39]=r[33]
-  51  Multiply       39  12  36           0  r[36]=r[39]*r[12]
-  52  Copy           35  40   0           0  r[40]=r[35]
-  53  Copy            1  41   0           0  r[41]=r[1]
-  54  MakeRecord     40   2  42           0  r[42]=mkrec(r[40..41]); for tc
-  55  Copy           36  43   0           0  r[43]=r[36]
-  56  Copy            1  44   0           0  r[44]=r[1]
-  57  MakeRecord     43   2  45           0  r[45]=mkrec(r[43..44]); for sqlite_autoindex_t_1
-  58  Affinity       43   1   0           0  r[43..44] = A
-  59  NoConflict      1  63  43  1        0  key=r[43..43]
-  60  IdxRowId        1  46   0           0  r[46]=cursor 1.rowid
-  61  Eq              1  46  63  Binary   0  if r[1]==r[46] goto 63
-  62  Halt         2067   0   0  t.e      0  ABORT
-  63  Copy           30  47   0           0  r[47]=r[30]
-  64  Copy            1  48   0           0  r[48]=r[1]
-  65  IdxDelete       0  47   2           1
-  66  IdxInsert       0  42  40           2  key=r[42]
-  67  Copy           31  49   0           0  r[49]=r[31]
-  68  Copy            1  50   0           0  r[50]=r[1]
-  69  IdxDelete       1  49   2           1
-  70  IdxInsert       1  45  43           2  key=r[45]
-  71  Null            0  32   0           0  r[32]=NULL
-  72  MakeRecord     32   3  51           0  r[51]=mkrec(r[32..34])
-  73  Insert          2  51   1  t        0  intkey=r[1] data=r[51]
-  74  Goto            0  75   0           0
-  75  Halt            0   0   0           0
-  76  Transaction     0   2   2           0  iDb=0 tx_mode=Write
-  77  Integer         3  12   0           0  r[12]=3
-  78  Goto            0   1   0           0
+  34  Goto            0  73   0           0
+  35  RowId           2  19   0           0  r[19]=t.rowid
+  36  ColumnRange     2   1  20  2        0  r[20..21]=t.a..b
+  37  Copy           20  24   0           0  r[24]=r[20]
+  38  Copy           21  25   0           0  r[25]=r[21]
+  39  Add            24  25  22           0  r[22]=r[24]+r[25]
+  40  Copy           20  26   0           0  r[26]=r[20]
+  41  Multiply       26  12  23           0  r[23]=r[26]*r[12]
+  42  Copy           19  27   4           0  r[27]=r[19]
+  43  Integer         7  28   0           0  r[28]=7
+  44  Affinity       27   3   0           0  r[27..30] = D, D, D
+  45  Copy           28  32   0           0  r[32]=r[28]
+  46  Copy           29  33   0           0  r[33]=r[29]
+  47  Add            32  33  30           0  r[30]=r[32]+r[33]
+  48  Copy           28  34   0           0  r[34]=r[28]
+  49  Multiply       34  12  31           0  r[31]=r[34]*r[12]
+  50  Copy           30  35   0           0  r[35]=r[30]
+  51  Copy            1  36   0           0  r[36]=r[1]
+  52  MakeRecord     35   2  37           0  r[37]=mkrec(r[35..36]); for tc
+  53  Copy           31  38   0           0  r[38]=r[31]
+  54  Copy            1  39   0           0  r[39]=r[1]
+  55  MakeRecord     38   2  40           0  r[40]=mkrec(r[38..39]); for sqlite_autoindex_t_1
+  56  Affinity       38   1   0           0  r[38..39] = A
+  57  NoConflict      1  61  38  1        0  key=r[38..38]
+  58  IdxRowId        1  41   0           0  r[41]=cursor 1.rowid
+  59  Eq              1  41  61  Binary   0  if r[1]==r[41] goto 61
+  60  Halt         2067   0   0  t.e      0  ABORT
+  61  Copy           22  42   0           0  r[42]=r[22]
+  62  Copy            1  43   0           0  r[43]=r[1]
+  63  IdxDelete       0  42   2           1
+  64  IdxInsert       0  37  35           2  key=r[37]
+  65  Copy           23  44   0           0  r[44]=r[23]
+  66  Copy            1  45   0           0  r[45]=r[1]
+  67  IdxDelete       1  44   2           1
+  68  IdxInsert       1  40  38           2  key=r[40]
+  69  Null            0  27   0           0  r[27]=NULL
+  70  MakeRecord     27   3  46           0  r[46]=mkrec(r[27..29])
+  71  Insert          2  46   1  t        0  intkey=r[1] data=r[46]
+  72  Goto            0  73   0           0
+  73  Halt            0   0   0           0
+  74  Transaction     0   2   2           0  iDb=0 tx_mode=Write
+  75  Integer         3  12   0           0  r[12]=3
+  76  Goto            0   1   0           0

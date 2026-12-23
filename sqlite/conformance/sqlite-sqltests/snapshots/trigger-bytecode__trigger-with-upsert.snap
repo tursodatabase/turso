@@ -36,28 +36,27 @@ addr  opcode       p1  p2  p3  p4                  p5  comment
    6  Affinity      3   2   0                       0  r[3..5] = B, D
    7  Copy          3   6   0                       0  r[6]=r[3]
    8  Copy          2   7   0                       0  r[7]=r[2]
-   9  NoConflict    0  12   6  1                    0  key=r[6..6]
+   9  NoConflict    0  13   6  1                    0  key=r[6..6]
   10  IdxRowId      0   1   0                       0  r[1]=cursor 0.rowid
-  11  Goto          0  17   0                       0
-  12  MakeRecord    3   2   5                       0  r[5]=mkrec(r[3..4])
-  13  MakeRecord    6   2   8                       0  r[8]=mkrec(r[6..7]); for sqlite_autoindex_counts_1
-  14  IdxInsert     0   8   6                       2  key=r[8]
-  15  Insert        1   5   2  counts               8  intkey=r[2] data=r[5]
-  16  Goto          0  32   0                       0
-  17  SeekRowid     1   1  32                       0  if (r[1]!=cursor 1 for table counts.rowid) goto 32
+  11  SeekRowid     1   1  31                       0  if (r[1]!=cursor 1 for table counts.rowid) goto 31
+  12  Goto          0  18   0                       0
+  13  MakeRecord    3   2   5                       0  r[5]=mkrec(r[3..4])
+  14  MakeRecord    6   2   8                       0  r[8]=mkrec(r[6..7]); for sqlite_autoindex_counts_1
+  15  IdxInsert     0   8   6                       2  key=r[8]
+  16  Insert        1   5   2  counts               8  intkey=r[2] data=r[5]
+  17  Goto          0  31   0                       0
   18  ColumnRange   1   0   9  2                    0  r[9..10]=counts.k..n
   19  Copy          9  11   1                       0  r[11]=r[9]
-  20  Copy          9  13   1                       0  r[13]=r[9]
-  21  Param         2  16   0                       0  r[16]=caller_parameter(2)
-  22  Integer       1  15   0                       0  r[15]=1
-  23  Lt           10  16  25  Binary               0  if r[10]<r[16] goto 25
-  24  ZeroOrNull   10  15  16                       0  ((r[10]=NULL)|(r[16]=NULL)) ? r[15]=NULL : r[15]=0
-  25  IfNot        15  32   1                       0  if !r[15] goto 32
-  26  Integer       1  17   0                       0  r[17]=1
-  27  Add          10  17  14                       0  r[14]=r[10]+r[17]
-  28  Affinity     13   2   0                       0  r[13..15] = B, D
-  29  MakeRecord   13   2  18                       0  r[18]=mkrec(r[13..14])
-  30  Insert        1  18   1  counts               0  intkey=r[1] data=r[18]
-  31  Goto          0  32   0                       0
-  32  ResetCount    0   0   0                       0
-  33  Halt          0   0   0  trigger              0
+  20  Param         2  14   0                       0  r[14]=caller_parameter(2)
+  21  Integer       1  13   0                       0  r[13]=1
+  22  Lt           10  14  24  Binary               0  if r[10]<r[14] goto 24
+  23  ZeroOrNull   10  13  14                       0  ((r[10]=NULL)|(r[14]=NULL)) ? r[13]=NULL : r[13]=0
+  24  IfNot        13  31   1                       0  if !r[13] goto 31
+  25  Integer       1  15   0                       0  r[15]=1
+  26  Add          10  15  12                       0  r[12]=r[10]+r[15]
+  27  Affinity     11   2   0                       0  r[11..13] = B, D
+  28  MakeRecord   11   2  16                       0  r[16]=mkrec(r[11..12])
+  29  Insert        1  16   1  counts               0  intkey=r[1] data=r[16]
+  30  Goto          0  31   0                       0
+  31  ResetCount    0   0   0                       0
+  32  Halt          0   0   0  trigger              0

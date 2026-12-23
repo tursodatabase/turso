@@ -16,7 +16,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4   p5  comment
-   0  Init            0  48   0        0  Start at 48
+   0  Init            0  47   0        0  Start at 47
    1  OpenEphemeral   0   1   0        0  cursor=0 is_table=true
    2  OpenWrite       1   2   0        0  root=2; iDb=0
    3  Integer         1   2   0        0  r[2]=1
@@ -40,29 +40,28 @@ addr  opcode         p1  p2  p3  p4   p5  comment
   21  MakeRecord      7   3  10        0  r[10]=mkrec(r[7..9])
   22  NewRowid        0  11   0        0  r[11]=rowid
   23  Insert          0  10  11        4  intkey=r[11] data=r[10]
-  24  Goto            0  42   0        0
-  25  SeekRowid       1   1  42        0  if (r[1]!=cursor 1 for table t2.rowid) goto 42
-  26  RowId           1  12   0        0  r[12]=t2.rowid
-  27  ColumnRange     1   1  13  2     0  r[13..14]=t2.name..counter
-  28  Copy           12  15   2        0  r[15]=r[12]
-  29  Integer         1  18   0        0  r[18]=1
-  30  Add            14  18  17        0  r[17]=r[14]+r[18]
-  31  Affinity       15   3   0        0  r[15..18] = D, B, D
-  32  Null            0  15   0        0  r[15]=NULL
-  33  MakeRecord     15   3  19        0  r[19]=mkrec(r[15..17])
-  34  Insert          1  19   1  t2    0  intkey=r[1] data=r[19]
-  35  Copy            1  20   0        0  r[20]=r[1]
-  36  Copy           16  21   0        0  r[21]=r[16]
-  37  Copy           17  22   0        0  r[22]=r[17]
-  38  MakeRecord     20   3  23        0  r[23]=mkrec(r[20..22])
-  39  NewRowid        0  24   0        0  r[24]=rowid
-  40  Insert          0  23  24        4  intkey=r[24] data=r[23]
-  41  Goto            0  42   0        0
-  42  FkCheck         0   0   0        0
-  43  Rewind          0  47   0        0  Rewind  ephemeral(t2)
-  44    ColumnRange   0   0  25  3     0  r[25..27]=ephemeral(t2).id..counter
-  45    ResultRow    25   3   0        0  output=r[25..27]
-  46  Next            0  44   0        0
-  47  Halt            0   0   0        0
-  48  Transaction     0   2   1        0  iDb=0 tx_mode=Write
-  49  Goto            0   1   0        0
+  24  Goto            0  41   0        0
+  25  RowId           1  12   0        0  r[12]=t2.rowid
+  26  ColumnRange     1   1  13  2     0  r[13..14]=t2.name..counter
+  27  Copy           12  15   2        0  r[15]=r[12]
+  28  Integer         1  18   0        0  r[18]=1
+  29  Add            14  18  17        0  r[17]=r[14]+r[18]
+  30  Affinity       15   3   0        0  r[15..18] = D, B, D
+  31  Null            0  15   0        0  r[15]=NULL
+  32  MakeRecord     15   3  19        0  r[19]=mkrec(r[15..17])
+  33  Insert          1  19   1  t2    0  intkey=r[1] data=r[19]
+  34  Copy            1  20   0        0  r[20]=r[1]
+  35  Copy           16  21   0        0  r[21]=r[16]
+  36  Copy           17  22   0        0  r[22]=r[17]
+  37  MakeRecord     20   3  23        0  r[23]=mkrec(r[20..22])
+  38  NewRowid        0  24   0        0  r[24]=rowid
+  39  Insert          0  23  24        4  intkey=r[24] data=r[23]
+  40  Goto            0  41   0        0
+  41  FkCheck         0   0   0        0
+  42  Rewind          0  46   0        0  Rewind  ephemeral(t2)
+  43    ColumnRange   0   0  25  3     0  r[25..27]=ephemeral(t2).id..counter
+  44    ResultRow    25   3   0        0  output=r[25..27]
+  45  Next            0  43   0        0
+  46  Halt            0   0   0        0
+  47  Transaction     0   2   1        0  iDb=0 tx_mode=Write
+  48  Goto            0   1   0        0
