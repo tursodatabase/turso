@@ -1839,6 +1839,9 @@ mod typing {
     const SUM: FunctionId = FunctionId(2108);
     const LIST: FunctionId = FunctionId(9130);
     const NOCODE_AGG: FunctionId = FunctionId(9131);
+    /// An ordered-set aggregate. `joined('-') WITHIN GROUP (ORDER BY t)` returns `-:` and then
+    /// the values of `t` in key order, joined by `-`.
+    const JOINED: FunctionId = FunctionId(9150);
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
@@ -2637,6 +2640,7 @@ mod typing {
                 COUNT => "count",
                 SUM => "sum",
                 LIST => "list",
+                JOINED => "joined",
                 other => unreachable!("{other:?} is no aggregate with code"),
             }
         }
@@ -2650,6 +2654,8 @@ mod typing {
                 COUNT => (&site_types, INT),
                 SUM => (&[INT], INT),
                 LIST => (&[TEXT], TEXT),
+                // The direct argument, and then the sorted argument.
+                JOINED => (&[TEXT, TEXT], TEXT),
                 other => unreachable!("{other:?} is no aggregate with code"),
             };
             assert_eq!(site_types, args, "{}", self.name());
@@ -2688,8 +2694,11 @@ mod typing {
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.step", aggregate.name()));
             let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
-            assert_eq!(values.len(), context.site.arguments.len());
-            for (value, ty) in values.iter().zip(&context.site.arguments) {
+            // `joined` gets its direct argument in `finish`.
+            let direct = usize::from(aggregate.function == JOINED);
+            let types = &context.site.arguments[direct..];
+            assert_eq!(values.len(), types.len());
+            for (value, ty) in values.iter().zip(types) {
                 assert_stored(value, ty.ty.id);
             }
             match (aggregate.function, values.as_slice()) {
@@ -2698,21 +2707,25 @@ mod typing {
                 (_, [Value::Null]) => {}
                 (COUNT, [_]) => self.count += 1,
                 (SUM, [value]) => self.sum = Some(self.sum.unwrap_or(0) + int(value)),
-                (LIST, [value]) => self.texts.push(text(value).to_string()),
+                (LIST | JOINED, [value]) => self.texts.push(text(value).to_string()),
                 other => unreachable!("{other:?}"),
             }
             Ok(())
         }
 
-        fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
-            Ok(match aggregate.function {
-                COUNT_STAR | COUNT => integer(self.count),
-                SUM => self.sum.map_or(Value::Null, integer),
-                LIST if self.texts.is_empty() => Value::Null,
-                LIST => text_value(self.texts.join(",")),
+            Ok(match (aggregate.function, direct_args) {
+                (COUNT_STAR | COUNT, []) => integer(self.count),
+                (SUM, []) => self.sum.map_or(Value::Null, integer),
+                (LIST, []) if self.texts.is_empty() => Value::Null,
+                (LIST, []) => text_value(self.texts.join(",")),
+                (JOINED, [separator]) => {
+                    let separator = text(separator.get_value());
+                    text_value(format!("{separator}:{}", self.texts.join(separator)))
+                }
                 other => unreachable!("{other:?}"),
             })
         }
@@ -3214,12 +3227,12 @@ mod typing {
 
         fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
             match request {
-                AggregateRequest::Function(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
-                    Ok(Arc::new(MockAggregate {
-                        function,
-                        calls: self.calls.clone(),
-                    }))
-                }
+                AggregateRequest::Function(
+                    function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
+                ) => Ok(Arc::new(MockAggregate {
+                    function,
+                    calls: self.calls.clone(),
+                })),
                 AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
                     "the test dialect has no implementation for aggregate {}",
                     other.0
@@ -4093,6 +4106,10 @@ mod typing {
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
+                }
+                ("joined", [TEXT | UNKNOWN]) if within_group => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(JOINED, CallKind::Aggregate, TEXT));
                 }
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
@@ -7663,6 +7680,47 @@ fn typer_runs_ordered_aggregates() {
         &["'C,b,B'|'b,C,B,a'"],
     );
     check("SELECT list(b ORDER BY b) FROM k WHERE a = 9", &["NULL"]);
+}
+
+/// A WITHIN GROUP call gets the group's rows in key order, and then its direct arguments, also for
+/// a group with no rows.
+#[test]
+fn typer_runs_ordered_set_aggregates() {
+    let (dialect, _db, conn) = typed_keys_db("typer_runs_ordered_set_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b), joined('+') WITHIN GROUP (ORDER BY b DESC), \
+         list(b ORDER BY a), count(*) FROM k",
+        &["'-:C-c-b-B-a'|'+:a+b+B+C+c'|'b,C,B,a,c'|6"],
+    );
+    assert_eq!(dialect.calls("joined.start"), 2);
+    assert_eq!(dialect.calls("joined.step"), 2 * 6);
+    // A group with no rows gets its direct argument too.
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FROM k WHERE a = 9",
+        &["'-:'"],
+    );
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FILTER (WHERE a < 4) FROM k",
+        &["'-:C-b-B'"],
+    );
+    conn.execute("CREATE TABLE g (id INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 'a'), (2, 'C'), (1, 'B'), (2, NULL), (2, 'd')")
+        .unwrap();
+    check(
+        "SELECT id, joined('/') WITHIN GROUP (ORDER BY b), list(b ORDER BY b DESC) FROM g GROUP BY id",
+        &["1|'/:B/a'|'a,B'", "2|'/:d/C'|'C,d'"],
+    );
+    // A direct argument can read a GROUP BY value, and no other column.
+    check(
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM g WHERE b IS NOT NULL GROUP BY b",
+        &["'d:d'", "'C:C'", "'B:B'", "'a:a'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM k",
+        "a direct argument of an ordered-set aggregate that reads a column outside GROUP BY",
+    );
 }
 
 #[test]

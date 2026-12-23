@@ -1339,6 +1339,14 @@ fn parse_function_table(
         ));
     }
     let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
+    if matches!(chosen.kind, crate::dialect::CallKind::Aggregate) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::AggregateNotAllowed {
+                function: qualified_name.name.as_str(),
+                clause: Some("functions in FROM"),
+            },
+        ));
+    }
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1377,7 +1385,7 @@ pub(super) fn function_scan_table(
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
         crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
-            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+            unreachable!("FROM refuses an aggregate, and a window function needs OVER")
         }
     };
     let mut call = if returns_set {

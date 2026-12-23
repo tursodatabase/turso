@@ -333,10 +333,11 @@ pub struct GroupBy {
     pub(super) sort_elided: bool,
     /// having clause split into a vec at 'AND' boundaries.
     pub(crate) having: Option<Vec<ast::Expr>>,
-    /// Columns of this query's tables that are read by subqueries running once
-    /// per group. The table scan has moved on by then, so each group saves
-    /// these values, like the columns of its result row.
-    pub(super) columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// Columns that are read by subqueries running once per group, and GROUP BY
+    /// expressions in the direct arguments of aggregates. The table scan has
+    /// moved on by then, so each group saves these values, like the columns of
+    /// its result row.
+    pub(super) exprs_saved_for_output: Vec<ast::Expr>,
     /// True when the optimizer added this GROUP BY while unnesting a subquery.
     pub(super) synthesized: bool,
 }
@@ -4736,6 +4737,23 @@ impl Aggregate {
         }
     }
 
+    /// The direct arguments of a typed call with WITHIN GROUP, or None for other calls.
+    /// `args` then holds the sorted arguments.
+    /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, and `args` is `x`.
+    pub(super) fn direct_arguments(&self) -> Option<&[ast::Expr]> {
+        let ast::Expr::Typed(typed) = &self.original_expr else {
+            return None;
+        };
+        match &**typed {
+            ast::Typed::Aggregate {
+                within_group: true,
+                args,
+                ..
+            } => Some(args),
+            _ => None,
+        }
+    }
+
     pub(super) fn distinct_uses_order_key(&self) -> bool {
         self.is_distinct()
             && self.args.len() == 1
@@ -4743,6 +4761,13 @@ impl Aggregate {
             && exprs_are_equivalent(&self.args[0], &self.order_by()[0].expr)
     }
 
+    /// All expressions that the aggregate computes: those of each row, and the direct arguments.
+    pub(super) fn computed_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.input_exprs()
+            .chain(self.direct_arguments().unwrap_or_default())
+    }
+
+    /// The expressions that the aggregate computes for each row.
     pub(super) fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()

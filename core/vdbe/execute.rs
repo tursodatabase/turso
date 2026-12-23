@@ -8966,7 +8966,7 @@ fn op_agg_step_dialect(
         }
         other => unreachable!("{other:?} is not a dialect aggregate's state"),
     };
-    let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
+    let args = &state.registers[data.col..data.col + aggregate.row_arguments()];
     group.0.step(&context, args)?;
     *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
     state.pc += 1;
@@ -9203,18 +9203,19 @@ pub(super) fn op_agg_final(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    let (acc_reg, dest_reg, func, collation) = match insn {
+    let (acc_reg, dest_reg, func, collation, direct_args_reg) = match insn {
         Insn::AggFinal {
             register,
             func,
             collation,
-        } => (*register, *register, func, collation),
+            direct_args_reg,
+        } => (*register, *register, func, collation, *direct_args_reg),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, collation),
+        } => (*acc_reg, *dest_reg, func, collation, None),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -9239,12 +9240,24 @@ pub(super) fn op_agg_final(
             &mut *state.registers.write(acc_reg),
             Register::Value(Value::Null),
         );
-        let value = match accumulator {
-            Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
+        let mut group = match accumulator {
+            Register::Aggregate(AggContext::Dialect(group)) => group.0,
             // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
+            Register::Value(Value::Null) => aggregate.func.start(&context)?,
             other => unreachable!("{other:?} is not a dialect aggregate's state"),
         };
+        let direct_args = match direct_args_reg {
+            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+            None => {
+                crate::turso_assert_eq!(
+                    aggregate.direct_count,
+                    0,
+                    "the direct arguments of an aggregate have registers"
+                );
+                &[]
+            }
+        };
+        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;

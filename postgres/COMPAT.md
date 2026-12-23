@@ -372,7 +372,8 @@ a call that no row takes fails with 42883 while the call is analyzed
 `concat_ws(uuid_column, 'x')`, `format(jsonb_column, 1)`), and so does a call
 of a function of SQLite that PostgreSQL does not have, such as `hex`, `instr`
 or `typeof`. A function of `pg_proc` that tursopg cannot run, such as
-`any_value`, `percentile_cont`, `percentile_disc` or `mode`, fails with 0A000.
+`pg_backend_pid` or the hypothetical-set aggregate `rank(...) WITHIN GROUP (...)`,
+fails with 0A000.
 `GREATEST` and `LEAST` are not calls of a function, and `max(a, b)` fails with 42883.
 
 Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
@@ -511,7 +512,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| ANY_VALUE aggregate | ❌ Not supported | |
+| ANY_VALUE aggregate | ✅ Supported | |
 | DISTINCT ON | 🟡 Partial | Rejected: a volatile function such as `nextval()` or `random()` in the select list; in a query with aggregates, an expression that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key); an aggregate that appears only in a DISTINCT ON expression; an expression computed on an aggregate when there is no GROUP BY |
 | FETCH FIRST .. WITH TIES | ❌ Not supported | `FETCH FIRST n ROWS ONLY` works (lowered to LIMIT); WITH TIES rejected |
 | GROUPING SETS, CUBE and ROLLUP support | ❌ Not supported | Translation error |
@@ -541,7 +542,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | unnest/array_agg | 🟡 Partial | array_agg works; unnest of one array works in FROM and as a whole item of a select list; unnest of several arrays, `unnest(a, b)`, fails with 0A000 |
 | Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets); to use a partial unique index, the target must repeat the WHERE of the index as CREATE INDEX has it, and a different WHERE is rejected |
 | Window functions | ❌ Not supported | Each call with an OVER clause fails with 0A000 |
-| WITHIN GROUP clause | ❌ Not supported | mode(), percentile_cont() and percentile_disc() fail with 0A000 |
+| WITHIN GROUP clause | 🟡 Partial | `mode()`, `percentile_cont` and `percentile_disc` work, with one fraction or an array of fractions, also with `FILTER`. These fail with 0A000: a fraction that reads a column outside GROUP BY (PostgreSQL accepts a column that depends on a grouped primary key, and fails with 42803 on others); a fraction with a subquery that reads a column of an outer query; the hypothetical-set aggregates (`rank`, `dense_rank`, `percent_rank` and `cume_dist` with `WITHIN GROUP`); `ORDER BY ... USING`. The values of each group are kept in memory |
 | WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`; rejected on other functions and on ROWS FROM with several functions. Two columns with the same name, as in `generate_series(1, 2) WITH ORDINALITY AS ordinality`, are rejected. The ordinality column has type `bigint`, as in PostgreSQL |
 | WITH queries (Common Table Expressions) | ✅ Supported | Including WITH RECURSIVE; MATERIALIZED hints accepted |
 | Writable WITH queries (Common Table Expressions) | ❌ Not supported | "CTE query is not a SELECT statement" |
