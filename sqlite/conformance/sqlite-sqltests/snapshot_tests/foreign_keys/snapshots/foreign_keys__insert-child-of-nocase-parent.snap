@@ -16,8 +16,8 @@ BYTECODE
 addr  opcode        p1  p2  p3  p4                             p5  comment
    0  Init           0  24   0                                  0  Start at 24
    1  OpenWrite      1   7   0                                  0  root=7; iDb=0
-   2  String8        0   3   0  a                               0  r[3]='a'
-   3  OpenWrite      0   8   0                                  0  root=8; iDb=0
+   2  OpenWrite      0   8   0                                  0  root=8; iDb=0
+   3  String8        0   3   0  a                               0  r[3]='a'
    4  NewRowid       1   2   0                                  0  r[2]=rowid
    5  Affinity       3   1   0                                  0  r[3..4] = B
    6  MakeRecord     3   1   4                                  0  r[4]=mkrec(r[3..3])
