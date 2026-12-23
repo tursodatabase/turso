@@ -7695,9 +7695,8 @@ impl CursorTrait for BTreeCursor {
                             self.state =
                                 CursorState::Delete(DeleteState::PostInteriorNodeReplacement);
                         } else {
-                            // If we didn't replace an interior node, we are done,
-                            // except we need to retreat, so that the next call to BTreeCursor::next() lands at the next record (because we deleted the current one)
-                            self.stack.retreat();
+                            // If we didn't replace an interior node, we are done.
+                            self.set_position_after_delete();
                             self.state = CursorState::None;
                             return Ok(IOResult::Done(()));
                         }
@@ -8276,6 +8275,18 @@ impl CursorTrait for BTreeCursor {
 }
 
 impl BTreeCursor {
+    /// Sets the position after the delete of a leaf cell without a balance. The cell index is
+    /// now the index of the row after the deleted one, or it is past the last cell of the page.
+    /// So the next `next()` must not advance. A balance leaves the cursor in the same state, and
+    /// SQLite calls it CURSOR_SKIPNEXT.
+    fn set_position_after_delete(&mut self) {
+        let cell_idx = self.stack.current_cell_index() as usize;
+        let cell_count = self.stack.top_ref().get_contents().cell_count();
+        self.set_has_record(cell_idx < cell_count);
+        self.invalidate_record();
+        self.skip_advance = true;
+    }
+
     /// Index btree: yields IO for overflow chains. Allocates to the actual
     /// payload size so wide-key indexes don't keep a page-sized buffer per
     /// saved cursor.
@@ -16060,6 +16071,59 @@ mod tests {
                 Some(6),
                 "next() after peer deletion of our row must land on the next-greater rowid"
             );
+        }
+
+        /// After a delete, the cursor is between the row before the deleted one
+        /// and the row after it, also when another cursor writes to the tree.
+        #[test]
+        fn cursor_is_between_the_neighbors_of_the_deleted_row() {
+            // A page that is almost empty, a page that is almost full, and a
+            // tree with three leaf pages.
+            for (row_count, value_size) in [(3, 10), (6, 600), (15, 600)] {
+                for deleted in 1..=row_count {
+                    for peer_row in [None, Some(100)] {
+                        let after = (deleted + 1..=row_count).chain(peer_row).collect();
+                        let before = (1..deleted).rev().collect::<Vec<i64>>();
+                        for (forwards, expected) in [(true, after), (false, before)] {
+                            let (pager, root_page) = empty_btree();
+                            let mut cursor = make_registered_cursor(&pager, root_page, 1);
+                            let mut peer = make_registered_cursor(&pager, root_page, 1);
+                            let value = Value::Blob(crate::alloc::vec![0u8; value_size]);
+                            for rowid in 1..=row_count {
+                                insert_record(&mut peer, &pager, rowid, value.clone()).unwrap();
+                            }
+                            let key = SeekKey::TableRowId(deleted);
+                            run_until_done(
+                                || cursor.seek(key.clone(), SeekOp::GE { eq_only: true }),
+                                pager.deref(),
+                            )
+                            .unwrap();
+                            run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+                            if let Some(rowid) = peer_row {
+                                insert_record(&mut peer, &pager, rowid, value).unwrap();
+                            }
+
+                            let mut rowids = Vec::new();
+                            loop {
+                                if forwards {
+                                    run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                                } else {
+                                    run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                                }
+                                match run_until_done(|| cursor.rowid(), pager.deref()).unwrap() {
+                                    Some(rowid) => rowids.push(rowid),
+                                    None => break,
+                                }
+                            }
+                            assert_eq!(
+                                rowids, expected,
+                                "{row_count} rows of {value_size} bytes, deleted row {deleted}, \
+                                 row of the peer {peer_row:?}, forwards {forwards}"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         /// Deletes the last row of the first leaf while `peer` is on it. The
