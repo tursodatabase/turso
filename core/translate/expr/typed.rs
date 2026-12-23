@@ -5,7 +5,9 @@
 //! `NOT` on booleans.
 
 use super::*;
-use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
+use crate::dialect::{
+    CallSite, DialectArray, DialectCall, FrameBoundPosition, NodeOp, ScalarRequest,
+};
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
 pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
@@ -774,6 +776,9 @@ pub(super) fn translate_typed_node(
                 extra_amount: 0,
             });
         }
+        ast::Typed::WindowFunc { .. } => unreachable!(
+            "the layer of the window of a window call keeps its value in a register, where the caller finds it"
+        ),
     }
     Ok(target_register)
 }
@@ -904,24 +909,96 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
-/// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
-/// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
-pub(crate) fn translate_row_count(
+/// Computes `count` into `target_register` and lets the dialect check it with `check`: a LIMIT, a
+/// frame offset, or the n of `nth_value(x, n)`. Example: PostgreSQL fails `LIMIT -1` with 2201W.
+pub(crate) fn translate_checked_count(
     program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
     count: &ast::Expr,
-    clause: &'static str,
+    check: NodeOp,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<()> {
     translate_node_call(
         program,
-        None,
-        NodeOp::LimitOffsetCheck { clause },
+        referenced_tables,
+        check,
         std::iter::once(count),
-        value_type(count, None, resolver)?,
+        value_type(count, referenced_tables, resolver)?,
         target_register,
         resolver,
     )
+}
+
+/// Asks the dialect for the value of `ntile(n)` ([NodeOp::Ntile]). The registers from `start_reg`
+/// hold the arguments.
+pub(crate) fn translate_ntile(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    n: &ast::Expr,
+    start_reg: usize,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let n = value_type(n, referenced_tables, resolver)?;
+    let call = Arc::new(DialectCall {
+        site: CallSite {
+            function: None,
+            arguments: vec![n; 3],
+            result: n,
+            input_collation: ast::CollationId::NONE,
+        },
+        func: resolver
+            .catalog
+            .typer()
+            .scalar_func(ScalarRequest::Node(NodeOp::Ntile))?,
+        // ntile(NULL) is NULL, and the dialect says so.
+        strict: false,
+    });
+    emit_call(program, call, start_reg, target_register);
+    Ok(())
+}
+
+/// Asks the dialect if a row is inside a RANGE bound ([NodeOp::RangeBound]). The registers from
+/// `start_reg` hold the row's ORDER BY value, the current row's ORDER BY value, and the offset.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn translate_range_bound(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    bound: FrameBoundPosition,
+    preceding: bool,
+    (key, order, nulls): (&ast::Expr, ast::SortOrder, Option<ast::NullsOrder>),
+    offset: &ast::Expr,
+    start_reg: usize,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let typer = resolver.catalog.typer();
+    let key = value_type(key, referenced_tables, resolver)?;
+    let offset = value_type(offset, referenced_tables, resolver)?;
+    let call = Arc::new(DialectCall {
+        site: CallSite {
+            function: None,
+            arguments: vec![key, key, offset],
+            result: ast::ValueType {
+                ty: ast::DialectType::plain(typer.boolean_type()),
+                collation: ast::CollationId::NONE,
+            },
+            input_collation: key.collation,
+        },
+        func: typer.scalar_func(ScalarRequest::Node(NodeOp::RangeBound {
+            bound,
+            preceding,
+            order,
+            nulls,
+            key: key.ty.id,
+            offset: offset.ty.id,
+        }))?,
+        // Call it for NULL too. The dialect decides where NULL rows go.
+        strict: false,
+    });
+    emit_call(program, call, start_reg, target_register);
+    Ok(())
 }
 
 /// Emits a call of the dialect's function for `node`, an operation such as `ARRAY[1, 2]`.

@@ -2133,6 +2133,7 @@ pub(super) fn write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -4620,14 +4621,15 @@ impl Optimizable for ast::Expr {
             // runs for each row, to see what a volatile set_config() did before it.
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
-                // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
-                // checks fail only when a row needs the value.
+                // and an aggregate or a window call from the rows. PostgreSQL never folds
+                // CoerceToDomain, so its checks fail only when a row needs the value.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
                         | ast::Typed::CoerceToDomainValue { .. }
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
+                        | ast::Typed::WindowFunc { .. }
                 ) && crate::translate::expr::typed_node_volatility(
                     typed,
                     resolver.catalog.typer(),

@@ -90,7 +90,6 @@ expect {
     1.50|0.3|123456789012345678901234567890.5|1000|5
 }
 
-@compat-gap "syntax:window-function"
 test avg-of-an-integer-runs-as-a-window-function {
     CREATE TABLE t (d text, v int);
     INSERT INTO t VALUES ('a', 100), ('a', 200), ('b', 150);
@@ -101,12 +100,7 @@ expect {
     b|t
     a|t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
-@compat-gap "function:sum over numeric window"
 test sum-of-a-numeric-as-a-window-function {
     CREATE TABLE t (n numeric);
     INSERT INTO t VALUES (1.50), (2);
@@ -115,10 +109,6 @@ test sum-of-a-numeric-as-a-window-function {
 expect {
     3.50
     3.50
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test quote-literal-of-a-numeric {

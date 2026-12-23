@@ -31,7 +31,9 @@ use crate::{
             emit_non_from_clause_subqueries_for_phase,
         },
         values::emit_values,
-        window::{emit_window_flush, EmitWindow},
+        window::{
+            emit_computed_frame_offsets, emit_constant_frame_offsets, emit_window_flush, EmitWindow,
+        },
         ProgramBuilder, Resolver,
     },
     vdbe::{insn::Insn, BranchOffset},
@@ -293,6 +295,7 @@ fn emit_query_loops<'a>(
         emit_explain!(program, false, crate::translate::eqp::EqpDetail::DistinctOn);
     }
 
+    emit_constant_frame_offsets(program, plan, &t_ctx.resolver)?;
     let end_label = program.allocate_label();
     init_limit(
         program,
@@ -302,6 +305,7 @@ fn emit_query_loops<'a>(
         &plan.query_destination,
         end_label,
     )?;
+    emit_computed_frame_offsets(program, t_ctx, plan)?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {
@@ -1228,6 +1232,7 @@ fn build_materialized_build_input_plan(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,

@@ -89,12 +89,14 @@ pub(crate) use affinity::{
     StorageClassMask,
 };
 pub(crate) use binary::row_value_component_expr;
-pub(super) use binding::bind_names_and_subqueries;
 pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use binding::{
     bind_domain_check, bind_generated_column, bind_policy_subquery_value,
     bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
     check_typed_sql_function_body, DefaultBind, FinishMode,
+};
+pub(super) use binding::{
+    bind_names_and_subqueries, bind_typed_window_clause, contains_over_clause,
 };
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub use columns::{emit_stored_column, emit_table_column};
@@ -115,8 +117,8 @@ pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
 pub(crate) use typed::{
-    assert_no_untyped_nodes, emit_typed_constraint_values_output, translate_row_count,
-    with_case_test,
+    assert_no_untyped_nodes, emit_typed_constraint_values_output, translate_checked_count,
+    translate_ntile, translate_range_bound, with_case_test,
 };
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,

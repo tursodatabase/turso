@@ -1,9 +1,8 @@
 @database :memory:
 
 # Window functions over or inside a LATERAL subquery, through the PostgreSQL
-# frontend (tursopg). The expected rows are PostgreSQL 18.7's. tursopg refuses
-# window function calls with 0A000 (FIXME(pg-window)), so each test is a gap
-# test. The same SQL runs through the SQLite frontend in
+# frontend (tursopg). The expected rows are PostgreSQL 18.7's. The same SQL runs
+# through the SQLite frontend in
 # sqlite/conformance/turso-sqltests/lateral-outer-query.sqltest.
 
 setup data {
@@ -16,7 +15,6 @@ setup data {
 }
 
 @setup data
-@compat-gap "syntax:window-function"
 test sum-window-over-lateral-output {
     SELECT t1.a, s.c, sum(s.c) OVER (ORDER BY t1.a, s.c) FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ORDER BY 1, 2;
 }
@@ -26,13 +24,8 @@ expect {
     2|30|60
     3|40|100
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test row-number-over-lateral-output {
     SELECT t1.a, s.c, row_number() OVER (PARTITION BY t1.a ORDER BY s.c) FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a <= t1.a) AS s ORDER BY 1, 2;
 }
@@ -50,13 +43,8 @@ expect {
     4|30|3
     4|40|4
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
-}
 
 @setup data
-@compat-gap "syntax:window-function"
 test window-and-group-by-over-lateral {
     SELECT t1.a, sum(s.c), rank() OVER (ORDER BY sum(s.c) DESC) FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a <= t1.a) AS s GROUP BY t1.a ORDER BY 1;
 }
@@ -65,8 +53,4 @@ expect {
     2|60|3
     3|100|1
     4|100|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function rank\(\) is not supported
 }

@@ -1,0 +1,798 @@
+# Frames with offsets (ROWS, GROUPS and RANGE), frames whose first row moves, and EXCLUDE.
+# For aggregates and for the functions that read their frame.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE fr (g int, a int, b numeric, f float8, d date, ts timestamp, iv interval, k bigint);
+    INSERT INTO fr VALUES
+        (1, 1, 1.0, 1.5, '2024-01-01', '2024-01-01 10:00', '1 day', 10),
+        (1, 2, 2.50, 'NaN', '2024-01-02', '2024-01-01 11:30', '1 day 2 hours', 20),
+        (1, 2, 3, 3, '2024-01-31', '2024-01-02 10:00', '1 mon', 20),
+        (2, 4, 4.5, 'Infinity', '2024-03-01', '2024-02-01 10:00', '2 mons', 50),
+        (2, 7, 'NaN', -1, '2024-03-02', 'infinity', '-1 day', 70),
+        (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+@setup rows
+test window-rows-offset-preceding {
+    SELECT a, b, sum(a) OVER w, count(*) OVER w, array_agg(b) OVER w FROM fr WINDOW w AS (ORDER BY a, b ROWS 1 PRECEDING) ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1|{1.0}
+    2|2.50|3|2|{1.0,2.50}
+    2|3|4|2|{2.50,3}
+    4|4.5|6|2|{3,4.5}
+    7|NaN|11|2|{4.5,NaN}
+    ||7|2|{NaN,NULL}
+}
+
+@setup rows
+test window-rows-between-two-offsets {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a, b ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a, b ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a, b ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{1,2}||{2,2}|{1}
+    2|2.50|{1,2,2}|{1}|{2,4}|{2}
+    2|3|{2,2,4}|{1,2}|{4,7}|{2}
+    4|4.5|{2,4,7}|{2,2}|{7,NULL}|{4}
+    7|NaN|{4,7,NULL}|{2,4}|{NULL}|{7}
+    ||{7,NULL}|{4,7}||{NULL}
+}
+
+@setup rows
+test window-rows-frame-with-one-offset {
+    SELECT a, b,
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING),
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|16|16|3||3
+    2|2.50|15|16|5|1|4
+    2|3|13|15|9|3|6
+    4|4.5|11|13|16|5|11
+    7|NaN|7|11|16|9|7
+    |||7|16|16|
+}
+
+@setup rows
+test window-rows-frame-in-each-partition {
+    SELECT g, a, b, sum(a) OVER w, count(*) OVER w, max(b) OVER w
+    FROM fr WINDOW w AS (PARTITION BY g ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY g, a, b;
+}
+expect {
+    1|1|1.0|3|2|2.50
+    1|2|2.50|5|3|3
+    1|2|3|4|2|3
+    2|4|4.5|11|2|NaN
+    2|7|NaN|11|3|NaN
+    2|||7|2|NaN
+}
+
+@setup rows
+test window-rows-frame-that-has-no-rows {
+    SELECT a, b,
+           count(*) OVER (ORDER BY a, b ROWS BETWEEN 3 FOLLOWING AND 1 FOLLOWING),
+           sum(a) OVER (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING),
+           array_agg(a) OVER (ORDER BY a, b ROWS BETWEEN 9 FOLLOWING AND 10 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|0||
+    2|2.50|0||
+    2|3|0||
+    4|4.5|0||
+    7|NaN|0||
+    ||0||
+}
+
+@setup rows
+test window-rows-offset-is-converted-to-bigint {
+    SELECT a, b,
+           count(*) OVER (ORDER BY a, b ROWS 1.5 PRECEDING),
+           count(*) OVER (ORDER BY a, b ROWS '1' PRECEDING),
+           count(*) OVER (ORDER BY a, b ROWS 1 + 2 PRECEDING),
+           count(*) OVER (ORDER BY a, b ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1|1|6
+    2|2.50|2|2|2|6
+    2|3|3|2|3|6
+    4|4.5|3|2|4|6
+    7|NaN|3|2|4|6
+    ||3|2|4|6
+}
+
+@setup rows
+test window-moving-frame-of-numeric-float-and-interval {
+    SELECT a, b, sum(b) OVER w, avg(b) OVER w, sum(f) OVER w, avg(f) OVER w, sum(iv) OVER w, avg(iv) OVER w, min(d) OVER w
+    FROM fr WINDOW w AS (ORDER BY a, b ROWS 1 PRECEDING) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|1.00000000000000000000|1.5|1.5|1 day|1 day|2024-01-01
+    2|2.50|3.50|1.7500000000000000|NaN|NaN|2 days 02:00:00|1 day 01:00:00|2024-01-01
+    2|3|5.50|2.7500000000000000|NaN|NaN|1 mon 1 day 02:00:00|15 days 13:00:00|2024-01-02
+    4|4.5|7.5|3.7500000000000000|Infinity|Infinity|3 mons|1 mon 15 days|2024-01-31
+    7|NaN|NaN|NaN|Infinity|Infinity|2 mons -1 days|1 mon -12:00:00|2024-03-01
+    ||NaN|NaN|-1|-1|-1 days|-1 days|2024-03-02
+}
+
+@setup rows
+test window-moving-frame-with-filter {
+    SELECT a, b, sum(a) FILTER (WHERE g = 1) OVER w, count(*) FILTER (WHERE a <> 2) OVER w, array_agg(b) FILTER (WHERE b < 4) OVER w
+    FROM fr WINDOW w AS (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY a, b;
+}
+expect {
+    1|1.0|3|1|{1.0,2.50}
+    2|2.50|5|1|{1.0,2.50,3}
+    2|3|4|1|{2.50,3}
+    4|4.5|2|2|{3}
+    7|NaN||2|
+    |||1|
+}
+
+@setup rows
+test window-groups-frames {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a GROUPS 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+           count(*) OVER (ORDER BY a DESC GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{1}|{2,2,4}|{1,2,2}||{1,2,2,4,7,NULL}|6
+    2|2.50|{1,2,2}|{4,7}|{1,2,2,4}|{1}|{2,2,4,7,NULL}|6
+    2|3|{1,2,2}|{4,7}|{1,2,2,4}|{1}|{2,2,4,7,NULL}|6
+    4|4.5|{2,2,4}|{7,NULL}|{2,2,4,7}|{1,2,2}|{4,7,NULL}|5
+    7|NaN|{4,7}|{NULL}|{4,7,NULL}|{2,2,4}|{7,NULL}|3
+    ||{7,NULL}||{7,NULL}|{4,7}|{NULL}|2
+}
+
+@setup rows
+test window-range-frames-of-an-integer-key {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a RANGE 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{1}|{1,2,2}|{4}||{1,2,2}|{1,2,2,4,7,NULL}|{1,2,2}
+    2|2.50|{1,2,2}|{1,2,2,4}|{4}|{1}|{2,2,4}|{1,2,2,4,7,NULL}|{1,2,2,4}
+    2|3|{1,2,2}|{1,2,2,4}|{4}|{1}|{2,2,4}|{1,2,2,4,7,NULL}|{1,2,2,4}
+    4|4.5|{4}|{4}|{7}|{1,2,2}|{4}|{2,2,4,7,NULL}|{1,2,2,4}
+    7|NaN|{7}|{7}||{4}|{7}|{7,NULL}|{1,2,2,4,7}
+    ||{NULL}|{NULL}|{NULL}|{NULL}|{NULL}|{NULL}|{1,2,2,4,7,NULL}
+}
+
+@setup rows
+test window-range-frames-of-a-descending-key {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a DESC RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a DESC RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING),
+           array_agg(a) OVER (ORDER BY a DESC RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{2,2,1}|{4,2,2}||{2,2,1}
+    2|2.50|{2,2,1}|{4}||{2,2,1}
+    2|3|{2,2,1}|{4}||{2,2,1}
+    4|4.5|{4,2,2}|{7}|{2,2,1}|{4}
+    7|NaN|{7}||{4}|{7}
+    ||{NULL}|{NULL}|{NULL}|{NULL}
+}
+
+@setup rows
+test window-range-frames-with-nulls-first {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a NULLS FIRST RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING),
+           array_agg(a) OVER (ORDER BY a NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING),
+           count(*) OVER (ORDER BY a NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{1,2,2}|{2,2,4}||1
+    2|2.50|{1,2,2}|{4}|{1}|2
+    2|3|{1,2,2}|{4}|{1}|2
+    4|4.5|{4}|{7}|{1,2,2}|4
+    7|NaN|{7}||{4}|5
+    ||{NULL}|{NULL}|{NULL}|1
+}
+
+@setup rows
+test window-range-frame-of-a-bigint-key {
+    SELECT k, sum(k) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+           count(*) OVER (ORDER BY k RANGE '30' PRECEDING),
+           count(*) OVER (ORDER BY k RANGE BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING)
+    FROM fr ORDER BY k, a, b;
+}
+expect {
+    10|50|1|5
+    20|50|3|5
+    20|50|3|5
+    50|50|3|5
+    70|70|2|5
+    ||1|1
+}
+
+@setup rows
+test window-range-frame-of-a-numeric-key {
+    SELECT b, array_agg(b) OVER (ORDER BY b RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING),
+           array_agg(b) OVER (ORDER BY b DESC RANGE BETWEEN 'Infinity' PRECEDING AND 1 FOLLOWING)
+    FROM fr ORDER BY b, a;
+}
+expect {
+    1.0|{1.0}|{4.5,3,2.50,1.0}
+    2.50|{1.0,2.50,3}|{4.5,3,2.50}
+    3|{2.50,3}|{4.5,3,2.50}
+    4.5|{3,4.5}|{4.5}
+    NaN|{NaN}|{NaN}
+    |{NULL}|{NULL}
+}
+
+@setup rows
+test window-range-frame-of-a-float-key {
+    SELECT f, array_agg(f) OVER (ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND 2 FOLLOWING),
+           array_agg(f) OVER (ORDER BY f DESC RANGE BETWEEN 'Infinity' PRECEDING AND 0 FOLLOWING)
+    FROM fr ORDER BY f, a;
+}
+expect {
+    -1|{-1}|{Infinity,3,1.5,-1}
+    1.5|{1.5,3}|{Infinity,3,1.5}
+    3|{1.5,3}|{Infinity,3}
+    Infinity|{Infinity}|{Infinity}
+    NaN|{NaN}|{NaN}
+    |{NULL}|{NULL}
+}
+
+@setup rows
+test window-range-frame-of-a-date-key {
+    SELECT d, array_agg(d) OVER (ORDER BY d RANGE BETWEEN '1 month' PRECEDING AND '1 day' FOLLOWING),
+           array_agg(d) OVER (ORDER BY d DESC RANGE BETWEEN interval '1 month' PRECEDING AND interval '1 day' FOLLOWING)
+    FROM fr ORDER BY d, a;
+}
+expect {
+    2024-01-01|{2024-01-01,2024-01-02}|{2024-01-31,2024-01-02,2024-01-01}
+    2024-01-02|{2024-01-01,2024-01-02}|{2024-01-31,2024-01-02,2024-01-01}
+    2024-01-31|{2024-01-01,2024-01-02,2024-01-31}|{2024-01-31}
+    2024-03-01|{2024-03-01,2024-03-02}|{2024-03-02,2024-03-01}
+    2024-03-02|{2024-03-01,2024-03-02}|{2024-03-02,2024-03-01}
+    |{NULL}|{NULL}
+}
+
+@setup rows
+test window-range-frame-of-a-timestamp-and-an-interval-key {
+    SELECT ts, iv, array_agg(a) OVER (ORDER BY ts RANGE BETWEEN '1 day' PRECEDING AND '90 minutes' FOLLOWING),
+           array_agg(a) OVER (ORDER BY iv RANGE BETWEEN '1 day' PRECEDING AND '1 hour' FOLLOWING)
+    FROM fr ORDER BY ts, a;
+}
+expect {
+    2024-01-01 10:00:00|1 day|{1,2}|{1}
+    2024-01-01 11:30:00|1 day 02:00:00|{1,2}|{1,2}
+    2024-01-02 10:00:00|1 mon|{1,2,2}|{2}
+    2024-02-01 10:00:00|2 mons|{4}|{4}
+    infinity|-1 days|{7}|{7}
+    ||{NULL}|{NULL}
+}
+
+@setup rows
+test window-value-functions-of-a-frame-with-offsets {
+    SELECT a, b, first_value(b) OVER w, last_value(b) OVER w, nth_value(b, 2) OVER w, nth_value(a, 3) OVER w
+    FROM fr WINDOW w AS (ORDER BY a, b ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY a, b;
+}
+expect {
+    1|1.0|1.0|2.50|2.50|
+    2|2.50|1.0|3|2.50|2
+    2|3|2.50|4.5|3|4
+    4|4.5|3|NaN|4.5|7
+    7|NaN|4.5||NaN|
+    ||NaN|||
+}
+
+@setup rows
+test window-value-functions-of-a-range-frame-with-offsets {
+    SELECT a, b, first_value(a) OVER w, last_value(a) OVER w, nth_value(a, 2) OVER w
+    FROM fr WINDOW w AS (ORDER BY a RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING) ORDER BY a, b;
+}
+expect {
+    1|1.0|2|4|2
+    2|2.50|4|4|
+    2|3|4|4|
+    4|4.5|7|7|
+    7|NaN|||
+    ||||
+}
+
+@setup rows
+test window-aggregates-with-exclude {
+    SELECT a, b,
+           array_agg(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP),
+           array_agg(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES),
+           array_agg(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|{2,2,4,7,NULL}|{2,2}|{1,2,2}|{1,2,2}
+    2|2.50|{1,2,4,7,NULL}|{1}|{1,2}|{1,2,2,4}
+    2|3|{1,2,4,7,NULL}|{1}|{1,2}|{1,2,2,4}
+    4|4.5|{1,2,2,7,NULL}||{4}|{2,2,4,7}
+    7|NaN|{1,2,2,4,NULL}||{7}|{4,7,NULL}
+    ||{1,2,2,4,7}||{NULL}|{7,NULL}
+}
+
+@setup rows
+test window-exclude-without-a-frame-mode {
+    SELECT sum(a) OVER (ORDER BY a EXCLUDE CURRENT ROW) FROM fr;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "EXCLUDE"
+}
+
+@setup rows
+test window-value-functions-with-exclude {
+    SELECT a, b,
+           first_value(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+           last_value(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES),
+           nth_value(a, 2) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|2|2|2
+    2|2.50|1|2|2
+    2|3|1|2|2
+    4|4.5|1|4|
+    7|NaN|1|7|
+    ||1||
+}
+
+@setup rows
+test window-frames-of-several-windows-in-one-query {
+    SELECT a, b, sum(a) OVER (ORDER BY a, b ROWS 1 PRECEDING), rank() OVER (ORDER BY a), lag(a) OVER (ORDER BY a, b),
+           sum(a) OVER (ORDER BY a), first_value(b) OVER (ORDER BY a DESC, b DESC ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING),
+           sum(a) OVER (ORDER BY a, b ROWS 1 PRECEDING) + count(*) OVER (PARTITION BY g ORDER BY a RANGE 1 PRECEDING)
+    FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|1|1||1||2
+    2|2.50|3|2|1|5|1.0|6
+    2|3|4|2|2|5|2.50|7
+    4|4.5|6|4|2|9|3|7
+    7|NaN|11|5|4|16|4.5|12
+    ||7|6|7|16|NaN|8
+}
+
+@setup rows
+test window-frame-offset-of-an-enclosing-query {
+    SELECT o.n, (SELECT sum(a) OVER (ORDER BY a, b ROWS o.n PRECEDING) FROM fr ORDER BY a, b LIMIT 1 OFFSET 2)
+    FROM (VALUES (0), (1), (2)) AS o(n) ORDER BY o.n;
+}
+expect {
+    0|2
+    1|4
+    2|5
+}
+
+@setup rows
+test window-rows-offset-negative-start {
+    SELECT sum(a) OVER (ORDER BY a ROWS -1 PRECEDING) FROM fr;
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+@setup rows
+test window-rows-offset-negative-end {
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND -1 FOLLOWING) FROM fr;
+}
+@sqlstate 22013
+expect error {
+    frame ending offset must not be negative
+}
+
+@setup rows
+test window-rows-offset-null-start {
+    SELECT sum(a) OVER (ORDER BY a ROWS NULL PRECEDING) FROM fr;
+}
+@sqlstate 22004
+expect error {
+    frame starting offset must not be null
+}
+
+@setup rows
+test window-rows-offset-null-end {
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND NULL::int FOLLOWING) FROM fr;
+}
+@sqlstate 22004
+expect error {
+    frame ending offset must not be null
+}
+
+@setup rows
+test window-rows-offset-start-is-tested-before-end {
+    SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN NULL PRECEDING AND -1 FOLLOWING) FROM fr;
+}
+@sqlstate 22004
+expect error {
+    frame starting offset must not be null
+}
+
+@setup rows
+test window-groups-offset-negative {
+    SELECT sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND -1 FOLLOWING) FROM fr;
+}
+@sqlstate 22013
+expect error {
+    frame ending offset must not be negative
+}
+
+@setup rows
+test window-range-offset-negative {
+    SELECT sum(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-range-offset-null {
+    SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND NULL FOLLOWING) FROM fr;
+}
+@sqlstate 22004
+expect error {
+    frame ending offset must not be null
+}
+
+@setup rows
+test window-rows-offset-negative-in-a-query-with-no-rows {
+    SELECT sum(a) OVER (ORDER BY a ROWS -1 PRECEDING) FROM fr WHERE a > 100;
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+@setup rows
+test window-range-offset-negative-in-a-query-with-no-rows {
+    SELECT sum(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr WHERE a > 100;
+}
+expect {
+}
+
+@setup rows
+test window-rows-offset-with-a-column {
+    SELECT sum(a) OVER (ORDER BY a ROWS a PRECEDING) FROM fr;
+}
+@sqlstate 42P10
+expect error {
+    argument of ROWS must not contain variables
+}
+
+@setup rows
+test window-range-offset-with-a-column {
+    SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND g + 1 FOLLOWING) FROM fr;
+}
+@sqlstate 42P10
+expect error {
+    argument of RANGE must not contain variables
+}
+
+@setup rows
+test window-groups-offset-with-a-column {
+    SELECT sum(a) OVER (ORDER BY a GROUPS BETWEEN fr.a PRECEDING AND CURRENT ROW) FROM fr;
+}
+@sqlstate 42P10
+expect error {
+    argument of GROUPS must not contain variables
+}
+
+@setup rows
+test window-rows-offset-of-a-wrong-type {
+    SELECT sum(a) OVER (ORDER BY a ROWS 'a' PRECEDING) FROM fr;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bigint: "a"
+}
+
+@setup rows
+test window-rows-offset-of-a-wrong-type-with-a-column {
+    SELECT sum(a) OVER (ORDER BY a ROWS d PRECEDING) FROM fr;
+}
+@sqlstate 42804
+expect error {
+    argument of ROWS must be type bigint, not type date
+}
+
+@setup rows
+test window-range-offset-of-a-text-key {
+    SELECT count(*) OVER (ORDER BY g::text RANGE 1 PRECEDING) FROM fr;
+}
+@sqlstate 0A000
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type text
+}
+
+@setup rows
+test window-range-offset-with-two-keys {
+    SELECT count(*) OVER (ORDER BY a, b RANGE 1 PRECEDING) FROM fr;
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
+
+@setup rows
+test window-frame-that-starts-after-it-ends {
+    SELECT count(*) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM fr;
+}
+@sqlstate 42P20
+expect error {
+    frame starting from following row cannot have preceding rows
+}
+
+@setup rows
+test window-frame-offset-with-a-subquery {
+    SELECT a, b, sum(a) OVER (ORDER BY a, b ROWS (SELECT 1) PRECEDING) FROM fr ORDER BY a, b;
+}
+expect {
+    1|1.0|1
+    2|2.50|3
+    2|3|4
+    4|4.5|6
+    7|NaN|11
+    ||7
+}
+
+@setup rows
+test window-range-offset-over-a-repeated-order-by-key {
+    SELECT a, sum(k) OVER (ORDER BY a, a RANGE 1 PRECEDING), count(*) OVER (ORDER BY a, a DESC RANGE 1 PRECEDING) FROM fr WHERE g = 1 ORDER BY a;
+}
+expect {
+    1|10|1
+    2|50|3
+    2|50|3
+}
+
+@setup rows
+test window-range-offset-with-two-different-order-by-keys {
+    SELECT sum(a) OVER (ORDER BY a, b RANGE 1 PRECEDING) FROM fr;
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
+
+# A bad RANGE offset fails even with one row. It does not fail when all keys are NULL.
+@setup rows
+test window-negative-range-start-over-one-row {
+    SELECT sum(a) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr WHERE a = 1;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-end-over-one-row {
+    SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND -1 FOLLOWING) FROM fr WHERE a = 1;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-offset-over-a-null-and-one-row {
+    SELECT first_value(a) OVER (ORDER BY d NULLS FIRST RANGE '-1 day' PRECEDING) FROM fr WHERE a = 1 OR a IS NULL;
+}
+@sqlstate 22013
+expect error {
+    invalid preceding or following size in window function
+}
+
+@setup rows
+test window-negative-range-offset-over-null-keys {
+    SELECT count(*) OVER (ORDER BY a RANGE -1 PRECEDING) FROM fr WHERE a IS NULL;
+}
+expect {
+    1
+}
+
+@setup rows
+test window-frames-with-a-large-following-offset {
+    SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2147483647 FOLLOWING),
+           sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 FOLLOWING AND 9223372036854775807 FOLLOWING),
+           sum(a) OVER (ORDER BY a ROWS BETWEEN 2147483646 FOLLOWING AND 2147483647 FOLLOWING),
+           sum(a) OVER (PARTITION BY g ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2147483647 FOLLOWING)
+    FROM fr WHERE b IS DISTINCT FROM 3 ORDER BY a;
+}
+expect {
+    1|13|13||2
+    2|11|11||
+    4|7|7||7
+    7||||
+    ||||
+}
+
+# PostgreSQL checks an offset when it reads the first row, and LIMIT 0 reads none.
+test window-wrong-frame-offset-with-limit-0 {
+    SELECT sum(a) OVER (ROWS -1 PRECEDING), count(*) OVER (ROWS NULL PRECEDING) FROM (VALUES (1)) t(a) LIMIT 0;
+}
+expect {
+}
+
+test window-wrong-frame-offset-with-no-rows {
+    SELECT sum(a) OVER (ROWS -1 PRECEDING) FROM (VALUES (1)) t(a) WHERE false;
+}
+@sqlstate 22013
+expect error {
+    frame starting offset must not be negative
+}
+
+test window-frame-offset-that-divides-by-zero-with-limit-0 {
+    SELECT sum(a) OVER (ROWS 1/0 PRECEDING) FROM (VALUES (1)) t(a) LIMIT 0;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test window-frame-offsets-with-subqueries-in-three-windows {
+    SELECT a, rank() OVER (ORDER BY a), sum(a) OVER (ORDER BY a DESC ROWS (SELECT 1) PRECEDING),
+           sum(a) OVER (ORDER BY a RANGE BETWEEN (SELECT 1) PRECEDING AND (SELECT count(*) - 1 FROM (VALUES (1), (2)) u) FOLLOWING)
+    FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|1|3|3
+    2|2|5|6
+    3|3|3|5
+}
+
+# The offset reads the row of the query around it, so it changes from run to run.
+test window-frame-offset-with-a-subquery-that-reads-an-outer-query {
+    SELECT x, ARRAY(SELECT sum(a) OVER (ORDER BY a ROWS (SELECT o.x) PRECEDING) FROM (VALUES (1), (2), (3)) t(a))
+    FROM (VALUES (0), (1), (2)) o(x) ORDER BY x;
+}
+expect {
+    0|{1,2,3}
+    1|{1,3,5}
+    2|{1,3,6}
+}
+
+test window-frame-offset-with-a-subquery-that-reads-a-row-of-the-query {
+    SELECT sum(a) OVER (ORDER BY a ROWS (SELECT t.a) PRECEDING) FROM (VALUES (1)) t(a);
+}
+@sqlstate 42P10
+expect error {
+    argument of ROWS must not contain variables
+}
+
+test window-frame-offset-with-a-subquery-without-rows {
+    SELECT sum(a) OVER (ORDER BY a ROWS (SELECT 1 WHERE false) PRECEDING) FROM (VALUES (1)) t(a);
+}
+@sqlstate 22004
+expect error {
+    frame starting offset must not be null
+}
+
+# rank() ignores its frame, so the subquery never runs.
+test window-frame-offset-with-a-subquery-that-the-function-ignores {
+    SELECT rank() OVER (ORDER BY a ROWS (SELECT x FROM (VALUES (1), (2)) u(x)) PRECEDING) FROM (VALUES (1), (2)) t(a);
+}
+expect {
+    1
+    2
+}
+
+# PostgreSQL computes 1/0 when it plans the subquery. We never plan a subquery that nobody reads.
+@compat-gap "syntax:window-function"
+test window-frame-offset-with-a-subquery-that-divides-by-zero-and-that-the-function-ignores {
+    SELECT rank() OVER (ORDER BY a ROWS (SELECT 1/0) PRECEDING) FROM (VALUES (1), (2)) t(a);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+    1
+    2
+}
+
+# Two calls with the same window name can need two windows inside the engine. Both read the offset.
+test window-frame-offset-subquery-shared-by-two-windows {
+    SELECT id, sum(id) OVER w, first_value(a) OVER w, lag(a) OVER w, rank() OVER w
+    FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) t(id, a)
+    WINDOW w AS (ORDER BY id ROWS (SELECT 1) PRECEDING) ORDER BY id;
+}
+expect {
+    1|1|10||1
+    2|3|10|10|2
+    3|5|20|20|3
+    4|7|30|30|4
+}
+
+test window-frame-offset-in-subquery-shared-by-two-windows {
+    SELECT id, sum(id) OVER w, lag(a) OVER w
+    FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) t(id, a)
+    WINDOW w AS (ORDER BY id ROWS CASE WHEN 3 IN (SELECT b FROM (VALUES (3)) u(b)) THEN 2 END PRECEDING) ORDER BY id;
+}
+expect {
+    1|1|
+    2|3|10
+    3|6|20
+    4|9|30
+}
+
+test window-frame-offset-subquery-of-an-outer-row-shared-by-two-windows {
+    SELECT x, q.* FROM (VALUES (0), (1)) o(x), LATERAL (
+        SELECT id, sum(id) OVER w, lag(a) OVER w FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) t(id, a)
+        WINDOW w AS (ORDER BY id ROWS (SELECT o.x) PRECEDING)
+    ) q ORDER BY x, id;
+}
+expect {
+    0|1|1|
+    0|2|2|10
+    0|3|3|20
+    0|4|4|30
+    1|1|1|
+    1|2|3|10
+    1|3|5|20
+    1|4|7|30
+}
+
+# The offset is 1 and not 2, so the subquery runs one time for both windows.
+test window-frame-offset-with-nextval-shared-by-two-windows {
+    CREATE SEQUENCE frame_offset;
+    SELECT id, sum(id) OVER w, lag(a) OVER w
+    FROM (VALUES (1, 10), (2, 20), (3, 30), (4, 40)) t(id, a)
+    WINDOW w AS (ORDER BY id ROWS (SELECT nextval('frame_offset')) PRECEDING) ORDER BY id;
+    SELECT nextval('frame_offset');
+}
+expect {
+    1|1|
+    2|3|10
+    3|5|20
+    4|7|30
+    2
+}
+
+# PostgreSQL does not merge a query that calls a window function into the query around it, so it
+# computes the offset of the window that no call uses.
+test window-that-no-call-uses-with-a-constant-that-fails-in-a-subquery-with-a-window-call {
+    SELECT * FROM (SELECT rank() OVER () FROM (VALUES (1)) t(a) WINDOW w AS (ROWS 1 / 0 PRECEDING)) s;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test window-that-no-call-uses-with-a-constant-that-fails-in-a-union-all-arm-with-a-window-call {
+    SELECT rank() OVER () FROM (VALUES (1)) t(a) WINDOW w AS (ROWS 1 / 0 PRECEDING) UNION ALL SELECT 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}

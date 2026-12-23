@@ -1,0 +1,585 @@
+# What you can write in a window, and where you can write a window call.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE wd (x int, y int, d date, t text);
+    INSERT INTO wd VALUES (1, 10, '2024-01-01', 'a'), (2, 20, '2024-01-02', 'b');
+}
+
+@setup rows
+test window-call-in-where {
+    SELECT x FROM wd WHERE count(*) OVER () = 1;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in WHERE
+}
+
+@setup rows
+test window-call-in-join-condition {
+    SELECT 1 FROM wd a JOIN wd b ON count(*) OVER () = 1;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in JOIN conditions
+}
+
+@setup rows
+test window-call-in-group-by {
+    SELECT 1 FROM wd GROUP BY count(*) OVER ();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in GROUP BY
+}
+
+@setup rows
+test window-call-in-having {
+    SELECT 1 FROM wd HAVING count(*) OVER () = 1;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in HAVING
+}
+
+@setup rows
+test window-call-in-limit {
+    SELECT 1 FROM wd LIMIT count(*) OVER ();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in LIMIT
+}
+
+@setup rows
+test window-call-in-update {
+    UPDATE wd SET x = count(*) OVER ();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in UPDATE
+}
+
+@setup rows
+test window-call-in-returning {
+    DELETE FROM wd WHERE x = 1 RETURNING count(*) OVER ();
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in RETURNING
+}
+
+@setup rows
+test window-call-in-values {
+    INSERT INTO wd (x) VALUES (count(*) OVER ());
+}
+@sqlstate 42P20
+expect error {
+}
+
+@setup rows
+test window-of-a-name-that-does-not-exist {
+    SELECT count(*) OVER w FROM wd;
+}
+@sqlstate 42704
+expect error {
+    window "w" does not exist
+}
+
+@setup rows
+test window-copy-of-a-name-that-does-not-exist {
+    SELECT count(*) OVER (w ORDER BY x) FROM wd;
+}
+@sqlstate 42704
+expect error {
+    window "w" does not exist
+}
+
+@setup rows
+test window-clause-copy-of-a-later-window {
+    SELECT count(*) OVER w2 FROM wd WINDOW w2 AS (w ORDER BY x), w AS (PARTITION BY y);
+}
+@sqlstate 42704
+expect error {
+    window "w" does not exist
+}
+
+@setup rows
+test window-clause-first-definition-copies-a-name-that-does-not-exist {
+    SELECT count(*) OVER w FROM wd WINDOW w AS (nosuch ORDER BY x);
+}
+@sqlstate 42704
+expect error {
+    window "nosuch" does not exist
+}
+
+@setup rows
+test window-name-defined-two-times {
+    SELECT count(*) OVER w FROM wd WINDOW w AS (ORDER BY x), w AS (ORDER BY y);
+}
+@sqlstate 42P20
+expect error {
+    window "w" is already defined
+}
+
+@setup rows
+test window-name-defined-two-times-and-not-used {
+    SELECT x FROM wd WINDOW w AS (ORDER BY x), w AS (ORDER BY y);
+}
+@sqlstate 42P20
+expect error {
+    window "w" is already defined
+}
+
+@setup rows
+test window-copy-cannot-override-partition-by {
+    SELECT count(*) OVER (w PARTITION BY x) FROM wd WINDOW w AS (PARTITION BY y);
+}
+@sqlstate 42P20
+expect error {
+    cannot override PARTITION BY clause of window "w"
+}
+
+@setup rows
+test window-copy-cannot-override-order-by {
+    SELECT count(*) OVER (w ORDER BY x) FROM wd WINDOW w AS (ORDER BY y);
+}
+@sqlstate 42P20
+expect error {
+    cannot override ORDER BY clause of window "w"
+}
+
+@setup rows
+test window-clause-copy-cannot-override-order-by {
+    SELECT count(*) OVER v FROM wd WINDOW w AS (ORDER BY y), v AS (w ORDER BY x);
+}
+@sqlstate 42P20
+expect error {
+    cannot override ORDER BY clause of window "w"
+}
+
+@setup rows
+test window-copy-of-a-window-with-a-frame {
+    SELECT count(*) OVER (w ORDER BY x) FROM wd WINDOW w AS (PARTITION BY y ROWS UNBOUNDED PRECEDING);
+}
+@sqlstate 42P20
+expect error {
+    cannot copy window "w" because it has a frame clause
+}
+
+@setup rows
+test window-copy-in-parentheses-of-a-window-with-a-frame {
+    SELECT count(*) OVER (w) FROM wd WINDOW w AS (PARTITION BY y ROWS UNBOUNDED PRECEDING);
+}
+@sqlstate 42P20
+expect error {
+    cannot copy window "w" because it has a frame clause
+}
+
+@setup rows
+test window-groups-mode-without-order-by {
+    SELECT count(*) OVER (GROUPS UNBOUNDED PRECEDING) FROM wd;
+}
+@sqlstate 42P20
+expect error {
+    GROUPS mode requires an ORDER BY clause
+}
+
+@setup rows
+test window-range-offset-with-two-order-by-columns {
+    SELECT count(*) OVER (ORDER BY x, y RANGE 1 PRECEDING) FROM wd;
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
+
+@setup rows
+test window-range-offset-without-order-by {
+    SELECT count(*) OVER (RANGE 1 PRECEDING) FROM wd;
+}
+@sqlstate 42P20
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
+}
+
+@setup rows
+test window-range-offset-over-text {
+    SELECT count(*) OVER (ORDER BY t RANGE 1 PRECEDING) FROM wd;
+}
+@sqlstate 0A000
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type text
+}
+
+@setup rows
+test window-range-offset-of-a-type-with-no-cast {
+    SELECT count(*) OVER (ORDER BY d RANGE true PRECEDING) FROM wd;
+}
+@sqlstate 0A000
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type date and offset type boolean
+}
+
+@setup rows
+test window-rows-offset-of-a-wrong-type {
+    SELECT count(*) OVER (ORDER BY x ROWS 'a' PRECEDING) FROM wd;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bigint: "a"
+}
+
+@setup rows
+test window-rows-offset-of-a-boolean {
+    SELECT count(*) OVER (ORDER BY x ROWS true PRECEDING) FROM wd;
+}
+@sqlstate 42804
+expect error {
+    argument of ROWS must be type bigint, not type boolean
+}
+
+@setup rows
+test window-range-offset-of-a-wrong-text {
+    SELECT count(*) OVER (ORDER BY x RANGE 'a' PRECEDING) FROM wd;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "a"
+}
+
+@setup rows
+test window-rows-offset-with-an-aggregate {
+    SELECT count(*) OVER (ROWS sum(x) PRECEDING) FROM wd;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in window ROWS
+}
+
+@setup rows
+test window-frame-that-starts-after-its-end {
+    SELECT count(*) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM wd;
+}
+@sqlstate 42P20
+expect error {
+    frame starting from current row cannot have preceding rows
+}
+
+@setup rows
+test window-key-of-a-column-that-does-not-exist {
+    SELECT count(*) OVER (PARTITION BY nosuch) FROM wd;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-over-a-function-that-is-no-window-function {
+    SELECT abs(x) OVER () FROM wd;
+}
+@sqlstate 42809
+expect error {
+    OVER specified, but abs is not a window function nor an aggregate function
+}
+
+@setup rows
+test window-function-without-over {
+    SELECT rank() FROM wd;
+}
+@sqlstate 42809
+expect error {
+    window function rank requires an OVER clause
+}
+
+@setup rows
+test window-distinct-aggregate {
+    SELECT count(DISTINCT x) OVER () FROM wd;
+}
+@sqlstate 0A000
+expect error {
+    DISTINCT is not implemented for window functions
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-window-call-in-its-order-by {
+    SELECT x FROM wd WINDOW w AS (ORDER BY count(*) OVER w);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in window definitions
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-column-that-does-not-exist {
+    SELECT x FROM wd WINDOW w AS (ORDER BY nosuch);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-column-that-does-not-exist-in-its-frame {
+    SELECT x FROM wd WINDOW w AS (ORDER BY x ROWS nosuch PRECEDING);
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-in-an-exists-subquery {
+    SELECT EXISTS (SELECT 1 FROM wd WINDOW w AS (PARTITION BY nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-key-of-a-type-with-no-order {
+    SELECT x FROM wd WINDOW w AS (ORDER BY '{}'::json);
+}
+@sqlstate 42883
+expect error {
+    could not identify an ordering operator for type json
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-partition-key-of-a-type-with-no-equality {
+    SELECT x FROM wd WINDOW w AS (PARTITION BY '{}'::json);
+}
+@sqlstate 42883
+expect error {
+    could not identify an equality operator for type json
+}
+
+@setup rows
+test windows-that-no-call-uses {
+    SELECT x, count(*) OVER v FROM wd WINDOW w AS (PARTITION BY y), v AS (ORDER BY x), u AS (w ORDER BY t ROWS NULL PRECEDING) ORDER BY x;
+}
+expect {
+    1|1
+    2|2
+}
+
+@setup rows
+test window-that-no-call-uses-with-an-aggregate-in-its-order-by {
+    SELECT 1 FROM wd WINDOW w AS (ORDER BY sum(x));
+}
+expect {
+    1
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-subquery-in-its-order-by {
+    SELECT x FROM wd WINDOW w AS (ORDER BY (SELECT max(o.y) FROM wd o WHERE o.x <= wd.x)) ORDER BY x;
+}
+expect {
+    1
+    2
+}
+
+@setup rows
+test window-that-no-call-uses-with-a-division-by-zero-in-its-frame-offset {
+    SELECT x FROM wd WINDOW w AS (ORDER BY x ROWS 1/0 PRECEDING);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup rows
+@compat-gap "syntax:window-function"
+test window-that-no-call-uses-with-a-division-by-zero-in-its-order-by {
+    SELECT x FROM wd WINDOW w AS (ORDER BY 1 / (x - 1));
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+    1
+    2
+}
+
+# Each window sorts by its own subquery, also when an earlier window has none.
+test window-key-with-a-subquery-in-a-second-window {
+    SELECT a, rank() OVER (ORDER BY a), rank() OVER (ORDER BY (SELECT -t.a)) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|1|3
+    2|2|2
+    3|3|1
+}
+
+test window-key-with-an-in-subquery-in-a-second-window {
+    SELECT a, rank() OVER (ORDER BY a), rank() OVER (ORDER BY a IN (SELECT 1)) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|1|3
+    2|2|1
+    3|3|1
+}
+
+test window-keys-with-subqueries-in-three-windows {
+    SELECT a, sum(a) OVER (ORDER BY (SELECT -t.a)), count(*) OVER (PARTITION BY EXISTS (SELECT 1 WHERE t.a > 1)),
+           sum(a) OVER (ORDER BY (SELECT 5 - t.a), a) FROM (VALUES (1), (2), (3)) t(a) ORDER BY a;
+}
+expect {
+    1|6|1|6
+    2|5|2|5
+    3|3|2|3
+}
+
+test window-call-in-group-by-by-position {
+    SELECT count(*) OVER () FROM (VALUES (1)) t(a) GROUP BY 1;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in GROUP BY
+}
+
+test window-call-in-group-by-by-alias {
+    SELECT a, 1 + rank() OVER () AS c FROM (VALUES (1)) t(a) GROUP BY a, c;
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in GROUP BY
+}
+
+# We compute the window and the aggregate in two steps, and the subquery needs both.
+@compat-gap "syntax:window-function"
+test window-call-next-to-a-subquery-that-reads-an-aggregate {
+    SELECT f, (SELECT max(t.a)), rank() OVER (ORDER BY f) FROM (VALUES (1, 5), (2, 7)) t(f, a) GROUP BY f ORDER BY f;
+}
+expect {
+    1|5|1
+    2|7|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery that reads an aggregate of the query around it is not supported in a query with window functions
+}
+
+# We run the subquery for each row before the CASE picks a branch. For f = 2 it finds two rows.
+@compat-gap "syntax:window-function"
+test window-call-next-to-a-subquery-in-a-case-branch-that-is-not-taken {
+    SELECT f, CASE WHEN f = 1 THEN (SELECT k FROM (VALUES (1, 1), (2, 2), (3, 2)) k(k, f) WHERE k.f = t.f) END, row_number() OVER (ORDER BY f)
+    FROM (VALUES (1), (2)) t(f) ORDER BY f;
+}
+expect {
+    1|1|1
+    2||2
+}
+@sqlstate 21000
+expect @tursopg error {
+    more than one row returned by a subquery used as an expression
+}
+
+# PostgreSQL computes 1/0 when it plans the query, so LIMIT 0 does not hide it. -1 is only checked
+# when the window runs, and this window never runs.
+test window-that-no-call-uses-with-a-division-by-zero-in-its-frame-offset-and-limit-0 {
+    SELECT a FROM (VALUES (1)) t(a) WINDOW w AS (ROWS BETWEEN CURRENT ROW AND 1/0 FOLLOWING) LIMIT 0;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test window-that-no-call-uses-with-a-negative-frame-offset {
+    SELECT a FROM (VALUES (1), (2)) t(a) WINDOW w AS (ORDER BY a ROWS -1 PRECEDING);
+}
+expect {
+    1
+    2
+}
+
+# PostgreSQL merges these subqueries into the query around them and forgets their windows.
+test window-that-no-call-uses-with-a-division-by-zero-in-a-merged-subquery {
+    SELECT a FROM (SELECT a FROM (VALUES (1)) t(a) WINDOW w AS (ROWS 1/0 PRECEDING)) q;
+    SELECT 1 UNION ALL SELECT a FROM (VALUES (2)) t(a) WINDOW w AS (ROWS 1/0 PRECEDING);
+    SELECT EXISTS (SELECT a FROM (VALUES (1)) t(a) WINDOW w AS (ROWS 1/0 PRECEDING));
+}
+expect {
+    1
+    1
+    2
+    t
+}
+
+# We run the recursive term for one row at a time, so the window would see one row.
+@compat-gap "syntax:window-function"
+test window-call-in-a-recursive-term {
+    WITH RECURSIVE c(n, r, s) AS (
+        VALUES (1, 0::bigint, 0::bigint), (2, 0, 0)
+        UNION ALL
+        SELECT n + 2, row_number() OVER (ORDER BY n), sum(n) OVER () FROM c WHERE n < 4
+    ) SELECT * FROM c ORDER BY n;
+}
+expect {
+    1|0|0
+    2|0|0
+    3|1|3
+    4|2|3
+    5|1|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a window function in the recursive term of a recursive query is not supported
+}
+
+setup whole_row {
+    CREATE TABLE wr (id int, a int, s text);
+    INSERT INTO wr VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, NULL), (4, NULL, NULL);
+    CREATE TABLE wr2 (id int, b int);
+    INSERT INTO wr2 VALUES (1, 5);
+}
+
+@setup whole_row
+test window-call-with-a-whole-row {
+    SELECT id, count(r) OVER w, (lag(r) OVER w)::text, to_json(first_value(r) OVER w), count(*) FILTER (WHERE r IS NOT NULL) OVER w
+    FROM wr r WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id;
+}
+expect {
+    1|1||{"id":1,"a":1,"s":"x"}|1
+    2|2|(1,1,x)|{"id":1,"a":1,"s":"x"}|2
+    3|2|(2,1,y)|{"id":2,"a":1,"s":"y"}|1
+    4|2|(3,2,)|{"id":3,"a":2,"s":null}|0
+}
+
+@setup whole_row
+test window-call-next-to-a-whole-row {
+    SELECT r::text, rank() OVER (ORDER BY a), count(*) OVER (PARTITION BY r IS NOT NULL) FROM wr r ORDER BY id;
+}
+expect {
+    (1,1,x)|1|2
+    (2,1,y)|1|2
+    (3,2,)|3|2
+    (4,,)|4|2
+}
+
+@setup whole_row
+test window-call-with-a-whole-row-that-a-left-join-left-out {
+    SELECT r.id, (last_value(r2) OVER (ORDER BY r.id))::text, count(r2) OVER ()
+    FROM wr r LEFT JOIN wr2 r2 ON r.id = r2.id ORDER BY r.id;
+}
+expect {
+    1|(1,5)|1
+    2||1
+    3||1
+    4||1
+}
+
+@setup whole_row
+test window-call-next-to-an-aggregate-of-a-whole-row {
+    SELECT a, count(r), sum(count(r)) OVER (ORDER BY a), array_agg(r) FROM wr r GROUP BY a ORDER BY a;
+}
+expect {
+    1|2|2|{"(1,1,x)","(2,1,y)"}
+    2|1|3|{"(3,2,)"}
+    |1|4|{"(4,,)"}
+}

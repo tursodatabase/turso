@@ -250,16 +250,11 @@ test generate-series-rejects-aggregate-argument {
 expect error {
 }
 
-@compat-gap "syntax:window-function"
 test generate-series-rejects-window-function-argument {
     SELECT * FROM generate_series(1, 3, rank() OVER ()) AS g(n);
 }
 @sqlstate 42P20
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function rank\(\) is not supported
 }
 
 test select-null-renders-empty {
@@ -1302,17 +1297,12 @@ expect {
 }
 
 @setup array_items
-@compat-gap "syntax:window-function"
 test array-subquery-window-results-in-query-order {
     SELECT ARRAY(SELECT row_number() OVER (ORDER BY v) FROM array_items
                  WHERE v IN (2, 17) ORDER BY v DESC);
 }
 expect {
     {2,1}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 @setup array_items
@@ -1761,7 +1751,6 @@ expect {
 }
 
 @setup null_order
-@compat-gap "syntax:window-function"
 test window-order-by-puts-nulls-last {
     SELECT coalesce(x::text, 'N'), row_number() OVER (ORDER BY x) FROM v ORDER BY 2;
 }
@@ -1769,10 +1758,6 @@ expect {
     1|1
     2|2
     N|3
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 @setup null_order
@@ -2679,7 +2664,6 @@ expect @tursopg error {
     a key that the engine cannot compare as the dialect does
 }
 
-@compat-gap "syntax:RANGE offset over numeric"
 test window-range-offset-over-bigint-and-numeric {
     CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
     INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
@@ -2695,10 +2679,6 @@ expect {
     2.50|2
     4.00|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 test window-range-offset-over-date-is-an-error {
     CREATE TABLE range_dates(d date);
@@ -2707,10 +2687,6 @@ test window-range-offset-over-date-is-an-error {
 @sqlstate 0A000
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test window-range-decimal-offset-over-bigint-is-an-error {
@@ -2721,12 +2697,7 @@ test window-range-decimal-offset-over-bigint-is-an-error {
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
-@compat-gap "syntax:window-function"
 test window-range-string-and-bigint-offsets {
     CREATE TABLE range_strings(b bigint, i int4);
     INSERT INTO range_strings VALUES (1, 1), (2, 2), (4, 4);
@@ -2741,10 +2712,6 @@ expect {
     1|1
     2|2
     4|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 # A text compared with a time or timestamp takes the column's type first:
@@ -3325,17 +3292,12 @@ test error-order-by-position-past-the-select-list-of-a-union {
 @sqlstate 42P10
 expect error {}
 
-@compat-gap "syntax:window-function"
 test order-by-constant-inside-a-window-is-not-a-position {
     SELECT sum(x) OVER (ORDER BY 'k') FROM (VALUES (1), (2)) AS v(x);
 }
 expect {
     3
     3
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 setup distinct_rows {

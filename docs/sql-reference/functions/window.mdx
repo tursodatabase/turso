@@ -13,7 +13,7 @@ Turso supports the SQLite window function feature set: aggregate functions used 
 </Info>
 
 <Info>
-Through the PostgreSQL frontend, each call with an `OVER` clause fails with SQLSTATE 0A000.
+Through the PostgreSQL frontend, a window call follows PostgreSQL's rules. The ranking functions `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, and `ntile()` work, and so do `lag()` and `lead()`. An aggregate function with `OVER`, `first_value()`, `last_value()`, and `nth_value()` work with `PARTITION BY`, `ORDER BY`, named windows, `ROWS`, `RANGE`, and `GROUPS` frames with or without an offset (`<expression> PRECEDING` or `<expression> FOLLOWING`), and `EXCLUDE`. An aggregate function also takes `FILTER`. An offset is computed one time, before the first row. A NULL offset fails with SQLSTATE 22004, and a negative offset fails with SQLSTATE 22013. `RANGE` with an offset needs one `ORDER BY` value whose type has an `in_range` function for the type of the offset, so an offset over a `date` value must be an `interval`. An offset cannot read a column of its query (SQLSTATE 42P10), also not in a subquery. `lag()` and `lead()` ignore their frame, but a wrong offset is an error for them. A NULL or negative offset is not an error for a ranking function.
 </Info>
 
 ## Syntax

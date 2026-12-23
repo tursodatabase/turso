@@ -58,31 +58,20 @@ expect {
     2
 }
 
-@compat-gap "syntax:window-function"
 test window-function-of-a-function-the-resolver-chooses {
     SELECT count(isfinite(date '2026-01-01')) OVER ();
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
-@compat-gap "syntax:window-function"
 test window-function-filter-with-a-comparison-with-a-string-literal {
     SELECT count(*) FILTER (WHERE 1 = '1') OVER ();
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
-@compat-gap "syntax:window-function"
 test window-partition-by-a-comparison-with-a-string-literal {
     CREATE TABLE t (n int);
     INSERT INTO t VALUES (1), (2);
@@ -92,12 +81,7 @@ expect {
     1
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
-@compat-gap "syntax:window-function"
 test window-order-by-a-comparison-with-a-string-literal {
     CREATE TABLE t (n int);
     INSERT INTO t VALUES (1), (2);
@@ -106,8 +90,4 @@ test window-order-by-a-comparison-with-a-string-literal {
 expect {
     3
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }

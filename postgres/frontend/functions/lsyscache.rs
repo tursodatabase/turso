@@ -123,6 +123,9 @@ pub(crate) const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
 // The support function numbers of a B-tree and of a hash operator class
 // (`access/nbtree.h`, `access/hash.h`).
 pub(crate) const BTORDER_PROC: i16 = 1;
+/// The number of the B-tree support function `in_range`. It says if a value is inside a RANGE
+/// frame.
+pub(crate) const BTINRANGE_PROC: i16 = 3;
 pub(crate) const HASHSTANDARD_PROC: i16 = 1;
 const HASHEXTENDED_PROC: i16 = 2;
 
@@ -806,7 +809,7 @@ pub(super) fn get_opfamily_proc(opfamily: Oid, lefttype: Oid, righttype: Oid, pr
 /// operator `opno` is the `<` or the `>` of a type, with that type and the
 /// strategy number of the operator ([BT_LESS_STRATEGY_NUMBER] or
 /// [BT_GREATER_STRATEGY_NUMBER]). None when the operator orders nothing.
-pub(super) fn get_ordering_op_properties(opno: Oid) -> Option<(Oid, Oid, i16)> {
+pub(crate) fn get_ordering_op_properties(opno: Oid) -> Option<(Oid, Oid, i16)> {
     // PostgreSQL reads the rows in the order of the index on
     // (amopopr, amoppurpose, amopfamily) and takes the first that fits.
     let mut rows: Vec<_> = PG_AMOP.iter().filter(|amop| amop.amopopr == opno).collect();

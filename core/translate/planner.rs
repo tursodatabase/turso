@@ -7,10 +7,12 @@ use super::{
     },
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
-use crate::dialect::ClauseKind;
+use crate::dialect::{ClauseKind, Refusal, WindowPart};
 use crate::translate::bind::BindContext;
 use crate::translate::plan::BitSet;
-use crate::translate::plan::{JoinedTable, OuterQueryReference, Window, WindowFunction};
+use crate::translate::plan::{
+    JoinedTable, NamedWindowDef, OuterQueryReference, Window, WindowFunction,
+};
 use crate::translate::{
     emitter::Resolver,
     expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
@@ -234,10 +236,10 @@ pub(super) fn link_window_function(
         let over_effective: std::borrow::Cow<'_, ast::Over> = match over_clause {
             ast::Over::Window(window) if window.base.is_some() => {
                 std::borrow::Cow::Owned(ast::Over::Window(chain_inline_window_base(
-                    resolver.schema().ident_rules(),
                     window,
                     named_windows,
                     windows,
+                    resolver,
                 )?))
             }
             _ => std::borrow::Cow::Borrowed(over_clause),
@@ -268,15 +270,7 @@ pub(super) fn link_window_function(
                     // Named windows store their FRAME clause on the
                     // `NamedWindowDef`. Look it up and validate the
                     // clause as this function's user_frame.
-                    let window_name =
-                        normalize_ident(resolver.schema().ident_rules(), name.as_str());
-                    let def = named_windows
-                        .iter()
-                        .rfind(|d| d.name == window_name)
-                        .ok_or_else(|| crate::LimboError::UndefinedObject {
-                            kind: "window",
-                            name: window_name.to_string(),
-                        })?;
+                    let def = find_named_window(name, named_windows, resolver)?;
                     // `bound` may already be `None` (taken on an earlier
                     // attachment), but the def's order_by length we
                     // need for validation lives on `bound`. After take
@@ -286,7 +280,7 @@ pub(super) fn link_window_function(
                         Some(b) => b.order_by.len(),
                         None => windows
                             .iter()
-                            .rfind(|w| w.name.as_ref() == Some(&window_name))
+                            .rfind(|w| w.name.as_ref() == Some(&def.name))
                             .expect("sister Window exists after def bound was taken")
                             .order_by
                             .len(),
@@ -338,7 +332,7 @@ fn resolve_effective_frame(
     func: &AccumulatorFunc,
     user_frame: Option<crate::translate::plan::Frame>,
 ) -> Result<crate::translate::plan::Frame> {
-    use crate::ast::{FrameBound, FrameMode};
+    use crate::ast::FrameBound;
     use crate::translate::plan::Frame;
 
     // Built-ins with a coerced frame ignore the user clause entirely
@@ -350,12 +344,7 @@ fn resolve_effective_frame(
     }
 
     let Some(frame) = user_frame else {
-        return Ok(Frame {
-            mode: FrameMode::Range,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: None,
-        });
+        return Ok(Frame::default());
     };
     // min/max use SQLite's per-function sorted-index strategy.
     // group_concat and json_group_* maintain removable-prefix state in
@@ -419,22 +408,13 @@ fn resolve_effective_frame(
 /// The result inherits the base's PARTITION BY (and its ORDER BY when the
 /// spec has none), keeps its own frame clause, and drops the base ref.
 fn chain_inline_window_base(
-    rules: &dyn crate::schema::ident::IdentRules,
     window: &ast::Window,
-    named_windows: &[crate::translate::plan::NamedWindowDef],
+    named_windows: &[NamedWindowDef],
     windows: &[Window],
+    resolver: &Resolver,
 ) -> Result<ast::Window> {
     let base = window.base.as_ref().expect("caller checked base.is_some()");
-    let base_name = normalize_ident(rules, base.as_str());
-    let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-        return Err(crate::LimboError::UndefinedObject {
-            kind: "window",
-            name: base_name,
-        });
-    };
-    if !window.partition_by.is_empty() {
-        crate::bail_parse_error!("cannot override PARTITION clause of window: {}", base_name);
-    }
+    let base_def = find_named_window(base, named_windows, resolver)?;
     // The base's bound clauses move into the first `Window` attached under
     // its name, so read them from wherever they currently live.
     let (base_partition, base_order) = match base_def.bound.as_ref() {
@@ -442,20 +422,12 @@ fn chain_inline_window_base(
         None => {
             let sister = windows
                 .iter()
-                .rfind(|w| w.name.as_deref() == Some(base_name.as_str()))
+                .rfind(|w| w.name.as_ref() == Some(&base_def.name))
                 .expect("sister Window must exist after the named def's bound was taken");
             (sister.partition_by.clone(), sister.order_by.clone())
         }
     };
-    if !base_order.is_empty() && !window.order_by.is_empty() {
-        crate::bail_parse_error!("cannot override ORDER BY clause of window: {}", base_name);
-    }
-    if base_def.user_frame_clause.is_some() {
-        crate::bail_parse_error!(
-            "cannot override frame specification of window: {}",
-            base_name
-        );
-    }
+    check_window_base(base_def, !base_order.is_empty(), window, true, resolver)?;
     let mut merged = window.clone();
     merged.base = None;
     merged.partition_by = base_partition.into_iter().map(Box::new).collect();
@@ -470,6 +442,54 @@ fn chain_inline_window_base(
             .collect();
     }
     Ok(merged)
+}
+
+/// The window that `OVER name` or `(name ...)` names. The last one with that name wins.
+pub(super) fn find_named_window<'a>(
+    name: &ast::Name,
+    named_windows: &'a [NamedWindowDef],
+    resolver: &Resolver,
+) -> Result<&'a NamedWindowDef> {
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+    named_windows
+        .iter()
+        .rfind(|def| def.name == name)
+        .ok_or_else(|| {
+            resolver
+                .catalog
+                .dialect
+                .refusal_error(Refusal::MissingWindow { name: &name })
+        })
+}
+
+/// Checks what the window `own` writes itself when it builds on the window `base`, as SQLite's
+/// sqlite3WindowChain and PostgreSQL's transformWindowDefinitions. `over` is true for an OVER
+/// clause, and false for a window of the WINDOW clause.
+pub(super) fn check_window_base(
+    base: &NamedWindowDef,
+    base_has_order_by: bool,
+    own: &ast::Window,
+    over: bool,
+    resolver: &Resolver,
+) -> Result<()> {
+    let part = if !own.partition_by.is_empty() {
+        WindowPart::PartitionBy
+    } else if base_has_order_by && !own.order_by.is_empty() {
+        WindowPart::OrderBy
+    } else if base.user_frame_clause.is_some() {
+        WindowPart::Frame {
+            only_parentheses: over && own.order_by.is_empty() && own.frame_clause.is_none(),
+        }
+    } else {
+        return Ok(());
+    };
+    Err(resolver
+        .catalog
+        .dialect
+        .refusal_error(Refusal::WindowOverride {
+            window: &base.name,
+            part,
+        }))
 }
 
 fn resolve_window<'a>(
