@@ -2212,18 +2212,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     #[spec(requires: self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire))]
     fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
         let mut publish_err = None;
-        // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the
-        // mvstore. The clock lock excludes concurrent `begin_tx` publication; the publish
-        // drain bit excludes new begins before they reach the clock lock.
-        let sm = self as *mut Self;
-        self.mvstore.clock.get_timestamp(|ts| {
-            // SAFETY: see above. `ts` is this publish's clock timestamp; pass it as the commit ts
-            // for passive sequence-compaction deletes (see apply_checkpoint_publish_window).
-            if let Err(err) =
-                unsafe { (*sm).apply_checkpoint_publish_window(materialized_at, Some(ts)) }
-            {
-                publish_err = Some(err);
-            }
+        // The clock lock excludes concurrent `begin_tx` publication; the publish drain bit
+        // excludes new begins before they reach the clock lock.
+        let mvstore = self.mvstore.clone();
+        mvstore.clock.get_timestamp(|ts| {
+            // `ts` is this publish's clock timestamp; pass it as the commit ts for passive
+            // sequence-compaction deletes (see apply_checkpoint_publish_window).
+            publish_err = self
+                .apply_checkpoint_publish_window(materialized_at, Some(ts))
+                .err();
         });
         self.mvstore.end_passive_publish_window();
         if let Some(err) = publish_err {
