@@ -361,6 +361,7 @@ PRAGMA cache_size = -2000;         -- negative: kilobytes of memory
 ### cache_spill
 
 Enables or disables cache spilling (writing dirty pages to the WAL before the cache is full).
+As in SQLite, a value that is not a number and not a boolean word, such as `-5`, enables it.
 
 ```sql
 PRAGMA cache_spill;

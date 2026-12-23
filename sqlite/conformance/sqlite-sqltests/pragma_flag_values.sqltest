@@ -145,3 +145,29 @@ test pragma-flag-refuses-a-digit-separator {
 }
 expect error {
 }
+
+# cache_spill also takes a size. So a value that is not a number and not a
+# boolean word turns it on, except a negative zero.
+test pragma-cache-spill-reads-other-values-as-on {
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = .5;
+    SELECT cache_spill != 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = -5;
+    SELECT cache_spill != 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = maybe;
+    SELECT cache_spill != 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = -0;
+    SELECT cache_spill != 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = 1;
+    PRAGMA cache_spill = 0;
+    SELECT cache_spill != 0 FROM pragma_cache_spill;
+}
+expect {
+    1
+    1
+    1
+    0
+    0
+}

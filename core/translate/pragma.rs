@@ -394,7 +394,10 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            let enabled = parse_pragma_enabled(&value);
+            // In SQLite the value can also be a size. A text that is neither a
+            // number nor a boolean word enables the spill, except a size of zero.
+            let text = pragma_value_text(&value);
+            let enabled = pragma_boolean(&text, pragma_int32(&text) != Some(0));
             connection.get_pager().set_spill_enabled(enabled);
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
@@ -1869,39 +1872,67 @@ fn query_pragma(
     }
 }
 
-/// Reads the value of a flag pragma as sqlite3GetBoolean() of SQLite does. A
-/// text that starts with a digit is an integer: its integer part if that fits
-/// in 32 bits, else zero. SQLite keeps the low 8 bits of the integer, so 256
-/// is false; SQLite 3.54 removed that step. Of the other texts only on, yes
-/// and true are true, so a negative number is false.
+/// Reads the value of a flag pragma: on or off.
 fn parse_pragma_enabled(expr: &Expr) -> bool {
-    let text = match expr {
-        Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str(),
-        Expr::Name(name) | Expr::Id(name) => name.as_str(),
-        Expr::Unary(ast::UnaryOperator::Positive, operand) => match &**operand {
-            Expr::Literal(Literal::Numeric(text)) => text.as_str(),
-            _ => "",
-        },
-        _ => "",
-    };
-    if !text.starts_with(|c: char| c.is_ascii_digit()) {
-        return match_ignore_ascii_case!(match text.as_bytes() {
-            b"on" | b"yes" | b"true" => true,
-            _ => false,
-        });
+    pragma_boolean(&pragma_value_text(expr), false)
+}
+
+/// The text of a pragma value as SQLite passes it to a pragma: a plus sign is
+/// not part of it, and a minus sign is.
+fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
+    match expr {
+        Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str().into(),
+        Expr::Name(name) | Expr::Id(name) => name.as_str().into(),
+        Expr::Unary(ast::UnaryOperator::Positive, operand) => pragma_value_text(operand),
+        Expr::Unary(ast::UnaryOperator::Negative, operand) => {
+            format!("-{}", pragma_value_text(operand)).into()
+        }
+        _ => "".into(),
     }
-    let hex = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
-    let (digits, radix) = match hex {
-        Some(hex) => (hex, 16),
-        None => (text, 10),
+}
+
+/// sqlite3GetBoolean() of SQLite. A text that starts with a digit is an
+/// integer, of which SQLite keeps the low 8 bits, so 256 is false; SQLite 3.54
+/// removed that step. Of the other texts on, yes and true are true, and off,
+/// no and false are false. Each other text has the value `default`.
+fn pragma_boolean(text: &str, default: bool) -> bool {
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        return pragma_int32(text).unwrap_or(0) as u8 != 0;
+    }
+    match_ignore_ascii_case!(match text.as_bytes() {
+        b"on" | b"yes" | b"true" => true,
+        b"off" | b"no" | b"false" => false,
+        _ => default,
+    })
+}
+
+/// sqlite3GetInt32() of SQLite: the integer at the start of `text`, if there
+/// is one and it fits in 32 bits. The text after the integer is ignored.
+fn pragma_int32(text: &str) -> Option<i32> {
+    let leading = |digits: &str, radix: u32| -> usize {
+        digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len())
     };
-    let end = digits
-        .find(|c: char| !c.is_digit(radix))
-        .unwrap_or(digits.len());
-    i32::from_str_radix(&digits[..end], radix).is_ok_and(|v| v as u8 != 0)
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    // Only a text without a sign can be hexadecimal.
+    if digits.len() == text.len() {
+        let hex = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
+        if let Some(hex) = hex {
+            return i32::from_str_radix(&hex[..leading(hex, 16)], 16).ok();
+        }
+    }
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits[..leading(digits, 10)].parse().ok()?;
+    i32::try_from(if negative { -value } else { value }).ok()
 }
 
 fn find_index_or_without_rowid_primary_key(
