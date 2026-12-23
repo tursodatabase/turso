@@ -1399,6 +1399,168 @@ expect {
     9
 }
 
+# SQLite's parser builds the same expression for `a IS NULL` and `a ISNULL`,
+# and for `a IS NOT NULL`, `a NOT NULL` and `a NOTNULL` (binaryToUnaryIfNull).
+# So each matches the other.
+test compound-order-by-is-null-matches-isnull {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (NULL), (2);
+    SELECT a IS NULL FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+    SELECT a ISNULL FROM t UNION ALL SELECT 5 ORDER BY a IS NULL;
+    SELECT a IS NOT NULL FROM t UNION ALL SELECT 5 ORDER BY a NOTNULL;
+    SELECT a NOT NULL FROM t UNION ALL SELECT 5 ORDER BY a IS NOT NULL;
+    SELECT a IS (NULL) FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+    SELECT a IS NOT DISTINCT FROM NULL FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+}
+expect {
+    0
+    0
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    0
+    1
+    5
+}
+
+# SQLite keeps an integer literal that fits in 32 bits as its value, so `0x2`,
+# `0_2` and `2` are the same. It compares another number by its text without
+# digit separators.
+test compound-order-by-integer-literals-match-by-value {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+0x2;
+    SELECT a+0x2 FROM t UNION ALL SELECT 0 ORDER BY a+0_2;
+    SELECT a+3000000000 FROM t UNION ALL SELECT 0 ORDER BY a+3_000_000_000;
+}
+expect {
+    0
+    3
+    4
+    5
+    0
+    3
+    4
+    5
+    0
+    3000000001
+    3000000002
+    3000000003
+}
+
+# SQLite's parser builds `a NOT IN (1)`, `a NOT BETWEEN 1 AND 2` and
+# `a NOT LIKE p` as NOT over the test without NOT. A sign before a unary plus
+# takes the place of the plus, so `-+a` and `-(+a)` are `-a`. So each of these
+# terms matches the result column.
+test compound-order-by-not-forms-and-unary-plus-match-as-in-sqlite {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a NOT IN (1) FROM t UNION ALL SELECT 5 ORDER BY NOT (a IN (1));
+    SELECT NOT (a IN (1)) FROM t UNION ALL SELECT 5 ORDER BY a NOT IN (1);
+    SELECT a NOT BETWEEN 1 AND 2 FROM t UNION ALL SELECT 5 ORDER BY NOT a BETWEEN 1 AND 2;
+    SELECT a NOT LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY NOT a LIKE '1';
+    SELECT -a FROM t UNION ALL SELECT 9 ORDER BY -+a;
+    SELECT -a FROM t UNION ALL SELECT 9 ORDER BY -(+a);
+    SELECT +a FROM t UNION ALL SELECT 9 ORDER BY ++a;
+}
+expect {
+    0
+    1
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    1
+    1
+    5
+    -3
+    -2
+    -1
+    9
+    -3
+    -2
+    -1
+    9
+    1
+    2
+    3
+    9
+}
+
+# NOT and `~` keep the unary plus under them in SQLite's parser, so `NOT +a`
+# is not `NOT a`, and `~+a` is not `~a`.
+test compound-order-by-not-keeps-a-unary-plus {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT NOT a, NOT +a FROM t UNION ALL SELECT 9, -1 ORDER BY NOT +a;
+}
+expect {
+    9|-1
+    0|0
+    0|0
+}
+
+test compound-order-by-bitwise-not-over-a-unary-plus-matches-no-column {
+    CREATE TABLE t(a);
+    SELECT ~a FROM t UNION ALL SELECT 9 ORDER BY ~+a;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds `a ISNULL` only for a NULL that is written. With the
+# alias `n` of a NULL result column, `a IS n` is not `a ISNULL`, so the term
+# matches the third column of the second SELECT.
+test compound-order-by-is-over-an-alias-of-null-is-no-null-test {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT NULL AS n, a IS NULL, 5 FROM t UNION ALL SELECT 1, 9, a IS n FROM (SELECT 0 AS a, 0 AS n) ORDER BY a IS n;
+}
+expect {
+    1|9|1
+    |0|5
+    |0|5
+}
+
+test compound-order-by-float-literal-matches-no-integer-literal {
+    CREATE TABLE t(a);
+    SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+2.0;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-integer-beyond-32-bits-matches-only-the-same-text {
+    CREATE TABLE t(a);
+    SELECT a+4294967296 FROM t UNION ALL SELECT 0 ORDER BY a+0x100000000;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 # As in SQLite's resolveOrderByTermToExprList, a term names only the tables of
 # its SELECT. In a subquery, a column of the enclosing query matches no result
 # column, also inside an aggregate call.
@@ -1510,6 +1672,31 @@ expect {
     3|cherry
     4|date
     5|elderberry
+}
+
+# SQLite's parser merges a sign with the unary plus under it as written,
+# before an alias takes the place of its name. So with `+a AS x`, `-x` is
+# `-(+a)` in the first SELECT, which matches no result column there, and the
+# second SELECT decides the term. When no other SELECT resolves the term, it
+# matches no column.
+test compound-order-by-sign-over-the-alias-of-a-unary-plus {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 5);
+    SELECT +a AS x, -a FROM t UNION ALL SELECT -x, b FROM (SELECT a AS x, b FROM t) ORDER BY -x;
+}
+expect {
+    -2|5
+    -1|10
+    1|-1
+    2|-2
+}
+
+test compound-order-by-sign-over-the-alias-of-a-unary-plus-matches-no-column {
+    CREATE TABLE t(a, b);
+    SELECT -a AS y, +a AS x FROM t UNION ALL SELECT 0, 7 ORDER BY -x;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
 }
 
 # As SQLite's sqlite3ExprIsInteger, a column position can be under any

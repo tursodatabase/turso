@@ -23,6 +23,7 @@ use crate::translate::expr::{
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
+use crate::translate::optimizer::constraints::null_test;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
@@ -2601,6 +2602,22 @@ fn resolve_compound_order_by_expr(
         // sets db->suppressErr) and tries the next arm, and reports that the
         // term matches no column when no arm matches.
         let mut bound_expr = expr.clone();
+        // SQLite's parser builds the tree of the term as written, before an
+        // alias of a result column takes the place of its name below.
+        as_sqlite_parse_tree(&mut bound_expr)?;
+        // An alias stands for its result column as SQLite's parser built it.
+        let alias_columns = if first_arm_name {
+            Vec::new()
+        } else {
+            plan.result_columns
+                .iter()
+                .map(|column| {
+                    let mut column = column.clone();
+                    as_sqlite_parse_tree(&mut column.expr)?;
+                    Ok(column)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut table_references = plan.table_references.clone();
         // The term is only compared with the result columns, so the error
         // that the binder holds for a misused aggregate call is dropped.
@@ -2625,7 +2642,7 @@ fn resolve_compound_order_by_expr(
             // stands for the expression of that column. So `x+1` is `a+1` in
             // `SELECT a AS x, a+1 FROM t`. The term is only compared with the
             // result columns, so a subquery in the column is not copied.
-            term_scope.aliases = &plan.result_columns;
+            term_scope.aliases = &alias_columns;
             term_scope.aliases_before_columns = false;
             term_scope.alias_is_result_column = true;
         }
@@ -2655,12 +2672,14 @@ fn resolve_compound_order_by_expr(
 /// Whether the bound compound ORDER BY term `term` is the expression of the
 /// result column `column`, as SQLite's sqlite3ExprCompare decides it. It
 /// compares the operands in the order written, so `a+1` is not `1+a`.
+/// `term` must have the tree of SQLite's parser, see [as_sqlite_parse_tree].
 fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
     let mut term = term.clone();
     as_sqlite_tree(&mut term)?;
     // A COLLATE of the result column does not keep the term from matching it.
     for column in [column, skip_parens_and_collate(column)] {
         let mut column = column.clone();
+        as_sqlite_parse_tree(&mut column)?;
         as_sqlite_tree(&mut column)?;
         if exprs_are_equivalent_as_written(&term, &column) {
             return Ok(true);
@@ -2676,10 +2695,27 @@ fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
 /// `rowid` are the same expression when `id` is the INTEGER PRIMARY KEY of
 /// the table. A call `f(*)` is the call `f()`, because SQLite's parser
 /// builds both with no argument list (sqlite3ExprFunction). So `count()` is
-/// `count(*)`.
+/// `count(*)`. The parser also builds `a NOT IN (1)`, `a NOT BETWEEN 1 AND 2`
+/// and `a NOT LIKE p` as NOT over the test without NOT, so `a NOT IN (1)` is
+/// `NOT (a IN (1))`. An integer literal that fits in 32 bits is its value
+/// (EP_IntValue in sqlite3ExprAlloc), so `0x2` is `2`. Any other number is
+/// its text without digit separators (sqlite3DequoteNumber).
 fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         match node {
+            Expr::InList { not, .. } | Expr::Between { not, .. } | Expr::Like { not, .. }
+                if *not =>
+            {
+                *not = false;
+                let test = std::mem::replace(node, Expr::Literal(ast::Literal::Null));
+                *node = Expr::Unary(ast::UnaryOperator::Not, Box::new(test));
+            }
+            Expr::Literal(ast::Literal::Numeric(text)) => {
+                *text = match int32_literal(text) {
+                    Some(value) => value.to_string(),
+                    None => text.replace('_', ""),
+                };
+            }
             Expr::Column {
                 database,
                 table,
@@ -2713,6 +2749,56 @@ fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
     Ok(())
 }
 
+/// Makes `expr`, an expression as written, the tree that SQLite's parser
+/// builds for it where that tree differs from the tree of Turso's parser.
+/// The parser merges a sign with the unary plus under it, so `-+a` is `-a`
+/// and `+(+a)` is `+a`, but NOT and `~` keep the plus under them, so
+/// `NOT +a` is not `NOT a`. It builds `a ISNULL` for `a IS NULL`, and
+/// `a NOTNULL` for `a IS NOT NULL` (binaryToUnaryIfNull), for a NULL that is
+/// written there. The parser does this to the expression as written, before
+/// the binder puts the expression of an alias in the place of its name. So
+/// with `+a AS x`, `-x` is `-(+a)`, which is not `-a`, and with an alias `n`
+/// of a NULL result column, `a IS n` is not `a ISNULL`.
+fn as_sqlite_parse_tree(expr: &mut ast::Expr) -> Result<()> {
+    walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand) =
+            node
+        {
+            while let Some(plus_operand) = take_unary_plus_operand(operand) {
+                *operand = plus_operand;
+            }
+        }
+        if let Some((_, is_null)) = null_test(node) {
+            if let Expr::Binary(operand, ..) = node {
+                let operand =
+                    std::mem::replace(operand, Box::new(Expr::Literal(ast::Literal::Null)));
+                *node = if is_null {
+                    Expr::IsNull(operand)
+                } else {
+                    Expr::NotNull(operand)
+                };
+            }
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Takes the operand out of `expr` when `expr` is a unary plus, in any
+/// number of parentheses, for which SQLite's parser keeps no node.
+fn take_unary_plus_operand(expr: &mut ast::Expr) -> Option<Box<ast::Expr>> {
+    match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            take_unary_plus_operand(&mut exprs[0])
+        }
+        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => Some(std::mem::replace(
+            operand,
+            Box::new(ast::Expr::Literal(ast::Literal::Null)),
+        )),
+        _ => None,
+    }
+}
+
 /// The column position of an ORDER BY or GROUP BY term, read as SQLite's
 /// sqlite3ExprIsInteger reads it: an integer literal that fits in 32 bits,
 /// under any number of unary plus and minus signs, such as `+2` or `-(-2)`.
@@ -2725,19 +2811,23 @@ fn column_position(term: &ast::Expr) -> Option<i64> {
         ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
             column_position(operand).map(|position| -position)
         }
-        ast::Expr::Literal(ast::Literal::Numeric(text)) => {
-            let value = crate::util::parse_numeric_literal(text).ok()?.as_int()?;
-            // A hexadecimal literal of 2^63 or more has a negative value, but
-            // sqlite3GetInt32 takes no hexadecimal literal of 2^31 or more as
-            // a position. Only a literal with a sign has a negative value
-            // otherwise.
-            if value < 0 && !text.starts_with('-') {
-                return None;
-            }
-            i32::try_from(value).ok().map(i64::from)
-        }
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => int32_literal(text).map(i64::from),
         _ => None,
     }
+}
+
+/// The value of the numeric literal `text` when it is an integer that
+/// sqlite3GetInt32 reads: one that fits in 32 bits. It can be hexadecimal or
+/// have digit separators, such as `0x2` or `0_2`.
+fn int32_literal(text: &str) -> Option<i32> {
+    let value = crate::util::parse_numeric_literal(text).ok()?.as_int()?;
+    // A hexadecimal literal of 2^63 or more has a negative value, but
+    // sqlite3GetInt32 takes no hexadecimal literal of 2^31 or more. Only a
+    // literal with a sign has a negative value otherwise.
+    if value < 0 && !text.starts_with('-') {
+        return None;
+    }
+    i32::try_from(value).ok()
 }
 
 /// The index of the result column that the column position `position` of

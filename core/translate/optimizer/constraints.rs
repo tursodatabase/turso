@@ -1872,9 +1872,16 @@ fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> boo
 }
 
 /// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
-/// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`.
-fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
-    let is_null_literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+/// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`. The NULL can be in
+/// parentheses, as in `x IS (NULL)`: SQLite's parser keeps no node for them,
+/// so it builds `x ISNULL` for it too (binaryToUnaryIfNull).
+pub(in crate::translate) fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+    let is_null_literal = |expr: &ast::Expr| {
+        matches!(
+            unwrap_parens(expr).unwrap_or(expr),
+            ast::Expr::Literal(ast::Literal::Null)
+        )
+    };
     match unwrap_parens(expr).unwrap_or(expr) {
         ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),
         ast::Expr::NotNull(operand) => Some((operand.as_ref(), false)),
