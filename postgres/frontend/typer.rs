@@ -359,7 +359,12 @@ impl DialectTyper for PgTyper {
 
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
         match request {
-            AggregateRequest::Function(function) => crate::runtime::aggregate_code(self, function),
+            AggregateRequest::Function(function) => {
+                crate::runtime::aggregate_code(self, function, false)
+            }
+            AggregateRequest::Moving(function) => {
+                crate::runtime::aggregate_code(self, function, true)
+            }
             AggregateRequest::ArraySubLink { column } => crate::runtime::array_sublink_code(column),
         }
     }

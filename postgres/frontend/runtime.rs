@@ -620,10 +620,12 @@ impl SessionState for ImmutableSession {
 #[turso_macros::delegate(to = self.lookups)]
 impl CatalogLookup for ImmutableSession {}
 
-/// [turso_core::dialect::DialectTyper::agg_func] for `function`.
+/// [turso_core::dialect::DialectTyper::agg_func] for `function`. `moving` is true for a window
+/// frame whose start moves.
 pub(crate) fn aggregate_code(
     typer: &PgTyper,
     function: ast::FunctionId,
+    moving: bool,
 ) -> Result<Arc<dyn DialectAggFunc>> {
     match code_of(typer.catalog(), function.0)? {
         Code::Aggregate {
@@ -631,12 +633,22 @@ pub(crate) fn aggregate_code(
             transition,
             finish,
             ..
-        } => Ok(Arc::new(PgAggregateCode {
-            typer: typer.typer().clone(),
-            aggregate,
-            transition,
-            finish,
-        })),
+        } => {
+            let moving_parts = moving.then(|| AggregateParts::moving(aggregate)).flatten();
+            Ok(Arc::new(PgAggregateCode {
+                typer: typer.typer().clone(),
+                aggregate,
+                parts: moving_parts.unwrap_or(AggregateParts {
+                    transition,
+                    inverse: None,
+                    finish,
+                    transition_type: aggregate.aggtranstype,
+                    initial_value: aggregate.agginitval,
+                    final_extra: aggregate.aggfinalextra,
+                    final_modify: aggregate.aggfinalmodify,
+                }),
+            }))
+        }
         Code::Sql | Code::Port(..) => {
             panic!(
                 "a typed node names the aggregate {}, which is not one",
@@ -741,8 +753,53 @@ struct PgAggregateCode {
     /// Example: the transition type of `max(mood_column)` is `anyenum`, which resolves to `mood`.
     typer: TyperState,
     aggregate: &'static PgAggregate,
+    parts: AggregateParts,
+}
+
+/// The functions and the state type that run an aggregate. Some aggregates have a second set for a
+/// window frame whose start moves (moving-aggregate mode). Example: `sum(int4)` normally keeps a
+/// bigint, and in such a frame it keeps the count and the sum, as in `{2,10}`.
+struct AggregateParts {
     transition: (&'static PgProc, PgFunction),
+    /// The inverse transition function, which takes a row out. Only in the second set.
+    inverse: Option<(&'static PgProc, PgFunction)>,
     finish: Option<(&'static PgProc, PgFunction)>,
+    transition_type: Oid,
+    initial_value: Option<&'static str>,
+    /// See aggfinalextra and aggfinalmodify in pg_aggregate.
+    final_extra: bool,
+    final_modify: char,
+}
+
+impl AggregateParts {
+    /// The second set of `aggregate`. None when it has no such set.
+    fn moving(aggregate: &'static PgAggregate) -> Option<Self> {
+        if aggregate.aggminvtransfn == INVALID_OID {
+            return None;
+        }
+        let port = |function: Oid| {
+            let row = PgProc::by_oid(function)
+                .unwrap_or_else(|| panic!("pg_aggregate names the function {function}"));
+            let port = crate::functions::implementation(function)
+                .unwrap_or_else(|| panic!("{} has no port", row.proname));
+            (row, port)
+        };
+        let transition = port(aggregate.aggmtransfn);
+        let inverse = port(aggregate.aggminvtransfn);
+        assert_eq!(
+            transition.0.proisstrict, inverse.0.proisstrict,
+            "strictness of aggregate's forward and inverse transition functions must match"
+        );
+        Some(Self {
+            transition,
+            inverse: Some(inverse),
+            finish: (aggregate.aggmfinalfn != INVALID_OID).then(|| port(aggregate.aggmfinalfn)),
+            transition_type: aggregate.aggmtranstype,
+            initial_value: aggregate.aggminitval,
+            final_extra: aggregate.aggmfinalextra,
+            final_modify: aggregate.aggmfinalmodify,
+        })
+    }
 }
 
 impl std::fmt::Debug for PgAggregateCode {
@@ -756,11 +813,13 @@ impl std::fmt::Debug for PgAggregateCode {
 impl DialectAggFunc for PgAggregateCode {
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
         let argument_types: Vec<Oid> = context.site.arguments.iter().map(|ty| ty.ty.id.0).collect();
-        let transition_type = self
-            .typer
-            .resolve_aggregate_transtype(self.aggregate.aggfnoid, &argument_types)?;
+        let transition_type = self.typer.resolve_aggregate_transtype(
+            self.aggregate.aggfnoid,
+            self.parts.transition_type,
+            &argument_types,
+        )?;
         // The transition type's input function reads `agginitval`.
-        let value = match self.aggregate.agginitval {
+        let value = match self.parts.initial_value {
             None => Value::Null,
             Some(text) => {
                 let session = ConnectionSession::of_call(context)?;
@@ -776,15 +835,16 @@ impl DialectAggFunc for PgAggregateCode {
         let mut transition_arguments = vec![transition_type];
         transition_arguments.extend(&argument_types[direct..]);
         let mut final_arguments = vec![transition_type];
-        if self.aggregate.aggfinalextra {
+        if self.parts.final_extra {
             final_arguments.extend(&argument_types);
         } else {
             final_arguments.extend(&argument_types[..direct]);
         }
         let collation = context.site.input_collation.0;
         Ok(Box::new(PgAggregateState {
-            transition: self.transition,
-            finish: self.finish,
+            transition: self.parts.transition,
+            inverse: self.parts.inverse,
+            finish: self.parts.finish,
             transition_site: Site {
                 arg_types: transition_arguments,
                 return_type: transition_type,
@@ -798,18 +858,24 @@ impl DialectAggFunc for PgAggregateCode {
                 variadic: false,
             },
             is_internal: transition_type == INTERNALOID,
-            final_reads_only: self.aggregate.aggfinalmodify == 'r',
-            no_value: matches!(value, Value::Null),
+            final_reads_only: self.parts.final_modify == 'r',
+            initial_value: value.clone(),
             value,
+            rows: 0,
             internal: Mutex::new(None),
             arguments: Vec::new(),
         }))
+    }
+
+    fn removes_rows(&self) -> bool {
+        self.parts.inverse.is_some()
     }
 }
 
 /// The transition state of one aggregate call for one group.
 struct PgAggregateState {
     transition: (&'static PgProc, PgFunction),
+    inverse: Option<(&'static PgProc, PgFunction)>,
     finish: Option<(&'static PgProc, PgFunction)>,
     transition_site: Site,
     final_site: Site,
@@ -817,9 +883,11 @@ struct PgAggregateState {
     is_internal: bool,
     /// True when the final function does not change the state (aggfinalmodify `r`).
     final_reads_only: bool,
+    initial_value: Value,
     value: Value,
-    /// No row set the value yet: the initial value is NULL and the transition has not run.
-    no_value: bool,
+    /// How many rows are in the value (transValueCount). A strict transition function skips a row
+    /// with a NULL argument, and that row does not count.
+    rows: u64,
     /// Only the statement's thread reads it. The lock makes the state `Sync`, as core needs.
     internal: Mutex<Internal>,
     /// Kept between rows to avoid an allocation per row.
@@ -846,6 +914,22 @@ impl PgAggregateState {
 }
 
 impl PgAggregateState {
+    /// Calls `port`, the transition function or its inverse, on the state and the row `args`.
+    fn transition(
+        &mut self,
+        context: &CallContext<'_>,
+        port: PgFunction,
+        args: &[Register],
+    ) -> Result<Value> {
+        self.arguments.clear();
+        self.arguments
+            .push(std::mem::replace(&mut self.value, Value::Null));
+        self.arguments
+            .extend(args.iter().map(|arg| arg.get_value().clone()));
+        let session = ConnectionSession::of_call(context)?;
+        self.call(port, &self.transition_site, &session)
+    }
+
     /// Calls `port` on `self.arguments` with the `internal` state.
     fn call(&self, port: PgFunction, site: &Site, session: &dyn Session) -> Result<Value> {
         let mut internal = self.internal.lock().unwrap();
@@ -867,29 +951,64 @@ impl AggregateState for PgAggregateState {
             {
                 return Ok(());
             }
-            if self.no_value {
+            if self.rows == 0 && self.value_is_null() {
                 // The first non-NULL input becomes the value. CREATE AGGREGATE checks that the
                 // types are binary compatible in this case.
                 self.value = args[0].get_value().clone();
-                self.no_value = false;
+                self.rows = 1;
                 return Ok(());
             }
             if self.value_is_null() {
                 return Ok(());
             }
         }
-        self.arguments.clear();
-        self.arguments
-            .push(std::mem::replace(&mut self.value, Value::Null));
-        self.arguments
-            .extend(args.iter().map(|arg| arg.get_value().clone()));
-        let session = ConnectionSession::of_call(context)?;
-        let value = self.call(port, &self.transition_site, &session)?;
+        let value = self.transition(context, port, args)?;
         if !self.is_internal {
             self.value = value;
         }
-        self.no_value = false;
+        assert!(
+            self.inverse.is_none() || !self.value_is_null(),
+            "moving-aggregate transition function must not return null"
+        );
+        self.rows += 1;
         Ok(())
+    }
+
+    /// Port of `advance_windowaggregate_base` (nodeWindowAgg.c).
+    fn remove(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<bool> {
+        let (row, port) = self
+            .inverse
+            .expect("core takes a row out only when there is an inverse function");
+        let any_null = args
+            .iter()
+            .any(|arg| matches!(arg.get_value(), Value::Null));
+        if row.proisstrict && any_null {
+            return Ok(true);
+        }
+        assert!(self.rows > 0, "there is a row to take out");
+        assert!(
+            !self.value_is_null(),
+            "aggregate transition value is NULL before inverse transition"
+        );
+        if self.rows == 1 {
+            // This is the last row. The state must be as new, which can be NULL, and the inverse
+            // function never gives that. `sum(x)` of no rows is NULL, not 0.
+            self.value = self.initial_value.clone();
+            *self.internal.get_mut().unwrap() = None;
+            self.rows = 0;
+            return Ok(true);
+        }
+        let value = self.transition(context, port, args)?;
+        // NULL means that the function cannot take the row out. An internal state stays in
+        // `internal`, and the function gives any other value for it.
+        if matches!(value, Value::Null) {
+            return Ok(false);
+        }
+        if !self.is_internal {
+            self.value = value;
+        }
+        self.rows -= 1;
+        Ok(true)
     }
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
@@ -901,8 +1020,8 @@ impl AggregateState for PgAggregateState {
     /// row needs it.
     fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
         // FIXME(pg-moving-aggregate): some final functions change the state. Then PostgreSQL uses
-        // other functions or gives an error. We cannot get here: no normal built-in aggregate
-        // does that, and we do not have CREATE AGGREGATE.
+        // the moving-aggregate functions or gives an error. We cannot get here: no normal built-in
+        // aggregate does that, and we do not have CREATE AGGREGATE.
         assert!(
             self.final_reads_only,
             "the final function of an aggregate with an OVER clause only reads the state"
@@ -1219,6 +1338,10 @@ impl DialectAggFunc for ArraySublink {
             state: Some(init_array_result_any(&session, self.input_type)?),
         }))
     }
+
+    fn removes_rows(&self) -> bool {
+        false
+    }
 }
 
 struct ArraySublinkState {
@@ -1246,6 +1369,10 @@ impl AggregateState for ArraySublinkState {
             self.input_type,
         )?);
         Ok(())
+    }
+
+    fn remove(&mut self, _context: &CallContext<'_>, _args: &[Register]) -> Result<bool> {
+        unreachable!("an ARRAY sublink has no window")
     }
 
     fn finish(&mut self, context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {

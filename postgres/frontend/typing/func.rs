@@ -396,12 +396,9 @@ impl TyperState {
     pub(crate) fn resolve_aggregate_transtype(
         &self,
         aggfuncid: Oid,
+        mut aggtranstype: Oid,
         input_types: &[Oid],
     ) -> Result<Oid> {
-        let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
-            Report::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
-        })?;
-        let mut aggtranstype = aggform.aggtranstype;
         if is_polymorphic_type(aggtranstype) {
             let mut declared_arg_types = self.proc_row(aggfuncid)?.proargtypes.to_vec();
             let agg_nargs = declared_arg_types.len();
