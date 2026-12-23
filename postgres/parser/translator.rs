@@ -3172,42 +3172,48 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Translates a function in FROM to a table call. The typer resolves it in pg_proc.
+    /// Translates the functions of a FROM item. The typer resolves them in pg_proc.
     fn translate_range_function(
         &self,
         range_func: &pg_query::protobuf::RangeFunction,
     ) -> Result<ast::SelectTable, ParseError> {
         use pg_query::protobuf::node::Node;
 
-        // FIXME(pg-range-function): ROWS FROM with several functions runs them side by side.
-        // `ast::SelectTable::TableCall` holds one call.
-        let [func_item] = range_func.functions.as_slice() else {
+        if range_func.functions.len() > 1 {
             return Err(ParseError::not_supported(
                 "ROWS FROM with several functions",
             ));
-        };
-        // Each item is a list of the call and its column definition list.
-        let Some(Node::List(item)) = &func_item.node else {
-            return Err(ParseError::internal_error(
-                "a function in FROM is not a list",
-            ));
-        };
-        let [call, item_definitions] = item.items.as_slice() else {
-            return Err(ParseError::internal_error(
-                "a function in FROM is not a call and a column definition list",
-            ));
-        };
-        // PostgreSQL turns a plain `unnest(a, b)` into `unnest(a), unnest(b)` side by side.
-        if let Some(Node::FuncCall(func_call)) = &call.node {
+        }
+        let mut calls = Vec::new();
+        for func_item in &range_func.functions {
+            // Each item is a list of the call and its column definition list.
+            let Some(Node::List(item)) = &func_item.node else {
+                return Err(ParseError::internal_error(
+                    "a function in FROM is not a list",
+                ));
+            };
+            let [call, definitions] = item.items.as_slice() else {
+                return Err(ParseError::internal_error(
+                    "a function in FROM is not a call and a column definition list",
+                ));
+            };
+            // CURRENT_DATE, COALESCE(...) and such also land here as one-row functions.
+            let Some(Node::FuncCall(func_call)) = &call.node else {
+                return Err(ParseError::not_supported(
+                    "an expression that is not a function call as a function in FROM",
+                ));
+            };
+            if function_call_is_decorated(func_call) {
+                return Err(ParseError::not_supported(
+                    "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
+                ));
+            }
             let unnest_name = matches!(
                 func_call.funcname.as_slice(),
                 [name] if matches!(&name.node, Some(Node::String(name)) if name.sval == "unnest")
             );
-            if unnest_name
-                && func_call.args.len() > 1
-                && !function_call_is_decorated(func_call)
-                && item_definitions.node.is_none()
-            {
+            // PostgreSQL turns a plain `unnest(a, b)` into `unnest(a), unnest(b)` side by side.
+            if unnest_name && func_call.args.len() > 1 && definitions.node.is_none() {
                 if !range_func.coldeflist.is_empty() {
                     return Err(ParseError::syntax_error(
                         "UNNEST() with multiple arguments cannot have a column definition list",
@@ -3216,58 +3222,50 @@ impl PostgreSQLTranslator {
                         "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
                     ));
                 }
-                // FIXME(pg-range-function): the separate calls run side by side, as in ROWS FROM.
                 return Err(ParseError::not_supported("UNNEST() with several arguments"));
             }
+            let definitions = match &definitions.node {
+                None => &[][..],
+                Some(Node::List(list)) => {
+                    if !range_func.coldeflist.is_empty() {
+                        return Err(ParseError::syntax_error(
+                            "multiple column definition lists are not allowed for the same function",
+                        ));
+                    }
+                    list.items.as_slice()
+                }
+                Some(_) => {
+                    return Err(ParseError::internal_error(
+                        "a column definition list is not a list",
+                    ))
+                }
+            };
+            let args = func_call
+                .args
+                .iter()
+                .map(|arg| self.translate_expr(arg))
+                .collect::<Result<_, _>>()?;
+            calls.push(ast::RowsFromCall {
+                call: function_call(&function_name(&func_call.funcname)?, args),
+                definitions: self.translate_column_definitions(definitions)?,
+            });
         }
-        // ROWS FROM puts the column definition list in the item. A plain call puts it in the
-        // RangeFunction.
+        assert!(
+            !calls.is_empty(),
+            "the grammar gives a function in FROM at least one call"
+        );
+        // A plain call puts the column definition list in the RangeFunction.
         if !range_func.coldeflist.is_empty() {
-            if item_definitions.node.is_some() {
-                return Err(ParseError::syntax_error(
-                    "multiple column definition lists are not allowed for the same function",
-                ));
-            }
+            let [call] = calls.as_mut_slice() else {
+                unreachable!("several functions are refused above");
+            };
             if range_func.ordinality {
                 return Err(ParseError::syntax_error(
                     "WITH ORDINALITY cannot be used with a column definition list",
                 ));
             }
+            call.definitions = self.translate_column_definitions(&range_func.coldeflist)?;
         }
-        let definitions = match &item_definitions.node {
-            Some(Node::List(list)) => list.items.as_slice(),
-            None => range_func.coldeflist.as_slice(),
-            Some(_) => {
-                return Err(ParseError::internal_error(
-                    "a column definition list is not a list",
-                ))
-            }
-        };
-        let definitions = definitions
-            .iter()
-            .map(|definition| match &definition.node {
-                Some(Node::ColumnDef(definition)) => self.translate_column_definition(definition),
-                _ => Err(ParseError::internal_error(
-                    "a column definition list has an item that is not a column",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // CURRENT_DATE, COALESCE(...) and such also land here as one-row functions.
-        let Some(Node::FuncCall(func_call)) = &call.node else {
-            return Err(ParseError::not_supported(
-                "an expression that is not a function call as a function in FROM",
-            ));
-        };
-        if function_call_is_decorated(func_call) {
-            return Err(ParseError::not_supported(
-                "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
-            ));
-        }
-        let args = func_call
-            .args
-            .iter()
-            .map(|arg| self.translate_expr(arg).map(Box::new))
-            .collect::<Result<_, _>>()?;
         let alias = range_func
             .alias
             .as_ref()
@@ -3279,21 +3277,31 @@ impl PostgreSQLTranslator {
                 .collect(),
             None => Vec::new(),
         };
-        let columns = (range_func.ordinality || !aliases.is_empty() || !definitions.is_empty())
-            .then(|| {
-                Box::new(ast::TableCallColumns {
-                    ordinality: range_func.ordinality,
-                    aliases,
-                    definitions,
-                })
-            });
         // LATERAL changes nothing here: a function in FROM always sees earlier FROM items.
-        Ok(ast::SelectTable::TableCall(
-            ast::QualifiedName::single(exact_name(function_name(&func_call.funcname)?)),
-            args,
+        Ok(ast::SelectTable::RowsFrom(Box::new(ast::RowsFrom {
+            calls,
             alias,
-            columns,
-        ))
+            ordinality: range_func.ordinality,
+            aliases,
+        })))
+    }
+
+    /// Translates a function's column definition list.
+    fn translate_column_definitions(
+        &self,
+        definitions: &[pg_query::protobuf::Node],
+    ) -> Result<Vec<ast::ColumnDefinition>, ParseError> {
+        definitions
+            .iter()
+            .map(|definition| match &definition.node {
+                Some(pg_query::protobuf::node::Node::ColumnDef(definition)) => {
+                    self.translate_column_definition(definition)
+                }
+                _ => Err(ParseError::internal_error(
+                    "a column definition list has an item that is not a column",
+                )),
+            })
+            .collect()
     }
 
     /// Translates one column of a function's column definition list.

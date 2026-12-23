@@ -1385,32 +1385,13 @@ impl WriteSql for SelectTable {
                 }
                 Ok(())
             }
-            Self::TableCall(name, exprs, alias, columns) => {
+            Self::TableCall(name, exprs, alias) => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 comma(exprs, s, context)?;
                 s.punct(")")?;
-                let columns = columns.as_deref();
-                if columns.is_some_and(|columns| columns.ordinality) {
-                    s.keyword("WITH")?;
-                    s.keyword("ORDINALITY")?;
-                }
                 if let Some(alias) = alias {
                     alias.write_sql(s, context)?;
-                }
-                if let Some(columns) = columns {
-                    if !columns.aliases.is_empty() {
-                        s.punct("(")?;
-                        comma(&columns.aliases, s, context)?;
-                        s.punct(")")?;
-                    } else if !columns.definitions.is_empty() {
-                        if alias.is_none() {
-                            s.keyword("AS")?;
-                        }
-                        s.punct("(")?;
-                        comma(&columns.definitions, s, context)?;
-                        s.punct(")")?;
-                    }
                 }
                 Ok(())
             }
@@ -1437,6 +1418,37 @@ impl WriteSql for SelectTable {
                 s.punct(")")?;
                 if let Some(alias) = alias {
                     alias.write_sql(s, context)?;
+                }
+                Ok(())
+            }
+            Self::RowsFrom(rows_from) => {
+                s.keyword("ROWS")?;
+                s.keyword("FROM")?;
+                s.punct("(")?;
+                for (i, call) in rows_from.calls.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    call.call.write_sql(s, context)?;
+                    if !call.definitions.is_empty() {
+                        s.keyword("AS")?;
+                        s.punct("(")?;
+                        comma(&call.definitions, s, context)?;
+                        s.punct(")")?;
+                    }
+                }
+                s.punct(")")?;
+                if rows_from.ordinality {
+                    s.keyword("WITH")?;
+                    s.keyword("ORDINALITY")?;
+                }
+                if let Some(alias) = &rows_from.alias {
+                    alias.write_sql(s, context)?;
+                }
+                if !rows_from.aliases.is_empty() {
+                    s.punct("(")?;
+                    comma(&rows_from.aliases, s, context)?;
+                    s.punct(")")?;
                 }
                 Ok(())
             }

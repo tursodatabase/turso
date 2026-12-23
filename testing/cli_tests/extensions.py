@@ -999,6 +999,12 @@ def test_csv():
         lambda res: "no such column: c0" in res,
         "Empty CSV table with header should not have columns other than '(NULL)'",
     )
+    turso.run_debug("create virtual table t3 using csv(data='a,a\n1,2', header=true);")
+    turso.run_test_fn(
+        "SELECT a FROM t3;",
+        lambda res: res == "1",
+        "A header name that two CSV columns have reads the first one",
+    )
 
     turso.quit()
 

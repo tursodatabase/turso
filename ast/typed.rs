@@ -265,6 +265,8 @@ pub struct FunctionProperties {
     /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
+    /// Returns any number of rows, as generate_series does (pg_proc.proretset).
+    pub returns_set: bool,
     /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
     pub leakproof: bool,
     /// The declared result type. The call node can have another type.

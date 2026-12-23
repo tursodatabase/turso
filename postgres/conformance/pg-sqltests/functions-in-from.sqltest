@@ -214,3 +214,33 @@ test function-in-from-sees-the-now-of-its-statement {
 expect {
     t|t
 }
+
+test from-calls-a-function-with-the-name-of-a-recursive-query {
+    WITH RECURSIVE generate_series(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT s.n + x FROM generate_series s, generate_series(1, 1) x WHERE s.n < 3
+    )
+    SELECT n FROM generate_series;
+}
+expect {
+    1
+    2
+    3
+}
+
+test from-refuses-an-aggregate {
+    SELECT * FROM count(1);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test from-refuses-an-aggregate-of-a-column-on-its-left {
+    SELECT * FROM generate_series(1, 2) g, max(g) m;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}

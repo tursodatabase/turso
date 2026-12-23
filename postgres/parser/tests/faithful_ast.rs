@@ -1199,20 +1199,33 @@ fn the_frontend_runs_the_statements_of_a_domain() {
     }
 }
 
+/// The functions of the FROM clause of `sql`.
+fn rows_from(sql: &str) -> ast::RowsFrom {
+    let ast::OneSelect::Select { from, .. } = select_of(sql).body.select else {
+        panic!("{sql}: not a plain SELECT");
+    };
+    match *from.expect("a FROM clause").select {
+        ast::SelectTable::RowsFrom(rows_from) => *rows_from,
+        other => panic!("{sql}: not a function in FROM: {other:?}"),
+    }
+}
+
 #[test]
-fn a_function_in_from_is_a_table_call_with_its_name() {
+fn a_function_in_from_is_rows_from_with_one_call() {
     let table_call = |sql: &str| {
-        let ast::OneSelect::Select { from, .. } = select_of(sql).body.select else {
-            panic!("{sql}: not a plain SELECT");
+        let ast::RowsFrom { calls, alias, .. } = rows_from(sql);
+        let [ast::RowsFromCall {
+            call: Expr::FunctionCall { name, args, .. },
+            ..
+        }] = calls.as_slice()
+        else {
+            panic!("{sql}: not one function call: {calls:?}");
         };
-        match *from.expect("a FROM clause").select {
-            ast::SelectTable::TableCall(function, args, alias, _) => (
-                function.name.as_str().to_string(),
-                args.into_iter().map(|arg| *arg).collect::<Vec<_>>(),
-                alias,
-            ),
-            other => panic!("{sql}: not a function in FROM: {other:?}"),
-        }
+        (
+            name.as_str().to_string(),
+            args.iter().map(|arg| (**arg).clone()).collect::<Vec<_>>(),
+            alias,
+        )
     };
     assert_eq!(
         table_call("SELECT * FROM generate_series(1, 3)"),
@@ -1240,27 +1253,20 @@ fn a_function_in_from_is_a_table_call_with_its_name() {
         table_call("SELECT * FROM ROWS FROM (generate_series(1, 3))").0,
         "generate_series"
     );
-    let columns = |sql: &str| {
-        let ast::OneSelect::Select { from, .. } = select_of(sql).body.select else {
-            panic!("{sql}: not a plain SELECT");
-        };
-        match *from.expect("a FROM clause").select {
-            ast::SelectTable::TableCall(_, _, _, columns) => columns.map(|columns| *columns),
-            other => panic!("{sql}: not a function in FROM: {other:?}"),
-        }
-    };
-    assert_eq!(columns("SELECT * FROM generate_series(1, 3) AS g"), None);
-    let with_ordinality = columns("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g(n, o)")
-        .expect("WITH ORDINALITY and the aliases are kept");
+    let plain = rows_from("SELECT * FROM generate_series(1, 3) AS g");
+    assert!(!plain.ordinality);
+    assert!(plain.aliases.is_empty());
+    assert!(plain.calls[0].definitions.is_empty());
+    let with_ordinality =
+        rows_from("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g(n, o)");
     assert!(with_ordinality.ordinality);
     assert_eq!(with_ordinality.aliases, vec![name("n"), name("o")]);
-    assert!(with_ordinality.definitions.is_empty());
-    let definitions = columns("SELECT * FROM json_to_record('{}') AS r(a int, b text)")
-        .expect("the column definition list is kept");
+    assert!(with_ordinality.calls[0].definitions.is_empty());
+    let definitions = rows_from("SELECT * FROM json_to_record('{}') AS r(a int, b text)");
     assert!(!definitions.ordinality);
     assert!(definitions.aliases.is_empty());
     assert_eq!(
-        definitions
+        definitions.calls[0]
             .definitions
             .iter()
             .map(|definition| definition.col_name.as_str().to_string())

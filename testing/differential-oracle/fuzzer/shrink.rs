@@ -829,7 +829,7 @@ fn walk_from(from: &mut turso_core::ast::FromClause, f: &mut dyn FnMut(&mut Expr
 fn walk_select_table(table: &mut SelectTable, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
     match table {
         SelectTable::Table(..) => false,
-        SelectTable::TableCall(_, args, _, _) => {
+        SelectTable::TableCall(_, args, _) => {
             for a in args {
                 if walk_expr(a, f) {
                     return true;
@@ -839,6 +839,7 @@ fn walk_select_table(table: &mut SelectTable, f: &mut dyn FnMut(&mut Expr) -> bo
         }
         SelectTable::Select { select, .. } => walk_select(select, f),
         SelectTable::Sub(from, _) => walk_from(from, f),
+        SelectTable::RowsFrom(..) => unreachable!("the SQLite parser writes no ROWS FROM"),
     }
 }
 

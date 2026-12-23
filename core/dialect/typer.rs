@@ -21,6 +21,9 @@ pub use ast::typed::{
     ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
+/// The name and the type of each column of one call in FROM.
+pub type CallColumns = Vec<(String, ast::ValueType)>;
+
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
 /// A `*_code` method returns a 0A000 error if the dialect cannot run what was asked for.
 #[turso_macros::delegatable(module = crate::dialect::typer)]
@@ -294,17 +297,15 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
-    /// The table name and the columns of a function call in FROM.
+    /// The table name and the columns of the functions of a FROM item: one list for each call, and
+    /// with WITH ORDINALITY one more list with the ordinality column.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
-    /// `call` is the typed call, after [Self::finish_expr].
+    /// The calls are typed, after [Self::finish_expr].
     fn function_columns(
         &self,
-        call: &ast::Expr,
-        name: &str,
-        alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        rows_from: &ast::RowsFrom,
         context: &dyn ast::ColumnTypes,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
+    ) -> Result<(String, Vec<CallColumns>)>;
 
     /// The type and the collation of a typed expression.
     /// Example: int4 for `a + 1` when `a` is an int4 column.
