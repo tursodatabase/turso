@@ -379,6 +379,83 @@ expect {
     1
 }
 
+# As SQLite's sqlite3ExprIsInteger, a column position can be under any
+# number of unary signs and parentheses, and can be a hexadecimal literal
+# or have digit separators.
+
+test order-by-plus-of-parenthesized-2 {
+    CREATE TABLE t20(a, b);
+    INSERT INTO t20 VALUES(1,20),(2,10),(3,30);
+    SELECT * FROM t20 ORDER BY +(2);
+}
+expect {
+    2|10
+    1|20
+    3|30
+}
+
+test order-by-two-minus-signs-2-desc {
+    CREATE TABLE t21(a, b);
+    INSERT INTO t21 VALUES(1,20),(2,10),(3,30);
+    SELECT * FROM t21 ORDER BY -(-2) DESC;
+}
+expect {
+    3|30
+    1|20
+    2|10
+}
+
+test order-by-hexadecimal-2 {
+    CREATE TABLE t22(a, b);
+    INSERT INTO t22 VALUES(1,20),(2,10),(3,30);
+    SELECT * FROM t22 ORDER BY 0x2;
+}
+expect {
+    2|10
+    1|20
+    3|30
+}
+
+test order-by-2-with-digit-separator {
+    CREATE TABLE t23(a, b);
+    INSERT INTO t23 VALUES(1,20),(2,10),(3,30);
+    SELECT * FROM t23 ORDER BY 0_2;
+}
+expect {
+    2|10
+    1|20
+    3|30
+}
+
+test order-by-minus-of-parenthesized-2 {
+    CREATE TABLE t24(a, b);
+    INSERT INTO t24 VALUES(1,20),(2,10),(3,30);
+    SELECT * FROM t24 ORDER BY -(2);
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 2
+}
+
+test order-by-hexadecimal-beyond-i32-is-constant {
+    CREATE TABLE t26(a);
+    INSERT INTO t26 VALUES(1),(2);
+    SELECT a FROM t26 ORDER BY 0xFFFFFFFFFFFFFFFF, a DESC;
+}
+expect {
+    2
+    1
+}
+
+test group-by-plus-of-parenthesized-1 {
+    CREATE TABLE t25(a text, b int);
+    INSERT INTO t25 VALUES('x',1),('x',2),('y',3);
+    SELECT a, sum(b) FROM t25 GROUP BY +(1);
+}
+expect {
+    x|3
+    y|3
+}
+
 # A join ordered by the rowid of one table scans that table first and needs no sorter.
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test orderby_rowid_join_scans_ordered_table_first {

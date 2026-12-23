@@ -2461,8 +2461,8 @@ pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
 /// For example, in SELECT u.first_name, count(1) FROM users u GROUP BY 1 ORDER BY 2,
 /// the column number 1 is replaced with u.first_name and the column number 2 is replaced with count(1).
 ///
-/// Per SQLite documentation, only constant integers are treated as column references.
-/// Non-integer numeric literals (floats) are treated as constant expressions.
+/// As in SQLite, a column number is a term that [column_position] reads as one.
+/// Other constants, such as `0.5`, are constant expressions.
 /// Returns whether the expression was a column number.
 fn replace_column_number_with_copy_of_column_expr(
     order_by_or_group_by_expr: &mut ast::Expr,
@@ -2498,44 +2498,15 @@ fn replace_column_number_with_copy_of_column_expr(
         _ => {}
     }
 
-    // Extract the numeric literal string, handling both bare integers (e.g. `2`)
-    // and unary-plus integers (e.g. `+2`). In SQLite, `ORDER BY +2` strips the
-    // unary plus and still resolves `2` as a column index reference.
-    let num_str = match order_by_or_group_by_expr {
-        ast::Expr::Literal(ast::Literal::Numeric(num)) => Some(num.clone()),
-        ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => {
-            if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
-                Some(num.clone())
-            } else {
-                None
-            }
-        }
-        ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
-            if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
-                if let Ok(position) = num.parse::<i32>() {
-                    return Err(out_of_range(-i64::from(position)));
-                }
-            }
-            None
-        }
-        _ => None,
+    let Some(position) = column_position(order_by_or_group_by_expr) else {
+        return Ok(false);
     };
-    if let Some(num) = num_str {
-        // Only treat as column reference if it parses as an integer that fits
-        // a 32-bit int, mirroring SQLite's sqlite3ExprIsInteger. Float
-        // literals like "0.5" and integers past the 32-bit range are valid
-        // constant expressions, not column references.
-        if let Ok(column_number) = num.parse::<i32>() {
-            if column_number <= 0 || column_number as usize > columns.len() {
-                return Err(out_of_range(i64::from(column_number)));
-            }
-            let ResultSetColumn { expr, .. } = &columns[column_number as usize - 1];
-            *order_by_or_group_by_expr = expr.clone();
-            return Ok(true);
-        }
-        // Otherwise, leave the expression as-is (constant expression, case 3 per SQLite docs)
+    if position <= 0 || position as usize > columns.len() {
+        return Err(out_of_range(position));
     }
-    Ok(false)
+    let ResultSetColumn { expr, .. } = &columns[position as usize - 1];
+    *order_by_or_group_by_expr = expr.clone();
+    Ok(true)
 }
 
 /// Resolves a compound SELECT ORDER BY term to a 0-based result column index.
@@ -2573,22 +2544,22 @@ fn resolve_compound_order_by_expr(
                 term_number,
             );
         }
-        // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's
-        // sqlite3ExprIsInteger, only literals that fit a 32-bit int count as
-        // column positions.
-        ast::Expr::Literal(ast::Literal::Numeric(num)) => {
-            if let Ok(column_number) = num.parse::<i32>() {
-                if column_number <= 0 || column_number as usize > num_result_columns {
+        // Case 1: A column position, such as `2`, `+2` or `-(-2)`. A term in
+        // parentheses is not one here: with SQLite syntax the arm above takes
+        // them away, and in the PostgreSQL frontend `ROW(2)` is a row.
+        ast::Expr::Literal(_) | ast::Expr::Unary(..) => {
+            if let Some(position) = column_position(expr) {
+                if position <= 0 || position as usize > num_result_columns {
                     return Err(resolver.catalog.dialect.refusal_error(
                         Refusal::PositionNotInSelectList {
                             clause: "ORDER BY",
-                            position: i64::from(column_number),
+                            position,
                             columns: num_result_columns,
                             compound: true,
                         },
                     ));
                 }
-                return Ok((column_number as usize - 1, None));
+                return Ok((position as usize - 1, None));
             }
         }
         _ => {}
@@ -2693,6 +2664,33 @@ fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// The column position of an ORDER BY or GROUP BY term, read as SQLite's
+/// sqlite3ExprIsInteger reads it: an integer literal that fits in 32 bits,
+/// under any number of unary plus and minus signs, such as `+2` or `-(-2)`.
+/// The literal can be hexadecimal or have digit separators, such as `0x2`.
+/// SQLite keeps no node for parentheses, so they do not change the result.
+fn column_position(term: &ast::Expr) -> Option<i64> {
+    match term {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => column_position(&exprs[0]),
+        ast::Expr::Unary(ast::UnaryOperator::Positive, operand) => column_position(operand),
+        ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
+            column_position(operand).map(|position| -position)
+        }
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => {
+            let value = crate::util::parse_numeric_literal(text).ok()?.as_int()?;
+            // A hexadecimal literal of 2^63 or more has a negative value, but
+            // sqlite3GetInt32 takes no hexadecimal literal of 2^31 or more as
+            // a position. Only a literal with a sign has a negative value
+            // otherwise.
+            if value < 0 && !text.starts_with('-') {
+                return None;
+            }
+            i32::try_from(value).ok().map(i64::from)
+        }
+        _ => None,
+    }
 }
 
 /// The index of the first SELECT's result column that the ORDER BY term names.
