@@ -1,11 +1,10 @@
-use rustc_hash::FxHashMap as HashMap;
 use turso_core::alloc::vec;
 use turso_core::alloc::*;
 use turso_core::ast::Cmd;
 use turso_core::ast::CreateTableBody;
 use turso_core::ast::SortOrder;
 use turso_core::ast::Stmt;
-use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck};
+use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck, StoredIndex};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::*;
 use turso_core::sync::Arc;
@@ -242,23 +241,21 @@ fn test_named_unique_constraint_propagates_through_schema() {
         )
         .unwrap();
 
-    let mut automatic_indices = HashMap::default();
-    automatic_indices.insert(
-        "t_u".to_string(),
-        vec![
-            ("sqlite_autoindex_t_u_1".to_string(), 2i64),
-            ("sqlite_autoindex_t_u_2".to_string(), 3i64),
-        ],
-    );
+    let index_rows = [
+        ("sqlite_autoindex_t_u_1", 2i64),
+        ("sqlite_autoindex_t_u_2", 3i64),
+    ]
+    .into_iter()
+    .map(|(name, root_page)| StoredIndex {
+        name: name.to_string(),
+        table_name: "t_u".to_string(),
+        root_page,
+        definition: None,
+    })
+    .collect();
 
     schema
-        .populate_indices(
-            &SqliteDialect,
-            &SymbolTable::default(),
-            vec![],
-            automatic_indices,
-            false,
-        )
+        .populate_indices(&SqliteDialect, &SymbolTable::default(), index_rows, false)
         .unwrap();
 
     let indexes: std::vec::Vec<_> = schema.get_indices(NamespaceId::ROOT, "t_u").collect();

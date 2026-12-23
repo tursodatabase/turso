@@ -64,11 +64,11 @@ use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{BTreeTable, Schema, Trigger},
+    schema::{BTreeTable, Index, Schema, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
     trigger_body::TriggerBodyBuilder,
     vdbe::Register,
-    Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
+    Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, SymbolTable, Value,
     WallClockInstant, IO,
 };
 use std::{cell::Cell, sync::Arc};
@@ -292,6 +292,29 @@ pub trait Dialect: Send + Sync + 'static {
     /// source database. Text without [POSTGRES_TABLE_SQL_PREFIX] is SQLite text.
     // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
     fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
+
+    /// Builds the B-tree table `stored` from the definition that the dialect keeps
+    /// for it. The dialect decides where the definition is: SQLite reads the text of
+    /// `stored` ([`table_from_text`]), and another dialect can read its own state of
+    /// `schema`. It must not run SQL: recovery calls it.
+    fn build_table(&self, schema: &Schema, stored: StoredTable<'_>) -> Result<BTreeTable>;
+
+    /// Builds the indexes `stored` of `table`, from the definitions that the dialect
+    /// keeps for them. `stored` has the indexes of `table` that the engine reads now,
+    /// in their stored order. These are all its indexes when the schema is loaded,
+    /// and only the new ones after a statement adds indexes. The schema gets the returned indexes in the
+    /// returned order. SQLite reads the text of each index and the constraints of
+    /// `table` ([`Schema::indexes_from_text`]). `mvcc_enabled` says that `stored`
+    /// can have fewer indexes than `table` needs, because recovery reads them one at
+    /// a time. It must not run SQL: recovery calls it.
+    fn build_indexes(
+        &self,
+        schema: &Schema,
+        syms: &SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<Index>>;
 
     /// Produce the SQL text to store in `sqlite_schema` for a
     /// `CREATE TABLE`.
@@ -777,6 +800,32 @@ pub struct WrittenCall {
     pub target: CallTarget,
 }
 
+/// What the engine stores for a table apart from the state of the dialect, before
+/// the dialect builds the table ([`Dialect::build_table`]).
+#[derive(Debug, Clone, Copy, turso_macros::KeepVisibility)]
+pub struct StoredTable<'a> {
+    /// The name of the table in the engine. It has the namespace in it.
+    pub name: &'a str,
+    #[keep_visibility("a dialect outside core reads it to build the table")]
+    pub root_page: i64,
+    /// The text that the dialect stored for the table. None if the dialect stored none.
+    #[keep_visibility("a dialect outside core reads it to build the table")]
+    pub definition: Option<&'a str>,
+}
+
+/// What the engine stores for an index apart from the state of the dialect, before
+/// the dialect builds the index ([`Dialect::build_indexes`]).
+#[derive(Debug, Clone)]
+pub struct StoredIndex {
+    /// The name of the index in the engine. It has the namespace in it.
+    pub name: String,
+    /// The name of its table in the engine.
+    pub table_name: String,
+    pub root_page: i64,
+    /// The text that the dialect stored for the index. None if the dialect stored none.
+    pub definition: Option<String>,
+}
+
 /// A changed row of a [`SchemaFacts::state_tables`] table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaStateRow {
@@ -841,6 +890,20 @@ pub fn format_rewritten_table_sql(
 
 /// Recover persisted SQLite table SQL for schema replay.
 ///
+/// The table `stored` from its text, which [`Dialect::parse_table_sql`] reads. This is
+/// [`Dialect::build_table`] for a dialect that keeps the definition of each table as
+/// text.
+pub fn table_from_text(
+    dialect: &dyn Dialect,
+    schema: &Schema,
+    stored: StoredTable<'_>,
+) -> Result<BTreeTable> {
+    let sql = stored
+        .definition
+        .ok_or_else(|| LimboError::Corrupt(format!("the table {} has no SQL text", stored.name)))?;
+    dialect.parse_table_sql(schema, sql, stored.root_page)
+}
+
 /// SQLite text without a database qualifier can be replayed unchanged. A
 /// qualified name must be removed because the vacuum target only exposes its
 /// main schema.

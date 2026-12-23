@@ -67,6 +67,26 @@ impl Dialect for TestDialect {
         }
     }
 
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
+    }
+
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -136,6 +156,26 @@ impl Dialect for StrictTestDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
+    }
+
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
     }
 
     fn parse_table_sql(
@@ -516,6 +556,26 @@ impl Dialect for NoFunctionsDialect {
         SqliteDialect.parse_internal(sql)
     }
 
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
+    }
+
     fn parse_table_sql(
         &self,
         _schema: &turso_core::schema::Schema,
@@ -571,6 +631,26 @@ impl Dialect for ShoutingUpperDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
+    }
+
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
     }
 
     fn parse_table_sql(
@@ -922,6 +1002,26 @@ impl Dialect for OwnTextDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
+    }
+
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
     }
 
     fn parse_table_sql(
@@ -2875,6 +2975,26 @@ mod typing {
 
         // Stored tables get their column types from this dialect, not the forwarded one.
         // SQLite tables keep engine types, because untyped engine statements read them.
+        // The delegation would build with the parser of the other dialect.
+        fn build_table(
+            &self,
+            schema: &turso_core::schema::Schema,
+            stored: turso_core::dialect::StoredTable<'_>,
+        ) -> Result<BTreeTable> {
+            turso_core::dialect::table_from_text(self, schema, stored)
+        }
+
+        fn build_indexes(
+            &self,
+            schema: &turso_core::schema::Schema,
+            syms: &turso_core::SymbolTable,
+            table: &BTreeTable,
+            stored: Vec<turso_core::dialect::StoredIndex>,
+            mvcc_enabled: bool,
+        ) -> Result<Vec<turso_core::schema::Index>> {
+            schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
+        }
+
         fn parse_table_sql(
             &self,
             schema: &turso_core::schema::Schema,
@@ -9477,6 +9597,26 @@ impl Dialect for DialectWithAStateTable {
         assert!(rows.iter().all(|row| row.table == "st"));
         schema.dialect_schema = Some(Arc::new(rows.len()));
         Ok(())
+    }
+
+    // The delegation would build with the parser of the other dialect.
+    fn build_table(
+        &self,
+        schema: &turso_core::schema::Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
     }
 
     fn parse_table_sql(
