@@ -169,11 +169,18 @@ impl DeferredFkViolations {
     }
 }
 
+/// The values of a connection that a savepoint or a statement saves when it
+/// starts, and gives back when it rolls back.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RollbackValues {
+    pub(crate) deferred_fk_violations: DeferredFkViolations,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: DeferredFkViolations,
+    pub(crate) rollback_values: RollbackValues,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -2069,9 +2076,14 @@ impl Connection {
         }
     }
 
-    /// Gives back the violations that a savepoint or a statement saved when
-    /// it started.
-    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
+    pub(crate) fn rollback_values(&self) -> RollbackValues {
+        RollbackValues {
+            deferred_fk_violations: self.deferred_fk_violations(),
+        }
+    }
+
+    pub(crate) fn restore_rollback_values(&self, values: RollbackValues) {
+        let violations = values.deferred_fk_violations;
         self.fk_deferred_violations_of_deferred_keys
             .store(violations.deferred_keys, Ordering::Release);
         self.fk_deferred_violations_of_immediate_keys
@@ -5402,6 +5414,7 @@ impl Connection {
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.restore_rollback_values(frame.rollback_values);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),

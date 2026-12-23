@@ -3940,7 +3940,7 @@ fn open_named_savepoint_frames_on_wal_pager(
             frame.name.clone(),
             db_size,
             frame.starts_transaction,
-            frame.deferred_fk_violations,
+            frame.rollback_values.deferred_fk_violations,
         )?;
     }
     Ok(IOResult::Done(()))
@@ -3965,7 +3965,7 @@ fn open_connection_named_savepoints_for_db(
                     tx_id,
                     frame.name.clone(),
                     frame.starts_transaction,
-                    frame.deferred_fk_violations,
+                    frame.rollback_values.deferred_fk_violations,
                 );
             }
             Ok(IOResult::Done(()))
@@ -4013,7 +4013,7 @@ fn mirror_named_savepoint_to_active_non_main_databases(
                             tx_id,
                             frame.name.clone(),
                             frame.starts_transaction,
-                            frame.deferred_fk_violations,
+                            frame.rollback_values.deferred_fk_violations,
                         );
                     }
                     SavepointMirror::Release(name) => {
@@ -4637,7 +4637,7 @@ fn op_transaction_inner(
                             return Ok(state.suspend_on_io(io));
                         }
                     } else if statement_writes_db && in_explicit_txn {
-                        if !state.has_stmt_transaction {
+                        if state.stmt_rollback_values.is_none() {
                             state.start_stmt_transaction(connection);
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
@@ -4687,7 +4687,7 @@ fn op_transaction_inner(
                     // such as SQLITE_FULL that error_forces_txn_rollback lists
                     // would roll back the whole transaction instead of only
                     // this statement.
-                    if in_explicit_txn && state.has_stmt_transaction {
+                    if in_explicit_txn && state.stmt_rollback_values.is_some() {
                         state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
                     }
                 }
@@ -5017,7 +5017,7 @@ pub(super) fn op_savepoint(
             conn.with_savepoint_schema_snapshot(
                 |main_schema_snapshot, temp_schema_snapshot, staged_schema_snapshot| {
                     let starts_transaction = conn.auto_commit.load(Ordering::SeqCst);
-                    let deferred_fk_violations = conn.deferred_fk_violations();
+                    let rollback_values = conn.rollback_values();
 
                     if let Some(mv_store) = mv_store.as_ref() {
                         let tx_id = if let Some(tx_id) = conn.get_mv_tx_id() {
@@ -5044,7 +5044,7 @@ pub(super) fn op_savepoint(
                             tx_id,
                             name.clone(),
                             starts_transaction,
-                            deferred_fk_violations,
+                            rollback_values.deferred_fk_violations,
                         );
                     } else {
                         // TODO: SQLite's SAVEPOINT takes no locks and no
@@ -5070,13 +5070,13 @@ pub(super) fn op_savepoint(
                             name.clone(),
                             db_size,
                             starts_transaction,
-                            deferred_fk_violations,
+                            rollback_values.deferred_fk_violations,
                         )?;
                     }
                     let frame = crate::connection::NamedSavepointFrame {
                         name: name.clone(),
                         starts_transaction,
-                        deferred_fk_violations,
+                        rollback_values,
                         main_schema_snapshot,
                         temp_schema_snapshot,
                         staged_schema_snapshot,
@@ -5178,7 +5178,7 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
         SavepointOp::RollbackTo => {
-            let deferred_fk_snapshot = if let Some(mv_store) = mv_store.as_ref() {
+            let rolled_back = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
                     Some(tx_id) => mv_store.rollback_to_named_savepoint(tx_id, name)?,
                     None => None,
@@ -5187,19 +5187,18 @@ pub(super) fn op_savepoint(
                 pager.rollback_to_named_savepoint(name)?
             };
 
-            let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
+            if rolled_back.is_none() {
                 mark_unlikely();
                 return Err(LimboError::UndefinedSavepoint {
                     name: name.to_string(),
                 }
                 .into());
-            };
+            }
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
                 &conn,
                 SavepointMirror::Rollback(name),
             )?;
-            conn.restore_deferred_fk_violations(deferred_fk_snapshot);
 
             // Restore all in-memory schemas (main, temp, attached) from the
             // frame's snapshot. The mirror call above rolled back on-disk
