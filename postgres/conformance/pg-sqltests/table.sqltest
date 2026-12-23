@@ -826,6 +826,52 @@ expect {
     2|2|1
 }
 
+# PostgreSQL takes a unique index as an arbiter of a conflict target only when
+# its keys and the targets are the same set of columns. The index on (b, b) is
+# no arbiter of the target (a, b), so a row that conflicts only in it fails and
+# updates no row. It is the arbiter of the target (b).
+setup upsert_repeated_key {
+    CREATE TABLE upsert_rk (a bigint PRIMARY KEY, b double precision, UNIQUE (a, b));
+    CREATE UNIQUE INDEX upsert_rk_bb ON upsert_rk (b, b);
+}
+
+@setup upsert_repeated_key
+test table-upsert-index-with-repeated-key-is-no-arbiter-of-other-columns {
+    INSERT INTO upsert_rk VALUES (7, 7.0), (649522, 7.0) ON CONFLICT (a, b) DO UPDATE SET a = 8;
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "upsert_rk_bb"}
+
+@setup upsert_repeated_key
+test table-upsert-index-with-repeated-key-does-not-update-existing-row {
+    INSERT INTO upsert_rk VALUES (7, 7.0);
+    INSERT INTO upsert_rk VALUES (649522, 7.0) ON CONFLICT (a, b) DO UPDATE SET a = 8;
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "upsert_rk_bb"}
+
+@setup upsert_repeated_key
+test table-upsert-target-names-index-with-repeated-key {
+    INSERT INTO upsert_rk VALUES (7, 7.0);
+    INSERT INTO upsert_rk VALUES (649522, 7.0) ON CONFLICT (b) DO UPDATE SET a = 9;
+    SELECT a, b FROM upsert_rk;
+}
+expect {
+    9|7
+}
+
+# The set of the targets (a, a) is the integer primary key, which tursopg
+# keeps as the rowid with no index.
+test table-upsert-repeated-target-names-integer-primary-key {
+    CREATE TABLE upsert_rpk (a int PRIMARY KEY, v int);
+    INSERT INTO upsert_rpk VALUES (1, 1);
+    INSERT INTO upsert_rpk VALUES (1, 2) ON CONFLICT (a, a) DO UPDATE SET v = 3;
+    SELECT a, v FROM upsert_rpk;
+}
+expect {
+    1|3
+}
+
 test table-named-with-a-bracket-at-the-start {
     CREATE TABLE "[t" (a int);
     INSERT INTO "[t" VALUES (1);

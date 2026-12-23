@@ -166,6 +166,15 @@ pub struct WriteFacts {
     /// again.
     pub upsert_rejects_row_written_by_same_statement: bool,
 
+    /// Whether an ON CONFLICT target names a unique index when the targets and
+    /// the index keys are the same set. PostgreSQL compares the sets, as
+    /// `infer_arbiter_indexes` does, so a key that repeats a column counts
+    /// once: `UNIQUE (b, b)` is named by the target `(b)` and not by `(a, b)`.
+    /// SQLite's `sqlite3UpsertAnalyzeTarget` names an index that has as many
+    /// keys as there are targets, each key a target, so `UNIQUE (b, b)` is
+    /// named by `(a, b)` and not by `(b)`.
+    pub upsert_target_matches_key_set: bool,
+
     /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is NULL or not given.
     /// Example: `INSERT INTO t (id) VALUES (NULL)` writes a new id in SQLite. PostgreSQL refuses
     /// the NULL, and gives a key that is not given the column DEFAULT.
@@ -262,6 +271,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         ],
         update_from_set_computes_aggregates: true,
         upsert_rejects_row_written_by_same_statement: false,
+        upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
