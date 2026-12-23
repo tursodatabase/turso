@@ -1612,7 +1612,7 @@ enum HeaderRefState {
     Start,
     CreateHeader {
         page: PageRef,
-        completion: Option<Completion>,
+        completion: Completion,
     },
 }
 
@@ -2255,44 +2255,43 @@ impl Pager {
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
-        loop {
-            let state = self.header_ref_state.read().clone();
-            tracing::trace!("read_header_page - {:?}", state);
-            match state {
-                HeaderRefState::Start => {
-                    // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
-                    }
+        let state = self.header_ref_state.read().clone();
+        tracing::trace!("read_header_page - {:?}", state);
+        match state {
+            HeaderRefState::Start => {
+                // If db is not initialized, return the in-memory page
+                if let Some(page1) = self.shared.initial_page_1() {
+                    return Ok(IOResult::Done(page1));
+                }
 
-                    // On spill `return_if_io!` propagates IO up unchanged so
-                    // re-entry resumes here via the pager's `pending_reads`
-                    // memoization (no duplicate disk read).
-                    let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
-                    *self.header_ref_state.write() = HeaderRefState::CreateHeader {
-                        page,
-                        completion: c.clone(),
-                    };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                HeaderRefState::CreateHeader { page, completion } => {
-                    // Check if the read failed (e.g., due to checksum/decryption error)
-                    if let Some(ref c) = completion {
-                        if let Some(err) = c.get_error() {
-                            *self.header_ref_state.write() = HeaderRefState::Start;
-                            return Err(err.into());
-                        }
-                    }
+                // On spill `return_if_io!` propagates IO up unchanged so
+                // re-entry resumes here via the pager's `pending_reads`
+                // memoization (no duplicate disk read).
+                let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
+                // Each statement reads the header, and page 1 usually is in the cache.
+                let Some(c) = c else {
                     turso_assert!(page.is_loaded(), "page should be loaded");
-                    turso_assert!(
-                        page.get().id() == DatabaseHeader::PAGE_ID,
-                        "incorrect header page id"
-                    );
-                    *self.header_ref_state.write() = HeaderRefState::Start;
                     return Ok(IOResult::Done(page));
+                };
+                *self.header_ref_state.write() = HeaderRefState::CreateHeader {
+                    page,
+                    completion: c.clone(),
+                };
+                io_yield_one!(c);
+            }
+            HeaderRefState::CreateHeader { page, completion } => {
+                // Check if the read failed (e.g., due to checksum/decryption error)
+                if let Some(err) = completion.get_error() {
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    return Err(err.into());
                 }
+                turso_assert!(page.is_loaded(), "page should be loaded");
+                turso_assert!(
+                    page.get().id() == DatabaseHeader::PAGE_ID,
+                    "incorrect header page id"
+                );
+                *self.header_ref_state.write() = HeaderRefState::Start;
+                Ok(IOResult::Done(page))
             }
         }
     }
@@ -3486,7 +3485,8 @@ impl Pager {
 
     pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
-            if self.db_initialized() {
+            // Each statement reads the cookie, and the reserved space almost never changes.
+            if self.get_reserved_space() != Some(header.reserved_space) && self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
             }
             header.schema_cookie.get()
@@ -7008,7 +7008,7 @@ mod tests {
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
-            completion: Some(completion),
+            completion,
         };
         pager.reset_checkpoint_state();
         pager.io.block(|| pager.with_header(|_| ())).unwrap();
