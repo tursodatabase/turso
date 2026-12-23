@@ -1401,14 +1401,8 @@ pub struct JoinedSelectTable {
 pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
-    /// table function call. The last field has what PostgreSQL writes
-    /// after the call besides the alias. The SQLite parser writes None.
-    TableCall(
-        QualifiedName,
-        Vec<Box<Expr>>,
-        Option<As>,
-        Option<Box<TableCallColumns>>,
-    ),
+    /// SQLite's call of a table-valued function. The PostgreSQL parser writes [Self::RowsFrom].
+    TableCall(QualifiedName, Vec<Box<Expr>>, Option<As>),
     /// `SELECT` subquery
     Select {
         select: Select,
@@ -1420,18 +1414,32 @@ pub enum SelectTable {
     },
     /// subquery
     Sub(FromClause, Option<As>),
+    /// PostgreSQL's functions in FROM. No view or trigger has one: SQLite has no such syntax,
+    /// and the PostgreSQL frontend stores no query of a view or a trigger.
+    RowsFrom(Box<RowsFrom>),
 }
 
-/// The clauses of a function in FROM that name or add its columns
-/// (PostgreSQL's RangeFunction).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// The functions of one FROM item, which run side by side (PostgreSQL's RangeFunction).
+/// `FROM f(..)` is `ROWS FROM (f(..))`, with one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TableCallColumns {
+pub struct RowsFrom {
+    /// At least one call.
+    pub calls: Vec<RowsFromCall>,
+    pub alias: Option<As>,
     /// `WITH ORDINALITY`: one more column, the number of the row.
     pub ordinality: bool,
-    /// The column alias list `AS t(a, b)`.
+    /// The column alias list `AS t(a, b)`, across the columns of all calls.
     pub aliases: Vec<Name>,
-    /// The column definition list `AS t(a int, b text)`, for a function that
+}
+
+/// One call of a [RowsFrom].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowsFromCall {
+    /// [Expr::FunctionCall] from the parser, then the [Typed::Func] node of the function.
+    pub call: Expr,
+    /// The column definition list `f() AS (a int, b text)`, for a function that
     /// returns `record`.
     pub definitions: Vec<ColumnDefinition>,
 }

@@ -68,14 +68,13 @@ expect {
     2|2
 }
 
-# PostgreSQL returns two columns named ordinality.
-@skip-if postgres "tursopg cannot return two columns of a function with the same name"
-test function-column-named-ordinality-is-not-supported {
+# Both columns are named ordinality.
+test function-column-named-ordinality {
     SELECT * FROM generate_series(1, 2) WITH ORDINALITY AS ordinality;
 }
-@sqlstate 0A000
-expect error {
-    two columns with the same name in a function in FROM is not supported
+expect {
+    1|1
+    2|2
 }
 
 test ordinality-counts-rows-before-where {

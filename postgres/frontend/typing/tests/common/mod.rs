@@ -1039,6 +1039,14 @@ pub(super) struct T {
     done: Cell<bool>,
 }
 
+/// What a function in FROM has after its call and its alias.
+#[derive(Default)]
+pub(super) struct FromColumns {
+    pub(super) ordinality: bool,
+    pub(super) aliases: Vec<ast::Name>,
+    pub(super) definitions: Vec<ast::ColumnDefinition>,
+}
+
 impl T {
     /// The cases of the test `group`: the lines of `expected/pg18.tsv` whose first field is
     /// `group`.
@@ -1505,14 +1513,13 @@ impl T {
         sql: &str,
         mut call: Expr,
         alias: Option<&str>,
-        columns: Option<ast::TableCallColumns>,
+        columns: Option<FromColumns>,
     ) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            let Expr::FunctionCall { name, args, .. } = &mut call else {
+            let Expr::FunctionCall { args, .. } = &mut call else {
                 panic!("fromfunc takes a call");
             };
-            let name = name.as_str().to_string();
             for arg in args.iter_mut() {
                 bind(&mut typer, arg, &CX)?;
             }
@@ -1534,16 +1541,21 @@ impl T {
                 }));
             }
             typer.finish_expr(&mut call, ExprClauseKind::FromFunction, &CX)?;
-            let (table, columns) = typer.function_columns(
-                &call,
-                &name,
-                alias,
-                columns.as_ref(),
-                ExprClauseKind::FromFunction,
-                &CX,
-            )?;
+            let columns = columns.unwrap_or_default();
+            let rows_from = ast::RowsFrom {
+                calls: vec![ast::RowsFromCall {
+                    call,
+                    definitions: columns.definitions,
+                }],
+                alias: alias.map(|alias| ast::As::Elided(ast::Name::exact(alias.to_string()))),
+                ordinality: columns.ordinality,
+                aliases: columns.aliases,
+            };
+            let (table, columns) =
+                typer.function_columns(&rows_from, ExprClauseKind::FromFunction, &CX)?;
             let columns: Vec<String> = columns
                 .into_iter()
+                .flatten()
                 .map(|(name, ty)| format!("{name} {}", render_value_type(ty)))
                 .collect();
             Ok(format!("{table}: {}", columns.join(",")))

@@ -3467,8 +3467,7 @@ impl TargetQualifiers {
                         }
                     }
                 }
-                ast::SelectTable::Table(name, _, _)
-                | ast::SelectTable::TableCall(name, _, _, _)
+                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _)
                     if !is_cte =>
                 {
                     other_table_has_column |=
@@ -4049,7 +4048,7 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Sub(from_clause, _) => {
                 self.joined_tables(from_clause, outer_target_qualifiers)?;
             }
-            ast::SelectTable::TableCall(_, args, _, _) => {
+            ast::SelectTable::TableCall(_, args, _) => {
                 for arg in args {
                     self.expr(
                         arg,
@@ -4059,6 +4058,7 @@ impl TriggerColumnRename<'_> {
                     )?;
                 }
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Table(_, _, _) => {}
         }
 
@@ -4810,7 +4810,7 @@ impl DropColumnCheck<'_> {
         match select_table {
             ast::SelectTable::Select { select, .. } => self.select(select, &[]),
             ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
-            ast::SelectTable::TableCall(_, args, _, _) => {
+            ast::SelectTable::TableCall(_, args, _) => {
                 for arg in args {
                     if let Some(bad) = self.expr(arg, &[])? {
                         return Ok(Some(bad));
@@ -4818,6 +4818,7 @@ impl DropColumnCheck<'_> {
                 }
                 Ok(None)
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Table(..) => Ok(None),
         }
     }
@@ -4838,9 +4839,10 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::Table(qualified_name, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
+            ast::SelectTable::TableCall(qualified_name, _, alias) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             ast::SelectTable::Select { select, .. } => {
                 collect_select_output_columns(self.resolver.schema().ident_rules(), select)
             }
@@ -5023,6 +5025,7 @@ fn collect_select_table_visible_columns_from_output(
 ) -> Vec<String> {
     match select_table {
         ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
+        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
         ast::SelectTable::Select { select, .. } => collect_select_output_columns(rules, select),
         ast::SelectTable::Sub(from_clause, _) => {
             collect_from_clause_output_columns(rules, from_clause)

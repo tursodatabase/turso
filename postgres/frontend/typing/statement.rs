@@ -34,7 +34,7 @@ impl TyperState {
         TypeId(BOOLOID)
     }
 
-    /// Reads the strictness, volatility, leakproof flag and return type of `function` from
+    /// Reads the strictness, volatility, leakproof flag, set flag and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here. Fails only for an id with no
     /// pg_proc row. Core's hook returns no Result, so the dialect asserts that this succeeds.
     pub(crate) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
@@ -48,6 +48,7 @@ impl TyperState {
         Ok(FunctionProperties {
             strict: procform.proisstrict,
             volatility,
+            returns_set: procform.proretset,
             leakproof: procform.proleakproof,
             result: DialectType::plain(TypeId(procform.prorettype)),
             sequence: None,

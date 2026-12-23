@@ -4,7 +4,7 @@
 //! Example: `SELECT * FROM generate_series(1, 3) AS g` has one integer column named `g`.
 
 use turso_ast::{
-    CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, TableCallColumns, Typed,
+    CollationId, ColumnConstraint, ColumnTypes, DialectType, RowsFrom, RowsFromCall, Typed,
     ValueType,
 };
 use turso_pg_catalog::errcodes;
@@ -18,7 +18,7 @@ use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
 use crate::typing::typer::StatementTyperState;
-use turso_core::dialect::ExprClauseKind;
+use turso_core::dialect::{CallColumns, ExprClauseKind};
 use turso_core::Result;
 
 /// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
@@ -37,37 +37,91 @@ enum TypeFuncClass {
 }
 
 impl StatementTyperState {
-    /// The table name and columns of a function call in FROM.
-    /// - `call`: the typed call node, with its collations.
-    /// - `name`: the function name as written.
-    /// - `clause`: where the statement has the call, in FROM or in a select list.
+    /// The table name and the columns of the functions of a FROM item: one list for each call,
+    /// and with WITH ORDINALITY a last list with the ordinality column. The calls are typed Func
+    /// nodes, with their collations. `clause` says where the statement has the calls, in FROM or
+    /// in a select list.
     pub(crate) fn function_columns(
         &self,
-        call: &Expr,
-        name: &str,
-        alias: Option<&str>,
-        columns: Option<&TableCallColumns>,
+        rows_from: &RowsFrom,
         clause: ExprClauseKind,
         context: &dyn ColumnTypes,
-    ) -> Result<(String, Vec<(String, ValueType)>)> {
-        let Some(Typed::Func { function, .. }) = as_typed(call) else {
-            unreachable!(
-                "core writes a Func node for a call in FROM, also for one that returns a set"
-            );
-        };
-        // The function name without its schema.
-        let funcname = name.rsplit_once('.').map_or(name, |(_, name)| name);
-        let (aliases, coldeflist, ordinality) = match columns {
-            Some(columns) => (
-                columns.aliases.as_slice(),
-                columns.definitions.as_slice(),
-                columns.ordinality,
-            ),
-            None => (&[][..], &[][..], false),
-        };
-        let procform = self.typer.proc_row(function.0)?;
+    ) -> Result<(String, Vec<CallColumns>)> {
+        let RowsFrom {
+            calls,
+            alias,
+            ordinality,
+            aliases,
+        } = rows_from;
+        let alias = alias.as_ref().map(|alias| alias.name().as_str());
+        let procs = calls
+            .iter()
+            .map(|RowsFromCall { call, .. }| match as_typed(call) {
+                Some(Typed::Func { function, .. }) => self.typer.proc_row(function.0),
+                _ => unreachable!("core writes a Func node for a call in FROM"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // With several functions, the table alias names no column.
+        let column_alias = alias.filter(|_| calls.len() == 1);
+        let mut tupdescs = Vec::with_capacity(calls.len() + 1);
+        for (call, procform) in calls.iter().zip(&procs) {
+            tupdescs.push(self.function_tupdesc(call, procform, column_alias, clause, context)?);
+        }
+        if *ordinality {
+            tupdescs.push(vec![(
+                "ordinality".to_string(),
+                ValueType {
+                    ty: dialect_type(INT8OID, -1),
+                    collation: CollationId::NONE,
+                },
+            )]);
+        }
+        let totalatts: usize = tupdescs.iter().map(Vec::len).sum();
+        if tupdescs.len() > 1 && totalatts > MAX_TUPLE_ATTRIBUTE_NUMBER {
+            return Err(Report::new(
+                errcodes::ERRCODE_TOO_MANY_COLUMNS,
+                format!(
+                    "functions in FROM can return at most {MAX_TUPLE_ATTRIBUTE_NUMBER} columns"
+                ),
+            )
+            .into());
+        }
+
+        // The aliases rename the first columns.
+        let eref = alias.unwrap_or(&procs[0].proname).to_string();
+        if aliases.len() > totalatts {
+            return Err(Report::new(
+                errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
+                format!(
+                    "table \"{eref}\" has {totalatts} columns available but {} columns specified",
+                    aliases.len()
+                ),
+            )
+            .into());
+        }
+        for ((name, _), alias) in tupdescs.iter_mut().flatten().zip(aliases) {
+            *name = alias.as_str().to_string();
+        }
+        Ok((eref, tupdescs))
+    }
+
+    /// The columns of one call in FROM.
+    /// - `procform`: the function of the call.
+    /// - `column_alias`: the name of the column of a function that returns one value.
+    fn function_tupdesc(
+        &self,
+        RowsFromCall {
+            call,
+            definitions: coldeflist,
+        }: &RowsFromCall,
+        procform: &ProcRow,
+        column_alias: Option<&str>,
+        clause: ExprClauseKind,
+        context: &dyn ColumnTypes,
+    ) -> Result<CallColumns> {
+        let funcname = &procform.proname;
         let result = self.value_type(call, context)?;
-        let functypclass = self.get_expr_result_type(&procform, result.ty.id.0)?;
+        let functypclass = self.get_expr_result_type(procform, result.ty.id.0)?;
 
         if !coldeflist.is_empty() {
             match functypclass {
@@ -113,7 +167,7 @@ impl StatementTyperState {
             .into());
         }
 
-        let mut tupdesc: Vec<(String, ValueType)> = match functypclass {
+        Ok(match functypclass {
             TypeFuncClass::Composite(out) => out
                 .into_iter()
                 .map(|(name, ty)| {
@@ -128,61 +182,21 @@ impl StatementTyperState {
                 })
                 .collect(),
             TypeFuncClass::Scalar => {
-                vec![(
-                    self.choose_scalar_function_alias(&procform, funcname, alias),
-                    result,
-                )]
+                vec![(choose_scalar_function_alias(procform, column_alias), result)]
             }
             TypeFuncClass::Record => self.column_definition_types(coldeflist)?,
             TypeFuncClass::Other => {
                 return Err(Report::new(
                     errcodes::ERRCODE_DATATYPE_MISMATCH,
                     format!(
-                        "function \"{funcname}\" in FROM has unsupported return type {}",
+                        "function \"{}\" in FROM has unsupported return type {}",
+                        procform.proname,
                         format_type_be(&self.typer, result.ty.id.0)?
                     ),
                 )
                 .into());
             }
-        };
-        if ordinality {
-            tupdesc.push((
-                "ordinality".to_string(),
-                ValueType {
-                    ty: dialect_type(INT8OID, -1),
-                    collation: CollationId::NONE,
-                },
-            ));
-        }
-
-        // The aliases rename the first columns.
-        let eref = alias.unwrap_or(funcname).to_string();
-        if aliases.len() > tupdesc.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_INVALID_COLUMN_REFERENCE,
-                format!(
-                    "table \"{eref}\" has {} columns available but {} columns specified",
-                    tupdesc.len(),
-                    aliases.len()
-                ),
-            )
-            .into());
-        }
-        for ((name, _), alias) in tupdesc.iter_mut().zip(aliases) {
-            *name = alias.as_str().to_string();
-        }
-        // FIXME(pg-range-function): PostgreSQL allows `f() AS x(a, a)` and fails only when
-        // `a` is read. Core finds a column of a function in FROM by name. Lookup by
-        // position replaces this refusal.
-        for (i, (name, _)) in tupdesc.iter().enumerate() {
-            if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
-                return Err(Report::unsupported(
-                    "two columns with the same name in a function in FROM is not supported",
-                )
-                .into());
-            }
-        }
-        Ok((eref, tupdesc))
+        })
     }
 
     /// Port of `get_expr_result_type`, after the call's polymorphic types are resolved.
@@ -250,19 +264,6 @@ impl StatementTyperState {
         Ok(Some(out))
     }
 
-    /// Port of `chooseScalarFunctionAlias` for one function.
-    fn choose_scalar_function_alias(
-        &self,
-        procform: &ProcRow,
-        funcname: &str,
-        alias: Option<&str>,
-    ) -> String {
-        if let Some(name) = get_func_result_name(procform) {
-            return name.to_string();
-        }
-        alias.unwrap_or(funcname).to_string()
-    }
-
     /// The columns of a column definition list, each with its declared type and collation.
     fn column_definition_types(
         &self,
@@ -313,6 +314,14 @@ impl StatementTyperState {
         }
         Ok(columns)
     }
+}
+
+/// Port of `chooseScalarFunctionAlias`.
+fn choose_scalar_function_alias(procform: &ProcRow, alias: Option<&str>) -> String {
+    get_func_result_name(procform)
+        .or(alias)
+        .unwrap_or(&procform.proname)
+        .to_string()
 }
 
 /// Port of `get_func_result_name`.
