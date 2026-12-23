@@ -2010,6 +2010,24 @@ fn test_cdc_v2_no_change_commit_then_rollback(db: TempDatabase) {
         .does_not_contain(Cell::from(-1));
 }
 
+/// A failed statement leaves no CDC rows in the open transaction. The
+/// transaction captured nothing else, so its COMMIT writes no record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_failed_statement_then_commit_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y UNIQUE)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, 1)")
+        .expect_err("the second row violates the UNIQUE constraint");
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(cdc_row_count(&conn), 0);
+}
+
 #[turso_macros::test]
 fn test_cdc_v2_schema_has_9_columns(db: TempDatabase) {
     let conn = db.connect_limbo();

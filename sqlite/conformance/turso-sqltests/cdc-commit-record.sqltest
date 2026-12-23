@@ -1,0 +1,38 @@
+@database :memory:
+@skip-file-if sqlite "change data capture is a turso-specific feature"
+
+setup cdc {
+    CREATE TABLE t(x INTEGER PRIMARY KEY, y UNIQUE);
+    PRAGMA capture_data_changes_conn('full');
+}
+
+# ROLLBACK TO removes the only change of the transaction, so COMMIT has
+# nothing to close.
+@setup cdc
+test cdc-commit-after-rollback-to-writes-no-record {
+    BEGIN;
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (1, 1);
+    ROLLBACK TO s1;
+    COMMIT;
+    SELECT count(*) FROM turso_cdc;
+}
+expect {
+    0
+}
+
+# The change before the savepoint stays, and with it the transaction id.
+@setup cdc
+test cdc-commit-after-rollback-to-keeps-earlier-transaction-id {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (2, 2);
+    ROLLBACK TO s1;
+    COMMIT;
+    SELECT change_txn_id, change_type, id FROM turso_cdc ORDER BY change_id;
+}
+expect {
+    1|1|1
+    1|2|
+}
