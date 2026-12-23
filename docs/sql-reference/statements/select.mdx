@@ -381,6 +381,8 @@ SELECT name, salary FROM employees ORDER BY 2 DESC;
 SELECT name, salary * 12 AS annual FROM employees ORDER BY annual DESC;
 ```
 
+As in SQLite, a column position is an integer literal that fits in 32 bits, such as `2` or `0x2`. Unary signs and parentheses around it do not change that: `ORDER BY +(2)` sorts by the second column, and `ORDER BY -(2)` is an error. Another constant, such as `2.0`, is not a position. It has the same value in each row, so it does not change the order. GROUP BY reads a position in the same way. The PostgreSQL frontend refuses a position with a sign.
+
 ### NULLS FIRST / NULLS LAST
 
 Controls where NULL values appear in the sorted result. NULL sorts as smaller than every other value, so by default NULLs come first in ascending order and last in descending order.
