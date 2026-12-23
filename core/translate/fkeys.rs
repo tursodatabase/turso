@@ -1239,7 +1239,7 @@ struct ChildIndex {
     seek_columns: NonZeroUsize,
 }
 
-/// An index on exactly the child key columns that can find the child rows of
+/// An index that starts with the child key columns that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (the collation of the parent column),
 /// otherwise a seek would miss or wrongly find child rows. For the same
@@ -1285,7 +1285,7 @@ fn child_index_for_fk(
                 .find(|ix| {
                     ix.where_clause.is_none()
                         && ix.index_method.is_none()
-                        && ix.columns.len() == fk_ref.columns.len()
+                        && ix.columns.len() >= fk_ref.columns.len()
                         && ix
                             .columns
                             .iter()
