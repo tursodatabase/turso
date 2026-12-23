@@ -406,7 +406,7 @@ impl<'a> PageBytes<'a> {
     }
 
     #[inline]
-    fn cell_pointer_array_size(self) -> usize {
+    pub(super) fn cell_pointer_array_size(self) -> usize {
         self.cell_count() * CELL_PTR_SIZE_BYTES
     }
 
@@ -478,7 +478,7 @@ impl<'a> PageBytes<'a> {
 
     /// Where the page number of the rightmost child is in the bytes of this page.
     #[inline]
-    fn rightmost_pointer_offset(self) -> crate::Result<Option<usize>> {
+    pub(super) fn rightmost_pointer_offset(self) -> crate::Result<Option<usize>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => {
                 Ok(Some(self.header_offset + BTREE_RIGHTMOST_PTR))
@@ -552,7 +552,7 @@ impl<'a> PageBytes<'a> {
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
-    fn decode_leaf_cell_without_overflow(
+    pub(super) fn decode_leaf_cell_without_overflow(
         self,
         cell_index: usize,
         limits: &PayloadLimits,
@@ -590,7 +590,10 @@ impl<'a> PageBytes<'a> {
     /// Reads the two varints that start a table leaf cell: the payload size
     /// and the rowid. The payload starts right after them.
     #[inline(always)]
-    fn cell_table_leaf_read_header(self, idx: usize) -> crate::Result<TableLeafCellHeader> {
+    pub(super) fn cell_table_leaf_read_header(
+        self,
+        idx: usize,
+    ) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
         let buf = self.bytes;
         let pointer_slot =
@@ -621,7 +624,7 @@ impl<'a> PageBytes<'a> {
     ///
     /// Returns: (payload_slice, offset of the payload on the page, payload_size, first_overflow_page)
     #[inline(always)]
-    fn cell_read_payload_at(
+    pub(super) fn cell_read_payload_at(
         self,
         cell_idx: usize,
         limits: PayloadLimits,
@@ -714,7 +717,7 @@ impl<'a> PageBytes<'a> {
     }
 
     #[inline]
-    fn cell_get_raw_start_offset(self, idx: usize) -> usize {
+    pub(super) fn cell_get_raw_start_offset(self, idx: usize) -> usize {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
@@ -730,7 +733,7 @@ impl<'a> PageBytes<'a> {
         Ok((start, len))
     }
 
-    fn cell_get_raw_region_and_overflow(
+    pub(super) fn cell_get_raw_region_and_overflow(
         self,
         idx: usize,
         usable_size: usize,
@@ -752,7 +755,7 @@ impl<'a> PageBytes<'a> {
     // Always inlined: the balance and defragment loops call it once for each
     // cell of a page, and a call returns its Result through memory.
     #[inline(always)]
-    fn _cell_get_raw_region_faster(
+    pub(super) fn _cell_get_raw_region_faster(
         self,
         idx: usize,
         usable_size: usize,
@@ -923,11 +926,6 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_pointer_array_size(&self) -> usize {
-        self.bytes().cell_pointer_array_size()
-    }
-
-    #[inline(always)]
     pub fn unallocated_region_start(&self) -> usize {
         self.bytes().unallocated_region_start()
     }
@@ -953,11 +951,6 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn rightmost_pointer_offset(&self) -> crate::Result<Option<usize>> {
-        self.bytes().rightmost_pointer_offset()
-    }
-
-    #[inline(always)]
     pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'_>> {
         self.bytes().cell_get(idx, usable_size)
     }
@@ -973,33 +966,6 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn decode_leaf_cell_without_overflow(
-        &self,
-        cell_index: usize,
-        limits: &PayloadLimits,
-    ) -> Option<(usize, usize)> {
-        self.bytes()
-            .decode_leaf_cell_without_overflow(cell_index, limits)
-    }
-
-    #[inline(always)]
-    pub(super) fn cell_table_leaf_read_header(
-        &self,
-        idx: usize,
-    ) -> crate::Result<TableLeafCellHeader> {
-        self.bytes().cell_table_leaf_read_header(idx)
-    }
-
-    #[inline(always)]
-    pub(super) fn cell_read_payload_at(
-        &self,
-        cell_idx: usize,
-        limits: PayloadLimits,
-    ) -> crate::Result<(&[u8], usize, u64, Option<u32>)> {
-        self.bytes().cell_read_payload_at(cell_idx, limits)
-    }
-
-    #[inline(always)]
     pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
         self.bytes().cell_pointer_array_offset_and_size()
     }
@@ -1007,11 +973,6 @@ impl PageInner {
     #[inline(always)]
     pub(super) fn cell_pointer_array_offset(&self) -> usize {
         self.bytes().cell_pointer_array_offset()
-    }
-
-    #[inline(always)]
-    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
-        self.bytes().cell_get_raw_start_offset(idx)
     }
 
     #[inline(always)]
@@ -1024,36 +985,6 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_get_raw_region_and_overflow(
-        &self,
-        idx: usize,
-        usable_size: usize,
-    ) -> crate::Result<(usize, usize, Option<u32>)> {
-        self.bytes()
-            .cell_get_raw_region_and_overflow(idx, usable_size)
-    }
-
-    #[inline(always)]
-    pub(super) fn _cell_get_raw_region_faster(
-        &self,
-        idx: usize,
-        usable_size: usize,
-        cell_count: usize,
-        max_local: usize,
-        min_local: usize,
-        page_type: PageType,
-    ) -> crate::Result<(usize, usize, Option<u32>)> {
-        self.bytes()._cell_get_raw_region_faster(
-            idx,
-            usable_size,
-            cell_count,
-            max_local,
-            min_local,
-            page_type,
-        )
-    }
-
-    #[inline(always)]
     pub(super) fn is_leaf(&self) -> bool {
         self.bytes().is_leaf()
     }
@@ -1061,11 +992,6 @@ impl PageInner {
     #[inline(always)]
     pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
         self.bytes().leaf_and_cell_count()
-    }
-
-    #[inline(always)]
-    pub(super) fn is_table(&self) -> bool {
-        self.bytes().is_table()
     }
 
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.

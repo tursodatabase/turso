@@ -2508,6 +2508,7 @@ impl BTreeCursor {
                 .stack
                 .get_page_contents_at_level(old_top_idx)
                 .unwrap()
+                .bytes()
                 .cell_read_payload_at(cur_cell_idx as usize, payload_limits)?;
 
             let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
@@ -3142,6 +3143,7 @@ impl BTreeCursor {
                 .stack
                 .get_page_contents_at_level(old_top_idx)
                 .unwrap()
+                .bytes()
                 .cell_read_payload_at(cur_cell_idx as usize, payload_limits)?;
 
             let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
@@ -3941,7 +3943,7 @@ impl BTreeCursor {
                         == parent_contents.cell_count();
                     // Get the right page pointer that we will need to update later
                     let rightmost_pointer_offset = if last_sibling_is_right_pointer {
-                        parent_contents.rightmost_pointer_offset()?.unwrap()
+                        parent_contents.bytes().rightmost_pointer_offset()?.unwrap()
                     } else {
                         let max_overflow_cells = if matches!(page_type, PageType::IndexInterior) {
                             1
@@ -3976,7 +3978,9 @@ impl BTreeCursor {
                         // Hence: when we enter this branch with overflow_cells.len() == 1, we know that left-shifting has happened and we need to subtract 1.
                         let actual_cell_idx = first_cell_divider + sibling_pointer
                             - parent_contents.overflow_cell_count();
-                        parent_contents.cell_get_raw_start_offset(actual_cell_idx)
+                        parent_contents
+                            .bytes()
+                            .cell_get_raw_start_offset(actual_cell_idx)
                     };
 
                     // load sibling pages
@@ -4179,8 +4183,8 @@ impl BTreeCursor {
                             let actual_cell_idx = cell_idx - parent_contents.overflow_cell_count();
                             // Use pre-computed page parameters for faster lookup.
                             // Note: cell_count must be fresh as it changes during the loop.
-                            let (cell_start, cell_len, _) = parent_contents
-                                ._cell_get_raw_region_faster(
+                            let (cell_start, cell_len, _) =
+                                parent_contents.bytes()._cell_get_raw_region_faster(
                                     actual_cell_idx,
                                     usable_space,
                                     parent_contents.cell_count(),
@@ -5103,7 +5107,7 @@ impl BTreeCursor {
                         // NOTE: don't use .cell_pointer_array_offset_and_size() because of different
                         // header size
                         let header_and_pointer_size = first_child_contents.header_size()
-                            + first_child_contents.cell_pointer_array_size();
+                            + first_child_contents.bytes().cell_pointer_array_size();
                         let first_child_offset = first_child_contents.offset();
                         parent_buf[parent_offset..parent_offset + header_and_pointer_size]
                             .copy_from_slice(
@@ -6196,6 +6200,7 @@ impl BTreeCursor {
             .into());
         }
         let rowid = contents
+            .bytes()
             .cell_table_leaf_read_header(cell_idx as usize)?
             .rowid;
         self.ensure_payload_layout()?;
@@ -6226,8 +6231,9 @@ impl BTreeCursor {
             return Ok(());
         }
         let contents = self.stack.top_ref().get_contents();
-        let (local, local_off, payload_size, first_overflow) =
-            contents.cell_read_payload_at(cell_idx, self.payload_limits)?;
+        let (local, local_off, payload_size, first_overflow) = contents
+            .bytes()
+            .cell_read_payload_at(cell_idx, self.payload_limits)?;
         let local_len = local.len();
         let payload_size = payload_size as usize;
         turso_debug_assert!(
@@ -6629,7 +6635,9 @@ impl BTreeCursor {
                     }
                     let (old_offset, old_local_size, old_first_overflow_page) = {
                         let contents = page.get_contents();
-                        contents.cell_get_raw_region_and_overflow(cell_idx, self.usable_space())?
+                        contents
+                            .bytes()
+                            .cell_get_raw_region_and_overflow(cell_idx, self.usable_space())?
                     };
 
                     *state = OverwriteCellState::ClearOverflowPagesAndOverwrite {
@@ -7233,9 +7241,11 @@ impl CursorTrait for BTreeCursor {
         return if self.has_record() {
             let page = self.stack.top_ref();
             let contents = page.get_contents();
-            if contents.is_table() {
+            if contents.bytes().is_table() {
                 let cell_idx = self.stack.current_cell_index();
-                let cell = contents.cell_table_leaf_read_header(cell_idx as usize)?;
+                let cell = contents
+                    .bytes()
+                    .cell_table_leaf_read_header(cell_idx as usize)?;
                 self.noted_payload = NotedPayload {
                     start: cell.payload_start as u32,
                     size: u32::try_from(cell.payload_size).unwrap_or(0),
@@ -7332,8 +7342,9 @@ impl CursorTrait for BTreeCursor {
         let page = self.stack.top_ref();
         let contents = page.get_contents();
         let cell_idx = self.stack.current_cell_index();
-        let (payload, payload_start, payload_size, first_overflow_page) =
-            contents.cell_read_payload_at(cell_idx as usize, self.payload_limits)?;
+        let (payload, payload_start, payload_size, first_overflow_page) = contents
+            .bytes()
+            .cell_read_payload_at(cell_idx as usize, self.payload_limits)?;
         if let Some(next_page) = first_overflow_page {
             let local = payload_start..payload_start + payload.len();
             return_if_io!(self.read_overflowing_payload(local, next_page, payload_size))
@@ -8486,8 +8497,9 @@ impl BTreeCursor {
         let cell_idx = self.stack.current_cell_index();
         // Optimistically use a faster decoder that only handles leaf cells without overflow pages.
         // If this fails, we'll degrade to the slower path.
-        if let Some((start, size)) =
-            contents.decode_leaf_cell_without_overflow(cell_idx as usize, &self.payload_limits)
+        if let Some((start, size)) = contents
+            .bytes()
+            .decode_leaf_cell_without_overflow(cell_idx as usize, &self.payload_limits)
         {
             self.noted_payload = NotedPayload {
                 start: start as u32,
@@ -10899,7 +10911,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             || page_layout_consistent(page, usable_space, None),
         |out| !ok0 || out.is_err() || page.overflow_cell_count() != overflow0 || (
             page.cell_count() == count0 + 1
-                && page.as_slice().get(page.cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
+                && page.as_slice().get(page.bytes().cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
                 && compute_free_space(page, usable_space).ok()
                     == free0.map(|f| f - payload.len().max(MINIMUM_CELL_SIZE) - CELL_PTR_SIZE_BYTES)
         ),
