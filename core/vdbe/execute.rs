@@ -11423,9 +11423,6 @@ pub(super) enum OpInsertSubState {
     NoopCheck,
     /// Insert the row into the table.
     Insert,
-    /// Updating last_insert_rowid may return IO, so we need a separate state for it so that we don't
-    /// start inserting the same row multiple times.
-    UpdateLastRowid,
     /// If the row being overwritten had dependent views, record its retraction.
     ApplyRetraction,
     /// Recording the retraction started a change-log spill; wait for it to
@@ -11571,6 +11568,15 @@ pub(super) fn op_insert(
     // ephemeral B-tree, so the emitter does not have to set the flag for it.
     let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
         || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
+    // An INSERT never overwrites a row in place. Any other write to a table, such as UPDATE, can.
+    let may_overwrite_row = !flag.has(InsertFlags::SET_LAST_ROWID)
+        && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+        && !is_ephemeral;
+    let write_state = if may_overwrite_row {
+        OpInsertSubState::NoopCheck
+    } else {
+        OpInsertSubState::Insert
+    };
 
     loop {
         match state.active_op_state.insert().sub_state {
@@ -11596,7 +11602,7 @@ pub(super) fn op_insert(
                 } else if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = write_state;
                 }
                 continue;
             }
@@ -11634,7 +11640,7 @@ pub(super) fn op_insert(
                 if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
                 } else {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                    state.active_op_state.insert().sub_state = write_state;
                 }
                 continue;
             }
@@ -11644,7 +11650,7 @@ pub(super) fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     if !cursor.has_rowid() {
                         state.active_op_state.insert().old_record = None;
-                        state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                        state.active_op_state.insert().sub_state = write_state;
                         continue;
                     }
                 }
@@ -11686,7 +11692,7 @@ pub(super) fn op_insert(
                         None
                     };
                 state.active_op_state.insert().old_record = old_record;
-                state.active_op_state.insert().sub_state = OpInsertSubState::NoopCheck;
+                state.active_op_state.insert().sub_state = write_state;
                 continue;
             }
             // TODO: add some InsertFlags that allows us to skip this check when we know for
@@ -11702,17 +11708,11 @@ pub(super) fn op_insert(
                 // still appear physically intact, MVCC-store rows become invisible).
                 // The noop check is fundamentally incompatible with the MVCC
                 // Delete+Insert update pattern.
-                state.active_op_state.insert().is_noop_update = false;
-                // An INSERT never overwrites a row in place, so it skips this check. Any
-                // other write to a table, such as UPDATE, can.
-                let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
-                    && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
-                    && !is_ephemeral
-                    && {
-                        let cursor = get_cursor!(state, *cursor_id);
-                        let cursor = cursor.as_btree_mut();
-                        !cursor.is_mvcc() && cursor.has_rowid()
-                    };
+                let may_be_noop_update = {
+                    let cursor = get_cursor!(state, *cursor_id);
+                    let cursor = cursor.as_btree_mut();
+                    !cursor.is_mvcc() && cursor.has_rowid()
+                };
                 if may_be_noop_update {
                     let key = match &state.registers[*key_reg].get_value() {
                         Value::Numeric(Numeric::Integer(i)) => *i,
@@ -11785,9 +11785,7 @@ pub(super) fn op_insert(
                 // instead of page 1.
                 let is_schema_root = root_page == 1
                     || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
-                if !is_schema_root && !is_ephemeral {
-                    state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
-                } else {
+                if is_schema_root || is_ephemeral {
                     // Schema table and ephemeral writes must not produce
                     // view deltas. The p4 table_name on these inserts
                     // refers to the *target* table (for the update hook), not the table
@@ -11797,29 +11795,19 @@ pub(super) fn op_insert(
                     state.active_op_state.insert().old_record = None;
                     break;
                 }
-            }
-            OpInsertSubState::UpdateLastRowid => {
                 let has_rowid = {
                     let cursor = state.get_cursor(*cursor_id);
                     let cursor = cursor.as_btree_mut();
                     cursor.has_rowid()
                 };
-                if has_rowid {
-                    if flag.has(InsertFlags::SET_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        connection.update_last_rowid(rowid);
-                    }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+                if has_rowid && flag.has(InsertFlags::SET_LAST_ROWID) {
+                    let rowid = match &state.registers[*key_reg].get_value() {
+                        Value::Numeric(Numeric::Integer(i)) => *i,
+                        _ => unreachable!("expected integer key"),
+                    };
+                    connection.update_last_rowid(rowid);
+                }
+                if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
                     if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
                         state.record_total_change();
                     } else {
