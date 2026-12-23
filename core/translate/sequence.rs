@@ -566,6 +566,10 @@ impl BackingTableWrite {
         let saved_outer_reg = program.alloc_register();
         let status_reg = program.alloc_register();
 
+        // A label follows the instruction before it. If that is a constant,
+        // it moves to the end of the program, and the retry would run the
+        // whole statement again. The Noop never moves away from here.
+        program.emit_insn(Insn::Noop);
         let retry_top_label = program.allocate_label();
         program.preassign_label_to_next_insn(retry_top_label);
 
