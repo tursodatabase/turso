@@ -9,7 +9,7 @@ use super::*;
 pub(crate) trait LogChunkStream: Sized {
     fn encoded_len(&self) -> Option<usize>;
 
-    fn copy_to(self, writer: &mut LogChunkWriter<impl LogOutput>) -> Result<()>;
+    fn copy_to(self, writer: &mut LogChunkWriter) -> Result<()>;
 
     #[inline(always)]
     fn chain<R: LogChunkStream>(self, right: R) -> ChainedLogChunks<Self, R> {
@@ -31,7 +31,7 @@ impl<L: LogChunkStream, R: LogChunkStream> LogChunkStream for ChainedLogChunks<L
     }
 
     #[inline(always)]
-    fn copy_to(self, writer: &mut LogChunkWriter<impl LogOutput>) -> Result<()> {
+    fn copy_to(self, writer: &mut LogChunkWriter) -> Result<()> {
         self.left.copy_to(writer)?;
         self.right.copy_to(writer)
     }
@@ -65,7 +65,7 @@ impl<const N: usize> LogChunkStream for InlineLogChunk<N> {
     }
 
     #[inline(always)]
-    fn copy_to(self, writer: &mut LogChunkWriter<impl LogOutput>) -> Result<()> {
+    fn copy_to(self, writer: &mut LogChunkWriter) -> Result<()> {
         writer.copy_from_slice(&self.bytes[..self.len])
     }
 }
@@ -79,7 +79,7 @@ impl LogChunkStream for BorrowedLogChunk<'_> {
     }
 
     #[inline(always)]
-    fn copy_to(self, writer: &mut LogChunkWriter<impl LogOutput>) -> Result<()> {
+    fn copy_to(self, writer: &mut LogChunkWriter) -> Result<()> {
         writer.copy_from_slice(self.0)
     }
 }
@@ -88,24 +88,30 @@ pub(crate) trait LogBufferWrite {
     fn into_chunks(self) -> impl LogChunkStream;
 }
 
-/// A byte vector, with any allocator.
-pub(crate) trait LogOutput: std::ops::Deref<Target = [u8]> + for<'a> Extend<&'a u8> {}
-
-impl<V: std::ops::Deref<Target = [u8]> + for<'a> Extend<&'a u8>> LogOutput for V {}
-
-/// Appends chunks to `output`, up to the length `end`.
-pub(crate) struct LogChunkWriter<'a, V> {
-    output: &'a mut V,
-    end: usize,
+pub(crate) struct LogChunkWriter {
+    output: *mut u8,
+    capacity: usize,
+    written: usize,
 }
 
-impl<V: LogOutput> LogChunkWriter<'_, V> {
+impl LogChunkWriter {
     #[inline(always)]
     fn copy_from_slice(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > self.end - self.output.len() {
-            return Err(log_buffer_len_mismatch());
+        let next_written = self
+            .written
+            .checked_add(bytes.len())
+            .filter(|next| *next <= self.capacity)
+            .ok_or_else(log_buffer_len_mismatch)?;
+        // SAFETY: `next_written` proves this chunk fits in the reserved spare
+        // capacity. Chunk sources cannot overlap the mutably borrowed buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.output.add(self.written),
+                bytes.len(),
+            );
         }
-        self.output.extend(bytes);
+        self.written = next_written;
         Ok(())
     }
 }
@@ -127,17 +133,24 @@ macro_rules! impl_try_extend_chunks {
             self.try_reserve(encoded_len)?;
 
             let original_len = self.len();
-            let mut result = chunks.copy_to(&mut LogChunkWriter {
-                output: self,
-                end: new_len,
-            });
-            if result.is_ok() && self.len() != new_len {
-                result = Err(log_buffer_len_mismatch());
+            // SAFETY: `try_reserve` above guarantees space for `encoded_len`
+            // additional bytes, so the first spare byte is within the allocation.
+            let output = unsafe { self.as_mut_ptr().add(original_len) };
+            let mut writer = LogChunkWriter {
+                output,
+                capacity: encoded_len,
+                written: 0,
+            };
+            chunks.copy_to(&mut writer)?;
+            if writer.written != encoded_len {
+                return Err(log_buffer_len_mismatch());
             }
-            if result.is_err() {
-                self.truncate(original_len);
+            // SAFETY: every byte between the old and new lengths was initialized by
+            // the checked chunk copies above.
+            unsafe {
+                self.set_len(new_len);
             }
-            result
+            Ok(())
         }
 
         #[inline(always)]
@@ -828,7 +841,7 @@ mod tests {
                 Some(0)
             }
 
-            fn copy_to(self, writer: &mut LogChunkWriter<impl LogOutput>) -> Result<()> {
+            fn copy_to(self, writer: &mut LogChunkWriter) -> Result<()> {
                 writer.copy_from_slice(&[1])
             }
         }
