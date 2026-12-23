@@ -1,9 +1,8 @@
 @database :memory:
 
-# SQLite does not scan an index for an UPDATE if it cannot seek in the index. So an
-# UPDATE without WHERE updates the rows in rowid order, also when an index has all the
-# columns that the UPDATE reads. The order decides which row OR IGNORE keeps, and if a
-# UNIQUE constraint fails.
+# SQLite does not scan an index for an UPDATE if it cannot seek in the index. So the UPDATE
+# updates the rows in rowid order, also when an index has all the columns that the UPDATE
+# reads. The order decides which row OR IGNORE keeps, and if a UNIQUE constraint fails.
 
 test update-or-ignore-of-all-rows-updates-lowest-rowid-first {
     CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
@@ -58,6 +57,65 @@ expect {
     3|10|99
 }
 
+# SQLite scans the table for the terms that follow. Turso can find the rows with a scan of the
+# index, but it also updates them in rowid order.
+
+test update-or-ignore-where-expression-updates-lowest-rowid-first {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 1), (2, 20, 2), (3, 10, 3), (4, 5, 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE a % 10 = 0;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|99
+    2|20|2
+    3|10|3
+    4|5|4
+}
+
+test update-where-not-equal-assigns-unique-keys-in-rowid-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 20), (2, 20, 10), (3, 10, 5), (4, 7, 4);
+    UPDATE t SET u = a WHERE a <> 7;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|30
+    2|20|20
+    3|10|10
+    4|7|4
+}
+
+# For a NOT NULL column, IS NOT NULL is always true, so SQLite does not seek.
+test update-where-not-null-of-not-null-column-assigns-unique-keys-in-rowid-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 20), (2, 20, 10), (3, 10, 5);
+    UPDATE t SET u = a WHERE a IS NOT NULL;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|30
+    2|20|20
+    3|10|10
+}
+
+# The subquery reads the rows that the UPDATE changed before.
+test update-with-correlated-subquery-changes-rows-in-rowid-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 0), (2, 20, 0), (3, 10, 0);
+    UPDATE t SET b = 1 + (SELECT max(b) FROM t AS x WHERE x.id <> t.a) WHERE a % 10 = 0;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|1
+    2|20|2
+    3|10|3
+}
+
 # SQLite seeks in the index for the terms that follow, so it updates the rows in index
 # order.
 
@@ -75,6 +133,21 @@ expect {
     4||4
 }
 
+test update-or-ignore-where-row-value-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_ab ON t(a, b);
+    INSERT INTO t VALUES (1, 30, 0, 1), (2, 20, 0, 2), (3, 10, 0, 3), (4, 5, 0, 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE (a, b) > (5, 0);
+    UPDATE OR IGNORE t SET u = 98 WHERE (20, 0) <= (a, b);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|0|1
+    2|20|0|98
+    3|10|0|99
+    4|5|0|4
+}
+
 test update-or-ignore-where-like-prefix-updates-in-index-order {
     CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, u INTEGER UNIQUE);
     CREATE INDEX t_a ON t(a);
@@ -87,4 +160,101 @@ expect {
     2|aby|2
     3|abx|99
     4|x|4
+}
+
+# COLLATE, likely() and OR do not hide the column from SQLite.
+test update-or-ignore-where-collate-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 'abz', 1), (2, 'aby', 2), (3, 'abx', 3), (4, 'x', 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE a COLLATE NOCASE LIKE 'ab%';
+    UPDATE OR IGNORE t SET u = 98 WHERE a COLLATE NOCASE > 'abx';
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|abz|1
+    2|aby|98
+    3|abx|99
+    4|x|4
+}
+
+test update-or-ignore-where-likely-or-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    INSERT INTO t VALUES (1, 30, 1), (2, 20, 2), (3, 10, 3), (4, 5, 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE likely(a > 5);
+    UPDATE OR IGNORE t SET u = 98 WHERE likely(a = 20) OR a = 30;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|1
+    2|20|98
+    3|10|99
+    4|5|4
+}
+
+# After ANALYZE, SQLite can also seek with the second column, if each value of the first column
+# has many rows (skip-scan). Without the statistics, it scans the table. In a transaction, Turso
+# has not loaded the statistics yet.
+test update-or-ignore-with-skip-scan-after-analyze-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_ab ON t(a, b);
+    INSERT INTO t SELECT value, 3 - value / 200, value % 10, value FROM generate_series(1, 400);
+    UPDATE OR IGNORE t SET u = 997 WHERE b = 5;
+    BEGIN;
+    ANALYZE;
+    UPDATE OR IGNORE t SET u = 998 WHERE b = 5;
+    COMMIT;
+    UPDATE OR IGNORE t SET u = 999 WHERE b = 6;
+    SELECT * FROM t WHERE u > 400 ORDER BY id;
+}
+expect {
+    5|3|5|997
+    205|2|5|998
+    206|2|6|999
+}
+
+# SQLite seeks in t_b. Turso scans t_ab, because it has all the columns that the UPDATE reads.
+test update-or-ignore-with-seek-in-other-index-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_ab ON t(a, b);
+    CREATE INDEX t_b ON t(b);
+    INSERT INTO t VALUES (1, 30, 3, 1), (2, 20, 2, 2), (3, 10, 1, 3), (4, 5, NULL, 4);
+    UPDATE OR IGNORE t SET u = 99 + a * 0 WHERE b IS NOT NULL;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|3|1
+    2|20|2|2
+    3|10|1|99
+    4|5||4
+}
+
+# SQLite scans a partial index if the WHERE clause implies the WHERE clause of the index.
+test update-or-ignore-with-scan-of-partial-index-updates-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a) WHERE b > 0;
+    INSERT INTO t VALUES (1, 30, 1, 1), (2, 20, 1, 2), (3, 10, 1, 3), (4, 5, 0, 4);
+    UPDATE OR IGNORE t SET u = 99 WHERE b > 0;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|30|1|1
+    2|20|1|2
+    3|10|1|99
+    4|5|0|4
+}
+
+# SQLite also finds this implication if the term is in likely().
+test update-with-partial-index-and-likely-assigns-unique-keys-in-index-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE);
+    CREATE INDEX t_a ON t(a);
+    CREATE INDEX t_a_not_null ON t(a) WHERE a IS NOT NULL;
+    INSERT INTO t VALUES (1, 20, 1), (2, 10, 20);
+    UPDATE t SET u = a WHERE likely(a <> 7);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|20|20
+    2|10|10
 }

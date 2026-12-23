@@ -435,6 +435,46 @@ fn update_without_where_scans_the_table() {
     }
 }
 
+/// FAIL keeps the changes of the rows before the row that fails. SQLite updates the rows in rowid
+/// order here, also when the WHERE clause can read an index.
+#[turso_macros::test(mvcc)]
+fn update_or_fail_keeps_the_rows_before_the_failing_row_in_rowid_order(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for (table, constraint, update) in [
+        ("t", "CHECK (c >= 0)", "UPDATE OR FAIL t SET c = 25 - a"),
+        (
+            "u",
+            "NOT NULL ON CONFLICT FAIL",
+            "UPDATE u SET c = nullif(25 - a, -5)",
+        ),
+        (
+            "g",
+            ", d AS (nullif(c, -5)) NOT NULL ON CONFLICT FAIL",
+            "UPDATE g SET c = 25 - a",
+        ),
+    ] {
+        for sql in [
+            format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, a INTEGER, c INTEGER {constraint})"
+            ),
+            format!("CREATE INDEX {table}_a ON {table}(a)"),
+            format!("INSERT INTO {table} VALUES (1, 20, 1), (2, 30, 2), (3, 10, 3)"),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+
+        let result = conn.execute(format!("{update} WHERE a % 5 = 0"));
+
+        assert!(
+            matches!(result, Err(LimboError::Constraint(_))),
+            "{update}: {result:?}"
+        );
+        let rows: Vec<(i64, i64)> =
+            conn.exec_rows(&format!("SELECT id, c FROM {table} ORDER BY id"));
+        assert_eq!(rows, [(1, 5), (2, 2), (3, 3)], "{update}");
+    }
+}
+
 #[turso_macros::test(init_sql = "CREATE TABLE test (x REAL PRIMARY KEY, y TEXT);")]
 fn test_update_with_index(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
