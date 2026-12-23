@@ -2819,13 +2819,12 @@ pub(super) fn op_mem_max(
 ) -> InsnResult {
     load_insn!(MemMax { dest_reg, src_reg }, insn);
 
-    let dest_val = state.registers[*dest_reg].get_value();
-    let src_val = state.registers[*src_reg].get_value();
-
-    let dest_int = extract_int_value(dest_val);
-    let src_int = extract_int_value(src_val);
-
-    if dest_int < src_int {
+    let int_value = |reg: usize| match state.registers[reg].get_value() {
+        Value::Numeric(Numeric::Integer(i)) => *i,
+        value => extract_int_value(value),
+    };
+    let src_int = int_value(*src_reg);
+    if int_value(*dest_reg) < src_int {
         state.registers.set_int(*dest_reg, src_int);
     }
 
@@ -6375,6 +6374,13 @@ fn seek_internal(
                     };
                     assert_eq!(num_regs, 1, "op_seek: num_regs should be 1 for table-btree");
                     let original_value = state.registers[start_reg].get_value();
+                    if let Value::Numeric(Numeric::Integer(rowid)) = original_value {
+                        state.seek_state = OpSeekState::Seek {
+                            key: OpSeekKey::TableRowId(*rowid),
+                            op,
+                        };
+                        continue;
+                    }
                     let mut temp_value = original_value.clone();
 
                     let conversion_successful = if matches!(temp_value, Value::Text(_)) {
