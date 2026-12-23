@@ -509,8 +509,9 @@ impl<'a> BTreeKey<'a> {
 struct BalanceInfo {
     /// Old pages being balanced. We can have maximum 3 pages being balanced at the same time.
     pages_to_balance: [Option<PinGuard>; MAX_SIBLING_PAGES_TO_BALANCE],
-    /// Bookkeeping of the rightmost pointer so the offset::BTREE_RIGHTMOST_PTR can be updated.
-    rightmost_pointer: *mut u8,
+    /// Where the parent page keeps the page number of the rightmost page being balanced: in
+    /// its header or at the start of a cell. The balance writes the new page number there.
+    rightmost_pointer_offset: usize,
     /// Number of siblings being used to balance
     sibling_count: usize,
     /// First divider cell to remove that marks the first sibling
@@ -519,11 +520,6 @@ struct BalanceInfo {
     /// Avoids allocating a new Vec for each sibling during balance_non_root.
     reusable_divider_cell: crate::alloc::Vec<u8>,
 }
-
-// SAFETY: Need to guarantee during balancing that we do not modify the rightmost pointer on the pointee `PageContent`
-// safe as long as the Balance Algorithm does not modify the pointer
-unsafe impl Send for BalanceInfo {}
-unsafe impl Sync for BalanceInfo {}
 
 /// Holds the state machine for the operation that was in flight when the cursor
 /// was suspended due to IO.
@@ -3921,8 +3917,8 @@ impl BTreeCursor {
                         - parent_contents.overflow_cells.len()
                         == parent_contents.cell_count();
                     // Get the right page pointer that we will need to update later
-                    let right_pointer = if last_sibling_is_right_pointer {
-                        parent_contents.rightmost_pointer_raw()?.unwrap()
+                    let rightmost_pointer_offset = if last_sibling_is_right_pointer {
+                        parent_contents.rightmost_pointer_offset()?.unwrap()
                     } else {
                         let max_overflow_cells = if matches!(page_type, PageType::IndexInterior) {
                             1
@@ -3957,16 +3953,13 @@ impl BTreeCursor {
                         // Hence: when we enter this branch with overflow_cells.len() == 1, we know that left-shifting has happened and we need to subtract 1.
                         let actual_cell_idx = first_cell_divider + sibling_pointer
                             - parent_contents.overflow_cells.len();
-                        let start_of_cell =
-                            parent_contents.cell_get_raw_start_offset(actual_cell_idx);
-                        let buf = parent_contents.as_ptr().as_mut_ptr();
-                        unsafe { buf.add(start_of_cell) }
+                        parent_contents.cell_get_raw_start_offset(actual_cell_idx)
                     };
 
                     // load sibling pages
                     // start loading right page first
                     let mut pgno: u32 =
-                        unsafe { right_pointer.cast::<u32>().read_unaligned().swap_bytes() };
+                        parent_contents.read_u32_no_offset(rightmost_pointer_offset);
                     let current_sibling = sibling_pointer;
                     let group =
                         sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
@@ -4058,7 +4051,7 @@ impl BTreeCursor {
 
                     balance_info.replace(BalanceInfo {
                         pages_to_balance,
-                        rightmost_pointer: right_pointer,
+                        rightmost_pointer_offset,
                         sibling_count,
                         first_divider_cell: first_cell_divider,
                         reusable_divider_cell: crate::alloc::vec![],
@@ -4745,10 +4738,8 @@ impl BTreeCursor {
                         .unwrap()
                         .get()
                         .id() as u32;
-                    let rightmost_pointer = balance_info.rightmost_pointer;
-                    let rightmost_pointer =
-                        unsafe { std::slice::from_raw_parts_mut(rightmost_pointer, 4) };
-                    rightmost_pointer[0..4].copy_from_slice(&right_page_id.to_be_bytes());
+                    parent_contents
+                        .write_u32_no_offset(balance_info.rightmost_pointer_offset, right_page_id);
 
                     #[cfg(debug_assertions)]
                     pages_pointed_to.insert(right_page_id);
