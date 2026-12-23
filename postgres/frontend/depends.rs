@@ -605,20 +605,24 @@ impl DependCatalog {
 
 /// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
 /// CASCADE of `dropped`, such as `type d`, when `dependents` has a normal
-/// dependent.
+/// dependent. `dropped` is None for a DROP of several objects.
 pub(crate) fn refuse_drop_with_dependents(
     conn: &Connection,
     state: &SchemaState,
-    dropped: &str,
+    dropped: Option<&str>,
     dependents: &Dependents,
 ) -> Result<()> {
     if dependents.normal.is_empty() {
         return Ok(());
     }
     let lines = dependent_lines(conn, state, dependents)?;
+    let (dropped, them) = match dropped {
+        Some(dropped) => (dropped, "it"),
+        None => ("desired object(s)", "them"),
+    };
     Err(dialect_error(
         ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        format!("cannot drop {dropped} because other objects depend on it"),
+        format!("cannot drop {dropped} because other objects depend on {them}"),
         Some(lines.join("\n")),
         Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
     ))
