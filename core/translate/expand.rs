@@ -1792,7 +1792,6 @@ fn add_join_group_table(
             // The source columns of the join keep the names.
             renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
-            is_view: false,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,

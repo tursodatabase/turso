@@ -438,7 +438,6 @@ pub enum RowSource {
     /// A virtual table that is not a function call, by its name. Example: `pg_class` in the
     /// PostgreSQL frontend.
     Virtual(String),
-    View,
 }
 
 /// A table that a database stores.

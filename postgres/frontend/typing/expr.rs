@@ -320,6 +320,9 @@ impl ParseState<'_> {
                 );
                 return Ok(row.fields.remove(0));
             }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a view the row type of the view.
+            // No statement of tursopg makes a view. CREATE VIEW needs a pg_type row for the view,
+            // and a RowSource that tells the view from a subquery.
             ast::RowSource::Function(TypeId(RECORDOID)) | ast::RowSource::Query => {
                 colnames = Some(row.colnames);
                 RECORDOID
@@ -329,15 +332,13 @@ impl ParseState<'_> {
                 row.fields = fields;
                 reltype
             }
-            // FIXME(pg-composite): makeWholeRowVar gives the row of a view and of a function with
-            // a named row type that type. The session has the columns of the row type of a table
-            // only (CatalogLookup::relation_attributes). A catalog with the pg_attribute rows of
-            // each relation replaces this refusal.
-            // Example: `CREATE VIEW v AS SELECT 1 AS a; SELECT to_json(v) FROM v`, when tursopg
-            // has CREATE VIEW.
-            ast::RowSource::Function(_) | ast::RowSource::View => {
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a function with a named row
+            // type that type. The session has the columns of the row type of a table only
+            // (CatalogLookup::relation_attributes). A catalog with the pg_attribute rows of each
+            // relation replaces this refusal.
+            ast::RowSource::Function(_) => {
                 return Err(Report::unsupported(
-                    "a reference to the row of a view is not supported",
+                    "a reference to the row of a function that returns a named row type is not supported",
                 )
                 .into());
             }
@@ -403,10 +404,9 @@ impl ParseState<'_> {
             refuse_row_in_stored_expression(&row)?;
             let has_fields = match row.source {
                 ast::RowSource::Function(TypeId(ty)) => type_is_rowtype(self, ty)?,
-                ast::RowSource::Stored(_)
-                | ast::RowSource::Query
-                | ast::RowSource::Virtual(_)
-                | ast::RowSource::View => true,
+                ast::RowSource::Stored(_) | ast::RowSource::Query | ast::RowSource::Virtual(_) => {
+                    true
+                }
             };
             if has_fields {
                 let mut found = (0..row.colnames.len()).filter(|&i| row.colnames[i] == field);
