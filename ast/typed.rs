@@ -399,6 +399,8 @@ pub enum Unresolved {
         base: Expr,
         indices: Vec<SubscriptIndex>,
     },
+    /// `(base).field`.
+    FieldSelect { base: Expr, field: String },
     /// `ARRAY(subquery)`.
     ArraySubLink(Box<Select>),
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
@@ -1542,7 +1544,9 @@ impl Unresolved {
                 visit(left);
                 visit(right);
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1591,7 +1595,9 @@ impl Unresolved {
                 visit(left)?;
                 visit(right)?;
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1658,7 +1664,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1767,6 +1773,13 @@ mod tests {
                 },
                 4,
             ),
+            (
+                Unresolved::FieldSelect {
+                    base: m(1),
+                    field: "a".into(),
+                },
+                1,
+            ),
             (Unresolved::ArraySubLink(Box::new(subquery)), 0),
             (Unresolved::SqlSyntaxCall(m(1)), 1),
         ]
@@ -1789,6 +1802,7 @@ mod tests {
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",
+            Unresolved::FieldSelect { .. } => "FieldSelect",
             Unresolved::ArraySubLink(_) => "ArraySubLink",
             Unresolved::SqlSyntaxCall(_) => "SqlSyntaxCall",
         }

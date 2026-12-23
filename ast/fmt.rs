@@ -2794,6 +2794,13 @@ impl WriteSql for crate::Unresolved {
                 query.write_sql(s, context)?;
                 s.punct(")")
             }
+            Unresolved::FieldSelect { base, field } => {
+                s.punct("(")?;
+                base.write_sql(s, context)?;
+                s.punct(")")?;
+                s.punct(".")?;
+                Name::exact(field.clone()).write_sql(s, context)
+            }
             Unresolved::Subscript { base, indices } => {
                 base.write_sql(s, context)?;
                 for index in indices {

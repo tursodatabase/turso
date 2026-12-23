@@ -132,7 +132,7 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
-    /// The columns of the row of `table`, when the statement names the row: `t` in `SELECT to_json(t) FROM t`.
+    /// The columns of the row of `table`, when the statement names the row: `t` or `(t).a`.
     pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
         self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
     }
@@ -490,7 +490,8 @@ pub(crate) struct StatementTypingState {
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
     /// See [TyperHandle::volatile_calls].
     volatile_calls: Cell<usize>,
-    /// The columns of each table whose row the statement names.
+    /// The columns of each table whose row the statement names. The typed expression of `(t).a` is
+    /// only the column `a`, but as in PostgreSQL the role needs SELECT on each column of `t`.
     whole_rows: RefCell<HashMap<TableInternalId, Vec<usize>>>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,

@@ -1644,6 +1644,203 @@ expect error {
     permission denied for table t
 }
 
+# `(t).a` is the column a of the row of t, and the row needs the privilege on each column.
+test select-of-a-field-of-the-row-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_row_field;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_row_field;
+    SET ROLE cp_row_field;
+    SELECT (t).id FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-a-field-of-the-row-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_field_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (id, s) ON t TO cp_row_field_all;
+    SET ROLE cp_row_field_all;
+    SELECT (t).id FROM t;
+}
+expect {
+    1
+}
+
+test field-of-the-row-in-update-value-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_update_value;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_update_value;
+    GRANT SELECT (id, n) ON t TO cp_rf_update_value;
+    GRANT SELECT (id, n) ON u TO cp_rf_update_value;
+    SET ROLE cp_rf_update_value;
+    UPDATE t SET n = (t).n + 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-update-where-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_update_where;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_update_where;
+    GRANT SELECT (id, n) ON t TO cp_rf_update_where;
+    GRANT SELECT (id, n) ON u TO cp_rf_update_where;
+    SET ROLE cp_rf_update_where;
+    UPDATE t SET n = 5 WHERE (t).id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-update-returning-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_update_returning;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_update_returning;
+    GRANT SELECT (id, n) ON t TO cp_rf_update_returning;
+    GRANT SELECT (id, n) ON u TO cp_rf_update_returning;
+    SET ROLE cp_rf_update_returning;
+    UPDATE t SET n = 5 RETURNING (t).id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-update-from-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_update_from;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_update_from;
+    GRANT SELECT (id, n) ON t TO cp_rf_update_from;
+    GRANT SELECT (id, n) ON u TO cp_rf_update_from;
+    SET ROLE cp_rf_update_from;
+    UPDATE t SET n = 5 FROM u WHERE (u).id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table u
+}
+
+test field-of-the-row-in-delete-where-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_delete_where;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_delete_where;
+    GRANT SELECT (id, n) ON t TO cp_rf_delete_where;
+    GRANT SELECT (id, n) ON u TO cp_rf_delete_where;
+    SET ROLE cp_rf_delete_where;
+    DELETE FROM t WHERE (t).id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-delete-returning-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_delete_returning;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_delete_returning;
+    GRANT SELECT (id, n) ON t TO cp_rf_delete_returning;
+    GRANT SELECT (id, n) ON u TO cp_rf_delete_returning;
+    SET ROLE cp_rf_delete_returning;
+    DELETE FROM t RETURNING (t).id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-insert-returning-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_insert_returning;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_insert_returning;
+    GRANT SELECT (id, n) ON t TO cp_rf_insert_returning;
+    GRANT SELECT (id, n) ON u TO cp_rf_insert_returning;
+    SET ROLE cp_rf_insert_returning;
+    INSERT INTO t (id) VALUES (2) RETURNING (t).id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-do-update-value-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_do_update_value;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_do_update_value;
+    GRANT SELECT (id, n) ON t TO cp_rf_do_update_value;
+    GRANT SELECT (id, n) ON u TO cp_rf_do_update_value;
+    SET ROLE cp_rf_do_update_value;
+    INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (t).n + 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-do-update-excluded-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_do_update_excluded;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_do_update_excluded;
+    GRANT SELECT (id, n) ON t TO cp_rf_do_update_excluded;
+    GRANT SELECT (id, n) ON u TO cp_rf_do_update_excluded;
+    SET ROLE cp_rf_do_update_excluded;
+    INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (excluded).id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-do-update-where-needs-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_do_update_where;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_do_update_where;
+    GRANT SELECT (id, n) ON t TO cp_rf_do_update_where;
+    GRANT SELECT (id, n) ON u TO cp_rf_do_update_where;
+    SET ROLE cp_rf_do_update_where;
+    INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE (t).id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test field-of-the-row-in-writes-with-the-privilege-on-each-column {
+    CREATE ROLE cp_rf_writes_all;
+    CREATE TABLE t (id int PRIMARY KEY, n int, s text);
+    CREATE TABLE u (id int PRIMARY KEY, n int, s text);
+    INSERT INTO t VALUES (1, 1, 'a');
+    INSERT INTO u VALUES (1, 1, 'a');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_rf_writes_all;
+    GRANT SELECT (id, n, s) ON t TO cp_rf_writes_all;
+    GRANT SELECT (id, n, s) ON u TO cp_rf_writes_all;
+    SET ROLE cp_rf_writes_all;
+    UPDATE t SET n = (t).n + 1 WHERE (t).id = 1 RETURNING (t).n;
+    UPDATE t SET n = (u).n + 6 FROM u WHERE (u).id = 1 RETURNING (t).n;
+    INSERT INTO t (id, n) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET n = (t).n + (excluded).n WHERE (t).id = 1 RETURNING (t).n;
+    DELETE FROM t WHERE (t).id = 1 RETURNING (t).n;
+}
+expect {
+    2
+    7
+    10
+    10
+}
+
 # A write that reads the row of t needs the SELECT privilege on each column of t, not on t.
 test row-in-update-where-with-the-privilege-on-each-column {
     CREATE ROLE cp_row_update_where;
@@ -1738,6 +1935,19 @@ expect {
     {"id":1,"s":"a"}{"id":1,"s":"c"}
 }
 
+test row-in-a-subquery-of-delete-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_a_subquery_of_delete;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_a_subquery_of_delete;
+    GRANT SELECT (id, s) ON t TO cp_row_a_subquery_of_delete;
+    SET ROLE cp_row_a_subquery_of_delete;
+    DELETE FROM t WHERE EXISTS (SELECT 1 WHERE (t).id = 1) RETURNING id;
+}
+expect {
+    1
+}
+
 test row-in-a-nested-subquery-of-update-with-the-privilege-on-each-column {
     CREATE ROLE cp_row_a_nested_subquery_of_update;
     CREATE TABLE t (id int PRIMARY KEY, s text);
@@ -1759,6 +1969,20 @@ test row-in-delete-where-without-the-privilege-on-a-column {
     GRANT SELECT (id) ON t TO cp_row_no_delete_where;
     SET ROLE cp_row_no_delete_where;
     DELETE FROM t WHERE t IS NOT NULL;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test row-in-a-subquery-of-delete-without-the-privilege-on-a-column {
+    CREATE ROLE cp_row_no_a_subquery_of_delete;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_no_a_subquery_of_delete;
+    GRANT SELECT (id) ON t TO cp_row_no_a_subquery_of_delete;
+    SET ROLE cp_row_no_a_subquery_of_delete;
+    DELETE FROM t WHERE EXISTS (SELECT 1 WHERE (t).id = 1);
 }
 @sqlstate 42501
 expect error {

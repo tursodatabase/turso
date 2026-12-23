@@ -332,7 +332,7 @@ expect {
 @setup t
 test row-that-an-outer-join-left-out-inside-a-subquery {
     SELECT t.a, x.j FROM t LEFT JOIN (SELECT y.a, to_json(s) AS j FROM t y LEFT JOIN (SELECT 1 AS n) s ON s.n = y.a) x ON x.a = t.a ORDER BY t.a;
-    SELECT t.a, s.n FROM t LEFT JOIN (SELECT 1 AS n) s ON s.n = t.a ORDER BY t.a;
+    SELECT t.a, (s).n FROM t LEFT JOIN (SELECT 1 AS n) s ON s.n = t.a ORDER BY t.a;
     SELECT t.a FROM t LEFT JOIN (SELECT 1 AS n) s ON s.n = t.a ORDER BY to_json(s)::text NULLS FIRST;
     SELECT t.a, array_agg(s) FROM t LEFT JOIN (SELECT 1 AS n) s ON s.n = t.a GROUP BY t.a ORDER BY t.a;
     SELECT to_json(p), to_json(q) FROM t p LEFT JOIN (SELECT a, b FROM t WHERE a = 1) q ON q IS NOT NULL AND q.a = p.a ORDER BY p.a;
@@ -471,15 +471,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:row-field"
 test field-of-the-row-of-a-subquery {
     SELECT (s).a FROM (SELECT 1 AS a) s;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup t
 @compat-gap "syntax:whole-row"

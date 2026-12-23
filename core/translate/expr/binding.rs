@@ -1146,50 +1146,20 @@ fn bind_and_type(
     ) {
         return bind_typed_call(binding, expr, scope, resolver, typing);
     }
-    let is_name = matches!(
-        expr,
-        Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
-    );
+    if is_name(expr) {
+        if bind_name(binding, expr, scope, resolver)? {
+            typing.type_node(expr, binding.tables.as_deref())?;
+        }
+        return Ok(());
+    }
     let control = bind_node(binding, expr, scope, resolver)?;
-    if is_name {
-        count_column_reads(expr, binding.tables.as_deref(), scope)?;
-        match expr {
-            Expr::Column {
-                database: _database,
-                table,
-                column,
-                is_rowid_alias: _is_rowid_alias,
-            } => {
-                check_column_has_type(*table, *column, binding.tables.as_deref())?;
-            }
-            Expr::Literal(_) => {}
-            Expr::RowId {
-                database: _database,
-                table: _table,
-            } => {
-                return Err(LimboError::NotSupported(
-                    "the row id of a table has no type in this dialect".to_string(),
-                ));
-            }
-            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
-            Expr::MergedColumn(_) => {
-                return Err(crate::dialect::typer::typer_gap_error(
-                    "a column that JOIN USING merges from several tables",
-                ));
-            }
-            // A result column alias, already replaced with a copy of the column's typed value:
-            // `SELECT m IS NULL AS g FROM t ORDER BY g`.
-            other if is_typed_node(other) => return Ok(()),
-            // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
-            // columns, and the typer types the row below.
-            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow(_)) => {}
-            other => {
-                let node: &'static str = (&*other).into();
-                return Err(crate::dialect::typer::typer_gap_error(&format!(
-                    "a name that stands for a {node} node"
-                )));
-            }
+    if let (WalkControl::Continue, Some(base)) = (&control, field_selection_base(expr)) {
+        // `(t).a` reads one column of the row of `t`. The typer finds it in the untyped row.
+        if is_name(base) {
+            bind_name(binding, base, scope, resolver)?;
+        }
+        if !is_whole_row(base) {
+            bind_and_type(binding, base, scope, resolver, typing)?;
         }
     } else if let (WalkControl::Continue, Expr::Cast { expr: arg, .. }) = (&control, &mut *expr) {
         if let Some(elements) = array_literal_elements(arg) {
@@ -1228,6 +1198,79 @@ fn bind_and_type(
     typing.type_node(expr, binding.tables.as_deref())?;
     // The operator is not written with a schema prefix, so `written_with_schema` is false.
     wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
+}
+
+fn is_name(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
+    )
+}
+
+/// The row of a table that the typer did not type yet: `t` in `SELECT to_json(t) FROM t`.
+fn is_whole_row(expr: &Expr) -> bool {
+    matches!(expr, Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow(_)))
+}
+
+/// Binds the name `expr` for [bind_and_type]. Returns whether the typer must type the result.
+fn bind_name(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    bind_node(binding, expr, scope, resolver)?;
+    count_column_reads(expr, binding.tables.as_deref(), scope)?;
+    match expr {
+        Expr::Column {
+            database: _database,
+            table,
+            column,
+            is_rowid_alias: _is_rowid_alias,
+        } => {
+            check_column_has_type(*table, *column, binding.tables.as_deref())?;
+        }
+        Expr::Literal(_) => {}
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => {
+            return Err(LimboError::NotSupported(
+                "the row id of a table has no type in this dialect".to_string(),
+            ));
+        }
+        // FIXME(pg-typer-hooks): see typed_using_equality. The merged
+        // column of a FULL or RIGHT JOIN needs a typed COALESCE.
+        Expr::MergedColumn(_) => {
+            return Err(crate::dialect::typer::typer_gap_error(
+                "a column that JOIN USING merges from several tables",
+            ));
+        }
+        // A result column alias, already replaced with a copy of the column's typed value:
+        // `SELECT m IS NULL AS g FROM t ORDER BY g`.
+        other if is_typed_node(other) => return Ok(false),
+        // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
+        // columns, and the typer types the row below.
+        other if is_whole_row(other) => {}
+        other => {
+            let node: &'static str = (&*other).into();
+            return Err(crate::dialect::typer::typer_gap_error(&format!(
+                "a name that stands for a {node} node"
+            )));
+        }
+    }
+    Ok(true)
+}
+
+/// The `base` of the field selection `(base).field`.
+fn field_selection_base(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::Unresolved(node) => match &mut **node {
+            ast::Unresolved::FieldSelect { base, .. } => Some(base),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Replaces a call of a SQL function, or of an operator that one implements, with an
@@ -2231,10 +2274,7 @@ fn bind_expr(
             bind_call(binding, node, scope, resolver)?;
             return Ok(WalkControl::SkipChildren);
         }
-        let is_name = matches!(
-            node,
-            Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
-        );
+        let is_name = is_name(node);
         let is_subquery = is_subquery_expr(node);
         let is_parentheses = matches!(node, Expr::Parenthesized(exprs) if exprs.len() == 1);
         if binding.error.is_some() && !is_name && !is_subquery && !is_parentheses {

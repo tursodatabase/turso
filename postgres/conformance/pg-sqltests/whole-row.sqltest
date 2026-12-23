@@ -6,8 +6,8 @@
 #
 # row-of-a-query.sqltest has the row of a subquery and of a function. The
 # tests with `@compat-gap` record the parts that tursopg refuses: the row of
-# a catalog, a field of a row, a comparison of rows, a row in a stored
-# expression and a column of a row type. tursopg does not check the
+# a catalog, a comparison of rows, a row in a stored expression and a
+# column of a row type. tursopg does not check the
 # ungrouped columns of a query that groups its rows (`syntax:group-by`).
 
 @database :memory:
@@ -536,6 +536,24 @@ expect @tursopg error {
     a reference to the row of a view or a catalog is not supported
 }
 
+# A table can store no row of a query, also not in an array.
+test create-table-as-with-an-array-of-rows-of-a-subquery-errors {
+    CREATE TABLE x AS SELECT array_agg(s) AS a FROM (SELECT 1 AS n) s;
+}
+@sqlstate 42P16
+expect error {
+    column "a" has pseudo-type record\[\]
+}
+
+test insert-of-an-array-of-rows-of-a-subquery-as-jsonb {
+    CREATE TABLE x (j jsonb);
+    INSERT INTO x (j) SELECT to_jsonb(array_agg(s)) FROM (SELECT 1 AS n) s;
+    SELECT j FROM x;
+}
+expect {
+    [{"n": 1}]
+}
+
 @setup t_and_u
 @compat-gap "syntax:whole-row"
 test row-of-the-table-in-a-check-constraint {
@@ -611,7 +629,6 @@ expect @tursopg error {
 }
 
 @setup t_and_u
-@compat-gap "syntax:row-field"
 test field-of-the-row-of-a-table {
     SELECT (t).a, (t).b FROM t ORDER BY a;
 }
@@ -619,10 +636,6 @@ expect {
     1|x
     2|
     3|a "q" b
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the selection of a field of a composite value is not supported
 }
 
 @setup t_and_u

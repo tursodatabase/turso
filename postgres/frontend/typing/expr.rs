@@ -28,6 +28,7 @@ use crate::functions::lsyscache::{
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::coerce::CoercionContext;
+use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
     as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
@@ -265,6 +266,7 @@ impl ParseState<'_> {
                 function,
                 precision,
             } => transform_sql_value_function(function, precision),
+            Unresolved::FieldSelect { base, field } => self.transform_field_selection(base, &field),
             Unresolved::Subscript { base, indices } => {
                 self.transform_container_subscripts(base, indices)
             }
@@ -340,6 +342,86 @@ impl ParseState<'_> {
             colnames,
             ty: TypeId(ty),
         }))
+    }
+
+    /// Port of the column case of `ParseFuncOrColumn`, with `ParseComplexProjection` and
+    /// `unknown_attribute`: `(base).field`. PostgreSQL makes a field of the row of a table of the
+    /// query the plain column, so `(t).a` is `t.a`.
+    fn transform_field_selection(&mut self, base: Expr, field: &str) -> Result<Expr> {
+        let mut row_name = None;
+        let base = if let Expr::Unresolved(node) = base {
+            let Unresolved::WholeRow(mut row) = *node else {
+                unreachable!("the binder typed the value {node:?}");
+            };
+            refuse_row_in_stored_expression(&row)?;
+            let has_fields = match row.source {
+                ast::RowSource::Function(TypeId(ty)) => type_is_rowtype(self, ty)?,
+                ast::RowSource::Stored(_)
+                | ast::RowSource::Query
+                | ast::RowSource::Virtual(_)
+                | ast::RowSource::View => true,
+            };
+            if has_fields {
+                let mut found = (0..row.colnames.len()).filter(|&i| row.colnames[i] == field);
+                match (found.next(), found.next()) {
+                    (Some(_), Some(_)) => {
+                        return Err(Report::new(
+                            errcodes::ERRCODE_AMBIGUOUS_COLUMN,
+                            format!("column reference \"{field}\" is ambiguous"),
+                        )
+                        .into())
+                    }
+                    (Some(index), None) => return Ok(row.fields.swap_remove(index)),
+                    (None, _) => row_name = Some(row.refname.clone()),
+                }
+            }
+            self.transform_whole_row_ref(row)?
+        } else {
+            base
+        };
+        let base_type = self.expr_type(&base)?;
+        // FIXME(pg-field-select): PostgreSQL calls the function `field` with the value, so
+        // `(t).row_to_json` is `row_to_json(t)`. The binder resolves only a call node, so the
+        // typer cannot return a call here. A binder that types a call which the typer writes
+        // replaces this refusal.
+        let function = self.func_get_detail(
+            QualifiedName::unqualified(field),
+            Some(&base),
+            &[base_type],
+            true,
+        )?;
+        if !matches!(
+            function.code,
+            FuncDetailCode::NotFound | FuncDetailCode::Multiple
+        ) {
+            return Err(Report::unsupported(format!(
+                "a call of the function {field} that is written as the field of a value is not supported"
+            ))
+            .into());
+        }
+        if let Some(table) = row_name {
+            return Err(Report::new(
+                errcodes::ERRCODE_UNDEFINED_COLUMN,
+                format!("column {table}.{field} does not exist"),
+            )
+            .into());
+        }
+        if type_is_rowtype(self, base_type)? {
+            // FIXME(pg-field-select): PostgreSQL reads the field of a computed row with a
+            // FieldSelect node. The typed tree has none. Example: `(ROW(1, 2)).f1`.
+            return Err(Report::unsupported(
+                "the selection of a field of a composite value is not supported",
+            )
+            .into());
+        }
+        Err(Report::new(
+            errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "column notation .{field} applied to type {}, which is not a composite type",
+                format_type_be(self, base_type)?
+            ),
+        )
+        .into())
     }
 
     /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Returns an array of the column's
