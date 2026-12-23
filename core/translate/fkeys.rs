@@ -465,11 +465,6 @@ where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
     let child_tbl = &fk_ref.child_table;
-    let some_fk_cols_are_virtual = fk_ref
-        .columns
-        .iter()
-        .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
-
     let ccur = open_read_table(program, child_tbl, database_id);
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
@@ -481,56 +476,17 @@ where
     program.preassign_label_to_next_insn(loop_top);
     let next_row = program.allocate_label();
 
-    let dml_ctx = some_fk_cols_are_virtual
-        .then(|| {
-            let child_rowid = program.alloc_register();
-            program.emit_insn(Insn::RowId {
-                cursor_id: ccur,
-                dest: child_rowid,
-            });
-            emit_columns_and_dependencies(
-                program,
-                child_tbl,
-                ccur,
-                child_rowid,
-                fk_ref.columns.iter().map(|column| column.child_pos),
-                resolver,
-            )
-        })
-        .transpose()?;
-
-    // Compare each FK column to parent key component.
-    for (i, column) in fk_ref.columns.iter().enumerate() {
-        let pos = column.child_pos;
-        let tmp = program.alloc_register();
-        if let Some(ref ctx) = dml_ctx {
-            program.emit_insn(Insn::Copy {
-                src_reg: ctx.to_column_reg(pos),
-                dst_reg: tmp,
-                extra_amount: 0,
-            });
-        } else {
-            emit_stored_column(program, ccur, pos, tmp);
-        }
-        program.emit_insn(Insn::IsNull {
-            reg: tmp,
-            target_pc: next_row,
-        });
-        let value = emit_child_value_in_search_form(program, resolver, child_tbl, column, tmp)?;
-
-        let cont = program.allocate_label();
-        program.emit_insn(Insn::Eq {
-            lhs: value,
-            rhs: parent_key_start + i,
-            target_pc: cont,
-            flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
-            collation: column.parent.collation.clone(),
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: next_row,
-        });
-        program.preassign_label_to_next_insn(cont);
-    }
+    let key_positions: Vec<usize> = (0..fk_ref.columns.len()).collect();
+    emit_child_key_columns_eq(
+        program,
+        fk_ref,
+        search,
+        ccur,
+        &key_positions,
+        parent_key_start,
+        next_row,
+        resolver,
+    )?;
 
     if let Some(parent_rowid) = self_exclude_rowid {
         let child_rowid = program.alloc_register();
@@ -2765,6 +2721,79 @@ where
     }
 
     program.preassign_label_to_next_insn(skip_check);
+    Ok(())
+}
+
+/// Jump to `no_match` unless the row at `ccur` has, in each child key column at
+/// `key_positions`, a non-NULL value equal to that part of the parent key at
+/// `parent_key_start`.
+#[expect(clippy::too_many_arguments)]
+fn emit_child_key_columns_eq(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
+    ccur: usize,
+    key_positions: &[usize],
+    parent_key_start: usize,
+    no_match: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let child_tbl = &fk_ref.child_table;
+    let some_fk_cols_are_virtual = key_positions
+        .iter()
+        .any(|&i| child_tbl.columns()[fk_ref.columns[i].child_pos].is_virtual_generated());
+
+    let dml_ctx = some_fk_cols_are_virtual
+        .then(|| {
+            let child_rowid = program.alloc_register();
+            program.emit_insn(Insn::RowId {
+                cursor_id: ccur,
+                dest: child_rowid,
+            });
+            emit_columns_and_dependencies(
+                program,
+                child_tbl,
+                ccur,
+                child_rowid,
+                key_positions.iter().map(|&i| fk_ref.columns[i].child_pos),
+                resolver,
+            )
+        })
+        .transpose()?;
+
+    // Compare each FK column to parent key component.
+    for &i in key_positions {
+        let column = &fk_ref.columns[i];
+        let pos = column.child_pos;
+        let tmp = program.alloc_register();
+        if let Some(ref ctx) = dml_ctx {
+            program.emit_insn(Insn::Copy {
+                src_reg: ctx.to_column_reg(pos),
+                dst_reg: tmp,
+                extra_amount: 0,
+            });
+        } else {
+            emit_stored_column(program, ccur, pos, tmp);
+        }
+        program.emit_insn(Insn::IsNull {
+            reg: tmp,
+            target_pc: no_match,
+        });
+        let value = emit_child_value_in_search_form(program, resolver, child_tbl, column, tmp)?;
+
+        let cont = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: value,
+            rhs: parent_key_start + i,
+            target_pc: cont,
+            flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
+            collation: column.parent.collation.clone(),
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: no_match,
+        });
+        program.preassign_label_to_next_insn(cont);
+    }
     Ok(())
 }
 
