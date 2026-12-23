@@ -4783,8 +4783,8 @@ pub(super) fn op_auto_commit(
 
     // Drive any multi-step commit/rollback that's already in progress.
     // This handles main DB commits (Committing), attached DB commits
-    // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
-    // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
+    // (CommittingAttached) and the MVCC commits of all databases
+    // (CommittingMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
         let res = program.commit_txn(
             connection,

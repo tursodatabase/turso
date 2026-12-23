@@ -43,7 +43,10 @@ use crate::{
     alloc::{DynAllocator, TryClone},
     error::{ErrorAction, LimboError},
     function::FuncCtx,
-    mvcc::{database::CommitStateMachine, MvccClock},
+    mvcc::{
+        database::{CommitStage, CommitStateMachine},
+        MvccClock,
+    },
     numeric::Numeric,
     return_if_io,
     schema::Trigger,
@@ -430,63 +433,250 @@ enum CommitState {
     Committing,
     /// Committing attached database pagers after main pager commit is done.
     CommittingAttached,
-    CommittingMvcc {
-        state_machine: StateMachine<Box<MvccCommitStateMachine>>,
-    },
-    /// Committing MVCC transactions on attached databases after main MVCC commit is done.
-    CommittingAttachedMvcc {
-        state_machine: StateMachine<Box<MvccCommitStateMachine>>,
-        db_id: usize,
-        mv_store: Arc<MvStore>,
-    },
+    /// Committing the MVCC transactions of the main database and of the
+    /// attached databases.
+    CommittingMvcc(MvccCommit),
+}
+
+/// The COMMIT of the MVCC transactions of a connection: at most one on the main
+/// database, and one on each attached database that the SQL transaction used.
+///
+/// Each database has its own log, so the logs are written one after the other.
+/// A conflict with another transaction must not leave the SQL transaction
+/// committed in some of the databases, so each [`CommitStage`] runs on all
+/// databases before the next stage starts. An I/O error, a crash or a statement
+/// that is dropped in the Write stage can still do so, as in the WAL mode of
+/// SQLite.
+///
+/// The databases in the WAL mode, such as the temp database, are written
+/// between the Write and the Checkpoint stage. A checkpoint writes and syncs a
+/// database file. Before the last database is written, it would make the time
+/// longer in which a crash commits only some of them.
+///
+/// No cycle of COMMITs can wait for each other. A transaction depends only on
+/// transactions that were already Preparing when it took its snapshot, and a
+/// COMMIT starts after all its snapshots. So a COMMIT waits only for COMMITs
+/// that started before it, whatever the databases and their order are.
+#[derive(Debug)]
+struct MvccCommit {
+    stage: CommitStage,
+    /// The main database first, then the attached databases by their index.
+    databases: SmallVec<[MvccDatabaseCommit; 1]>,
+}
+
+/// The commit of one MVCC transaction of an [`MvccCommit`].
+#[derive(Debug)]
+struct MvccDatabaseCommit {
+    state_machine: StateMachine<Box<MvccCommitStateMachine>>,
+    db_id: usize,
+    mv_store: Arc<MvStore>,
+}
+
+impl MvccCommit {
+    const fn new() -> Self {
+        Self {
+            stage: CommitStage::Prepare,
+            databases: SmallVec::new_const(),
+        }
+    }
+
+    /// Adds each open MVCC transaction of `connection`. On an error, the caller
+    /// must clean up the transactions that were added already.
+    fn add_open_transactions(
+        &mut self,
+        connection: &Arc<Connection>,
+        main_mv_store: &Arc<MvStore>,
+    ) -> Result<()> {
+        if let Some(tx_id) = connection.get_mv_tx_id() {
+            self.databases.push(MvccDatabaseCommit {
+                state_machine: main_mv_store.commit_tx(tx_id, connection, crate::MAIN_DB_ID)?,
+                db_id: crate::MAIN_DB_ID,
+                mv_store: main_mv_store.clone(),
+            });
+        }
+
+        let mut attached: SmallVec<[(usize, u64); 4]> = SmallVec::new();
+        connection.for_each_attached_mv_tx(|db_id, tx_id| attached.push((db_id, tx_id)));
+        attached.sort_unstable();
+
+        for (db_id, tx_id) in attached {
+            let Some(mv_store) = connection.mv_store_for_db(db_id) else {
+                connection.set_mv_tx_for_db(db_id, None);
+                continue;
+            };
+
+            self.databases.push(MvccDatabaseCommit {
+                state_machine: mv_store.commit_tx(tx_id, connection, db_id)?,
+                db_id,
+                mv_store,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Runs the current stage on each database that is not past it.
+    fn run_stage(&mut self, connection: &Connection, main_pager: &Pager) -> IOResultOr<()> {
+        let stage = self.stage;
+
+        for database in &mut self.databases {
+            if database.state_machine.is_finalized() {
+                continue;
+            }
+
+            return_if_io!(database
+                .state_machine
+                .step_until(&database.mv_store, |commit| commit.stage() > stage));
+
+            if database.state_machine.is_finalized() {
+                database.end_connection_transaction(connection, main_pager);
+            }
+        }
+
+        Ok(IOResult::Done(()))
+    }
+
+    /// Logs an error when the COMMIT stops after it committed the transaction
+    /// in some of its databases only.
+    fn log_partial_commit(&self, connection: &Connection) {
+        let committed: SmallVec<[usize; 4]> = self
+            .databases
+            .iter()
+            .filter(|database| database.state_machine.inner().log_has_record())
+            .map(|database| database.db_id)
+            .collect();
+
+        if committed.is_empty() {
+            return;
+        }
+
+        let mut rolled_back: SmallVec<[usize; 4]> = self
+            .databases
+            .iter()
+            .filter(|database| {
+                !database.state_machine.is_finalized()
+                    && !database.state_machine.inner().log_has_record()
+            })
+            .map(|database| database.db_id)
+            .collect();
+        connection.with_all_attached_pagers_with_index(|pagers| {
+            rolled_back.extend(
+                pagers
+                    .iter()
+                    .filter(|(db_id, pager)| {
+                        connection.mv_store_for_db(*db_id).is_none() && pager.holds_write_lock()
+                    })
+                    .map(|(db_id, _)| *db_id),
+            );
+        });
+
+        if !rolled_back.is_empty() {
+            tracing::error!(
+                ?committed,
+                ?rolled_back,
+                "COMMIT stopped between the writes of two databases, so the transaction is \
+                 committed in some of its databases only"
+            );
+        }
+    }
+}
+
+impl MvccDatabaseCommit {
+    /// Releases what the connection holds for the transaction, after its commit
+    /// is done.
+    fn end_connection_transaction(&self, connection: &Connection, main_pager: &Pager) {
+        if self.db_id == crate::MAIN_DB_ID {
+            connection.end_committed_main_mvcc_tx(main_pager);
+            return;
+        }
+
+        let pager = connection
+            .get_pager_from_database_index(&self.db_id)
+            .expect("attached MVCC transaction should always have a pager");
+        connection.publish_database_schema(self.db_id);
+        connection.set_mv_tx_for_db(self.db_id, None);
+        pager.end_read_tx();
+    }
 }
 
 impl CommitState {
+    /// Whether the COMMIT has started to write. An interrupt must not stop it
+    /// then: the SQL transaction would be committed in some of its databases
+    /// only, or COMMIT would report an interrupt although it is committed.
+    /// SQLite does not interrupt a COMMIT that has started either.
+    fn must_run_to_completion(&self) -> bool {
+        match self {
+            CommitState::Ready => false,
+            CommitState::Committing | CommitState::CommittingAttached => true,
+            CommitState::CommittingMvcc(commit) => commit.stage != CommitStage::Prepare,
+        }
+    }
+
     fn cleanup_mvcc_checkpoint_state(&mut self) {
         match self {
-            CommitState::CommittingMvcc { state_machine } => {
-                state_machine.inner_mut().cleanup_mvcc_checkpoint_state()
-            }
-            CommitState::CommittingAttachedMvcc { state_machine, .. } => {
-                state_machine.inner_mut().cleanup_mvcc_checkpoint_state()
+            CommitState::CommittingMvcc(commit) => {
+                // The checkpoint of a finished commit has cleaned up already.
+                for database in &mut commit.databases {
+                    if !database.state_machine.is_finalized() {
+                        database
+                            .state_machine
+                            .inner_mut()
+                            .cleanup_mvcc_checkpoint_state();
+                    }
+                }
             }
             CommitState::Ready | CommitState::Committing | CommitState::CommittingAttached => {}
         }
     }
 
     fn cleanup_abandoned_mvcc_commit(&mut self, connection: &Connection) {
-        let db_id = match self {
-            CommitState::CommittingAttachedMvcc {
-                state_machine,
-                db_id: attached_db_id,
-                ..
-            } if !state_machine.is_finalized() => {
-                if connection
+        // Replace the live CommitState with Ready so the abandoned state
+        // machines drop here. CommitStateMachine::Drop ->
+        // cleanup_unfinished_commit -> cleanup_dropped_commit ultimately calls
+        // rollback_tx_inner on a tx left in Active/Preparing. Without this, the
+        // orphan tx stays Preparing forever — any other transaction that took a
+        // commit dependency on it (Hekaton §2.7 speculative read) deadlocks in
+        // WaitForDependencies. The locks/exclusive slot the SM acquired are
+        // released by the same cleanup path on drop.
+        let databases = match self {
+            CommitState::CommittingMvcc(commit)
+                if commit
+                    .databases
+                    .iter()
+                    .any(|database| !database.state_machine.is_finalized()) =>
+            {
+                commit.log_partial_commit(connection);
+                std::mem::take(&mut commit.databases)
+            }
+            // no-op for already-finalized state machines and non-MVCC commit
+            // states
+            CommitState::CommittingMvcc(_)
+            | CommitState::Ready
+            | CommitState::Committing
+            | CommitState::CommittingAttached => return,
+        };
+        *self = CommitState::Ready;
+
+        for database in databases {
+            if database.state_machine.is_finalized() {
+                continue;
+            }
+
+            let db_id = database.db_id;
+
+            if db_id != crate::MAIN_DB_ID
+                && connection
                     .database_schemas()
                     .write()
-                    .remove(attached_db_id)
+                    .remove(&db_id)
                     .is_some()
-                {
-                    connection.bump_prepare_context_generation();
-                }
-                *attached_db_id
+            {
+                connection.bump_prepare_context_generation();
             }
-            CommitState::CommittingMvcc { state_machine } if !state_machine.is_finalized() => {
-                crate::MAIN_DB_ID
-            }
-            _ => return, // no-op for already-finalized state machines and non-MVCC commit states
-        };
 
-        // Replace the live CommitState with Ready so the abandoned state machine
-        // drops here. CommitStateMachine::Drop -> cleanup_unfinished_commit ->
-        // cleanup_dropped_commit ultimately calls rollback_tx_inner on a tx left
-        // in Active/Preparing. Without this, the orphan tx stays Preparing
-        // forever — any other transaction that took a commit dependency on it
-        // (Hekaton §2.7 speculative read) deadlocks in WaitForDependencies.
-        // The locks/exclusive slot the SM acquired are released by the same
-        // cleanup path on drop.
-        *self = CommitState::Ready;
-        connection.end_abandoned_mvcc_commit(db_id);
+            drop(database);
+            connection.end_abandoned_mvcc_commit(db_id);
+        }
 
         connection.rollback_attached_mvcc_txs(true);
         connection.rollback_attached_wal_txns();
@@ -1537,9 +1727,10 @@ impl ProgramState {
     /// Stops the statement at the next instruction it runs, after any IO it
     /// is waiting for finishes. SQLite makes the same check at the start of
     /// sqlite3VdbeExec. Does nothing once Halt has started finishing the
-    /// statement (see `halt_in_progress`): a commit that has started finishes.
+    /// statement (see `halt_in_progress`), or once COMMIT has started to write:
+    /// a commit that has started finishes.
     pub(crate) fn interrupt(&mut self) {
-        if self.halt_in_progress {
+        if self.halt_in_progress || self.commit_state.must_run_to_completion() {
             return;
         }
         self.execution_state = ProgramExecutionState::Interrupting;
@@ -1636,10 +1827,7 @@ impl ProgramState {
     /// own commit, or the commit of the transaction `nextval()` opens.
     pub(crate) fn has_active_mvcc_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
-            || matches!(
-                self.commit_state,
-                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
-            )
+            || matches!(self.commit_state, CommitState::CommittingMvcc(_))
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
@@ -2869,8 +3057,11 @@ impl Program {
         // Once Halt has started finishing the statement, its outcome is
         // decided; an interrupt (or deadline, or progress handler) must not
         // preempt the remaining resumable finalization work. A request that
-        // arrived before Halt began still interrupts as usual.
-        if state.halt_in_progress && !state.is_interrupted() {
+        // arrived before Halt began still interrupts as usual. The COMMIT
+        // statement does not commit in Halt, so it has its own rule.
+        if (state.halt_in_progress || state.commit_state.must_run_to_completion())
+            && !state.is_interrupted()
+        {
             return false;
         }
         let connection_interrupt = connection.is_interrupted();
@@ -3965,18 +4156,17 @@ impl Program {
         }
     }
 
-    /// Commit MVCC transactions across all databases in a multi-phase protocol:
+    /// Commit the transactions of all databases when the main database uses
+    /// MVCC, in the stages of [`MvccCommit`]. Attached databases that use WAL,
+    /// such as an attached `:memory:` database and the temp database, flush
+    /// their dirty pages after the Write stage.
     ///
-    /// 1. **Main DB MVCC** — commit the main database's MvStore transaction.
-    /// 2. **Attached MVCC** — commit each attached database's MvStore transaction.
-    /// 3. **Attached WAL** — flush dirty pages on attached databases that use WAL
-    ///    (e.g. :memory: attached while main is MVCC).
-    ///
-    /// **IMPORTANT**: This multi-phase commit is NOT atomic across databases.
-    /// A crash between phases can leave the main and attached databases in
-    /// inconsistent states (main committed, some attached DBs not committed).
-    /// This matches SQLite's WAL mode behavior — cross-file atomicity only
-    /// exists in legacy rollback journal mode, which we do not support.
+    /// A conflict with another transaction fails the COMMIT in all databases.
+    /// **IMPORTANT**: A crash or an I/O error is NOT atomic across databases.
+    /// It can leave the main and attached databases in inconsistent states
+    /// (main committed, some attached DBs not committed). This matches SQLite's
+    /// WAL mode behavior — cross-file atomicity only exists in legacy rollback
+    /// journal mode, which we do not support.
     fn commit_txn_mvcc(
         &self,
         connection: &Arc<Connection>,
@@ -3991,133 +4181,39 @@ impl Program {
             return Ok(IOResult::Done(()));
         }
 
-        // Phase 1: Commit main DB MVCC transaction
         if matches!(program_state.commit_state, CommitState::Ready) {
-            if let Some(tx_id) = conn.get_mv_tx_id() {
-                let state_machine = mv_store.commit_tx(tx_id, &conn, crate::MAIN_DB_ID)?;
-                program_state.commit_state = CommitState::CommittingMvcc { state_machine };
-            } else {
+            if conn.get_mv_tx_id().is_none() {
                 conn.set_tx_state(TransactionState::None);
             }
-        }
 
-        if matches!(
-            program_state.commit_state,
-            CommitState::CommittingMvcc { .. }
-        ) {
-            let CommitState::CommittingMvcc { state_machine } = &mut program_state.commit_state
-            else {
-                unreachable!()
-            };
-            match self.step_end_mvcc_txn(state_machine, mv_store)? {
-                IOResult::Done(_) => {
-                    assert!(state_machine.is_finalized());
-                    conn.end_committed_main_mvcc_tx(&pager);
-                    program_state.commit_state = CommitState::Ready;
-                    // Fall through to attached phase
-                }
-                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            // Stored before the first fallible call, so that an abort finds and
+            // cleans up the transactions that were added.
+            program_state.commit_state = CommitState::CommittingMvcc(MvccCommit::new());
+
+            if let CommitState::CommittingMvcc(commit) = &mut program_state.commit_state {
+                commit.add_open_transactions(&conn, mv_store)?;
             }
         }
 
-        // Phase 2: Commit MVCC transactions on attached databases
-        // Resume an in-progress attached MVCC commit
-        if matches!(
-            program_state.commit_state,
-            CommitState::CommittingAttachedMvcc { .. }
-        ) {
-            let (step_result, db_id) = {
-                let CommitState::CommittingAttachedMvcc {
-                    state_machine,
-                    db_id,
-                    mv_store: ref attached_mv,
-                } = &mut program_state.commit_state
-                else {
-                    unreachable!()
-                };
-                (state_machine.step(attached_mv)?, *db_id)
-            };
-            match step_result {
-                IOResult::Done(_) => {
-                    let attached_pager = conn
-                        .get_pager_from_database_index(&db_id)
-                        .expect("attached MVCC transaction should always have a pager");
-                    conn.publish_database_schema(db_id);
-                    conn.set_mv_tx_for_db(db_id, None);
-                    attached_pager.end_read_tx();
-                    // Fall through to look for more
-                }
-                IOResult::IO(io) => return Ok(IOResult::IO(io)),
-            }
-        }
+        let CommitState::CommittingMvcc(commit) = &mut program_state.commit_state else {
+            unreachable!("a COMMIT in the MVCC mode has no other state");
+        };
 
-        // Start/continue committing remaining attached MVCC transactions
         loop {
-            let Some((db_id, tx_id, _mode)) = conn.next_attached_mv_tx() else {
-                break;
-            };
-            let Some(attached_mv_store) = conn.mv_store_for_db(db_id) else {
-                conn.set_mv_tx_for_db(db_id, None);
-                continue;
-            };
-            let mut state_machine = match attached_mv_store.commit_tx(tx_id, &conn, db_id) {
-                Ok(sm) => sm,
-                Err(e) => {
-                    tracing::error!(
-                        db_id,
-                        "attached DB commit failed after main DB already committed; \
-                         cross-database state is inconsistent: {e}"
-                    );
-                    // Rollback remaining uncommitted attached MVCC transactions
-                    // so they don't block checkpointing until connection close.
-                    conn.rollback_attached_mvcc_txs(true);
-                    return Err(e.into());
-                }
-            };
-            match state_machine.step(&attached_mv_store)? {
-                IOResult::Done(_) => {
-                    let attached_pager = conn
-                        .get_pager_from_database_index(&db_id)
-                        .expect("attached MVCC transaction should always have a pager");
-                    conn.publish_database_schema(db_id);
-                    conn.set_mv_tx_for_db(db_id, None);
-                    attached_pager.end_read_tx();
-                    continue;
-                }
-                IOResult::IO(io) => {
-                    program_state.commit_state = CommitState::CommittingAttachedMvcc {
-                        state_machine,
-                        db_id,
-                        mv_store: attached_mv_store,
-                    };
-                    return Ok(IOResult::IO(io));
-                }
-            }
-        }
+            return_if_io!(commit.run_stage(&conn, &pager));
 
-        // Phase 3: Commit WAL transactions on attached databases that don't use MVCC.
-        // When the main DB uses MVCC, we route through commit_txn_mvcc, but attached
-        // DBs may use WAL mode and need their dirty pages committed via the WAL path.
-        if matches!(program_state.commit_state, CommitState::CommittingAttached) {
-            // Re-entry after IO yield from attached WAL pager commit.
-            match self.end_attached_write_txns(&conn, rollback)? {
-                IOResult::Done(_) => {
-                    program_state.commit_state = CommitState::Ready;
+            commit.stage = match commit.stage {
+                CommitStage::Prepare => CommitStage::Write,
+                CommitStage::Write => {
+                    // After a wait for IO, this skips the databases that it
+                    // wrote before.
+                    return_if_io!(self.end_attached_write_txns(&conn, rollback));
                     self.end_attached_read_txns(&conn);
-                    return Ok(IOResult::Done(()));
+                    CommitStage::Checkpoint
                 }
-                IOResult::IO(io) => return Ok(IOResult::IO(io)),
-            }
+                CommitStage::Checkpoint => break,
+            };
         }
-
-        match self.end_attached_write_txns(&conn, rollback)? {
-            IOResult::Done(_) => {}
-            IOResult::IO(io) => {
-                program_state.commit_state = CommitState::CommittingAttached;
-                return Ok(IOResult::IO(io));
-            }
-        }
-        self.end_attached_read_txns(&conn);
 
         program_state.commit_state = CommitState::Ready;
         Ok(IOResult::Done(()))
@@ -4188,7 +4284,9 @@ impl Program {
         connection.with_all_attached_pagers_with_index(|pagers| {
             for (db_id, attached_pager) in pagers {
                 let db_id = *db_id;
-                // MVCC-enabled attached DBs are committed in commit_txn_mvcc phase 2
+
+                // MVCC-enabled attached DBs are committed by
+                // MvccCommit::run_stage
                 if connection.mv_store_for_db(db_id).is_some() {
                     continue;
                 }
@@ -4249,23 +4347,15 @@ impl Program {
         })
     }
 
-    #[instrument(skip(self, commit_state, mv_store), level = Level::DEBUG)]
-    fn step_end_mvcc_txn(
-        &self,
-        commit_state: &mut StateMachine<Box<MvccCommitStateMachine>>,
-        mv_store: &Arc<MvStore>,
-    ) -> IOResultOr<()> {
-        commit_state.step(mv_store)
-    }
-
-    /// Aborts the program due to various conditions (explicit error, interrupt or reset of unfinished statement) by rolling back the transaction
-    /// This method is no-op if program was already finished (either aborted or executed to completion)
-    /// Returns an error if cleanup operations (savepoint rollback/release) fail.
-    /// `self_counted` is true while this statement is still included in
-    /// `Connection::n_active_root_statements` (aborts during `step`).
-    /// Statement teardown passes its actual counted state: a statement that
-    /// already finished was released on Done or on its step error, so the
-    /// counted statements are all siblings (see
+    /// Aborts the program due to various conditions (explicit error, interrupt
+    /// or reset of unfinished statement) by rolling back the transaction This
+    /// method is no-op if program was already finished (either aborted or
+    /// executed to completion) Returns an error if cleanup operations
+    /// (savepoint rollback/release) fail. `self_counted` is true while this
+    /// statement is still included in `Connection::n_active_root_statements`
+    /// (aborts during `step`). Statement teardown passes its actual counted
+    /// state: a statement that already finished was released on Done or on its
+    /// step error, so the counted statements are all siblings (see
     /// `ProgramState::can_autocommit_now`).
     pub fn abort(
         &self,
