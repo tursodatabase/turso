@@ -1,4 +1,4 @@
-use crate::ast::{self, Expr, Literal, TableInternalId, UnaryOperator};
+use crate::ast::{self, Expr, Literal, SubqueryType, TableInternalId, UnaryOperator};
 use crate::dialect::Dialect;
 use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
@@ -838,16 +838,22 @@ fn exprs_match(
                 subquery_id: id1,
                 lhs: lhs1,
                 not_in: not_in1,
-                ..
+                query_type: type1,
             },
             Expr::SubqueryResult {
                 subquery_id: id2,
                 lhs: lhs2,
                 not_in: not_in2,
-                ..
+                query_type: type2,
             },
         ) => {
+            // `(a, b) = (SELECT x, y ..)` reads x and y with two nodes of one subquery.
+            let column = |query_type: &SubqueryType| match query_type {
+                SubqueryType::RowValue { column, .. } => Some(*column),
+                _ => None,
+            };
             id1 == id2
+                && column(type1) == column(type2)
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {

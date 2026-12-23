@@ -399,28 +399,33 @@ fn plan_subquery_result(
         planned.push(subquery);
     }
     if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
-        // Binding splits SET (a, b) = (SELECT ...) into two references to
-        // one result. Each keeps its column offset and width.
-        if let (
-            SubqueryType::RowValue {
-                result_reg_start,
-                row_count_reg,
-                ..
-            },
-            SubqueryType::RowValue {
-                result_reg_start: start,
-                row_count_reg: count,
-                ..
-            },
-        ) = (&mut *query_type, &subquery.query_type)
-        {
-            *result_reg_start = *start;
-            *row_count_reg = *count;
-        } else {
-            *query_type = subquery.query_type.clone();
-        }
+        read_subquery_output(query_type, &subquery.query_type);
     }
     Ok(WalkControl::SkipChildren)
+}
+
+/// Makes `query_type`, the type of a node that reads a subquery, read the registers or the cursor
+/// in `output`. A node of a row value keeps its column and width, because several nodes can read
+/// one subquery. Example: `SET (a, b) = (SELECT x, y ..)` has a node for x and a node for y.
+pub(super) fn read_subquery_output(query_type: &mut SubqueryType, output: &SubqueryType) {
+    if let (
+        SubqueryType::RowValue {
+            result_reg_start,
+            row_count_reg,
+            ..
+        },
+        SubqueryType::RowValue {
+            result_reg_start: start,
+            row_count_reg: count,
+            ..
+        },
+    ) = (&mut *query_type, output)
+    {
+        *result_reg_start = *start;
+        *row_count_reg = *count;
+    } else {
+        *query_type = output.clone();
+    }
 }
 
 /// Plans a bound subquery and gives it the registers or the cursor of its
