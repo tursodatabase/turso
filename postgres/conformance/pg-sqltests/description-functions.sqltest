@@ -190,9 +190,6 @@ expect {
     1|the table
 }
 
-# tursopg plans a subquery in the row of INSERT .. VALUES only when the
-# statement has a subquery in its text.
-@compat-gap "function:obj_description"
 test obj-description-in-the-values-of-an-insert {
     CREATE TABLE dsc_t (id int, name text);
     CREATE TABLE dsc_u (id int, d text);
@@ -203,9 +200,62 @@ test obj-description-in-the-values-of-an-insert {
 expect {
     1|the table
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
+
+# The row also has a default, a sequence and a value that is cast to its column.
+test obj-description-in-the-values-of-an-insert-with-other-values {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE SEQUENCE dsc_s;
+    CREATE TABLE dsc_u (id int, d varchar(3), n numeric(4, 1) DEFAULT 7, PRIMARY KEY (id));
+    COMMENT ON TABLE dsc_t IS 'the';
+    INSERT INTO dsc_u (n, d, id) VALUES (DEFAULT, obj_description('dsc_t'::regclass, 'pg_class'), nextval('dsc_s')) RETURNING *;
+    INSERT INTO dsc_u (n, d, id) VALUES (2.25, upper(obj_description('dsc_t'::regclass, 'pg_class')), 1)
+        ON CONFLICT (id) DO UPDATE SET d = excluded.d, n = excluded.n;
+    SELECT * FROM dsc_u;
+    SELECT currval('dsc_s');
+}
+expect {
+    1|the|7.0
+    1|THE|2.3
+    1
+}
+
+# Each run of the prepared INSERT reads the comment again.
+test obj-description-in-the-values-of-a-prepared-insert {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int, d text);
+    PREPARE dsc_p(int, regclass) AS INSERT INTO dsc_u VALUES ($1, obj_description($2, 'pg_class'));
+    COMMENT ON TABLE dsc_t IS 'one';
+    EXECUTE dsc_p(1, 'dsc_t');
+    COMMENT ON TABLE dsc_t IS 'two';
+    EXECUTE dsc_p(2, 'dsc_t');
+    SELECT * FROM dsc_u ORDER BY id;
+}
+expect {
+    1|one
+    2|two
+}
+
+test comment-too-long-for-the-column-of-an-insert {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int, d varchar(3));
+    COMMENT ON TABLE dsc_t IS 'the table';
+    INSERT INTO dsc_u VALUES (1, obj_description('dsc_t'::regclass, 'pg_class'));
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test function-that-calls-obj-description-in-the-values-of-an-insert {
+    CREATE TABLE dsc_t (id int, name text);
+    CREATE TABLE dsc_u (id int, d text);
+    COMMENT ON TABLE dsc_t IS 'the table';
+    CREATE FUNCTION dsc_note(x oid) RETURNS text LANGUAGE sql STABLE AS $$ SELECT upper(obj_description(x, 'pg_class')) $$;
+    INSERT INTO dsc_u VALUES (1, dsc_note('dsc_t'::regclass));
+    SELECT * FROM dsc_u;
+}
+expect {
+    1|THE TABLE
 }
 
 # A user's SQL function gives its own arguments to obj_description.
