@@ -3016,6 +3016,9 @@ impl Connection {
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
     /// `VACUUM INTO` uses it for the output database even in WAL mode.
     pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
+        // A statement cannot set the page size while an encryption value
+        // waits, so this API cannot either.
+        self.check_encryption_setup_complete()?;
         if self
             .get_pager_from_database_index(&database_id)?
             .encryption_cipher()
@@ -5143,6 +5146,9 @@ impl Connection {
     }
 
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
+        // The encryption PRAGMAs set the reserved bytes, so this API waits
+        // for them as a statement does.
+        self.check_encryption_setup_complete()?;
         let pager = self.pager.load();
         if let Some(codec) = pager.page_codec_external() {
             let required_reserved_bytes = codec.required_reserved_bytes();
