@@ -2478,27 +2478,31 @@ impl BTreeCursor {
         // read can yield here, and it returns before the range changes, so
         // re-entry retries the same cell. The caller persists the state once
         // per call instead of once per compare.
-        let payload_limits = self.payload_limits;
-        while state.min_cell_idx <= state.max_cell_idx {
-            let cur_cell_idx = (state.min_cell_idx + state.max_cell_idx) >> 1; // rustc generates extra insns for (min+max)/2 due to them being isize. we know min&max are >=0 here.
-            self.stack.set_cell_index(cur_cell_idx as i32);
+        let cells = self
+            .stack
+            .get_page_contents_at_level(old_top_idx)
+            .unwrap()
+            .index_cells(&self.payload_limits)?;
+        // The loop has its own copy of the range, which can stay in registers.
+        let mut min = state.min_cell_idx;
+        let mut max = state.max_cell_idx;
+        while min <= max {
+            let cur_cell_idx = (min + max) >> 1; // rustc generates extra insns for (min+max)/2 due to them being isize. we know min&max are >=0 here.
 
-            let (payload, payload_size, first_overflow_page) = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
-
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if res.is_io() {
-                    return Ok(ControlFlow::Break(res));
+            let cell_payload = match cells.payload_without_overflow(cur_cell_idx as usize) {
+                Some(payload) => payload,
+                None => {
+                    state.min_cell_idx = min;
+                    state.max_cell_idx = max;
+                    match self.read_index_cell_payload(old_top_idx, cur_cell_idx as usize)? {
+                        IOResult::Done(Some(payload)) => payload,
+                        IOResult::Done(None) => self
+                            .get_immutable_record()
+                            .expect("the overflow read filled the reusable record")
+                            .get_payload(),
+                        IOResult::IO(io) => return Ok(ControlFlow::Break(IOResult::IO(io))),
+                    }
                 }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
-            } else {
-                payload
             };
 
             let (target_leaf_page_is_in_left_subtree, is_eq) = {
@@ -2558,11 +2562,13 @@ impl BTreeCursor {
 
             if target_leaf_page_is_in_left_subtree {
                 state.nearest_matching_cell = Some(cur_cell_idx as usize);
-                state.max_cell_idx = cur_cell_idx - 1;
+                max = cur_cell_idx - 1;
             } else {
-                state.min_cell_idx = cur_cell_idx + 1;
+                min = cur_cell_idx + 1;
             }
         }
+        state.min_cell_idx = min;
+        state.max_cell_idx = max;
 
         let Some(leftmost_matching_cell) = state.nearest_matching_cell else {
             match self
@@ -3081,11 +3087,18 @@ impl BTreeCursor {
         };
         let iter_dir = seek_op.iteration_direction();
         let eq_seen = state.eq_seen;
-        let payload_limits = self.payload_limits;
+        let cells = self
+            .stack
+            .get_page_contents_at_level(old_top_idx)
+            .unwrap()
+            .index_cells(&self.payload_limits)?;
+        // The loop has its own copy of the range, which can stay in registers.
+        let mut min = state.min_cell_idx;
+        let mut max = state.max_cell_idx;
         loop {
-            let min = state.min_cell_idx;
-            let max = state.max_cell_idx;
             if min > max {
+                state.min_cell_idx = min;
+                state.max_cell_idx = max;
                 if let Some(nearest_matching_cell) = state.nearest_matching_cell {
                     self.stack.set_cell_index(nearest_matching_cell as i32);
                     self.set_has_record(true);
@@ -3115,24 +3128,22 @@ impl BTreeCursor {
             }
 
             let cur_cell_idx = (min + max) >> 1; // rustc generates extra insns for (min+max)/2 due to them being isize. we know min&max are >=0 here.
-            self.stack.set_cell_index(cur_cell_idx as i32);
 
-            let (payload, payload_size, first_overflow_page) = self
-                .stack
-                .get_page_contents_at_level(old_top_idx)
-                .unwrap()
-                .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
-
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if let IOResult::IO(io) = res {
-                    return Ok(IOResult::IO(io));
+            let cell_payload = match cells.payload_without_overflow(cur_cell_idx as usize) {
+                Some(payload) => payload,
+                None => {
+                    state.min_cell_idx = min;
+                    state.max_cell_idx = max;
+                    match return_if_io!(
+                        self.read_index_cell_payload(old_top_idx, cur_cell_idx as usize)
+                    ) {
+                        Some(payload) => payload,
+                        None => self
+                            .get_immutable_record()
+                            .expect("the overflow read filled the reusable record")
+                            .get_payload(),
+                    }
                 }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
-            } else {
-                payload
             };
 
             let (cmp, found) = compare_cell_with_key(
@@ -3148,10 +3159,10 @@ impl BTreeCursor {
                 state.nearest_matching_cell.replace(cur_cell_idx as usize);
                 match iter_dir {
                     IterationDirection::Forwards => {
-                        state.max_cell_idx = cur_cell_idx - 1;
+                        max = cur_cell_idx - 1;
                     }
                     IterationDirection::Backwards => {
-                        state.min_cell_idx = cur_cell_idx + 1;
+                        min = cur_cell_idx + 1;
                     }
                 }
             } else if cmp.is_gt() {
@@ -3159,20 +3170,20 @@ impl BTreeCursor {
                     state.target_cell_when_not_found =
                         state.target_cell_when_not_found.min(cur_cell_idx as i32);
                 }
-                state.max_cell_idx = cur_cell_idx - 1;
+                max = cur_cell_idx - 1;
             } else if cmp.is_lt() {
                 if matches!(seek_op, SeekOp::LE { eq_only: true }) {
                     state.target_cell_when_not_found =
                         state.target_cell_when_not_found.max(cur_cell_idx as i32);
                 }
-                state.min_cell_idx = cur_cell_idx + 1;
+                min = cur_cell_idx + 1;
             } else {
                 match iter_dir {
                     IterationDirection::Forwards => {
-                        state.min_cell_idx = cur_cell_idx + 1;
+                        min = cur_cell_idx + 1;
                     }
                     IterationDirection::Backwards => {
-                        state.max_cell_idx = cur_cell_idx - 1;
+                        max = cur_cell_idx - 1;
                     }
                 }
             }
@@ -3200,6 +3211,27 @@ impl BTreeCursor {
             };
             Ok((cmp, found))
         }
+    }
+
+    /// The payload of an index cell that [IndexCells::payload_without_overflow] does not give.
+    /// `None` means that the cell has overflow pages: its payload is in the record of the cursor.
+    #[cold]
+    #[inline(never)]
+    fn read_index_cell_payload(
+        &mut self,
+        page_level: usize,
+        cell_idx: usize,
+    ) -> IOResultOr<Option<&'static [u8]>> {
+        let (payload, payload_size, first_overflow_page) = self
+            .stack
+            .get_page_contents_at_level(page_level)
+            .unwrap()
+            .cell_read_payload_ptr(cell_idx, self.payload_limits)?;
+        let Some(next_page) = first_overflow_page else {
+            return Ok(IOResult::Done(Some(payload)));
+        };
+        return_if_io!(self.process_overflow_read(payload, next_page, payload_size));
+        Ok(IOResult::Done(None))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]

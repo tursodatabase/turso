@@ -15,7 +15,7 @@ use crate::storage::{
     sqlite3_ondisk::{
         self, parse_wal_frame_header, DatabaseHeader, OverflowCell, PageSize, PageType,
         CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
-        MINIMUM_CELL_SIZE,
+        LEFT_CHILD_PTR_SIZE_BYTES, MINIMUM_CELL_SIZE,
     },
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
@@ -255,6 +255,65 @@ mod page_inner {
             }
         }
     }
+}
+
+/// The cells of an index page, without the values of the page header that are the same for each
+/// cell. It is valid as long as the page is alive and does not change.
+pub(super) struct IndexCells {
+    page: &'static [u8],
+    /// The offset of the cell pointer array.
+    cell_pointers: usize,
+    /// The size of the pointer to the left child page at the start of each cell.
+    child_pointer_size: usize,
+    /// The size of the largest payload that has no overflow pages.
+    max_local: usize,
+}
+
+impl IndexCells {
+    /// The payload of the cell `cell_idx`. `None` for a cell with overflow pages and for a
+    /// corrupt cell: [`PageInner::cell_read_payload_ptr`] reads the first and reports the second.
+    #[inline(always)]
+    pub(super) fn payload_without_overflow(&self, cell_idx: usize) -> Option<&'static [u8]> {
+        let cell_pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
+        payload_without_overflow(
+            self.page,
+            cell_pointer,
+            self.child_pointer_size,
+            false,
+            self.max_local,
+        )
+        .map(|(payload, _)| payload)
+    }
+}
+
+/// The payload of a cell without overflow pages, and its offset in `page`. `cell_pointer` is the
+/// offset of the pointer to the cell. A cell starts with a child pointer of `child_pointer_size`
+/// bytes and the size of the payload, and then with a rowid if `has_rowid` is true.
+///
+/// Returns `None` if the payload has more than `max_local` bytes or its size needs more than two
+/// bytes, and for a corrupt cell.
+#[inline(always)]
+fn payload_without_overflow(
+    page: &[u8],
+    cell_pointer: usize,
+    child_pointer_size: usize,
+    has_rowid: bool,
+    max_local: usize,
+) -> Option<(&[u8], usize)> {
+    let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
+    let size_start = cell + child_pointer_size;
+    let (size, mut start) = match *page.get(size_start..)? {
+        [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
+        [b0, b1, ..] if b1 < 0x80 => (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2),
+        _ => return None,
+    };
+    if size > max_local {
+        return None;
+    }
+    if has_rowid {
+        start += read_varint_len(page.get(start..)?).ok()?;
+    }
+    Some((page.get(start..start + size)?, start))
 }
 
 impl PageInner {
@@ -567,7 +626,7 @@ impl PageInner {
 
     /// Optimistic decoder: returns the bytes and index of a cell payload if it is entirely on the page.
     ///
-    /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
+    /// Returns `None` for interior pages, and in the cases of [payload_without_overflow].
     #[inline(always)]
     pub(super) fn decode_leaf_cell_without_overflow(
         &self,
@@ -582,25 +641,12 @@ impl PageInner {
             return None;
         }
         let cell_pointer = header + LEAF_PAGE_HEADER_SIZE_BYTES + cell_index * CELL_PTR_SIZE_BYTES;
-        let cell_offset = u16::from_be_bytes(
-            buf.get(cell_pointer..cell_pointer + CELL_PTR_SIZE_BYTES)?
-                .try_into()
-                .ok()?,
-        ) as usize;
-        let (size, len) = read_varint(buf.get(cell_offset..)?).ok()?;
-        let mut start = cell_offset + len;
-        if is_table {
-            start += read_varint_len(buf.get(start..)?).ok()?;
-        }
         let max_local = if is_table {
             limits.max_local_table
         } else {
             limits.max_local_index
         };
-        if size > max_local as u64 {
-            return None;
-        }
-        let payload = buf.get(start..start + size as usize)?;
+        let (payload, start) = payload_without_overflow(buf, cell_pointer, 0, is_table, max_local)?;
         // SAFETY: valid as long as page is alive
         Some((
             unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) },
@@ -653,6 +699,27 @@ impl PageInner {
     ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
         let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
         Ok((payload, payload_size, first_overflow))
+    }
+
+    /// The cells of this index page, for a binary search.
+    #[inline(always)]
+    pub(super) fn index_cells(&self, limits: &PayloadLimits) -> crate::Result<IndexCells> {
+        let child_pointer_size = match self.page_type()? {
+            PageType::IndexInterior => LEFT_CHILD_PTR_SIZE_BYTES,
+            PageType::IndexLeaf => 0,
+            page_type => {
+                return Err(LimboError::Corrupt(format!(
+                    "expected an index page, got {page_type:?}"
+                )))
+            }
+        };
+        Ok(IndexCells {
+            // SAFETY: valid as long as page is alive
+            page: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(self.as_ptr()) },
+            cell_pointers: self.offset() + self.header_size(),
+            child_pointer_size,
+            max_local: limits.max_local_index,
+        })
     }
 
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
