@@ -884,9 +884,6 @@ pub(super) fn translate_reindex(
     if targets.is_empty() {
         return Ok(());
     }
-    if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode");
-    }
 
     let mut write_databases = Vec::new();
     for (namespace, _, _) in &targets {

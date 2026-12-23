@@ -415,6 +415,8 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 When enabled, prevents changes to the database, including sequence updates from `nextval()` and `setval()` inside a `SELECT`.
 
+A statement that writes fails when it runs, with the error `attempt to write a readonly database` (`SQLITE_READONLY`), as in SQLite. `EXPLAIN` of such a statement does not fail. `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` fail with the same error, because they start a write transaction.
+
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode
 PRAGMA query_only = 0;    -- disable read-only mode

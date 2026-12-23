@@ -4121,8 +4121,14 @@ fn op_transaction_inner(
             OpTransactionState::Start => {
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
-                if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
-                {
+                // query_only refuses a statement that writes and a statement
+                // that starts a write transaction. COMMIT with change data
+                // capture does neither: it adds its commit record to the write
+                // transaction that is open.
+                let refused_by_query_only = conn.is_query_only()
+                    && (statement_writes_db
+                        || !matches!(conn.get_tx_state(), TransactionState::Write { .. }));
+                if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
@@ -19784,6 +19790,12 @@ fn op_vacuum_into_inner(
                         ))
                         .into());
                     }
+                }
+
+                // SQLite refuses VACUUM INTO in query_only mode, because the copy
+                // needs a write transaction on the connection.
+                if connection.is_query_only() {
+                    return Err(LimboError::ReadOnly.into());
                 }
 
                 // Pin source metadata before building the output database. The

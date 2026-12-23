@@ -1142,7 +1142,7 @@ async fn test_prepare_cached_reprepare_on_query_only_change() {
     conn.execute("PRAGMA query_only=1", ()).await.unwrap();
 
     let err = stmt.execute(vec![Value::Integer(1)]).await.unwrap_err();
-    assert!(err.to_string().to_ascii_lowercase().contains("query_only"));
+    assert!(matches!(err, Error::Readonly(_)), "{err}");
 
     let mut rows = conn.query("SELECT COUNT(*) FROM t", ()).await.unwrap();
     let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
