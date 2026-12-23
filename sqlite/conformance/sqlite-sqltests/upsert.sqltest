@@ -2050,3 +2050,18 @@ test upsert-target-with-fewer-columns-than-repeated-key {
 expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
+
+# The DEFAULT that NOT NULL ON CONFLICT REPLACE puts in place of a NULL gets
+# the column affinity, in excluded on a rowid conflict and in a written row.
+@skip-if sqlite "SQLite converts the row before a rowid conflict that runs a DO UPDATE from 3.55; the CI runner binary is older"
+test upsert-excluded-holds-default-of-not-null-replace {
+    CREATE TABLE edf (id INTEGER PRIMARY KEY, b TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 4, c INT NOT NULL ON CONFLICT REPLACE DEFAULT '5', d);
+    INSERT INTO edf VALUES (1, 'x', 1, NULL);
+    INSERT INTO edf VALUES (1, NULL, NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = typeof(excluded.b) || ',' || typeof(excluded.c);
+    INSERT INTO edf VALUES (2, NULL, NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = 'updated';
+    SELECT id, b, typeof(b), c, typeof(c), d FROM edf;
+}
+expect {
+    1|x|text|1|integer|text,integer
+    2|4|text|5|integer|
+}
