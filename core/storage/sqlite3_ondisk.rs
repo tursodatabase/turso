@@ -76,7 +76,6 @@ use crate::types::{SerialType, SerialTypeKind, TextRef, TextSubtype, ValueRef};
 use crate::{bail_corrupt_error, CompletionError, File, IOContext, Result, WalFileShared};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-use std::pin::Pin;
 
 /// The minimum size of a cell in bytes.
 pub const MINIMUM_CELL_SIZE: usize = 4;
@@ -539,7 +538,7 @@ impl TryFrom<u8> for PageType {
 #[derive(Debug, Clone)]
 pub struct OverflowCell {
     pub index: usize,
-    pub payload: Pin<crate::alloc::Vec<u8>>,
+    pub payload: crate::alloc::Vec<u8>,
 }
 
 /// Send read request for DB page read to the IO
