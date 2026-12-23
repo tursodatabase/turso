@@ -2492,7 +2492,8 @@ pub enum Insn {
     /// translator emits the instruction only for a database in the MVCC journal
     /// mode, when the child table has no index on the columns. It does nothing
     /// for a cursor whose transaction does not record the reads of foreign key
-    /// checks.
+    /// checks. With no `columns`, each row has the key: the TRUNCATE of a
+    /// parent table records that it relies on all child rows.
     FkKeyScan {
         cursor_id: CursorID,
         key_start_reg: usize,

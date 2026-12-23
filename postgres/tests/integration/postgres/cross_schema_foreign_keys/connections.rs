@@ -298,6 +298,94 @@ fn gap_d_60_tursopg_returns_wrong_result_parent_delete_while_a_child_insert_is_o
     assert_eq!(orphan_profiles(&first), "");
 }
 
+// D-61: child row inserted while a TRUNCATE of its parent table is open
+// tursopg: the INSERT succeeds at once, because no statement waits for
+// another transaction. Then the COMMIT of the TRUNCATE fails with SQLSTATE
+// 40001 (serialization_failure): of two transactions that conflict, the one
+// that commits second fails.
+// PostgreSQL: TRUNCATE takes an ACCESS EXCLUSIVE lock on both tables, so the
+// INSERT waits for its transaction. After the COMMIT, the INSERT fails with
+// SQLSTATE 23503. In both, no profile references a missing user.
+#[turso_macros::test]
+fn gap_d_61_tursopg_returns_wrong_result_child_insert_while_a_truncate_is_open(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that truncated both
+    // tables.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second.execute("TRUNCATE auth.users, profiles").unwrap();
+
+    // WHEN: the first connection inserts a profile of user 2. Then the
+    // transaction of the second connection commits.
+    first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the profile is stored, the COMMIT of the TRUNCATE fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT id, user_id FROM profiles ORDER BY id"),
+        "10|1 ; 20|2"
+    );
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// The same gap as D-61, for a table that references itself.
+#[turso_macros::test]
+fn gap_d_61_tursopg_returns_wrong_result_insert_while_a_truncate_of_the_same_table_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: employee 1, and an open transaction of a second connection that
+    // truncated `employees`.
+    switch_to_mvcc_journal_mode(&db);
+    let first = db.connect_postgres();
+    first
+        .execute(
+            "CREATE TABLE employees (id int PRIMARY KEY, boss int REFERENCES employees (id));
+             INSERT INTO employees VALUES (1, NULL);",
+        )
+        .unwrap();
+    let second = db.connect_postgres();
+    second.execute("BEGIN; TRUNCATE employees;").unwrap();
+
+    // WHEN: the first connection inserts an employee whose boss is employee
+    // 1. Then the transaction of the second connection commits.
+    first
+        .execute("INSERT INTO employees VALUES (2, 1)")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the COMMIT of the TRUNCATE fails, and employee 2 has a boss.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT id, boss FROM employees ORDER BY id"),
+        "1|NULL ; 2|1"
+    );
+}
+
+#[turso_macros::test]
+fn truncate_of_a_parent_table_commits_when_no_child_row_was_added(db: TempDatabase) {
+    // GIVEN: a table `notes`, and an open transaction of a second connection
+    // that truncated `auth.users` and `profiles`.
+    switch_to_mvcc_journal_mode(&db);
+    let first = connect_to_users_and_profiles(&db);
+    first.execute("CREATE TABLE notes (id int)").unwrap();
+    let second = db.connect_postgres();
+    second
+        .execute("BEGIN; TRUNCATE auth.users, profiles;")
+        .unwrap();
+
+    // WHEN: the first connection writes `notes`, and the transaction of the
+    // second connection commits.
+    first.execute("INSERT INTO notes VALUES (1)").unwrap();
+    second.execute("COMMIT").unwrap();
+
+    // THEN: `auth.users` and `profiles` are empty.
+    assert_eq!(rows(&first, "SELECT count(*) FROM auth.users"), "0");
+    assert_eq!(rows(&first, "SELECT count(*) FROM profiles"), "0");
+}
+
 /// Two connections to a database in the MVCC journal mode, with users 1
 /// and 2 in `auth` and profile 10 of user 1 in `public`. The second
 /// connection has an open REPEATABLE READ transaction that has read

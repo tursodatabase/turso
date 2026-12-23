@@ -315,7 +315,8 @@ pub(in crate::mvcc) struct TxReadSet {
 /// them so when the child table has no index on the columns, with a scan of the
 /// table. COMMIT fails when another transaction added a row that can have one
 /// of the keys and that is still there, and not for each change of the table. A
-/// scan with no columns has one empty key, which each row matches.
+/// scan with no columns has one empty key, which each row matches: the TRUNCATE
+/// of a parent table reads so.
 #[derive(Debug)]
 pub(super) struct KeyScan {
     columns: Box<[KeyScanColumn]>,

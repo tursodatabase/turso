@@ -2266,6 +2266,49 @@ fn fire_fk_action(
     )
 }
 
+/// Records what a TRUNCATE of the parent table `table_name` relies on when it
+/// runs no foreign key check: the statement also removes the rows of each table
+/// that references `table_name`, so no child row stays. That holds only for the
+/// child rows in the snapshot of the transaction. COMMIT fails when another
+/// transaction added a child row.
+pub(super) fn emit_fk_reads_of_truncate(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table_name: &str,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    let database_id = namespace.database_id;
+
+    if !program.is_mvcc_enabled() || database_id == crate::TEMP_DB_ID {
+        return Ok(());
+    }
+
+    // The TRUNCATE checks no key, so a key with a mismatch does not fail it.
+    let fk_refs = resolver.with_schema(database_id, |s| {
+        s.resolved_fks_referencing_dropped_table(namespace.id, table_name)
+    })?;
+
+    for fk_ref in &fk_refs {
+        let child_table = &fk_ref.child_table;
+
+        // With foreign keys on, no statement adds a row to a child table
+        // WITHOUT ROWID.
+        if !child_table.has_rowid {
+            continue;
+        }
+
+        let cursor_id = open_read_table(program, child_table, database_id, None)?;
+        program.emit_insn(Insn::FkKeyScan {
+            cursor_id,
+            key_start_reg: 0,
+            columns: Box::default(),
+        });
+        program.emit_insn(Insn::Close { cursor_id });
+    }
+
+    Ok(())
+}
+
 /// The foreign key columns of `fk_ref` for an [Insn::FkKeyScan] of the child
 /// rows of a key, or None when COMMIT cannot check these rows one by one.
 /// `search` selects how a child key and the key compare. Without a key scan, a
