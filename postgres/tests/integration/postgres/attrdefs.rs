@@ -54,7 +54,7 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
     }
     let before = defaults(&conn);
     // The default of `t.b` and of `gone.z` are gone, and the columns of `t`
-    // after `b` have new numbers. The identity column and the table that
+    // after `b` keep their numbers. The identity column and the table that
     // CREATE TABLE AS made have no rows.
     assert_eq!(
         before
@@ -65,8 +65,8 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
             "public.t|1|1",
             // The text of the default of a serial column can change
             // after a reopen, so the test does not compare it.
-            "public.t|2|<serial>",
-            "public.t|3|(n * 2)",
+            "public.t|3|<serial>",
+            "public.t|4|(n * 2)",
             "app.u|1|'x'::text",
             "app.u|3|7",
         ]
@@ -101,7 +101,7 @@ fn stored_defaults_keep_their_oids_across_a_reopen_after_ddl(db: TempDatabase) {
             "{row} has an oid below the new one {new_oid}"
         );
     }
-    assert!(after.last().unwrap().ends_with("|public.t|5|6"));
+    assert!(after.last().unwrap().ends_with("|public.t|6|6"));
 
     drop(conn);
     let db = db.reopen();

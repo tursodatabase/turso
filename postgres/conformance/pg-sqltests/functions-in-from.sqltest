@@ -1,0 +1,216 @@
+# A function call in FROM. The row of pg_proc that the call chooses gives the
+# columns and their types.
+
+@database :memory:
+
+test columns-of-a-function-in-from-have-the-types-of-pg-proc {
+    SELECT pg_typeof(g), pg_typeof(j.value), pg_typeof(u)
+    FROM generate_series(1::bigint, 1) g, json_each('{"a":1}') j, unnest(ARRAY[1.5]) u;
+}
+expect {
+    bigint|json|numeric
+}
+
+test function-in-from-reads-a-column-of-an-earlier-table {
+    CREATE TABLE t (n int);
+    INSERT INTO t VALUES (1), (2), (NULL);
+    SELECT t.n, g FROM t, generate_series(1, t.n) g ORDER BY 1, 2;
+}
+expect {
+    1|1
+    2|1
+    2|2
+}
+
+test function-in-from-cannot-read-a-later-table {
+    CREATE TABLE t (n int);
+    SELECT * FROM generate_series(1, t.n) g, t;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "t"
+}
+
+test function-in-from-cannot-read-its-own-column {
+    SELECT * FROM generate_series(1, g) g;
+}
+@sqlstate 42703
+expect error {
+    column "g" does not exist
+}
+
+test function-in-from-on-the-right-of-a-left-join-reads-an-earlier-table {
+    CREATE TABLE t (n int);
+    INSERT INTO t VALUES (1), (2), (NULL);
+    SELECT t.n, g FROM t LEFT JOIN generate_series(1, t.n) g ON true ORDER BY 1, 2;
+}
+expect {
+    1|1
+    2|1
+    2|2
+    |
+}
+
+test function-in-from-on-the-right-of-a-right-join-cannot-read-an-earlier-table {
+    CREATE TABLE t (n int);
+    SELECT * FROM t RIGHT JOIN generate_series(1, t.n) g ON true;
+}
+@sqlstate 42P10
+expect error {
+}
+
+test strict-set-returning-function-with-a-null-argument-returns-no-rows {
+    SELECT count(*) FROM generate_series(1, NULL::int);
+}
+expect {
+    0
+}
+
+test jsonb-each-text-in-from {
+    SELECT key, value FROM jsonb_each_text('{"b":[2],"a":1}') ORDER BY key;
+}
+expect {
+    a|1
+    b|[2]
+}
+
+test unnest-with-ordinality-and-column-aliases {
+    SELECT * FROM unnest(ARRAY['a','b']) WITH ORDINALITY AS u(x, n);
+}
+expect {
+    a|1
+    b|2
+}
+
+test schema-qualified-function-in-from-takes-the-name-of-its-alias {
+    SELECT g.g FROM pg_catalog.generate_series(1, 2) g;
+}
+expect {
+    1
+    2
+}
+
+test more-column-aliases-than-columns-of-a-function-in-from {
+    SELECT * FROM generate_series(1, 2) AS g(a, b);
+}
+@sqlstate 42P10
+expect error {
+    table "g" has 1 columns available but 2 columns specified
+}
+
+test column-definition-list-for-a-function-that-does-not-return-record {
+    SELECT * FROM generate_series(1, 2) AS g(a int);
+}
+@sqlstate 42601
+expect error {
+    a column definition list is only allowed for functions returning "record"
+}
+
+test function-in-from-that-returns-one-value-is-one-row {
+    SELECT u FROM upper('ab') AS u;
+    SELECT x FROM upper('ab') AS u(x);
+    SELECT upper FROM upper('ab');
+}
+expect {
+    AB
+    AB
+    AB
+}
+
+test strict-function-in-from-that-returns-one-value-gives-one-null-row-for-a-null-argument {
+    SELECT count(*), count(a) FROM abs(NULL::int) AS a;
+}
+expect {
+    1|0
+}
+
+test function-in-from-that-returns-one-value-reads-an-earlier-table {
+    CREATE TABLE t (s text);
+    INSERT INTO t VALUES ('a'), ('b');
+    SELECT t.s, u FROM t, upper(t.s) AS u ORDER BY 1;
+}
+expect {
+    a|A
+    b|B
+}
+
+# The typer makes int4('5') a cast, and a scan in FROM runs the code of a
+# function only.
+@compat-gap "syntax:from-function"
+test function-style-cast-in-from {
+    SELECT * FROM int4('5');
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# A function that returns record takes its columns from the column
+# definition list. The input function of the type of a column reads the
+# value, with the modifier of the type.
+test json-to-record-reads-a-string-into-an-array-column-and-checks-the-modifier {
+    SELECT b FROM json_to_record('{"b":"{3,4}"}') AS x(b int[]);
+    SELECT a, b FROM jsonb_to_recordset('[{"a":"x","b":{"c":[1]}},{"b":null}]') AS x(a varchar(1), b json);
+}
+expect {
+    {3,4}
+    x|{"c": [1]}
+    |
+}
+
+test json-to-record-value-too-long-for-the-modifier-errors {
+    SELECT a FROM json_to_record('{"a":"abc"}') AS x(a varchar(2));
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(2\)
+}
+
+test json-to-record-column-definition-list-with-a-name-twice-errors {
+    SELECT * FROM json_to_recordset('[{"a":1}]') AS x(a int, a int);
+}
+@sqlstate 42701
+expect error {
+    column name "a" specified more than once
+}
+
+# A function that returns record and no set gives the fields of its row as
+# the columns of the scan. An alias list renames the OUT parameters.
+test pg-input-error-info-in-from-with-an-alias-list {
+    SELECT * FROM pg_input_error_info('abc', 'int4') AS e(m, d, h, c);
+    SELECT message IS NULL FROM pg_input_error_info('5', 'int4');
+}
+expect {
+    invalid input syntax for type integer: "abc"|||22P02
+    t
+}
+
+@compat-gap "function:json_to_record"
+test json-to-record-reads-a-json-array-into-an-array-column {
+    SELECT a FROM json_to_record('{"a":[1,2]}') AS x(a int[]);
+}
+expect {
+    {1,2}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:json_to_record"
+test json-to-record-with-a-column-of-a-domain-type {
+    SELECT * FROM json_to_record('{"a":1}') AS x(a int, b information_schema.cardinal_number);
+}
+expect {
+    1|
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# A function in FROM sees the start times of its statement, the same as the
+# select list of the statement.
+test function-in-from-sees-the-now-of-its-statement {
+    SELECT now() = t, statement_timestamp() = t FROM generate_series(now(), now(), '1 hour') AS g(t);
+}
+expect {
+    t|t
+}

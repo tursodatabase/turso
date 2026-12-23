@@ -60,9 +60,7 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        other => {
-            Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
-        }
+        _ => Ok(None),
     }
 }
 
@@ -75,28 +73,11 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
         ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
             Some((lhs.as_ref(), *operator, rhs.as_ref()))
         }
-        _ => typed_comparison(expr),
+        _ => None,
     }
 }
 
-/// The arguments and the comparison of a typed call that records one.
-fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
-    let ast::Expr::TypedCall {
-        function: _function,
-        args,
-        result: _result,
-        comparison: Some(operator),
-    } = expr
-    else {
-        return None;
-    };
-    let [lhs, rhs] = args.as_slice() else {
-        unreachable!("a typed call with a comparison has two arguments");
-    };
-    Some((lhs.as_ref(), *operator, rhs.as_ref()))
-}
-
-/// The operator, the operands and the operator function's collation, when `expr` is a typed binary
+/// The operator, operands and collation of `expr`, when it is a typed dialect's binary
 /// operator call.
 pub(crate) fn as_typed_operator(
     expr: &ast::Expr,

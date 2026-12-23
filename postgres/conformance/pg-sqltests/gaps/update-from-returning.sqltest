@@ -44,10 +44,6 @@ test update-from-returning-a-missing-column-of-from-errors {
 expect error {
     column u.zz does not exist
 }
-@sqlstate 42703
-expect @tursopg error {
-    no such column: u.zz
-}
 
 @setup rows
 @compat-gap "syntax:update-from"
@@ -107,10 +103,6 @@ test update-from-returning-a-column-of-both-tables-errors {
 expect error {
     column reference "a" is ambiguous
 }
-@sqlstate 42702
-expect @tursopg error {
-    ambiguous column name: a
-}
 
 @setup rows
 test update-from-returning-a-subquery-with-a-column-of-both-tables-errors {
@@ -119,10 +111,6 @@ test update-from-returning-a-subquery-with-a-column-of-both-tables-errors {
 @sqlstate 42702
 expect error {
     column reference "a" is ambiguous
-}
-@sqlstate 42702
-expect @tursopg error {
-    ambiguous column name: a
 }
 
 @setup rows

@@ -37,7 +37,7 @@ use crate::functions::regex::{
     REG_QUOTE,
 };
 use crate::functions::varlena::{pg_mbcharcliplen, pg_mblen};
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 #[cfg(test)]
 mod tests;
@@ -80,9 +80,7 @@ pub(super) const PORTS: &[Port] = ports![
     regexp_substr_no_n,
     regexp_substr_no_flags,
     regexp_substr_no_subexpr,
-];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![
+    ; set:
     regexp_matches,
     regexp_matches_no_flags,
     regexp_split_to_table,

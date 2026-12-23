@@ -11,9 +11,8 @@
 //! table read.
 //!
 //! A row says all that the catalog shows of a constraint. `conkey` and
-//! `confkey` have the numbers of the columns. The number of a column is its
-//! position in the table, so a statement that drops a column writes the new
-//! numbers.
+//! `confkey` have the numbers of the columns. The number of a column never
+//! changes, see [`crate::attributes`].
 //!
 //! `conbin` is of the type `pg_node_tree` in PostgreSQL: a form that only
 //! the server reads, and that `pg_get_expr` prints. The engine keeps the
@@ -24,35 +23,42 @@
 //! name has now. The translator names each CHECK and each foreign key, so a
 //! constraint of the engine has the name of its row.
 //!
-//! The engine keeps no name for a NOT NULL constraint. Only the row of the
-//! constraint has its name, so a table whose rows this module did not write
-//! shows no NOT NULL constraint.
+//! Stored values are in the text form of the built-in rows.
 //!
-//! Not stored yet: the constraints of user domains (`contypid`).
+//! CREATE DOMAIN stores the rows of the constraints of the domain too, with
+//! the text of a CHECK condition in `conbin`. The [`ConstraintCatalog`] holds
+//! only the constraints of tables; the catalog of types holds those of domains.
+//!
+//! The engine keeps no name for a NOT NULL constraint. Only the row of the
+//! constraint has its name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use turso_core::ast::{self, RefAct};
-use turso_core::dialect::{AddColumn, AddConstraint, CreateTable, DropColumn};
-use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema};
+use turso_core::dialect::{AddColumn, AddConstraint, CreateTable};
+use turso_core::schema::{BTreeTable, CheckConstraint, ForeignKey, Schema, Table};
 use turso_core::{
-    ArrayValue, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId, Numeric,
-    ProgramBuilder, Result, Value,
+    AnalyzedExpression, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId,
+    Numeric, ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::errcodes::{ERRCODE_DUPLICATE_OBJECT, ERRCODE_UNIQUE_VIOLATION};
 use turso_pg_catalog::{CatalogTable, PgConstraint};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::translator::available_object_name;
 
+use crate::attributes::{AttrNumber, ColumnNumbers};
+use crate::catalog_array::parse_text_array_of_integers;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::{emit_oid_reference, emit_text_around_oid, CatalogWriter};
 use crate::classes::{class_catalog, RelationClass};
-use crate::depends::{self, column_dependencies, Dependency, DependencyKind, ObjectAddress, Oid};
+use crate::depends::{
+    self, column_dependencies, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid,
+};
 use crate::error::sqlstate_error;
 use crate::indexes::NewIndex;
 use crate::namespace::namespace_oid;
+use crate::ruleutils::{print_stored_expression, PrintMode};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 
 const CONNAME_COLUMN: usize = 1;
@@ -89,7 +95,7 @@ enum ConstraintKind {
 }
 
 impl ConstraintKind {
-    /// `contype`: the letter of the kind, as a `"char"` stores it.
+    /// `contype`.
     fn letter(self) -> u8 {
         match self {
             ConstraintKind::PrimaryKey => b'p',
@@ -100,7 +106,7 @@ impl ConstraintKind {
         }
     }
 
-    fn of_letter(letter: i64) -> Option<Self> {
+    fn of_letter(letter: u8) -> Option<Self> {
         [
             ConstraintKind::PrimaryKey,
             ConstraintKind::Unique,
@@ -109,7 +115,7 @@ impl ConstraintKind {
             ConstraintKind::NotNull,
         ]
         .into_iter()
-        .find(|kind| i64::from(kind.letter()) == letter)
+        .find(|kind| kind.letter() == letter)
     }
 }
 
@@ -128,7 +134,7 @@ pub(crate) struct Constraint {
     /// references. 0 for a CHECK and a NOT NULL.
     index_oid: i64,
     /// `conkey`: the numbers of the columns of the constraint.
-    columns: Vec<i64>,
+    columns: Vec<AttrNumber>,
     reference: Option<Reference>,
 }
 
@@ -139,7 +145,7 @@ struct Reference {
     /// `confrelid`: the oid of the referenced table.
     table_oid: i64,
     /// `confkey`: the numbers of the referenced columns.
-    columns: Vec<i64>,
+    columns: Vec<AttrNumber>,
     /// `confupdtype` and `confdeltype`: the letters of the actions.
     on_update: u8,
     on_delete: u8,
@@ -172,7 +178,7 @@ impl ConstraintCatalog {
         self.by_oid.values()
     }
 
-    fn get(&self, oid: i64) -> Option<&Constraint> {
+    pub(crate) fn get(&self, oid: i64) -> Option<&Constraint> {
         self.by_oid.get(&oid)
     }
 
@@ -189,14 +195,14 @@ pub(crate) fn constraint_catalog(schema: &Schema) -> Option<&ConstraintCatalog> 
     Some(&schema_state(schema)?.constraints)
 }
 
-/// The query that reads the rows of the stored table of `pg_constraint`, or
-/// None when the database has no such table.
+/// The query that reads the rows of the constraints of tables in the stored
+/// table of `pg_constraint`, or None when the database has no such table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(NamespaceId::ROOT, PgConstraint::NAME)
         .then(|| {
             format!(
-                "SELECT oid, conname, connamespace, contype, condeferred, conrelid, conindid, confrelid, confupdtype, confdeltype, conkey, confkey FROM {}",
+                "SELECT oid, conname, connamespace, contype, condeferred, conrelid, conindid, confrelid, confupdtype, confdeltype, conkey, confkey FROM {} WHERE contypid = 0",
                 PgConstraint::NAME
             )
         })
@@ -217,10 +223,9 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
     };
     let numbers = |value: &Value| match value {
         Value::Null => Some(Vec::new()),
-        Value::Text(text) => turso_core::parse_text_array_value(text.as_str())?
-            .elements
+        Value::Text(text) => parse_text_array_of_integers(text.as_str())?
             .iter()
-            .map(Value::as_int)
+            .map(|number| AttrNumber::from_stored(number.as_int()?))
             .collect(),
         _ => None,
     };
@@ -229,14 +234,20 @@ fn constraint_from_row(row: &[Value]) -> Result<Constraint> {
     else {
         return Err(corrupt());
     };
-    let kind = integer(kind)
+    let letter = |value: &Value| match value {
+        Value::Text(text) => match text.as_str().as_bytes() {
+            [letter] => Some(*letter),
+            _ => None,
+        },
+        _ => None,
+    };
+    let kind = letter(kind)
         .and_then(ConstraintKind::of_letter)
         .ok_or_else(corrupt)?;
     let oid = integer(oid).filter(|oid| *oid > 0).ok_or_else(corrupt)?;
     let table_oid = integer(table_oid)
         .filter(|oid| *oid > 0)
         .ok_or_else(corrupt)?;
-    let letter = |value: &Value| integer(value).and_then(|letter| u8::try_from(letter).ok());
     let reference = if kind == ConstraintKind::ForeignKey {
         Some(Reference {
             table_oid: integer(referenced_table_oid).ok_or_else(corrupt)?,
@@ -267,11 +278,14 @@ pub(crate) fn emit_new_table_checks(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table: &CreateTable<'_>,
+    columns: &ColumnNumbers,
     table_oid_reg: usize,
 ) -> Result<()> {
     let mut names: Vec<&str> = Vec::new();
-    for check in table.table.own_check_constraints() {
-        let constraint = check_constraint(table.namespace, table.table, check);
+    for check in &table.table.check_constraints {
+        let constraint = check_constraint(table.namespace, table.table, columns, check);
+        let uses =
+            crate::catalog::check_uses(ctx, table.namespace, table.table, columns, &check.expr)?;
         // PostgreSQL has this message for two CHECK constraints, and the
         // one of `refuse_repeated_name` for the other kinds.
         if names.contains(&constraint.name.as_str()) {
@@ -283,7 +297,7 @@ pub(crate) fn emit_new_table_checks(
         }
         names.push(check.name.as_deref().expect("checked by check_constraint"));
         let regs = OidRegs::of_table(program, table_oid_reg);
-        emit_new_constraint(program, ctx, constraint, regs)?;
+        emit_new_constraint(program, ctx, constraint, regs, uses)?;
     }
     Ok(())
 }
@@ -297,13 +311,15 @@ pub(crate) fn emit_new_table_not_nulls(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table: &CreateTable<'_>,
+    columns: &ColumnNumbers,
     table_oid_reg: usize,
     schema_names: &crate::catalog::ConstraintNames,
 ) -> Result<Vec<String>> {
     let is_check = |name: &str| {
         table
             .table
-            .own_check_constraints()
+            .check_constraints
+            .iter()
             .any(|check| check.name.as_deref() == Some(name))
     };
     let mut names: Vec<String> = Vec::new();
@@ -341,9 +357,10 @@ pub(crate) fn emit_new_table_not_nulls(
                 },
             )?,
         };
-        let constraint = not_null_constraint(table.namespace, name.clone(), position);
+        let constraint =
+            not_null_constraint(table.namespace, name.clone(), columns.number(position));
         let regs = OidRegs::of_table(program, table_oid_reg);
-        emit_new_constraint(program, ctx, constraint, regs)?;
+        emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())?;
         names.push(name);
     }
     Ok(names)
@@ -356,6 +373,7 @@ pub(crate) fn emit_added_column_not_null(
     ctx: &CmdContext<'_>,
     column: &AddColumn<'_>,
     class: &RelationClass,
+    column_number: AttrNumber,
 ) -> Result<()> {
     let Some(written) = not_null_of_definition(column.definition) else {
         return Ok(());
@@ -380,24 +398,24 @@ pub(crate) fn emit_added_column_not_null(
             |name| Ok::<_, LimboError>(schema_names.contains_key(name)),
         )?,
     };
-    let constraint = not_null_constraint(column.namespace, name, position);
+    let constraint = not_null_constraint(column.namespace, name, column_number);
     let table_oid_reg = emit_oid(program, class.oid);
     let regs = OidRegs::of_table(program, table_oid_reg);
-    emit_new_constraint(program, ctx, constraint, regs)
+    emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
 }
 
 /// Emits the row of the PRIMARY KEY or UNIQUE constraint with the name
 /// `name` of the table of `namespace` whose oid is in `table_oid_reg`.
-/// `index` is the index of the constraint, and `index_oid_reg` holds its
-/// oid.
+/// `columns` has the numbers of the columns of the table. `index` is the index of the
+/// constraint, and `index_oid_reg` holds its oid.
 pub(crate) fn emit_new_key(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
     name: &str,
     table_oid_reg: usize,
-    index: &NewIndex,
-    index_oid_reg: usize,
+    columns: &ColumnNumbers,
+    (index, index_oid_reg): (&NewIndex, usize),
 ) -> Result<()> {
     let constraint = Constraint {
         oid: 0,
@@ -410,9 +428,10 @@ pub(crate) fn emit_new_key(
         },
         table_oid: 0,
         index_oid: 0,
-        columns: key_columns(index)
-            .iter()
-            .map(|column| *column as i64 + 1)
+        columns: columns
+            .key_numbers(index)
+            .into_iter()
+            .map(|number| number.expect("a key of a constraint is a column"))
             .collect(),
         reference: None,
     };
@@ -421,7 +440,7 @@ pub(crate) fn emit_new_key(
         index: index_oid_reg,
         referenced_table: emit_oid(program, 0),
     };
-    emit_new_constraint(program, ctx, constraint, regs)
+    emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())
 }
 
 /// Emits the rows of the foreign keys of the new table `table`, whose oid
@@ -434,13 +453,15 @@ pub(crate) fn emit_new_table_foreign_keys(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table: &CreateTable<'_>,
+    columns: &ColumnNumbers,
     table_oid_reg: usize,
     keys: &[(String, NewIndex, usize)],
     not_null_names: &[String],
 ) -> Result<()> {
     let mut names: Vec<&str> = table
         .table
-        .own_check_constraints()
+        .check_constraints
+        .iter()
         .filter_map(|check| check.name.as_deref())
         .chain(not_null_names.iter().map(String::as_str))
         .chain(keys.iter().map(|(name, _, _)| name.as_str()))
@@ -453,7 +474,7 @@ pub(crate) fn emit_new_table_foreign_keys(
         let parent = ctx
             .schema
             .get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
-        let (referenced, regs) = match &parent {
+        let (referenced, referenced_columns, regs) = match &parent {
             Some(parent) => {
                 let (parent_oid, index_oid) = stored_parent(ctx.schema, fk, parent);
                 let regs = OidRegs {
@@ -461,7 +482,8 @@ pub(crate) fn emit_new_table_foreign_keys(
                     index: emit_oid(program, index_oid),
                     referenced_table: emit_oid(program, parent_oid),
                 };
-                (parent.as_ref(), regs)
+                let parent_columns = columns_of_table(ctx.schema, parent_oid);
+                (parent.as_ref(), parent_columns, regs)
             }
             None => {
                 let own_keys = keys
@@ -473,11 +495,16 @@ pub(crate) fn emit_new_table_foreign_keys(
                     index: index.unwrap_or_else(|| emit_oid(program, 0)),
                     referenced_table: table_oid_reg,
                 };
-                (table.table, regs)
+                (table.table, columns, regs)
             }
         };
-        let constraint = foreign_key_constraint(table.namespace, table.table, fk, referenced);
-        emit_new_constraint(program, ctx, constraint, regs)?;
+        let constraint = foreign_key_constraint(
+            table.namespace,
+            (table.table, columns),
+            fk,
+            (referenced, referenced_columns),
+        );
+        emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default())?;
     }
     Ok(())
 }
@@ -489,6 +516,7 @@ pub(crate) fn emit_added_constraint(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     added: &AddConstraint<'_>,
+    columns: &ColumnNumbers,
     table_oid: i64,
     key: Option<(&NewIndex, usize)>,
 ) -> Result<()> {
@@ -504,8 +532,8 @@ pub(crate) fn emit_added_constraint(
             added.namespace,
             name,
             table_oid_reg,
-            index,
-            index_oid_reg,
+            columns,
+            (index, index_oid_reg),
         );
     }
     if let Some(fk) = table
@@ -529,16 +557,23 @@ pub(crate) fn emit_added_constraint(
         } else {
             parent.as_ref()
         };
-        let constraint = foreign_key_constraint(added.namespace, table, fk, referenced);
-        return emit_new_constraint(program, ctx, constraint, regs);
+        let constraint = foreign_key_constraint(
+            added.namespace,
+            (table, columns),
+            fk,
+            (referenced, columns_of_table(ctx.schema, parent_oid)),
+        );
+        return emit_new_constraint(program, ctx, constraint, regs, ExpressionUses::default());
     }
     let check = table
-        .own_check_constraints()
+        .check_constraints
+        .iter()
         .find(|check| check.name.as_deref() == Some(name))
         .expect("a new constraint without an index is a foreign key or a CHECK of the table");
     let regs = OidRegs::of_table(program, table_oid_reg);
-    let constraint = check_constraint(added.namespace, table, check);
-    emit_new_constraint(program, ctx, constraint, regs)
+    let constraint = check_constraint(added.namespace, table, columns, check);
+    let uses = crate::catalog::check_uses(ctx, added.namespace, table, columns, &check.expr)?;
+    emit_new_constraint(program, ctx, constraint, regs, uses)
 }
 
 /// Emits the deletion of the rows of the constraints of the table with the
@@ -560,105 +595,43 @@ pub(crate) fn emit_dropped_table(
     emit_drop_constraints(program, schema, oids)
 }
 
-/// Follows the drop of a column of a table. `column.table` is the table
-/// without the column. The rows of the foreign keys and the CHECK
-/// constraints that the engine dropped with the column go away, and so does
-/// the row of the NOT NULL constraint of the column. The columns
-/// after the dropped one have new numbers, so the constraints of the table,
-/// and the foreign keys that reference it, get their new `conkey` and
-/// `confkey`.
+/// Emits the deletion of the rows of the constraints that go away with the
+/// column `column_number` of the table with the oid `table_oid`: the foreign
+/// keys and the CHECK constraints that the engine dropped with the column, and
+/// the NOT NULL constraint of the column. `new_table` is the table without the
+/// column.
 pub(crate) fn emit_dropped_column(
     program: &mut ProgramBuilder,
     schema: &Schema,
-    column: &DropColumn<'_>,
+    table_oid: i64,
+    column_number: AttrNumber,
+    new_table: &BTreeTable,
 ) -> Result<()> {
-    let (Some(constraints), Some(classes)) = (constraint_catalog(schema), class_catalog(schema))
-    else {
+    let Some(constraints) = constraint_catalog(schema) else {
         return Ok(());
     };
-    let (Some(table_class), Some(old_table)) = (
-        classes.get_by_name(column.namespace, column.name),
-        schema.get_btree_table(column.namespace, column.name),
-    ) else {
-        return Ok(());
-    };
-    let table_oid = table_class.oid;
-    let new_table = column.table;
-    // The new numbers of the columns `numbers` of the old table.
-    let new_numbers = |numbers: &[i64]| -> Vec<i64> {
-        numbers
-            .iter()
-            .filter_map(|number| {
-                let name = old_table.columns()[*number as usize - 1].name.as_str();
-                let (position, _) = new_table.get_column(name)?;
-                Some(position as i64 + 1)
-            })
-            .collect()
-    };
-    let mut dropped = Vec::new();
-    let mut changed = Vec::new();
-    for constraint in constraints.iter() {
-        let of_table = constraint.table_oid == table_oid;
-        let references_table = constraint
-            .reference
-            .as_ref()
-            .is_some_and(|reference| reference.table_oid == table_oid);
-        if !of_table && !references_table {
-            continue;
-        }
-        // The engine refuses to drop a column of a PRIMARY KEY or UNIQUE
-        // constraint. A foreign key and a CHECK have the name of their row.
-        let name = Some(constraint.name.as_str());
-        let stays = !of_table
-            || match constraint.kind {
-                ConstraintKind::PrimaryKey | ConstraintKind::Unique => true,
-                ConstraintKind::ForeignKey => new_table
+    let dropped = constraints
+        .of_table(table_oid)
+        .filter(|constraint| {
+            // A foreign key and a CHECK have the name of their row.
+            let name = Some(constraint.name.as_str());
+            match constraint.kind {
+                // The engine refuses to drop a column of these.
+                ConstraintKind::PrimaryKey | ConstraintKind::Unique => false,
+                ConstraintKind::ForeignKey => !new_table
                     .foreign_keys
                     .iter()
                     .any(|fk| fk.constraint_name.as_deref() == name),
-                ConstraintKind::Check => new_table
-                    .own_check_constraints()
+                ConstraintKind::Check => !new_table
+                    .check_constraints
+                    .iter()
                     .any(|check| check.name.as_deref() == name),
-                ConstraintKind::NotNull => constraint.columns != [column.column_index as i64 + 1],
-            };
-        if !stays {
-            dropped.push(constraint.oid);
-            continue;
-        }
-        let mut new = constraint.clone();
-        if of_table {
-            new.columns = new_numbers(&constraint.columns);
-        }
-        if let Some(reference) = new.reference.as_mut().filter(|_| references_table) {
-            reference.columns = new_numbers(&reference.columns);
-        }
-        if new != *constraint {
-            changed.push(new);
-        }
-    }
-    emit_drop_constraints(program, schema, dropped)?;
-    if changed.is_empty() {
-        return Ok(());
-    }
-    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgConstraint>())?;
-    for constraint in changed {
-        let oid_reg = emit_oid(program, constraint.oid);
-        let row = writer.seek_row(program, oid_reg, missing_row(constraint.oid));
-        writer.update(
-            program,
-            &row,
-            &[CONKEY_COLUMN, CONFKEY_COLUMN],
-            Duplicates::Refuse,
-            |program| {
-                emit_numbers(program, &constraint.columns, row.column(CONKEY_COLUMN));
-                if let Some(reference) = &constraint.reference {
-                    emit_numbers(program, &reference.columns, row.column(CONFKEY_COLUMN));
-                }
-            },
-        );
-        emit_catalog_apply(program, ConstraintColumnsSet { constraint }, vec![]);
-    }
-    Ok(())
+                ConstraintKind::NotNull => constraint.columns == [column_number],
+            }
+        })
+        .map(|constraint| constraint.oid)
+        .collect();
+    emit_drop_constraints(program, schema, dropped)
 }
 
 /// `conindid` of the row of the foreign key `fk` of the table `child` of
@@ -681,38 +654,47 @@ pub(crate) fn foreign_key_index_oid(
         .filter(|oid| *oid != 0)
 }
 
-/// What `stored`, a value of `conbin`, stands for: the oid of the CHECK
-/// constraint that has the expression. None when `stored` is not the stored
-/// form of `conbin`.
-pub(crate) fn check_expression(stored: &str) -> Option<i64> {
-    let StoredExpression { conbin } = serde_json::from_str(stored).ok()?;
-    Some(conbin)
-}
-
-/// PostgreSQL's text of the expression of the CHECK constraint with the oid
-/// `oid`, as pg_get_expr prints it. None when no CHECK of the table with
-/// the oid `relation` has that oid.
-pub(crate) fn check_expression_text(conn: &Connection, oid: i64, relation: i64) -> Option<String> {
+/// A table CHECK's condition, as pg_get_expr prints `conbin`. None when no
+/// table CHECK has that oid.
+pub(crate) fn check_expression_text(
+    conn: &Connection,
+    oid: i64,
+    mode: PrintMode,
+) -> Option<Result<String>> {
     let schema = conn.current_schema();
     let constraint = constraint_catalog(&schema)?.get(oid)?;
-    if constraint.table_oid != relation {
+    if constraint.kind != ConstraintKind::Check {
         return None;
     }
-    let table = table_by_oid(&schema, relation)?;
-    check_text(conn, constraint, &table)
+    let (namespace, table) = table_by_oid(&schema, constraint.table_oid)?;
+    check_text(conn, constraint, namespace, &table, mode)
 }
 
 /// The definition of the constraint with the oid `oid`, as
-/// pg_get_constraintdef prints it. None when no constraint has that oid.
-pub(crate) fn constraint_definition(conn: &Connection, oid: i64) -> Option<String> {
+/// pg_get_constraintdef, with a CHECK printed in `mode`. None when no
+/// constraint has that oid. Fails with 0A000 when the CHECK cannot be printed.
+pub(crate) fn constraint_definition(
+    conn: &Connection,
+    oid: i64,
+    mode: PrintMode,
+) -> Result<Option<String>> {
     let schema = conn.current_schema();
-    let constraint = constraint_catalog(&schema)?.get(oid)?;
-    let table = table_by_oid(&schema, constraint.table_oid)?;
-    let columns = column_list(&table, &constraint.columns);
-    Some(match constraint.kind {
+    let Some(constraint) = constraint_catalog(&schema).and_then(|catalog| catalog.get(oid)) else {
+        return domain_constraint_definition(conn, oid, mode);
+    };
+    let Some((namespace, table)) = table_by_oid(&schema, constraint.table_oid) else {
+        return Ok(None);
+    };
+    let columns = column_list(&schema, constraint.table_oid, &constraint.columns);
+    Ok(Some(match constraint.kind {
         ConstraintKind::PrimaryKey => format!("PRIMARY KEY ({columns})"),
         ConstraintKind::Unique => format!("UNIQUE ({columns})"),
-        ConstraintKind::Check => format!("CHECK ({})", check_text(conn, constraint, &table)?),
+        ConstraintKind::Check => {
+            match check_text(conn, constraint, namespace, &table, mode).transpose()? {
+                Some(condition) => format!("CHECK ({condition})"),
+                None => return Ok(None),
+            }
+        }
         ConstraintKind::NotNull => format!("NOT NULL {columns}"),
         ConstraintKind::ForeignKey => {
             let reference = constraint
@@ -721,15 +703,13 @@ pub(crate) fn constraint_definition(conn: &Connection, oid: i64) -> Option<Strin
                 .expect("a foreign key has a reference");
             // The engine refuses to drop a table that a foreign key
             // references, so the referenced table exists.
-            let parent_class = class_catalog(&schema)?
-                .get_by_oid(reference.table_oid)
+            let parent_class = class_catalog(&schema)
+                .and_then(|classes| classes.get_by_oid(reference.table_oid))
                 .expect("the table that a foreign key references has a class row");
-            let parent = table_by_oid(&schema, reference.table_oid)
-                .expect("the table that a foreign key references is in the schema");
             let mut definition = format!(
                 "FOREIGN KEY ({columns}) REFERENCES {}({})",
                 crate::catalog::class_name(conn, &schema, parent_class),
-                column_list(&parent, &reference.columns)
+                column_list(&schema, reference.table_oid, &reference.columns)
             );
             for (clause, action) in [
                 ("ON UPDATE", reference.on_update),
@@ -741,7 +721,23 @@ pub(crate) fn constraint_definition(conn: &Connection, oid: i64) -> Option<Strin
             }
             definition
         }
-    })
+    }))
+}
+
+/// The definition of a constraint of a domain. None for other oids.
+fn domain_constraint_definition(
+    conn: &Connection,
+    oid: i64,
+    mode: PrintMode,
+) -> Result<Option<String>> {
+    crate::catalog::domain_check_text(conn, oid, mode)
+        .transpose()
+        .map(|found| {
+            found.map(|check| match check {
+                Some(condition) => format!("CHECK ({condition})"),
+                None => "NOT NULL".to_string(),
+            })
+        })
 }
 
 /// The registers that hold the oids that a new row refers to. A statement
@@ -766,15 +762,6 @@ impl OidRegs {
         }
     }
 }
-
-/// The stored form of `conbin`: the oid of the CHECK constraint that has
-/// the expression.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredExpression {
-    conbin: i64,
-}
-
 /// Emits the insert of the row of `constraint` with the next oid of the
 /// database, and the change of the schema state. The registers of `regs`
 /// hold the other oids of the row, in the place of those of `constraint`.
@@ -783,50 +770,148 @@ fn emit_new_constraint(
     ctx: &CmdContext<'_>,
     constraint: Constraint,
     regs: OidRegs,
+    uses: ExpressionUses,
 ) -> Result<()> {
+    let oid_reg = emit_constraint_row(
+        program,
+        ctx,
+        NewRow {
+            name: &constraint.name,
+            namespace_oid: constraint.namespace_oid,
+            contype: constraint.kind.letter(),
+            columns: &constraint.columns,
+            reference: constraint.reference.as_ref(),
+            domain_check: None,
+        },
+        &regs,
+        None,
+    )?;
+    emit_new_constraint_dependencies(program, ctx.schema, &constraint, oid_reg, &regs, uses)?;
+    emit_catalog_apply(
+        program,
+        ConstraintCreated { constraint },
+        vec![oid_reg, regs.table, regs.index, regs.referenced_table],
+    );
+    Ok(())
+}
+
+/// Emits the row of a constraint of the domain whose oid is in
+/// `domain_oid_reg`, as `domainAddConstraint` makes it: a NOT NULL when
+/// `check` is None, else a CHECK with the condition `check`. The constraint
+/// depends on the domain. Returns the register of the oid of the row.
+pub(crate) fn emit_new_domain_constraint(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    name: &str,
+    namespace_oid: i64,
+    check: Option<&str>,
+    domain_oid_reg: usize,
+    uses: ExpressionUses,
+) -> Result<usize> {
+    let zero_reg = emit_oid(program, 0);
+    let regs = OidRegs {
+        table: zero_reg,
+        index: zero_reg,
+        referenced_table: zero_reg,
+    };
+    let oid_reg = emit_constraint_row(
+        program,
+        ctx,
+        NewRow {
+            name,
+            namespace_oid,
+            contype: if check.is_some() { b'c' } else { b'n' },
+            columns: &[],
+            reference: None,
+            domain_check: check,
+        },
+        &regs,
+        Some(domain_oid_reg),
+    )?;
+    let address = ObjectAddress::constraint(Oid::Register(oid_reg));
+    let of_domain = Dependency {
+        dependent: address,
+        referenced: ObjectAddress::of_type(Oid::Register(domain_oid_reg)),
+        kind: DependencyKind::Auto,
+    };
+    // A domain CHECK uses no column, so the table oid is never read.
+    let uses = uses.dependencies(address, Oid::Value(0), DependencyKind::Normal);
+    depends::emit_dependencies(program, ctx.schema, std::iter::once(of_domain).chain(uses))?;
+    Ok(oid_reg)
+}
+
+/// The values of a new row of `pg_constraint` that are not oids in registers.
+struct NewRow<'a> {
+    name: &'a str,
+    namespace_oid: i64,
+    contype: u8,
+    /// `conkey`.
+    columns: &'a [AttrNumber],
+    reference: Option<&'a Reference>,
+    /// The condition of a CHECK of a domain.
+    domain_check: Option<&'a str>,
+}
+
+/// Emits the insert of `row` with the next oid of the database. The
+/// registers of `regs` hold its other oids, and `domain_oid_reg` the oid of
+/// its domain, None for a constraint of a table. Returns the register of
+/// the oid of the row.
+fn emit_constraint_row(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    constraint: NewRow<'_>,
+    regs: &OidRegs,
+    domain_oid_reg: Option<usize>,
+) -> Result<usize> {
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgConstraint>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
     let oid_reg = row.rowid;
     program.emit_insn(Insn::String8 {
-        value: constraint.name.clone(),
+        value: constraint.name.to_string(),
         dest: row.column(CONNAME_COLUMN),
     });
-    let reference = constraint.reference.as_ref();
+    let reference = constraint.reference;
     let deferred = reference.is_some_and(|reference| reference.deferred);
     // A constraint that is not a foreign key has a space in the columns of
     // the actions, as in PostgreSQL.
-    let action = |action: fn(&Reference) -> u8| i64::from(reference.map_or(b' ', action));
+    let action = |action: fn(&Reference) -> u8| reference.map_or(b' ', action);
+    let letters = [
+        (CONTYPE_COLUMN, constraint.contype),
+        (CONFUPDTYPE_COLUMN, action(|reference| reference.on_update)),
+        (CONFDELTYPE_COLUMN, action(|reference| reference.on_delete)),
+        // MATCH SIMPLE is the only match type that the frontend accepts.
+        (CONFMATCHTYPE_COLUMN, action(|_| b's')),
+    ];
+    for (column, letter) in letters {
+        program.emit_insn(Insn::String8 {
+            value: char::from(letter).to_string(),
+            dest: row.column(column),
+        });
+    }
     let integers = [
         (CONNAMESPACE_COLUMN, constraint.namespace_oid),
-        (CONTYPE_COLUMN, i64::from(constraint.kind.letter())),
         (CONDEFERRABLE_COLUMN, i64::from(deferred)),
         (CONDEFERRED_COLUMN, i64::from(deferred)),
         (CONENFORCED_COLUMN, 1),
         (CONVALIDATED_COLUMN, 1),
-        (CONTYPID_COLUMN, 0),
         (CONPARENTID_COLUMN, 0),
-        (CONFUPDTYPE_COLUMN, action(|reference| reference.on_update)),
-        (CONFDELTYPE_COLUMN, action(|reference| reference.on_delete)),
-        // MATCH SIMPLE, the only match type that the frontend accepts.
-        (CONFMATCHTYPE_COLUMN, action(|_| b's')),
         (CONISLOCAL_COLUMN, 1),
         (CONINHCOUNT_COLUMN, 0),
         // PostgreSQL sets connoinherit for each constraint that is not a
         // CHECK or a NOT NULL.
         (
             CONNOINHERIT_COLUMN,
-            i64::from(!matches!(
-                constraint.kind,
-                ConstraintKind::Check | ConstraintKind::NotNull
-            )),
+            i64::from(!matches!(constraint.contype, b'c' | b'n')),
         ),
         (CONPERIOD_COLUMN, 0),
     ];
     for (column, value) in integers {
         program.emit_int(value, row.column(column));
     }
+    let zero_reg = emit_oid(program, 0);
     for (column, src_reg) in [
         (CONRELID_COLUMN, regs.table),
+        (CONTYPID_COLUMN, domain_oid_reg.unwrap_or(zero_reg)),
         (CONINDID_COLUMN, regs.index),
         (CONFRELID_COLUMN, regs.referenced_table),
     ] {
@@ -836,7 +921,7 @@ fn emit_new_constraint(
             extra_amount: 0,
         });
     }
-    emit_numbers(program, &constraint.columns, row.column(CONKEY_COLUMN));
+    emit_numbers(program, constraint.columns, row.column(CONKEY_COLUMN));
     if let Some(reference) = reference {
         emit_numbers(program, &reference.columns, row.column(CONFKEY_COLUMN));
     }
@@ -844,34 +929,19 @@ fn emit_new_constraint(
     // key have the oids of the equality operators of its columns in
     // pg_operator. The frontend does not give the columns of a table the
     // types of pg_type yet, so the three columns are NULL.
-    if constraint.kind == ConstraintKind::Check {
-        // The text is the JSON of a `StoredExpression` with the oid of the
-        // constraint, which the statement only has in a register.
-        let dest = row.column(CONBIN_COLUMN);
-        program.emit_insn(Insn::String8 {
-            value: "{\"conbin\":".to_string(),
-            dest,
-        });
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: oid_reg,
-            dest,
-        });
-        let end_reg = program.emit_string8_new_reg("}".to_string());
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: end_reg,
-            dest,
-        });
+    match constraint.domain_check {
+        Some(check) => {
+            let (before, after) = crate::catalog::stored_domain_check_around_oid(check);
+            emit_text_around_oid(program, before, oid_reg, after, row.column(CONBIN_COLUMN));
+        }
+        // The statement has the oid only in a register, so the text names the constraint.
+        None if constraint.contype == b'c' => {
+            emit_oid_reference(program, "conbin", oid_reg, row.column(CONBIN_COLUMN))
+        }
+        None => {}
     }
     writer.insert(program, &row);
-    emit_new_constraint_dependencies(program, ctx.schema, &constraint, oid_reg, &regs)?;
-    emit_catalog_apply(
-        program,
-        ConstraintCreated { constraint },
-        vec![oid_reg, regs.table, regs.index, regs.referenced_table],
-    );
-    Ok(())
+    Ok(oid_reg)
 }
 
 /// Emits the rows of pg_depend of the new constraint `constraint`, whose
@@ -882,6 +952,7 @@ fn emit_new_constraint_dependencies(
     constraint: &Constraint,
     oid_reg: usize,
     regs: &OidRegs,
+    uses: ExpressionUses,
 ) -> Result<()> {
     let address = ObjectAddress::constraint(Oid::Register(oid_reg));
     let index = ObjectAddress::relation(Oid::Register(regs.index));
@@ -901,17 +972,22 @@ fn emit_new_constraint_dependencies(
     dependencies.extend(column_dependencies(
         address,
         Oid::Register(regs.table),
-        constraint.columns.clone(),
+        constraint.columns.iter().copied().map(Some).collect(),
         DependencyKind::Auto,
     ));
     if let Some(reference) = &constraint.reference {
         dependencies.extend(column_dependencies(
             address,
             Oid::Register(regs.referenced_table),
-            reference.columns.clone(),
+            reference.columns.iter().copied().map(Some).collect(),
             DependencyKind::Normal,
         ));
     }
+    dependencies.extend(uses.dependencies(
+        address,
+        Oid::Register(regs.table),
+        DependencyKind::Normal,
+    ));
     depends::emit_dependencies(program, schema, dependencies)?;
     if constraint.reference.is_none() {
         return Ok(());
@@ -939,7 +1015,7 @@ fn emit_new_constraint_dependencies(
 
 /// Emits the deletion of the rows of the constraints with the oids `oids`,
 /// and of their rows in pg_depend.
-fn emit_drop_constraints(
+pub(crate) fn emit_drop_constraints(
     program: &mut ProgramBuilder,
     schema: &Schema,
     oids: Vec<i64>,
@@ -971,7 +1047,7 @@ fn emit_oid(program: &mut ProgramBuilder, oid: i64) -> usize {
 
 /// Emits `numbers`, a value of `conkey` or `confkey`, into the register
 /// `dest`: NULL when there is no number, as in PostgreSQL.
-fn emit_numbers(program: &mut ProgramBuilder, numbers: &[i64], dest: usize) {
+fn emit_numbers(program: &mut ProgramBuilder, numbers: &[AttrNumber], dest: usize) {
     if numbers.is_empty() {
         program.emit_insn(Insn::Null {
             dest,
@@ -979,11 +1055,16 @@ fn emit_numbers(program: &mut ProgramBuilder, numbers: &[i64], dest: usize) {
         });
         return;
     }
-    let elements = numbers.iter().copied().map(Value::from_i64).collect();
-    match ArrayValue::new(elements).encode() {
-        Ok(Value::Blob(value)) => program.emit_insn(Insn::Blob { value, dest }),
-        other => unreachable!("an array of integers is stored as a blob: {other:?}"),
-    }
+    program.emit_insn(Insn::String8 {
+        value: numbers_text(numbers),
+        dest,
+    });
+}
+
+/// An int2 array as PostgreSQL prints it: `{1,2}`.
+fn numbers_text(numbers: &[AttrNumber]) -> String {
+    let numbers: Vec<String> = numbers.iter().map(AttrNumber::to_string).collect();
+    format!("{{{}}}", numbers.join(","))
 }
 
 /// A constraint that the statement created. The values are its oid, the oid
@@ -998,12 +1079,6 @@ struct ConstraintCreated {
 #[derive(Debug)]
 struct ConstraintsDropped {
     oids: Vec<i64>,
-}
-
-/// A constraint whose `conkey` or `confkey` the statement changed.
-#[derive(Debug)]
-struct ConstraintColumnsSet {
-    constraint: Constraint,
 }
 
 impl ConstraintCreated {
@@ -1036,15 +1111,6 @@ impl ConstraintsDropped {
     }
 }
 
-impl ConstraintColumnsSet {
-    fn apply_to(&self, constraints: &mut ConstraintCatalog, _values: &[Value]) -> Result<()> {
-        constraints
-            .by_oid
-            .insert(self.constraint.oid, self.constraint.clone());
-        Ok(())
-    }
-}
-
 macro_rules! apply_to_constraint_catalog {
     ($($change:ty),* $(,)?) => {
         $(
@@ -1059,12 +1125,13 @@ macro_rules! apply_to_constraint_catalog {
     };
 }
 
-apply_to_constraint_catalog!(ConstraintCreated, ConstraintsDropped, ConstraintColumnsSet);
+apply_to_constraint_catalog!(ConstraintCreated, ConstraintsDropped);
 
 /// The row of the CHECK constraint `check` of `table`, without its oids.
 fn check_constraint(
     namespace: NamespaceId,
     table: &BTreeTable,
+    columns: &ColumnNumbers,
     check: &CheckConstraint,
 ) -> Constraint {
     let name = check
@@ -1078,52 +1145,47 @@ fn check_constraint(
         kind: ConstraintKind::Check,
         table_oid: 0,
         index_oid: 0,
-        columns: crate::catalog::check_column_numbers(&check.expr, table),
+        columns: crate::catalog::check_column_numbers(&check.expr, table, columns),
         reference: None,
     }
 }
 
 /// The columns of the new table `table` that have a NOT NULL constraint, in
-/// the order in which PostgreSQL makes the constraints: the position of each
-/// column, with the name that the statement wrote for the constraint.
-///
-/// PostgreSQL makes a constraint for each column that the statement
-/// declares NOT NULL or PRIMARY KEY in the column itself, in the order of
-/// the columns. A serial or identity column is such a column. Then it makes
-/// one for each other column of a PRIMARY KEY table constraint, in the
-/// order of the key (transformIndexConstraints). A column whose domain is
-/// NOT NULL has no constraint of its own.
+/// the order of the columns: the position of each column, with the name that
+/// the statement wrote for the constraint. The translator writes NOT NULL on
+/// a serial column, an identity column and each PRIMARY KEY column. A column
+/// whose domain is NOT NULL has no constraint of its own.
+// FIXME(pg-not-null): PostgreSQL makes the constraint of a column that only a
+// PRIMARY KEY table constraint makes NOT NULL after the other constraints, in
+// the order of the key. With `CREATE TABLE t (a int, b int NOT NULL, PRIMARY
+// KEY (a))` it makes t_b_not_null first. The translator writes the same NOT
+// NULL for `a` as for `b`, so the order here is a, b. A mark in the AST for a
+// NOT NULL that a key implies replaces this.
 fn new_table_not_nulls<'a>(table: &CreateTable<'a>) -> Vec<(usize, Option<&'a str>)> {
     let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = table.body else {
         // The columns of CREATE TABLE AS have no constraints.
         return Vec::new();
     };
-    let position = |name: &str| {
+    let not_nulls: Vec<(usize, Option<&str>)> = columns
+        .iter()
+        .filter_map(|column| {
+            let written = not_null_of_definition(column)?;
+            let (position, _) = table
+                .table
+                .get_column(column.col_name.as_str())
+                .expect("a column of the statement is a column of the table");
+            Some((position, written))
+        })
+        .collect();
+    for (name, _) in &table.table.primary_key_columns {
         let (position, _) = table
             .table
             .get_column(name)
-            .expect("a column of the statement is a column of the table");
-        position
-    };
-    let mut not_nulls: Vec<(usize, Option<&str>)> = Vec::new();
-    for column in columns {
-        let is_key = column.constraints.iter().any(|constraint| {
-            matches!(
-                constraint.constraint,
-                ast::ColumnConstraint::PrimaryKey { .. }
-            )
-        });
-        match not_null_of_definition(column) {
-            Some(written) => not_nulls.push((position(column.col_name.as_str()), written)),
-            None if is_key => not_nulls.push((position(column.col_name.as_str()), None)),
-            None => {}
-        }
-    }
-    for (name, _) in &table.table.primary_key_columns {
-        let position = position(name);
-        if !not_nulls.iter().any(|(earlier, _)| *earlier == position) {
-            not_nulls.push((position, None));
-        }
+            .expect("a column of the key is a column of the table");
+        assert!(
+            not_nulls.iter().any(|(column, _)| *column == position),
+            "the translator writes NOT NULL on the PRIMARY KEY column {name}"
+        );
     }
     not_nulls
 }
@@ -1147,9 +1209,13 @@ fn not_null_of_definition(definition: &ast::ColumnDefinition) -> Option<Option<&
         .map(|constraint| constraint.name.as_ref().map(ast::Name::as_str))
 }
 
-/// The row of the NOT NULL constraint with the name `name` of the column at
-/// `position` of a table of `namespace`, without its oids.
-fn not_null_constraint(namespace: NamespaceId, name: String, position: usize) -> Constraint {
+/// The row of the NOT NULL constraint with the name `name` of the column
+/// `column_number` of a table of `namespace`, without its oids.
+fn not_null_constraint(
+    namespace: NamespaceId,
+    name: String,
+    column_number: AttrNumber,
+) -> Constraint {
     Constraint {
         oid: 0,
         name,
@@ -1157,26 +1223,29 @@ fn not_null_constraint(namespace: NamespaceId, name: String, position: usize) ->
         kind: ConstraintKind::NotNull,
         table_oid: 0,
         index_oid: 0,
-        columns: vec![position as i64 + 1],
+        columns: vec![column_number],
         reference: None,
     }
 }
 
 /// The row of the foreign key `fk` of `table`, which references the table
-/// `referenced`, without its oids.
+/// `referenced`, without its oids. Each table comes with the numbers of its columns.
 fn foreign_key_constraint(
     namespace: NamespaceId,
-    table: &BTreeTable,
+    (table, columns): (&BTreeTable, &ColumnNumbers),
     fk: &ForeignKey,
-    referenced: &BTreeTable,
+    (referenced, referenced_columns): (&BTreeTable, &ColumnNumbers),
 ) -> Constraint {
-    let numbers = |table: &BTreeTable, names: &mut dyn Iterator<Item = &str>| -> Vec<i64> {
+    let numbers = |table: &BTreeTable,
+                   columns: &ColumnNumbers,
+                   names: &mut dyn Iterator<Item = &str>|
+     -> Vec<AttrNumber> {
         names
             .map(|name| {
                 let (position, _) = table
                     .get_column(name)
                     .expect("core checks that the columns of a foreign key exist");
-                position as i64 + 1
+                columns.number(position)
             })
             .collect()
     };
@@ -1194,11 +1263,16 @@ fn foreign_key_constraint(
         kind: ConstraintKind::ForeignKey,
         table_oid: 0,
         index_oid: 0,
-        columns: numbers(table, &mut fk.child_columns.iter().map(String::as_str)),
+        columns: numbers(
+            table,
+            columns,
+            &mut fk.child_columns.iter().map(String::as_str),
+        ),
         reference: Some(Reference {
             table_oid: 0,
             columns: numbers(
                 referenced,
+                referenced_columns,
                 &mut crate::catalog::referenced_columns(fk, Some(referenced)).into_iter(),
             ),
             on_update: action(&fk.on_update),
@@ -1286,35 +1360,59 @@ fn key_columns(index: &NewIndex) -> Vec<usize> {
         .collect()
 }
 
-/// The table whose class row has the oid `oid`.
-fn table_by_oid(schema: &Schema, oid: i64) -> Option<Arc<BTreeTable>> {
-    let class = class_catalog(schema)?.get_by_oid(oid)?;
-    schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)
+/// The numbers of the columns of the table with the oid `oid`, which has a
+/// class row.
+fn columns_of_table(schema: &Schema, oid: i64) -> &ColumnNumbers {
+    let class = class_catalog(schema)
+        .and_then(|classes| classes.get_by_oid(oid))
+        .expect("a table that a foreign key references has a class row");
+    &class.columns
 }
 
-/// The names of the columns of `table` with the numbers `numbers`, as a
-/// definition lists them.
-fn column_list(table: &BTreeTable, numbers: &[i64]) -> String {
+fn table_by_oid(schema: &Schema, oid: i64) -> Option<(NamespaceId, Arc<BTreeTable>)> {
+    let class = class_catalog(schema)?.get_by_oid(oid)?;
+    let table = schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
+    Some((class.relnamespace, table))
+}
+
+/// The names of the columns `numbers` of the table with the oid `table_oid`,
+/// as a definition lists them.
+fn column_list(schema: &Schema, table_oid: i64, numbers: &[AttrNumber]) -> String {
+    let columns = columns_of_table(schema, table_oid);
+    let (_, table) =
+        table_by_oid(schema, table_oid).expect("the table of a constraint is in the schema");
     numbers
         .iter()
         .map(|number| {
-            let column = &table.columns()[*number as usize - 1];
-            quote_identifier(&column.name)
+            let position = columns
+                .position(*number)
+                .expect("a column of a constraint exists");
+            quote_identifier(&table.columns()[position].name)
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// PostgreSQL's text of the expression of the CHECK `constraint` of
-/// `table`.
-fn check_text(conn: &Connection, constraint: &Constraint, table: &BTreeTable) -> Option<String> {
+/// The condition of `table`'s CHECK `constraint`, printed in `mode`. None when
+/// the table has no CHECK of that name.
+fn check_text(
+    conn: &Connection,
+    constraint: &Constraint,
+    namespace: NamespaceId,
+    table: &Arc<BTreeTable>,
+    mode: PrintMode,
+) -> Option<Result<String>> {
     let check = table
-        .own_check_constraints()
+        .check_constraints
+        .iter()
         .find(|check| check.name.as_deref() == Some(constraint.name.as_str()))?;
-    Some(crate::catalog::check_condition_text(
+    let analyzed = Table::BTree(Arc::clone(table));
+    Some(print_stored_expression(
         conn,
+        namespace,
+        AnalyzedExpression::Check(&analyzed),
         &check.expr,
-        table,
+        mode,
     ))
 }
 
@@ -1334,18 +1432,24 @@ fn action_sql(action: u8) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    fn numbers<const N: usize>(stored: [i64; N]) -> Vec<AttrNumber> {
+        stored
+            .map(|number| AttrNumber::from_stored(number).unwrap())
+            .to_vec()
+    }
+
     fn row(kind: u8, columns: Value, referenced_columns: Value) -> Vec<Value> {
         vec![
             Value::from_i64(16390),
             Value::build_text("t_a_fkey"),
             Value::from_i64(2200),
-            Value::from_i64(i64::from(kind)),
+            Value::build_text(char::from(kind).to_string()),
             Value::from_i64(0),
             Value::from_i64(16384),
             Value::from_i64(16386),
             Value::from_i64(16385),
-            Value::from_i64(i64::from(b'c')),
-            Value::from_i64(i64::from(b'a')),
+            Value::build_text("c"),
+            Value::build_text("a"),
             columns,
             referenced_columns,
         ]
@@ -1359,10 +1463,10 @@ mod tests {
             kind: ConstraintKind::ForeignKey,
             table_oid: 16384,
             index_oid: 16386,
-            columns: vec![2, 1],
+            columns: numbers([2, 1]),
             reference: Some(Reference {
                 table_oid: 16385,
-                columns: vec![1, 3],
+                columns: numbers([1, 3]),
                 on_update: b'c',
                 on_delete: b'a',
                 deferred: false,
@@ -1384,7 +1488,7 @@ mod tests {
         let not_null = constraint_from_row(&row(b'n', Value::build_text("{2}"), Value::Null));
         let not_null = not_null.unwrap();
         assert_eq!(not_null.kind, ConstraintKind::NotNull);
-        assert_eq!(not_null.columns, [2]);
+        assert_eq!(not_null.columns, numbers([2]));
     }
 
     #[test]
@@ -1434,15 +1538,6 @@ mod tests {
         created.apply_to(&mut catalog, &oids).unwrap();
         assert_eq!(catalog.get(16390), Some(&foreign_key()));
         assert!(created.apply_to(&mut catalog, &oids[..3]).is_err());
-
-        let mut renumbered = foreign_key();
-        renumbered.columns = vec![1];
-        ConstraintColumnsSet {
-            constraint: renumbered.clone(),
-        }
-        .apply_to(&mut catalog, &[])
-        .unwrap();
-        assert_eq!(catalog.of_table(16384).collect::<Vec<_>>(), [&renumbered]);
 
         ConstraintsDropped { oids: vec![16390] }
             .apply_to(&mut catalog, &[])

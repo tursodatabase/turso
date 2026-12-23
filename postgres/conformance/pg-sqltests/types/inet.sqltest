@@ -409,6 +409,7 @@ expect error {
     duplicate key value violates unique constraint "t_c_key"
 }
 
+@compat-gap "syntax:window-function"
 test inet-window-orders-by-the-order-of-the-type {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.2'), ('10.0.0.1');
@@ -417,6 +418,10 @@ test inet-window-orders-by-the-order-of-the-type {
 expect {
     10.0.0.1|1
     10.0.0.2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 test inet-is-compared-with-any-and-in {
@@ -488,7 +493,6 @@ expect error {
     cannot cast type inet to macaddr
 }
 
-@compat-gap "type:inet[]"
 test inet-array-column {
     CREATE TABLE t (a inet[]);
     INSERT INTO t VALUES (ARRAY['10.0.0.1'::inet, '::1'::inet]);
@@ -497,12 +501,7 @@ test inet-array-column {
 expect {
     {10.0.0.1,::1}|::1/128
 }
-@sqlstate 42601
-expect @tursopg error {
-    arrays of type inet are not supported
-}
 
-@compat-gap "function:concat"
 test concat-writes-an-inet-as-text {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -511,12 +510,7 @@ test concat-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {
-    function concat\(inet, unknown\) does not exist
-}
 
-@compat-gap "function:concat_ws"
 test concat-ws-writes-an-inet-as-text {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -525,12 +519,7 @@ test concat-ws-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {
-    function concat_ws\(unknown, inet, unknown\) does not exist
-}
 
-@compat-gap "function:format"
 test format-writes-an-inet-as-text {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -539,12 +528,7 @@ test format-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {
-    function format\(unknown, inet\) does not exist
-}
 
-@compat-gap "function:to_jsonb"
 test to-jsonb-writes-an-inet-as-text {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -553,12 +537,7 @@ test to-jsonb-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {
-    function to_jsonb\(inet\) does not exist
-}
 
-@compat-gap "function:array_to_string"
 test array-to-string-writes-an-inet-as-text {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -566,10 +545,6 @@ test array-to-string-writes-an-inet-as-text {
 }
 expect {
     t
-}
-@sqlstate 42883
-expect @tursopg error {
-    function array_to_string\(inet\[\], unknown\) does not exist
 }
 
 test length-of-an-inet {

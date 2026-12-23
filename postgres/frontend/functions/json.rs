@@ -45,7 +45,7 @@ use crate::functions::lsyscache::{TEXTOID, UNKNOWNOID};
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::timestamp::{timestamp2tm, timestamp2tm_zone, timestamp_not_finite};
 use crate::functions::varlena::enlarge_string_info;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 use jsonapi::{json_lex, JsonTokenType, NullSemAction};
 
 pub(super) const PORTS: &[Port] = ports![
@@ -72,8 +72,6 @@ pub(super) const PORTS: &[Port] = ports![
     json_object_two_arg,
     json_typeof,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The pg_proc rows of the output functions of the text types.
 const F_TEXTOUT: Oid = 47;

@@ -101,6 +101,9 @@ pub(in crate::translate) struct KeyUse {
     /// The term can be true when the probe is NULL. See
     /// [crate::translate::optimizer::constraints::Constraint::null_matching].
     pub(in crate::translate) null_matching: bool,
+    /// The typer chose the operator, so `collation` is the order of the
+    /// key's type in the btree operator family of the operator.
+    pub(in crate::translate) typed: bool,
 }
 
 /// How a hash table finds the pairs of rows for which a [Comparison] is
@@ -221,6 +224,7 @@ impl<'a> Comparison<'a> {
                     collation: self.collation(context, slot)?,
                     affinity: self.affinity(context),
                     null_matching: is_op && probe.is_some_and(|probe| !is_non_null_literal(probe)),
+                    typed: false,
                 }))
             }
             Rule::Dialect {
@@ -237,6 +241,9 @@ impl<'a> Comparison<'a> {
                 let Some(key_type) = context.dialect_type(key)? else {
                     unreachable!("a typed operator is in a typed statement");
                 };
+                // FIXME(pg-opfamily): SLOW. With an index on a timestamp column `ts`, None makes
+                // `ts = '2000-01-05'::date` and `ts > now()` read the whole index.
+                // See https://github.com/tursodatabase/turso/issues/14119
                 let Some(search) =
                     typer.key_search(operator, input_collation, key_type, key_side)?
                 else {
@@ -256,6 +263,7 @@ impl<'a> Comparison<'a> {
                     affinity: None,
                     // A search runs only an operator that is never true for NULL.
                     null_matching: false,
+                    typed: true,
                 }))
             }
         }
@@ -537,6 +545,7 @@ mod tests {
                     collation: Some(CollationSeq::BINARY),
                     affinity: Some(Affinity::None),
                     null_matching: false,
+                    typed: false,
                 }
             );
             // The list is no key.
@@ -628,6 +637,7 @@ mod tests {
                     collation: None,
                     affinity: None,
                     null_matching: false,
+                    typed: false,
                 }
             );
         }

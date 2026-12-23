@@ -29,8 +29,6 @@ expect {
     fdwoptions|text[]|f
 }
 
-# tursopg has no aclitem type, so a column of ACLs has the type text.
-@compat-gap "type:_aclitem"
 test pg-foreign-data-wrapper-fdwacl-is-an-array-of-aclitem {
     SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
     FROM pg_attribute
@@ -38,9 +36,6 @@ test pg-foreign-data-wrapper-fdwacl-is-an-array-of-aclitem {
 }
 expect {
     6|fdwacl|aclitem[]|f
-}
-expect @tursopg {
-    6|fdwacl|text|f
 }
 
 # No foreign-data wrapper is built in.

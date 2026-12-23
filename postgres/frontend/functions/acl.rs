@@ -29,7 +29,7 @@ use crate::functions::hashfn::hash_bytes_uint32_extended;
 use crate::functions::numutils::isspace;
 use crate::functions::session::Session;
 use crate::functions::varlena::NAMEDATALEN;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     aclitemin,
@@ -42,9 +42,9 @@ pub(super) const PORTS: &[Port] = ports![
     aclremove,
     aclcontains,
     makeaclitem,
+    ; set:
+    aclexplode,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![aclexplode];
 
 /// `ACLITEMOID`.
 const ACLITEMOID: Oid = 1033;
@@ -614,7 +614,8 @@ mod tests {
     use super::*;
     use crate::functions::session::{FixedCatalog, FixedCatalogSession};
     use crate::functions::tests::row_of;
-    use crate::functions::{oid_function_call, set_implementation, FixedSession, Site};
+    use crate::functions::tests::set_port;
+    use crate::functions::{oid_function_call, FixedSession, Site};
     use turso_core::LimboError;
 
     /// The roles of the reference server: `create role "Mixed Case"` got
@@ -919,7 +920,7 @@ mod tests {
         let list = acl("{postgres=a*rw/postgres,=r/postgres,\"\\\"Mixed Case\\\"=Um*/postgres\"}");
         let session = session();
         let row = row_of("aclexplode");
-        let port = set_implementation(row.oid).unwrap();
+        let port = set_port(row.oid);
         let args = [list];
         let rows: Vec<Vec<Value>> = port(&Call::new(&Site::DIRECT, &session, &args))
             .unwrap()

@@ -234,11 +234,11 @@ test grant-select-in-a-read-only-transaction-fails {
 expect error {}
 
 test grant-select-on-catalog-tables {
-    CREATE ROLE gs_catalog_reader;
+    CREATE ROLE gs_catalog_granted;
     CREATE TABLE gs_catalog_docs (id INT);
-    GRANT SELECT ON pg_catalog.pg_class, pg_namespace, pg_catalog.pg_roles TO gs_catalog_reader;
-    GRANT SELECT ON pg_description, pg_enum, pg_catalog.pg_init_privs TO gs_catalog_reader;
-    SET ROLE gs_catalog_reader;
+    GRANT SELECT ON pg_catalog.pg_class, pg_namespace, pg_catalog.pg_roles TO gs_catalog_granted;
+    GRANT SELECT ON pg_description, pg_enum, pg_catalog.pg_init_privs TO gs_catalog_granted;
+    SET ROLE gs_catalog_granted;
     SELECT relname FROM pg_catalog.pg_class WHERE relname = 'gs_catalog_docs';
 }
 expect {
@@ -254,10 +254,6 @@ test grant-select-on-stored-catalog-does-not-permit-writes {
 @sqlstate 42501
 expect error {
     permission denied for table pg_class
-}
-@sqlstate 42501
-expect @tursopg error {
-    cannot delete from pg_catalog table "pg_class"
 }
 
 test grant-select-on-information-schema-table {

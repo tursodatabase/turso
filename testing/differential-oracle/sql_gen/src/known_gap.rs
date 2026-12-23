@@ -115,15 +115,6 @@ pub enum KnownGap {
     /// this. Avoided by not dropping an index when only keys in another
     /// column order would remain for a foreign key.
     TursopgRefusesDropOfLastKeyOrderIndex,
-    /// No issue yet, found by this fuzzer: a join of two tables of the same
-    /// name in different schemas fails with XX000 (internal_error) "index
-    /// column N is not a column of table" when the joined table has an
-    /// index: `CREATE TABLE auth.k (a integer, l numeric UNIQUE); CREATE
-    /// TABLE billing.k (x numeric); SELECT count(*) FROM billing.k c LEFT
-    /// JOIN auth.k p ON c.x = p.l;`. The fuzzer's orphan check joins every
-    /// child with its parent, so this is avoided by not generating foreign
-    /// keys whose parent has the child's name.
-    TursopgConfusesSameNameTablesInJoin,
     /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
     /// does not copy: SQLite (3.50 and 3.54) can store an orphan that INSERT
     /// OR REPLACE, UPDATE OR REPLACE or an upsert's DO UPDATE writes, which
@@ -423,8 +414,7 @@ impl KnownGap {
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
             | KnownGap::TursopgComparesTextAsBytes
             | KnownGap::TursopgReportsMissingIndexAs22000
-            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
-            | KnownGap::TursopgConfusesSameNameTablesInJoin => dialect == Dialect::Postgres,
+            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex => dialect == Dialect::Postgres,
         }
     }
 
@@ -444,7 +434,6 @@ impl KnownGap {
             | KnownGap::TursopgComparesTextAsBytes
             | KnownGap::TursopgReportsMissingIndexAs22000
             | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
-            | KnownGap::TursopgConfusesSameNameTablesInJoin
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite

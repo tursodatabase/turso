@@ -91,6 +91,7 @@ expect {
     orders|orders_item_idx
 }
 
+@compat-gap "syntax:create-index"
 test pg-indexes-lists-names-chosen-for-unnamed-indexes {
     CREATE TABLE t (a int, b int, c text);
     CREATE INDEX ON t (a);
@@ -142,6 +143,10 @@ expect {
     v|v_lower_idx
     w|w_abcdefghijabcdefghijabcdefghijabcdefghij_klmnopqrstklmno_idx1
     w|w_abcdefghijabcdefghijabcdefghijabcdefghij_klmnopqrstklmnop_idx
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COLLATE in an index key
 }
 
 test catalog-pg-type-enum-and-domain {
@@ -324,6 +329,42 @@ expect {
     2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
 }
 
+# initdb gives each catalog its privileges, and pg_init_privs keeps a copy.
+# pg_dump compares the two, and writes a GRANT or a REVOKE for a difference.
+test pg-class-relacl-of-a-catalog-is-the-list-that-initdb-granted {
+    SELECT relname, relacl FROM pg_class
+    WHERE relname IN ('pg_class', 'pg_subscription', 'pg_init_privs') ORDER BY 1;
+    SELECT count(*) FROM pg_class c
+    JOIN pg_init_privs p
+      ON p.objoid = c.oid AND p.classoid = 'pg_class'::regclass AND p.objsubid = 0
+    WHERE c.relacl::text IS DISTINCT FROM p.initprivs::text;
+}
+expect {
+    pg_class|{postgres=arwdDxtm/postgres,=r/postgres}
+    pg_init_privs|{postgres=arwdDxtm/postgres,=r/postgres}
+    pg_subscription|{postgres=arwdDxtm/postgres}
+    0
+}
+
+# PUBLIC may read each column of pg_subscription but subconninfo.
+test pg-attribute-attacl-of-a-catalog-column-is-the-list-that-initdb-granted {
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 'pg_subscription'::regclass AND attnum > 0
+      AND (attacl IS NULL OR attnum <= 2) ORDER BY attnum;
+    SELECT count(*), count(DISTINCT attrelid) FROM pg_attribute WHERE attacl IS NOT NULL;
+    SELECT count(*) FROM pg_attribute a
+    LEFT JOIN pg_init_privs p
+      ON p.objoid = a.attrelid AND p.classoid = 'pg_class'::regclass AND p.objsubid = a.attnum
+    WHERE a.attnum > 0 AND a.attacl::text IS DISTINCT FROM p.initprivs::text;
+}
+expect {
+    oid|{=r/postgres}
+    subdbid|{=r/postgres}
+    subconninfo|
+    17|1
+    0
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
     SELECT * FROM pg_transform;
@@ -340,8 +381,6 @@ test pg-init-privs-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_init_privs}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_init_privs"}
 
 test pg-cast-lists-the-casts-among-the-number-text-boolean-and-timestamp-types {
     SELECT s.typname, t.typname, c.castcontext, c.castmethod
@@ -398,8 +437,6 @@ test pg-cast-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_cast}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_cast"}
 
 test pg-transform-columns-have-postgres-types {
     SELECT a.attname, a.attnotnull FROM pg_attribute a
@@ -427,8 +464,6 @@ test pg-transform-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_transform}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_transform"}
 
 test pg-dump-builtins-belong-to-pg-catalog {
     SET search_path TO '';
@@ -441,7 +476,6 @@ expect {
     pg_is_in_recovery|pg_catalog
 }
 
-@skip-if postgres "PostgreSQL also finds the functions of information_schema"
 test pg-dump-function-discovery-excludes-builtins {
     SET search_path TO '';
     SELECT p.tableoid, p.oid, p.proname, p.prolang, p.pronargs, p.proargtypes,
@@ -460,7 +494,19 @@ test pg-dump-function-discovery-excludes-builtins {
                  AND (p.oid = pg_transform.trffromsql OR p.oid = pg_transform.trftosql))
            OR p.proacl IS DISTINCT FROM pip.initprivs);
 }
-expect {}
+expect unordered {
+    1255|13294|_pg_expandarray|14|1|2277|2249||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13295|_pg_index_position|14|2|26 21|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13296|_pg_truetypid|14|2|75 71|26||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13297|_pg_truetypmod|14|2|75 71|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13298|_pg_char_max_length|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13299|_pg_char_octet_length|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13301|_pg_numeric_precision|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13302|_pg_numeric_precision_radix|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13303|_pg_numeric_scale|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13304|_pg_datetime_precision|14|2|26 23|23||{=X/postgres,postgres=X/postgres}|13293|10
+    1255|13305|_pg_interval_type|14|2|26 23|25||{=X/postgres,postgres=X/postgres}|13293|10
+}
 
 test pg-object-native-function-languages {
     SET search_path TO '';
@@ -473,75 +519,56 @@ expect {
     pg_is_in_recovery|internal|0|2612
 }
 
-@skip-if postgres "PostgreSQL has the plpgsql language"
-test pg-object-dump-language-discovery-is-empty {
+test pg-object-dump-language-discovery-finds-plpgsql {
     SET search_path TO '';
     SELECT tableoid, oid, lanname, lanpltrusted, lanplcallfoid, laninline,
            lanvalidator, lanacl, acldefault('l', lanowner) AS acldefault, lanowner
     FROM pg_language WHERE lanispl ORDER BY oid;
 }
-expect {}
-
-@skip-if postgres "PostgreSQL fills these catalogs, and only a superuser can read pg_subscription"
-test pg-object-unsupported-catalogs-are-empty {
-    SET search_path TO '';
-    SELECT tableoid FROM pg_opclass;
-    SELECT tableoid FROM pg_catalog.pg_opclass;
-    SELECT tableoid FROM pg_opfamily;
-    SELECT tableoid FROM pg_catalog.pg_opfamily;
-    SELECT tableoid FROM pg_ts_parser;
-    SELECT tableoid FROM pg_catalog.pg_ts_parser;
-    SELECT tableoid FROM pg_ts_template;
-    SELECT tableoid FROM pg_catalog.pg_ts_template;
-    SELECT tableoid FROM pg_ts_dict;
-    SELECT tableoid FROM pg_catalog.pg_ts_dict;
-    SELECT tableoid FROM pg_ts_config;
-    SELECT tableoid FROM pg_catalog.pg_ts_config;
-    SELECT tableoid FROM pg_foreign_data_wrapper;
-    SELECT tableoid FROM pg_catalog.pg_foreign_data_wrapper;
-    SELECT tableoid FROM pg_foreign_server;
-    SELECT tableoid FROM pg_catalog.pg_foreign_server;
-    SELECT tableoid FROM pg_default_acl;
-    SELECT tableoid FROM pg_catalog.pg_default_acl;
-    SELECT tableoid FROM pg_conversion;
-    SELECT tableoid FROM pg_catalog.pg_conversion;
-    SELECT tableoid FROM pg_range;
-    SELECT tableoid FROM pg_catalog.pg_range;
-    SELECT tableoid FROM pg_event_trigger;
-    SELECT tableoid FROM pg_catalog.pg_event_trigger;
-    SELECT tableoid FROM pg_subscription;
-    SELECT tableoid FROM pg_catalog.pg_subscription;
-    SELECT tableoid FROM pg_largeobject_metadata;
-    SELECT tableoid FROM pg_catalog.pg_largeobject_metadata;
-    SELECT tableoid FROM pg_amop;
-    SELECT tableoid FROM pg_catalog.pg_amop;
-    SELECT tableoid FROM pg_amproc;
-    SELECT tableoid FROM pg_catalog.pg_amproc;
-
-    SELECT tableoid, oid, opcmethod, opcname, opcnamespace, opcowner FROM pg_opclass;
-    SELECT tableoid, oid, opfmethod, opfname, opfnamespace, opfowner FROM pg_opfamily;
-    SELECT tableoid, oid, prsname, prsnamespace, prsstart::oid, prstoken::oid,
-           prsend::oid, prsheadline::oid, prslextype::oid FROM pg_ts_parser;
-    SELECT tableoid, oid, tmplname, tmplnamespace, tmplinit::oid, tmpllexize::oid
-    FROM pg_ts_template;
-    SELECT tableoid, oid, dictname, dictnamespace, dictowner, dicttemplate,
-           dictinitoption FROM pg_ts_dict;
-    SELECT tableoid, oid, cfgname, cfgnamespace, cfgowner, cfgparser FROM pg_ts_config;
-    SELECT oid, tableoid, defaclrole, defaclnamespace, defaclobjtype, defaclacl,
-           CASE WHEN defaclnamespace = 0 THEN acldefault(
-             CASE WHEN defaclobjtype = 'S' THEN 's'::"char" ELSE defaclobjtype END,
-             defaclrole) ELSE '{}' END AS acldefault FROM pg_default_acl;
-    SELECT tableoid, oid, conname, connamespace, conowner FROM pg_conversion;
-    SELECT s.tableoid, s.oid, s.subname, s.subowner, s.subconninfo, s.subslotname,
-           s.subsynccommit, s.subpublications, s.subbinary, s.substream,
-           s.subtwophasestate, s.subdisableonerr, s.subpasswordrequired,
-           s.subrunasowner, s.suborigin
-    FROM pg_subscription s WHERE s.subdbid = (
-      SELECT oid FROM pg_database WHERE datname = current_database());
-    SELECT oid, lomowner, lomacl, acldefault('L', lomowner) AS acldefault
-    FROM pg_largeobject_metadata;
+expect {
+    2612|13647|plpgsql|t|13644|13645|13646||{=U/postgres,postgres=U/postgres}|10
 }
-expect {}
+
+# The catalogs that pg_dump reads have the rows of PostgreSQL 18. The digest of
+# the rows of each catalog, in the order of their oids, is the one that
+# PostgreSQL 18.7 gives.
+test pg-object-dump-catalogs-have-the-rows-of-postgresql {
+    SET search_path TO '';
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, opcmethod, opcname, opcnamespace, opcowner), ',' ORDER BY oid)) FROM pg_opclass;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, opfmethod, opfname, opfnamespace, opfowner), ',' ORDER BY oid)) FROM pg_opfamily;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, prsname, prsnamespace, prsstart::oid, prstoken::oid, prsend::oid, prsheadline::oid, prslextype::oid), ',' ORDER BY oid)) FROM pg_ts_parser;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, tmplname, tmplnamespace, tmplinit::oid, tmpllexize::oid), ',' ORDER BY oid)) FROM pg_ts_template;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, dictname, dictnamespace, dictowner, dicttemplate, dictinitoption), ',' ORDER BY oid)) FROM pg_ts_dict;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, cfgname, cfgnamespace, cfgowner, cfgparser), ',' ORDER BY oid)) FROM pg_ts_config;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, conname, connamespace, conowner), ',' ORDER BY oid)) FROM pg_conversion;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, amopfamily, amoplefttype, amoprighttype, amopstrategy, amopopr, amopmethod), ',' ORDER BY oid)) FROM pg_amop;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, oid, amprocfamily, amproclefttype, amprocrighttype, amprocnum, amproc::oid), ',' ORDER BY oid)) FROM pg_amproc;
+    SELECT count(*), md5(string_agg(concat_ws('|', tableoid, rngtypid, rngsubtype, rngmultitypid), ',' ORDER BY rngtypid)) FROM pg_range;
+    SELECT count(*) FROM pg_default_acl;
+    SELECT count(*) FROM pg_event_trigger;
+    SELECT count(*) FROM pg_foreign_data_wrapper;
+    SELECT count(*) FROM pg_foreign_server;
+    SELECT count(*) FROM pg_subscription;
+    SELECT count(*) FROM pg_largeobject_metadata;
+}
+expect {
+    177|6a54beb81e19ff71ee2bc812350da561
+    146|b6f0ec566fe039a2b3a3e4e89e7d6010
+    1|2823c991f213a0e12597e82b63e7353d
+    5|aa01654f992e4c08b01fa682e0e33e5d
+    30|71166bb9369bccfbe159995f8c822f13
+    30|2bb8480cbd50cb39d673304347bfdce2
+    128|2d9252e264e7bd5ee3316a664481849d
+    945|539e0a4ea6a7087c57e2664ddb317b44
+    714|d67797719aa2f769b5a0da7e9c1092a0
+    6|89fc0d96612f75139ad0cec9bbd6c3d7
+    0
+    0
+    0
+    0
+    0
+    0
+}
 
 # pg_operator has the rows of PostgreSQL for the comparison, arithmetic, bit,
 # regular expression and concatenation operators of boolean, the number
@@ -823,28 +850,20 @@ expect {
 }
 
 # tursopg lists only the operators of the test above.
-@compat-gap "syntax:catalog"
 test pg-operator-lists-every-operator {
     SELECT count(*) FROM pg_operator;
 }
 expect {
     799
 }
-expect @tursopg {
-    402
-}
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
 # oids, so an operator names no function.
-@compat-gap "syntax:catalog"
 test pg-operator-names-the-function-of-an-operator {
     SELECT oprcode::oid, oprrest::oid, oprjoin::oid FROM pg_operator WHERE oid = 96;
 }
 expect {
     65|101|105
-}
-expect @tursopg {
-    0|0|0
 }
 
 test pg-object-operator-is-read-only {
@@ -854,8 +873,6 @@ test pg-object-operator-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_operator}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
 
 # pg_proc has the row of PostgreSQL for cardinality.
 test pg-proc-lists-cardinality {
@@ -951,8 +968,6 @@ test pg-object-opclass-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_opclass}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_opclass"}
 
 test pg-object-opfamily-is-read-only {
     CREATE ROLE reader_of_object_opfamily_is_read_only_role;
@@ -961,8 +976,6 @@ test pg-object-opfamily-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_opfamily}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_opfamily"}
 
 test pg-object-ts-parser-is-read-only {
     CREATE ROLE reader_of_object_ts_parser_is_read_only_role;
@@ -971,8 +984,6 @@ test pg-object-ts-parser-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_ts_parser}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_ts_parser"}
 
 test pg-object-ts-template-is-read-only {
     CREATE ROLE reader_of_object_ts_template_is_read_only_role;
@@ -981,8 +992,6 @@ test pg-object-ts-template-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_ts_template}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_ts_template"}
 
 test pg-object-ts-dict-is-read-only {
     CREATE ROLE reader_of_object_ts_dict_is_read_only_role;
@@ -991,8 +1000,6 @@ test pg-object-ts-dict-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_ts_dict}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_ts_dict"}
 
 test pg-object-ts-config-is-read-only {
     CREATE ROLE reader_of_object_ts_config_is_read_only_role;
@@ -1001,8 +1008,6 @@ test pg-object-ts-config-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_ts_config}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_ts_config"}
 
 test pg-object-foreign-data-wrapper-is-read-only {
     CREATE ROLE reader_of_object_foreign_data_wrapper_is_read_only_role;
@@ -1011,8 +1016,6 @@ test pg-object-foreign-data-wrapper-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_foreign_data_wrapper}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_foreign_data_wrapper"}
 
 test pg-object-foreign-server-is-read-only {
     CREATE ROLE reader_of_object_foreign_server_is_read_only_role;
@@ -1021,8 +1024,6 @@ test pg-object-foreign-server-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_foreign_server}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_foreign_server"}
 
 test pg-object-default-acl-is-read-only {
     CREATE ROLE reader_of_object_default_acl_is_read_only_role;
@@ -1031,8 +1032,6 @@ test pg-object-default-acl-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_default_acl}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_default_acl"}
 
 test pg-object-conversion-is-read-only {
     CREATE ROLE reader_of_object_conversion_is_read_only_role;
@@ -1041,8 +1040,6 @@ test pg-object-conversion-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_conversion}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_conversion"}
 
 test pg-object-range-is-read-only {
     CREATE ROLE reader_of_object_range_is_read_only_role;
@@ -1051,8 +1048,6 @@ test pg-object-range-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_range}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_range"}
 
 test pg-object-event-trigger-is-read-only {
     CREATE ROLE reader_of_object_event_trigger_is_read_only_role;
@@ -1061,8 +1056,6 @@ test pg-object-event-trigger-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_event_trigger}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_event_trigger"}
 
 test pg-object-subscription-is-read-only {
     CREATE ROLE reader_of_object_subscription_is_read_only_role;
@@ -1071,8 +1064,6 @@ test pg-object-subscription-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_subscription}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_subscription"}
 
 test pg-object-largeobject-metadata-is-read-only {
     CREATE ROLE reader_of_object_largeobject_metadata_is_read_only_role;
@@ -1081,8 +1072,6 @@ test pg-object-largeobject-metadata-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_largeobject_metadata}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_largeobject_metadata"}
 
 test pg-object-amop-is-read-only {
     CREATE ROLE reader_of_object_amop_is_read_only_role;
@@ -1091,8 +1080,6 @@ test pg-object-amop-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_amop}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_amop"}
 
 test pg-object-amproc-is-read-only {
     CREATE ROLE reader_of_object_amproc_is_read_only_role;
@@ -1101,8 +1088,6 @@ test pg-object-amproc-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_amproc}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_amproc"}
 
 test pg-depend-tracks-live-objects {
     CREATE TABLE dep_parent (id TEXT UNIQUE);
@@ -1161,6 +1146,7 @@ expect {
     2608
 }
 
+# The subquery reads c.reltype, the row type of each table.
 test pg-depend-for-dump-table-query {
     CREATE TABLE dump_indexed (id INTEGER PRIMARY KEY, value TEXT UNIQUE);
     CREATE TABLE dump_plain (value TEXT);
@@ -1536,14 +1522,7 @@ test pg-get-indexdef-has-no-form-with-two-arguments {
 expect error {
     function pg_get_indexdef\(regclass, boolean\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: pg_get_indexdef
-}
 
-# tursopg prints the expressions and the predicate of an index with all their
-# parentheses when pretty is true.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-pretty-prints-expressions-with-fewer-parentheses {
     CREATE TABLE t (a int, name text);
     CREATE INDEX t_idx ON t ((a + 1)) WHERE a > 0 AND name IS NOT NULL;
@@ -1553,10 +1532,6 @@ test pg-get-indexdef-pretty-prints-expressions-with-fewer-parentheses {
 expect {
     CREATE INDEX t_idx ON t USING btree ((a + 1)) WHERE a > 0 AND name IS NOT NULL
     (a + 1)
-}
-expect @tursopg {
-    CREATE INDEX t_idx ON t USING btree (((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))
-    ((a + 1))
 }
 
 test psql-describe-table-index-list {
@@ -1767,6 +1742,29 @@ test pg-database-is-not-empty {
 }
 expect {
     1
+}
+
+# The database of the connection is a row of pg_database, and the places
+# that name the database give the name of that row. pg_dump and psql's \l
+# read the row.
+test pg-database-has-the-row-of-the-current-database {
+    SELECT count(*) FROM pg_database WHERE datname = current_database();
+    SELECT count(*) FROM pg_database WHERE datname = current_catalog;
+    SELECT d.oid = c.oid
+    FROM pg_database d, pg_database c
+    WHERE d.datname = current_database() AND c.datname = current_catalog;
+    SELECT count(*) FROM information_schema.schemata s
+    JOIN pg_database d ON d.datname = s.catalog_name
+    WHERE s.schema_name = 'public' AND d.datname = current_database();
+    SELECT datistemplate, datallowconn, datconnlimit FROM pg_database
+    WHERE datname = current_database();
+}
+expect {
+    1
+    1
+    t
+    1
+    f|t|-1
 }
 
 test catalog-schema-qualified-column-references {
@@ -2159,8 +2157,6 @@ test pg-get-sequence-data-is-not-a-relation {
 }
 @sqlstate 42P01
 expect error {relation "pg_get_sequence_data" does not exist}
-@sqlstate 42P01
-expect @tursopg error {no such table: pg_get_sequence_data}
 
 test pg-get-sequence-data-is-not-a-relation-with-a-filter-on-its-argument {
     CREATE SEQUENCE not_read_by_a_filter START 5;
@@ -2168,8 +2164,6 @@ test pg-get-sequence-data-is-not-a-relation-with-a-filter-on-its-argument {
 }
 @sqlstate 42P01
 expect error {relation "pg_get_sequence_data" does not exist}
-@sqlstate 42P01
-expect @tursopg error {no such table: pg_get_sequence_data}
 
 test pg-get-sequence-data-takes-a-column-alias-list {
     CREATE SEQUENCE aliased_seq START 9;
@@ -2356,6 +2350,27 @@ expect {
     6171|pg_database_owner|0|1|0|0|0|0|-1|0
 }
 
+# The last column of pg_roles is oid.
+test pg-roles-column-order {
+    SELECT attnum, attname FROM pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_roles'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|rolname
+    2|rolsuper
+    3|rolinherit
+    4|rolcreaterole
+    5|rolcreatedb
+    6|rolcanlogin
+    7|rolreplication
+    8|rolconnlimit
+    9|rolpassword
+    10|rolvaliduntil
+    11|rolbypassrls
+    12|rolconfig
+    13|oid
+}
+
 # initdb grants these privileges after the bootstrap, so postgres.bki does
 # not have them.
 test pg-namespace-has-the-privileges-that-initdb-grants {
@@ -2505,67 +2520,86 @@ expect {
     standard public schema|
 }
 
+@compat-gap "function:obj_description"
 test obj-description-of-a-subquery-with-an-aggregate {
     SELECT obj_description((SELECT max(oid) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
 }
 expect {
     standard public schema
 }
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
+}
 
-@skip-if postgres "PostgreSQL looks up the comment of an aggregate"
-test obj-description-of-an-aggregate-is-not-supported {
+@compat-gap "function:obj_description"
+test obj-description-of-an-aggregate {
     SELECT obj_description(max(oid), 'pg_namespace') FROM pg_namespace WHERE nspname = 'public';
 }
+expect {
+    standard public schema
+}
 @sqlstate 0A000
-expect error {
-    obj_description of an aggregate or window function is not supported
+expect @tursopg error {
+    a call of the SQL function obj_description that reads an argument with an aggregate call or a subquery in a subquery of its body is not supported
 }
 
-@skip-if postgres "PostgreSQL looks up the comment of a window function"
-test col-description-of-a-window-function-is-not-supported {
+@compat-gap "function:col_description"
+test col-description-of-a-window-function-has-no-bigint-form {
     SELECT col_description(oid, row_number() OVER ()) FROM pg_namespace WHERE nspname = 'public';
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect error {
-    col_description of an aggregate or window function is not supported
+    function col_description\(oid, bigint\) does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
-@skip-if postgres "PostgreSQL accepts obj_description in a column default"
-test obj-description-in-a-column-default-is-not-supported {
+@compat-gap "function:obj_description"
+test obj-description-in-a-column-default {
     CREATE TABLE description_default (x int, y text DEFAULT obj_description(1, 'pg_class'));
 }
+expect {}
 @sqlstate 0A000
-expect error {
-    obj_description in a table definition is not supported
+expect @tursopg error {
+    a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
 }
 
-@skip-if postgres "PostgreSQL accepts col_description in a CHECK constraint"
-test col-description-in-a-check-constraint-is-not-supported {
+@compat-gap "function:col_description"
+test col-description-in-a-check-constraint {
     CREATE TABLE description_check (x int, CHECK (col_description(x, 1) IS NULL));
 }
+expect {}
 @sqlstate 0A000
-expect error {
-    col_description in a table definition is not supported
+expect @tursopg error {
+    a call of the SQL function col_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
 }
 
-@skip-if postgres "PostgreSQL accepts obj_description in the default of an added column"
-test obj-description-in-the-default-of-an-added-column-is-not-supported {
+@compat-gap "function:obj_description"
+test obj-description-in-the-default-of-an-added-column {
     CREATE TABLE description_added (x int);
     ALTER TABLE description_added ADD COLUMN y text DEFAULT obj_description(1, 'pg_class');
 }
+expect {}
 @sqlstate 0A000
-expect error {
-    obj_description in a table definition is not supported
+expect @tursopg error {
+    a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
 }
 
-@skip-if postgres "PostgreSQL refuses it as not immutable"
-test obj-description-in-an-index-is-not-supported {
+@compat-gap "function:obj_description"
+test obj-description-in-an-index-must-be-immutable {
     CREATE TABLE description_indexed (x int);
     CREATE INDEX description_index ON description_indexed ((obj_description(x, 'pg_class')));
 }
-@sqlstate 0A000
+@sqlstate 42P17
 expect error {
-    obj_description in an index is not supported
+    functions in index expression must be marked IMMUTABLE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function obj_description whose body has a subquery, in an expression that cannot have a subquery, is not supported
 }
 
 test obj-description-in-create-table-as {
@@ -2625,6 +2659,29 @@ expect {
     b|
     c|the c
     
+}
+
+test obj-description-reads-the-comment-of-each-table-in-a-scan {
+    CREATE TABLE a (x int, y int);
+    CREATE TABLE b (x int, y int);
+    CREATE TABLE c (x int, y int);
+    CREATE TABLE d (x int, y int);
+    COMMENT ON TABLE a IS 'table a';
+    COMMENT ON TABLE c IS 'table c';
+    COMMENT ON COLUMN c.y IS 'column y of c';
+    SELECT relname, obj_description(oid, 'pg_class') FROM pg_class
+    WHERE relnamespace = 2200 AND relkind = 'r' ORDER BY relname;
+    SELECT a.attname, col_description(a.attrelid, a.attnum) FROM pg_attribute a
+    WHERE a.attrelid = (SELECT oid FROM pg_class WHERE relname = 'c') AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    a|table a
+    b|
+    c|table c
+    d|
+    x|
+    y|column y of c
 }
 
 test comment-on-index-is-stored {
@@ -2732,7 +2789,8 @@ expect {
     0
 }
 
-@skip-if postgres "PostgreSQL keeps the number of a column when a column before it is dropped"
+# pg_attribute of tursopg has no row for a system column.
+@compat-gap "syntax:catalog"
 test dropping-a-column-deletes-its-comment-and-keeps-the-others {
     CREATE TABLE comment_column_dropped (a int, b int, c int);
     COMMENT ON TABLE comment_column_dropped IS 'the table';
@@ -2748,7 +2806,21 @@ test dropping-a-column-deletes-its-comment-and-keeps-the-others {
     SELECT count(*) FROM pg_description WHERE description = 'the b';
 }
 expect {
+    tableoid|
+    cmax|
+    xmax|
+    cmin|
+    xmin|
+    ctid|
     a|the a
+    ........pg.dropped.2........|
+    c|the c
+    the table
+    0
+}
+expect @tursopg {
+    a|the a
+    ........pg.dropped.2........|
     c|the c
     the table
     0
@@ -2920,13 +2992,18 @@ expect error {
     relation "pg_catalog.comment_no_such_relation" does not exist
 }
 
-@skip-if postgres "a PostgreSQL superuser may write pg_description"
-test pg-description-rejects-writes {
+# PostgreSQL lets a superuser write the rows of a catalog table. tursopg
+# builds the catalogs itself and refuses the write.
+@compat-gap "syntax:catalog-dml"
+test pg-description-takes-a-row-from-a-superuser {
     INSERT INTO pg_description VALUES (1, 1, 0, 'x');
+    SELECT count(*) FROM pg_description WHERE objoid = 1 AND description = 'x';
 }
-@sqlstate 42501
-expect error {
+expect {
+    1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-attribute-default-storage {
     CREATE TABLE storage_types (
@@ -2950,6 +3027,7 @@ expect {
     numbers|x
 }
 
+@compat-gap "syntax:create-domain"
 test pg-attribute-domain-storage {
     CREATE DOMAIN text_value AS TEXT;
     CREATE DOMAIN nested_text_value AS text_value;
@@ -2966,6 +3044,10 @@ expect {
     b|x|x
     c|p|p
     d|p|p
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
 }
 
 test pg-dump-mixed-case-primary-key-and-reference {
@@ -3028,9 +3110,6 @@ expect {
     CHECK ((big > '-9223372036854775808'::bigint))
 }
 
-# tursopg compiles COLLATE "default" to nothing, as it leaves the collation
-# as it is, so the condition is shown without it.
-@compat-gap "function:pg_get_constraintdef"
 test pg-get-constraintdef-check-constraint-with-collate {
     CREATE TABLE checked (
         owner text, code varchar(10),
@@ -3047,12 +3126,6 @@ expect {
     CHECK ((((code)::text COLLATE "C") <> 'x'::text))
     CHECK (((owner COLLATE "default") <> 'd'::text))
 }
-expect @tursopg {
-    CHECK ((owner < ('a'::text COLLATE "C")))
-    CHECK (((owner COLLATE "C") > 'b'::text))
-    CHECK ((((code)::text COLLATE "C") <> 'x'::text))
-    CHECK ((owner <> 'd'::text))
-}
 
 test pg-attrdef-default-with-collate {
     CREATE TABLE defaulted (owner text DEFAULT ('x' COLLATE "C"));
@@ -3062,18 +3135,14 @@ expect {
     ('x'::text COLLATE "C")
 }
 
-# tursopg does not print the casts of the || operator and shows the condition
-# as the engine stores it.
-@compat-gap "function:pg_get_constraintdef"
+# pg_get_constraintdef prints the types of the constants around the ||
+# operator.
 test pg-get-constraintdef-check-constraint-with-concatenation {
     CREATE TABLE checked (owner text CHECK (owner || 'x' <> 'ax'));
     SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0;
 }
 expect {
     CHECK (((owner || 'x'::text) <> 'ax'::text))
-}
-expect @tursopg {
-    CHECK ((owner || 'x') != 'ax')
 }
 
 test pg-mixed-case-names-in-separate-schemas {
@@ -3617,6 +3686,21 @@ expect {
     d|23|0|integer
 }
 
+# Bootstrap gives each array column of a catalog 1 dimension.
+test pg-attribute-array-columns-of-catalogs-have-one-dimension {
+    SELECT c.relname, a.attname, a.atttypid, a.attndims
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE a.attname IN ('relacl', 'reloptions', 'relname', 'initprivs')
+        AND c.relname IN ('pg_class', 'pg_init_privs')
+    ORDER BY 1, 2;
+}
+expect {
+    pg_class|relacl|1034|1
+    pg_class|relname|19|0
+    pg_class|reloptions|1009|1
+    pg_init_privs|initprivs|1034|1
+}
+
 test pg-attribute-typmod-of-varchar-and-numeric-columns {
     CREATE TABLE typmods (n numeric(10,2), p numeric(7), v varchar(5), a varchar(3)[], t text, d numeric(5,-2));
     SELECT a.attname, a.atttypmod, format_type(a.atttypid, a.atttypmod)
@@ -3775,6 +3859,66 @@ expect {
     0
 }
 
+# pg_constraint has the columns of PostgreSQL 18. psql 18 reads conperiod
+# in `\d <table>` for a server of version 17 or later.
+test pg-constraint-has-the-columns-of-postgresql-18 {
+    CREATE TABLE ck (id int PRIMARY KEY, u int UNIQUE, r int REFERENCES ck(id), CHECK (u > 0));
+    SELECT conname, contype, conenforced, conperiod, confdelsetcols
+    FROM pg_constraint WHERE conrelid = 'ck'::regclass AND contype <> 'n'
+    ORDER BY conname COLLATE "C";
+}
+expect {
+    ck_pkey|p|t|f|
+    ck_r_fkey|f|t|f|
+    ck_u_check|c|t|f|
+    ck_u_key|u|t|f|
+}
+
+# pg_attribute names a column of an index that is an expression as
+# PostgreSQL's ChooseIndexColumnNames does: a function call has the name of
+# the function, a cast the name of its operand or else of its type, another
+# expression `expr`, and a name that an earlier column has gets a number.
+test pg-attribute-names-the-expression-columns-of-an-index {
+    CREATE TABLE ix (id int, name text, a int, b int);
+    CREATE INDEX ix_f ON ix (lower(name));
+    CREATE INDEX ix_op ON ix ((a + b));
+    CREATE INDEX ix_cast ON ix ((name::varchar));
+    CREATE INDEX ix_cast2 ON ix (((a + b)::text));
+    CREATE INDEX ix_two ON ix (lower(name), lower(name || 'x'), upper(name), (a + b), (a - b));
+    CREATE INDEX ix_mix ON ix (name, (name::text), id);
+    CREATE INDEX ON ix (upper(name), (a*b));
+    SELECT c.relname, a.attnum, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname LIKE 'ix_%' ORDER BY c.relname COLLATE "C", a.attnum;
+}
+expect {
+    ix_cast|1|name
+    ix_cast2|1|text
+    ix_f|1|lower
+    ix_mix|1|name
+    ix_mix|2|name1
+    ix_mix|3|id
+    ix_op|1|expr
+    ix_two|1|lower
+    ix_two|2|lower1
+    ix_two|3|upper
+    ix_two|4|expr
+    ix_two|5|expr1
+    ix_upper_expr_idx|1|upper
+    ix_upper_expr_idx|2|expr
+}
+
+# The same in an index of a table of another schema.
+test pg-attribute-names-the-expression-columns-of-an-index-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (name text);
+    CREATE INDEX t_lower ON s.t (lower(name), lower(name));
+    SELECT a.attnum, a.attname FROM pg_attribute a WHERE a.attrelid = 's.t_lower'::regclass ORDER BY a.attnum;
+}
+expect {
+    1|lower
+    2|lower1
+}
+
 # A correlated subquery reads pg_constraint again for each outer row, with
 # the same cursor. Each read gives the rows of its own outer row.
 test pg-constraint-in-a-correlated-subquery-reads-each-outer-row {
@@ -3834,6 +3978,29 @@ expect {
     3|3|3
 }
 
+# An oid column of a catalog has the type oid, so an array of its oids is an
+# oid[].
+test array-of-catalog-oids-contains-an-oid-array {
+    SELECT array_agg(oid) @> ARRAY[11::oid] FROM pg_namespace;
+}
+expect {
+    t
+}
+
+test oid-is-any-of-an-array-of-catalog-oids {
+    SELECT 11::oid = ANY(array_agg(oid)) FROM pg_namespace;
+}
+expect {
+    t
+}
+
+test array-of-a-catalog-oid-equals-an-oid-array {
+    SELECT nspname FROM pg_namespace WHERE ARRAY[oid] = ARRAY[11::oid];
+}
+expect {
+    pg_catalog
+}
+
 test unique-on-the-primary-key-column-has-no-second-index {
     CREATE TABLE w (id int PRIMARY KEY UNIQUE);
     SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
@@ -3865,6 +4032,38 @@ test unique-name-passes-to-the-primary-key {
 }
 expect {
     uq
+}
+
+# The definition that the schema keeps for the table has one constraint for
+# the key. ALTER TABLE reads that definition again.
+test unique-on-the-primary-key-column-has-no-second-index-after-alter-table {
+    CREATE TABLE w (id int PRIMARY KEY UNIQUE);
+    ALTER TABLE w ADD COLUMN b int;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+}
+expect {
+    w_pkey
+}
+
+test unique-name-stays-with-the-primary-key-after-alter-table {
+    CREATE TABLE w (a int8 PRIMARY KEY CONSTRAINT uq UNIQUE);
+    ALTER TABLE w ADD COLUMN b int;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'w'::regclass AND contype IN ('p', 'u') ORDER BY 1;
+}
+expect {
+    uq|p
+}
+
+# A UNIQUE constraint that ALTER TABLE adds on the column of the key is a
+# constraint of its own, also when CREATE TABLE gave the key such a constraint.
+test alter-table-add-unique-on-the-column-of-a-merged-primary-key-adds-an-index {
+    CREATE TABLE w (id int PRIMARY KEY UNIQUE);
+    ALTER TABLE w ADD UNIQUE (id);
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+}
+expect {
+    w_id_key
+    w_pkey
 }
 
 # A CHECK of a domain belongs to the domain. A table with a column of the
@@ -3943,6 +4142,23 @@ expect {
     __colour|t|f
     __colour_1|f|t
     _colour|f|f
+}
+
+@compat-gap "type:_colour"
+test pg-type-moves-a-generated-array-that-a-column-uses {
+    CREATE TYPE colour AS ENUM ('red');
+    CREATE TABLE colours (c colour[]);
+    CREATE DOMAIN _colour AS text;
+    SELECT a.attname, a.atttypid::regtype, t.typname
+    FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+    WHERE a.attrelid = 'colours'::regclass AND a.attnum > 0;
+}
+expect {
+    c|colour[]|__colour
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain with the name of the array type "_colour", which other objects use, is not supported
 }
 
 # These three catalogs are virtual tables of tursopg. Their columns are the

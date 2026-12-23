@@ -1,0 +1,314 @@
+@database :memory:
+
+# SQLite has no arrays. `[]` after a type name is a bracket-quoted name that is
+# part of the type name, and the array functions do not exist.
+
+test cast-to-a-type-name-with-brackets-uses-its-affinity {
+    SELECT typeof(CAST('{1,2}' AS INTEGER[])), CAST('{1,2}' AS INTEGER[]), typeof(CAST(5 AS TEXT[]));
+}
+expect {
+    integer|0|text
+}
+
+test a-column-type-name-with-brackets-uses-its-affinity {
+    CREATE TABLE t(a TEXT[][], b INT []);
+    INSERT INTO t VALUES(1, '5');
+    SELECT typeof(a), typeof(b) FROM t;
+}
+expect {
+    text|integer
+}
+
+test pragma-table-info-shows-the-brackets-of-a-type-name {
+    CREATE TABLE t(a INTEGER[], b TEXT[][]);
+    SELECT name, type FROM pragma_table_info('t');
+}
+expect {
+    a|INTEGER[]
+    b|TEXT[][]
+}
+
+test any-number-of-brackets-is-part-of-a-type-name {
+    CREATE TABLE t(a INT[][][][][][][][][]);
+    INSERT INTO t VALUES (1);
+    SELECT a, typeof(a) FROM t;
+    SELECT type FROM pragma_table_info('t');
+}
+expect {
+    1|integer
+    INT[][][][][][][][][]
+}
+
+test a-name-in-brackets-is-part-of-a-type-name {
+    CREATE TABLE t(a INT [x y]);
+    SELECT type FROM pragma_table_info('t');
+}
+expect {
+    INT [x y]
+}
+
+test brackets-after-a-type-size-are-a-syntax-error {
+    CREATE TABLE t(a INT(5)[]);
+}
+expect error {
+    near "\[\]": syntax error
+}
+
+test drop-column-keeps-every-bracket-of-a-type-name {
+    CREATE TABLE t(a TEXT[][], b);
+    ALTER TABLE t DROP COLUMN b;
+    SELECT instr(sql, 'TEXT[][]') > 0 FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    1
+}
+
+test generated-column-casts-to-a-type-name-with-brackets {
+    CREATE TABLE t(a, b AS (CAST(a AS INTEGER[])));
+    INSERT INTO t VALUES('12');
+    SELECT b, typeof(b) FROM t;
+}
+expect {
+    12|integer
+}
+
+test index-on-a-cast-to-a-type-name-with-brackets {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(CAST(a AS INT[]));
+    INSERT INTO t VALUES('5');
+    SELECT a FROM t WHERE CAST(a AS INT[]) = 5;
+}
+expect {
+    5
+}
+
+test create-table-as-casts-to-a-type-name-with-brackets {
+    CREATE TABLE t AS SELECT CAST('7' AS INT[]) AS x;
+    SELECT x, typeof(x) FROM t;
+}
+expect {
+    7|integer
+}
+
+test strict-table-refuses-a-type-name-with-brackets {
+    CREATE TABLE t(a INTEGER[]) STRICT;
+}
+expect error {
+    unknown datatype for t.a: "INTEGER\[\]"
+}
+
+test add-column-to-strict-table-refuses-a-type-name-with-brackets {
+    CREATE TABLE t(x INT) STRICT;
+    ALTER TABLE t ADD COLUMN a INTEGER[];
+}
+expect error {
+    unknown datatype for t.a: "INTEGER\[\]"
+}
+
+test array-lower-is-not-a-function {
+    SELECT array_lower('{1}', 1);
+}
+expect error {
+    no such function: array_lower
+}
+
+test array-overlaps-is-not-a-function {
+    SELECT array_overlaps('{1}', '{1}');
+}
+expect error {
+    no such function: array_overlaps
+}
+
+test array-function-in-a-view-is-not-a-function {
+    CREATE VIEW v AS SELECT array_upper('{1,2}', 1);
+    SELECT * FROM v;
+}
+expect error {
+    no such function: array_upper
+}
+
+@skip-if sqlite "sqlite3 words an unknown function in a DEFAULT as 'unknown function: array_length()'"
+test array-function-in-a-default-is-not-a-function {
+    CREATE TABLE t(x, y DEFAULT (array_length('{1,2}', 1)));
+    INSERT INTO t(x) VALUES(1);
+}
+expect error {
+    no such function: array_length
+}
+
+test struct-pack-is-not-a-function {
+    SELECT struct_pack(1, 2);
+}
+expect error {
+    no such function: struct_pack
+}
+
+test record-is-not-a-function {
+    SELECT record('x', 1);
+}
+expect error {
+    no such function: record
+}
+
+@skip-if sqlite "sqlite3 words an unknown function in a DEFAULT as 'unknown function: struct_pack()'"
+test struct-pack-in-a-default-is-not-a-function {
+    CREATE TABLE t(a, b DEFAULT (struct_pack(1, 2)));
+    INSERT INTO t(a) VALUES(1);
+}
+expect error {
+    no such function: struct_pack
+}
+
+@skip-if sqlite "sqlite3 words an unknown function in a DEFAULT as 'unknown function: record()'"
+test record-in-a-default-is-not-a-function {
+    CREATE TABLE t(a, c DEFAULT (record('x', 1)));
+    INSERT INTO t(a) VALUES(1);
+}
+expect error {
+    no such function: record
+}
+
+test array-function-in-a-check-is-not-a-function {
+    CREATE TABLE t(a CHECK (array_length(a) > 0));
+}
+expect error {
+    no such function: array_length
+}
+
+test array-function-in-an-index-is-not-a-function {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(array_length(a));
+}
+expect error {
+    no such function: array_length
+}
+
+test array-function-in-a-trigger-is-not-a-function {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT array_length(new.a); END;
+    INSERT INTO t VALUES(1);
+}
+expect error {
+    no such function: array_length
+}
+
+# sqlite3 reads `[...]` after a value as a bracket-quoted alias, and has no
+# array operators.
+
+test array-is-a-column-name {
+    SELECT ARRAY[1,2];
+}
+expect error {
+    no such column: ARRAY
+}
+
+test brackets-after-a-column-are-an-alias {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(5);
+    SELECT a[1] FROM t;
+}
+expect {
+    5
+}
+
+test brackets-after-a-function-call-are-an-alias {
+    SELECT json_array(1)[0];
+}
+expect {
+    [1]
+}
+
+test brackets-in-a-where-clause-are-a-syntax-error {
+    SELECT 1 FROM (SELECT 1 AS x) WHERE x[1] = 1;
+}
+expect error {
+    syntax error
+}
+
+test brackets-after-a-set-column-are-a-syntax-error {
+    CREATE TABLE t(a);
+    UPDATE t SET a[1] = 2;
+}
+expect error {
+    syntax error
+}
+
+test two-ampersands-are-a-syntax-error {
+    SELECT 1 && 2;
+}
+expect error {
+    near "&": syntax error
+}
+
+test at-sign-before-greater-than-is-not-a-token {
+    SELECT 1 @> 2;
+}
+expect error {
+    unrecognized token: "@"
+}
+
+test colon-before-a-digit-is-a-parameter {
+    SELECT :2 IS NULL;
+}
+expect {
+    1
+}
+
+# A column whose type name has brackets holds plain SQLite values. They sort,
+# compare and print as in any other column.
+
+setup bracket-column {
+    CREATE TABLE t(a INTEGER[]);
+    INSERT INTO t VALUES('{10}'), ('{9}'), ('{1,2}'), (5), (x'4142');
+}
+
+@setup bracket-column
+test a-column-with-brackets-in-its-type-sorts-as-sqlite {
+    SELECT quote(a) FROM t ORDER BY a;
+}
+expect {
+    5
+    '{1,2}'
+    '{10}'
+    '{9}'
+    X'4142'
+}
+
+@setup bracket-column
+test a-column-with-brackets-in-its-type-compares-as-sqlite {
+    SELECT quote(a) FROM t WHERE a > '{2}' ORDER BY a;
+}
+expect {
+    '{9}'
+    X'4142'
+}
+
+@setup bracket-column
+test a-column-with-brackets-in-its-type-takes-a-collate {
+    SELECT a COLLATE nocase FROM t WHERE typeof(a) = 'text' ORDER BY 1;
+}
+expect {
+    {1,2}
+    {10}
+    {9}
+}
+
+@setup bracket-column
+test a-blob-in-a-column-with-brackets-in-its-type-is-a-blob {
+    SELECT a FROM t WHERE typeof(a) = 'blob';
+}
+expect {
+    AB
+}
+
+@setup bracket-column
+test a-union-of-a-column-with-brackets-in-its-type-sorts-as-sqlite {
+    SELECT a FROM t UNION SELECT '{9}' ORDER BY 1;
+}
+expect {
+    5
+    {1,2}
+    {10}
+    {9}
+    AB
+}

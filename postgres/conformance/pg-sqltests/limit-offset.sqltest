@@ -130,17 +130,12 @@ expect @tursopg error {
 
 # PostgreSQL converts the argument to bigint before it looks for columns.
 @setup rows
-@compat-gap "syntax:limit"
 test limit-text-column-is-a-type-error {
     SELECT a FROM t LIMIT b;
 }
 @sqlstate 42804
 expect error {
     argument of LIMIT must be type bigint, not type text
-}
-@sqlstate 42P10
-expect @tursopg error {
-    argument of LIMIT must not contain variables
 }
 
 @setup rows
@@ -218,4 +213,66 @@ expect error {
 @sqlstate 0A000
 expect @tursopg error {
     a column of an enclosing query in LIMIT is not supported
+}
+
+# A subquery gives the count of a LIMIT and of an OFFSET.
+test limit-and-offset-subqueries-give-the-counts {
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 2);
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 2::bigint);
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT 1) OFFSET (SELECT 1);
+}
+expect {
+    1
+    2
+    1
+    2
+    2
+}
+
+test limit-null-subquery-is-no-limit {
+    SELECT x FROM (VALUES (1), (2), (3)) AS v(x) ORDER BY x LIMIT (SELECT NULL::bigint);
+}
+expect {
+    1
+    2
+    3
+}
+
+test set-operation-limit-and-offset-subqueries-give-the-counts {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT (SELECT 2);
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY 1 LIMIT NULL OFFSET (SELECT 2);
+}
+expect {
+    1
+    2
+    3
+}
+
+# The LIMIT of a scalar subquery has the rules of each LIMIT: a subquery gives
+# the count, NULL is no limit, and a negative count is an error.
+test scalar-subquery-limit-subquery-gives-the-count {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT (SELECT 1));
+    SELECT 5 = (SELECT x FROM (VALUES (5), (6)) AS v(x) ORDER BY x LIMIT (SELECT 1));
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT 1 OFFSET 1);
+}
+expect {
+    1
+    t
+    2
+}
+
+test scalar-subquery-limit-null-reads-every-row {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT NULL);
+}
+@sqlstate 21000
+expect error {
+    more than one row returned by a subquery used as an expression
+}
+
+test scalar-subquery-limit-negative-is-an-error {
+    SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT -1);
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
 }

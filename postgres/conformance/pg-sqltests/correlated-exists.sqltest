@@ -1,0 +1,138 @@
+# A correlated EXISTS or NOT EXISTS gives PostgreSQL's rows when the planner runs it as a
+# join. ea and eb have a NULL in each column. 1.0 and 1.00 are equal numerics, 'b ' and 'b'
+# are different texts, and char(3) ignores trailing spaces.
+
+@database :memory:
+
+setup two-tables {
+    CREATE TABLE ea (id int, i4 int4, n numeric, t text, c char(3));
+    CREATE TABLE eb (id int, i4 int4, i8 int8, n numeric, t text, c char(3));
+    INSERT INTO ea VALUES (1, 1, 1.0, 'a', 'a'), (2, 2, 2.50, 'b ', 'b  '), (3, NULL, NULL, NULL, NULL), (4, 4, 4, 'D', 'd');
+    INSERT INTO eb VALUES (10, 1, 1, 1.00, 'a', 'a  '), (20, 2, 2, 2.5, 'b', 'b'), (30, NULL, NULL, NULL, NULL, NULL), (40, 5, 5, 5, 'd', 'D');
+}
+
+@setup two-tables
+test exists-int4-int4 {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.i4 = ea.i4) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup two-tables
+test exists-int8-int4 {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.i8 = ea.i4) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup two-tables
+test exists-int4-int8 {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE ea.i4 = eb.i8) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup two-tables
+test exists-numeric {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.n = ea.n) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup two-tables
+test exists-text {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.t = ea.t) ORDER BY id;
+}
+expect {
+    1
+}
+
+@setup two-tables
+test exists-char {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.c = ea.c) ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup two-tables
+test not-exists-int4-int4 {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.i4 = ea.i4) ORDER BY id;
+}
+expect {
+    3
+    4
+}
+
+@setup two-tables
+test not-exists-int8-int4 {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.i8 = ea.i4) ORDER BY id;
+}
+expect {
+    3
+    4
+}
+
+@setup two-tables
+test not-exists-numeric {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.n = ea.n) ORDER BY id;
+}
+expect {
+    3
+    4
+}
+
+@setup two-tables
+test not-exists-text {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.t = ea.t) ORDER BY id;
+}
+expect {
+    2
+    3
+    4
+}
+
+@setup two-tables
+test not-exists-char {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.c = ea.c) ORDER BY id;
+}
+expect {
+    3
+    4
+}
+
+@setup two-tables
+test exists-two-columns {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.i4 = ea.i4 AND eb.t = ea.t) ORDER BY id;
+}
+expect {
+    1
+}
+
+@setup two-tables
+test not-exists-with-an-inner-condition {
+    SELECT id FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE eb.i4 = ea.i4 AND eb.id > 15) ORDER BY id;
+}
+expect {
+    1
+    3
+    4
+}
+
+@setup two-tables
+test exists-less-than {
+    SELECT id FROM ea WHERE EXISTS (SELECT 1 FROM eb WHERE eb.i4 < ea.i4) ORDER BY id;
+}
+expect {
+    2
+    4
+}

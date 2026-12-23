@@ -795,9 +795,10 @@ fn test_sequence_passes_integrity_check(db: TempDatabase) {
     let db2 = TempDatabase::builder()
         .with_db_name(path.to_str().unwrap())
         .build();
-    let conn2 = db2.connect_limbo();
+    let conn2 = db2.connect_postgres();
     let rows = conn2
-        .prepare("PRAGMA integrity_check")
+        .inner()
+        .prepare_sqlite("PRAGMA integrity_check")
         .unwrap()
         .run_collect_rows()
         .unwrap();
@@ -1056,4 +1057,69 @@ fn a_serial_column_of_a_schema_whose_name_has_a_quote_keeps_its_sequence_across_
     let pg = db.connect_postgres();
     pg_execute(&pg, "INSERT INTO \"o'k\".t (b) VALUES (2)");
     assert_eq!(pg_query_int(&pg, "SELECT max(id) FROM \"o'k\".t"), 2);
+}
+
+/// The rows of pg_dump's query of the state of each sequence.
+fn sequence_data(pg: &PgConnection) -> Vec<Vec<Option<String>>> {
+    crate::common::query_output_texts(
+        pg,
+        "SELECT seqrelid::regclass, last_value, is_called \
+         FROM pg_sequence, pg_get_sequence_data(seqrelid) ORDER BY seqrelid",
+    )
+}
+
+/// `pg_get_sequence_data` reads the sequence state with an engine statement inside the
+/// calling statement. The state is in the file, so the read can wait for IO.
+#[turso_macros::test(mvcc)]
+fn pg_get_sequence_data_reads_the_stored_state_of_each_sequence(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg_execute(&pg, "CREATE SEQUENCE a START 7");
+    pg_execute(&pg, "CREATE SEQUENCE b");
+    assert_eq!(pg_query_int(&pg, "SELECT nextval('b')"), 1);
+    assert_eq!(pg_query_int(&pg, "SELECT nextval('b')"), 2);
+    let row = |name: &str, last_value: &str, is_called: &str| {
+        [name, last_value, is_called]
+            .map(|text| Some(text.to_string()))
+            .to_vec()
+    };
+    let expected = vec![row("a", "7", "f"), row("b", "2", "t")];
+    assert_eq!(sequence_data(&pg), expected);
+
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(sequence_data(&pg), expected);
+}
+
+/// Dropping the statement mid-scan drops core's statement too, so the connection
+/// still works.
+#[turso_macros::test(mvcc)]
+fn a_dropped_scan_of_pg_get_sequence_data_leaves_the_connection_usable(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg_execute(&pg, "CREATE SEQUENCE a");
+    pg_execute(&pg, "CREATE SEQUENCE b");
+    pg_execute(&pg, "CREATE TABLE t (x int)");
+    for steps in 1..=3 {
+        let mut rows = pg
+            .query(
+                "SELECT last_value FROM pg_sequence, pg_get_sequence_data(seqrelid) \
+                 ORDER BY seqrelid",
+            )
+            .unwrap()
+            .unwrap();
+        for _ in 0..steps {
+            if matches!(rows.step().unwrap(), StepResult::Done) {
+                break;
+            }
+        }
+        drop(rows);
+        pg_execute(&pg, "INSERT INTO t VALUES (1)");
+        assert_eq!(pg_query_int(&pg, "SELECT nextval('a')"), steps);
+    }
+
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(pg_query_int(&pg, "SELECT count(*) FROM t"), 3);
+    assert_eq!(pg_query_int(&pg, "SELECT nextval('a')"), 4);
 }

@@ -111,7 +111,7 @@ impl TyperState {
     }
 
     /// Returns the `=` operator that `oper` finds for `ltype` and `rtype`, or None.
-    pub(super) fn equality_operator(&self, ltype: Oid, rtype: Oid) -> Result<Option<Oid>> {
+    pub(crate) fn equality_operator(&self, ltype: Oid, rtype: Oid) -> Result<Option<Oid>> {
         let name = QualifiedName {
             schema: None,
             name: "=",

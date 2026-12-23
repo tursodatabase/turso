@@ -32,7 +32,7 @@ use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::varlena::{
     palloc, pg_mbcharcliplen, pg_mbcliplen, text_length, varstr_cmp, varstr_eq, NAMEDATALEN,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     bpcharin,
@@ -71,8 +71,6 @@ pub(super) const PORTS: &[Port] = ports![
     bpchar_pattern_gt,
     btbpchar_pattern_cmp,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// PostgreSQL's `VARHDRSZ`: a type modifier of `bpchar` and `varchar` is
 /// the length plus this number.

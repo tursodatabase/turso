@@ -13,7 +13,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
+        plan::{NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -139,37 +139,10 @@ enum DmlColumnRegisters {
     },
 }
 
-/// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user wrote or the value ENCODE produced.
-#[derive(Clone, Debug)]
-pub enum DmlRowForm {
-    /// Every column holds the user's value, as before ENCODE in INSERT.
-    UserFacing,
-    /// Every column holds the stored value, as after ENCODE or when read from
-    /// the table.
-    Stored,
-    /// UPDATE before ENCODE: the SET columns hold the user's values and the
-    /// other columns hold the stored values read from the table.
-    StoredExceptUpdated(ColumnMask),
-}
-
-impl DmlRowForm {
-    /// Whether column `col_idx` holds the value ENCODE stored rather than the
-    /// user's value.
-    fn holds_stored_value(&self, col_idx: usize) -> bool {
-        match self {
-            DmlRowForm::UserFacing => false,
-            DmlRowForm::Stored => true,
-            DmlRowForm::StoredExceptUpdated(updated) => !updated.get(col_idx),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct DmlColumnContext {
     registers: DmlColumnRegisters,
     rowid_alias_col: Option<usize>,
-    form: DmlRowForm,
 }
 
 impl DmlColumnContext {
@@ -178,7 +151,6 @@ impl DmlColumnContext {
         base_reg: usize,
         rowid_reg: usize,
         layout: ColumnLayout,
-        form: DmlRowForm,
     ) -> Self {
         let rowid_alias_col = columns.iter().position(|c| c.is_rowid_alias());
 
@@ -189,14 +161,12 @@ impl DmlColumnContext {
                 layout,
             },
             rowid_alias_col,
-            form,
         }
     }
 
     pub(crate) fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
         rowid_reg: Option<usize>,
-        form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
         let mut column_regs = smallvec::SmallVec::new();
@@ -212,24 +182,7 @@ impl DmlColumnContext {
                 rowid_reg,
             },
             rowid_alias_col,
-            form,
         }
-    }
-
-    /// The same registers after a step such as ENCODE changed their form.
-    pub(crate) fn with_form(&self, form: DmlRowForm) -> Self {
-        Self {
-            form,
-            ..self.clone()
-        }
-    }
-
-    /// Whether the register of column `col_idx` holds the value ENCODE
-    /// stored rather than the user's value. A virtual generated column
-    /// follows the row's form like any other column: in a row of stored
-    /// values, its expression's value is ENCODEd too.
-    pub(crate) fn holds_stored_value(&self, col_idx: usize) -> bool {
-        self.rowid_alias_col != Some(col_idx) && self.form.holds_stored_value(col_idx)
     }
 
     pub(crate) fn to_column_reg(&self, col_idx: usize) -> usize {
@@ -337,14 +290,8 @@ pub struct ProgramBuilder {
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
-    /// None when no types were worked out for the statement.
+    /// None when the statement has no typer.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
-    /// The result columns of each SELECT of a compound query, which give the type of each column
-    /// together. Empty for a query that is not compound.
-    pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
-    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
-    /// column is an array.
-    pub(crate) result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     /// Bytecode instructions emitted so far.
     pub(crate) insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
@@ -376,7 +323,7 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
+    /// True once any `Insn::Function` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
     /// True once code that may raise an ABORT was emitted. See
@@ -400,18 +347,11 @@ pub struct ProgramBuilder {
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
     pub(crate) next_cte_id: usize,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
-    /// Write-context for union-typed columns: tells `union_value('tag', val)`
-    /// which union TypeDef to resolve the tag against.
-    ///
-    /// Unlike read-path functions (`union_tag(col)`, `union_extract(col, 'tag')`)
-    /// which resolve the union type from the column expression they operate on,
-    /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
-    /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
-    ///
-    /// Only [Self::with_target_union_type] changes it.
-    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -433,16 +373,12 @@ pub struct ProgramBuilder {
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
-/// The maps of a builder that only some programs fill: the hash joins, the
-/// expressions of custom types and the attached databases use them. Each
+/// The maps of a builder that only some programs fill: the hash joins and
+/// the attached databases use them. Each
 /// prepare makes a builder, and most programs fill none of these maps, so a
 /// builder makes them at the first insert.
 #[derive(Default)]
 struct BuilderMaps {
-    /// Maps identifier names to registers for custom type encode expressions.
-    /// When set, `Expr::Id("value")` resolves to the register holding the input value,
-    /// and type parameter names resolve to registers holding their concrete values.
-    id_register_overrides: HashMap<String, usize>,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
@@ -465,9 +401,7 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
-    const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
-    const READS_STORED_VALUES: u16 = 1 << 9;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
@@ -596,18 +530,6 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, an array result stays a record blob instead of becoming
-    /// display text. Engine-internal statements (e.g. VACUUM's table copy)
-    /// write these values back to storage as they are.
-    pub(crate) const fn reads_stored_values(self) -> bool {
-        self.get(Self::READS_STORED_VALUES)
-    }
-    #[inline]
-    pub(crate) const fn set_reads_stored_values(&mut self, v: bool) {
-        self.set(Self::READS_STORED_VALUES, v)
-    }
-
-    #[inline]
     /// When set, the errors of the statement's constraints do not show the
     /// values of the row that broke them. Set for a statement that writes a
     /// table for a role that may not read it.
@@ -633,28 +555,15 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, the values INSERT and UPDATE write to custom-type columns
-    /// are already stored values, so they are written without ENCODE. Set
-    /// for statements that copy rows, such as VACUUM's table copy and an
-    /// ON UPDATE CASCADE action.
+    /// When set, the values that INSERT and UPDATE write are values that a
+    /// table already stored. Set for statements that copy rows, such as
+    /// VACUUM's table copy and an ON UPDATE CASCADE action.
     pub(crate) const fn writes_stored_values(self) -> bool {
         self.get(Self::WRITES_STORED_VALUES)
     }
     #[inline]
     pub(crate) const fn set_writes_stored_values(&mut self, v: bool) {
         self.set(Self::WRITES_STORED_VALUES, v)
-    }
-
-    #[inline]
-    /// When true, the next `emit_column` call will not bake the default value
-    /// into the Column instruction. Used for custom type columns where the default
-    /// needs to be encoded before use.
-    const fn suppress_column_default(self) -> bool {
-        self.get(Self::SUPPRESS_COLUMN_DEFAULT)
-    }
-    #[inline]
-    pub(crate) const fn set_suppress_column_default(&mut self, v: bool) {
-        self.set(Self::SUPPRESS_COLUMN_DEFAULT, v)
     }
 
     /// Whether expression translation must ignore selected expression indexes.
@@ -977,8 +886,6 @@ impl ProgramBuilder {
             parameters: Parameters::new(),
             result_columns: Vec::new(),
             result_column_types: None,
-            result_array_decode: Vec::new(),
-            result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
             nested_level: 0,
             // These labels will be filled when `prologue()` is called
@@ -999,11 +906,11 @@ impl ProgramBuilder {
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
             next_cte_id: 0,
+            statement_times_at_compile: None,
             materialized_ctes: HashMap::default(),
             subquery_result_regs: HashMap::default(),
             maps: None,
             next_subquery_eqp_id: 1,
-            target_union_type: None,
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
@@ -1045,32 +952,6 @@ impl ProgramBuilder {
     /// Register a materialized CTE so that subsequent references can share it via OpenDup.
     pub(crate) fn register_materialized_cte(&mut self, cte_id: usize, info: MaterializedCteInfo) {
         self.materialized_ctes.insert(cte_id, info);
-    }
-
-    /// The union type that `union_value()` resolves its tags against.
-    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
-        self.target_union_type.as_ref()
-    }
-
-    /// Runs `f` while `union_value()` resolves its tags against the type named
-    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
-    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
-    /// again, because a nested `union_value()` is in an expression that can
-    /// still use the outer type.
-    pub(crate) fn with_target_union_type<T>(
-        &mut self,
-        schema: &Schema,
-        type_name: &str,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let union_type = schema
-            .get_type_def_unchecked(type_name)
-            .filter(|td| td.is_union())
-            .cloned();
-        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
-        let result = f(self);
-        self.target_union_type = earlier;
-        result
     }
 
     /// Set the trigger conflict override. When set, all triggers fired from this program
@@ -1149,30 +1030,6 @@ impl ProgramBuilder {
     /// Returns None if the subquery hasn't been emitted yet.
     pub(crate) fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
-    }
-
-    /// The register that `name` resolves to in a custom type expression, if
-    /// [Self::set_id_register_override] set one.
-    pub(crate) fn id_register_override(&self, name: &str) -> Option<usize> {
-        self.maps
-            .as_deref()?
-            .id_register_overrides
-            .get(name)
-            .copied()
-    }
-
-    /// Makes `name` resolve to `reg` in the custom type expressions that the
-    /// builder translates until [Self::clear_id_register_overrides]. For
-    /// example, `value` resolves to the register of the input value.
-    pub(crate) fn set_id_register_override(&mut self, name: String, reg: usize) {
-        self.maps_mut().id_register_overrides.insert(name, reg);
-    }
-
-    /// Ends the overrides that [Self::set_id_register_override] set.
-    pub(crate) fn clear_id_register_overrides(&mut self) {
-        if let Some(maps) = self.maps.as_deref_mut() {
-            maps.id_register_overrides.clear();
-        }
     }
 
     /// The rare maps, made if the builder has none, for an insert.
@@ -1351,12 +1208,6 @@ impl ProgramBuilder {
         let result = compile(self);
         self.expr_depth -= 1;
         result
-    }
-
-    /// How many expressions hold the expression that is compiled now, in
-    /// the expression that it is a part of. The top of an expression has 0.
-    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
-        self.expr_depth.saturating_sub(1)
     }
 
     /// Check if there is a constant span that is currently open.
@@ -1615,7 +1466,6 @@ impl ProgramBuilder {
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         });
@@ -1629,9 +1479,8 @@ impl ProgramBuilder {
             .set_readonly(self.flags.readonly() & insn.is_readonly());
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
-        // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
+        // Any function can raise at runtime; see Self::may_abort.
+        if matches!(insn, Insn::Function { .. }) {
             self.emitted_function_call = true;
         }
         match &insn {
@@ -2243,9 +2092,6 @@ impl ProgramBuilder {
                 Insn::IfNullRow { target_pc, .. } => {
                     resolve(target_pc, "IfNullRow")?;
                 }
-                Insn::ColumnHasField { target_pc, .. } => {
-                    resolve(target_pc, "ColumnHasField")?;
-                }
                 Insn::IfPos { target_pc, .. } => {
                     resolve(target_pc, "IfPos")?;
                 }
@@ -2783,9 +2629,6 @@ impl ProgramBuilder {
                 .get(column)
                 .expect("column index out of bounds");
             if column_def.is_rowid_alias() {
-                // Consume the suppress_column_default flag so it doesn't
-                // leak to the next column (emit_column normally consumes it).
-                self.flags.set_suppress_column_default(false);
                 self.emit_insn(Insn::RowId {
                     cursor_id,
                     dest: out,
@@ -2796,29 +2639,6 @@ impl ProgramBuilder {
         } else {
             self.emit_column(cursor_id, column, out);
         }
-    }
-
-    /// Emit a ColumnHasField instruction that jumps to `target_pc` if the
-    /// cursor's record has a field at the given logical column index.
-    /// Also jumps on a NULL row (the unmatched side of a LEFT JOIN), so the
-    /// column stays NULL. Falls through if the record is short (ALTER TABLE
-    /// ADD COLUMN).
-    pub(crate) fn emit_column_has_field(
-        &mut self,
-        cursor_id: CursorID,
-        column: usize,
-        target_pc: BranchOffset,
-    ) {
-        let (_, cursor_type) = self.cursor_ref.get(cursor_id).expect("cursor_id is valid");
-        let physical_column = match cursor_type {
-            CursorType::BTreeTable(btree) => btree.logical_to_physical_column(column),
-            _ => column,
-        };
-        self.emit_insn(Insn::ColumnHasField {
-            cursor_id,
-            column: physical_column,
-            target_pc,
-        });
     }
 
     /// Emit an Affinity instruction for a single register with the given column affinity.
@@ -2905,13 +2725,6 @@ impl ProgramBuilder {
             }
 
             Some(value)
-        };
-
-        let default = if self.flags.suppress_column_default() {
-            self.flags.set_suppress_column_default(false);
-            None
-        } else {
-            default
         };
 
         self.emit_insn(Insn::Column {
@@ -3017,7 +2830,6 @@ impl ProgramBuilder {
             },
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
-            result_array_decode: self.result_array_decode,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
                 .trim_start()
@@ -3038,6 +2850,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            statement_times_at_compile: self.statement_times_at_compile,
         };
         Ok(prepared)
     }
