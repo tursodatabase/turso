@@ -78,8 +78,8 @@ pub enum PgDomainElement {
         condition: String,
         no_inherit: bool,
     },
-    /// `DEFAULT expression`.
-    Default,
+    /// `DEFAULT expression`. `expression` is pg_query's text, read by [`domain_default`].
+    Default { expression: String },
     /// An element that PostgreSQL refuses, with the SQLSTATE and message of its error.
     Refused {
         sqlstate: &'static str,
@@ -227,7 +227,15 @@ fn domain_element(
                 no_inherit: constraint.is_no_inherit,
             })
         }
-        Ok(ConstrType::ConstrDefault) => Ok(PgDomainElement::Default),
+        Ok(ConstrType::ConstrDefault) => {
+            let expression = constraint
+                .raw_expr
+                .as_deref()
+                .ok_or_else(|| ParseError::internal_error("DEFAULT without an expression"))?;
+            Ok(PgDomainElement::Default {
+                expression: crate::policy_condition::deparse_expr(expression)?,
+            })
+        }
         Ok(ConstrType::ConstrUnique) => refused(
             ERRCODE_SYNTAX_ERROR,
             "unique constraints not possible for domains",
@@ -510,7 +518,9 @@ mod tests {
                     condition: "value <> 'x'".into(),
                     no_inherit: false
                 },
-                PgDomainElement::Default,
+                PgDomainElement::Default {
+                    expression: "'a'".into()
+                },
                 PgDomainElement::Refused {
                     sqlstate: turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
                     message: "unique constraints not possible for domains",

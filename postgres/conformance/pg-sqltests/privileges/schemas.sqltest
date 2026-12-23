@@ -1163,6 +1163,20 @@ expect {
 }
 
 @setup usage_objects
+test a-domain-default-needs-no-usage {
+    CREATE DOMAIN public.su_domain AS int DEFAULT su.answer();
+    CREATE TABLE public.su_domain_default (c public.su_domain, y int);
+    GRANT INSERT, SELECT ON public.su_domain_default TO PUBLIC;
+    CREATE ROLE su_domain_default_writer;
+    SET ROLE su_domain_default_writer;
+    INSERT INTO public.su_domain_default (y) VALUES (1);
+    SELECT c, y FROM public.su_domain_default;
+}
+expect {
+    42|1
+}
+
+@setup usage_objects
 test a-default-with-currval-of-a-computed-name-needs-usage {
     SELECT nextval('su.s');
     CREATE TABLE public.su_currval_computed (c bigint DEFAULT currval('su.' || 's'), y int);

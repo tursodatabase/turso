@@ -389,7 +389,7 @@ impl DialectTyper for PgTyper {
     }
 
     fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>> {
-        crate::user_types::type_default(ty.0)
+        crate::user_types::type_default(self.catalog.user_types(), ty.0)
     }
 }
 

@@ -990,7 +990,6 @@ expect error {
     "t" is not a view
 }
 
-@compat-gap "syntax:create-domain"
 test table-domain-not-null-default-fills-omitted-column {
     CREATE DOMAIN nn_default AS int NOT NULL DEFAULT 3;
     CREATE TABLE t (a nn_default, b int);
@@ -999,10 +998,6 @@ test table-domain-not-null-default-fills-omitted-column {
 }
 expect {
     3|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test table-domain-not-null-default-rejects-explicit-null {
