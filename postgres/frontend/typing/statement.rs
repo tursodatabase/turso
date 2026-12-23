@@ -677,6 +677,7 @@ impl crate::typing::typer::ParseState<'_> {
                 | Typed::MinMax { .. }
                 | Typed::BooleanTest { .. }
                 | Typed::RowNullTest { .. }
+                | Typed::RowCompare { .. }
                 | Typed::Aggregate { .. }
                 | Typed::ArraySubLink { .. }
                 // The binder inlines such a call before this runs.

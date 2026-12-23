@@ -651,6 +651,79 @@ pub(super) fn translate_typed_node(
                 program.preassign_label_to_next_insn(next);
             }
         }
+        ast::Typed::RowCompare {
+            strategy,
+            compares,
+            input_collations,
+            left,
+            right,
+            ..
+        } => {
+            // As in PostgreSQL (ExecEvalRowCompare), the first pair whose comparison is not zero
+            // sets the result, and a NULL comparison makes the result NULL.
+            // Example: `(1, NULL) < (1, 0)` is NULL.
+            let order_reg = program.alloc_register();
+            let decided = program.allocate_label();
+            let is_null = program.allocate_label();
+            let done = program.allocate_label();
+            let pairs = left.iter().zip(right);
+            for (index, (left, right)) in pairs.enumerate() {
+                let operands = [left, right];
+                let start_reg = translate_arguments(
+                    program,
+                    referenced_tables,
+                    operands.into_iter(),
+                    resolver,
+                )?;
+                let call = function_call(
+                    compares[index],
+                    argument_types(operands.into_iter(), referenced_tables, resolver)?,
+                    result_of(compares[index], resolver),
+                    input_collations[index],
+                    resolver,
+                )?;
+                emit_call(program, call, start_reg, order_reg);
+                program.emit_insn(Insn::IsNull {
+                    reg: order_reg,
+                    target_pc: is_null,
+                });
+                program.emit_insn(Insn::If {
+                    reg: order_reg,
+                    target_pc: decided,
+                    jump_if_null: false,
+                });
+            }
+            // The last order decides, or all pairs are equal and the order is zero.
+            // `when_jump` is the result if the IfPos or IfNeg below jumps, else `!when_jump`.
+            program.preassign_label_to_next_insn(decided);
+            let (when_jump, on_positive) = match strategy {
+                crate::dialect::Strategy::Less => (true, false),
+                crate::dialect::Strategy::LessEqual => (false, true),
+                crate::dialect::Strategy::GreaterEqual => (false, false),
+                crate::dialect::Strategy::Greater => (true, true),
+                crate::dialect::Strategy::Equal => {
+                    unreachable!("a row comparison with = is a comparison of each pair")
+                }
+            };
+            program.emit_int(i64::from(when_jump), target_register);
+            program.emit_insn(if on_positive {
+                Insn::IfPos {
+                    reg: order_reg,
+                    target_pc: done,
+                    decrement_by: 0,
+                }
+            } else {
+                Insn::IfNeg {
+                    reg: order_reg,
+                    target_pc: done,
+                }
+            });
+            program.emit_int(i64::from(!when_jump), target_register);
+            program.emit_insn(Insn::Goto { target_pc: done });
+            program.preassign_label_to_next_insn(is_null);
+            program.emit_null(target_register, None);
+            program.preassign_label_to_next_insn(done);
+        }
         ast::Typed::BooleanTest { arg, test } => {
             let reg = program.alloc_register();
             translate_expr(program, referenced_tables, arg, reg, resolver)?;

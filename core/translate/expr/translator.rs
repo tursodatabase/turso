@@ -79,7 +79,7 @@ pub fn resolve_expr(
             expr,
             &resolver.catalog,
             |_| true,
-            |typed| typed.function().is_some(),
+            |typed| !typed.functions().is_empty(),
         )?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {

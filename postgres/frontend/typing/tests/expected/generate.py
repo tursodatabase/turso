@@ -156,6 +156,8 @@ SQL_VALUE = [
     "LocalTime", "LocalTime", "LocalTimestamp", "LocalTimestamp", "CurrentRole",
     "CurrentUser", "User", "SessionUser", "CurrentCatalog", "CurrentSchema",
 ]
+# CompareType of PostgreSQL: the meanings that a row comparison can have.
+ROW_COMPARE = {1: "Less", 2: "LessEqual", 4: "GreaterEqual", 5: "Greater"}
 BOOL_TEST = ["IsTrue", "IsNotTrue", "IsFalse", "IsNotFalse", "IsUnknown", "IsNotUnknown"]
 
 
@@ -287,6 +289,15 @@ class Renderer:
             )
         if tag == "ROWEXPR":
             return f"(row {node['row_typeid']} {node['row_format']}{self.render_list(node['args'] or [])})"
+        if tag == "ROWCOMPAREEXPR":
+            # Prints the operator and collation of each pair. The typed node holds comparison
+            # functions where PostgreSQL's tree lists btree families, so the test skips those.
+            strategy = ROW_COMPARE[int(node["cmptype"])]
+            return (
+                f"(rowcompare {strategy} (ops {' '.join(node['opnos'][1:])}) "
+                f"(colls {' '.join(node['inputcollids'][1:])}) (left{self.render_list(node['largs'])}) "
+                f"(right{self.render_list(node['rargs'])}))"
+            )
         if tag == "COALESCEEXPR":
             return f"(coalesce {node['coalescetype']} {node['coalescecollid']}{self.render_list(node['args'])})"
         if tag == "MINMAXEXPR":

@@ -917,6 +917,25 @@ fn render_typed(node: &Typed) -> String {
             if *is_null { "isnull" } else { "notnull" },
             render(arg)
         ),
+        // Prints the operator and collation of each pair. PostgreSQL's tree also lists btree
+        // families, and the typed node holds their comparison functions in that place.
+        Typed::RowCompare {
+            strategy,
+            operators,
+            input_collations,
+            left,
+            right,
+            compares: _,
+        } => {
+            let ids = |ids: Vec<u32>| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            format!(
+                "(rowcompare {strategy:?} (ops {}) (colls {}) (left{}) (right{}))",
+                ids(operators.iter().map(|id| id.0).collect()),
+                ids(input_collations.iter().map(|id| id.0).collect()),
+                render_list(left),
+                render_list(right)
+            )
+        }
         Typed::SqlValueFunction { function, ty } => {
             format!("(sqlvalue {function:?} {} {})", ty.id.0, ty.modifier.0)
         }
