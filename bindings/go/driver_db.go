@@ -52,6 +52,10 @@ type tursoDbRows struct {
 	stmt      TursoStatement
 	columns   []string
 	decltypes []string
+	// hasRow is true while the statement is on a row that Next has not returned.
+	// QueryContext takes the first step, so this is the case for the first row.
+	hasRow bool
+	done   bool
 
 	closed bool
 }
@@ -464,7 +468,7 @@ func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args [
 	return &res, nil
 }
 
-// queryLocked prepares and binds a query statement on c.
+// queryLocked prepares, binds and starts a query statement on c.
 // Caller must hold c.mu and have checked that c is open.
 func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if ctx.Err() != nil {
@@ -480,10 +484,29 @@ func (c *tursoDbConnection) queryLocked(ctx context.Context, query string, args 
 		turso_statement_deinit(stmt)
 		return nil, err
 	}
-	// Return rows wrapper; do not step yet, leave cursor before first row
+	rows, err := c.startRowsLocked(stmt)
+	if err != nil {
+		_ = resetAndDeinitStmt(stmt, true)
+		return nil, err
+	}
+	return rows, nil
+}
+
+// startRowsLocked takes the first step of a bound statement. The step compiles
+// the statement again if the schema changed. database/sql allocates the
+// destination of Next from Columns, so the step must come before Columns.
+// On error the caller still owns stmt.
+// Caller must hold c.mu.
+func (c *tursoDbConnection) startRowsLocked(stmt TursoStatement) (*tursoDbRows, error) {
+	hasRow, err := c.stepLocked(stmt)
+	if err != nil {
+		return nil, err
+	}
 	return &tursoDbRows{
-		conn: c,
-		stmt: stmt,
+		conn:   c,
+		stmt:   stmt,
+		hasRow: hasRow,
+		done:   !hasRow,
 	}, nil
 }
 
@@ -533,15 +556,23 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 	if err := r.conn.checkOpenLocked(); err != nil {
 		return err
 	}
-	hasRow, err := r.conn.stepLocked(r.stmt)
-	if err != nil {
-		return err
-	}
-	if !hasRow {
+	if r.done {
 		return io.EOF
+	}
+	if !r.hasRow {
+		hasRow, err := r.conn.stepLocked(r.stmt)
+		if err != nil {
+			return err
+		}
+		r.hasRow = hasRow
+		r.done = !hasRow
+		if r.done {
+			return io.EOF
+		}
 	}
 	n := int(turso_statement_column_count(r.stmt))
 	if len(dest) != n {
+		// Keep hasRow, so that a call with the correct length returns this row.
 		return fmt.Errorf("turso: expected %d dests, got %d", n, len(dest))
 	}
 	if r.decltypes == nil {
@@ -577,11 +608,15 @@ func (r *tursoDbRows) Next(dest []driver.Value) error {
 			dest[i] = nil
 		}
 	}
+	r.hasRow = false
 	return nil
 }
 
 // stepLocked steps stmt to its next row and runs the IO that it needs.
 // It returns false when the statement is done.
+// It does not take a context, because it must not stop while IO is pending: a
+// reset waits for that IO, and on a partially synced database only extraIo can
+// complete it.
 // Caller must hold c.mu.
 func (c *tursoDbConnection) stepLocked(stmt TursoStatement) (bool, error) {
 	for {
