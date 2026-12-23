@@ -296,6 +296,7 @@ fn get_constraintdef(conn: &Connection, args: &[Register]) -> Result<Value> {
         pretty: args
             .get(1)
             .is_some_and(|pretty| datum::get_bool(pretty.get_value())),
+        indent: true,
         relation: NamedRelation::Own,
     };
     Ok(
@@ -467,6 +468,7 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
     }
     let mode = PrintMode {
         pretty,
+        indent: true,
         relation: match relid {
             0 => NamedRelation::None,
             relid => NamedRelation::Oid(relid),
@@ -476,6 +478,9 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
         return Ok(datum::text(&printed?));
     }
     if let Some(printed) = crate::catalog::index_expression_text(conn, stored, mode) {
+        return Ok(datum::text(&printed?));
+    }
+    if let Some(printed) = crate::user_types::domain_default_text(conn, stored, mode) {
         return Ok(datum::text(&printed?));
     }
     let Some(text) = crate::policies::stored_condition_text(conn, stored, mode).transpose()? else {

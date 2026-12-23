@@ -170,6 +170,10 @@ pub trait DialectTyper {
     /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
     /// Example: `(-1)::posint` fails for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints>;
+
+    /// The DEFAULT of a type, as parsed, or None. Core binds and types it for a column of the
+    /// type that has no DEFAULT of its own. Example: `CREATE DOMAIN d AS int DEFAULT 7`.
+    fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>>;
 }
 
 /// The result of [DialectTyper::key_search].

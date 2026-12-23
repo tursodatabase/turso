@@ -526,7 +526,7 @@ pub(super) fn translate_alter_table(
     validate(
         &alter_table,
         table_name,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         connection,
     )?;
     reject_alter_of_view(&alter_table, table_name, resolver, namespace)?;
@@ -1041,7 +1041,7 @@ pub(super) fn translate_alter_table(
             btree.replace_column_foreign_keys(
                 &new_column_name,
                 &constraints,
-                resolver.catalog.dialect.supports_namespaces(),
+                resolver.facts().schema.supports_namespaces,
             )?;
 
             for constraint in &constraints {
@@ -1092,11 +1092,12 @@ pub(super) fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
-                // domain constraints run. `ADD COLUMN c d` fails when d is NOT NULL.
+                // As PostgreSQL: existing rows get the domain's DEFAULT, else NULL, cast to the
+                // column's domain, so the domain constraints run. `ADD COLUMN c d` fails when d
+                // is NOT NULL and has no DEFAULT.
                 let domain_without_default = column.default.is_none()
                     && matches!(
-                        resolver.typing.implicit_null_default(&column, resolver)?,
+                        resolver.typing.type_default(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
@@ -1598,7 +1599,7 @@ pub(super) fn translate_alter_table(
                 table.replace_column_foreign_keys(
                     col_name,
                     &definition.constraints,
-                    resolver.catalog.dialect.supports_namespaces(),
+                    resolver.facts().schema.supports_namespaces,
                 )?;
                 table.prepare_generated_columns()?;
                 table.bind_expressions(namespace, resolver)?;
@@ -1995,9 +1996,9 @@ fn translate_add_constraint(
                 btree.name.as_str(),
                 &constraint,
                 next_foreign_key_decl_order(&btree),
-                dialect.supports_namespaces(),
+                dialect.facts().schema.supports_namespaces,
                 btree.name.rules(),
-                dialect.foreign_key_column_count_check(),
+                dialect.facts().foreign_keys.column_count_check,
             )?);
             // As for CREATE TABLE, the dialect decides what to do with a
             // foreign key if its parent table or columns cannot be its key.
@@ -2175,6 +2176,16 @@ fn emit_unique_index_of_added_set(
         );
     }
     let schema = resolver.schema();
+    // For ALTER TABLE, PostgreSQL's transformIndexConstraint does not look
+    // for the keys in the table. It compares each key with the earlier keys,
+    // and DefineIndex looks for the keys later. So `ADD UNIQUE (zz, zz)`
+    // without a column `zz` fails for the repeated name.
+    let checks = resolver.catalog.dialect.checks();
+    for (position, key) in set.columns.iter().enumerate() {
+        if set.names_before(position, table.name.rules()) {
+            checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
+        }
+    }
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {

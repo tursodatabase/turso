@@ -1222,7 +1222,7 @@ impl CompoundLimit {
         resolver: &Resolver,
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
-        let offset = match resolver.catalog.dialect.limit_offset_evaluation() {
+        let offset = match resolver.facts().queries.limit_offset_evaluation {
             LimitOffsetEvaluation::ByDialect => {
                 let counter = emit_typed_counters(
                     program,

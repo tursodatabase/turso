@@ -1493,7 +1493,7 @@ pub(crate) struct DeletePlan {
     /// True if foreign key constraints are on and the target table is the child
     /// or the parent of a foreign key (sqlite3FkRequired in SQLite). False for
     /// a TRUNCATE when the dialect runs no foreign key actions on table removal
-    /// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+    /// ([crate::dialect::ForeignKeyFacts::table_removal_runs_actions]). The
     /// DELETE emitter emits foreign key instructions for the deleted rows only
     /// when this is true.
     pub(super) checks_fks: bool,
@@ -5111,6 +5111,9 @@ pub struct NonFromClauseSubquery {
     /// that aggregate. A subquery that reads an aggregate of its own query
     /// (depth 0) runs after the aggregate is computed.
     pub(super) reads_aggregate: Option<(usize, String)>,
+    /// The subquery calls a volatile function, such as `nextval`, at any depth. Always false in
+    /// SQLite mode, where nothing reads it.
+    pub(super) calls_volatile: bool,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub(super) preferred_eval_after_table: Option<TableInternalId>,

@@ -1,7 +1,7 @@
 //! Core's calls into the dialect's typer ([crate::dialect::StatementTyper]) for one statement.
 //! For SQLite there is no typer, and each call does nothing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap as HashMap;
@@ -122,6 +122,14 @@ impl TyperHandle {
             Some(typing) => typing.assign_to_column(expr, column, kind, tables),
             None => Ok(()),
         }
+    }
+
+    /// The number of calls of a volatile function, such as `nextval`, that the statement bound so
+    /// far. 0 without a typer.
+    pub(super) fn volatile_calls(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |typing| typing.volatile_calls.get())
     }
 
     /// Calls [StatementTypingState::assign_insert_value].
@@ -350,27 +358,28 @@ impl TyperHandle {
         Ok(())
     }
 
-    /// Returns NULL cast to the column's type, for a column with no DEFAULT that INSERT does not
-    /// set. The cast runs the domain's checks. Example: with `CREATE DOMAIN d AS int NOT NULL`
-    /// and a column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
-    pub(super) fn implicit_null_default(
+    /// Returns the DEFAULT of the column's type, else NULL, cast to the column's type, for a
+    /// column with no DEFAULT that INSERT does not set. The cast runs the domain's checks, as in
+    /// PostgreSQL's build_column_default. Example: with `CREATE DOMAIN d AS int NOT NULL` and a
+    /// column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
+    pub(super) fn type_default(
         &self,
         column: &Column,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<Option<Expr>> {
-        match &self.0 {
-            Some(_) => {
-                let mut null = Expr::Literal(ast::Literal::Null);
-                crate::translate::expr::bind_column_default(
-                    &mut null,
-                    crate::translate::expr::DefaultBind::Use,
-                    column,
-                    resolver,
-                )?;
-                Ok(Some(null))
-            }
-            None => Ok(None),
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        if self.0.is_none() {
+            return Ok(None);
         }
+        let type_default = match column.value_type() {
+            Some(value_type) => resolver.catalog.typer().type_default(value_type.ty.id)?,
+            None => None,
+        };
+        let mut default = type_default.unwrap_or(Expr::Literal(ast::Literal::Null));
+        resolver.in_stored_expression(|| {
+            bind_column_default(&mut default, DefaultBind::Stored, column, resolver)
+        })?;
+        Ok(Some(default))
     }
 
     /// Calls [crate::translate::select::assign_insert_source].
@@ -474,6 +483,8 @@ pub(crate) struct StatementTypingState {
     /// count. None unless the statement stores its expression text
     /// ([crate::translate::stored_names::statement_with_call_schemas]).
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
+    /// See [TyperHandle::volatile_calls].
+    volatile_calls: Cell<usize>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,
 }
@@ -492,6 +503,7 @@ impl StatementTypingState {
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
+            volatile_calls: Cell::default(),
             clock,
         }
     }
@@ -518,6 +530,11 @@ impl StatementTypingState {
     /// The recorded calls, or none when the statement does not record them.
     fn written_calls(&self) -> Vec<WrittenCall> {
         self.written_calls.borrow().clone().unwrap_or_default()
+    }
+
+    /// Records that the statement calls a volatile function.
+    pub(super) fn count_volatile_call(&self) {
+        self.volatile_calls.set(self.volatile_calls.get() + 1);
     }
 
     /// Keeps the call site and function of the aggregate call `call`, for the planner.

@@ -580,7 +580,7 @@ struct ParentKeyRun<'a> {
 ///
 /// 1. Child OLD decrements: cancel pre-existing missing-parent violations of
 ///    this row's old child keys before any new violation is counted.
-/// 2. Parent OLD checks (in `dialect.foreign_key_order()`): check other child
+/// 2. Parent OLD checks (in `dialect.facts().foreign_keys.order`): check other child
 ///    rows referencing each changed parent key, plus this row's own new child
 ///    key for self-referencing keys.
 /// 3. Child NEW checks: count missing parents for this row's new child keys.
@@ -636,7 +636,7 @@ pub(super) fn emit_fk_update_checks(
     // keeps the first violation that it reports. In an action program of the
     // key, the parent-side check of the action counted the missing parent,
     // and the action takes that count back, so the key is decremented there.
-    let refuses_kept_keys = resolver.catalog.dialect.unchanged_child_key_check()
+    let refuses_kept_keys = resolver.facts().foreign_keys.unchanged_child_key_check
         == UnchangedChildKeyCheck::RowsOfThisTransaction;
     let new_reg = |pos: usize| {
         layout.column_register(
@@ -712,7 +712,7 @@ pub(super) fn emit_fk_update_checks(
         resolver,
     )?;
 
-    // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
+    // Phase 2: Parent OLD checks, in dialect.facts().foreign_keys.order.
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
@@ -1356,7 +1356,7 @@ pub(super) fn emit_fk_child_new_key_check(
     {
         UnchangedChildKeyCheck::Always
     } else {
-        resolver.catalog.dialect.unchanged_child_key_check()
+        resolver.facts().foreign_keys.unchanged_child_key_check
     };
     // With `kept_key_counted_reg`, phase 1 left the count of the OLD key: a
     // missing parent keeps that count, and a found parent takes it back.
@@ -1927,7 +1927,7 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 /// CASCADE on delete:  DELETE FROM child WHERE fk_col1 = ?1 AND ...
 /// CASCADE on update:  UPDATE child SET fk_col1 = ?new1, ... WHERE fk_col1 = ?1 AND ...
 /// SET NULL:           UPDATE child SET fk_col1 = NULL, ... WHERE fk_col1 = ?1 AND ...
-/// SET DEFAULT:        UPDATE child SET fk_col1 = default1, ... WHERE fk_col1 = ?1 AND ...
+/// SET DEFAULT:        UPDATE child SET fk_col1 = DEFAULT, ... WHERE fk_col1 = ?1 AND ...
 /// ```
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
@@ -2020,12 +2020,7 @@ fn generate_fk_action_stmt(
                         },
                     )
                 }
-                RefAct::SetDefault => fk_ref
-                    .child_table
-                    .get_column(col)
-                    .and_then(|(_, c)| c.default.as_ref())
-                    .map(|d| (**d).clone())
-                    .unwrap_or(Expr::Literal(Literal::Null)),
+                RefAct::SetDefault => Expr::Default,
                 RefAct::SetNull => Expr::Literal(Literal::Null),
                 RefAct::NoAction | RefAct::Restrict => unreachable!("rejected above"),
             };
@@ -2437,7 +2432,7 @@ fn emit_fk_referenced_parent_violation(
 /// key is checked at its turn (see [restrict_is_checked_at_its_turn]).
 fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
     resolver.fk_action_is_restrict(action)
-        && resolver.catalog.dialect.checks_restrict_before_actions()
+        && resolver.facts().foreign_keys.checks_restrict_before_actions
 }
 
 /// The foreign keys that reference `table_name`, for a DELETE of its rows.
@@ -2589,10 +2584,10 @@ pub(super) fn fire_fk_update_actions(
 /// that apply to a deleted or updated parent row, after the actions of the
 /// keys that come before it. With PRAGMA defer_foreign_keys, COMMIT checks
 /// the count of the key instead, and a dialect can check RESTRICT before
-/// all actions (see [crate::dialect::Dialect::checks_restrict_before_actions]).
+/// all actions (see [crate::dialect::ForeignKeyFacts::checks_restrict_before_actions]).
 fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
     resolver.fk_action_is_restrict(RefAct::Restrict)
-        && !resolver.catalog.dialect.checks_restrict_before_actions()
+        && !resolver.facts().foreign_keys.checks_restrict_before_actions
 }
 
 /// Scans child rows referencing, through `fk_ref`, the parent key in the

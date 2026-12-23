@@ -20,6 +20,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
+mod facts;
 pub mod funcs;
 mod refusal;
 pub mod typer;
@@ -28,7 +29,6 @@ pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
 pub use crate::translate::expr::SelfReference;
-pub use crate::translate::planner::ROWID_STRS;
 pub use crate::translate::schema::sqlite_column_type_check;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::translate::stored_names::StoredNames;
@@ -42,6 +42,10 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use facts::{
+    DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
+    SQLITE_FACTS,
+};
 pub use funcs::{
     AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
     DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
@@ -78,7 +82,7 @@ use std::{cell::Cell, sync::Arc};
 // prefix and the SQLite fallbacks in parse_table_sql, parse_table_sql_ast and replay.
 pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
 
-/// A clause of UPDATE that [Dialect::update_clause_order] orders.
+/// A clause of UPDATE that [WriteFacts::update_clause_order] orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateClause {
     Set,
@@ -202,9 +206,9 @@ impl dyn Dialect {
     /// schema rebuild.
     pub fn new_schema(&self) -> Result<Schema> {
         Ok(crate::schema::builtin::schema_builder(self.ident_rules())?
-            .supports_namespaces(self.supports_namespaces())
-            .default_namespaces(self.default_namespaces())
-            .foreign_key_order(self.foreign_key_order())
+            .supports_namespaces(self.facts().schema.supports_namespaces)
+            .default_namespaces(self.facts().schema.default_namespaces)
+            .foreign_key_order(self.facts().foreign_keys.order)
             .build())
     }
 }
@@ -228,6 +232,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// created with; the process-wide database registry uses this name to
     /// reject an open whose dialect differs from the already-open instance.
     fn name(&self) -> &'static str;
+
+    /// The answers of this dialect that never change, such as whether a REAL can be NaN.
+    /// A difference between the dialects that needs no arguments is a field of [DialectFacts].
+    fn facts(&self) -> &DialectFacts;
 
     fn format_error(&self, error: LimboError) -> LimboError;
 
@@ -347,27 +355,13 @@ pub trait Dialect: Send + Sync + 'static {
         change: &TableChange<'_>,
     ) -> Result<StoredRewrite>;
 
-    /// The tables that hold the dialect's catalog rows, such as PostgreSQL's `pg_type` and
-    /// `pg_enum` rows for `CREATE TYPE`. Empty for SQLite. A schema load builds these
-    /// tables and gives their rows to [`Dialect::apply_schema_state_rows`] before it builds
-    /// the other tables ([crate::schema::SchemaRowsPart]).
-    fn schema_state_tables(&self) -> &'static [&'static str];
-
-    /// Applies rows of [`Dialect::schema_state_tables`] to the dialect's state of `schema`.
+    /// Applies rows of [`SchemaFacts::state_tables`] to the dialect's state of `schema`.
     /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
     /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
     /// empty.
     fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
-
-    /// Whether core registers its built-in table-valued function modules, such as
-    /// `generate_series`. `json_each` is in every dialect's schema.
-    ///
-    /// SQLite does. PostgreSQL does not, because it has its own functions in FROM:
-    /// `FROM generate_series(1, 3)` calls the pg_proc function and gives one column
-    /// named `generate_series`, and core's module declares SQLite column types.
-    fn registers_engine_table_modules(&self) -> bool;
 
     /// Resolve a function name in user SQL to the engine's function IR.
     ///
@@ -392,33 +386,6 @@ pub trait Dialect: Send + Sync + 'static {
         args: &[Register],
     ) -> Result<Value>;
 
-    /// Whether `t.c` reads only the nearest query that has a table named `t`.
-    ///
-    /// SQLite keeps searching outer queries when that table has no column
-    /// `c`. PostgreSQL stops there and reports that the column does not
-    /// exist.
-    fn qualified_column_uses_nearest_table_only(&self) -> bool;
-
-    /// Whether the ON, USING or NATURAL condition of a join can only name the
-    /// tables listed since the last comma in FROM.
-    ///
-    /// In SQLite a comma is one more join operator, so the condition of
-    /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
-    /// comma: the condition only sees `b` and `c`.
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool;
-
-    /// Whether RETURNING names the row that the statement wrote by the table
-    /// name of the target, instead of through the FROM entry of the target.
-    ///
-    /// SQLite resolves RETURNING through the table name, so with
-    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. The row is
-    /// a pseudo table (trigger.c, codeReturningTrigger, NC_UBaseReg), which
-    /// a name with a schema does not find (resolve.c, lookupName), so
-    /// `main.t.a` fails. PostgreSQL resolves it through the FROM entry of the
-    /// target: `x.a` works, `t.a` is an invalid reference to a FROM-clause
-    /// entry, and without an alias `public.t.a` works.
-    fn returning_uses_table_name(&self) -> bool;
-
     /// The name that a result column without a name takes from a scalar
     /// subquery in `expr`, the bound expression of the column. None leaves
     /// the column without a name. `first_column_name` gives the name of the
@@ -441,22 +408,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
-    /// Whether an expression stored in the schema is bound when it is
-    /// created. A sequence, or an SQL function of the dialect, named without
-    /// a schema is bound to the schema it is found in, and a call in a
-    /// column DEFAULT is chosen and checked.
-    ///
-    /// SQLite stores such an expression as written and resolves it when a
-    /// statement uses it, so a database can hold a DEFAULT that names no
-    /// function and must still open.
-    ///
-    /// Workaround: true also binds stored expressions (DEFAULT, CHECK, generated
-    /// columns, index expressions) in a last load step, after the dialect state that
-    /// they name. Example: `DEFAULT 'sad'::mood` needs the type `mood` from `CREATE TYPE`.
-    // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
-    // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
-    fn binds_names_at_create(&self) -> bool;
-
     /// Returns the error for a schema change after which a stored expression does not bind.
     /// SQLite returns `malformed`, a corrupt schema error. PostgreSQL fails with 0A000,
     /// because the database is not corrupt: the load only lacks the session's search path.
@@ -465,11 +416,6 @@ pub trait Dialect: Send + Sync + 'static {
         cause: &LimboError,
         malformed: LimboError,
     ) -> LimboError;
-
-    /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
-    fn row_id_names(&self) -> &'static [&'static str];
 
     /// Returns the error for a statement that every dialect refuses, in the dialect's form.
     /// Example: `INSERT INTO t (nope) VALUES (1)` is "table t has no column named nope" in
@@ -494,22 +440,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite records no dependencies: it drops the relation, a view that
     /// reads it fails when it is read, and its foreign keys are handled as
     /// for a `DELETE` of every row
-    /// ([Dialect::table_removal_runs_foreign_key_actions]).
+    /// ([ForeignKeyFacts::table_removal_runs_actions]).
     fn relation_dependents(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
     ) -> Vec<Dependent>;
-
-    /// Whether a database of this dialect supports namespaces: the objects of
-    /// a namespace are kept in the schema rows of the main database
-    /// under names that encode the namespace's id, which the loader decodes
-    /// and which no user object may be named.
-    ///
-    /// PostgreSQL stores its schemas this way. SQLite has no namespaces, so
-    /// a name that looks like a mangled name is an ordinary name.
-    fn supports_namespaces(&self) -> bool;
 
     /// Where the dialect stores the objects of a database. SQLite stores them
     /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
@@ -633,82 +570,6 @@ pub trait Dialect: Send + Sync + 'static {
         name: &str,
     ) -> &'a [RowPolicy];
 
-    /// The namespaces that a new database has. The catalog stores no row
-    /// for them. When DROP SCHEMA drops one, the catalog records that, and
-    /// gives its id to [`Schema::load_namespace_names`] when the schema is
-    /// loaded.
-    ///
-    /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)];
-
-    /// The order in which the foreign keys that reference a row apply to it
-    /// when a statement deletes the row or changes its key. The order decides
-    /// the result when one key has `RESTRICT` and the action of another key
-    /// removes the reference.
-    ///
-    /// SQLite puts each key that it reads from the schema at the front of
-    /// the list of the keys of the parent table, so the newest key comes
-    /// first. PostgreSQL fires the triggers of the keys in the order in which
-    /// the keys were created.
-    fn foreign_key_order(&self) -> ForeignKeyOrder;
-
-    /// Whether a new connection checks foreign keys. The connection can
-    /// change it later with [crate::Connection::set_foreign_keys_enabled].
-    ///
-    /// PostgreSQL always checks foreign keys. SQLite checks them only after
-    /// `PRAGMA foreign_keys = ON`.
-    fn enforces_foreign_keys_by_default(&self) -> bool;
-
-    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
-    /// before the row is deleted or updated and before the action of any
-    /// other key runs, when a child row references the old key.
-    ///
-    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
-    /// runs after the row is deleted or updated, and fails only if a child
-    /// row still references the old key at its turn.
-    fn checks_restrict_before_actions(&self) -> bool;
-
-    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
-    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
-    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
-    /// fail when a child row references a removed row.
-    ///
-    /// SQLite runs them: when foreign keys are on and a key references the
-    /// table, or the table has a deferred key, `DROP TABLE` first deletes
-    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
-    /// A dialect can return false only if [Dialect::relation_dependents]
-    /// lists the foreign keys of other tables that reference the table, so
-    /// that DROP TABLE refuses them, and [DialectChecks::check_truncate]
-    /// refuses them for TRUNCATE, unless the statement removes their tables.
-    /// Then the statement, with the other statements of the same removal,
-    /// removes every row that references a removed row, so no immediate
-    /// violation remains. The removal does not count rows for deferred keys:
-    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
-    /// the transaction counted for a removed row stays counted, and COMMIT
-    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
-    /// the table has pending trigger events.
-    fn table_removal_runs_foreign_key_actions(&self) -> bool;
-
-    /// Which UPDATE checks a child key that it assigns without changing it
-    /// (see [UnchangedChildKeyCheck]).
-    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
-
-    /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
-    /// row was already inserted or updated by the same statement.
-    ///
-    /// PostgreSQL raises an error so that the result does not depend on the
-    /// order of the proposed rows. SQLite updates the row again.
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
-
-    /// How LIMIT and OFFSET values are computed and checked.
-    fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
-
-    /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
-    /// raises an error when it returns more than one row.
-    ///
-    /// PostgreSQL raises SQLSTATE 21000. SQLite uses the first row.
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool;
-
     /// Which names a clause of a SELECT can read besides the tables of its
     /// own FROM clause.
     ///
@@ -726,22 +587,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
 
-    /// Whether the body of a CTE can name the columns of the queries around
-    /// the FROM clause that uses the CTE.
-    ///
-    /// SQLite binds the body where a FROM clause names the CTE (select.c,
-    /// resolveFromTermToCte), so in
-    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
-    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
-    /// only the queries around the query that has the WITH clause, and
-    /// PostgreSQL 18 reports that `a` does not exist (42703).
-    fn cte_body_sees_queries_around_its_use(&self) -> bool;
-
-    /// What a term of the ORDER BY of a compound SELECT can be.
-    /// Example: `SELECT 1 AS a UNION SELECT 2 AS b ORDER BY b` works in SQLite. PostgreSQL
-    /// fails with 42703, because only the first SELECT names the columns.
-    fn compound_order_by_terms(&self) -> CompoundOrderByTerms;
-
     /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
     /// of `query`, so that it never evaluates them.
     ///
@@ -757,100 +602,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
     fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
 
-    /// Whether binding names stops at the first error.
-    /// - SQLite's resolver (resolve.c) goes on after an error, and each later
-    ///   error replaces the one before it (sqlite3ErrorMsg). It reports an
-    ///   aggregate that no query computes later, in the code that reads it
-    ///   (expr.c, TK_AGG_FUNCTION).
-    /// - PostgreSQL's parse analysis reports each error with ereport(ERROR),
-    ///   which leaves the statement at once (elog.c, errfinish), so the first
-    ///   error wins. A misused aggregate is one of these errors: 42803 from
-    ///   parse_agg.c, check_agglevels_and_constraints, when transformExpr
-    ///   reaches the call. Its planner never sees the statement.
-    fn binding_stops_at_first_error(&self) -> bool;
-
-    /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
-    /// an aggregate there aggregates over all the joined rows.
-    /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
-    ///   columns are the SET values (update.c, updateFromSelect), so an
-    ///   aggregate in SET makes that SELECT an aggregate query.
-    /// - In PostgreSQL they are not. An aggregate in SET is an error, with
-    ///   or without FROM (parse_agg.c, check_agglevels_and_constraints,
-    ///   EXPR_KIND_UPDATE_SOURCE).
-    fn update_from_set_computes_aggregates(&self) -> bool;
-
-    /// The order in which UPDATE binds SET, RETURNING and WHERE. It decides which use of a
-    /// parameter types it, and which error comes first. Example: for
-    /// `UPDATE t SET a = nope1 WHERE nope2`, SQLite reports `nope1` and PostgreSQL `nope2`.
-    fn update_clause_order(&self) -> [UpdateClause; 3];
-
-    /// Whether a HAVING clause, or an aggregate in an ORDER BY or DISTINCT ON
-    /// term, makes the query an aggregate query when the query has no GROUP
-    /// BY and no aggregate in its result columns.
-    /// - In SQLite neither does. A query is an aggregate query when it has a
-    ///   GROUP BY or an aggregate in its result columns (resolve.c,
-    ///   resolveSelectStep, which sets SF_Aggregate before it resolves the
-    ///   ORDER BY). Otherwise HAVING is an error: "HAVING clause on a
-    ///   non-aggregate query", and an aggregate in the ORDER BY is a misuse,
-    ///   which the code that reads it reports (expr.c, TK_AGG_FUNCTION).
-    /// - In PostgreSQL both do. An aggregate is allowed in ORDER BY and
-    ///   DISTINCT ON (parse_agg.c, check_agglevels_and_constraints,
-    ///   EXPR_KIND_ORDER_BY and EXPR_KIND_DISTINCT_ON) and sets p_hasAggs.
-    ///   transformSelectStmt (analyze.c) then checks a query that has
-    ///   p_hasAggs or havingQual as an aggregate query (parseCheckAggregates),
-    ///   even when HAVING calls no aggregate, so `SELECT 1 FROM t HAVING true`
-    ///   returns one row.
-    ///
-    /// When this is true, binding does not report an aggregate in ORDER BY
-    /// or DISTINCT ON as a misuse.
-    fn having_or_sort_aggregate_makes_query_grouped(&self) -> bool;
-
-    /// Whether a constant expression that can raise an error, such as
-    /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
-    ///
-    /// SQLite evaluates it the first time it is reached, so
-    /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
-    /// PostgreSQL evaluates constants when it plans the statement and raises the error.
-    fn evaluates_failing_constants_when_reached(&self) -> bool;
-
-    /// Whether a REAL can be NaN.
-    ///
-    /// SQLite cannot: a result that is not a number is NULL, and the bits of a
-    /// NaN in a database file are read as NULL. So the SQLite dialect never
-    /// writes a NaN to a record, and reads one from a record as NULL.
-    /// PostgreSQL's float4 and float8 have NaN as a value.
-    fn nan_is_a_value(&self) -> bool;
-
-    /// Whether constraint errors report the values that broke the constraint.
-    ///
-    /// PostgreSQL shows them in the error DETAIL. SQLite names only the columns.
-    fn constraint_errors_show_values(&self) -> bool;
-
-    /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is
-    /// NULL or not given.
-    ///
-    /// SQLite does. PostgreSQL gives a key that is not given the column
-    /// DEFAULT, and rejects a NULL key.
-    fn generates_integer_primary_keys(&self) -> bool;
-
-    /// Whether the triggers that a statement fires at the same time run in
-    /// the order of their names.
-    ///
-    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
-    /// triggers of a table from the newest to the oldest. The schema keeps a
-    /// quoted name of tursopg in lower case, so the order is the order of
-    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
-    /// `a`.
-    fn fires_triggers_in_name_order(&self) -> bool;
-
-    /// Whether a statement converts the new values of a row to the types of
-    /// their columns before it checks NOT NULL.
-    ///
-    /// PostgreSQL does, so a value that its conversion turns into NULL fails
-    /// the check. SQLite checks NOT NULL first, unless the table is STRICT
-    /// and has generated columns.
-    fn converts_values_before_not_null(&self) -> bool;
-
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
     /// each time the trigger fires for a row. Core calls this when it
     /// compiles a statement that fires the trigger. Only the dialect knows
@@ -860,10 +611,6 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
-
-    /// When CREATE TABLE refuses a foreign key that has a different number
-    /// of columns than the column list after `REFERENCES`.
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck;
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
@@ -945,7 +692,7 @@ pub enum ForeignKeyOrder {
 }
 
 /// How the counts of LIMIT and OFFSET are computed
-/// ([Dialect::limit_offset_evaluation]).
+/// ([QueryFacts::limit_offset_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitOffsetEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
@@ -1025,7 +772,7 @@ pub struct WrittenCall {
     pub target: CallTarget,
 }
 
-/// A changed row of a [`Dialect::schema_state_tables`] table.
+/// A changed row of a [`SchemaFacts::state_tables`] table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaStateRow {
     pub table: &'static str,

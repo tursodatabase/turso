@@ -353,7 +353,7 @@ impl Database {
         });
         self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
-        if self.dialect().registers_engine_table_modules() {
+        if self.dialect().facts().schema.registers_engine_table_modules {
             crate::series::register_extension(&mut ext_api);
         }
         #[cfg(feature = "fs")]
