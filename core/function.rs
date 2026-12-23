@@ -1041,6 +1041,7 @@ pub enum ScalarFunc {
     StatPush,
     StatGet,
     ConnTxnId,
+    TakeConnTxnId,
     IsAutocommit,
     SequenceWatermark,
     // A test function that the SQLite dialect can still call.
@@ -1143,6 +1144,7 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::StatPush => false, // internal ANALYZE function
             ScalarFunc::StatGet => false,  // internal ANALYZE function
             ScalarFunc::ConnTxnId => false, // depends on connection state
+            ScalarFunc::TakeConnTxnId => false, // changes connection state
             ScalarFunc::IsAutocommit => false, // depends on connection state
             ScalarFunc::SequenceWatermark => false, // depends on active MVCC transactions
             ScalarFunc::TestUintEncode | ScalarFunc::StringReverse => true,
@@ -1198,6 +1200,7 @@ impl ScalarFunc {
             | Self::GetByte
             | Self::BooleanToInt
             | Self::ConnTxnId
+            | Self::TakeConnTxnId
             | Self::IsAutocommit
             | Self::SequenceWatermark
             | Self::Gcd
@@ -1340,6 +1343,7 @@ impl Display for ScalarFunc {
             Self::StatPush => "stat_push",
             Self::StatGet => "stat_get",
             Self::ConnTxnId => "conn_txn_id",
+            Self::TakeConnTxnId => "take_conn_txn_id",
             Self::IsAutocommit => "is_autocommit",
             Self::SequenceWatermark => "sequence_watermark_experimental",
             Self::TestUintEncode => "test_uint_encode",
@@ -1373,6 +1377,7 @@ impl ScalarFunc {
                 | Self::TableColumnsJsonArray
                 | Self::BinRecordJsonObject
                 | Self::ConnTxnId
+                | Self::TakeConnTxnId
                 | Self::IsAutocommit
         )
     }
@@ -1471,6 +1476,7 @@ impl ScalarFunc {
             | Self::StatInit
             | Self::StatPush
             | Self::StatGet
+            | Self::TakeConnTxnId
             | Self::Attach
             | Self::Detach => &[0],
             // Internal functions that can be called by name

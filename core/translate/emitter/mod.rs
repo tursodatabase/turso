@@ -1737,7 +1737,7 @@ fn emit_cdc_commit_insns(
     resolver: &Resolver,
     cdc_cursor_id: usize,
 ) -> Result<()> {
-    // v2 COMMIT record: (NULL, unixepoch(), conn_txn_id(-1), 2, NULL, NULL, NULL, NULL, NULL)
+    // v2 COMMIT record: (NULL, unixepoch(), take_conn_txn_id(), 2, NULL, NULL, NULL, NULL, NULL)
     let regs = program.alloc_registers(9);
     // reg+0: NULL (change_id, autoincrement)
     program.emit_insn(Insn::Null {
@@ -1756,17 +1756,15 @@ fn emit_cdc_commit_insns(
         func: unixepoch_fn_ctx,
     });
 
-    // reg+2: change_txn_id = conn_txn_id(-1)
-    // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
-    let minus_one_reg = program.alloc_register();
-    program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx =
-        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
+    // reg+2: change_txn_id = take_conn_txn_id(), which is -1 when nothing was captured.
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        start_reg: 0,
         dest: crate::vdbe::insn::to_u32(regs + 2),
-        func: conn_txn_id_fn_ctx,
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::TakeConnTxnId),
+            0,
+        ),
     });
 
     // reg+3: change_type = 2 (COMMIT)
@@ -1917,8 +1915,6 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     });
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
-    // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the
-    // opcode is an idempotent get-or-set, the second call returns the same value we gated on.
     let skip_label = program.allocate_label();
     program.emit_insn(Insn::Eq {
         lhs: txn_id_reg,

@@ -1484,7 +1484,7 @@ fn translate_function_call_expr(
                 ScalarFunc::StatInit | ScalarFunc::StatPush | ScalarFunc::StatGet => {
                     crate::bail_parse_error!("{} is an internal function used by ANALYZE", srf);
                 }
-                ScalarFunc::ConnTxnId | ScalarFunc::IsAutocommit => {
+                ScalarFunc::ConnTxnId | ScalarFunc::TakeConnTxnId | ScalarFunc::IsAutocommit => {
                     crate::bail_parse_error!("{} is an internal function used by CDC", srf);
                 }
                 ScalarFunc::Char
