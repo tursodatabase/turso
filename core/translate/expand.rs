@@ -177,7 +177,10 @@ fn unwrap_leading_from_groups(from: FromClause) -> FromClause {
     let mut joins_owned = from.joins;
     // SQLite removes an unaliased group when it starts the FROM clause.
     // Keep the inner joins before the joins that follow the group.
-    while let ast::SelectTable::Sub(inner, None) = *select_owned {
+    while from_group(&select_owned, true) == Some(FromGroup::PartOfList) {
+        let ast::SelectTable::Sub(inner, _) = *select_owned else {
+            unreachable!("only a group in parentheses is a part of the list");
+        };
         select_owned = inner.select;
         joins_owned.splice(0..0, inner.joins);
     }
@@ -1192,7 +1195,7 @@ fn parse_from_clause_table(
             from_scope,
             connection,
         ),
-        ast::SelectTable::Sub(from_clause, _) if from_clause.joins.is_empty() => {
+        ast::SelectTable::Sub(..) if from_group(&table, false) == Some(FromGroup::OneItem) => {
             parse_one_source_group(
                 table,
                 resolver,
@@ -1214,9 +1217,84 @@ fn parse_from_clause_table(
     }
 }
 
+/// The FROM items that `from_tables`, the items of one FROM list in order,
+/// put in scope, as the planner reads the groups in parentheses among them
+/// ([from_group]). So in `FROM (u AS t)`, the name `t` names `u`, and in
+/// `FROM x, (u AS t)`, only `u` does. A group of more items stays one item.
+pub(super) fn from_scope_items<'a>(
+    from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
+) -> Vec<std::borrow::Cow<'a, ast::SelectTable>> {
+    let mut items = Vec::new();
+    for (index, select_table) in from_tables.into_iter().enumerate() {
+        push_scope_items(select_table, index == 0, &mut items);
+    }
+    items
+}
+
+/// Adds to `items` the FROM items that `select_table` puts in scope, as
+/// [from_scope_items] says. `starts_list` is true when it is the first item
+/// of its FROM list.
+fn push_scope_items<'a>(
+    select_table: &'a ast::SelectTable,
+    starts_list: bool,
+    items: &mut Vec<std::borrow::Cow<'a, ast::SelectTable>>,
+) {
+    match (from_group(select_table, starts_list), select_table) {
+        (Some(FromGroup::PartOfList), ast::SelectTable::Sub(from, _)) => {
+            push_scope_items(&from.select, true, items);
+            for join in &from.joins {
+                push_scope_items(&join.table, false, items);
+            }
+        }
+        (Some(FromGroup::OneItem), ast::SelectTable::Sub(from, alias)) => {
+            let mut item = replace_select_table_alias(from.select.clone(), alias.clone());
+            while from_group(&item, false) == Some(FromGroup::OneItem) {
+                let ast::SelectTable::Sub(from, alias) = *item else {
+                    unreachable!("only a group in parentheses has one item");
+                };
+                item = replace_select_table_alias(from.select, alias);
+            }
+            items.push(std::borrow::Cow::Owned(*item));
+        }
+        _ => items.push(std::borrow::Cow::Borrowed(select_table)),
+    }
+}
+
+/// How the planner reads a group of FROM items in parentheses, as SQLite's
+/// parser builds it (seltablist in parse.y).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FromGroup {
+    /// A group without an alias that starts its FROM list. Its items are a
+    /// part of the list ([unwrap_leading_from_groups]).
+    PartOfList,
+    /// A group of one item. It is that item, with the alias of the group in
+    /// place of its own, also when the group has no alias
+    /// ([parse_one_source_group]).
+    OneItem,
+    /// A group of more items. It is one nested FROM item
+    /// ([parse_join_group_table]).
+    Nested,
+}
+
+/// How the planner reads `select_table`, an item of a FROM list, when it is
+/// a group in parentheses. None for any other item. `starts_list` is true
+/// for the first item of the list.
+pub(crate) fn from_group(select_table: &ast::SelectTable, starts_list: bool) -> Option<FromGroup> {
+    let ast::SelectTable::Sub(from, alias) = select_table else {
+        return None;
+    };
+    Some(if starts_list && alias.is_none() {
+        FromGroup::PartOfList
+    } else if from.joins.is_empty() {
+        FromGroup::OneItem
+    } else {
+        FromGroup::Nested
+    })
+}
+
 /// `table` with the alias `alias` in place of its own, as SQLite gives a
 /// group of one FROM item the alias of the group.
-pub(super) fn replace_select_table_alias(
+fn replace_select_table_alias(
     mut table: Box<ast::SelectTable>,
     alias: Option<ast::As>,
 ) -> Box<ast::SelectTable> {

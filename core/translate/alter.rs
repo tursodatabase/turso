@@ -3449,7 +3449,7 @@ impl TargetQualifiers {
         let mut item_names = self.item_names.clone();
         let mut from_has_target_table = false;
         let mut other_table_has_column = false;
-        for select_table in &scope_items(from_tables) {
+        for select_table in &super::expand::from_scope_items(from_tables) {
             let select_table: &ast::SelectTable = select_table;
             let qualifier = from_item_qualifier(select_table, rules);
             // The renamed table, or a view, subquery or CTE whose column of
@@ -3499,59 +3499,6 @@ impl TargetQualifiers {
             item_names,
             ctes: self.ctes.clone(),
         })
-    }
-}
-
-/// The FROM items that `from_tables`, the items of one FROM list in order,
-/// put in scope. SQLite's parser builds a group in parentheses into the list
-/// in two cases (seltablist in parse.y), and the planner reads it in the
-/// same way. A group without an alias that starts the list is a part of the
-/// list (unwrap_leading_from_groups in expand.rs), and a group of one item
-/// is that item with the alias of the group (parse_one_source_group). So in
-/// `FROM (u AS t)`, the name `t` names `u`, and in `FROM x, (u AS t)`, only
-/// `u` does. A group of more items stays one item, because SQLite's rename
-/// does not find the names in such a nested FROM.
-fn scope_items<'a>(
-    from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
-) -> Vec<std::borrow::Cow<'a, ast::SelectTable>> {
-    let mut items = Vec::new();
-    for (index, select_table) in from_tables.into_iter().enumerate() {
-        push_scope_items(select_table, index == 0, &mut items);
-    }
-    items
-}
-
-/// Adds to `items` the FROM items that `select_table` puts in scope, as
-/// [scope_items] says. `starts_list` is true when it is the first item of
-/// its FROM list.
-fn push_scope_items<'a>(
-    select_table: &'a ast::SelectTable,
-    starts_list: bool,
-    items: &mut Vec<std::borrow::Cow<'a, ast::SelectTable>>,
-) {
-    match select_table {
-        ast::SelectTable::Sub(from, None) if starts_list => {
-            push_scope_items(&from.select, true, items);
-            for join in &from.joins {
-                push_scope_items(&join.table, false, items);
-            }
-        }
-        ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
-            let mut item =
-                super::expand::replace_select_table_alias(from.select.clone(), alias.clone());
-            loop {
-                match *item {
-                    ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
-                        item = super::expand::replace_select_table_alias(from.select, alias);
-                    }
-                    item => {
-                        items.push(std::borrow::Cow::Owned(item));
-                        break;
-                    }
-                }
-            }
-        }
-        _ => items.push(std::borrow::Cow::Borrowed(select_table)),
     }
 }
 
@@ -4067,7 +4014,7 @@ impl TriggerColumnRename<'_> {
     ) -> Result<TriggerOrderByScope> {
         let rules = self.resolver.schema().ident_rules();
         let normalize = |name: &ast::Name| normalize_ident(rules, name.as_str());
-        scope_items(from_clause_tables(from))
+        super::expand::from_scope_items(from_clause_tables(from))
             .iter()
             .map(|select_table| {
                 let select_table: &ast::SelectTable = select_table;
