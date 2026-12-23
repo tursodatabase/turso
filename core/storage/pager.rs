@@ -127,13 +127,17 @@ pub use page_inner::PageInner;
 mod page_inner {
     use super::*;
 
+    /// The state of a page. A B-tree seek reads the first fields for each page on its path.
+    /// `repr(C)` keeps those fields together, so that they share a cache line.
+    #[repr(C)]
     pub struct PageInner {
         pub flags: AtomicUsize,
+        /// Start and length of the bytes of `buffer`, kept outside it so a page
+        /// read does not take the lock and does not go through the `Option`, the
+        /// `Arc` and the `Buffer` variant on every access.
+        data_ptr: AtomicPtr<u8>,
+        data_len: AtomicUsize,
         id: AtomicUsize,
-        /// Where the b-tree page header starts: after the database header on
-        /// page 1, at the start of every other page. Kept next to the id so a
-        /// header read does not test the id every time.
-        header_offset: AtomicU8,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -143,16 +147,15 @@ mod page_inner {
         /// Note that `PageCache::clear` evicts the pages even if pinned, so as long as
         /// we clear the page cache on errors, pins will not 'leak'.
         pub(in crate::storage) pin_count: AtomicUsize,
+        /// Where the b-tree page header starts: after the database header on
+        /// page 1, at the start of every other page. Kept here so a header read
+        /// does not test the id every time.
+        header_offset: AtomicU8,
         /// The WAL frame number this page was loaded from (0 if loaded from main DB file)
         /// This tracks which version of the page we have in memory
         pub(super) wal_tag: AtomicU64,
         /// The actual page data buffer. None if not loaded.
         buffer: Mutex<Option<Arc<Buffer>>>,
-        /// Start and length of the bytes of `buffer`, kept next to it so a page
-        /// read does not take the lock and does not go through the `Option`, the
-        /// `Arc` and the `Buffer` variant on every access.
-        data_ptr: AtomicPtr<u8>,
-        data_len: AtomicUsize,
         /// Overflow cells during btree operations
         overflow_cells: Mutex<crate::alloc::Vec<OverflowCell>>,
         /// The length of `overflow_cells`. Each insert reads it, and most pages never
