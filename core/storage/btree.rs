@@ -9,7 +9,7 @@ use turso_macros::spec;
 
 use super::{
     pager::{IndexCells, PageRef},
-    sqlite3_ondisk::{IndexInteriorCell, OverflowCell, MINIMUM_CELL_SIZE},
+    sqlite3_ondisk::{IndexInteriorCell, IndexLeafCell, OverflowCell, MINIMUM_CELL_SIZE},
 };
 use crate::alloc::{TursoFromIterator, TursoSliceExt, TursoVecExt};
 #[cfg(any(test, injected_yields))]
@@ -2855,6 +2855,16 @@ impl BTreeCursor {
                                 if tbl_leaf.rowid == bkey.to_rowid() {
                                     tracing::debug!("TableLeafCell: found exact match with cell_idx={cell_idx}, overwriting");
                                     self.has_record = true;
+                                    if tbl_leaf.first_overflow_page.is_none()
+                                        && overwrite_payload_of_same_size(
+                                            page.get_contents(),
+                                            tbl_leaf.payload,
+                                            record.get_payload(),
+                                        )
+                                    {
+                                        *write_state = WriteState::Finish;
+                                        continue;
+                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
@@ -2863,7 +2873,16 @@ impl BTreeCursor {
                                     continue;
                                 }
                             }
-                            BTreeCell::IndexLeafCell(..) | BTreeCell::IndexInteriorCell(..) => {
+                            BTreeCell::IndexLeafCell(IndexLeafCell {
+                                payload,
+                                first_overflow_page,
+                                ..
+                            })
+                            | BTreeCell::IndexInteriorCell(IndexInteriorCell {
+                                payload,
+                                first_overflow_page,
+                                ..
+                            }) => {
                                 return_if_io!(self.record());
                                 let cmp = compare_immutable_iter(
                                     record.iter()?,
@@ -2879,6 +2898,16 @@ impl BTreeCursor {
                                     let CursorState::Write(write_state) = &mut self.state else {
                                         panic!("expected write state");
                                     };
+                                    if first_overflow_page.is_none()
+                                        && overwrite_payload_of_same_size(
+                                            page.get_contents(),
+                                            payload,
+                                            record.get_payload(),
+                                        )
+                                    {
+                                        *write_state = WriteState::Finish;
+                                        continue;
+                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
@@ -9347,6 +9376,22 @@ pub(super) fn btree_init_page(
         // this is no op if usable_space == buffer_len
         buf[usable_space..buffer_len].fill(0);
     }
+}
+
+/// Overwrites `old_payload`, a payload in `page`, with `new_payload` if they have the same size, as
+/// btreeOverwriteCell in SQLite. Otherwise, it changes nothing and returns false.
+fn overwrite_payload_of_same_size(
+    page: &PageContent,
+    old_payload: &'static [u8],
+    new_payload: &[u8],
+) -> bool {
+    if old_payload.len() != new_payload.len() {
+        return false;
+    }
+    let buf = page.as_ptr();
+    let start = old_payload.as_ptr() as usize - buf.as_ptr() as usize;
+    buf[start..start + new_payload.len()].copy_from_slice(new_payload);
+    true
 }
 
 fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
