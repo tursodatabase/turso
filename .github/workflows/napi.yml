@@ -583,6 +583,7 @@ jobs:
         if: vars.NPM_MUSL_ENABLED != 'true'
         working-directory: bindings/javascript/packages/native
         run: |
+          echo "::warning::Skipping @tursodatabase/database-linux-x64-musl and @tursodatabase/database-linux-arm64-musl. Set NPM_MUSL_ENABLED=true after configuring npm trusted publishing for both packages."
           rm turso.linux-{x64,arm64}-musl.node
           node --input-type=commonjs <<'JS'
           const fs = require('node:fs');
