@@ -786,14 +786,14 @@ pub(super) fn begin_sync(
 
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone)]
-pub enum BTreeCell {
+pub enum BTreeCell<'a> {
     TableInteriorCell(TableInteriorCell),
-    TableLeafCell(TableLeafCell),
-    IndexInteriorCell(IndexInteriorCell),
-    IndexLeafCell(IndexLeafCell),
+    TableLeafCell(TableLeafCell<'a>),
+    IndexInteriorCell(IndexInteriorCell<'a>),
+    IndexLeafCell(IndexLeafCell<'a>),
 }
 
-impl BTreeCell {
+impl BTreeCell<'_> {
     pub fn first_overflow_page(&self) -> Option<u32> {
         match self {
             BTreeCell::TableLeafCell(cell) => cell.first_overflow_page,
@@ -811,27 +811,27 @@ pub struct TableInteriorCell {
 }
 
 #[derive(Debug, Clone)]
-pub struct TableLeafCell {
+pub struct TableLeafCell<'a> {
     pub rowid: i64,
     /// Payload of cell, if it overflows it won't include overflowed payload.
-    pub payload: &'static [u8],
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-pub struct IndexInteriorCell {
+pub struct IndexInteriorCell<'a> {
     pub left_child_page: u32,
-    pub payload: &'static [u8],
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-pub struct IndexLeafCell {
-    pub payload: &'static [u8],
+pub struct IndexLeafCell<'a> {
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
@@ -839,12 +839,12 @@ pub struct IndexLeafCell {
 
 /// read_btree_cell contructs a BTreeCell which is basically a wrapper around pointer to the payload of a cell.
 /// buffer input "page" is static because we want the cell to point to the data in the page in case it has any payload.
-pub(super) fn read_btree_cell(
-    page: &'static [u8],
+pub(super) fn read_btree_cell<'a>(
+    page: &'a [u8],
     page_content: &PageContent,
     pos: usize,
     usable_size: usize,
-) -> Result<BTreeCell> {
+) -> Result<BTreeCell<'a>> {
     let page_type = page_content.page_type()?;
     let max_local = payload_overflow_threshold_max(page_type, usable_size);
     let min_local = payload_overflow_threshold_min(page_type, usable_size);
@@ -969,10 +969,7 @@ pub(super) fn read_btree_cell(
 /// read_payload takes in the unread bytearray with the payload size
 /// and returns the payload on the page, and optionally the first overflow page number.
 #[allow(clippy::readonly_write_lock)]
-fn read_payload(
-    unread: &'static [u8],
-    payload_size: usize,
-) -> Result<(&'static [u8], Option<u32>)> {
+fn read_payload(unread: &[u8], payload_size: usize) -> Result<(&[u8], Option<u32>)> {
     let cell_len = unread.len();
     // We will let overflow be constructed back if needed or requested.
     if payload_size <= cell_len {

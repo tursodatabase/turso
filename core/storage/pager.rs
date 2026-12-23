@@ -543,7 +543,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell> {
+    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'_>> {
         tracing::trace!("cell_get(idx={})", idx);
         let buf = self.as_ptr();
 
@@ -556,8 +556,7 @@ impl PageInner {
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
 
-        let static_buf: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) };
-        read_btree_cell(static_buf, self, cell_pointer, usable_size)
+        read_btree_cell(buf, self, cell_pointer, usable_size)
     }
 
     #[inline(always)]
@@ -604,16 +603,7 @@ impl PageInner {
         Ok(self.cell_table_leaf_read_header(idx)?.rowid)
     }
 
-    /// The bytes at `start..start + size` of this page, None when the range
-    /// is not inside it. The slice is valid as long as the page is alive.
-    #[inline(always)]
-    pub(super) fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
-        let payload = self.as_ptr().get(start..start + size)?;
-        // SAFETY: valid as long as page is alive
-        Some(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) })
-    }
-
-    /// Optimistic decoder: returns the bytes and index of a cell payload if it is entirely on the page.
+    /// Optimistic decoder: returns the offset and size of a cell payload if it is entirely on the page.
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
@@ -621,7 +611,7 @@ impl PageInner {
         &self,
         cell_index: usize,
         limits: &PayloadLimits,
-    ) -> Option<(&'static [u8], usize)> {
+    ) -> Option<(usize, usize)> {
         let buf = self.as_ptr();
         let header = self.offset();
         let page_type = *buf.get(header + BTREE_PAGE_TYPE)?;
@@ -648,12 +638,8 @@ impl PageInner {
         if size > max_local as u64 {
             return None;
         }
-        let payload = buf.get(start..start + size as usize)?;
-        // SAFETY: valid as long as page is alive
-        Some((
-            unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) },
-            start,
-        ))
+        let size = size as usize;
+        (start + size <= buf.len()).then_some((start, size))
     }
 
     /// Reads the two varints that start a table leaf cell: the payload size
@@ -690,27 +676,14 @@ impl PageInner {
     ///
     /// This bypasses the full `cell_get()` to `read_btree_cell()` path for
     /// record reads and index binary-search hot loops.
-    /// The returned slice is valid as long as the page is alive.
     ///
-    /// Returns: (payload_slice, payload_size, first_overflow_page)
-    #[inline(always)]
-    pub(super) fn cell_read_payload_ptr(
-        &self,
-        idx: usize,
-        limits: PayloadLimits,
-    ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
-        let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
-        Ok((payload, payload_size, first_overflow))
-    }
-
-    /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
-    /// the page in second place.
+    /// Returns: (payload_slice, offset of the payload on the page, payload_size, first_overflow_page)
     #[inline(always)]
     pub(super) fn cell_read_payload_at(
         &self,
         cell_idx: usize,
         limits: PayloadLimits,
-    ) -> crate::Result<(&'static [u8], usize, u64, Option<u32>)> {
+    ) -> crate::Result<(&[u8], usize, u64, Option<u32>)> {
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (cell_idx * CELL_PTR_SIZE_BYTES);
@@ -769,11 +742,7 @@ impl PageInner {
                 payload_end,
                 buf.len()
             );
-            // SAFETY: valid as long as page is alive
-            let slice = unsafe {
-                std::mem::transmute::<&[u8], &'static [u8]>(&buf[payload_start..payload_end])
-            };
-            (slice, Some(first_overflow_page))
+            (&buf[payload_start..payload_end], Some(first_overflow_page))
         } else {
             let payload_end = payload_start + payload_size as usize;
             crate::assert_or_bail_corrupt!(
@@ -783,11 +752,7 @@ impl PageInner {
                 payload_end,
                 buf.len()
             );
-            // SAFETY: valid as long as page is alive
-            let slice = unsafe {
-                std::mem::transmute::<&[u8], &'static [u8]>(&buf[payload_start..payload_end])
-            };
-            (slice, None)
+            (&buf[payload_start..payload_end], None)
         };
 
         Ok((payload_slice, payload_start, payload_size, first_overflow))
