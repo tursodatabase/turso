@@ -869,21 +869,29 @@ impl Drop for ExtVirtualTableCursor {
     }
 }
 
-/// A FROM call of a function that the typer chose. The main loop evaluates the arguments
+/// A function item in FROM. The main loop evaluates the arguments of its calls, in order,
 /// ([crate::translate::plan::Scan::VirtualTable]) for each row of the tables before it.
+/// Several calls, as in `ROWS FROM (f(..), g(..))`, run side by side: a call with no more rows
+/// gives NULLs until no call has more rows.
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
+    pub(crate) calls: Vec<FunctionScanCall>,
+    /// WITH ORDINALITY: one more column with the row number from 1.
+    pub(crate) ordinality: bool,
+}
+
+/// A call of a function that the typer chose, in a [FunctionScan].
+#[derive(Debug)]
+pub(crate) struct FunctionScanCall {
     pub(crate) site: crate::dialect::CallSite,
     pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
     pub(crate) strict: bool,
     /// True when the function returns a set, as generate_series does. Else it returns one row.
     pub(crate) returns_set: bool,
-    /// The type of each column, without the ordinality column.
+    /// The type of each column of the call.
     pub(crate) columns: Vec<ast::ValueType>,
     /// The column names from the call's column definition list, if it has one.
     pub(crate) definitions: Option<Vec<String>>,
-    /// WITH ORDINALITY: one more column with the row number from 1.
-    pub(crate) ordinality: bool,
 }
 
 struct FunctionScanCursor {
@@ -891,11 +899,14 @@ struct FunctionScanCursor {
     conn: Arc<Connection>,
     /// The start times of the statement that opened the cursor.
     times: crate::dialect::StatementTimes,
-    /// The remaining rows. The lock is never contended. It only makes the cursor Sync.
-    rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
-    /// The rows wait for IO. After the IO, the next filter call continues the same scan.
-    /// A statement reset drops the cursor.
-    waits: bool,
+    /// The remaining rows of each call, None for a call with no more rows. The locks are never
+    /// contended. They only make the cursor Sync.
+    rows: Vec<Option<std::sync::Mutex<crate::dialect::TableFuncRows>>>,
+    /// The call whose rows wait for IO. After the IO, the next filter call continues the same
+    /// scan at that call. A statement reset drops the cursor.
+    waits: Option<usize>,
+    /// The columns of all calls, without the ordinality column. During an IO wait, only those of
+    /// the calls before the one that waits.
     row: Vec<Value>,
     /// The current row number, from 1.
     ordinal: i64,
@@ -911,8 +922,8 @@ impl FunctionScanCursor {
             scan,
             conn,
             times,
-            rows: None,
-            waits: false,
+            rows: Vec::new(),
+            waits: None,
             row: Vec::new(),
             ordinal: 0,
         }
@@ -921,70 +932,87 @@ impl FunctionScanCursor {
     /// Starts a scan with `args` and goes to its first row. Returns whether there is one.
     /// After an IO wait, the next call continues the same scan.
     fn filter(&mut self, args: &[Value]) -> IOResultOr<bool> {
-        if self.waits {
+        if self.waits.is_some() {
             return self.next();
         }
         self.ordinal = 0;
-        self.rows = None;
-        let scan = &self.scan;
-        if scan.strict && args.iter().any(|arg| matches!(arg, Value::Null)) {
-            // A strict function is not called with a NULL argument. A set is then empty, and a
-            // single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
-            if !scan.returns_set {
-                let nulls = vec![Value::Null; scan.columns.len()];
-                self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(
-                    IOResult::Done(nulls),
-                )))));
-            }
-        } else {
-            let context = crate::dialect::CallContext {
-                site: &scan.site,
-                connection: &self.conn,
-                times: self.times,
+        self.rows.clear();
+        let mut args = args;
+        for call in &self.scan.calls {
+            let (call_args, rest) = args.split_at(call.site.arguments.len());
+            args = rest;
+            let rows = if call.strict && call_args.iter().any(|arg| matches!(arg, Value::Null)) {
+                // A strict function is not called with a NULL argument. A set is then empty, and
+                // a single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
+                (!call.returns_set).then(|| {
+                    let nulls = vec![Value::Null; call.columns.len()];
+                    Box::new(std::iter::once(Ok(IOResult::Done(nulls))))
+                        as crate::dialect::TableFuncRows
+                })
+            } else {
+                let context = crate::dialect::CallContext {
+                    site: &call.site,
+                    connection: &self.conn,
+                    times: self.times,
+                };
+                Some(call.code.rows(
+                    &context,
+                    &call.columns,
+                    call.definitions.as_deref(),
+                    call_args,
+                )?)
             };
-            self.rows = Some(std::sync::Mutex::new(scan.code.rows(
-                &context,
-                &scan.columns,
-                scan.definitions.as_deref(),
-                args,
-            )?));
+            self.rows.push(rows.map(std::sync::Mutex::new));
         }
+        crate::turso_assert!(args.is_empty(), "the calls take all arguments of the scan");
         self.next()
     }
 
     /// Goes to the next row. Returns whether there is one.
     fn next(&mut self) -> IOResultOr<bool> {
-        self.waits = false;
-        let Some(rows) = self.rows.as_mut() else {
-            return Ok(IOResult::Done(false));
-        };
-        let rows = rows
-            .get_mut()
-            .expect("the rows of a function in FROM are never shared");
-        match rows.next() {
-            Some(Ok(IOResult::Done(row))) => {
-                crate::turso_assert_eq!(
-                    row.len(),
-                    self.scan.columns.len(),
-                    "a function in FROM gives a value for each of its columns"
-                );
-                self.row = row;
-                self.ordinal += 1;
-                Ok(IOResult::Done(true))
-            }
-            Some(Ok(IOResult::IO(io))) => {
-                self.waits = true;
-                Ok(IOResult::IO(io))
-            }
-            Some(Err(error)) => {
-                self.rows = None;
-                Err(error.into())
-            }
+        let first = match self.waits.take() {
+            Some(call) => call,
             None => {
-                self.rows = None;
-                Ok(IOResult::Done(false))
+                self.row.clear();
+                0
+            }
+        };
+        for index in first..self.rows.len() {
+            let width = self.scan.calls[index].columns.len();
+            let next = self.rows[index].as_mut().and_then(|rows| {
+                rows.get_mut()
+                    .expect("the rows of a function in FROM are never shared")
+                    .next()
+            });
+            match next {
+                Some(Ok(IOResult::Done(row))) => {
+                    crate::turso_assert_eq!(
+                        row.len(),
+                        width,
+                        "a function in FROM gives a value for each of its columns"
+                    );
+                    self.row.extend(row);
+                }
+                Some(Ok(IOResult::IO(io))) => {
+                    self.waits = Some(index);
+                    return Ok(IOResult::IO(io));
+                }
+                Some(Err(error)) => {
+                    self.rows.clear();
+                    return Err(error.into());
+                }
+                None => {
+                    self.rows[index] = None;
+                    self.row.extend(std::iter::repeat_n(Value::Null, width));
+                }
             }
         }
+        // A call that gave no row for this row is None now.
+        if self.rows.iter().all(Option::is_none) {
+            return Ok(IOResult::Done(false));
+        }
+        self.ordinal += 1;
+        Ok(IOResult::Done(true))
     }
 
     fn rowid(&self) -> i64 {
@@ -1179,46 +1207,7 @@ mod tests {
 
     #[test]
     fn function_scan_goes_on_with_its_rows_after_a_wait_for_io() {
-        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
-        let db = crate::Database::open_file(
-            io,
-            ":memory:",
-            Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
-        )
-        .unwrap();
-        let conn = db
-            .connect(crate::ConnectOpts::new(
-                crate::security::roles::SessionRole::Superuser,
-            ))
-            .unwrap();
-        let column = ast::ValueType {
-            ty: ast::DialectType::plain(ast::TypeId(1)),
-            collation: ast::CollationId::NONE,
-        };
-        let code = Arc::new(WaitingCode {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let scan = FunctionScan {
-            site: crate::dialect::CallSite {
-                function: Some(ast::FunctionId(1)),
-                arguments: vec![column],
-                result: column,
-                input_collation: ast::CollationId::NONE,
-            },
-            code: code.clone(),
-            strict: true,
-            returns_set: true,
-            columns: vec![column, column],
-            definitions: None,
-            ordinality: false,
-        };
-        let now = crate::WallClockInstant { secs: 0, micros: 0 };
-        let times = crate::dialect::StatementTimes {
-            statement: now,
-            transaction: now,
-        };
-        let mut cursor =
-            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn, times));
+        let (code, mut cursor) = waiting_scan(1);
         let calls = || code.calls.load(std::sync::atomic::Ordering::SeqCst);
         let row = |cursor: &mut VirtualTableCursor| {
             [0, 1].map(|column| match cursor.column(column).unwrap() {
@@ -1251,5 +1240,91 @@ mod tests {
             assert!(matches!(cursor.next().unwrap(), IOResult::Done(false)));
             assert_eq!(calls(), round as usize);
         }
+    }
+
+    #[test]
+    fn function_scan_with_two_calls_goes_on_at_the_call_that_waits_for_io() {
+        let (code, mut cursor) = waiting_scan(2);
+        let row = |cursor: &mut VirtualTableCursor| {
+            [0, 1, 2, 3].map(|column| match cursor.column(column).unwrap() {
+                IOResult::Done(value) => value,
+                IOResult::IO(_) => panic!("a column of a function in FROM does not wait"),
+            })
+        };
+        let mut registers = [
+            Register::Value(Value::from_i64(10)),
+            Register::Value(Value::from_i64(20)),
+        ];
+        // Each call waits before each of its rows. The first call gives its row before the
+        // second call waits, and the scan goes on at the second call.
+        for _ in 0..2 {
+            assert!(matches!(
+                cursor.filter(0, None, &mut registers).unwrap(),
+                IOResult::IO(_)
+            ));
+        }
+        assert!(matches!(
+            cursor.filter(0, None, &mut registers).unwrap(),
+            IOResult::Done(true)
+        ));
+        assert_eq!(code.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let value = Value::from_i64;
+        assert_eq!(row(&mut cursor), [value(10), value(0), value(20), value(0)]);
+        for _ in 0..2 {
+            assert!(matches!(cursor.next().unwrap(), IOResult::IO(_)));
+        }
+        assert!(matches!(cursor.next().unwrap(), IOResult::Done(true)));
+        assert_eq!(row(&mut cursor), [value(10), value(1), value(20), value(1)]);
+        assert_eq!(cursor.rowid(), Some(2));
+        assert!(matches!(cursor.next().unwrap(), IOResult::Done(false)));
+    }
+
+    /// A cursor of a function in FROM with `calls` calls of one [WaitingCode], which is also
+    /// returned.
+    fn waiting_scan(calls: usize) -> (Arc<WaitingCode>, VirtualTableCursor) {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = crate::Database::open_file(
+            io,
+            ":memory:",
+            Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new(
+                crate::security::roles::SessionRole::Superuser,
+            ))
+            .unwrap();
+        let column = ast::ValueType {
+            ty: ast::DialectType::plain(ast::TypeId(1)),
+            collation: ast::CollationId::NONE,
+        };
+        let code = Arc::new(WaitingCode {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let call = || FunctionScanCall {
+            site: crate::dialect::CallSite {
+                function: Some(ast::FunctionId(1)),
+                arguments: vec![column],
+                result: column,
+                input_collation: ast::CollationId::NONE,
+            },
+            code: code.clone(),
+            strict: true,
+            returns_set: true,
+            columns: vec![column, column],
+            definitions: None,
+        };
+        let scan = FunctionScan {
+            calls: std::iter::repeat_with(call).take(calls).collect(),
+            ordinality: false,
+        };
+        let now = crate::WallClockInstant { secs: 0, micros: 0 };
+        let times = crate::dialect::StatementTimes {
+            statement: now,
+            transaction: now,
+        };
+        let cursor =
+            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn, times));
+        (code, cursor)
     }
 }

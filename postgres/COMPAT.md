@@ -522,11 +522,11 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | SYSTEM_USER | ❌ Not supported | current_user, current_role and session_user are supported |
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |
-| unnest/array_agg | 🟡 Partial | array_agg works; unnest of one array works in FROM and as a whole item of a select list; unnest of several arrays, `unnest(a, b)`, fails with 0A000 |
+| unnest/array_agg | 🟡 Partial | array_agg works; unnest of one array works in FROM and as a whole item of a select list; unnest of several arrays, `unnest(a, b)`, works in FROM |
 | Upsert (INSERT ... ON CONFLICT DO ...) | ✅ Supported | DO NOTHING and DO UPDATE SET ... (with EXCLUDED and conflict targets) |
 | Window functions | ❌ Not supported | Each call with an OVER clause fails with 0A000 |
 | WITHIN GROUP clause | ❌ Not supported | mode(), percentile_cont() and percentile_disc() fail with 0A000 |
-| WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`; rejected on other functions and on ROWS FROM with several functions. Two columns with the same name, as in `generate_series(1, 2) WITH ORDINALITY AS ordinality`, are rejected. The ordinality column has type `bigint`, as in PostgreSQL |
+| WITH ORDINALITY clause | 🟡 Partial | Works on generate_series(), unnest(), json_each(), current_schema(), current_database(), version(), and on json_to_record / json_to_recordset and their jsonb_ variants in `ROWS FROM (f(...) AS (...))`, and on `ROWS FROM` with several of these functions; rejected on other functions. The ordinality column has type `bigint`, as in PostgreSQL |
 | WITH queries (Common Table Expressions) | ✅ Supported | Including WITH RECURSIVE; MATERIALIZED hints accepted |
 | Writable WITH queries (Common Table Expressions) | ❌ Not supported | "CTE query is not a SELECT statement" |
 
@@ -630,7 +630,7 @@ IMMUTABLE); a CHECK constraint and a DEFAULT allow it.
 | json_strip_nulls | 🟡 Partial | Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; as in PostgreSQL, a text or jsonb argument fails with `42883`, and `jsonb_strip_nulls` takes jsonb |
 | json_each | 🟡 Partial | Returns `key` (text) and `value` (json), accepts WITH ORDINALITY and column aliases. Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; as in PostgreSQL, a text or jsonb argument fails with `42883`. `jsonb_each`, `json_each_text` and `jsonb_each_text` work in FROM. In a select list, these functions fail with 0A000, because they return several columns |
 | Table functions of SQLite (json_tree, completion, ...) | ❌ Not supported | A call fails with `42883`, as PostgreSQL has no such function. So do the `pragma_*` functions |
-| json_to_record / json_to_recordset (and jsonb_ variants) | 🟡 Partial | Work with a column definition list, after the alias or inside ROWS FROM (); WITH ORDINALITY works on the ROWS FROM form; ROWS FROM with several functions is not supported; error messages for malformed input differ from PostgreSQL; an array column (`int[]`) accepts an array literal string such as `"{1,2}"`, and a JSON array fails with 0A000 |
+| json_to_record / json_to_recordset (and jsonb_ variants) | 🟡 Partial | Work with a column definition list, after the alias or inside ROWS FROM (); WITH ORDINALITY works on the ROWS FROM form; error messages for malformed input differ from PostgreSQL; an array column (`int[]`) accepts an array literal string such as `"{1,2}"`, and a JSON array fails with 0A000 |
 | SQL/JSON constructors | ❌ Not supported | |
 | SQL/JSON: datetime() | ❌ Not supported | |
 | SQL/JSON IS JSON | ❌ Not supported | Rejected with 0A000 |

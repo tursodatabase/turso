@@ -214,3 +214,193 @@ test function-in-from-sees-the-now-of-its-statement {
 expect {
     t|t
 }
+
+# ROWS FROM with several calls runs them side by side. A call with no more
+# rows gives NULLs until no call has more rows.
+test rows-from-with-several-functions-pads-the-shorter-ones-with-null {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(5, 7)) AS t(a, b);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(5, 7)) WITH ORDINALITY AS t(a, b, n);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), upper('x')) AS t(a, b);
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, NULL::int)) AS t(a, b);
+    SELECT count(*) FROM ROWS FROM (generate_series(1, 0), unnest('{}'::int[])) AS t(a, b);
+}
+expect {
+    1|5
+    2|6
+    |7
+    1|5|1
+    2|6|2
+    |7|3
+    1|X
+    2|
+    1|
+    2|
+    0
+}
+
+# The table takes the name of the first function. With several functions, the
+# table alias does not name the column of a function that returns one value.
+test rows-from-with-several-functions-names-its-columns-after-the-functions {
+    SELECT generate_series.* FROM ROWS FROM (generate_series(1, 2), unnest(ARRAY['a']));
+    SELECT unnest FROM ROWS FROM (generate_series(1, 2), unnest(ARRAY['a'])) AS t;
+}
+expect {
+    1|a
+    2|
+    a
+    
+}
+
+test rows-from-with-several-functions-reads-an-earlier-table {
+    CREATE TABLE rows_from_source (id int, n int, a text[]);
+    INSERT INTO rows_from_source VALUES (1, 2, ARRAY['x']), (2, 1, ARRAY['y', 'z']);
+    SELECT s.id, t.* FROM rows_from_source s, ROWS FROM (generate_series(1, s.n), unnest(s.a)) AS t(g, u) ORDER BY 1, 2, 3;
+}
+expect {
+    1|1|x
+    1|2|
+    2|1|y
+    2||z
+}
+
+test rows-from-with-several-functions-cannot-have-a-column-definition-list {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3)) AS t(a int, b int);
+}
+@sqlstate 42601
+expect error {
+    ROWS FROM\(\) with multiple functions cannot have a column definition list
+}
+
+test rows-from-with-several-functions-and-a-column-definition-list-inside {
+    SELECT * FROM ROWS FROM (json_to_record('{"a":1}') AS (a int), generate_series(1, 2)) AS t;
+    SELECT * FROM ROWS FROM (json_to_record('{"a":1}') AS (a int), generate_series(1, 2)) WITH ORDINALITY AS t(x, y, z);
+}
+expect {
+    1|1
+    |2
+    1|1|1
+    |2|2
+}
+
+# A name inside ROWS FROM is a function, also when a WITH query has that name.
+test rows-from-calls-a-function-with-the-name-of-a-recursive-query {
+    WITH RECURSIVE generate_series(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT s.n + x.a FROM generate_series s, ROWS FROM (generate_series(1, 1), generate_series(1, 1)) AS x(a, b) WHERE s.n < 3
+    )
+    SELECT n FROM generate_series;
+}
+expect {
+    1
+    2
+    3
+}
+
+test from-calls-a-function-with-the-name-of-a-recursive-query {
+    WITH RECURSIVE generate_series(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT s.n + x FROM generate_series s, generate_series(1, 1) x WHERE s.n < 3
+    )
+    SELECT n FROM generate_series;
+}
+expect {
+    1
+    2
+    3
+}
+
+test rows-from-refuses-an-aggregate {
+    SELECT * FROM ROWS FROM (count(1), generate_series(1, 2));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test rows-from-refuses-an-aggregate-after-another-function {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), sum(1));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test from-refuses-an-aggregate {
+    SELECT * FROM count(1);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test from-refuses-an-aggregate-of-a-column-on-its-left {
+    SELECT * FROM generate_series(1, 2) g, max(g) m;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+test rows-from-refuses-a-window-function {
+    SELECT * FROM ROWS FROM (row_number(), generate_series(1, 2));
+}
+@sqlstate 42809
+expect error {
+    window function row_number requires an OVER clause
+}
+
+# PostgreSQL refuses to join on a name that one side has twice.
+test join-using-a-name-that-the-right-function-has-twice {
+    SELECT * FROM generate_series(1, 2) y(a) JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test join-using-a-name-that-the-left-function-has-twice {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) JOIN generate_series(1, 2) y(a) USING (a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test natural-join-on-a-name-that-the-right-function-has-twice {
+    SELECT * FROM generate_series(1, 2) y(a) NATURAL JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in right table
+}
+
+test natural-join-on-a-name-that-the-left-function-has-twice {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) NATURAL JOIN generate_series(1, 2) y(a);
+}
+@sqlstate 42702
+expect error {
+    common column name "a" appears more than once in left table
+}
+
+test join-using-the-name-of-both-columns-of-unnest {
+    SELECT * FROM generate_series(1, 2) y(unnest) LEFT JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) USING (unnest);
+}
+@sqlstate 42702
+expect error {
+    common column name "unnest" appears more than once in right table
+}
+
+test join-using-one-column-of-a-function-with-several-columns {
+    SELECT * FROM unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, b) JOIN generate_series(1, 2) y(b) USING (b) ORDER BY 1;
+    SELECT * FROM generate_series(1, 2) y(b) NATURAL JOIN unnest(ARRAY[5, 1], ARRAY[1, 2]) x(a, a) ORDER BY 1, 2;
+}
+expect {
+    1|5
+    2|1
+    1|1|2
+    1|5|1
+    2|1|2
+    2|5|1
+}
