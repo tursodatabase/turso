@@ -4135,8 +4135,21 @@ impl Pager {
         );
         self.subjournal_page_if_required(page)?;
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
+        let page_id = page.get().id();
+        // All pagers use the same page 1 until the database is initialized. Its flag can come from
+        // another pager.
+        if page.is_dirty() && !page.is_spilled() && page_id != DatabaseHeader::PAGE_ID {
+            turso_debug_assert!(
+                self.dirty_pages.read().contains(page_id as u32),
+                "a dirty page must be in the set of dirty pages",
+                { "page_id": page_id }
+            );
+            // A spill in progress does not write this change.
+            page.clear_wal_tag();
+            return Ok(());
+        }
         let mut dirty_pages = self.dirty_pages.write();
-        dirty_pages.insert(page.get().id() as u32);
+        dirty_pages.insert(page_id as u32);
         // Notify cache before marking dirty (page was evictable, now it won't be)
         // Only notify if page wasn't already dirty, or if it was spilled
         // State before set_dirty():
@@ -4144,7 +4157,7 @@ impl Pager {
         // - dirty + spilled page: evictable -> set_dirty() clears spilled and makes it unevictable
         // - dirty + not spilled page: already unevictable -> no cache accounting change
         if !page.is_dirty() || page.is_spilled() {
-            let key = PageCacheKey::new(page.get().id());
+            let key = PageCacheKey::new(page_id);
             self.page_cache.write().notify_page_dirty(key);
         }
         page.set_dirty();
