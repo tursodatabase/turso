@@ -2345,6 +2345,51 @@ fn c_and_native_tables_share_cursor_dispatch() {
     );
 }
 
+/// VACUUM loads the schema again, which makes a new instance of each virtual table.
+#[test]
+fn virtual_table_can_be_renamed_after_vacuum() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &Arc::new(Mutex::new(Vec::new())));
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+    collect(&mut insert, &queue);
+    conn.execute("VACUUM").unwrap();
+    conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let mut select = conn.prepare("SELECT value FROM t2").unwrap();
+    assert_eq!(
+        collect(&mut select, &queue),
+        vec![vec![Value::from_i64(13)]]
+    );
+}
+
+/// A connection with the module `rows`, whose tables are writable and record their callbacks
+/// in `events`. VACUUM is enabled.
+fn writable_rows_connection(
+    queue: &Arc<Mutex<Vec<Completion>>>,
+    events: &Arc<Mutex<Vec<&'static str>>>,
+) -> Arc<Connection> {
+    // VACUUM does not run on `:memory:`, and connections of one process share a database by
+    // its path.
+    static DATABASES: AtomicUsize = AtomicUsize::new(0);
+    let path = format!("rows-{}.db", DATABASES.fetch_add(1, Ordering::SeqCst));
+    let options = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(turso_core::DatabaseOpts::new().with_vacuum(true))
+        .native_module(
+            "rows",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(Vec::new())),
+                events: events.clone(),
+                writable: true,
+            },
+        );
+    Database::open(Arc::new(MemoryIO::new()), &path, options)
+        .unwrap()
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
+
 fn connection(options: OpenOptions) -> Arc<Connection> {
     Database::open(Arc::new(MemoryIO::new()), ":memory:", options)
         .unwrap()
