@@ -776,3 +776,25 @@ fn incomplete_encryption_setup_refuses_page_layout_changes() {
     }
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
+
+/// A reload after an external restore adds WAL frames without SQL, so it
+/// checks for an incomplete setup too.
+#[test]
+fn incomplete_encryption_setup_refuses_a_wal_reload() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(cipher_sql(CIPHER)).unwrap();
+        let error = conn
+            .reload_wal_after_external_restore()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("encryption setup is incomplete"), "{error}");
+
+        conn.execute(key_sql(KEY)).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
