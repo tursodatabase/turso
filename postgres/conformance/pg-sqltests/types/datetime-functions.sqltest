@@ -496,7 +496,6 @@ expect {
     2|2026-01-01 00:00:00|2020-01-01 00:00:00+00
 }
 
-@compat-gap "syntax:window-function"
 test make-timestamp-of-a-smallint-inside-an-aggregate {
     CREATE TABLE t (m smallint);
     INSERT INTO t VALUES (3), (1);
@@ -509,10 +508,6 @@ test make-timestamp-of-a-smallint-inside-an-aggregate {
 expect {
     1|2020-01-01 00:00:01|0|1
     1|2020-03-01 00:00:01|1|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 test interval-functions-by-name {

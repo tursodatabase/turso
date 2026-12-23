@@ -2540,17 +2540,12 @@ expect @tursopg error {
     a call of the SQL function obj_description that reads an argument with an aggregate call in a subquery of its body is not supported
 }
 
-@compat-gap "function:col_description"
 test col-description-of-a-window-function-has-no-bigint-form {
     SELECT col_description(oid, row_number() OVER ()) FROM pg_namespace WHERE nspname = 'public';
 }
 @sqlstate 42883
 expect error {
     function col_description\(oid, bigint\) does not exist
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 @compat-gap "function:obj_description"
