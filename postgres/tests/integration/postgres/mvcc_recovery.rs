@@ -213,7 +213,12 @@ fn recovery_reads_index_keys_older_than_a_label_put_between_their_labels() {
         ],
         &[
             "INSERT INTO u VALUES ('sad')",
+            "BEGIN",
+            "ALTER TYPE mood ADD VALUE 'odd' BEFORE 'sad'",
+            "ROLLBACK",
+            "BEGIN",
             "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "COMMIT",
             "INSERT INTO t VALUES (4, 'ok'), (6, NULL)",
             "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
             "INSERT INTO t VALUES (3, 'meh'), (5, 'meh')",

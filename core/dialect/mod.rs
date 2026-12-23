@@ -361,6 +361,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// empty.
     fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
+    /// Called with the schema of a transaction that has committed, before another connection
+    /// can get this schema. PostgreSQL: a new enum label can be used from now on. SQLite does
+    /// nothing.
+    fn schema_committed(&self, schema: &Schema);
+
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
     /// Resolve a function name in user SQL to the engine's function IR.

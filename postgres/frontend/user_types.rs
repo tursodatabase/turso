@@ -38,7 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
-use crate::enum_labels::EnumLabels;
+use crate::enum_labels::{EnumLabels, NewEnumRows};
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -79,6 +79,7 @@ pub(crate) struct TypeCatalog {
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
     /// Shared by all catalogs of the open database.
     enum_labels: Arc<EnumLabels>,
+    new_enum_rows: NewEnumRows,
 }
 
 /// A pg_constraint row of a domain.
@@ -279,6 +280,10 @@ impl TypeCatalog {
 
     pub(crate) fn enum_labels(&self) -> &EnumLabels {
         &self.enum_labels
+    }
+
+    pub(crate) fn new_enum_rows(&self) -> &NewEnumRows {
+        &self.new_enum_rows
     }
 
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
@@ -2318,6 +2323,7 @@ impl CatalogApply for EnumCreated {
             let types = Arc::make_mut(&mut state.types);
             types.add_type(enum_type)?;
             types.add_type(array_type)?;
+            types.new_enum_rows.add(type_oid);
             for (position, (label, &oid)) in self.labels.iter().zip(&oids[2..]).enumerate() {
                 types.add_label(
                     type_oid,
@@ -2480,14 +2486,17 @@ impl CatalogApply for EnumLabelAdded {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
-            Arc::make_mut(&mut state.types).add_label(
+            let types = Arc::make_mut(&mut state.types);
+            types.add_label(
                 self.type_oid,
                 EnumLabel {
                     oid,
                     sort_order: self.sort_order,
                     label: self.label.clone(),
                 },
-            )
+            )?;
+            types.new_enum_rows.add(oid);
+            Ok(())
         })
     }
 }

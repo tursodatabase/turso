@@ -138,6 +138,7 @@ pub const ERRCODE_TOO_MANY_ARGUMENTS: &str = "54023";
 pub const ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
 pub const ERRCODE_OBJECT_IN_USE: &str = "55006";
 pub const ERRCODE_LOCK_NOT_AVAILABLE: &str = "55P03";
+pub const ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE: &str = "55P04";
 
 // Class 57 - Operator Intervention
 pub const ERRCODE_QUERY_CANCELED: &str = "57014";

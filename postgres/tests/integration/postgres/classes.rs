@@ -1955,6 +1955,45 @@ fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) 
     );
 }
 
+/// No connection can use a label before the transaction that adds it commits. After that every
+/// connection can.
+#[turso_macros::test(mvcc)]
+fn a_label_that_a_transaction_adds_is_used_by_each_connection_after_the_commit(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    let run = |conn: &turso_pg::PgConnection, sql: &str| conn.execute(sql).unwrap();
+    let insert_meh = "INSERT INTO t VALUES ('meh')";
+    let sqlstate = |conn: &turso_pg::PgConnection| conn.execute(insert_meh).unwrap_err().sqlstate;
+
+    run(&first, "CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    run(&first, "CREATE TABLE t (m mood)");
+    run(&first, "CREATE INDEX t_m ON t (m)");
+    run(&first, "INSERT INTO t VALUES ('ok'), ('sad')");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    assert_eq!(sqlstate(&second), "22P02");
+    assert_eq!(sqlstate(&first), "55P04");
+    run(&first, "ROLLBACK");
+    assert_eq!(sqlstate(&first), "22P02");
+    assert_eq!(sqlstate(&second), "22P02");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    run(&first, "COMMIT");
+    run(&second, "BEGIN");
+    run(&second, insert_meh);
+    run(&second, "COMMIT");
+    run(&first, insert_meh);
+    for conn in [&first, &second] {
+        assert_eq!(
+            rows(conn, "SELECT m::text AS label FROM t ORDER BY m"),
+            "sad ; meh ; meh ; ok"
+        );
+    }
+}
+
 fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     oids_of(
         conn,
@@ -2238,4 +2277,58 @@ fn generated_array_column_keeps_its_element_and_dimensions_after_reopen() {
     let rows = pg.query("SELECT atttypid = 'mood[]'::regtype::oid FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'items'")
         .unwrap().unwrap().run_collect_rows().unwrap();
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
+/// Another connection can use a new enum label as soon as it can see it, also when the
+/// connection that added the label has not finished its COMMIT.
+#[turso_macros::test(mvcc)]
+fn a_label_can_be_used_while_its_transaction_finishes_the_commit(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    use turso_core::mvcc::database::CommitYieldPoint;
+    use turso_core::mvcc::yield_hooks::YieldPointMarker;
+    use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+    use turso_core::StepResult;
+
+    /// Pauses a commit after other connections can read what it wrote.
+    #[derive(Debug, Default)]
+    struct PauseBeforeEndOfCommit(std::sync::atomic::AtomicBool);
+
+    impl YieldInjector for PauseBeforeEndOfCommit {
+        fn should_yield(&self, _instance: u64, _key: u64, point: YieldPoint) -> bool {
+            point == CommitYieldPoint::BeforeFinishCommittedTx.point()
+                && !self.0.swap(true, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    let labels = "SELECT enum_range(NULL::mood)::text";
+    assert_eq!(rows(&second, labels), "{sad,ok}");
+
+    let pause = Arc::new(PauseBeforeEndOfCommit::default());
+    let mut add_label = first.prepare("ALTER TYPE mood ADD VALUE 'happy'").unwrap();
+    first.inner().set_yield_injector(Some(pause.clone()));
+    let mut labels_during_commit = None;
+    loop {
+        match add_label.step().unwrap() {
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                let paused = pause.0.load(std::sync::atomic::Ordering::Relaxed);
+                if paused && labels_during_commit.is_none() {
+                    labels_during_commit = Some(rows(&second, labels));
+                }
+                db.io.step().unwrap();
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    first.inner().set_yield_injector(None);
+    // Only a commit in MVCC mode has the pause.
+    if first.inner().mvcc_enabled() {
+        assert_eq!(labels_during_commit.as_deref(), Some("{sad,ok,happy}"));
+    }
+    assert_eq!(rows(&second, labels), "{sad,ok,happy}");
 }

@@ -197,6 +197,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// `enumsortorder` of the label. Unlike [Self::enum_type_of_label], it also knows a label
     /// that is newer than this session's catalog. None when no row has the oid.
     fn enum_sort_order(&self, label: Oid) -> Option<f32>;
+
+    /// `EnumTypeUncommitted` and `EnumUncommitted` of `pg_enum.c`: whether the running
+    /// transaction created the enum with the oid `oid`, or added the label with this oid.
+    fn enum_row_is_uncommitted(&self, oid: Oid) -> bool;
 }
 
 /// A column of a relation: the columns of its row of pg_attribute that the
@@ -471,6 +475,10 @@ impl CatalogLookup for FixedSession {
             .iter()
             .find_map(|enum_type| enum_type.label_by_oid(label))
             .map(|label| label.sort_order)
+    }
+
+    fn enum_row_is_uncommitted(&self, _oid: Oid) -> bool {
+        false
     }
 
     fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {

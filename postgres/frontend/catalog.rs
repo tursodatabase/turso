@@ -327,6 +327,12 @@ impl Dialect for PostgresDialect {
         crate::schema_state::apply_recovered_rows(schema, rows, &self.enum_labels)
     }
 
+    fn schema_committed(&self, schema: &Schema) {
+        if let Some(state) = crate::schema_state::schema_state(schema) {
+            state.types.new_enum_rows().commit();
+        }
+    }
+
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,

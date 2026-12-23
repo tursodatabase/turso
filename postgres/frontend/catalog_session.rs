@@ -194,6 +194,10 @@ impl CatalogLookup for CatalogSession {
         self.catalog.user_types().enum_labels().sort_order(label)
     }
 
+    fn enum_row_is_uncommitted(&self, oid: Oid) -> bool {
+        self.catalog.user_types().new_enum_rows().contains(oid)
+    }
+
     fn parse_type_string(&self, str: &str, soft: bool) -> Result<SoftResult<(Oid, i32)>> {
         let written = match parse_type_name(str) {
             Ok(written) => written,

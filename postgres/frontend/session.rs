@@ -1714,18 +1714,6 @@ impl DeferredOperation {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        // FIXME(pg-user-types): PostgreSQL accepts ADD VALUE in a transaction
-                        // block, and fails with 55P04 only when the block uses the new label.
-                        // This frontend fails with 0A000 for ADD VALUE in a block.
-                        if matches!(stmt.stmt, PgTypeStmt::AddEnumValue { .. })
-                            && !conn.get_auto_commit()
-                        {
-                            return Err(sqlstate_error(
-                                ERRCODE_FEATURE_NOT_SUPPORTED,
-                                "ALTER TYPE ... ADD VALUE inside a transaction block is not supported",
-                                None,
-                            ));
-                        }
                         // CREATE DOMAIN stores its DEFAULT and CHECKs as text, so their names are
                         // resolved in the statement, as in CREATE TABLE.
                         let sql = Cow::Borrowed(stmt.sql.as_str());
