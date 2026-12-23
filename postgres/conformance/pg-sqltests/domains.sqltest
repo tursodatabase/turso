@@ -231,6 +231,16 @@ expect error {
     value for domain md violates check constraint "md_check"
 }
 
+# The DEFAULT of the built-in domain information_schema.time_stamp is CURRENT_TIMESTAMP(2).
+test built-in-domain-default-fills-an-omitted-column {
+    CREATE TABLE t (a int, b information_schema.time_stamp);
+    INSERT INTO t (a) VALUES (1);
+    SELECT b IS NOT NULL FROM t;
+}
+expect {
+    t
+}
+
 test domain-check-keeps-the-relation-that-it-names {
     CREATE TABLE h1 (a int);
     CREATE DOMAIN rc AS regclass CHECK (VALUE <> 'h1'::regclass);

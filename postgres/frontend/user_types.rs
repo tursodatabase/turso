@@ -1521,6 +1521,18 @@ pub(crate) fn domain_constraints(
     })
 }
 
+/// Port of `get_typdefault`: the unbound DEFAULT of a type. None when it has no DEFAULT.
+pub(crate) fn type_default(ty: Oid) -> turso_core::Result<Option<turso_core::ast::Expr>> {
+    // FIXME(pg-catalog): PostgreSQL reads typdefaultbin. Here the text in typdefault, which
+    // PostgreSQL printed from it, is parsed again. Example: `CURRENT_TIMESTAMP(2)` of
+    // information_schema.time_stamp.
+    // CREATE DOMAIN refuses a DEFAULT, so only a built-in type has one.
+    PgType::by_oid(ty)
+        .and_then(|builtin| builtin.typdefault)
+        .map(|text| turso_pg_parser::type_stmt::domain_default(text).map_err(sql_parse_error))
+        .transpose()
+}
+
 /// The constraints of a built-in information_schema domain.
 fn builtin_domain_constraints(
     domain: &PgType,

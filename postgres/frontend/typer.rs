@@ -387,6 +387,10 @@ impl DialectTyper for PgTyper {
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints> {
         crate::user_types::domain_constraints(self.catalog.user_types(), domain.0)
     }
+
+    fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>> {
+        crate::user_types::type_default(ty.0)
+    }
 }
 
 /// How core compares a child value with a parent key value of a foreign key.
