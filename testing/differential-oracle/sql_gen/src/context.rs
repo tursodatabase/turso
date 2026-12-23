@@ -168,6 +168,9 @@ pub struct Context {
     /// trigger body writes. Such a body keeps its column list when the table
     /// is dropped and created again with other columns.
     trigger_insert_targets: HashSet<String>,
+    /// Whether the generator writes the body of a trigger now. The body
+    /// runs later, maybe in a transaction and for many rows of a statement.
+    writes_trigger_body: bool,
     /// The declared type name of each column, such as `smallint` or
     /// `varchar(8)`, keyed by qualified table name and column name. The schema
     /// keeps only the type family, so value generation reads the range or
@@ -200,6 +203,7 @@ impl Context {
             generated_correlated_subquery: false,
             generated_expression_subquery: false,
             trigger_insert_targets: HashSet::new(),
+            writes_trigger_body: false,
             transaction: TransactionState::default(),
             stored_literals: HashMap::new(),
             column_type_names: HashMap::new(),
@@ -439,6 +443,19 @@ impl Context {
     /// table name.
     pub(crate) fn trigger_inserts_into(&self, table: &str) -> bool {
         self.trigger_insert_targets.contains(table)
+    }
+
+    /// Run `func` while the generator writes the body of a trigger.
+    pub(crate) fn in_trigger_body<T>(&mut self, func: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.writes_trigger_body, true);
+        let result = func(self);
+        self.writes_trigger_body = outer;
+        result
+    }
+
+    /// Whether the generator writes the body of a trigger now.
+    pub(crate) fn writes_trigger_body(&self) -> bool {
+        self.writes_trigger_body
     }
 
     /// How often avoiding `gap` changed a choice of the generator.

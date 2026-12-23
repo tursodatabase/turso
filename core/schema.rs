@@ -4170,6 +4170,7 @@ impl Schema {
                         },
                     },
                     comparison_affinity: Affinity::Blob,
+                    restrict_trigger_affinity: Affinity::Blob,
                     comparison: typed_key_column_comparison(
                         typer,
                         fk,
@@ -4191,6 +4192,14 @@ impl Schema {
                     },
                     comparison_affinity: crate::translate::expr::do_comparison_affinity(
                         parent_column.affinity(),
+                        child_column.affinity(),
+                    ),
+                    restrict_trigger_affinity: crate::translate::expr::do_comparison_affinity(
+                        if parent_is_rowid {
+                            Affinity::Integer
+                        } else {
+                            Affinity::None
+                        },
                         child_column.affinity(),
                     ),
                     comparison: ForeignKeyComparison::StoredValues,

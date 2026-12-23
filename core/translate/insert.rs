@@ -38,7 +38,7 @@ use crate::{
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
-            ChildRowWrite,
+            ChildRowWrite, ChildRowsSearch,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -1370,18 +1370,14 @@ fn emit_row_for_before_triggers(
 fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table_references: &TableReferences,
+    target_table: &JoinedTable,
     returning_subqueries: &mut [NonFromClauseSubquery],
     reg_columns_start: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
 ) -> Result<()> {
-    let target_table = table_references
-        .joined_tables()
-        .first()
-        .expect("INSERT RETURNING target table must exist");
     let cache_state = seed_returning_row_image_in_cache(
-        table_references,
+        target_table,
         reg_columns_start,
         rowid_reg,
         resolver,
@@ -4094,11 +4090,15 @@ pub(super) fn emit_insert_returning_row(
     returning_buffer: Option<&ReturningBufferCtx>,
     layout: &ColumnLayout,
 ) -> Result<()> {
+    let target_table = table_references
+        .joined_tables()
+        .first()
+        .expect("INSERT RETURNING target table must exist");
     if !returning_subqueries.is_empty() {
         emit_returning_subqueries(
             program,
             resolver,
-            table_references,
+            target_table,
             returning_subqueries,
             columns_start_reg,
             rowid_reg,
@@ -4109,6 +4109,7 @@ pub(super) fn emit_insert_returning_row(
     emit_returning_results(
         program,
         table_references,
+        target_table,
         result_columns,
         columns_start_reg,
         rowid_reg,
@@ -4689,6 +4690,7 @@ fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
+            ChildRowsSearch::ScanChildren,
             new_pk_start,
             None,
             database_id,
