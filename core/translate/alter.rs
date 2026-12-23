@@ -12,7 +12,7 @@ use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
 use crate::types::StrictType;
-use crate::{turso_assert, turso_assert_eq, turso_assert_ne};
+use crate::{turso_assert, turso_assert_eq, turso_assert_ne, CaptureDataChangesExt};
 use compact_str::CompactString;
 
 use super::{
@@ -32,7 +32,10 @@ use crate::{
     },
     storage::pager::CreateBTreeFlags,
     translate::{
-        emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
+        emitter::{
+            emit_check_can_change_cdc_table, emit_check_constraints,
+            gencol::compute_virtual_columns, Resolver,
+        },
         expr::{
             bind_generated_column, bind_self_reference, emit_stored_column,
             translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
@@ -1311,6 +1314,22 @@ pub(super) fn translate_alter_table(
                         });
                     }
                 }
+            }
+
+            if database_id == crate::MAIN_DB_ID
+                && namespace.id == NamespaceId::ROOT
+                && program
+                    .capture_data_changes_info()
+                    .table()
+                    .is_some_and(|cdc_table| {
+                        crate::schema::ident::same(
+                            connection.ident_rules(),
+                            cdc_table,
+                            &normalized_old_name,
+                        )
+                    })
+            {
+                emit_check_can_change_cdc_table(program);
             }
 
             let temp_schema_version = if !temp_triggers_to_rewrite.is_empty() {

@@ -2215,6 +2215,94 @@ fn test_cdc_commit_prepared_without_cdc_table_writes_record(db: TempDatabase) {
     );
 }
 
+/// COMMIT writes its record to the current CDC table. A transaction that
+/// captured changes must thus refuse a statement that turns off CDC or that
+/// changes or renames the table. The statements are compiled before the
+/// transaction starts, so the check must run with the statement.
+#[turso_macros::test(mvcc)]
+fn test_cdc_table_change_refused_after_captured_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    for (begin, commit) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        for change in [
+            "PRAGMA capture_data_changes_conn('off')",
+            "PRAGMA capture_data_changes_conn('id,other_cdc')",
+            "ALTER TABLE turso_cdc RENAME TO other_cdc",
+        ] {
+            let mut change_stmt = conn.prepare(change).unwrap();
+            conn.execute(begin).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let err = change_stmt.run_ignore_rows().expect_err(change).to_string();
+            assert!(
+                err.contains("in a transaction that captured changes"),
+                "{change}: {err}"
+            );
+            // The transaction stays open, and CDC stays on.
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute(commit).unwrap();
+
+            assert_eq!(
+                normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+                vec![
+                    v2_row(1, "t", 1, None, None, None),
+                    v2_row(-1, "t", 1, None, None, None),
+                    v2_commit(),
+                ],
+                "{begin}; {change}; {commit}"
+            );
+            conn.execute("DELETE FROM turso_cdc").unwrap();
+        }
+    }
+}
+
+/// An autocommit statement wrote its own COMMIT record, so an open reader does
+/// not stop a later statement that turns off CDC.
+#[turso_macros::test(mvcc)]
+fn test_cdc_turned_off_while_reader_is_open(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('off')")
+        .unwrap();
+    drop(reader);
+
+    assert!(conn.get_capture_data_changes_info().is_none());
+}
+
+/// The COMMIT record of an autocommit write closed its changes, also while an open
+/// reader delays its commit. So a new transaction can turn off CDC.
+#[turso_macros::test(mvcc)]
+fn test_cdc_turned_off_in_transaction_after_write_with_open_reader(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (50), (51)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('off')")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    drop(reader);
+
+    assert!(conn.get_capture_data_changes_info().is_none());
+}
+
 #[turso_macros::test]
 fn test_cdc_v2_schema_has_9_columns(db: TempDatabase) {
     let conn = db.connect_limbo();

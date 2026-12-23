@@ -1920,6 +1920,33 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     Ok(())
 }
 
+/// Emits an error for a statement that turns off CDC, or changes or renames its table, when the
+/// open transaction captured changes. `emit_cdc_explicit_commit_insns` writes the COMMIT record to
+/// the table that the capture setting names at COMMIT, so that must still be the table that has the
+/// changes.
+///
+/// Emit this before the statement writes anything.
+pub(super) fn emit_check_can_change_cdc_table(program: &mut ProgramBuilder) {
+    let ok_label = program.allocate_label();
+    let autocommit_reg = emit_is_autocommit(program);
+    program.emit_insn(Insn::If {
+        reg: autocommit_reg,
+        target_pc: ok_label,
+        jump_if_null: false,
+    });
+    emit_jump_if_nothing_captured(program, ok_label);
+    program.emit_insn(Insn::Halt {
+        constraint_info: None,
+        err_code: crate::error::SQLITE_ERROR,
+        description: CompactString::const_new(
+            "cannot turn off CDC or change its table in a transaction that captured changes",
+        ),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
+        description_reg: None,
+    });
+    program.preassign_label_to_next_insn(ok_label);
+}
+
 /// Returns the register of a flag that is 1 outside an explicit transaction, and 0 inside one.
 fn emit_is_autocommit(program: &mut ProgramBuilder) -> usize {
     let autocommit_reg = program.alloc_register();
