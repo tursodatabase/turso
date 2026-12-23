@@ -22,12 +22,13 @@ use crate::{
     storage::{
         pager::{BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
-            payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
-            PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
-            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
-            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-            FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
-            LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
+            payload_overflows, read_short_varint, read_u32, read_varint, read_varint_len,
+            write_varint, BTreeCell, DatabaseHeader, PageContent, PageSize, PageType,
+            TableInteriorCell, CELL_PTR_SIZE_BYTES, FREELIST_LEAF_PTR_SIZE,
+            FREELIST_TRUNK_HEADER_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+            FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+            INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
+            LEFT_CHILD_PTR_SIZE_BYTES,
         },
         state_machines::{
             AdvanceState, CountState, EmptyTableState, MoveToRightState, MoveToState, RewindState,
@@ -9869,8 +9870,9 @@ fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
 
 /// Adds the cells of `page` to `cells`, without the overflow cells of the page.
 ///
-/// A balance collects the cells of three pages. This function is not inlined, because the compiler
-/// keeps the values of the loop on the stack when it inlines the loop into the balance.
+/// A balance collects the cells of three pages. Thus there is one loop for each page type, and
+/// this function is not inlined: the compiler keeps the values of the loop on the stack when it
+/// inlines the loop into the balance.
 #[inline(never)]
 fn collect_cells(
     page: &PageContent,
@@ -9879,22 +9881,70 @@ fn collect_cells(
 ) -> Result<()> {
     let page_type = page.page_type()?;
     let max_local = payload_overflow_threshold_max(page_type, usable_space);
-    let min_local = payload_overflow_threshold_min(page_type, usable_space);
-    let (cell_pointers_start, cell_pointers_len) = page.cell_pointer_array_offset_and_size();
-    let cell_pointers = &page.as_ptr()[cell_pointers_start..][..cell_pointers_len];
-    for cell_pointer in cell_pointers.chunks_exact(CELL_PTR_SIZE_BYTES) {
-        let cell_pointer = u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]);
-        let (cell_start, cell_len, _) = page.cell_get_raw_region_at(
-            cell_pointer as usize,
-            usable_space,
-            max_local,
-            min_local,
-            page_type,
-        )?;
-        let cell = &mut page.as_ptr()[cell_start..cell_start + cell_len];
-        cells.push(to_static_buf(cell));
+    // The size of the payload and of the varint before it. `None` for a payload on overflow pages.
+    let payload_size = |cell: &[u8]| {
+        let (payload_size, len) = read_short_varint(cell)?;
+        (payload_size as usize <= max_local).then_some((payload_size as usize, len))
+    };
+    return match page_type {
+        PageType::IndexLeaf => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell)?;
+            Some(len + payload_size)
+        }),
+        PageType::IndexInterior => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+            Some(LEFT_CHILD_PTR_SIZE_BYTES + len + payload_size)
+        }),
+        PageType::TableLeaf => collect(page, usable_space, cells, |cell| {
+            let (payload_size, len) = payload_size(cell)?;
+            let rowid_len = read_varint_len(cell.get(len..)?).ok()?;
+            Some(len + rowid_len + payload_size)
+        }),
+        PageType::TableInterior => collect(page, usable_space, cells, |cell| {
+            let rowid_len = read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?;
+            Some(LEFT_CHILD_PTR_SIZE_BYTES + rowid_len)
+        }),
+    };
+
+    /// `size_of_cell` gives the size of the cell at the start of a slice. `None` means that the
+    /// cell has overflow pages or is corrupt.
+    #[inline(always)]
+    fn collect(
+        page: &PageContent,
+        usable_space: usize,
+        cells: &mut crate::alloc::Vec<&'static mut [u8]>,
+        size_of_cell: impl Fn(&[u8]) -> Option<usize>,
+    ) -> Result<()> {
+        let (cell_pointers_start, cell_pointers_len) = page.cell_pointer_array_offset_and_size();
+        let cell_pointers = &page.as_ptr()[cell_pointers_start..][..cell_pointers_len];
+        let buf = page.as_ptr();
+        for (cell_idx, cell_pointer) in cell_pointers.chunks_exact(CELL_PTR_SIZE_BYTES).enumerate()
+        {
+            let start = u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize;
+            let size = buf.get(start..).and_then(|cell| {
+                let size = size_of_cell(cell)?.max(MINIMUM_CELL_SIZE);
+                (size <= cell.len()).then_some(size)
+            });
+            let size = match size {
+                Some(size) => size,
+                None => size_of_unusual_cell(page, cell_idx, usable_space)?,
+            };
+            cells.push(to_static_buf(&mut buf[start..start + size]));
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The size of a cell with overflow pages, or the error of a corrupt cell.
+    #[cold]
+    #[inline(never)]
+    fn size_of_unusual_cell(
+        page: &PageContent,
+        cell_idx: usize,
+        usable_space: usize,
+    ) -> Result<usize> {
+        let (_, size) = page.cell_get_raw_region(cell_idx, usable_space)?;
+        Ok(size)
+    }
 }
 
 /// Makes `cells` the only cells of `page`. As rebuildPage in SQLite, it writes them in their order,

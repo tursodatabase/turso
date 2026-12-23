@@ -55,7 +55,7 @@ use super::sqlite3_ondisk::{
     FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
     FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
 };
-use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
+use super::sqlite3_ondisk::{read_short_varint, read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
 use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER};
 
@@ -277,16 +277,12 @@ impl IndexCells {
         let pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
         let cell = u16::from_be_bytes(*self.page.get(pointer..)?.first_chunk()?) as usize;
         let size_start = cell + self.child_pointer_size;
-        let (size, start) = match *self.page.get(size_start..)? {
-            [b0, ..] if b0 < 0x80 => (b0 as usize, size_start + 1),
-            [b0, b1, ..] if b1 < 0x80 => {
-                (((b0 & 0x7f) as usize) << 7 | b1 as usize, size_start + 2)
-            }
-            _ => return None,
-        };
+        let (size, size_len) = read_short_varint(self.page.get(size_start..)?)?;
+        let size = size as usize;
         if size > self.max_local {
             return None;
         }
+        let start = size_start + size_len;
         self.page.get(start..start + size)
     }
 }

@@ -1384,6 +1384,18 @@ pub fn read_varint(buf: &[u8]) -> Result<(u64, usize)> {
     }
 }
 
+/// The value and the length of a varint of one or two bytes at the start of
+/// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
+/// `buf` that is too short.
+#[inline(always)]
+pub(crate) fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    match *buf {
+        [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
+        [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
+        _ => None,
+    }
+}
+
 #[inline(always)]
 pub(crate) fn split_varint(buf: &[u8]) -> Result<(u64, &[u8])> {
     match buf {

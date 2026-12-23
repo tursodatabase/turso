@@ -15,8 +15,8 @@ use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
-    write_varint,
+    read_integer, read_short_varint, read_value, read_value_serial_type, read_varint,
+    try_read_integer, varint_len, write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -3325,18 +3325,6 @@ fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp:
         return None;
     }
     Some(lhs.cmp(rhs))
-}
-
-/// The value and the length of a varint of one or two bytes at the start of
-/// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
-/// `buf` that is too short.
-#[inline(always)]
-fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
-    match *buf {
-        [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
-        [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
-        _ => None,
-    }
 }
 
 /// [compare_payload_string] for the records that its fast path does not
