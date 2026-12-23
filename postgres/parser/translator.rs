@@ -3460,7 +3460,11 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // As in PostgreSQL's FigureColname, the last part of the name.
+                                // The value can be more than one table column: `i` in
+                                // `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
+                                last_string(&col_ref.fields)
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -9951,7 +9955,7 @@ mod tests {
                     if let ast::Expr::Id(name) = &**expr {
                         assert_eq!(name.as_str(), "id");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("id"))));
                 } else {
                     panic!("Expected expression result column for first column");
                 }
@@ -9965,7 +9969,7 @@ mod tests {
                     if let ast::Expr::Id(name) = &**expr {
                         assert_eq!(name.as_str(), "name");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("name"))));
                 } else {
                     panic!("Expected expression result column for second column");
                 }
@@ -10003,7 +10007,7 @@ mod tests {
                         assert_eq!(table_name.as_str(), "users");
                         assert_eq!(col_name.as_str(), "id");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("id"))));
                 } else {
                     panic!("Expected expression result column for first qualified column");
                 }
@@ -10018,7 +10022,7 @@ mod tests {
                         assert_eq!(table_name.as_str(), "t");
                         assert_eq!(col_name.as_str(), "name");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("name"))));
                 } else {
                     panic!("Expected expression result column for second qualified column");
                 }
@@ -10660,7 +10664,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM a, b CROSS JOIN LATERAL (SELECT a.x, b.y) s",
-                "SELECT * FROM a, b INNER JOIN LATERAL (SELECT a.x, b.y) s",
+                "SELECT * FROM a, b INNER JOIN LATERAL (SELECT a.x x, b.y y) s",
             ),
         ] {
             let parsed = crate::parse(sql).unwrap();
@@ -10675,11 +10679,11 @@ mod tests {
         for (sql, expected) in [
             (
                 "SELECT * FROM t1, LATERAL (SELECT t1.a) s",
-                "SELECT * FROM t1, LATERAL (SELECT t1.a) s",
+                "SELECT * FROM t1, LATERAL (SELECT t1.a a) s",
             ),
             (
                 "SELECT * FROM t1 LEFT JOIN LATERAL (SELECT t1.a) s ON true",
-                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a) s ON TRUE",
+                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a a) s ON TRUE",
             ),
             (
                 "SELECT * FROM t1, (SELECT 1) s",
@@ -12743,7 +12747,7 @@ mod tests {
             translate_to_sql(
                 "(SELECT a FROM t ORDER BY a LIMIT 1) UNION ALL (SELECT a FROM u ORDER BY a LIMIT 1)"
             ),
-            "SELECT * FROM (SELECT a FROM t ORDER BY a NULLS LAST LIMIT 1) UNION ALL SELECT * FROM (SELECT a FROM u ORDER BY a NULLS LAST LIMIT 1)"
+            "SELECT * FROM (SELECT a a FROM t ORDER BY a NULLS LAST LIMIT 1) UNION ALL SELECT * FROM (SELECT a a FROM u ORDER BY a NULLS LAST LIMIT 1)"
         );
         assert_eq!(
             translate_to_sql("((SELECT 1 UNION SELECT 2) LIMIT 1) UNION SELECT 3"),
@@ -12751,11 +12755,11 @@ mod tests {
         );
         assert_eq!(
             translate_to_sql("(WITH c AS (SELECT 1 AS x) SELECT x FROM c) UNION SELECT 2"),
-            "SELECT * FROM (WITH c AS (SELECT 1 x) SELECT x FROM c) UNION SELECT 2"
+            "SELECT * FROM (WITH c AS (SELECT 1 x) SELECT x x FROM c) UNION SELECT 2"
         );
         assert_eq!(
             translate_to_sql("SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 LIMIT 2"),
-            "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 NULLS LAST LIMIT 2"
+            "SELECT a a FROM t UNION SELECT a a FROM u ORDER BY 1 NULLS LAST LIMIT 2"
         );
         assert_not_supported(
             "(SELECT 1, 2 LIMIT 1) UNION SELECT 3, 4",
@@ -12800,7 +12804,7 @@ mod tests {
         let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
         assert_eq!(
             stmt.to_string(),
-            "SELECT DISTINCT ON (a, b + 1) a, b FROM t"
+            "SELECT DISTINCT ON (a, b + 1) a a, b b FROM t"
         );
         assert_translates("SELECT DISTINCT ON (a) a FROM t UNION SELECT 1");
         assert_translates("SELECT DISTINCT ON (a) a FROM t ORDER BY a COLLATE \"C\"");
