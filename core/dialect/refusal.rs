@@ -46,12 +46,9 @@ pub enum Refusal<'a> {
         kind: super::SelfReference,
     },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
-    /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
-    ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,
-        row_of_table: Option<&'a str>,
     },
     /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
@@ -60,6 +57,9 @@ pub enum Refusal<'a> {
         table: Option<&'a str>,
         column: &'a str,
     },
+    /// More than one table of one query has the name `table`, which stands for the row of a table.
+    /// Example: `SELECT t FROM t, other.t`.
+    AmbiguousTable { table: &'a str },
     /// No relation has the written name `name`.
     MissingRelation { name: &'a str },
     /// A scalar subquery has `columns` columns instead of one.
@@ -88,7 +88,9 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
-            Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
+            Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
+                LimboError::AmbiguousColumn
+            }
             Self::AggregateNotAllowed { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
@@ -147,7 +149,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: Some(table),
                 column,
-                ..
             }
             | Self::UnknownQualifier { table, column } => {
                 format!("no such column: {table}.{column}")
@@ -155,7 +156,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: None,
                 column,
-                ..
             } => format!("no such column: {column}"),
             Self::AmbiguousColumn {
                 table: Some(table),
@@ -165,6 +165,7 @@ impl Refusal<'_> {
                 table: None,
                 column,
             } => format!("ambiguous column name: {column}"),
+            Self::AmbiguousTable { table } => format!("ambiguous table name: {table}"),
             Self::MissingRelation { name } => format!("no such table: {name}"),
             Self::ScalarSubqueryColumnCount {
                 in_result_list: true,

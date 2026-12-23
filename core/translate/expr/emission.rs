@@ -2,7 +2,7 @@ use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
 use crate::translate::plan::{
-    result_column_name_from_subquery, JoinedTable, NonFromClauseSubquery,
+    result_column_name_from_subquery, whole_row_name, JoinedTable, NonFromClauseSubquery,
 };
 use crate::vdbe::builder::CursorType;
 use compact_str::CompactString;
@@ -166,7 +166,10 @@ pub fn process_returning_clause(
                     // A dialect can name a column without a name after a
                     // scalar subquery in it.
                     None => (
-                        result_column_name_from_subquery(expr, subqueries, resolver)
+                        whole_row_name(expr, table_references)
+                            .or_else(|| {
+                                result_column_name_from_subquery(expr, subqueries, resolver)
+                            })
                             .map(CompactString::from),
                         None,
                     ),

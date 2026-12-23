@@ -1434,7 +1434,7 @@ pub(super) fn parse_limit(
 /// Binds a copy of a LIMIT or OFFSET with the query's tables and the enclosing tables, also
 /// in its subqueries, and returns which query owns the columns it names. A column of the
 /// query comes before a column of an enclosing query. It returns `error`, the error of the
-/// bind without tables, when the copy names a hidden rowid or no column. Example:
+/// bind without tables, when the copy names no column. Example:
 /// PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
 #[expect(clippy::too_many_arguments)]
 fn row_count_column(
@@ -1465,9 +1465,8 @@ fn row_count_column(
         binder,
         connection,
     )?;
-    let (mut of_query, mut of_enclosing_query, mut rowid) = (false, false, false);
-    let mut read = |table: &TableInternalId, reads_rowid: bool| {
-        rowid |= reads_rowid;
+    let (mut of_query, mut of_enclosing_query) = (false, false);
+    let mut read = |table: &TableInternalId| {
         if joined_tables.iter().any(|t| t.internal_id == *table) {
             of_query = true;
         } else if outer_query_refs.iter().any(|t| t.internal_id == *table) {
@@ -1482,11 +1481,13 @@ fn row_count_column(
                 table,
                 column: _column,
                 is_rowid_alias: _is_rowid_alias,
-            } => read(table, false),
+            } => read(table),
+            // The row of a table reads its row id. A dialect that has a name for a row id does
+            // not ask for the columns.
             Expr::RowId {
                 database: _database,
                 table,
-            } => read(table, true),
+            } => read(table),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: _lhs,
@@ -1501,7 +1502,7 @@ fn row_count_column(
                     unreachable!("a bound subquery keeps its plan until it is emitted");
                 };
                 crate::translate::expr::for_each_outer_read(plan, &mut |outer_ref| {
-                    read(&outer_ref.internal_id, outer_ref.rowid_referenced);
+                    read(&outer_ref.internal_id);
                     Ok(())
                 })?;
             }
@@ -1509,11 +1510,6 @@ fn row_count_column(
         }
         Ok(WalkControl::Continue)
     })?;
-    // A hidden rowid is not a declared column. In PostgreSQL, which has no hidden rowid,
-    // `SELECT a FROM t LIMIT a + rowid` fails with 42703 for `rowid`.
-    if rowid {
-        return Err(error.clone());
-    }
     if of_query {
         return Ok(crate::dialect::RowCountColumn::OfQuery);
     }

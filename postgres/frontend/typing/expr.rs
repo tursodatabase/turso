@@ -106,11 +106,6 @@ impl ParseState<'_> {
             Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
                 Ok(*exprs.pop().expect("the list has one expression"))
             }
-            Expr::Qualified(_, column) if column.as_str() == "*" => {
-                // FIXME(pg-composite): `t.*` in an expression is a whole-row value. A typed node
-                // for a whole row replaces this refusal.
-                Err(Report::unsupported("a reference to a whole row is not supported").into())
-            }
             Expr::Unresolved(node) => self.transform_unresolved(*node),
             Expr::Binary(left, Operator::And, right) => {
                 self.transform_bool_expr(false, *left, *right)
@@ -233,6 +228,12 @@ impl ParseState<'_> {
                     format: CoercionForm::ImplicitCast,
                 }))
             }
+            Unresolved::WholeRow {
+                table,
+                stored,
+                row_id,
+                fields,
+            } => self.transform_whole_row_ref(table, stored, row_id, fields),
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
             Unresolved::SqlValueFunction {
                 function,
@@ -255,6 +256,63 @@ impl ParseState<'_> {
                 unreachable!("the binder replaces an ARRAY sublink with the result of its subquery")
             }
         }
+    }
+
+    /// `transformWholeRowRef` with `makeWholeRowVar`: the row of table `table` of the query as
+    /// one value of the row type of the table. Example: `t` in `SELECT to_json(t) FROM t`.
+    /// - `stored`: the table that the engine stores for `table`.
+    /// - `fields`: the columns of the table.
+    fn transform_whole_row_ref(
+        &mut self,
+        table: ast::TableInternalId,
+        stored: Option<ast::StoredTable>,
+        row_id: Option<Expr>,
+        fields: Vec<Expr>,
+    ) -> Result<Expr> {
+        // FIXME(pg-composite): makeWholeRowVar gives the row of a subquery, a join, VALUES and a
+        // CTE the type record, whose fields a registry of record types holds
+        // (assign_record_type_typmod). The typer has no such registry. The row of a catalog has
+        // the row type of the catalog, and the engine reads a catalog as a table with other
+        // columns. A registry of record types, and catalogs with the columns of pg_attribute,
+        // replace this refusal. Example: `SELECT s FROM (SELECT 1 AS a) s`.
+        let Some(stored) = stored else {
+            return Err(Report::unsupported(
+                "a reference to the row of a FROM item that is not a table of a user is not supported",
+            )
+            .into());
+        };
+        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint, a
+        // policy or an index expression. The printer of stored expressions writes no whole-row Var
+        // (get_variable), and a stored row needs the dropped columns of the row type. Both
+        // replace this refusal. Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
+        if table.is_self_table() {
+            return Err(Report::unsupported(format!(
+                "a reference to the row of table \"{}\" in a stored expression is not supported",
+                stored.name
+            ))
+            .into());
+        }
+        // FIXME(pg-composite): the catalog of the typer has the relations of the main database
+        // only, so a table that the engine stores for itself has no row type. A pg_class row for
+        // each stored table replaces this refusal.
+        let Some(reltype) = self.catalog.reltype_of_stored_table(&stored) else {
+            return Err(Report::unsupported(format!(
+                "a reference to the row of \"{}\" is not supported",
+                stored.name
+            ))
+            .into());
+        };
+        // The engine sees a row that an outer join left out by its row id.
+        assert!(
+            row_id.is_some(),
+            "each table of a user has a row id: the frontend refuses a table without one"
+        );
+        Ok(typed(Typed::WholeRow {
+            table,
+            row_id,
+            fields,
+            ty: TypeId(reltype),
+        }))
     }
 
     /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Returns an array of the column's

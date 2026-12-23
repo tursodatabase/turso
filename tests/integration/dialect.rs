@@ -2931,6 +2931,11 @@ mod typing {
                 "reading a sequence as a relation is not supported".to_string(),
             ))
         }
+
+        // As in PostgreSQL: the name of a table is the row of the table.
+        fn check_whole_row_reference(&self, _missing_column: Refusal<'_>) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -3859,6 +3864,20 @@ mod typing {
                         left: Some(left),
                         right,
                     } => *node = self.operator(&name.name, left, right, context)?,
+                    // The row of each table has the type record.
+                    ast::Unresolved::WholeRow {
+                        table,
+                        stored: _stored,
+                        row_id,
+                        fields,
+                    } => {
+                        *node = typed(Typed::WholeRow {
+                            table,
+                            row_id,
+                            fields,
+                            ty: RECORD,
+                        });
+                    }
                     other => {
                         return Err(LimboError::NotSupported(format!(
                             "the test dialect does not type {other:?}"
@@ -6372,6 +6391,61 @@ fn typed_tables_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Ar
     dialect.take_log();
     dialect.reset_calls();
     (dialect, db, conn)
+}
+
+/// The name of a table of the query that no column has is the row of the table, when the dialect
+/// accepts it. The code of the dialect makes the value from the columns. The value is NULL for a
+/// row that an outer join left out, also in a query that groups its rows.
+#[test]
+fn typer_reads_the_row_of_a_table() {
+    let (dialect, _db, conn) = typed_tables_db("typer_reads_the_row_of_a_table.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT CAST(t AS TEXT) FROM t",
+        &["'(1,x)'", "'(2,Y)'", "'(3,)'"],
+    );
+    assert_eq!(dialect.calls("row"), 3);
+    // The name that the query gives the table, and a column before a table.
+    check(
+        "SELECT CAST(x AS TEXT) FROM t AS x WHERE a = 1",
+        &["'(1,x)'"],
+    );
+    check("SELECT CAST(a AS TEXT) FROM t AS a WHERE a = 1", &["'1'"]);
+    // The row of a table of the query around a subquery.
+    check(
+        "SELECT (SELECT CAST(t AS TEXT)) FROM t WHERE a = 2",
+        &["'(2,Y)'"],
+    );
+    // A row that the outer join found is not NULL, and a row that it left out is NULL: the
+    // code of the row does not run for it.
+    dialect.reset_calls();
+    check(
+        "SELECT t.a, CAST(u AS TEXT), row_is_null(u) FROM t LEFT JOIN u ON t.a = u.a",
+        &["1|'(1,one)'|0", "2|NULL|1", "3|'(3,three)'|0"],
+    );
+    assert_eq!(dialect.calls("row"), 4);
+    // A query that groups its rows computes the row from the row that it sorted, which has the
+    // row id of the table.
+    check(
+        "SELECT t.a, count(u), list(CAST(u AS TEXT)) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a",
+        &["1|1|'(1,one)'", "2|0|NULL", "3|1|'(3,three)'"],
+    );
+    // A subquery in FROM has a row too, and no row id. The engine cannot tell a row of it that
+    // an outer join left out from a row of NULLs, and refuses the read.
+    check(
+        "SELECT CAST(s AS TEXT) FROM (SELECT a, c FROM u WHERE a = 1) AS s",
+        &["'(1,one)'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
+        "the row of a table without a row id that an outer join can leave out",
+    );
+    // A result column that is the row of a table has the name of the table in the query.
+    for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {
+        let statement = conn.prepare(sql).unwrap();
+        assert_eq!(statement.get_column_name(0), name, "{sql}");
+    }
 }
 
 /// A condition keeps a row only when it is true, not when it is false or NULL.

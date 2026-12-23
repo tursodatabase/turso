@@ -666,6 +666,8 @@ impl crate::typing::typer::ParseState<'_> {
                 | Typed::CoerceToDomain { .. }
                 | Typed::CoerceToDomainValue { .. }
                 | Typed::SqlValueFunction { .. } => {}
+                // A Var, as a column is.
+                Typed::WholeRow { .. } => return Ok(false),
                 Typed::DistinctFrom { .. }
                 | Typed::NullIf { .. }
                 | Typed::Case { .. }

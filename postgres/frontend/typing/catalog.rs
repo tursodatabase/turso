@@ -85,6 +85,10 @@ pub(crate) trait Catalog: Send + Sync {
     /// The pg_collation row `name` of schema `namespace` for `encoding`,
     /// where -1 is the row for every encoding (COLLNAMEENCNSP).
     fn collation_by_name(&self, name: &str, encoding: i32, namespace: Oid) -> Option<CollationRow>;
+
+    /// `pg_class.reltype` of the relation that the engine stores as `table` (`get_rel_type_id`):
+    /// the type of its rows. None when the catalog has no relation for the table.
+    fn reltype_of_stored_table(&self, table: &turso_ast::StoredTable) -> Option<Oid>;
 }
 
 /// The pg_type columns that the typer reads.

@@ -151,7 +151,7 @@ pub enum NodeOp {
         upper: Vec<bool>,
         lower: Vec<bool>,
     },
-    /// [ast::Typed::Row]: builds a row from its fields.
+    /// [ast::Typed::Row] and [ast::Typed::WholeRow]: builds a row from its fields.
     Row { ty: ast::TypeId },
     /// [ast::Typed::RowNullTest]: IS NULL or IS NOT NULL on a row.
     RowNullTest { is_null: bool },
