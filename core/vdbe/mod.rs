@@ -4737,6 +4737,19 @@ impl Program {
                     }
                 },
             }
+            // The statement ended while it waited for its write transaction
+            // (see `op_transaction_inner`), and its transaction stays open.
+            // Nothing else changes the state back, and no COMMIT can run in
+            // it. Only the read transaction is open.
+            if matches!(
+                state.active_op_state.state,
+                ActiveOpState::Transaction(OpTransactionState::Start)
+            ) && matches!(
+                connection.get_tx_state(),
+                TransactionState::PendingUpgrade { .. }
+            ) {
+                connection.set_tx_state(TransactionState::Read);
+            }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes
                 && connection.get_auto_commit()

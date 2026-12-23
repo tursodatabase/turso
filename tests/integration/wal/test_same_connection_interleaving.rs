@@ -554,3 +554,57 @@ fn commit_while_a_write_transaction_starts() {
         }
     }
 }
+
+/// A statement that is reset while it waits for its write transaction has
+/// written nothing. The open transaction continues, and it can commit.
+#[test]
+fn reset_while_a_write_transaction_starts() {
+    for start in ["CREATE TABLE t(x)", "BEGIN IMMEDIATE"] {
+        for next in ["SELECT * FROM sqlite_schema", "CREATE TABLE u(x)"] {
+            let io = Arc::new(QueuedIo::new());
+            let (db, conn) = open(&io, &format!("reset-{start}-{next}.db"));
+            conn.execute("BEGIN").unwrap();
+            let mut start_stmt = conn.prepare(start).unwrap();
+            step_to_first_write(&io, &mut start_stmt);
+            start_stmt.reset().unwrap();
+
+            let mut next_stmt = conn.prepare(next).unwrap();
+            finish(&io, &mut next_stmt);
+            conn.execute("COMMIT").unwrap();
+
+            let observer = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let rows: Vec<(i64,)> = observer.exec_rows("SELECT count(*) FROM sqlite_schema");
+            assert_eq!(rows, [(i64::from(next.starts_with("CREATE")),)]);
+            observer.execute("CREATE TABLE v(x)").unwrap();
+        }
+    }
+}
+
+/// The same with a SELECT that shares the read transaction of the statement
+/// that is reset.
+#[test]
+fn reset_while_a_write_transaction_starts_keeps_a_reader() {
+    for start in ["CREATE TABLE t(x)", "BEGIN IMMEDIATE"] {
+        let io = Arc::new(QueuedIo::new());
+        let (db, conn) = open(&io, &format!("reset-with-reader-{start}.db"));
+        let mut start_stmt = conn.prepare(start).unwrap();
+        step_to_first_write(&io, &mut start_stmt);
+        let mut reader = conn
+            .prepare(
+                "SELECT value, (SELECT count(*) FROM sqlite_schema) FROM generate_series(1, 2)",
+            )
+            .unwrap();
+        assert!(matches!(reader.step().unwrap(), StepResult::Row));
+        start_stmt.reset().unwrap();
+        assert!(matches!(reader.step().unwrap(), StepResult::Row));
+        finish(&io, &mut reader);
+
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        let observer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        observer.execute("INSERT INTO u VALUES (1)").unwrap();
+    }
+}
