@@ -23,7 +23,7 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
             let db = Database::open(
                 Arc::new(MemoryIO::new()),
                 ":memory:",
-                OpenOptions::new(Arc::new(turso_pg::PostgresDialect)),
+                OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default())),
             )
             .unwrap();
             let conn = turso_pg::Connection::connect(&db).unwrap();

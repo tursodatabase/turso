@@ -198,6 +198,80 @@ fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
     );
 }
 
+/// The log puts labels between the labels of keys that the file has. The keys of the log
+/// compare with both.
+#[test]
+fn recovery_reads_index_keys_older_than_a_label_put_between_their_labels() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "CREATE TABLE u (m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'sad')",
+            "INSERT INTO u VALUES ('happy')",
+        ],
+        &[
+            "INSERT INTO u VALUES ('sad')",
+            "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "INSERT INTO t VALUES (4, 'ok'), (6, NULL)",
+            "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
+            "INSERT INTO t VALUES (3, 'meh'), (5, 'meh')",
+            "INSERT INTO u VALUES ('meh')",
+        ],
+        ENUM_INDEX_QUERIES,
+        ENUM_INDEX_ERRORS,
+    );
+}
+
+/// The labels are added after the reopen, to an index whose keys come from the file and the log.
+#[test]
+fn an_index_that_recovery_read_takes_a_label_put_between_the_labels_of_its_keys() {
+    let db = TempDatabase::builder().build();
+    switch_to_mvcc_journal_mode(&db);
+    let conn = db.connect_postgres();
+    let run = |conn: &Connection, statements: &[&str]| {
+        for sql in statements {
+            conn.execute(sql).unwrap();
+        }
+    };
+    run(
+        &conn,
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "INSERT INTO t VALUES (1, 'happy')",
+        ],
+    );
+    conn.inner()
+        .checkpoint(turso_core::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    run(&conn, &["INSERT INTO t VALUES (2, 'sad')"]);
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    run(
+        &conn,
+        &[
+            "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "INSERT INTO t VALUES (4, 'ok')",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "INSERT INTO t VALUES (3, 'meh'), (5, 'meh')",
+        ],
+    );
+    for (sql, expected) in ENUM_INDEX_QUERIES
+        .iter()
+        .filter(|(sql, _)| sql.contains("FROM t"))
+    {
+        assert_eq!(rows(&conn, sql), *expected, "{sql}");
+    }
+}
+
 const ENUM_INDEX_QUERIES: &[(&str, &str)] = &[
     (
         "SELECT id, m::text AS label FROM t WHERE m > 'sad' ORDER BY m, id",

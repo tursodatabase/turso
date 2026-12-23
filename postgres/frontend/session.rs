@@ -131,7 +131,7 @@ fn open_with_io(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect::default()))
         .storage(db_file)
         .flags(flags)
         .db_opts(opts.with_mvcc(true));
@@ -165,7 +165,7 @@ fn refuse_a_file_with_tables_in_no_schema(
     let db = turso_core::Database::open(
         io.clone(),
         path,
-        turso_core::OpenOptions::new(Arc::new(PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(PostgresDialect::default()))
             .flags(flags | turso_core::OpenFlags::ReadOnly)
             .db_opts(opts.with_mvcc(false)),
     )?;
@@ -4135,7 +4135,7 @@ mod tests {
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = OpenOptions::new(Arc::new(PostgresDialect))
+        let options = OpenOptions::new(Arc::new(PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -4167,7 +4167,7 @@ mod tests {
             let file = io
                 .open_file(path, turso_core::OpenFlags::default(), true)
                 .unwrap();
-            let options = OpenOptions::new(Arc::new(PostgresDialect)).storage(Arc::new(
+            let options = OpenOptions::new(Arc::new(PostgresDialect::default())).storage(Arc::new(
                 turso_core::storage::database::DatabaseFile::new(file),
             ));
             let mut state = crate::OpenDatabaseState::default();
@@ -5372,7 +5372,7 @@ mod tests {
         let path = path.to_str().unwrap();
         let io = Database::io_for_path(path).unwrap();
         let file = io.open_file(path, OpenFlags::default(), true).unwrap();
-        let options = OpenOptions::new(Arc::new(PostgresDialect))
+        let options = OpenOptions::new(Arc::new(PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -5661,7 +5661,7 @@ mod tests {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect)),
+            OpenOptions::new(Arc::new(PostgresDialect::default())),
         )
         .unwrap();
         db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))

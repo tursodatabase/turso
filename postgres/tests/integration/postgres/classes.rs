@@ -96,7 +96,7 @@ fn cancelled_catalog_initialization_can_be_reopened_at_every_io_boundary() {
         let file = io
             .open_file(path, turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -184,7 +184,7 @@ fn open_like_server_with_io(path: &str, io: Arc<dyn turso_core::IO>) -> Arc<turs
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -564,7 +564,7 @@ fn open_without_catalog(path: &str) -> Arc<turso_core::Database> {
     turso_core::Database::open(
         io,
         path,
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(db_file)
             .flags(turso_core::OpenFlags::default())
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(true)),
@@ -1871,8 +1871,9 @@ fn enum_labels_get_distinct_oids_in_every_connection_in_the_order_they_were_made
     assert_eq!(relations.len(), 2, "{relation_oids:?}");
 }
 
-/// Two connections write enum index keys, and each reads them in label order. `meh` has an
-/// odd oid, so comparing it reads the sort orders. The second connection has an old schema.
+/// Two connections write enum index keys, and each reads them in label order. A label gets its
+/// place between keys that the index has, and the other connection has a prepared statement and
+/// a schema from before that.
 #[turso_macros::test(mvcc)]
 fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabase) {
     use super::cross_schema_foreign_keys::rows;
@@ -1887,15 +1888,23 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
     run(&first, "CREATE INDEX t_m ON t (m)");
     run(&second, "INSERT INTO t VALUES (3, 'meh'), (4, 'ok')");
     run(&first, "INSERT INTO t VALUES (5, 'meh'), (6, 'happy')");
-    let error = second
-        .execute("ALTER TYPE mood ADD VALUE 'joy'")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "0A000", "{}", error.message);
+    let ids_by_mood = "SELECT id FROM t WHERE m > 'sad' ORDER BY m, id";
+    let mut prepared = second.prepare(ids_by_mood).unwrap();
+    assert_eq!(prepared.run_collect_rows().unwrap().len(), 5);
+    prepared.reset().unwrap();
+    run(&first, "ALTER TYPE mood ADD VALUE 'fine' AFTER 'ok'");
+    run(&first, "INSERT INTO t VALUES (7, 'fine')");
+    run(&first, "ALTER TYPE mood ADD VALUE 'joy'");
+    run(&second, "INSERT INTO t VALUES (8, 'joy')");
+    let ids: Vec<i64> = prepared
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect();
+    assert_eq!(ids, [3, 5, 4, 7, 1, 6, 8]);
     for conn in [&first, &second] {
-        assert_eq!(
-            rows(conn, "SELECT id FROM t WHERE m > 'sad' ORDER BY m, id"),
-            "3 ; 5 ; 4 ; 1 ; 6"
-        );
+        assert_eq!(rows(conn, ids_by_mood), "3 ; 5 ; 4 ; 7 ; 1 ; 6 ; 8");
         assert_eq!(
             rows(conn, "SELECT id FROM t WHERE m = 'meh' ORDER BY id"),
             "3 ; 5"

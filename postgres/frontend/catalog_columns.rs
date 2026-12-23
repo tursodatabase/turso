@@ -110,7 +110,7 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
     let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateTable {
         body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
         ..
-    }))) = turso_core::dialect::parse_statement(&PostgresDialect, schema)
+    }))) = turso_core::dialect::parse_statement(&PostgresDialect::default(), schema)
     else {
         panic!("the schema {schema:?} of a catalog is not a CREATE TABLE statement");
     };

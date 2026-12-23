@@ -193,6 +193,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// `assign_record_type_typmod` gave the type modifier `typmod` in this
     /// session. None when it gave no row type that modifier.
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>>;
+
+    /// `enumsortorder` of the label. Unlike [Self::enum_type_of_label], it also knows a label
+    /// that is newer than this session's catalog. None when no row has the oid.
+    fn enum_sort_order(&self, label: Oid) -> Option<f32>;
 }
 
 /// A column of a relation: the columns of its row of pg_attribute that the
@@ -460,6 +464,13 @@ impl CatalogLookup for FixedSession {
             .iter()
             .find(|enum_type| enum_type.label_by_oid(label).is_some())
             .cloned()
+    }
+
+    fn enum_sort_order(&self, label: Oid) -> Option<f32> {
+        self.enums
+            .iter()
+            .find_map(|enum_type| enum_type.label_by_oid(label))
+            .map(|label| label.sort_order)
     }
 
     fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {

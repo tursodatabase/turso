@@ -422,11 +422,9 @@ expect error {
     (?-i)duplicate key value violates unique constraint "u_pkey"
 }
 
-# tursopg refuses a label that needs an odd oid when an index key has the
-# type: the keys of the index compare with the catalog of the schema that
-# made the index, which does not have the new label.
+# The keys that the index already has must find their order relative to the new
+# label.
 @setup moods
-@compat-gap "syntax:alter-type"
 test enum-index-takes-a-label-put-between-two-labels {
     ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
     INSERT INTO t VALUES (7, 'meh');
@@ -442,12 +440,7 @@ expect {
     5|sad
     7|meh
 }
-@sqlstate 0A000
-expect @tursopg error {
-    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
-}
 
-@compat-gap "syntax:alter-type"
 test enum-key-of-a-domain-takes-a-label-put-between-two-labels {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
     CREATE DOMAIN feeling AS mood;
@@ -461,13 +454,8 @@ expect {
     meh
     ok
 }
-@sqlstate 0A000
-expect @tursopg error {
-    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
-}
 
 # An array key compares its elements with the comparison of the enum.
-@compat-gap "syntax:alter-type"
 test enum-array-key-takes-a-label-put-between-two-labels {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
     CREATE TABLE u (m mood[] UNIQUE);
@@ -480,15 +468,9 @@ expect {
     {meh}
     {ok}
 }
-@sqlstate 0A000
-expect @tursopg error {
-    (?-i)ALTER TYPE ... ADD VALUE of a label that is not the last label of mood, which is the type of a key of an index, is not supported
-}
 
 # The label `meh` has an odd oid, so each comparison with it reads the sort
-# orders of the catalog. tursopg refuses each new label for such a type when
-# an index key has the type, also a label at the end.
-@compat-gap "syntax:alter-type"
+# orders, also a comparison with a new label at the end.
 test enum-index-of-a-type-with-a-label-between-two-labels-takes-a-last-label {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
     ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
@@ -506,13 +488,66 @@ expect {
     1|happy
     4|joy
 }
-@sqlstate 0A000
-expect @tursopg error {
-    (?-i)ALTER TYPE ... ADD VALUE for mood, which has a label that was not its last label when it was added and is the type of a key of an index, is not supported
+
+test enum-primary-key-takes-labels-at-each-place {
+    CREATE TYPE mood AS ENUM ('c', 'f');
+    CREATE TABLE u (m mood PRIMARY KEY, n int);
+    INSERT INTO u VALUES ('f', 1), ('c', 2);
+    ALTER TYPE mood ADD VALUE 'a' BEFORE 'c';
+    INSERT INTO u VALUES ('a', 3);
+    ALTER TYPE mood ADD VALUE 'd' AFTER 'c';
+    INSERT INTO u VALUES ('d', 4);
+    ALTER TYPE mood ADD VALUE 'g';
+    INSERT INTO u VALUES ('g', 5);
+    ALTER TYPE mood ADD VALUE 'b' BEFORE 'c';
+    ALTER TYPE mood ADD VALUE 'e' AFTER 'd';
+    INSERT INTO u VALUES ('e', 6), ('b', 7);
+    DELETE FROM u WHERE m = 'c';
+    INSERT INTO u VALUES ('c', 8);
+    SELECT m, n FROM u WHERE m >= 'b' AND m < 'g' ORDER BY m DESC;
+}
+expect {
+    f|1
+    e|6
+    d|4
+    c|8
+    b|7
 }
 
-# The refusal is only for an enum with an index key. After DROP INDEX the
-# label is added, and a new index has its order.
+test enum-in-a-key-of-two-columns-takes-a-label-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE u (a int, m mood, UNIQUE (a, m));
+    CREATE INDEX u_m_a ON u (m DESC, a);
+    INSERT INTO u VALUES (1, 'ok'), (1, 'sad'), (2, 'ok');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO u VALUES (1, 'meh'), (2, 'meh');
+    SELECT a, m FROM u WHERE a = 1 AND m >= 'meh' ORDER BY m;
+    SELECT a, m FROM u ORDER BY m DESC, a;
+}
+expect {
+    1|meh
+    1|ok
+    1|ok
+    2|ok
+    1|meh
+    2|meh
+    1|sad
+}
+
+test unique-enum-key-refuses-a-second-row-with-a-label-put-between-two-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE u (m mood UNIQUE);
+    INSERT INTO u VALUES ('ok'), ('sad');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO u VALUES ('meh');
+    INSERT INTO u VALUES ('meh');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "u_m_key"
+}
+
+# An index made after the label has its order.
 @setup moods
 test enum-label-put-between-two-labels-after-the-index-is-dropped {
     DROP INDEX t_m;

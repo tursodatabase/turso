@@ -13,7 +13,7 @@ use crate::functions::EnumType;
 use crate::typing::{Builtins, Catalog as _, Oid, TyperState};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Table};
+use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{
     ast, CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
@@ -38,6 +38,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::enum_labels::EnumLabels;
 use crate::error::{dialect_error, sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -76,6 +77,8 @@ pub(crate) struct TypeCatalog {
     label_types: HashMap<Oid, Oid>,
     /// Each domain's constraints, by name.
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
+    /// Shared by all catalogs of the open database.
+    enum_labels: Arc<EnumLabels>,
 }
 
 /// A pg_constraint row of a domain.
@@ -95,6 +98,13 @@ struct EnumLabel {
 }
 
 impl TypeCatalog {
+    pub(crate) fn with_enum_labels(enum_labels: Arc<EnumLabels>) -> Self {
+        Self {
+            enum_labels,
+            ..Self::default()
+        }
+    }
+
     /// Applies the type rows that a logical log transaction wrote or deleted, in
     /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
@@ -150,7 +160,7 @@ impl TypeCatalog {
                 }
             }
         }
-        let mut catalog = Self::default();
+        let mut catalog = Self::with_enum_labels(self.enum_labels.clone());
         for stored in types.into_values() {
             catalog.add_type(stored)?;
         }
@@ -267,6 +277,10 @@ impl TypeCatalog {
         self.labels.get(&type_oid).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn enum_labels(&self) -> &EnumLabels {
+        &self.enum_labels
+    }
+
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
         self.label_types.get(&oid).copied()
     }
@@ -307,6 +321,7 @@ impl TypeCatalog {
                 PgEnum::NAME
             )));
         }
+        self.enum_labels.add_label(label.oid, label.sort_order);
         self.label_types.insert(label.oid, type_oid);
         let position = labels.partition_point(|other| other.sort_order < label.sort_order);
         labels.insert(position, label);
@@ -1825,9 +1840,6 @@ fn emit_add_enum_value(
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
-    if misorders || labels.iter().any(|existing| existing.oid & 1 == 1) {
-        check_no_index_key_of_enum(ctx, state, stored, misorders)?;
-    }
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let oid_reg = emit_allocate_oid_of_parity(program, ctx, misorders)?;
     let row = enums.alloc_row(program);
@@ -1851,72 +1863,6 @@ fn emit_add_enum_value(
         },
         vec![oid_reg],
     );
-    Ok(())
-}
-
-/// Workaround: fails when an index key has this enum's type, or a domain over it.
-/// An odd label makes enum_cmp read the catalog, and an MVCC index keeps the old
-/// catalog. Its comparisons cannot fail, so they must not meet a new label.
-// FIXME(pg-opfamily): PostgreSQL reloads pg_enum when a label is not found.
-fn check_no_index_key_of_enum(
-    ctx: &CmdContext<'_>,
-    state: &SchemaState,
-    stored: &StoredType,
-    new_label_is_odd: bool,
-) -> turso_core::Result<()> {
-    // `getBaseType`: the type under the domains of `oid`.
-    let base_type = |mut oid: Oid| {
-        while let Some(domain) = state.types.by_oid(oid).filter(|ty| ty.typtype == 'd') {
-            oid = domain.typbasetype;
-        }
-        oid
-    };
-    // The key's type, or the type of the elements of an array key: `array_cmp` compares
-    // the elements with the comparison function of their type.
-    let compared_type = |oid: Oid| {
-        let oid = base_type(oid);
-        match state.types.by_oid(oid).filter(|ty| ty.typelem != 0) {
-            Some(array) => base_type(array.typelem),
-            None => oid,
-        }
-    };
-    let schema = ctx.schema;
-    for namespace in schema.namespace_ids() {
-        for table in schema.tables(namespace) {
-            let Table::BTree(btree) = table.as_ref() else {
-                continue;
-            };
-            for index in schema.get_indices(namespace, btree.name.as_str()) {
-                let key_of_enum = index.columns.iter().find(|key| {
-                    key.expression().is_none()
-                        && btree.columns()[key.pos_in_table]
-                            .value_type()
-                            .is_some_and(|ty| compared_type(ty.ty.id.0) == stored.oid)
-                });
-                if let Some(key) = key_of_enum {
-                    let type_name = format_type(ctx.connection, state, stored.oid)?;
-                    return Err(sqlstate_error(
-                        ERRCODE_FEATURE_NOT_SUPPORTED,
-                        if new_label_is_odd {
-                            format!(
-                                "ALTER TYPE ... ADD VALUE of a label that is not the last label of {type_name}, which is the type of a key of an index, is not supported"
-                            )
-                        } else {
-                            format!(
-                                "ALTER TYPE ... ADD VALUE for {type_name}, which has a label that was not its last label when it was added and is the type of a key of an index, is not supported"
-                            )
-                        },
-                        Some(format!(
-                            "Column \"{}\" of table \"{}\" is a key of index \"{}\".",
-                            key.name,
-                            btree.name.as_str(),
-                            index.name.as_str()
-                        )),
-                    ));
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -2105,7 +2051,7 @@ fn refuse_stored_expressions_with_label(
     };
     turso_core::walk_schema_expressions(
         schema,
-        &crate::catalog::PostgresDialect,
+        &crate::catalog::PostgresDialect::default(),
         &mut |_, owner, expr| visit(&owner, expr),
     )?;
     // The engine's schema does not have the DEFAULT and the CHECK constraints of domains.
@@ -2655,11 +2601,12 @@ mod tests {
             let file = io
                 .open_file(path, turso_core::OpenFlags::default(), true)
                 .unwrap();
-            let options = turso_core::OpenOptions::new(Arc::new(crate::catalog::PostgresDialect))
-                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
-                    file,
-                )))
-                .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc));
+            let options =
+                turso_core::OpenOptions::new(Arc::new(crate::catalog::PostgresDialect::default()))
+                    .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                        file,
+                    )))
+                    .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc));
             let mut state = crate::OpenDatabaseState::default();
             let db = loop {
                 match crate::open_database_async(

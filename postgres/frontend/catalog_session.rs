@@ -190,6 +190,10 @@ impl CatalogLookup for CatalogSession {
         crate::user_types::enum_type_of_label(self.typer(), self.catalog.user_types(), label)
     }
 
+    fn enum_sort_order(&self, label: Oid) -> Option<f32> {
+        self.catalog.user_types().enum_labels().sort_order(label)
+    }
+
     fn parse_type_string(&self, str: &str, soft: bool) -> Result<SoftResult<(Oid, i32)>> {
         let written = match parse_type_name(str) {
             Ok(written) => written,

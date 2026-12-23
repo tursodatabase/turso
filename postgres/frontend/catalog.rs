@@ -39,6 +39,7 @@ use turso_pg_catalog::errcodes::{
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
+use crate::enum_labels::EnumLabels;
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 use crate::ruleutils::{print_stored_expression, PrintMode};
 
@@ -58,8 +59,11 @@ const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The PostgreSQL dialect: core's `Dialect` and `DialectChecks` for the PostgreSQL frontend.
 /// A bound value must already be in the stored form of the parameter's type.
 /// [crate::Statement::bind_at] converts client values.
+/// Each open database has its own value.
 #[derive(Debug, Default)]
-pub struct PostgresDialect;
+pub struct PostgresDialect {
+    enum_labels: Arc<EnumLabels>,
+}
 
 impl Dialect for PostgresDialect {
     fn name(&self) -> &'static str {
@@ -320,7 +324,7 @@ impl Dialect for PostgresDialect {
         schema: &mut Schema,
         rows: &[turso_core::dialect::SchemaStateRow],
     ) -> Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
+        crate::schema_state::apply_recovered_rows(schema, rows, &self.enum_labels)
     }
 
     fn format_index_sql(
@@ -4346,7 +4350,7 @@ mod tests {
         // Text that the dialect wrote.
         let own = encode_pg_schema_sql("CREATE TABLE __turso_ns2200_t (id int4, d date)");
         assert_eq!(
-            PostgresDialect
+            PostgresDialect::default()
                 .rewrite_stored_table_sql(&own, &rename)
                 .unwrap(),
             StoredRewrite::Text(encode_pg_schema_sql(
@@ -4355,13 +4359,13 @@ mod tests {
         );
         let other = encode_pg_schema_sql("CREATE TABLE __turso_ns2200_o (id int4)");
         assert_eq!(
-            PostgresDialect
+            PostgresDialect::default()
                 .rewrite_stored_table_sql(&other, &rename)
                 .unwrap(),
             StoredRewrite::Unchanged
         );
         assert_eq!(
-            PostgresDialect
+            PostgresDialect::default()
                 .read_stored_table(None, &own, 2)
                 .unwrap()
                 .dialect_sql
@@ -4376,13 +4380,13 @@ mod tests {
             "CREATE TABLE pg_description (objoid INTEGER NOT NULL) STRICT",
         ] {
             assert_eq!(
-                PostgresDialect
+                PostgresDialect::default()
                     .rewrite_stored_table_sql(engine_table, &rename)
                     .unwrap(),
                 StoredRewrite::ByEngine,
                 "{engine_table}"
             );
-            let table = PostgresDialect
+            let table = PostgresDialect::default()
                 .read_stored_table(None, engine_table, 2)
                 .unwrap();
             assert_eq!(table.dialect_sql, None, "{engine_table}");
@@ -4391,12 +4395,12 @@ mod tests {
         // SQLite text of a user table, as old ALTER TABLE code stored it.
         let engine_text = "CREATE TABLE __turso_ns2200_t (id int4, d date)";
         assert!(is_corrupt(
-            PostgresDialect
+            PostgresDialect::default()
                 .rewrite_stored_table_sql(engine_text, &rename)
                 .map(drop)
         ));
         assert!(is_corrupt(
-            PostgresDialect
+            PostgresDialect::default()
                 .read_stored_table(None, engine_text, 2)
                 .map(drop)
         ));
@@ -4404,21 +4408,21 @@ mod tests {
         // The dialect has no text for an engine syntax tree.
         let table = |name: &str| {
             turso_core::dialect::parse_table_sql_ast(
-                &PostgresDialect,
+                &PostgresDialect::default(),
                 &format!("CREATE TABLE {name} (id)"),
             )
             .unwrap()
         };
         assert_eq!(
             sqlstate(
-                PostgresDialect
+                PostgresDialect::default()
                     .format_rewritten_table_sql(&table("__turso_ns2200_t"))
                     .unwrap_err()
             ),
             ERRCODE_FEATURE_NOT_SUPPORTED
         );
         assert_eq!(
-            PostgresDialect
+            PostgresDialect::default()
                 .format_rewritten_table_sql(&table("sqlite_sequence"))
                 .unwrap(),
             "CREATE TABLE sqlite_sequence (id)"
@@ -4431,7 +4435,7 @@ mod tests {
             unreachable!("the text is CREATE TABLE");
         };
         assert_eq!(
-            PostgresDialect
+            PostgresDialect::default()
                 .format_table_sql("CREATE TABLE public.t (id int4)", &tbl_name, &body)
                 .unwrap(),
             encode_pg_schema_sql("CREATE TABLE __turso_ns2200_t (id int4)")
@@ -4442,7 +4446,7 @@ mod tests {
             "CREATE VIEW t AS SELECT 1",
         ] {
             assert!(
-                PostgresDialect
+                PostgresDialect::default()
                     .format_table_sql(not_a_table_of_postgresql, &tbl_name, &body)
                     .is_err(),
                 "{not_a_table_of_postgresql}"
@@ -4455,7 +4459,7 @@ mod tests {
         };
         assert_eq!(
             sqlstate(
-                PostgresDialect
+                PostgresDialect::default()
                     .rewrite_stored_table_sql(&own, &bound)
                     .unwrap_err()
             ),
@@ -4760,19 +4764,19 @@ mod tests {
     fn postgres_rejects_without_rowid_schema() {
         let sql = "CREATE TABLE t(a text PRIMARY KEY, b int4) WITHOUT ROWID";
         assert!(
-            !BTreeTable::from_stored_sql(&PostgresDialect, sql, 2, false)
+            !BTreeTable::from_stored_sql(&PostgresDialect::default(), sql, 2, false)
                 .unwrap()
                 .has_rowid
         );
         let schema = Schema::default();
-        let error = PostgresDialect
+        let error = PostgresDialect::default()
             .parse_table_sql(&schema, sql, 2)
             .unwrap_err();
         assert_eq!(
             error.to_string(),
             "PostgreSQL does not support WITHOUT ROWID table 't'"
         );
-        assert!(PostgresDialect
+        assert!(PostgresDialect::default()
             .parse_table_sql(&schema, "CREATE TABLE t(a text PRIMARY KEY, b int4)", 2)
             .is_ok());
     }

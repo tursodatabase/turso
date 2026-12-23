@@ -547,8 +547,8 @@ pub(crate) fn comparison_cannot_fail(
         // These compute a number from the two values and raise no error.
         NUMERIC_CMP | BTFLOAT4CMP | BTFLOAT8CMP | INTERVAL_CMP | NETWORK_CMP => true,
         BTINT2CMP | BTINT4CMP | BTINT8CMP | BTOIDCMP | BTCHARCMP => true,
-        // Odd-oid labels read the catalog and can fail, but ADD VALUE refuses an odd oid while an
-        // index has the type (check_no_index_key_of_enum), so an index key never hits that path.
+        // It fails for an oid that is not a label. A key holds only labels, and
+        // [crate::enum_labels::EnumLabels] has every label of the open database.
         ENUM_CMP => true,
         MACADDR_CMP => true,
         // With no collation the comparison fails. The port has only the C order, and fails for
