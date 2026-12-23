@@ -3178,6 +3178,7 @@ pub(super) fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
@@ -9274,7 +9275,6 @@ fn op_agg_step_slow(state: &mut ProgramState, data: &AggStepData) -> InsnResult 
 /// Steps the builtin aggregate in `acc_slot`, register `acc_reg`, with the
 /// value of `arg_reg`, and with `arg2` for an aggregate with a second
 /// argument. The connection supplies the dialect rules for this aggregate.
-#[expect(clippy::too_many_arguments)]
 fn step_builtin_agg(
     func: &AggFunc,
     arg_reg: &Register,
