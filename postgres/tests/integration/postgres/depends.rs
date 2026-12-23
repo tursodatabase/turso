@@ -313,3 +313,30 @@ fn a_refused_drop_names_the_column_after_another_column_is_dropped(db: TempDatab
         "default value for column c of table d depends on sequence s"
     );
 }
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_each_object_that_uses_it(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE POLICY first ON p USING (a = 1)",
+        "CREATE POLICY second ON p USING ((SELECT a) = 2)",
+        // The CHECK constraint, the primary key and the index have their own refusals,
+        // which must not hide the generated columns.
+        "CREATE TABLE g (a int PRIMARY KEY, b int, x int GENERATED ALWAYS AS (a + 1) STORED, \
+         y int GENERATED ALWAYS AS (a * 2) STORED, CHECK (a < b))",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE p DROP COLUMN a"),
+        "policy first on table p depends on column a of table p\n\
+         policy second on table p depends on column a of table p"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE g DROP COLUMN a"),
+        "column x of table g depends on column a of table g\n\
+         column y of table g depends on column a of table g"
+    );
+}

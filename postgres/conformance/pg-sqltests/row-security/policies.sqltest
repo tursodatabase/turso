@@ -453,7 +453,7 @@ test rename-of-column-a-policy-uses-is-rejected {
     CREATE POLICY own ON rp_docs_29 USING (owner = current_user);
     ALTER TABLE rp_docs_29 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_29" because policy "own" uses it
 }
@@ -464,7 +464,9 @@ test drop-of-column-a-policy-uses-is-rejected {
     ALTER TABLE rp_docs_30 DROP COLUMN owner;
 }
 @sqlstate 2BP01
-expect error {}
+expect error {
+    cannot drop column owner of table rp_docs_30 because other objects depend on it
+}
 
 test drop-table-drops-its-policies {
     CREATE ROLE rp_alice_31;
@@ -650,7 +652,7 @@ test rename-of-column-a-policy-reads-in-a-subquery-is-rejected {
     CREATE POLICY own ON rp_docs_42 USING ((SELECT owner) = current_user);
     ALTER TABLE rp_docs_42 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_42" because policy "own" uses it
 }
