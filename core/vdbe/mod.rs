@@ -1634,7 +1634,7 @@ impl ProgramState {
 
     /// Whether this statement is stepping an MVCC commit state machine: its
     /// own commit, or the commit of the transaction `nextval()` opens.
-    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+    pub(crate) fn has_active_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
             || matches!(
                 self.commit_state,
