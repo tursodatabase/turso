@@ -2079,13 +2079,14 @@ fn emit_notnulls(
                     )?;
                 }
 
-                // The statement-level Affinity insn already ran on the
-                // original (NULL) value, so the substituted default needs the
-                // column affinity applied here or index keys copied from this
-                // register keep the default's literal type (e.g. text '5' for
-                // an INT column) while MakeRecord converts the table row.
+                // When the statement-level Affinity insn already ran on the
+                // original (NULL) value, the substituted default needs the
+                // column affinity applied here, or the table row and the index
+                // keys keep the default's literal type (e.g. text '5' for an INT
+                // column). When the row is converted later, that conversion gives
+                // the default its affinity.
                 let affinity = column_mapping.column.affinity();
-                if !ctx.table.is_strict && affinity != Affinity::Blob {
+                if row_is_encoded && !ctx.table.is_strict && affinity != Affinity::Blob {
                     program.emit_insn(Insn::Affinity {
                         start_reg: column_mapping.register,
                         count: NonZeroUsize::MIN,
