@@ -1074,7 +1074,7 @@ pub(super) fn compile_insert(
         .register_columns
         .insert(insertion.key_register(), RegisterColumn::rowid());
 
-    emit_preflight_constraint_checks(
+    let probed_keys = emit_preflight_constraint_checks(
         program,
         &mut ctx,
         resolver,
@@ -1140,7 +1140,14 @@ pub(super) fn compile_insert(
     }
 
     let probes_hold = !on_replace && !has_upsert;
-    emit_commit_phase(program, resolver, &insertion, &ctx, probes_hold)?;
+    emit_commit_phase(
+        program,
+        resolver,
+        &insertion,
+        &ctx,
+        &probed_keys,
+        probes_hold,
+    )?;
 
     // The rest of the INSERT uses an empty map. The AFTER triggers and the
     // UPSERT fill maps of their own, and they take this map as the spare map.
@@ -1612,6 +1619,8 @@ fn emit_partial_index_check(
 // and insert into all applicable indexes, we do not re-probe uniqueness here, as preflight
 // already guaranteed non-conflict.
 //
+// `probed_keys` are the keys that the preflight built for its probes.
+//
 // `probes_hold` says that no code between the preflight and this point writes to an index.
 // A REPLACE deletes the conflicting rows from the indexes, and an UPSERT can jump out of the
 // preflight. Without them, each probe of a unique index leaves its cursor at the place of
@@ -1621,6 +1630,7 @@ fn emit_commit_phase(
     resolver: &Resolver,
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
+    probed_keys: &[ProbedKey],
     probes_hold: bool,
 ) -> Result<()> {
     for (index, idx_cursor_id) in &ctx.idx_cursors {
@@ -1629,25 +1639,13 @@ fn emit_commit_phase(
             emit_partial_index_check(program, resolver, index, insertion, ctx.table)?;
 
         let num_cols = index.columns.len();
-        let idx_start_reg = program.alloc_registers(num_cols + 1);
-
-        // Build [key cols..., rowid] from insertion registers
-        for i in 0..index.columns.len() {
-            emit_index_column_value_for_insert(
-                program,
-                resolver,
-                insertion,
-                ctx.table,
-                index,
-                i,
-                idx_start_reg + i,
-            )?;
-        }
-        program.emit_insn(Insn::Copy {
-            src_reg: insertion.key_register(),
-            dst_reg: idx_start_reg + num_cols,
-            extra_amount: 0,
-        });
+        let probed_key = probed_keys
+            .iter()
+            .find(|key| key.idx_cursor_id == *idx_cursor_id);
+        let idx_start_reg = match probed_key {
+            Some(key) => key.start_reg,
+            None => emit_index_key_for_insert(program, resolver, insertion, ctx.table, index)?,
+        };
 
         let record_reg = program.alloc_register();
         program.emit_insn(Insn::MakeRecord {
@@ -1664,7 +1662,7 @@ fn emit_commit_phase(
             unpacked_count: Some((num_cols + 1) as u32),
             flags: IdxInsertFlags::new()
                 .nchange(true)
-                .use_seek(probes_hold && index.unique && commit_skip_label.is_none()),
+                .use_seek(probes_hold && probed_key.is_some()),
         });
 
         if let Some(lbl) = commit_skip_label {
@@ -3535,9 +3533,9 @@ fn emit_index_uniqueness_check(
     position: Option<usize>,
     upsert_catch_all: Option<usize>,
     preflight: &mut PreflightCtx,
-) -> Result<()> {
+) -> Result<Option<ProbedKey>> {
     if !index.unique {
-        return Ok(());
+        return Ok(None);
     }
     // find which cursor we opened earlier for this index
     let idx_cursor_id = ctx
@@ -3551,38 +3549,15 @@ fn emit_index_uniqueness_check(
     let maybe_skip_probe_label =
         emit_partial_index_check(program, resolver, index, insertion, ctx.table)?;
 
-    let num_cols = index.columns.len();
-    // allocate scratch registers for the index columns plus rowid
-    let idx_start_reg = program.alloc_registers(num_cols + 1);
-
-    // build unpacked key [idx_start_reg .. idx_start_reg+num_cols-1], and rowid in last reg,
-    // copy each index column from the table's column registers into these scratch regs
-    for i in 0..index.columns.len() {
-        emit_index_column_value_for_insert(
-            program,
-            resolver,
-            insertion,
-            ctx.table,
-            index,
-            i,
-            idx_start_reg + i,
-        )?;
-    }
-    // last register is the rowid
-    program.emit_insn(Insn::Copy {
-        src_reg: insertion.key_register(),
-        dst_reg: idx_start_reg + num_cols,
-        extra_amount: 0,
-    });
-
+    let start_reg = emit_index_key_for_insert(program, resolver, insertion, ctx.table, index)?;
     emit_unique_index_check(
         program,
         ctx,
         resolver,
         index,
         idx_cursor_id,
-        idx_start_reg,
-        num_cols,
+        start_reg,
+        index.columns.len(),
         position,
         upsert_catch_all,
         preflight,
@@ -3591,8 +3566,42 @@ fn emit_index_uniqueness_check(
     // Close the partial-index skip (preflight)
     if let Some(lbl) = maybe_skip_probe_label {
         program.preassign_label_to_next_insn(lbl);
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(ProbedKey {
+        idx_cursor_id,
+        start_reg,
+    }))
+}
+
+/// Builds the entry `[key columns..., rowid]` of `index` for the new row. Returns its first
+/// register.
+fn emit_index_key_for_insert(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    insertion: &Insertion,
+    table: &Arc<BTreeTable>,
+    index: &Index,
+) -> Result<usize> {
+    let num_cols = index.columns.len();
+    let start_reg = program.alloc_registers(num_cols + 1);
+    for i in 0..num_cols {
+        emit_index_column_value_for_insert(
+            program,
+            resolver,
+            insertion,
+            table,
+            index,
+            i,
+            start_reg + i,
+        )?;
+    }
+    program.emit_insn(Insn::Copy {
+        src_reg: insertion.key_register(),
+        dst_reg: start_reg + num_cols,
+        extra_amount: 0,
+    });
+    Ok(start_reg)
 }
 
 /// Emit bytecode for unique index conflict detection and handling.
@@ -3609,23 +3618,6 @@ fn emit_unique_index_check(
     upsert_catch_all: Option<usize>,
     preflight: &mut PreflightCtx,
 ) -> Result<()> {
-    let aff = index
-        .columns
-        .iter()
-        .map(|ic| {
-            if ic.expression().is_some() {
-                Affinity::Blob.aff_mask()
-            } else {
-                ctx.table.columns()[ic.pos_in_table].affinity().aff_mask()
-            }
-        })
-        .collect::<CompactString>();
-    program.emit_insn(Insn::Affinity {
-        start_reg: idx_start_reg,
-        count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
-        affinities: aff,
-    });
-
     let ok = program.allocate_label();
     program.emit_insn(Insn::NoConflict {
         cursor_id: idx_cursor_id,
@@ -3710,7 +3702,8 @@ fn emit_preflight_constraint_checks(
     insertion: &Insertion,
     constraints: &ConstraintsToCheck,
     preflight: &mut PreflightCtx,
-) -> Result<()> {
+) -> Result<smallvec::SmallVec<[ProbedKey; 1]>> {
+    let mut probed_keys = smallvec::SmallVec::new();
     let mut seen_replace = false;
     for (constraint, position) in &constraints.constraints_to_check {
         // Compute per-constraint effective conflict resolution:
@@ -3761,7 +3754,7 @@ fn emit_preflight_constraint_checks(
                 )?;
             }
             ResolvedUpsertTarget::Index(index) => {
-                emit_index_uniqueness_check(
+                probed_keys.extend(emit_index_uniqueness_check(
                     program,
                     ctx,
                     resolver,
@@ -3770,7 +3763,7 @@ fn emit_preflight_constraint_checks(
                     *position,
                     constraints.upsert_catch_all_position,
                     preflight,
-                )?;
+                )?);
             }
             ResolvedUpsertTarget::CatchAll => unreachable!(),
         }
@@ -3798,7 +3791,14 @@ fn emit_preflight_constraint_checks(
         }
         program.preassign_label_to_next_insn(recheck_done);
     }
-    Ok(())
+    Ok(probed_keys)
+}
+
+/// The key that the uniqueness check of an index built for its probe. The key of a partial
+/// index is not here, because a row can skip its check.
+struct ProbedKey {
+    idx_cursor_id: usize,
+    start_reg: usize,
 }
 
 /// Translates an INSERT into a virtual table. Each row is passed to the module's
