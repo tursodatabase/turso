@@ -54,6 +54,65 @@ expect {
     4|f|t
 }
 
+# One pair of float8 and float4 is enough for the whole row to need the loop.
+@setup floats
+test row-in-a-subquery-with-a-float4-column {
+    SELECT id, (d, 1) IN (SELECT r, 1 FROM g), (d, 1) NOT IN (SELECT r, 1 FROM g) FROM f ORDER BY id;
+    SELECT id, (1, d) IN (SELECT NULL::int, r FROM g), (2, d) IN (SELECT 1, r FROM g) FROM f ORDER BY id;
+    SELECT (2, 3) IN (SELECT 2, 3::float4), (2, 3) NOT IN (SELECT 3, 2::float4);
+}
+expect {
+    1|t|f
+    2|f|t
+    3||
+    4|t|f
+    1||f
+    2|f|f
+    3||f
+    4||f
+    t|t
+}
+
+# With no row in the subquery, the left side is not computed.
+@setup floats
+test row-in-an-empty-subquery-with-a-float4-column {
+    SELECT (d / 0, 1) IN (SELECT r, 1 FROM g WHERE false), (d / 0, 1) NOT IN (SELECT r, 1 FROM g WHERE false) FROM f WHERE id = 1;
+}
+expect {
+    f|t
+}
+
+# The left side is computed once for all rows of the subquery. So nextval takes one value from
+# the sequence.
+test volatile-left-side-of-a-subquery-of-float4-is-computed-once {
+    CREATE SEQUENCE s1 START 2;
+    CREATE SEQUENCE s2 START 2;
+    CREATE SEQUENCE s3 START 2;
+    CREATE SEQUENCE s4 START 2;
+    SELECT nextval('s1')::float8 IN (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT nextval('s2')::float8 NOT IN (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT nextval('s3')::float8 = ANY (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT (nextval('s4'), 1.5::float8) IN (SELECT 1, 1.5::float4 UNION ALL SELECT 2, 1.5::float4);
+    SELECT currval('s1'), currval('s2'), currval('s3'), currval('s4');
+}
+expect {
+    t
+    f
+    t
+    t
+    2|2|2|2
+}
+
+# Every field of the left side is computed, also after a field that is not equal.
+@setup floats
+test row-in-a-subquery-with-a-float4-column-computes-every-field {
+    SELECT (id, d / 0) IN (SELECT 5, r FROM g) FROM f WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
 # An index on either column does not change the result.
 @setup floats
 test float8-in-a-subquery-of-float4-with-indexes {

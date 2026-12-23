@@ -798,6 +798,9 @@ assignment_conversions	insert	f4	1.5	(func 1745 700 0 0 2 (const 1700 -1 0 "1.5"
 assignment_conversions	insert	i8	1.5::float8	(func 483 20 0 0 2 (func 1746 701 0 0 1 (const 1700 -1 0 "1.5")))
 assignment_conversions	insert	j	'{}'	(const 3802 -1 0 "{}")
 subquery_comparisons	sublink	i4 IN (SELECT i4 FROM t)		(in_sublink 96 0 (var 2) (casetest 23 -1 0))
+subquery_comparisons	sublink	(i4, t) IN (SELECT i8, vc FROM t)		(in_sublink_row (15 0 (var 2) (casetest 20 -1 0)) (98 100 (var 8) (relabel 25 -1 100 2 (casetest 1043 9 100))))
+subquery_comparisons	sublink	(i2, tc) IN (SELECT n, t FROM t)		(in_sublink_row (1752 0 (func 1782 1700 0 0 2 (var 1)) (casetest 1700 -1 0)) (98 950 (var 18) (casetest 25 -1 100)))
+subquery_comparisons	sublink	(i4, t) IN (SELECT i4, i4 FROM t)		ERROR 42883: operator does not exist: text = integer | HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
 subquery_comparisons	sublink	i4 IN (SELECT i8 FROM t)		(in_sublink 15 0 (var 2) (casetest 20 -1 0))
 subquery_comparisons	sublink	i4 IN (SELECT n FROM t)		(in_sublink 1752 0 (func 1740 1700 0 0 2 (var 2)) (casetest 1700 -1 0))
 subquery_comparisons	sublink	'1' IN (SELECT i4 FROM t)		(in_sublink 96 0 (const 23 -1 0 "1") (casetest 23 -1 0))

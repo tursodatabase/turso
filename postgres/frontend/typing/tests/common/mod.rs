@@ -685,16 +685,35 @@ fn render(expr: &Expr) -> String {
             query_type: SubqueryType::In { tests, .. },
             ..
         } => {
-            let [test] = tests.as_slice() else {
-                panic!("the typer refuses a row on the left of IN (subquery)");
+            let pair = |test: &ast::InSubqueryColumnTest, left: &Expr| {
+                format!(
+                    "{} {} {} {}",
+                    test.operator.0,
+                    test.input_collation.0,
+                    render(left),
+                    render(&test.value)
+                )
             };
-            format!(
-                "(in_sublink {} {} {} {})",
-                test.operator.0,
-                test.input_collation.0,
-                render(lhs),
-                render(&test.value)
-            )
+            let row_fields = match lhs.as_ref() {
+                Expr::Typed(node) => match node.as_ref() {
+                    Typed::Row { args, .. } => Some(args),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match (tests.as_slice(), row_fields) {
+                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+                (_, Some(args)) => {
+                    let pairs: String = tests
+                        .iter()
+                        .zip(args)
+                        .map(|(test, left)| format!(" ({})", pair(test, left)))
+                        .collect();
+                    format!("(in_sublink_row{pairs})")
+                }
+                ([test], _) => format!("(in_sublink {})", pair(test, lhs)),
+                _ => unreachable!("a left side that is not a row has one column test"),
+            }
         }
         Expr::Typed(node) => render_typed(node),
         other => {
@@ -1659,24 +1678,6 @@ impl T {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr, &CX)?;
         typer.finish_expr(&mut expr, ExprClauseKind::Result, &CX)?;
-        Ok(render(&expr))
-    }
-
-    /// [T::typer_only] for `left IN (SELECT columns FROM t)` in WHERE.
-    pub(super) fn typer_only_sublink(
-        &self,
-        left: Expr,
-        columns: &[&str],
-    ) -> Result<String, LimboError> {
-        let cx = Cx {
-            subquery: columns
-                .iter()
-                .map(|name| column_type(column_index(name)))
-                .collect(),
-        };
-        let mut typer = self.typer.statement();
-        let mut expr = in_subquery(left);
-        bind(&mut typer, &mut expr, &cx)?;
         Ok(render(&expr))
     }
 

@@ -2130,17 +2130,6 @@ fn refusals() {
         refused(call("md5", vec![col("t")])),
         "function md5(text) is not supported"
     );
-    let error = t
-        .typer_only_sublink(row(vec![col("i4"), col("t")]), &["i8", "vc"])
-        .expect_err("the typer refuses a row on the left of IN (subquery)");
-    let error = dialect_error(&error);
-    assert_eq!(
-        (error.code, error.message.as_str()),
-        (
-            errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "IN of a row with a subquery is not supported"
-        )
-    );
     t.done();
 }
 
@@ -2148,6 +2137,21 @@ fn refusals() {
 fn subquery_comparisons() {
     let t = T::new("subquery_comparisons");
     t.sublink("i4 IN (SELECT i4 FROM t)", col("i4"), &["i4"]);
+    t.sublink(
+        "(i4, t) IN (SELECT i8, vc FROM t)",
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.sublink(
+        "(i2, tc) IN (SELECT n, t FROM t)",
+        row(vec![col("i2"), col("tc")]),
+        &["n", "t"],
+    );
+    t.sublink(
+        "(i4, t) IN (SELECT i4, i4 FROM t)",
+        row(vec![col("i4"), col("t")]),
+        &["i4", "i4"],
+    );
     t.sublink("i4 IN (SELECT i8 FROM t)", col("i4"), &["i8"]);
     t.sublink("i4 IN (SELECT n FROM t)", col("i4"), &["n"]);
     t.sublink("'1' IN (SELECT i4 FROM t)", s("1"), &["i4"]);

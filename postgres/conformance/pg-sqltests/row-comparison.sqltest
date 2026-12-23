@@ -64,6 +64,18 @@ expect {
     t|f|t
 }
 
+# Text of the default collation compares as with "C" in both programs, so only an error shows
+# that a pair uses the collations of its columns.
+test row-comparison-refuses-two-columns-of-different-collations-in-a-pair {
+    CREATE TABLE rcoll (p text COLLATE "C", q text COLLATE "POSIX");
+    INSERT INTO rcoll VALUES ('a', 'b');
+    SELECT (1, p) < (1, q) FROM rcoll;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
 test row-comparison-refuses-two-explicit-collations-in-a-pair {
     SELECT (1, 'a' COLLATE "C") < (1, 'b' COLLATE "POSIX");
 }
@@ -191,14 +203,243 @@ expect error {
     new row for relation "rcc" violates check constraint "rcc_k"
 }
 
-# The engine compares a row with the columns of a subquery one column at a
-# time (FIXME(pg-row-compare) in postgres/frontend/typing/expr.rs).
-@compat-gap "syntax:row-in-subquery"
+# A row compared with a subquery (a SubLink of the kind ROWCOMPARE) is
+# compared with the columns of the one row of the subquery.
 test row-comparison-with-a-subquery {
     SELECT (1, 2) < (SELECT 1, 3);
 }
 expect {
     t
 }
+
+setup subquery_rows {
+    CREATE TABLE ra (id int, a int, b text);
+    INSERT INTO ra VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, NULL), (4, NULL, 'a'), (5, 3, 'c');
+    CREATE TABLE rb (x bigint, y text);
+    INSERT INTO rb VALUES (1, 'a'), (2, 'x'), (3, NULL);
+}
+
+# A row IN a subquery is true when a row of the subquery is equal in every
+# column, and NULL when no row is equal but a row has no column that is not
+# equal, as an OR of ANDs.
+test row-in-a-subquery-gives-sql-null-rules {
+    SELECT coalesce(((1, 2) IN (SELECT 1, 2))::text, 'N'),
+        coalesce(((1, NULL::int) IN (SELECT 1, 2))::text, 'N'),
+        coalesce(((1, 3) IN (SELECT 1, NULL::int))::text, 'N'),
+        coalesce(((2, 3) IN (SELECT 1, NULL::int))::text, 'N'),
+        coalesce(((1, 2) IN (SELECT 1, 2 WHERE false))::text, 'N'),
+        coalesce(((NULL::int, NULL::int) IN (SELECT 1, 2))::text, 'N');
+}
+expect {
+    true|N|N|false|false|N
+}
+
+test row-not-in-a-subquery-gives-sql-null-rules {
+    SELECT coalesce(((1, 2) NOT IN (SELECT 1, NULL::int))::text, 'N'),
+        coalesce(((2, 2) NOT IN (SELECT 1, NULL::int))::text, 'N'),
+        coalesce(((1, 2) NOT IN (SELECT 1, 2 WHERE false))::text, 'N'),
+        coalesce(((NULL::int, NULL::int) NOT IN (SELECT 1, 2 WHERE false))::text, 'N');
+}
+expect {
+    N|true|true|true
+}
+
+@setup subquery_rows
+test row-in-a-subquery-compares-each-column-with-its-operator {
+    SELECT id FROM ra WHERE (a, b) IN (SELECT x, y FROM rb) ORDER BY id;
+    SELECT id FROM ra WHERE (a, b) NOT IN (SELECT x, y FROM rb) ORDER BY id;
+    SELECT id, coalesce(((a, b) IN (SELECT x, y FROM rb))::text, 'N') FROM ra ORDER BY id;
+}
+expect {
+    1
+    2
+    1|true
+    2|false
+    3|N
+    4|N
+    5|N
+}
+
+@setup subquery_rows
+test row-in-a-correlated-subquery {
+    SELECT id FROM ra WHERE (a, b) IN (SELECT x, y FROM rb WHERE rb.x = ra.a) ORDER BY id;
+    SELECT id FROM ra WHERE (b, a) IN (SELECT y, x FROM rb WHERE rb.y = ra.b) ORDER BY id;
+}
+expect {
+    1
+    1
+}
+
+@setup subquery_rows
+test row-in-a-subquery-with-an-index-on-the-columns {
+    CREATE INDEX ra_a_b ON ra (a, b);
+    CREATE INDEX rb_x_y ON rb (x, y);
+    SELECT id FROM ra WHERE (a, b) IN (SELECT x, y FROM rb) ORDER BY id;
+}
+expect {
+    1
+}
+
+test row-in-a-subquery-reads-untyped-literals-as-the-column-types {
+    SELECT ('1', 'a') IN (SELECT 1, 'a'::text), (1.0, 2) IN (SELECT 1, 2::bigint);
+}
+expect {
+    t|t
+}
+
+test row-in-a-subquery-refuses-too-many-columns {
+    SELECT (1, 2) IN (SELECT 1, 2, 3);
+}
+@sqlstate 42601
+expect error {
+    subquery has too many columns
+}
+
+test row-in-a-subquery-refuses-too-few-columns {
+    SELECT (1, 2, 3) IN (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery has too few columns
+}
+
+test row-in-a-subquery-refuses-a-column-with-no-operator {
+    SELECT (1, 2) IN (SELECT 1, 'a'::text);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = text
+}
+
+test row-compared-with-a-subquery-gives-sql-null-rules {
+    SELECT coalesce(((1, 2) = (SELECT 1, 2))::text, 'N'),
+        coalesce(((1, 2) = (SELECT 1, NULL::int))::text, 'N'),
+        coalesce(((1, 2) = (SELECT 1, 2 WHERE false))::text, 'N'),
+        coalesce(((1, 2) <> (SELECT 1, 3))::text, 'N'),
+        coalesce(((1, 2) < (SELECT 1, 3))::text, 'N'),
+        coalesce(((1, NULL::int) < (SELECT 2, 0))::text, 'N'),
+        coalesce(((1, 2) >= (SELECT 1, NULL::int))::text, 'N');
+}
+expect {
+    true|N|N|true|true|true|N
+}
+
+@setup subquery_rows
+test row-compared-with-a-correlated-subquery {
+    SELECT id FROM ra WHERE (a, b) = (SELECT x, y FROM rb WHERE rb.x = ra.a) ORDER BY id;
+    SELECT id FROM ra WHERE (a, b) < (SELECT x, 'b' FROM rb WHERE rb.x = ra.a) ORDER BY id;
+}
+expect {
+    1
+    1
+}
+
+# Each field is compared with its own column of the subquery's row.
+@setup subquery_rows
+test row-compared-with-a-subquery-in-a-query-with-group-by {
+    SELECT a, (7, 7) = (SELECT 1, 7) FROM ra GROUP BY a ORDER BY a;
+    SELECT a, b, (a, b) = (SELECT 1, 'a') FROM ra GROUP BY a, b ORDER BY a, b;
+    SELECT a FROM ra GROUP BY a HAVING (a, count(*)) = (SELECT 1, 2);
+}
+expect {
+    1|f
+    2|f
+    3|f
+    |f
+    1|a|t
+    1|b|f
+    2||f
+    3|c|f
+    |a|
+    1
+}
+
+@setup subquery_rows
+test row-compared-with-a-subquery-in-the-filter-of-an-aggregate {
+    SELECT b, count(*) FILTER (WHERE (a, 5) = (SELECT x, 5 FROM rb WHERE x = ra.a)) FROM ra GROUP BY b ORDER BY b;
+}
+expect {
+    a|1
+    b|1
+    c|1
+    |1
+}
+
+@setup subquery_rows
+test row-compared-with-a-subquery-in-where-of-an-outer-join {
+    SELECT ra.id, rb.x FROM ra RIGHT JOIN rb ON ra.id = rb.x + 3 WHERE (rb.x, rb.y) = (SELECT 2, 'x');
+    SELECT ra.id, rb.x FROM ra FULL JOIN rb ON ra.id = rb.x + 3 WHERE (rb.x, 5) < (SELECT max(x), 1 FROM rb) ORDER BY rb.x;
+    SELECT ra.id, rb.x FROM ra FULL JOIN rb ON ra.id = rb.x + 3
+        WHERE (rb.x, 5) = (SELECT r.x, 5 FROM rb r WHERE r.x = rb.x) ORDER BY rb.x;
+}
+expect {
+    5|2
+    4|1
+    5|2
+    4|1
+    5|2
+    |3
+}
+
+@setup subquery_rows
+test row-in-a-subquery-in-where-of-an-outer-join {
+    SELECT ra.id, rb.x FROM ra RIGHT JOIN rb ON ra.id = rb.x + 3 WHERE (rb.x, 1) IN (SELECT 3, 1);
+}
+expect {
+    |3
+}
+
+# The pairs read the fields of one subquery result, so nextval runs once.
+test row-compared-with-a-subquery-runs-the-subquery-once {
+    CREATE SEQUENCE rs;
+    SELECT (1, 2) < (SELECT nextval('rs'), 5);
+    SELECT nextval('rs');
+}
+expect {
+    t
+    2
+}
+
+test row-compared-with-a-subquery-refuses-a-second-row {
+    SELECT (1, 2) = (SELECT 1, 2 UNION ALL SELECT 1, 2);
+}
+@sqlstate 21000
+expect error {
+    more than one row returned by a subquery used as an expression
+}
+
+test row-compared-with-a-subquery-refuses-too-few-columns {
+    SELECT (1, 2) = (SELECT 1);
+}
+@sqlstate 42601
+expect error {
+    subquery has too few columns
+}
+
+test row-compared-with-a-subquery-refuses-too-many-columns {
+    SELECT (1, 2) < (SELECT 1, 2, 3);
+}
+@sqlstate 42601
+expect error {
+    subquery has too many columns
+}
+
+# `= ANY` is IN.
+test row-equals-any-of-a-subquery {
+    SELECT (1, 2) = ANY (SELECT 1, 2), (1, 2) = ANY (SELECT 1, 3);
+}
+expect {
+    t|f
+}
+
+@compat-gap "syntax:any-subquery"
+test row-not-equals-all-of-a-subquery {
+    SELECT (1, 2) <> ALL (SELECT 1, 3);
+}
+expect {
+    t
+}
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    a comparison with ANY or ALL of a subquery is not supported
+}

@@ -5,6 +5,8 @@
 //! The binder calls the typer on a node after its children are typed. So each function here
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
+use std::cmp::Ordering;
+
 use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
@@ -380,20 +382,12 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         if let Some(lexpr) = &lexpr {
             if is_row_expr(lexpr) {
-                if matches!(
-                    rexpr,
-                    Expr::SubqueryResult {
-                        query_type: SubqueryType::RowValue { .. },
-                        ..
-                    }
-                ) {
-                    // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
-                    // column. Core's subquery node reads one column. A subquery node that
-                    // carries a comparison per column replaces this.
-                    return Err(Report::unsupported(
-                        "the comparison of a row with a subquery is not supported",
-                    )
-                    .into());
+                if let Some(columns) = rexpr.row_subquery_columns() {
+                    // A ROWCOMPARE SubLink compares the row with the subquery's columns as with
+                    // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
+                    let largs = row_args(lexpr.clone());
+                    check_sublink_column_count(largs.len(), columns.len())?;
+                    return self.make_row_comparison_op(name, largs, columns.collect());
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -413,26 +407,31 @@ impl ParseState<'_> {
     ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        // Report a wrong column count first, as PostgreSQL does.
         let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
-        if is_row {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
-            // column. Core keeps the left side as one value and cannot read a row field by
-            // field. A row node that core can read replaces this.
-            return Err(Report::unsupported("IN of a row with a subquery is not supported").into());
-        }
-        let [comparison] = <[Expr; 1]>::try_from(comparisons)
-            .expect("one comparison for a left side that is not a row");
-        let (operator, function, left, value, _, input_collation) = op_parts(comparison);
-        Ok((
-            left,
-            vec![InSubqueryColumnTest {
+        let mut lefts = Vec::with_capacity(comparisons.len());
+        let mut tests = Vec::with_capacity(comparisons.len());
+        for comparison in comparisons {
+            let (operator, function, left, value, _, input_collation) = op_parts(comparison);
+            lefts.push(left);
+            tests.push(InSubqueryColumnTest {
                 operator,
                 function,
                 input_collation,
                 value,
-            }],
-        ))
+            });
+        }
+        let lhs = if is_row {
+            typed(Typed::Row {
+                args: lefts,
+                ty: TypeId(RECORDOID),
+                format: CoercionForm::ImplicitCast,
+            })
+        } else {
+            lefts
+                .pop()
+                .expect("one comparison for a left side that is not a row")
+        };
+        Ok((lhs, tests))
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
@@ -1223,27 +1222,33 @@ impl ParseState<'_> {
                 })
             })
             .collect();
-        if left_list.len() < right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too many columns",
-            )
-            .into());
-        }
-        if left_list.len() > right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too few columns",
-            )
-            .into());
-        }
-        let (mut comparisons, _) =
+        check_sublink_column_count(left_list.len(), right_list.len())?;
+        let (mut comparisons, interpretation) =
             self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
+        if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
+            // FIXME(pg-row-compare): `(a, b) IN (SELECT ..)` with an `=` operator that a btree
+            // family lists as `<>` or `<` fails with 0A000. PostgreSQL tests such rows with OR or
+            // with a RowCompareExpr. An IN probe that runs the test on each row would replace this.
+            return Err(Report::unsupported(
+                "IN of a row with a subquery by an operator that is not a btree equality is not supported",
+            )
+            .into());
+        }
         for comparison in &mut comparisons {
             self.assign_expr_collations(comparison)?;
         }
         Ok(comparisons)
     }
+}
+
+/// The check in `transformSubLink` that the left side has one value for each subquery column.
+fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
+    let message = match left.cmp(&columns) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Less => "subquery has too many columns",
+        Ordering::Greater => "subquery has too few columns",
+    };
+    Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
 }
 
 /// Port of `transformSQLValueFunction`.
