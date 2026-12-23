@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap as HashMap;
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
-    AssignKind, AssignTarget, CallResolution, CallSyntax, ExprClauseKind, ResultListUse,
-    StatementTyper, UnifyKind,
+    AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementClock,
+    StatementTyper, UnifyKind, WrittenCall,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -23,12 +23,35 @@ pub(crate) struct TyperHandle(Option<Rc<StatementTypingState>>);
 
 impl TyperHandle {
     /// Creates the statement's typer, or None when the dialect of `catalog` has no typer.
+    /// The typer has no clock outside [Self::with_clock].
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         Self(catalog.typer_if_any().map(|typer| {
-            Rc::new(StatementTypingState::new(
-                typer.statement_typer(catalog.search_order(), catalog.usage_role()),
-            ))
+            let clock = StatementClock::none();
+            let typer = typer.statement_typer(catalog.search_order(), catalog.usage_role(), &clock);
+            Rc::new(StatementTypingState::new(typer, clock))
         }))
+    }
+
+    /// Runs `f` while the typer reads the clock of `connection`, or no clock for None. Without
+    /// a clock, the typer refuses a constant such as `'today'::date`.
+    pub(super) fn with_clock<T>(
+        &self,
+        connection: Option<&crate::sync::Arc<crate::Connection>>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let Some(typing) = &self.0 else {
+            return f();
+        };
+        let outer = typing.clock.replace(connection.cloned());
+        let result = f();
+        typing.clock.replace(outer);
+        result
+    }
+
+    /// The times that the typer read, or None when it read none.
+    /// Example: `SELECT 'now'::timestamptz` reads the start of the transaction.
+    pub(super) fn clock_times(&self) -> Option<crate::dialect::StatementTimes> {
+        self.0.as_ref().and_then(|typing| typing.clock.times_read())
     }
 
     /// True when the statement has a typer. Call it only where the SQLite path and the typed
@@ -59,13 +82,18 @@ impl TyperHandle {
         }
     }
 
-    /// Fails with 0A000 with a typer, which casts a stored value in [Self::assign_to_column].
-    pub(super) fn reject_untyped_assignment(&self) -> Result<()> {
+    /// Calls [StatementTypingState::keep_written_calls].
+    pub(super) fn keep_written_calls(&self) {
+        if let Some(typing) = &self.0 {
+            typing.keep_written_calls();
+        }
+    }
+
+    /// Returns [StatementTypingState::written_calls], or an empty list without a typer.
+    pub(super) fn written_calls(&self) -> Vec<WrittenCall> {
         match &self.0 {
-            Some(_) => Err(crate::dialect::typer::typer_gap_error(
-                "a value that a column stores",
-            )),
-            None => Ok(()),
+            Some(typing) => typing.written_calls(),
+            None => Vec::new(),
         }
     }
 
@@ -437,11 +465,17 @@ impl TyperHandle {
 /// The typing state of one statement of a typed dialect.
 pub(crate) struct StatementTypingState {
     typer: RefCell<Box<dyn StatementTyper>>,
-    /// The result column types of each planned subquery expression.
-    subquery_columns: RefCell<HashMap<TableInternalId, Vec<ast::ValueType>>>,
+    /// Each planned subquery expression's [SubqueryColumns].
+    subquery_columns: RefCell<HashMap<TableInternalId, SubqueryColumns>>,
     /// The dialect aggregate of each aggregate call. Name binding resolves it from the argument
     /// types, and the planner reads it with [Self::aggregate].
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
+    /// The typer's choice for each unqualified call, with its written name and argument
+    /// count. None unless the statement stores its expression text
+    /// ([crate::translate::stored_names::statement_with_call_schemas]).
+    written_calls: RefCell<Option<Vec<WrittenCall>>>,
+    /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
+    clock: StatementClock,
 }
 
 impl std::fmt::Debug for StatementTypingState {
@@ -452,15 +486,41 @@ impl std::fmt::Debug for StatementTypingState {
 }
 
 impl StatementTypingState {
-    pub(crate) fn new(typer: Box<dyn StatementTyper>) -> Self {
+    pub(crate) fn new(typer: Box<dyn StatementTyper>, clock: StatementClock) -> Self {
         Self {
             typer: RefCell::new(typer),
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
+            written_calls: RefCell::default(),
+            clock,
         }
     }
 
-    /// Stores the dialect aggregate of `call`, for the planner to read with [Self::aggregate].
+    /// Starts recording the typer's choice for each unqualified call.
+    fn keep_written_calls(&self) {
+        self.written_calls.borrow_mut().get_or_insert_default();
+    }
+
+    /// Whether the statement records its unqualified calls.
+    pub(super) fn keeps_written_calls(&self) -> bool {
+        self.written_calls.borrow().is_some()
+    }
+
+    /// Records an unqualified call.
+    pub(super) fn add_written_call(&self, call: WrittenCall) {
+        self.written_calls
+            .borrow_mut()
+            .as_mut()
+            .expect("the statement keeps its written calls")
+            .push(call);
+    }
+
+    /// The recorded calls, or none when the statement does not record them.
+    fn written_calls(&self) -> Vec<WrittenCall> {
+        self.written_calls.borrow().clone().unwrap_or_default()
+    }
+
+    /// Keeps the call site and function of the aggregate call `call`, for the planner.
     pub(super) fn add_aggregate(
         &self,
         call: &Expr,
@@ -500,12 +560,11 @@ impl StatementTypingState {
     pub(super) fn resolve_call(
         &self,
         call: &mut Expr,
-        shape: CallSyntax,
         tables: Option<&TableReferences>,
     ) -> Result<CallResolution> {
         self.typer
             .borrow_mut()
-            .resolve_call(call, shape, &self.bound_names(tables))
+            .resolve_call(call, &self.bound_names(tables))
     }
 
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.
@@ -703,7 +762,6 @@ impl StatementTypingState {
             // the type of the value, as [ast::Typed::Param] does.
             Expr::Register {
                 register: _register,
-                custom_type: _custom_type,
             } => Err(crate::dialect::typer::typer_gap_error(
                 "an argument that the statement computed before",
             )),
@@ -766,9 +824,15 @@ impl StatementTypingState {
     /// Stores the result column types of a subquery expression, such as `(SELECT max(y) FROM t)`,
     /// for the typer to read when it types the node that holds the subquery.
     fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+        let mut outer_tables = Vec::new();
+        crate::translate::expr::for_each_outer_read(plan, &mut |read| {
+            outer_tables.push(read.internal_id);
+            Ok(())
+        })
+        .expect("the visitor does not fail");
         self.subquery_columns
             .borrow_mut()
-            .insert(subquery_id, result_value_types(plan));
+            .insert(subquery_id, (result_value_types(plan), outer_tables));
     }
 
     /// Gives `copy_id`, a copy of subquery `subquery_id`, the same column types.
@@ -802,8 +866,12 @@ struct BoundNames<'a> {
     /// The table of the columns bound to [TableInternalId::SELF_TABLE], for a schema
     /// expression read after name binding.
     self_table: Option<&'a BTreeTable>,
-    subquery_columns: &'a RefCell<HashMap<TableInternalId, Vec<ast::ValueType>>>,
+    subquery_columns: &'a RefCell<HashMap<TableInternalId, SubqueryColumns>>,
 }
+
+/// The result column types of a subquery expression, and the tables of the queries around it
+/// that it reads.
+type SubqueryColumns = (Vec<ast::ValueType>, Vec<TableInternalId>);
 
 impl ast::ColumnTypes for BoundNames<'_> {
     fn column_type(&self, table: TableInternalId, column: usize) -> ast::ValueType {
@@ -826,38 +894,66 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ast::ValueType> {
-        self.subquery_columns
-            .borrow()
-            .get(&subquery_id)
-            .expect("the subquery is planned before the node that reads it is typed")
-            .clone()
+        self.subquery(subquery_id).0.clone()
+    }
+
+    fn column_level(&self, table: TableInternalId) -> usize {
+        if table.is_self_table() {
+            return 0;
+        }
+        let tables = self
+            .tables
+            .expect("an expression with no tables reads no column");
+        // A table that is not an outer table is a table of this query.
+        tables
+            .find_outer_query_ref_by_internal_id(table)
+            .map_or(0, |outer| outer.scope_depth + 1)
+    }
+
+    fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId> {
+        self.subquery(subquery_id).1.clone()
+    }
+}
+
+impl BoundNames<'_> {
+    fn subquery(&self, subquery_id: TableInternalId) -> std::cell::Ref<'_, SubqueryColumns> {
+        std::cell::Ref::map(self.subquery_columns.borrow(), |subqueries| {
+            subqueries
+                .get(&subquery_id)
+                .expect("the subquery is planned before the node that reads it is typed")
+        })
     }
 }
 
 /// Panics when `expr` has a node that the typer must replace.
 fn assert_typed(expr: &Expr) {
     let checked = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-        let allowed = match node {
-            Expr::Typed(_)
-            | Expr::Column { .. }
-            | Expr::IsNull(_)
-            | Expr::NotNull(_)
-            | Expr::SubqueryResult { .. }
-            | Expr::Register { .. } => true,
-            Expr::Binary(_, operator, _) => {
-                matches!(operator, ast::Operator::And | ast::Operator::Or)
-            }
-            Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
-            _ => false,
-        };
         let name: &'static str = node.into();
         assert!(
-            allowed,
+            is_typed_node(node),
             "the dialect's typer left the {name} node in a bound expression: {node}"
         );
         Ok(WalkControl::Continue)
     });
     assert!(checked.is_ok(), "the check of the nodes does not fail");
+}
+
+/// True when `node` is a kind of node that a typed expression can hold. The typer keeps some
+/// core nodes, with typed operands: `m IS NULL` stays an [Expr::IsNull].
+pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
+    match node {
+        Expr::Typed(_)
+        | Expr::Column { .. }
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+        | Expr::SubqueryResult { .. }
+        | Expr::Register { .. } => true,
+        Expr::Binary(_, operator, _) => {
+            matches!(operator, ast::Operator::And | ast::Operator::Or)
+        }
+        Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
+        _ => false,
+    }
 }
 
 /// Returns a copy of `call` with `levels_up` set to 0, so that the call matches when a subquery

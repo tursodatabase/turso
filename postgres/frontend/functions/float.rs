@@ -47,7 +47,7 @@ use crate::functions::error::{
 use crate::functions::lsyscache::FLOAT8OID;
 use crate::functions::numutils::isspace;
 use crate::functions::pqformat::pq_copymsgbytes;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     float4in,
@@ -185,8 +185,6 @@ pub(super) const PORTS: &[Port] = ports![
     float84ge,
     width_bucket_float8,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `FLT_DIG` of C: the decimal digits that a `float4` always keeps.
 const FLT_DIG: i32 = 6;
@@ -345,7 +343,7 @@ fn skip_whitespace(text: &str) -> &str {
 
 /// `float8out_internal`: the text of a `float8`. `extra_float_digits` is
 /// the setting of that name.
-pub(super) fn float8out_internal(num: f64, extra_float_digits: i32) -> String {
+pub(crate) fn float8out_internal(num: f64, extra_float_digits: i32) -> String {
     let mut ascii = String::with_capacity(32);
     if extra_float_digits > 0 {
         d2s::double_to_shortest_decimal(num, &mut ascii);

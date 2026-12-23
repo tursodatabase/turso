@@ -32,11 +32,6 @@ pub(crate) trait Catalog: Send + Sync {
     /// (TYPENAMENSP).
     fn type_by_name(&self, name: &str, namespace: Oid) -> Option<Oid>;
 
-    /// Whether schema `namespace` has a relation `name` whose row type
-    /// PostgreSQL has as the pg_type row `name` of that schema, but this
-    /// catalog does not (a table or a view of a user).
-    fn relation_lacks_row_type(&self, name: &str, namespace: Oid) -> bool;
-
     /// The pg_proc row `oid` (PROCOID).
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow>;
 
@@ -56,10 +51,6 @@ pub(crate) trait Catalog: Send + Sync {
 
     /// The pg_aggregate row of the function `function` (AGGFNOID).
     fn aggregate(&self, function: Oid) -> Option<AggregateRow>;
-
-    /// The pg_opclass rows of access method `method`, in the order of the
-    /// index on (opcmethod, opcname, opcnamespace).
-    fn opclasses_of_method(&self, method: Oid) -> Vec<OpclassRow>;
 
     /// The pg_opclass row `oid` (CLAOID).
     fn opclass_by_oid(&self, oid: Oid) -> Option<OpclassRow>;
@@ -87,10 +78,6 @@ pub(crate) trait Catalog: Send + Sync {
 
     /// The pg_range row of the range type `range` (RANGETYPE).
     fn range_by_type(&self, range: Oid) -> Option<RangeRow>;
-
-    /// The pg_range row of the range type whose multirange type is
-    /// `multirange` (RANGEMULTIRANGE).
-    fn range_by_multirange(&self, multirange: Oid) -> Option<RangeRow>;
 
     /// The pg_collation row `oid` (COLLOID).
     fn collation_by_oid(&self, oid: Oid) -> Option<CollationRow>;
@@ -134,15 +121,15 @@ pub(crate) struct TypeRow {
 /// The pg_proc columns that the typer reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcRow {
-    pub(super) oid: Oid,
-    pub(super) proname: Cow<'static, str>,
-    pub(super) pronamespace: Oid,
-    pub(super) provariadic: Oid,
+    pub(crate) oid: Oid,
+    pub(crate) proname: Cow<'static, str>,
+    pub(crate) pronamespace: Oid,
+    pub(crate) provariadic: Oid,
     pub(crate) prokind: char,
-    pub(super) proleakproof: bool,
-    pub(super) proisstrict: bool,
+    pub(crate) proleakproof: bool,
+    pub(crate) proisstrict: bool,
     pub(crate) proretset: bool,
-    pub(super) provolatile: char,
+    pub(crate) provolatile: char,
     pub(crate) pronargdefaults: usize,
     pub(crate) prorettype: Oid,
     /// The types of the input arguments. `pronargs` is its length.
@@ -153,7 +140,7 @@ pub(crate) struct ProcRow {
     pub(crate) proargmodes: Option<Cow<'static, [char]>>,
     /// The name of each argument of `proallargtypes`, or of `proargtypes`
     /// when that is None. An argument with no name has the empty name.
-    pub(crate) proargnames: Option<Cow<'static, [&'static str]>>,
+    pub(crate) proargnames: Option<Vec<Cow<'static, str>>>,
     /// The default expressions of the last `pronargdefaults` arguments, as
     /// SQL text with a comma between two of them (the form of
     /// `pg_get_expr(proargdefaults, 0)`).
@@ -173,7 +160,7 @@ pub(crate) struct OperatorRow {
     pub(super) oprresult: Oid,
     pub(super) oprcom: Oid,
     pub(super) oprnegate: Oid,
-    pub(super) oprcode: Oid,
+    pub(crate) oprcode: Oid,
 }
 
 /// A pg_cast row.

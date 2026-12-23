@@ -9,9 +9,8 @@ use turso_pg_catalog::{PgProc, PgType, PG_PROC};
 use super::cases::*;
 use super::*;
 use crate::functions::arrayfuncs::construct_md_array;
-use crate::functions::{
-    implementation, oid_function_call, set_implementation, FixedSession, Internal, Site,
-};
+use crate::functions::tests::set_port;
+use crate::functions::{implementation, oid_function_call, FixedSession, Internal, Site};
 
 /// What a case expects and what a call gives: a text, or the SQLSTATE and
 /// the message of an error.
@@ -114,8 +113,7 @@ pub(in crate::functions) fn evaluate(
         .collect::<Result<Vec<Value>>>()?;
 
     if row.proretset {
-        let port =
-            set_implementation(function).unwrap_or_else(|| panic!("no port of {}", row.prosrc));
+        let port = set_port(function);
         let types = column_types(row);
         let mut lines = Vec::new();
         for result in port(&Call::new(&Site::DIRECT, session, &args))? {

@@ -1,0 +1,68 @@
+# PostgreSQL runs a subquery that does not refer to the outer query only
+# when a row needs its value. When the outer query reads no row, or a CASE
+# arm that holds the subquery is not taken, an error in the subquery does
+# not occur. tursopg runs such a subquery before it reads the rows. The
+# differential fuzzer found these gaps. PostgreSQL 18 gave every expected
+# result.
+
+@database :memory:
+
+setup zero_divisor {
+    CREATE TABLE e (a int);
+    CREATE TABLE z (b int);
+    INSERT INTO z VALUES (0);
+}
+
+@compat-gap "syntax:in-subquery"
+@setup zero_divisor
+test in-subquery-that-fails-when-the-outer-table-is-empty {
+    SELECT a FROM e WHERE a IN (SELECT 1 / b FROM z);
+}
+expect {
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:scalar-subquery"
+@setup zero_divisor
+test scalar-subquery-that-fails-when-the-outer-table-is-empty {
+    DELETE FROM e WHERE a = (SELECT 1 / b FROM z);
+}
+expect {
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:scalar-subquery"
+@setup zero_divisor
+test scalar-subquery-in-a-case-arm-that-is-not-taken {
+    SELECT CASE WHEN b = 0 THEN 1 ELSE (SELECT 1 / b FROM z) END FROM z;
+}
+expect {
+    1
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# When the subquery of IN returns no row, the result is false and
+# PostgreSQL does not compute the left operand (nodeSubplan.c). Here
+# s * s would overflow smallint.
+@compat-gap "syntax:in-subquery"
+test in-subquery-with-no-rows-does-not-compute-the-left-operand {
+    CREATE TABLE s2 (s smallint);
+    INSERT INTO s2 VALUES (30000);
+    SELECT s * s IN (SELECT s FROM s2 WHERE false) FROM s2;
+}
+expect {
+    f
+}
+@sqlstate 22003
+expect @tursopg error {
+    smallint out of range
+}

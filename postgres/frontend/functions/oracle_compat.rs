@@ -15,14 +15,12 @@ use crate::functions::error::{
 };
 use crate::functions::pg_locale::{str_casefold, str_initcap, str_tolower, str_toupper};
 use crate::functions::varlena::{pg_mbcharcliplen, text_length, MAX_ALLOC_SIZE};
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     lower, upper, initcap, casefold, lpad, rpad, btrim, btrim1, byteatrim, bytealtrim, byteartrim,
     ltrim, ltrim1, rtrim, rtrim1, translate, ascii, chr, repeat,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `pg_database_encoding_max_length()` for UTF8, which PostgreSQL uses to
 /// find the most bytes that a result can have.

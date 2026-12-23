@@ -1,0 +1,155 @@
+@database :memory:
+
+# The value of `count(*) IN (SELECT ...)` is known only when the group is
+# output. The subquery and the other terms on the left side must then read the
+# columns saved for the group, not the row where the table scan is.
+
+setup tables {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES (1,2),(1,2),(2,1),(3,0),(3,1),(3,2);
+    CREATE TABLE ti(a INT, b INT);
+    CREATE INDEX ti_a ON ti(a);
+    INSERT INTO ti SELECT a, b FROM t;
+    CREATE TABLE u(x INT);
+    INSERT INTO u VALUES (1),(2),(3);
+}
+
+@setup tables
+test aggregate-in-subquery-reads-group-by-column {
+    SELECT a, count(*) IN (SELECT x FROM u WHERE x > a) FROM t GROUP BY a;
+}
+expect {
+    1|1
+    2|0
+    3|0
+}
+
+@setup tables
+test aggregate-in-subquery-reads-group-by-column-without-a-sorter {
+    SELECT a, count(*) IN (SELECT x FROM u WHERE x > a) FROM ti GROUP BY a;
+}
+expect {
+    1|1
+    2|0
+    3|0
+}
+
+@setup tables
+test aggregate-in-subquery-reads-group-by-column-that-is-not-selected {
+    SELECT count(*) IN (SELECT x FROM u WHERE x > a) FROM t GROUP BY a;
+}
+expect {
+    1
+    0
+    0
+}
+
+@setup tables
+test aggregate-in-subquery-reads-column-not-in-group-by {
+    SELECT a, min(b), count(*) IN (SELECT x FROM u WHERE x >= b) FROM t GROUP BY a;
+}
+expect {
+    1|2|1
+    2|1|1
+    3|0|1
+}
+
+@setup tables
+test aggregate-in-subquery-reads-one-of-several-group-by-columns {
+    SELECT a, b, count(*) IN (SELECT x FROM u WHERE x < b) FROM t GROUP BY a, b;
+}
+expect {
+    1|2|0
+    2|1|0
+    3|0|0
+    3|1|0
+    3|2|1
+}
+
+@setup tables
+test aggregate-in-subquery-reads-group-by-expression {
+    SELECT a + 1, count(*) IN (SELECT x FROM u WHERE x >= a + 1) FROM t GROUP BY a + 1;
+}
+expect {
+    2|1
+    3|0
+    4|0
+}
+
+@setup tables
+test aggregate-in-subquery-not-in {
+    SELECT a, count(*) NOT IN (SELECT x FROM u WHERE x > a) FROM t GROUP BY a;
+}
+expect {
+    1|0
+    2|1
+    3|1
+}
+
+@setup tables
+test aggregate-in-subquery-row-value {
+    SELECT a, (count(*), a + 1) IN (SELECT x, x FROM u WHERE x > a) FROM t GROUP BY a;
+}
+expect {
+    1|1
+    2|0
+    3|0
+}
+
+@setup tables
+test aggregate-in-subquery-inside-case {
+    SELECT a, CASE WHEN count(*) IN (SELECT x FROM u WHERE x > a) THEN 'y' ELSE 'n' END FROM t GROUP BY a;
+}
+expect {
+    1|y
+    2|n
+    3|n
+}
+
+@setup tables
+test aggregate-in-subquery-having-names-the-alias {
+    SELECT a, count(*) IN (SELECT x FROM u WHERE x > a) AS r FROM t GROUP BY a HAVING r;
+}
+expect {
+    1|1
+}
+
+@setup tables
+test aggregate-in-subquery-order-by-names-the-alias {
+    SELECT a, count(*) IN (SELECT x FROM u WHERE x > a) AS r FROM t GROUP BY a ORDER BY r, a;
+}
+expect {
+    2|0
+    3|0
+    1|1
+}
+
+@setup tables
+test aggregate-in-subquery-scalar-subquery-beside-the-aggregate {
+    SELECT a, count(*) - (SELECT max(x) FROM u WHERE x <= a) IN (SELECT x FROM u) FROM t GROUP BY a;
+}
+expect {
+    1|1
+    2|0
+    3|0
+}
+
+@setup tables
+test aggregate-in-subquery-column-beside-the-aggregate {
+    SELECT a, count(*) + b IN (SELECT x FROM u) FROM t GROUP BY a;
+}
+expect {
+    1|0
+    2|1
+    3|1
+}
+
+@setup tables
+test aggregate-in-subquery-group-by-column-beside-the-aggregate {
+    SELECT count(*) + a IN (SELECT x FROM u) FROM t GROUP BY a;
+}
+expect {
+    1
+    1
+    0
+}

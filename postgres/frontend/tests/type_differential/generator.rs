@@ -368,6 +368,37 @@ impl Generator {
         format!("CREATE {temp}TABLE ty ({})", columns.join(", "))
     }
 
+    /// `INSERT INTO ty` of one row: each column type's first literal (in a one-element array for
+    /// an array column). Without a row, `FROM ty` cases return nothing. `keep` can force NULL.
+    pub(super) fn insert_row_sql(&self, keep: impl Fn(&str) -> bool) -> String {
+        let literal = |type_id: i64| {
+            self.types
+                .iter()
+                .find(|(oid, _)| *oid == type_id)
+                .map(|(_, t)| format!("({})::{}", t.literals[0], t.sql_name))
+        };
+        let values: Vec<String> = self
+            .columns
+            .iter()
+            .map(|spec| {
+                let value = match literal(spec.type_id) {
+                    Some(value) => format!("CAST({value} AS {})", spec.sql_type),
+                    None => {
+                        let value = literal(source::element(spec.type_id))
+                            .expect("an array of a scalar type");
+                        format!("ARRAY[{value}]::{}", spec.sql_type)
+                    }
+                };
+                if keep(&value) {
+                    value
+                } else {
+                    "NULL".to_string()
+                }
+            })
+            .collect();
+        format!("INSERT INTO ty VALUES ({})", values.join(", "))
+    }
+
     /// The table of the case, under a name that the query gives it, and its `FROM` clause.
     pub(super) fn begin_case(&mut self, with_from: bool) -> Case {
         self.use_columns = with_from;

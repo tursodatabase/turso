@@ -26,7 +26,8 @@ env:
 
 jobs:
   build:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # All memory benchmark jobs wait for this build.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

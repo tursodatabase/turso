@@ -253,13 +253,9 @@ impl VirtualTable {
                         .collect::<Vec<_>>()
                         .join(" ");
                 }
-                let mut column = Column::from_definition(
-                    &definition,
-                    FromDefinitionFlags::empty(),
-                    false,
-                    typing,
-                )
-                .map_err(|error| {
+                let mut column =
+                    Column::from_definition(&definition, FromDefinitionFlags::empty(), typing)
+                        .map_err(|error| {
                             LimboError::NotSupported(format!(
                                 "the dialect cannot type column \"{}\" of virtual table \"{table}\": {error}",
                                 definition.col_name.as_str()
@@ -269,7 +265,7 @@ impl VirtualTable {
                 column
             } else {
                 // SQLite reads the affinity from the declared type with HIDDEN in it.
-                Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
+                Column::from_definition(definition, FromDefinitionFlags::empty(), typing)?
             };
             // The module sets each rowid, so no virtual table column is a rowid alias.
             column.set_rowid_alias(false);
@@ -287,7 +283,13 @@ impl VirtualTable {
         Ok(columns)
     }
 
-    pub fn open(&self, conn: Arc<Connection>) -> crate::Result<VirtualTableCursor> {
+    /// Opens a cursor. `times` are the statement's start times, so that `now()` in a
+    /// function in FROM matches the rest of the statement.
+    pub fn open(
+        &self,
+        conn: Arc<Connection>,
+        times: impl FnOnce() -> crate::dialect::StatementTimes,
+    ) -> crate::Result<VirtualTableCursor> {
         match &self.vtab_type {
             VirtualTableType::Pragma(table) => {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
@@ -299,7 +301,7 @@ impl VirtualTable {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
             VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_function(
-                FunctionScanCursor::new(scan.clone(), conn),
+                FunctionScanCursor::new(scan.clone(), conn, times()),
             )),
         }
     }
@@ -889,7 +891,9 @@ pub(crate) struct FunctionScan {
 struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,
-    /// The rows that are left. A cursor must be Sync. The lock is never contended.
+    /// The start times of the statement that opened the cursor.
+    times: crate::dialect::StatementTimes,
+    /// The remaining rows. The lock is never contended. It only makes the cursor Sync.
     rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
     /// The rows wait for IO. After the IO, the next filter call continues the same scan.
     /// A statement reset drops the cursor.
@@ -900,10 +904,15 @@ struct FunctionScanCursor {
 }
 
 impl FunctionScanCursor {
-    fn new(scan: Arc<FunctionScan>, conn: Arc<Connection>) -> Self {
+    fn new(
+        scan: Arc<FunctionScan>,
+        conn: Arc<Connection>,
+        times: crate::dialect::StatementTimes,
+    ) -> Self {
         Self {
             scan,
             conn,
+            times,
             rows: None,
             waits: false,
             row: Vec::new(),
@@ -933,6 +942,7 @@ impl FunctionScanCursor {
             let context = crate::dialect::CallContext {
                 site: &scan.site,
                 connection: &self.conn,
+                times: self.times,
             };
             self.rows = Some(std::sync::Mutex::new(scan.code.rows(
                 &context,
@@ -1204,8 +1214,13 @@ mod tests {
             definitions: None,
             ordinality: false,
         };
+        let now = crate::WallClockInstant { secs: 0, micros: 0 };
+        let times = crate::dialect::StatementTimes {
+            statement: now,
+            transaction: now,
+        };
         let mut cursor =
-            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn));
+            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn, times));
         let calls = || code.calls.load(std::sync::atomic::Ordering::SeqCst);
         let row = |cursor: &mut VirtualTableCursor| {
             [0, 1].map(|column| match cursor.column(column).unwrap() {

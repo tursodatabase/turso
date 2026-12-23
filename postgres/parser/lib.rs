@@ -4,20 +4,21 @@ pub mod cmdtag;
 pub mod copy;
 mod create_function;
 pub mod datetime_unit;
-pub mod functions;
 mod identifier_list;
 mod names;
 mod policy_condition;
 pub mod prepared;
-pub mod role_keyword;
+mod recursion;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
-pub mod table_functions;
+mod stored_index;
+mod stored_table;
 pub mod translator;
 mod type_name;
+pub mod type_stmt;
 
 pub use pg_query_error::PgQueryError;
 
@@ -54,30 +55,6 @@ pub enum ParseError {
         /// PostgreSQL's HINT field: how to get the same result in a way
         /// that is supported. The message does not repeat it.
         hint: Option<String>,
-    },
-    /// A schema-qualified name of an object that the translator accepts only
-    /// without a schema. If the schema does not exist, PostgreSQL reports the
-    /// missing schema. Only a caller with a connection can find that out.
-    #[error("a schema-qualified {kind} name is not supported")]
-    SchemaQualifiedName {
-        kind: String,
-        schema: String,
-        name: String,
-    },
-    /// A type of a function's parameter or result that is not built in. It
-    /// is a relation or a custom type, which tursopg does not support in a
-    /// function, or it does not exist. Only a caller with a connection can
-    /// find that out.
-    #[error("{} is not supported", .used_as.unsupported_feature(.full_name))]
-    UnresolvedFunctionType {
-        schema: Option<String>,
-        name: String,
-        /// The type as PostgreSQL writes it in errors, such as `public.t[]`.
-        full_name: String,
-        /// Whether the name was written with `[]`, so that the question is
-        /// whether the array type exists.
-        is_array: bool,
-        used_as: FunctionTypeUse,
     },
 }
 
@@ -132,35 +109,16 @@ impl ParseError {
     }
 }
 
-/// Where a type appears in the signature of a function.
-#[derive(Debug, Clone, Copy)]
-pub enum FunctionTypeUse {
-    Parameter,
-    Result,
-    SetofResult,
-}
-
-impl FunctionTypeUse {
-    /// PostgreSQL's error when the type does not exist. PostgreSQL quotes
-    /// the name only in the error for a result.
-    pub fn missing_message(self, full_name: &str) -> String {
-        match self {
-            Self::Parameter => format!("type {full_name} does not exist"),
-            Self::Result | Self::SetofResult => format!("type \"{full_name}\" does not exist"),
-        }
-    }
-
-    fn unsupported_feature(self, full_name: &str) -> String {
-        match self {
-            Self::Parameter => format!("a function parameter of type {full_name}"),
-            Self::Result => format!("a function result of type {full_name}"),
-            Self::SetofResult => format!("a function result of type SETOF {full_name}"),
-        }
-    }
-}
-
 pub use identifier_list::split_identifier_string;
-pub use type_name::{parse_type_name, WrittenTypeName};
+pub use stored_index::{
+    name_stored_index, parse_stored_index, rename_column_in_stored_index,
+    rename_table_in_stored_index, stored_index_column_names,
+};
+pub use stored_table::{
+    alter_stored_table, rename_column_in_stored_table, rename_table_in_stored_table,
+    unqualified_calls_of_table_statement, UnqualifiedCall,
+};
+pub use type_name::{parse_type_name, TypeNameError, WrittenTypeName};
 
 /// Parse a PostgreSQL SQL statement using pg_query
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
@@ -211,26 +169,94 @@ fn restore_engine_name(
 }
 
 /// The error for SQL that pg_query refuses. pg_query gives only the message
-/// of PostgreSQL's error, not its SQLSTATE, so the errors that PostgreSQL
-/// does not report as syntax errors are recognized by their message.
+/// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
 fn parse_error(error: pg_query::Error) -> ParseError {
-    match &error {
-        pg_query::Error::Parse(message) if is_reserved_role_name_error(message) => {
-            ParseError::sqlstate(
-                turso_pg_catalog::errcodes::ERRCODE_RESERVED_NAME,
-                message.clone(),
-            )
+    match error {
+        pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
+            let sqlstate = GRAMMAR_ERRORS
+                .iter()
+                .find(|(format, _)| matches_format(format, &message))
+                .map_or(
+                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    |(_, sqlstate)| sqlstate,
+                );
+            ParseError::sqlstate(sqlstate, message)
         }
-        _ => ParseError::PgQuery(error.into()),
+        // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
+        // A parse tree that skips protobuf would let tursopg parse such a statement.
+        pg_query::Error::Decode(_) => ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "statement nests more deeply than the parser of tursopg accepts".to_string(),
+        ),
+        error => ParseError::PgQuery(error.into()),
     }
 }
 
-/// Whether the message is PostgreSQL's error for a role name that the
-/// grammar refuses, such as `role name "none" is reserved` or
-/// `CURRENT_USER cannot be used as a role name here`.
-fn is_reserved_role_name_error(message: &str) -> bool {
-    (message.starts_with("role name \"") && message.ends_with("\" is reserved"))
-        || message.ends_with(" cannot be used as a role name here")
+/// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
+/// `%s` and `%d` match any text.
+const GRAMMAR_ERRORS: &[(&str, &str)] = {
+    use turso_pg_catalog::errcodes::*;
+    &[
+        ("UNENCRYPTED PASSWORD is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("CREATE SCHEMA IF NOT EXISTS cannot include schema elements", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("current database cannot be changed", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("column number must be in range from 1 to %d", ERRCODE_INVALID_PARAMETER_VALUE),
+        ("constraints cannot be altered to be NOT VALID", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("modulus for hash partition provided more than once", ERRCODE_DUPLICATE_OBJECT),
+        ("remainder for hash partition provided more than once", ERRCODE_DUPLICATE_OBJECT),
+        ("MATCH PARTIAL not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("a column list with %s is only supported for ON DELETE actions", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("CREATE EXTENSION ... FROM is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("CREATE OR REPLACE CONSTRAINT TRIGGER is not supported", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("CREATE ASSERTION is not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("dropping an enum value is not implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("aggregates cannot have output arguments", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("WITH CHECK OPTION not supported on recursive views", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("only string constants are supported in JSON_TABLE path specification", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("precision for type float must be at least 1 bit", ERRCODE_INVALID_PARAMETER_VALUE),
+        ("precision for type float must be less than 54 bits", ERRCODE_INVALID_PARAMETER_VALUE),
+        ("UNIQUE predicate is not yet implemented", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("frame start cannot be UNBOUNDED FOLLOWING", ERRCODE_WINDOWING_ERROR),
+        ("frame starting from following row cannot end with current row", ERRCODE_WINDOWING_ERROR),
+        ("frame end cannot be UNBOUNDED PRECEDING", ERRCODE_WINDOWING_ERROR),
+        ("frame starting from current row cannot have preceding rows", ERRCODE_WINDOWING_ERROR),
+        ("frame starting from following row cannot have preceding rows", ERRCODE_WINDOWING_ERROR),
+        ("unrecognized JSON encoding: %s", ERRCODE_INVALID_PARAMETER_VALUE),
+        ("role name \"%s\" is reserved", ERRCODE_RESERVED_NAME),
+        ("%s cannot be used as a role name here", ERRCODE_RESERVED_NAME),
+        ("an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("%s constraints cannot be marked DEFERRABLE", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("%s constraints cannot be marked NOT VALID", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("%s constraints cannot be marked NO INHERIT", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("%s constraints cannot be marked NOT ENFORCED", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("%s constraints cannot be marked ENFORCED", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("unrecognized partitioning strategy \"%s\"", ERRCODE_INVALID_PARAMETER_VALUE),
+        ("unsafe use of string constant with Unicode escapes", ERRCODE_FEATURE_NOT_SUPPORTED),
+        ("invalid Unicode escape", ERRCODE_INVALID_ESCAPE_SEQUENCE),
+        ("unsafe use of \\' in a string literal", ERRCODE_NONSTANDARD_USE_OF_ESCAPE_CHARACTER),
+    ]
+};
+
+/// Whether `message` matches the printf `format`, where `%s` and `%d` match any text.
+fn matches_format(format: &str, message: &str) -> bool {
+    let mut parts = format.split("%s").flat_map(|part| part.split("%d"));
+    let Some(first) = parts.next() else {
+        return message.is_empty();
+    };
+    let Some(mut rest) = message.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 /// Whether the first statement in `parsed` sends rows to the client.
@@ -325,6 +351,88 @@ fn sequence_name_text(parts: &[&str]) -> String {
         .map(|part| quote_identifier(part))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The unqualified type names (byte offset and name) of a CREATE TABLE, ALTER TABLE, CREATE
+/// POLICY, CREATE INDEX or SELECT statement. These statements store their text. Empty for
+/// other statements.
+pub fn unqualified_type_names_of_table_statement(
+    parse_result: &ParseResult,
+) -> Vec<(usize, String)> {
+    use pg_query::protobuf::node::Node;
+
+    let [raw] = parse_result.protobuf.stmts.as_slice() else {
+        return Vec::new();
+    };
+    let tree = match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
+        Some(Node::CreateStmt(create)) => serde_json::to_value(create),
+        Some(Node::AlterTableStmt(alter)) => serde_json::to_value(alter),
+        Some(Node::CreatePolicyStmt(policy)) => serde_json::to_value(policy),
+        Some(Node::IndexStmt(index)) => serde_json::to_value(index),
+        // A domain's CHECK condition, stored as the condition of a SELECT.
+        Some(Node::SelectStmt(select)) => serde_json::to_value(select),
+        _ => return Vec::new(),
+    }
+    .expect("a parse tree serializes");
+    // pg_query cannot walk every node, so walk the serde tree and find each TypeName by its
+    // fields.
+    let mut names = Vec::new();
+    collect_unqualified_type_names(&tree, &mut names);
+    names
+}
+
+/// The fields of a serialized `TypeName` node.
+const TYPE_NAME_FIELDS: [&str; 8] = [
+    "array_bounds",
+    "location",
+    "names",
+    "pct_type",
+    "setof",
+    "type_oid",
+    "typemod",
+    "typmods",
+];
+
+fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(usize, String)>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.len() == TYPE_NAME_FIELDS.len()
+                && TYPE_NAME_FIELDS
+                    .iter()
+                    .all(|field| object.contains_key(*field))
+            {
+                if let Some(name) = unqualified_type_name(object) {
+                    names.push(name);
+                }
+            }
+            object
+                .values()
+                .for_each(|value| collect_unqualified_type_names(value, names));
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .for_each(|value| collect_unqualified_type_names(value, names)),
+        _ => {}
+    }
+}
+
+/// The location and name of a serialized `TypeName` with one name.
+fn unqualified_type_name(
+    type_name: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(usize, String)> {
+    let [name] = type_name["names"].as_array()?.as_slice() else {
+        return None;
+    };
+    let name = name["node"]["String"]["sval"]
+        .as_str()
+        .expect("a name of a type is a String node");
+    let location = type_name["location"]
+        .as_u64()
+        .expect("a type name of a statement has a location");
+    Some((
+        usize::try_from(location).expect("a location is a byte offset"),
+        name.to_string(),
+    ))
 }
 
 /// `sql` with `schema` in front of the name that starts at byte
@@ -435,20 +543,33 @@ pub fn write_out_serial_column(
 }
 
 /// `sql`, a CREATE TABLE statement, with its table named `name` and no
-/// schema. `sql` is returned as it is when the table is already called
-/// `name` or when `sql` is not a CREATE TABLE statement.
+/// schema, as the text that the schema stores. A UNIQUE constraint that repeats the
+/// PRIMARY KEY is dropped.
 pub fn name_create_table(sql: &str, name: &str) -> Result<String, ParseError> {
-    use pg_query::NodeRef;
-
-    let parse_result = parse(sql)?;
-    let nodes = parse_result.protobuf.nodes();
-    let Some((NodeRef::CreateStmt(create), ..)) = nodes.first() else {
-        return Ok(sql.to_string());
+    let mut parse_result = parse(sql)?;
+    let create = parse_result
+        .protobuf
+        .stmts
+        .first_mut()
+        .and_then(|raw| raw.stmt.as_mut())
+        .and_then(|stmt| stmt.node.as_mut());
+    let Some(NodeEnum::CreateStmt(create)) = create else {
+        return Err(ParseError::internal_error(
+            "the text of a table is not a CREATE TABLE statement",
+        ));
     };
-    let Some(relation) = create.relation.as_ref() else {
-        return Ok(sql.to_string());
-    };
-    name_at(sql, relation.location as usize, name)
+    let merged = stored_table::merge_unique_with_primary_key(create);
+    let relation = create
+        .relation
+        .as_mut()
+        .ok_or_else(|| ParseError::internal_error("CREATE TABLE without the name of a table"))?;
+    if !merged {
+        return name_at(sql, relation.location as usize, name);
+    }
+    relation.catalogname.clear();
+    relation.schemaname.clear();
+    relation.relname = name.to_string();
+    stored_table::print_create_table(std::mem::take(create))
 }
 
 /// The schema, if the statement names one, and the name of the table that
@@ -471,8 +592,7 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
 /// role may do that before it resolves the other names of the statement.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatementTarget {
-    /// The schema, if the statement names one, that CREATE TABLE or CREATE
-    /// DOMAIN creates in.
+    /// The schema, if the statement names one, that CREATE TABLE creates in.
     CreatedIn(Option<String>),
     /// The schema, if the statement names one, that CREATE FUNCTION creates
     /// in.
@@ -520,9 +640,6 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
             }
             Some(StatementTarget::CreatedIn(schema_of(relation)))
         }
-        NodeRef::CreateDomainStmt(domain) => Some(StatementTarget::CreatedIn(schema_of_name(
-            &domain.domainname,
-        ))),
         NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
             schema_of_name(&function.funcname),
         )),
@@ -536,6 +653,39 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
         NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
         _ => None,
     }
+}
+
+/// The schema, if the statement names one, the table, the column and the new type of
+/// `ALTER TABLE t ALTER COLUMN c TYPE type`. None for other statements, and when the
+/// translator cannot write the type.
+pub fn altered_column_type(
+    parse_result: &ParseResult,
+) -> Option<(Option<String>, String, String, turso_ast::Type)> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::AlterTableType;
+    let nodes = parse_result.protobuf.nodes();
+    let (pg_query::NodeRef::AlterTableStmt(alter), ..) = nodes.first()? else {
+        return None;
+    };
+    let relation = alter.relation.as_ref()?;
+    let Some(Node::AlterTableCmd(cmd)) = &alter.cmds.first()?.node else {
+        return None;
+    };
+    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAlterColumnType {
+        return None;
+    }
+    let Some(Node::ColumnDef(column)) = &cmd.def.as_ref()?.node else {
+        return None;
+    };
+    let type_name = translator::PostgreSQLTranslator::new()
+        .translate_type_name(column.type_name.as_ref()?)
+        .ok()?;
+    Some((
+        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+        relation.relname.clone(),
+        cmd.name.clone(),
+        type_name,
+    ))
 }
 
 /// The schema, if the statement names one, and name of the table being
@@ -722,65 +872,159 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
             collect_stored_expressions(node, &mut stored);
         }
     }
-    let nodes = || {
-        stored
-            .expressions
-            .iter()
-            .flat_map(|expression| expression.nodes())
-            .map(|(node, ..)| node)
-    };
-    let sequence_names: Vec<usize> = nodes().filter_map(sequence_name_location).collect();
-    let mut constants: Vec<RegConstant> = nodes()
+    let nodes = stored
+        .expressions
+        .iter()
+        .flat_map(|expression| expression.nodes())
+        .map(|(node, ..)| node);
+    let mut constants: Vec<RegConstant> = nodes
         .filter_map(reg_constant)
-        .filter(|constant| !sequence_names.contains(&constant.location))
         .chain(stored.defaults)
         .collect();
     constants.sort_by_key(|constant| constant.location);
     constants
 }
 
-/// Whether the engine runs the function `name` with `argument_count`
-/// arguments as one of its sequence functions, which take the name of the
-/// sequence as text where `pg_proc` has a regclass parameter.
-pub(crate) fn takes_sequence_name(name: &str, argument_count: usize) -> bool {
-    const SEQUENCE_SOURCES: [&str; 4] = ["nextval_oid", "currval_oid", "setval_oid", "setval3_oid"];
-    turso_pg_catalog::PG_PROC.iter().any(|row| {
-        row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
-            && usize::try_from(row.pronargs) == Ok(argument_count)
-            && row.proname.eq_ignore_ascii_case(name)
-            && SEQUENCE_SOURCES.contains(&row.prosrc)
-    })
+/// An uncast string constant argument of a function call: the `'s'` of `nextval('s')`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StringArgument {
+    /// The function name parts, as written.
+    pub function: Vec<String>,
+    /// The number of arguments of the call.
+    pub arguments: usize,
+    /// The argument position of the constant, from 0.
+    pub position: usize,
+    /// Byte offset of the string constant.
+    pub location: usize,
+    pub text: String,
 }
 
-/// The location of the string constant that a call of a sequence function
-/// casts to regclass, which the call reads as the name of the sequence.
-fn sequence_name_location(node: pg_query::NodeRef) -> Option<usize> {
-    let pg_query::NodeRef::FuncCall(call) = node else {
-        return None;
-    };
-    let name = call.funcname.last()?;
-    let Some(NodeEnum::String(name)) = &name.node else {
-        return None;
-    };
-    if !takes_sequence_name(&name.sval, call.args.len()) {
-        return None;
+/// The string constant arguments of the function calls in the stored expressions of a
+/// CREATE TABLE, ALTER TABLE, CREATE POLICY or CREATE INDEX statement. None for others.
+pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<StringArgument> {
+    let mut stored = StoredExpressions::default();
+    for stmt in &parse_result.protobuf.stmts {
+        if let Some(
+            node @ (NodeEnum::CreateStmt(_)
+            | NodeEnum::AlterTableStmt(_)
+            | NodeEnum::CreatePolicyStmt(_)
+            | NodeEnum::IndexStmt(_)),
+        ) = stmt.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
+        {
+            collect_stored_expressions(node, &mut stored);
+        }
     }
-    let Some(NodeEnum::TypeCast(cast)) = call.args.first()?.node.as_ref() else {
-        return None;
-    };
-    let constant = string_constant(
-        cast.arg.as_ref()?.node.as_ref()?,
-        reg_kind(cast.type_name.as_ref()?)?,
-    )?;
-    Some(constant.location)
+    let mut arguments = Vec::new();
+    for (node, ..) in stored
+        .expressions
+        .iter()
+        .flat_map(|expression| expression.nodes())
+    {
+        let pg_query::NodeRef::FuncCall(call) = node else {
+            continue;
+        };
+        let function: Vec<String> = call
+            .funcname
+            .iter()
+            .filter_map(translator::string_value)
+            .map(str::to_string)
+            .collect();
+        for (position, argument) in call.args.iter().enumerate() {
+            let Some(NodeEnum::AConst(constant)) = &argument.node else {
+                continue;
+            };
+            let Some(pg_query::protobuf::a_const::Val::Sval(text)) = &constant.val else {
+                continue;
+            };
+            arguments.push(StringArgument {
+                function: function.clone(),
+                arguments: call.args.len(),
+                position,
+                location: usize::try_from(constant.location)
+                    .expect("a constant of a statement has its place"),
+                text: text.sval.clone(),
+            });
+        }
+    }
+    arguments
 }
 
-/// What a statement stores: the expressions it keeps, and the string
-/// constants that a column of type regclass takes as its default.
+/// What a statement stores: its expressions, and the string defaults of regclass columns
+/// and of other columns.
 #[derive(Default)]
 struct StoredExpressions<'a> {
     expressions: Vec<&'a NodeEnum>,
     defaults: Vec<RegConstant>,
+    other_defaults: Vec<NamedTypeConstant>,
+}
+
+/// A stored string constant of a type other than regclass or regtype: `'t'::d`, or `'t'`
+/// as the default of a column of type `d`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NamedTypeConstant {
+    /// The type name as a cast writes it: each part double-quoted, `[]` for an array.
+    pub type_name: String,
+    /// Byte offset of the string constant.
+    location: usize,
+}
+
+/// The stored string constants of a type other than regclass or regtype, in written order.
+pub fn named_type_constants(parse_result: &ParseResult) -> Vec<NamedTypeConstant> {
+    let mut stored = StoredExpressions::default();
+    for stmt in &parse_result.protobuf.stmts {
+        if let Some(node) = stmt.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
+            collect_stored_expressions(node, &mut stored);
+        }
+    }
+    let casts = stored
+        .expressions
+        .iter()
+        .flat_map(|expression| expression.nodes())
+        .filter_map(|(node, ..)| {
+            let pg_query::NodeRef::TypeCast(cast) = node else {
+                return None;
+            };
+            let type_name = cast.type_name.as_ref()?;
+            if reg_kind(type_name).is_some() {
+                return None;
+            }
+            named_type_constant(type_name, cast.arg.as_ref()?.node.as_ref()?)
+        });
+    let mut constants: Vec<NamedTypeConstant> = casts.chain(stored.other_defaults).collect();
+    constants.sort_by_key(|constant| constant.location);
+    constants
+}
+
+/// `node` when it is a string constant, read as `type_name`. None for a name with `%TYPE`.
+fn named_type_constant(
+    type_name: &pg_query::protobuf::TypeName,
+    node: &NodeEnum,
+) -> Option<NamedTypeConstant> {
+    use pg_query::protobuf::a_const::Val;
+
+    if type_name.pct_type {
+        return None;
+    }
+    let NodeEnum::AConst(constant) = node else {
+        return None;
+    };
+    let Some(Val::Sval(_)) = constant.val.as_ref() else {
+        return None;
+    };
+    let mut text = type_name
+        .names
+        .iter()
+        .map(|name| match &name.node {
+            Some(NodeEnum::String(name)) => Some(format!("\"{}\"", name.sval.replace('"', "\"\""))),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?
+        .join(".");
+    text.push_str(&"[]".repeat(type_name.array_bounds.len()));
+    Some(NamedTypeConstant {
+        type_name: text,
+        location: usize::try_from(constant.location).ok()?,
+    })
 }
 
 /// The expressions that `node`, a statement or a part of one, stores.
@@ -821,10 +1065,6 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
             collect_default_constants(column.type_name.as_ref(), &column.constraints, stored);
             nodes(&column.constraints, stored);
         }
-        NodeEnum::CreateDomainStmt(domain) => {
-            collect_default_constants(domain.type_name.as_ref(), &domain.constraints, stored);
-            nodes(&domain.constraints, stored);
-        }
         NodeEnum::Constraint(constraint) => {
             if let Some(expr) = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref()) {
                 stored.expressions.push(expr);
@@ -844,14 +1084,13 @@ fn policy_conditions<'a>(
         .filter_map(|condition| condition.as_deref()?.node.as_ref())
 }
 
-/// The string constants that `constraints` give as the default of a column or
-/// a domain of type `type_name`. A string constant is read as that type.
+/// The string constants that `constraints` give as defaults of a column of `type_name`.
 fn collect_default_constants(
     type_name: Option<&pg_query::protobuf::TypeName>,
     constraints: &[pg_query::protobuf::Node],
     stored: &mut StoredExpressions,
 ) {
-    let Some(kind) = type_name.and_then(reg_kind) else {
+    let Some(type_name) = type_name else {
         return;
     };
     for constraint in constraints {
@@ -859,10 +1098,15 @@ fn collect_default_constants(
             continue;
         };
         if constraint.contype == pg_query::protobuf::ConstrType::ConstrDefault as i32 {
-            let default = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref());
-            stored
-                .defaults
-                .extend(default.and_then(|node| string_constant(node, kind)));
+            let Some(default) = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref()) else {
+                continue;
+            };
+            match reg_kind(type_name) {
+                Some(kind) => stored.defaults.extend(string_constant(default, kind)),
+                None => stored
+                    .other_defaults
+                    .extend(named_type_constant(type_name, default)),
+            }
         }
     }
 }
@@ -999,32 +1243,6 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
     Ok(end)
 }
 
-/// The offset of the name that `CREATE TYPE`, `CREATE DOMAIN` or `ALTER TYPE`
-/// makes or changes: the token after the two first words of `sql`.
-pub(crate) fn type_statement_target_location(sql: &str) -> Option<usize> {
-    use pg_query::protobuf::Token;
-
-    let scan = pg_query::scan(sql).ok()?;
-    let mut tokens = scan.tokens.iter().filter(|token| {
-        token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
-    });
-    let first = tokens.next()?.token;
-    let second = tokens.next()?.token;
-    let makes_or_changes = first == Token::Create as i32 || first == Token::Alter as i32;
-    let is_type = second == Token::TypeP as i32 || second == Token::DomainP as i32;
-    (makes_or_changes && is_type)
-        .then(|| tokens.next().map(|token| token.start as usize))
-        .flatten()
-}
-
-/// The identifier at byte offset `location` of `sql`, read whole: the name
-/// that pg_query cut at its identifier limit.
-pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
-    let end = qualified_name_end(sql, location).ok()?;
-    sql.get(location..end)
-        .map(|text| turso_ast::Name::from_string(text).as_str().to_string())
-}
-
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
 pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
@@ -1071,6 +1289,30 @@ fn keyword_requires_quoting(ident: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// `collect_unqualified_type_names` finds a `TypeName` by its field names. A field
+    /// that a new pg_query adds or renames fails here.
+    #[test]
+    fn type_name_fields_are_the_fields_of_type_name() {
+        use pg_query::protobuf::{node, Node, String as StringNode, TypeName};
+
+        let type_name = serde_json::to_value(TypeName::default()).unwrap();
+        let mut fields: Vec<&str> = type_name
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, TYPE_NAME_FIELDS);
+        let name = serde_json::to_value(Node {
+            node: Some(node::Node::String(StringNode {
+                sval: "int4".to_string(),
+            })),
+        })
+        .unwrap();
+        assert_eq!(name["node"]["String"]["sval"], "int4");
+    }
+
     #[test]
     fn returns_rows_is_true_only_for_statements_that_send_rows() {
         let returns = |sql: &str| returns_rows(&parse(sql).unwrap());
@@ -1113,7 +1355,16 @@ mod tests {
             name_create_table("CREATE TABLE t (x int)", "t").unwrap(),
             "CREATE TABLE t (x int)"
         );
-        assert_eq!(name_create_table("SELECT 1", "t").unwrap(), "SELECT 1");
+        for not_a_table in [
+            "SELECT 1",
+            "CREATE TABLE t (x int",
+            "CREATE VIEW v AS SELECT 1",
+        ] {
+            assert!(
+                name_create_table(not_a_table, "t").is_err(),
+                "{not_a_table}"
+            );
+        }
     }
 
     #[test]
@@ -1150,10 +1401,8 @@ mod tests {
             target("CREATE TABLE app.t (x int)"),
             Some(StatementTarget::CreatedIn(app()))
         );
-        assert_eq!(
-            target("CREATE DOMAIN app.d AS int"),
-            Some(StatementTarget::CreatedIn(app()))
-        );
+        // The translation refuses CREATE DOMAIN.
+        assert_eq!(target("CREATE DOMAIN app.d AS int"), None);
         assert_eq!(
             target("CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
             Some(StatementTarget::FunctionCreatedIn(app()))
@@ -1217,14 +1466,7 @@ mod tests {
             constants(alter),
             [(alter.find("'t'").unwrap(), "t".to_string())]
         );
-        let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (value <> 'u'::regclass)";
-        assert_eq!(
-            constants(domain),
-            [
-                (domain.find("'t'").unwrap(), "t".to_string()),
-                (domain.find("'u'").unwrap(), "u".to_string()),
-            ]
-        );
+        assert!(constants("CREATE DOMAIN d AS regclass DEFAULT 't'").is_empty());
         let default = "CREATE TABLE r (c regclass DEFAULT 't', d text DEFAULT 'u')";
         assert_eq!(
             constants(default),
@@ -1239,15 +1481,106 @@ mod tests {
             [RegKind::Type, RegKind::Class]
         );
         let sequence = "CREATE TABLE r (c bigint DEFAULT nextval('s'::regclass), d regclass DEFAULT 't', e bigint DEFAULT setval('s'::regclass, 1) + abs('u'::regclass::oid))";
+        // A sequence name is a regclass constant like any other.
         assert_eq!(
             constants(sequence),
             [
+                (sequence.find("'s'").unwrap(), "s".to_string()),
                 (sequence.find("'t'").unwrap(), "t".to_string()),
+                (sequence.rfind("'s'").unwrap(), "s".to_string()),
                 (sequence.find("'u'").unwrap(), "u".to_string()),
             ]
         );
         assert!(constants("SELECT 't'::regclass").is_empty());
         assert!(constants("CREATE TABLE s AS SELECT 't'::regclass").is_empty());
+    }
+
+    #[test]
+    fn string_arguments_of_calls_are_found_in_the_expressions_of_a_table_statement() {
+        let arguments = |sql: &str| {
+            string_arguments_of_table_statement(&parse(sql).unwrap())
+                .into_iter()
+                .map(|argument| {
+                    (
+                        argument.function.join("."),
+                        argument.arguments,
+                        argument.position,
+                        argument.location,
+                        argument.text,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let create = "CREATE TABLE r (a bigint DEFAULT nextval('s'), b bigint CHECK (b < pg_catalog.setval('\"S 2\"', 5) + f(1, 'x')), c text DEFAULT 'y', d bigint DEFAULT nextval('s'::regclass), e bigint DEFAULT nextval('s'::text))";
+        assert_eq!(
+            arguments(create),
+            [
+                (
+                    "nextval".to_string(),
+                    1,
+                    0,
+                    create.find("'s'").unwrap(),
+                    "s".to_string()
+                ),
+                (
+                    "pg_catalog.setval".to_string(),
+                    2,
+                    0,
+                    create.find("'\"S 2\"'").unwrap(),
+                    "\"S 2\"".to_string()
+                ),
+                (
+                    "f".to_string(),
+                    2,
+                    1,
+                    create.find("'x'").unwrap(),
+                    "x".to_string()
+                ),
+            ]
+        );
+        let alter = "ALTER TABLE r ADD COLUMN g bigint DEFAULT currval('s'), ADD CONSTRAINT k CHECK (a < nextval('q'))";
+        assert_eq!(
+            arguments(alter),
+            [
+                (
+                    "currval".to_string(),
+                    1,
+                    0,
+                    alter.find("'s'").unwrap(),
+                    "s".to_string()
+                ),
+                (
+                    "nextval".to_string(),
+                    1,
+                    0,
+                    alter.find("'q'").unwrap(),
+                    "q".to_string()
+                ),
+            ]
+        );
+        let index = "CREATE INDEX i ON r (f(a, 'x')) WHERE g('y') > 0";
+        assert_eq!(
+            arguments(index),
+            [
+                (
+                    "f".to_string(),
+                    2,
+                    1,
+                    index.find("'x'").unwrap(),
+                    "x".to_string()
+                ),
+                (
+                    "g".to_string(),
+                    1,
+                    0,
+                    index.find("'y'").unwrap(),
+                    "y".to_string()
+                ),
+            ]
+        );
+        // Only these statements store the text of their expressions.
+        assert!(arguments("CREATE VIEW w AS SELECT nextval('s')").is_empty());
+        assert!(arguments("SELECT nextval('s')").is_empty());
     }
 
     #[test]

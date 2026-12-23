@@ -25,8 +25,6 @@ use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
 use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub(crate) mod affinity;
-pub(crate) mod array;
-pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
 pub mod execute;
@@ -148,14 +146,20 @@ pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAlloca
 #[derive(Debug)]
 pub(crate) enum ViewDeltaApplyState {
     NotStarted,
-    Processing {
-        views: crate::alloc::Vec<String>, // view names (all materialized views have storage)
-        current_index: usize,
-        /// The maintenance statement currently being stepped for
-        /// `views[current_index]`, parked across I/O yields.
-        stmt: Option<Box<crate::statement::Statement>>,
-    },
+    /// Boxed because each statement keeps this state, and few statements
+    /// maintain a materialized view.
+    Processing(Box<ViewDeltaProcessing>),
     Done,
+}
+
+/// The progress of [ViewDeltaApplyState::Processing].
+#[derive(Debug)]
+pub(crate) struct ViewDeltaProcessing {
+    views: crate::alloc::Vec<String>, // view names (all materialized views have storage)
+    current_index: usize,
+    /// The maintenance statement currently being stepped for
+    /// `views[current_index]`, parked across I/O yields.
+    stmt: Option<Box<crate::statement::Statement>>,
 }
 
 /// Advance one transaction change-log batch through every subscribed
@@ -202,18 +206,19 @@ pub(crate) fn step_view_delta_batch(
                     }
                 }
 
-                *state = ViewDeltaApplyState::Processing {
+                *state = ViewDeltaApplyState::Processing(Box::new(ViewDeltaProcessing {
                     views,
                     current_index: 0,
                     stmt: None,
-                };
+                }));
             }
 
-            ViewDeltaApplyState::Processing {
-                views,
-                current_index,
-                stmt,
-            } => {
+            ViewDeltaApplyState::Processing(processing) => {
+                let ViewDeltaProcessing {
+                    views,
+                    current_index,
+                    stmt,
+                } = &mut **processing;
                 if *current_index >= views.len() {
                     connection.transaction_changes.clear();
                     *state = ViewDeltaApplyState::Done;
@@ -1149,6 +1154,41 @@ struct DialectArrayLoop {
     kept: Vec<Value>,
 }
 
+/// The state of the index methods of a statement: the contexts of its
+/// index-method cursors, the cursors that it closed, and where the
+/// finalization of its index methods resumes. A statement keeps it until
+/// the statement is dropped, and a reset of the statement empties it.
+#[derive(Default)]
+struct IndexMethodState {
+    /// Immutable execution/storage context captured when each index-method
+    /// cursor is first opened for this statement, by cursor ID. Empty until
+    /// the first index-method cursor opens.
+    contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
+    /// Index-method cursors explicitly closed by bytecode after their
+    /// statement work was prepared (CREATE INDEX closes its backfill cursor
+    /// this way). Retain them until commit/rollback decides whether prepared
+    /// in-memory state may be published.
+    closed_cursors: Vec<(
+        Box<dyn crate::index_method::IndexMethodCursor>,
+        std::sync::Arc<crate::index_method::IndexMethodContext>,
+    )>,
+    /// Resumption coordinates for statement-level index-method finalization.
+    finalize_cursor: usize,
+    finalize_subprogram_keys: Option<Vec<usize>>,
+    finalize_subprogram: usize,
+    finalized: bool,
+}
+
+impl IndexMethodState {
+    /// Makes the next finalization start from the first cursor.
+    fn restart_finalization(&mut self) {
+        self.finalize_cursor = 0;
+        self.finalize_subprogram_keys = None;
+        self.finalize_subprogram = 0;
+        self.finalized = false;
+    }
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1176,23 +1216,10 @@ pub struct ProgramState {
     /// cursors have no database id. Most statements have one cursor, which
     /// the list keeps inline with no allocation, in the size of a Vec.
     cursor_databases: SmallVec<[Option<usize>; 1]>,
-    /// Immutable execution/storage context captured when each index-method
-    /// cursor is first opened for this statement. Empty until the first
-    /// index-method cursor opens, because most programs have none.
-    index_method_contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
-    /// Index-method cursors explicitly closed by bytecode after their
-    /// statement work was prepared (CREATE INDEX closes its backfill cursor
-    /// this way). Retain them until commit/rollback decides whether prepared
-    /// in-memory state may be published.
-    closed_index_method_cursors: Vec<(
-        Box<dyn crate::index_method::IndexMethodCursor>,
-        std::sync::Arc<crate::index_method::IndexMethodContext>,
-    )>,
-    /// Resumption coordinates for statement-level index-method finalization.
-    index_method_finalize_cursor: usize,
-    index_method_finalize_subprogram_keys: Option<Vec<usize>>,
-    index_method_finalize_subprogram: usize,
-    index_methods_finalized: bool,
+    /// The state of the index methods of the statement. None until the
+    /// first index-method cursor opens or the statement finalizes its index
+    /// methods, because most programs have none.
+    index_methods: Option<Box<IndexMethodState>>,
     /// The sequence counter of each cursor. Empty until a Sequence or
     /// SequenceTest instruction reads one, because most programs have none.
     cursor_seqs: Vec<i64>,
@@ -1273,7 +1300,8 @@ pub struct ProgramState {
     view_delta_state: ViewDeltaApplyState,
     /// Parked state for Insn::PopulateMaterializedViews: the population
     /// statement currently being stepped, re-entrant across I/O yields.
-    populate_matviews_state: Option<PopulateMatViewsState>,
+    /// Boxed because few statements populate a materialized view.
+    populate_matviews_state: Option<Box<PopulateMatViewsState>>,
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
@@ -1313,7 +1341,9 @@ pub struct ProgramState {
     ///
     /// capture_data_changes has type `Option<CaptureDataChangesInfo>` (off mode is None)
     /// so, for pending_cdc_info we wrap it in one more Option<...> layer to represent if mode changed during program execution
-    pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
+    ///
+    /// Boxed because only the statement of a CDC pragma sets it.
+    pending_cdc_info: Option<Box<Option<CaptureDataChangesInfo>>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
     /// None until the first subprogram runs, because most programs have
@@ -1325,8 +1355,10 @@ pub struct ProgramState {
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
-    /// The typed array loops, by the register that names each loop.
-    dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
+    /// The typed array loops, by the register that names each loop. None
+    /// until the first loop starts, because only typed array statements have
+    /// loops.
+    dialect_array_loops: Option<Box<FxHashMap<usize, DialectArrayLoop>>>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
@@ -1404,6 +1436,14 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// The start times of the statement and its transaction, fixed until the statement
+    /// ends. See `ScalarFuncContext::statement_times`.
+    fn times_of_statement(&mut self, connection: &Connection) -> crate::dialect::StatementTimes {
+        *self.statement_times.get_or_insert_with(|| {
+            crate::dialect::StatementTimes::new(connection.current_time_wall_clock(), connection)
+        })
+    }
+
     #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
         Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)
@@ -1427,12 +1467,7 @@ impl ProgramState {
             pc: 0,
             cursors,
             cursor_databases,
-            index_method_contexts: Vec::new(),
-            closed_index_method_cursors: Vec::new(),
-            index_method_finalize_cursor: 0,
-            index_method_finalize_subprogram_keys: None,
-            index_method_finalize_subprogram: 0,
-            index_methods_finalized: false,
+            index_methods: None,
             cursor_seqs: Vec::new(),
             registers,
             caller: None,
@@ -1467,7 +1502,7 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
-            dialect_array_loops: FxHashMap::default(),
+            dialect_array_loops: None,
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
             hash_tables: None,
@@ -1588,6 +1623,27 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Makes the registers and the cursor slots of a statement in normal mode
+    /// that has none, at its first step. When the statement has them already,
+    /// as in the later steps and runs, this does nothing.
+    pub(crate) fn make_registers_and_cursors(&mut self, max_registers: usize, max_cursors: usize) {
+        if self.registers.len() < max_registers {
+            turso_assert!(
+                self.registers.is_empty(),
+                "a statement makes its registers once, before it runs"
+            );
+            self.registers = registers::Registers::new(max_registers, self.registers.nan_policy());
+        }
+        if self.cursors.len() < max_cursors {
+            turso_assert!(
+                self.cursors.is_empty(),
+                "a statement makes its cursor slots once, before it runs"
+            );
+            self.cursors = (0..max_cursors).map(|_| None).collect();
+            self.cursor_databases = smallvec::smallvec![None; max_cursors];
+        }
+    }
+
     /// Whether this statement is stepping an MVCC commit state machine: its
     /// own commit, or the commit of the transaction `nextval()` opens.
     pub(crate) fn has_active_mvcc_commit(&self) -> bool {
@@ -1614,8 +1670,10 @@ impl ProgramState {
         if let Some(max_cursors) = max_cursors {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
-            if !self.index_method_contexts.is_empty() {
-                self.index_method_contexts.resize_with(max_cursors, || None);
+            if let Some(index_methods) = self.index_methods.as_deref_mut() {
+                if !index_methods.contexts.is_empty() {
+                    index_methods.contexts.resize_with(max_cursors, || None);
+                }
             }
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
@@ -1635,8 +1693,9 @@ impl ProgramState {
         self.subscription_capture = Default::default();
         for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
             let context = self
-                .index_method_contexts
-                .get_mut(cursor_id)
+                .index_methods
+                .as_deref_mut()
+                .and_then(|index_methods| index_methods.contexts.get_mut(cursor_id))
                 .and_then(Option::take);
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
@@ -1651,16 +1710,12 @@ impl ProgramState {
                 _ => {}
             }
         }
-        if !self.closed_index_method_cursors.is_empty() {
-            // for performance reasons
-            for (mut cursor, context) in self.closed_index_method_cursors.drain(..) {
+        if let Some(index_methods) = self.index_methods.as_deref_mut() {
+            for (mut cursor, context) in index_methods.closed_cursors.drain(..) {
                 cursor.close(&context);
             }
+            index_methods.restart_finalization();
         }
-        self.index_method_finalize_cursor = 0;
-        self.index_method_finalize_subprogram_keys = None;
-        self.index_method_finalize_subprogram = 0;
-        self.index_methods_finalized = false;
         self.registers.clear(..);
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
@@ -1698,8 +1753,8 @@ impl ProgramState {
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
-        if !self.dialect_array_loops.is_empty() {
-            self.dialect_array_loops.clear();
+        if let Some(dialect_array_loops) = self.dialect_array_loops.as_deref_mut() {
+            dialect_array_loops.clear();
         }
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
@@ -1772,7 +1827,9 @@ impl ProgramState {
         &self,
         cursor_id: CursorID,
     ) -> Option<&std::sync::Arc<crate::index_method::IndexMethodContext>> {
-        self.index_method_contexts
+        self.index_methods
+            .as_deref()?
+            .contexts
             .get(cursor_id)
             .and_then(Option::as_ref)
     }
@@ -1783,7 +1840,9 @@ impl ProgramState {
         &mut self,
         cursor_id: CursorID,
     ) -> Option<std::sync::Arc<crate::index_method::IndexMethodContext>> {
-        self.index_method_contexts
+        self.index_methods
+            .as_deref_mut()?
+            .contexts
             .get_mut(cursor_id)
             .and_then(Option::take)
     }
@@ -1795,11 +1854,18 @@ impl ProgramState {
         cursor_id: CursorID,
         context: std::sync::Arc<crate::index_method::IndexMethodContext>,
     ) {
-        if self.index_method_contexts.is_empty() {
-            self.index_method_contexts
-                .resize_with(self.cursors.len(), || None);
+        let cursor_count = self.cursors.len();
+        let contexts = &mut self.index_methods_mut().contexts;
+        if contexts.is_empty() {
+            contexts.resize_with(cursor_count, || None);
         }
-        self.index_method_contexts[cursor_id] = Some(context);
+        contexts[cursor_id] = Some(context);
+    }
+
+    /// The state of the index methods of the statement. Makes it if the
+    /// statement has none.
+    fn index_methods_mut(&mut self) -> &mut IndexMethodState {
+        self.index_methods.get_or_insert_with(Box::default)
     }
 
     /// Removes this statement from the connection's counts of reading and
@@ -2663,7 +2729,6 @@ pub struct PreparedProgram {
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
-    result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,
     /// The statement is ANALYZE, so its completion refreshes the in-memory
@@ -2709,6 +2774,9 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     destroys_btree: bool,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
 }
 
 /// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,
@@ -3539,7 +3607,7 @@ impl Program {
         execute::index_method_on_transaction_committed_all(state, connection);
         // Apply deferred CDC state and reset CDC txn ID after successful commit
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         connection.set_cdc_transaction_id(-1);
         Ok(IOResult::Done(()))

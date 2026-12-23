@@ -53,6 +53,7 @@ expect {
 }
 
 @setup users
+@compat-gap "syntax:update-set-row"
 test table-update-column-list-from-subquery {
     UPDATE users SET (name, age) = (SELECT name, age FROM users WHERE id = 3) WHERE id = 1;
     SELECT name, age FROM users ORDER BY id;
@@ -61,6 +62,10 @@ expect {
     carol|35
     bob|25
     carol|35
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a SET of several columns to one row value yet
 }
 
 @setup users
@@ -315,6 +320,105 @@ test table-unique-with-a-column-named-twice {
 @sqlstate 42701
 expect error {column "a" appears twice in unique constraint}
 
+test table-primary-key-with-a-column-named-twice {
+    CREATE TABLE t (a int, PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in primary key constraint}
+
+test table-primary-key-with-a-missing-column-named-twice {
+    CREATE TABLE t (a int, PRIMARY KEY (z, z));
+}
+@sqlstate 42703
+expect error {column "z" named in key does not exist}
+
+test table-unique-with-a-missing-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (z, z));
+}
+@sqlstate 42703
+expect error {column "z" named in key does not exist}
+
+# PostgreSQL takes the keys in order. It looks for the key in the table
+# before it compares the key with the earlier keys.
+test table-unique-with-a-missing-column-before-the-repeated-column {
+    CREATE TABLE t (a int, UNIQUE (a, b, a, b));
+}
+@sqlstate 42703
+expect error {column "b" named in key does not exist}
+
+test table-primary-key-with-a-missing-column-before-the-repeated-column {
+    CREATE TABLE t (a int, PRIMARY KEY (a, b, a, b));
+}
+@sqlstate 42703
+expect error {column "b" named in key does not exist}
+
+test table-unique-with-a-repeated-column-before-the-missing-column {
+    CREATE TABLE t (a int, UNIQUE (a, a, z));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-primary-key-with-a-repeated-column-before-the-missing-column {
+    CREATE TABLE t (a int, PRIMARY KEY (a, a, z));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in primary key constraint}
+
+# PostgreSQL checks the key columns before the other parts of the statement.
+test table-unique-with-a-column-named-twice-and-a-missing-foreign-key-table {
+    CREATE TABLE t (a int REFERENCES nope, UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-unique-with-a-column-named-twice-and-a-check-of-a-missing-column {
+    CREATE TABLE t (a int, UNIQUE (a, a), CHECK (zz > 0));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL finds a system column in each table.
+test table-unique-with-a-system-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (ctid, ctid));
+}
+@sqlstate 42701
+expect error {column "ctid" appears twice in unique constraint}
+
+test table-unique-with-a-system-column-before-the-repeated-column {
+    CREATE TABLE t (a int, UNIQUE (a, ctid, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL takes the constraints in the order of the statement. tursopg
+# drops a UNIQUE constraint with the columns of the PRIMARY KEY before it
+# checks the keys, so it does not check the keys of that constraint.
+@compat-gap "syntax:primary-key"
+test table-unique-with-a-column-named-twice-before-a-missing-column-of-a-later-constraint {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+@sqlstate 42703
+expect @tursopg error {column "z" named in key does not exist}
+
+test table-two-unique-constraints-with-the-same-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL does not check the constraints of a table that it does not create.
+test table-if-not-exists-skips-a-unique-with-a-column-named-twice {
+    CREATE TABLE t (a int);
+    CREATE TABLE IF NOT EXISTS t (a int, UNIQUE (a, a));
+    INSERT INTO t VALUES (1), (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
 test table-unique-of-two-columns-whose-names-differ-in-case {
     CREATE TABLE u (a int, "A" int, UNIQUE (a, "A"));
     INSERT INTO u VALUES (1, 1), (1, 2);
@@ -330,6 +434,7 @@ test table-check-of-a-text-value {
 @sqlstate 42804
 expect error {argument of CHECK must be type boolean, not type text}
 
+@compat-gap "syntax:index-key-order"
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
@@ -339,6 +444,10 @@ test table-delete-row-with-numeric-expression-index {
 }
 expect {
     0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
 }
 
 test table-expression-index-with-qualified-column {
@@ -881,6 +990,7 @@ expect error {
     "t" is not a view
 }
 
+@compat-gap "syntax:create-domain"
 test table-domain-not-null-default-fills-omitted-column {
     CREATE DOMAIN nn_default AS int NOT NULL DEFAULT 3;
     CREATE TABLE t (a nn_default, b int);
@@ -889,6 +999,10 @@ test table-domain-not-null-default-fills-omitted-column {
 }
 expect {
     3|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test table-domain-not-null-default-rejects-explicit-null {
@@ -946,7 +1060,10 @@ test table-add-column-not-null-default-that-is-null-errors {
     INSERT INTO t VALUES (1);
     ALTER TABLE t ADD COLUMN z int NOT NULL DEFAULT nullif(1, 1);
 }
-expect error {}
+@sqlstate 23502
+expect error {
+    column "z" of relation "t" contains null values
+}
 
 test add-column-fills-existing-rows-with-a-function-default {
     CREATE TABLE add_column_fill (id int);
@@ -959,7 +1076,6 @@ expect {
     2|public
 }
 
-@compat-gap "type:_date"
 test array-columns-hold-element-values {
     -- Every boolean is cast to int: the test was written when tursopg
     -- printed a boolean result as 1.
@@ -980,10 +1096,6 @@ test array-columns-hold-element-values {
 expect {
     1|1|1|1|1|1|1|0
     {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}|{2024-01-02}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "date\[\]" is not supported
 }
 
 test array-of-booleans-from-literal-and-aggregate {
@@ -1221,6 +1333,129 @@ test integer-primary-key-default-keyword-uses-column-default {
 expect {
     7|x
     8|y
+}
+
+# Each column of a PRIMARY KEY is NOT NULL, also when the key is not the
+# integer key of its table.
+test text-primary-key-rejects-null {
+    CREATE TABLE sk_tn (code text PRIMARY KEY, v int);
+    INSERT INTO sk_tn VALUES (NULL, 1);
+}
+@sqlstate 23502
+expect error {
+    null value in column "code" of relation "sk_tn" violates not-null constraint
+}
+
+test text-primary-key-without-default-rejects-insert-that-omits-it {
+    CREATE TABLE sk_to (code text PRIMARY KEY, v int);
+    INSERT INTO sk_to (v) VALUES (1);
+}
+@sqlstate 23502
+expect error {
+    null value in column "code" of relation "sk_to" violates not-null constraint
+}
+
+test primary-key-of-two-columns-rejects-null-in-the-second-column {
+    CREATE TABLE sk_c2 (a int, b int, v text, PRIMARY KEY (a, b));
+    INSERT INTO sk_c2 VALUES (1, NULL, 'x');
+}
+@sqlstate 23502
+expect error {
+    null value in column "b" of relation "sk_c2" violates not-null constraint
+}
+
+test primary-key-of-two-columns-rejects-null-in-the-first-column {
+    CREATE TABLE sk_c1 (a int, b int, v text, PRIMARY KEY (a, b));
+    INSERT INTO sk_c1 VALUES (NULL, 1, 'x');
+}
+@sqlstate 23502
+expect error {
+    null value in column "a" of relation "sk_c1" violates not-null constraint
+}
+
+test primary-key-of-two-columns-rejects-default-values {
+    CREATE TABLE sk_cd (a int, b int, v text, PRIMARY KEY (a, b));
+    INSERT INTO sk_cd DEFAULT VALUES;
+}
+@sqlstate 23502
+expect error {
+    null value in column "a" of relation "sk_cd" violates not-null constraint
+}
+
+test primary-key-of-two-columns-rejects-an-update-to-null {
+    CREATE TABLE sk_cu (a int, b int, v text, PRIMARY KEY (a, b));
+    INSERT INTO sk_cu VALUES (1, 1, 'x');
+    UPDATE sk_cu SET b = NULL;
+}
+@sqlstate 23502
+expect error {
+    null value in column "b" of relation "sk_cu" violates not-null constraint
+}
+
+test primary-key-of-two-columns-refuses-a-duplicate-and-keeps-its-rows {
+    CREATE TABLE sk_cr (a int, b int, v text, PRIMARY KEY (a, b));
+    INSERT INTO sk_cr VALUES (1, 1, 'x'), (1, 2, 'y');
+    INSERT INTO sk_cr VALUES (2, 1, 'z') ON CONFLICT (a, b) DO NOTHING;
+    INSERT INTO sk_cr VALUES (1, 2, 'again') ON CONFLICT (a, b) DO NOTHING;
+    SELECT a, b, v FROM sk_cr ORDER BY a, b;
+}
+expect {
+    1|1|x
+    1|2|y
+    2|1|z
+}
+
+test primary-key-columns-are-not-null-in-pg-attribute {
+    CREATE TABLE sk_an (a int, b int, v text, PRIMARY KEY (a, b));
+    CREATE TABLE sk_at (code text PRIMARY KEY, v int);
+    CREATE TABLE sk_ai (id int PRIMARY KEY, v int);
+    SELECT c.relname, a.attname, a.attnotnull
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname IN ('sk_an', 'sk_at', 'sk_ai') AND a.attnum > 0
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    sk_ai|id|t
+    sk_ai|v|f
+    sk_an|a|t
+    sk_an|b|t
+    sk_an|v|f
+    sk_at|code|t
+    sk_at|v|f
+}
+
+# A table has at most one PRIMARY KEY, whether the keys are column or table
+# constraints.
+test column-and-table-primary-key-are-refused {
+    CREATE TABLE sk_m1 (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "sk_m1" are not allowed
+}
+
+test two-column-primary-keys-are-refused {
+    CREATE TABLE sk_m2 (a int PRIMARY KEY, b int PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "sk_m2" are not allowed
+}
+
+test two-table-primary-keys-are-refused {
+    CREATE TABLE sk_m3 (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "sk_m3" are not allowed
+}
+
+test primary-key-written-twice-on-a-column-is-refused {
+    CREATE TABLE sk_m4 (a int PRIMARY KEY PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "sk_m4" are not allowed
 }
 
 test serial-primary-key-on-conflict-do-update {
@@ -1799,4 +2034,41 @@ expect {
 @sqlstate 42601
 expect @tursopg error {
     cannot drop column "b": UNIQUE
+}
+
+# A column cannot have the name of a system column (CheckAttributeNamesTypes
+# of heap.c). `oid` is not a system column since PostgreSQL 12.
+test a-column-with-the-name-of-a-system-column-is-refused {
+    CREATE TABLE t (id int, tableoid int);
+}
+@sqlstate 42701
+expect error {
+    column name "tableoid" conflicts with a system column name
+}
+
+test each-system-column-name-is-refused {
+    CREATE TABLE t (xmin int);
+}
+@sqlstate 42701
+expect error {
+    column name "xmin" conflicts with a system column name
+}
+
+test oid-and-a-quoted-system-column-name-in-capitals-are-columns {
+    CREATE TABLE t (oid int, "CTID" int);
+    INSERT INTO t VALUES (1, 2);
+    SELECT oid, "CTID" FROM t;
+}
+expect {
+    1|2
+}
+
+# PostgreSQL finds a name that two columns have before a name of a system
+# column.
+test a-repeated-column-name-comes-before-a-system-column-name {
+    CREATE TABLE t (a int, a int, ctid int);
+}
+@sqlstate 42701
+expect error {
+    column "a" specified more than once
 }

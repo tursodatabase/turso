@@ -2,6 +2,8 @@
 //! without a name, and what a database keeps of them when it is closed and
 //! opened again. A name depends on the other constraints of the schema at the
 //! time of the statement, so the database must store the name.
+//! The same holds for the name of a NOT NULL constraint, which only its row of
+//! pg_constraint has.
 
 use crate::common::TempDatabase;
 use turso_pg::Connection;
@@ -82,4 +84,54 @@ fn default_constraint_names_stay_the_same_after_a_reopen(db: TempDatabase) {
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(constraint_names(&conn), names);
+}
+
+/// The name and the definition of each NOT NULL constraint of the table `t`,
+/// in the order of their oids.
+fn not_null_constraints(conn: &Connection) -> Vec<String> {
+    conn.query(
+        "SELECT conname || ': ' || pg_get_constraintdef(oid) FROM pg_constraint \
+         WHERE conrelid = 't'::regclass AND contype = 'n' ORDER BY oid",
+    )
+    .unwrap()
+    .unwrap()
+    .run_collect_rows()
+    .unwrap()
+    .into_iter()
+    .map(|row| row[0].to_string())
+    .collect()
+}
+
+#[turso_macros::test]
+fn not_null_constraints_stay_the_same_after_a_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE t (a int CONSTRAINT a_nn NOT NULL PRIMARY KEY, b serial, c int NOT NULL)",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE t RENAME COLUMN c TO cc").unwrap();
+    let mut constraints = vec![
+        "a_nn: NOT NULL a",
+        "t_b_not_null: NOT NULL b",
+        "t_c_not_null: NOT NULL cc",
+    ];
+    assert_eq!(not_null_constraints(&conn), constraints);
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(not_null_constraints(&conn), constraints);
+    // The schema reads the stored text of the table again. The column with
+    // the NOT NULL that has a name is still the primary key.
+    let error = conn
+        .execute("INSERT INTO t (a, cc) VALUES (NULL, 1)")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not-null constraint"), "{error}");
+
+    // A new default name avoids the name that the stored row has.
+    conn.execute("ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 0")
+        .unwrap();
+    constraints.push("t_c_not_null1: NOT NULL c");
+    assert_eq!(not_null_constraints(&conn), constraints);
 }
