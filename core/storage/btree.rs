@@ -280,8 +280,6 @@ struct BalanceContext {
     sibling_count_new: usize,
     cell_array: CellArray,
     old_cell_count_per_page_cumulative: [u16; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
-    #[cfg(debug_assertions)]
-    cells_debug: crate::alloc::Vec<crate::alloc::Vec<u8>>,
 }
 
 impl std::fmt::Debug for BalanceContext {
@@ -4289,7 +4287,7 @@ impl BTreeCursor {
                         }
                         // Insert overflow cells into correct place
                         let offset = total_cells_inserted;
-                        let overflow_cells = old_page_contents.take_overflow_cells();
+                        let overflow_cells = old_page_contents.overflow_cells();
                         for (nth, overflow_cell) in overflow_cells.iter().enumerate() {
                             cell_array.cells.insert(
                                 offset + overflow_cell.index,
@@ -4307,7 +4305,7 @@ impl BTreeCursor {
                         old_cell_count_per_page_cumulative[i] = cell_array.cells.len() as u16;
 
                         let mut cells_inserted = cell_count + overflow_cells.len();
-                        cell_array.overflow_cells[i] = overflow_cells;
+                        drop(overflow_cells);
 
                         let is_last_sibling = i == balance_info.sibling_count - 1;
                         if !is_last_sibling && !is_table_leaf {
@@ -4377,33 +4375,6 @@ impl BTreeCursor {
                         { "total_cells_inserted": total_cells_inserted, "expected_cells_in_array": expected_cells_in_array, "total_cells_to_redistribute": total_cells_to_redistribute, "dividers_in_parent_only": dividers_in_parent_only }
                     );
 
-                    #[cfg(debug_assertions)]
-                    let balance_cells = BalanceCells {
-                        cell_array: &cell_array,
-                        old_pages: &balance_info.pages_to_balance,
-                        dividers: reusable_divider_buffers,
-                    };
-                    // Let's copy all cells for later checks
-                    #[cfg(debug_assertions)]
-                    let mut cells_debug: crate::alloc::Vec<
-                        crate::alloc::Vec<u8>,
-                    > = crate::alloc::vec![];
-                    #[cfg(debug_assertions)]
-                    {
-                        for cell in balance_cells.iter() {
-                            crate::with_btree_allocation_site!(Balance, {
-                                let cell = cell.try_to_vec()?;
-                                cells_debug.try_push(cell)
-                            })?;
-                            if is_leaf {
-                                crate::turso_assert_ne!(cell[0], 0);
-                            }
-                        }
-                    }
-
-                    #[cfg(debug_assertions)]
-                    validate_cells_after_insertion(&balance_cells, is_table_leaf);
-
                     /* 3. Initiliaze current size of every page including overflow cells. Divider cells are not counted because they are stored in the parent page, not in the sibling. */
                     let mut new_page_sizes: [i64; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE] =
                         [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE];
@@ -4423,7 +4394,7 @@ impl BTreeCursor {
                         let free_space = compute_free_space(page_contents, usable_space)?;
 
                         new_page_sizes[i] = usable_space_without_header as i64 - free_space as i64;
-                        for overflow in &cell_array.overflow_cells[i] {
+                        for overflow in page_contents.overflow_cells().iter() {
                             // 2 to account of pointer
                             new_page_sizes[i] += 2 + overflow.payload.len() as i64;
                         }
@@ -4659,8 +4630,6 @@ impl BTreeCursor {
                             sibling_count_new,
                             cell_array,
                             old_cell_count_per_page_cumulative,
-                            #[cfg(debug_assertions)]
-                            cells_debug,
                         }),
                     };
                 }
@@ -4699,6 +4668,14 @@ impl BTreeCursor {
                         *i += 1;
                         continue;
                     } else {
+                        for (page, overflow_cells) in balance_info
+                            .pages_to_balance
+                            .iter()
+                            .flatten()
+                            .zip(&mut cell_array.overflow_cells)
+                        {
+                            *overflow_cells = page.get_contents().take_overflow_cells();
+                        }
                         *sub_state = BalanceSubState::NonRootDoBalancingFinish {
                             context: context.take().unwrap(),
                         };
@@ -4711,8 +4688,6 @@ impl BTreeCursor {
                             sibling_count_new,
                             cell_array,
                             old_cell_count_per_page_cumulative,
-                            #[cfg(debug_assertions)]
-                            cells_debug,
                         },
                 } => {
                     let balance_info = balance_info.as_mut().unwrap();
@@ -4726,6 +4701,35 @@ impl BTreeCursor {
                     let parent_contents = parent_page.get_contents();
                     let mut sibling_count_new = *sibling_count_new;
                     let is_table_leaf = matches!(page_type, PageType::TableLeaf);
+                    let is_leaf_page =
+                        matches!(page_type, PageType::TableLeaf | PageType::IndexLeaf);
+
+                    let balance_cells = BalanceCells {
+                        cell_array,
+                        old_pages: &balance_info.pages_to_balance,
+                        dividers: reusable_divider_buffers,
+                    };
+                    // Let's copy all cells for later checks
+                    #[cfg(debug_assertions)]
+                    let mut cells_debug: crate::alloc::Vec<
+                        crate::alloc::Vec<u8>,
+                    > = crate::alloc::vec![];
+                    #[cfg(debug_assertions)]
+                    {
+                        for cell in balance_cells.iter() {
+                            crate::with_btree_allocation_site!(Balance, {
+                                let cell = cell.try_to_vec()?;
+                                cells_debug.try_push(cell)
+                            })?;
+                            if is_leaf_page {
+                                crate::turso_assert_ne!(cell[0], 0);
+                            }
+                        }
+                    }
+
+                    #[cfg(debug_assertions)]
+                    validate_cells_after_insertion(&balance_cells, is_table_leaf);
+
                     // Reassign page numbers in increasing order
                     {
                         let mut page_numbers: [usize; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE] =
@@ -4793,8 +4797,6 @@ impl BTreeCursor {
                     /* 6. Update parent pointers. Update right pointer and insert divider cells with newly created distribution of cells */
                     // Ensure right-child pointer of the right-most new sibling pge points to the page
                     // that was originally on that place.
-                    let is_leaf_page =
-                        matches!(page_type, PageType::TableLeaf | PageType::IndexLeaf);
                     if !is_leaf_page {
                         let last_sibling_idx = balance_info.sibling_count - 1;
                         let last_page = balance_info.pages_to_balance[last_sibling_idx]
@@ -4812,11 +4814,6 @@ impl BTreeCursor {
                         !parent_contents.has_overflow_cells(),
                         "parent page overflow cells should be empty before divider cell reinsertion"
                     );
-                    let balance_cells = BalanceCells {
-                        cell_array,
-                        old_pages: &balance_info.pages_to_balance,
-                        dividers: reusable_divider_buffers,
-                    };
                     // TODO: pointer map update (vacuum support)
                     // Update divider cells in parent
                     // Cache first_divider_cell to allow mutable access to reusable_divider_cell
@@ -5126,7 +5123,7 @@ impl BTreeCursor {
                         pages_to_balance_new,
                         page_type,
                         is_table_leaf,
-                        cells_debug,
+                        &cells_debug,
                         sibling_count_new,
                         right_page_id,
                         usable_space,
@@ -9714,7 +9711,9 @@ struct CellArray {
     /// For all other page types except table leaves, this will also contain the associated divider cell from the parent page.
     cells: crate::alloc::Vec<CellRef>,
 
-    /// The overflow cells of each old sibling page, taken off the page.
+    /// The overflow cells of each old sibling page. They stay on the page until all new
+    /// pages are allocated: the allocator returns an error for a page with overflow cells,
+    /// because a corrupt freelist can list a page that the balance uses.
     overflow_cells: [crate::alloc::Vec<OverflowCell>; MAX_SIBLING_PAGES_TO_BALANCE],
 
     /// Prefix sum of cells in each page.
