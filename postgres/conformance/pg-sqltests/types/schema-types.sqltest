@@ -291,6 +291,20 @@ expect {
     0
 }
 
+# `sch_num` is not the base type of `sch_num_text`, and only the CHECK of `sch_num_text` uses it.
+test dropping-a-schema-drops-a-type-that-the-check-of-a-domain-uses {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.sch_num AS int;
+    CREATE DOMAIN s.sch_num_text AS text CHECK (VALUE::s.sch_num > 0);
+    CREATE TYPE s.sch_label AS ENUM ('x');
+    CREATE DOMAIN s."Sch 1" AS text CHECK (VALUE::s.sch_label = 'x');
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('sch_num', 'sch_num_text', 'sch_label', 'Sch 1');
+}
+expect {
+    0
+}
+
 @compat-gap "syntax:create-view"
 test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {
     CREATE SCHEMA s;

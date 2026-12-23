@@ -3038,7 +3038,7 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                                 (!stmt.on_sequences).then_some(name)
                             }
                             SchemaObject::Sequence(name) => stmt.on_sequences.then_some(name),
-                            SchemaObject::Type(_) => None,
+                            SchemaObject::Types(_) => None,
                         })
                         .map(|name| {
                             ast::QualifiedName::fullname(
@@ -3862,7 +3862,7 @@ fn views_of_other_schemas_that_read(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::View(name) | SchemaObject::Table(name) => Some((namespace, name.clone())),
-            SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .collect();
     in_drop_order(&current, &relations, true)
@@ -3886,7 +3886,7 @@ fn sequences_owned_by_tables(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::Table(table) => Some(table),
-            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Types(_) => None,
         })
         .flat_map(|table| {
             crate::classes::owned_sequences(&current, namespace.target.id, table, None)
@@ -3917,8 +3917,9 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
-    /// A user type, by name.
-    Type(String),
+    /// All user types of the schema, by name. One statement drops them, because the CHECK of a
+    /// domain can use any other type of the schema.
+    Types(Vec<String>),
 }
 
 impl SchemaObject {
@@ -3937,13 +3938,16 @@ impl SchemaObject {
                 if_exists: false,
                 seq_name: relation_name(schema, name),
             }),
-            SchemaObject::Type(name) => DeferredCommand::Ast(ast::Stmt::DialectCatalog {
-                sql: format!(
-                    "DROP TYPE {}.{}",
-                    turso_pg_parser::quote_identifier(schema),
-                    turso_pg_parser::quote_identifier(name)
-                ),
-            }),
+            SchemaObject::Types(names) => {
+                let schema = turso_pg_parser::quote_identifier(schema);
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("{schema}.{}", turso_pg_parser::quote_identifier(name)))
+                    .collect();
+                DeferredCommand::Ast(ast::Stmt::DialectCatalog {
+                    sql: format!("DROP TYPE {}", names.join(", ")),
+                })
+            }
         }
     }
 }
@@ -4013,7 +4017,7 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
         .map(SchemaObject::View)
         .chain(tables.into_iter().map(SchemaObject::Table))
         .chain(sequences.into_iter().map(SchemaObject::Sequence))
-        .chain(types.into_iter().map(SchemaObject::Type))
+        .chain((!types.is_empty()).then_some(SchemaObject::Types(types)))
         .collect())
 }
 

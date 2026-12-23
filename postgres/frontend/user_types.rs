@@ -237,17 +237,9 @@ impl TypeCatalog {
     }
 
     /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
-    /// left out, because they go with their owner. Domains come first, because a
-    /// domain depends on its base type, and a domain over a domain comes before its base
-    /// domain.
+    /// left out, because they go with their owner.
     pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
-        // The number of domains in the chain of `stored`, itself included.
-        let depth = |stored: &StoredType| {
-            std::iter::successors(Some(stored), |domain| self.by_oid.get(&domain.typbasetype))
-                .take_while(|domain| domain.typtype == 'd')
-                .count()
-        };
-        let mut names: Vec<(bool, std::cmp::Reverse<usize>, String)> = self
+        let mut names: Vec<String> = self
             .by_oid
             .values()
             .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
@@ -256,16 +248,10 @@ impl TypeCatalog {
                     .get(&stored.typelem)
                     .is_none_or(|element| element.typarray != stored.oid)
             })
-            .map(|stored| {
-                (
-                    stored.typtype != 'd',
-                    std::cmp::Reverse(depth(stored)),
-                    stored.typname.clone(),
-                )
-            })
+            .map(|stored| stored.typname.clone())
             .collect();
         names.sort();
-        names.into_iter().map(|(_, _, name)| name).collect()
+        names
     }
 
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
