@@ -243,6 +243,25 @@ fn drop_table_frees_pages_of_backing_btree_index(tmp_db: TempDatabase) {
 }
 
 #[turso_macros::test]
+fn create_backing_btree_index_stores_equal_values_once(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE example (name TEXT)").unwrap();
+    conn.execute("INSERT INTO example VALUES ('b'), ('a'), ('b'), ('b')")
+        .unwrap();
+    conn.execute("CREATE INDEX example_idx ON example USING backing_btree (name)")
+        .unwrap();
+
+    let rows: Vec<(i64,)> =
+        conn.exec_rows("SELECT rootpage FROM sqlite_schema WHERE name = 'example_idx'");
+    let mut page = vec![0; 4096];
+    assert!(conn
+        .try_wal_watermark_read_page(rows[0].0 as u32, &mut page, None)
+        .unwrap());
+    let cell_count = u16::from_be_bytes([page[3], page[4]]);
+    assert_eq!(cell_count, 2);
+}
+
+#[turso_macros::test]
 fn drop_table_frees_pages_of_index_method_with_backing_btrees_on_the_same_table(
     tmp_db: TempDatabase,
 ) {

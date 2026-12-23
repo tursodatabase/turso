@@ -12371,13 +12371,19 @@ pub(super) fn op_idx_insert(
                 panic!("IdxInsert: not a BTreeIndex cursor");
             };
 
+            // APPEND: SeekEnd put the cursor after the last entry, and the key
+            // is larger than every key of the index. The spec of
+            // `BTreeCursor::insert_into_page` compares it with the last entry.
+            //
             // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
             // Skip the redundant seek and go directly to insert.
             // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
             //
             // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
             // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
+            if flags.has(IdxInsertFlags::APPEND)
+                || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+            {
                 *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
                 return Ok(InsnFunctionStepResult::Step);
                 // Fall through to do the seek since NoConflict skipped it due to NULLs
