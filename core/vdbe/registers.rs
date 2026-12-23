@@ -1,6 +1,8 @@
 use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
+use super::affinity::Affinity;
+use super::execute::{apply_affinity_char_slow, has_affinity};
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
 use crate::alloc::{TryClone, TryReserveError};
 use crate::types::{AggContext, ImmutableRecord, NanPolicy, RecordBuf, Text, ValueIterator};
@@ -88,6 +90,22 @@ impl Registers {
     {
         for register in &mut self.values[range] {
             register.set_null();
+        }
+    }
+
+    /// Applies one affinity to each register from `start_reg` on. `affinities` has the code of
+    /// one affinity for each register.
+    #[inline]
+    pub(super) fn apply_affinities(&mut self, start_reg: usize, affinities: &[u8]) {
+        let registers = &mut self.values[start_reg..start_reg + affinities.len()];
+        for (register, &code) in registers.iter_mut().zip(affinities) {
+            let affinity = Affinity::from_char_code(code);
+            // Most values have the affinity of their column already. Then no register changes,
+            // and it needs no check for a NaN.
+            if !has_affinity(register, affinity) {
+                apply_affinity_char_slow(register, affinity);
+                register.normalize(self.nan_policy);
+            }
         }
     }
 

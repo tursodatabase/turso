@@ -2777,10 +2777,9 @@ pub(super) fn op_make_record<C, P>(
             ))
             .into());
         }
-        let registers = &mut *state.registers.write(start_reg..start_reg + count);
-        for (register, &affinity_code) in registers.iter_mut().zip(affinity_str.as_bytes()) {
-            apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-        }
+        state
+            .registers
+            .apply_affinities(start_reg, affinity_str.as_bytes());
     }
 
     if dest_reg.wrapping_sub(start_reg) < count {
@@ -16045,10 +16044,9 @@ pub(super) fn op_affinity(
         .into());
     }
 
-    let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
-    for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
-        apply_affinity_char(register, Affinity::from_char_code(affinity_code));
-    }
+    state
+        .registers
+        .apply_affinities(*start_reg, affinities.as_bytes());
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -18764,29 +18762,35 @@ fn hash_table_mut(
 #[inline(always)]
 fn apply_affinity_char(target: &mut Register, affinity: Affinity) -> bool {
     // handle the common cases that don't require a conversion inline
-    if let Register::Value(value) = target {
-        let settled = match affinity {
-            Affinity::Blob | Affinity::None => true,
-            Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
-            Affinity::Integer | Affinity::Numeric => matches!(
-                value,
-                Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
-            ),
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Float(f)) => *f != 0.0,
-                Value::Null | Value::Blob(_) => true,
-                _ => false,
-            },
-        };
-        if settled {
-            return true;
-        }
+    if has_affinity(target, affinity) {
+        return true;
     }
     apply_affinity_char_slow(target, affinity)
 }
 
+/// Whether the value of `register` needs no conversion for `affinity`.
+#[inline(always)]
+pub(super) fn has_affinity(register: &Register, affinity: Affinity) -> bool {
+    let Register::Value(value) = register else {
+        return false;
+    };
+    match affinity {
+        Affinity::Blob | Affinity::None => true,
+        Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
+        Affinity::Integer | Affinity::Numeric => matches!(
+            value,
+            Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
+        ),
+        Affinity::Real => match value {
+            Value::Numeric(Numeric::Float(f)) => *f != 0.0,
+            Value::Null | Value::Blob(_) => true,
+            _ => false,
+        },
+    }
+}
+
 #[inline(never)]
-fn apply_affinity_char_slow(target: &mut Register, affinity: Affinity) -> bool {
+pub(super) fn apply_affinity_char_slow(target: &mut Register, affinity: Affinity) -> bool {
     if let Register::Value(value) = target {
         if matches!(value, Value::Blob(_)) {
             return true;
