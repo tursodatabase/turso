@@ -668,25 +668,18 @@ fn identity_kind_is_kept_after_reopen() {
     assert_eq!(kinds, [("a", "a"), ("b", "d"), ("c", ""), ("d", "")]);
 }
 
-/// Older versions stored a UNIQUE constraint that names a column twice. As in
-/// those versions, the core connection translates without the check that
-/// refuses such a constraint. The table stays usable after the schema loads
-/// again.
+/// The dialect of the database refuses a UNIQUE constraint that names a
+/// column twice, so the core connection refuses it too.
 #[turso_macros::test]
-fn stored_unique_with_a_column_named_twice_still_loads(db: TempDatabase) {
+fn core_connection_refuses_unique_with_a_column_named_twice(db: TempDatabase) {
     let raw = db.connect_limbo();
-    raw.execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
-        .unwrap();
-    drop(raw);
-    let db = db.reopen();
-    let conn = db.connect_postgres();
-    conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap();
-    let error = conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap_err();
-    assert_eq!(error.sqlstate, "23505", "{error}");
-    let error = conn
-        .execute("CREATE TABLE again (b int, UNIQUE (b, b))")
+    let error = raw
+        .execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
         .unwrap_err();
-    assert_eq!(error.sqlstate, "42701", "{error}");
+    assert!(
+        matches!(error, turso_core::LimboError::DuplicateColumn(_)),
+        "{error}"
+    );
 }
 
 /// VACUUM rebuilds the database from the stored text of its tables, which
@@ -709,14 +702,19 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     let index_count = || {
-        let mut rows = conn
+        // Filtered in Rust because an engine statement cannot call LIKE.
+        let rows = conn
             .inner()
-            .prepare_sqlite(
-                "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name LIKE '%key_of_%'",
+            .prepare_engine_schema_statement(
+                "SELECT tbl_name FROM sqlite_schema WHERE type = 'index'",
             )
+            .unwrap()
+            .run_collect_rows()
             .unwrap();
-        assert!(matches!(rows.step().unwrap(), StepResult::Row));
-        rows.row().unwrap().get_value(0).to_string()
+        rows.iter()
+            .filter(|row| row[0].to_string().contains("key_of_"))
+            .count()
+            .to_string()
     };
     for ty in [
         "smallint",

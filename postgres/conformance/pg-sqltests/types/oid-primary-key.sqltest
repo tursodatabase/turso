@@ -1,0 +1,144 @@
+# A PRIMARY KEY of one oid column. PostgreSQL reads a negative integer as an
+# oid by wrapping it around: -1 is 4294967295. The key takes such a value
+# from each statement that writes it, and refuses a number above 4294967295.
+
+@database :memory:
+
+setup oid_key {
+    CREATE TABLE t (k oid PRIMARY KEY, v int);
+}
+
+setup oid_key_with_row {
+    CREATE TABLE t (k oid PRIMARY KEY, v int);
+    INSERT INTO t VALUES (5, 1);
+}
+
+@setup oid_key
+test oid-key-insert-of-one-row-wraps-a-negative-integer {
+    INSERT INTO t VALUES (-1, 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+@setup oid_key
+test oid-key-insert-of-one-row-wraps-a-negative-string-literal {
+    INSERT INTO t VALUES ('-1', 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+@setup oid_key
+test oid-key-insert-select-wraps-a-negative-integer {
+    INSERT INTO t SELECT -1, 1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+@setup oid_key_with_row
+test oid-key-update-wraps-a-negative-integer {
+    UPDATE t SET k = -1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+@setup oid_key_with_row
+test oid-key-upsert-wraps-a-negative-integer {
+    INSERT INTO t VALUES (5, 2) ON CONFLICT (k) DO UPDATE SET k = -1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+@setup oid_key
+test oid-key-insert-of-many-rows-wraps-a-negative-integer {
+    INSERT INTO t VALUES (-1, 1), (5, 2);
+    SELECT k, v FROM t ORDER BY v;
+}
+expect {
+    4294967295|1
+    5|2
+}
+
+@setup oid_key
+test oid-key-insert-of-a-cast-wraps-a-negative-integer {
+    INSERT INTO t VALUES ((-1)::oid, 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+test oid-column-that-is-not-a-key-wraps-a-negative-integer {
+    CREATE TABLE t (k oid, v int);
+    INSERT INTO t VALUES (-1, 1);
+    INSERT INTO t SELECT -1, 2;
+    INSERT INTO t VALUES (5, 3);
+    UPDATE t SET k = -1 WHERE v = 3;
+    SELECT k, v FROM t ORDER BY v;
+}
+expect {
+    4294967295|1
+    4294967295|2
+    4294967295|3
+}
+
+# The input of oid reads the text '-1' as the largest oid, and a search by
+# the key finds the row.
+@setup oid_key
+test oid-key-finds-the-row-of-the-largest-oid {
+    INSERT INTO t VALUES ('-1', 1), (0, 2);
+    SELECT k, v FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 4294967295;
+}
+expect {
+    0|2
+    4294967295|1
+    1
+}
+
+@setup oid_key
+test oid-key-insert-refuses-integer-above-the-largest-oid {
+    INSERT INTO t VALUES (4294967296, 1);
+}
+@sqlstate 22003
+expect error {
+    OID out of range
+}
+
+@setup oid_key_with_row
+test oid-key-update-refuses-integer-above-the-largest-oid {
+    UPDATE t SET k = 4294967296;
+}
+@sqlstate 22003
+expect error {
+    OID out of range
+}
+
+@setup oid_key_with_row
+test oid-key-upsert-refuses-integer-above-the-largest-oid {
+    INSERT INTO t VALUES (5, 2) ON CONFLICT (k) DO UPDATE SET k = 4294967296;
+}
+@sqlstate 22003
+expect error {
+    OID out of range
+}
+
+# PostgreSQL has no column rowid: the key of a table is not a second name
+# of a row id.
+@setup oid_key_with_row
+test oid-key-table-has-no-rowid-column {
+    SELECT k, rowid FROM t;
+}
+@sqlstate 42703
+expect error {
+    column "rowid" does not exist
+}

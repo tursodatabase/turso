@@ -104,7 +104,7 @@ pub struct Ident {
 impl Ident {
     /// A name that the engine made up, which no name written by a user
     /// is compared with.
-    pub fn internal(name: String) -> Self {
+    pub(crate) fn internal(name: String) -> Self {
         Self::with_rules(name, SqliteIdentRules::get())
     }
 
@@ -124,6 +124,12 @@ impl Ident {
     /// The form of the name that decides equality, to key a map.
     pub fn key(&self) -> String {
         self.rules.key(&self.text).into_owned()
+    }
+
+    /// The form of the name that decides equality, as a `CompactString`. A
+    /// key of up to 24 bytes stays inline, with no allocation.
+    pub(crate) fn compact_key(&self) -> compact_str::CompactString {
+        self.rules.key(&self.text).into()
     }
 
     /// Whether `name` is this name under the rules of this name.

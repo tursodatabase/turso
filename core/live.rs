@@ -67,7 +67,7 @@ impl Statement {
     /// The connection must be idle and use single-process WAL.
     pub fn watch(mut self) -> Result<LiveQuery> {
         let source = self.get_connection().clone();
-        if !self.program.readonly
+        if !self.program.is_readonly()
             || self.get_query_mode() != QueryMode::Normal
             || !source.get_auto_commit()
             || source.get_tx_state() != TransactionState::None
@@ -75,7 +75,7 @@ impl Statement {
             || !source.current_role_is_superuser()
             || source.mvcc_enabled()
             || source.db.opts.enable_multiprocess_wal
-            || source.dialect().supports_namespaces()
+            || source.dialect().facts().schema.supports_namespaces
         {
             return Err(unsupported(
                 "requires an idle local SQLite WAL connection with full access",

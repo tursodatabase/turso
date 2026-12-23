@@ -1,0 +1,51 @@
+# PostgreSQL drops the arms of OR after a constant TRUE and the arms of AND
+# after a constant FALSE, from left to right, so it never computes them
+# (simplify_or_arguments and simplify_and_arguments in clauses.c). The
+# expected answers come from PostgreSQL 18.
+
+@database :memory:
+
+test true-or-drops-a-failing-arm {
+    SELECT true OR 1 / 0 = 1;
+}
+expect {
+    t
+}
+
+test false-and-drops-a-failing-arm {
+    SELECT false AND 1 / 0 = 1, true AND false;
+}
+expect {
+    f|f
+}
+
+test nested-true-or-drops-each-failing-arm {
+    SELECT (true OR 1 / 0 = 1) OR 1 / 0 = 1;
+}
+expect {
+    t
+}
+
+test failing-arm-before-true-or-fails {
+    SELECT 9223372036854775808::int8 = 1 OR true;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test failing-arm-before-false-and-fails {
+    SELECT 1 / 0 = 1 AND false;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test null-or-keeps-a-failing-arm {
+    SELECT NULL OR 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}

@@ -8,10 +8,9 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    as_binary_components, do_comparison_affinity, walk_expr, WalkControl,
+    comparison_of, do_comparison_affinity, expr_is_volatile, walk_expr, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::optimizer::constraints::{
@@ -59,18 +58,18 @@ use crate::translate::planner::TableMask;
 /// Represents a way to access a table.
 pub struct AccessMethod {
     /// The estimated page and CPU work for this path.
-    pub cost: Cost,
+    pub(super) cost: Cost,
     /// Estimated rows produced per outer row before applying remaining filters.
-    pub estimated_rows_per_outer_row: f64,
+    pub(super) estimated_rows_per_outer_row: f64,
     /// WHERE-term indices already accounted for by this access path's row estimate.
-    pub consumed_where_terms: BitSet<usize>,
+    pub(super) consumed_where_terms: BitSet<usize>,
     /// Table-type specific access method details.
     pub params: AccessMethodParams,
 }
 
 /// Table‑specific details of how an [`AccessMethod`] operates.
 #[derive(Debug, Clone)]
-pub enum AccessMethodParams {
+pub(crate) enum AccessMethodParams {
     BTreeTable {
         /// The direction of iteration for the access method.
         /// Typically this is backwards only if it helps satisfy an [OrderTarget].
@@ -88,6 +87,8 @@ pub enum AccessMethodParams {
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
     VirtualTable(Box<VirtualTableAccess>),
+    /// A typed dialect's function call in FROM. The scan keeps the arguments from name binding.
+    FunctionScan,
     /// FROM-subquery scan. Coroutine-backed scans run forwards; materialized
     /// subqueries may also be scanned backwards when their intrinsic order
     /// matches the requested extremum order.
@@ -159,20 +160,20 @@ pub struct VirtualTableAccess {
     pub idx_str: Option<String>,
     /// Constraint descriptors passed to the virtual table’s `filter` method.
     /// Each corresponds to a column/operator pair from the WHERE clause.
-    pub constraints: Vec<ConstraintInfo>,
+    pub(super) constraints: Vec<ConstraintInfo>,
     /// Information returned by the virtual table's `best_index` method
     /// describing how each constraint will be used.
-    pub constraint_usages: Vec<ConstraintUsage>,
+    pub(super) constraint_usages: Vec<ConstraintUsage>,
 }
 
 /// Result of generic btree candidate selection before it is wrapped into a full
 /// [`AccessMethod`].
 pub(super) struct ChosenBtreeCandidate {
-    pub(super) iter_dir: IterationDirection,
+    iter_dir: IterationDirection,
     pub(super) index: Option<Arc<Index>>,
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
-    pub(super) base_row_count: RowCountEstimate,
-    pub(super) cost: Cost,
+    base_row_count: RowCountEstimate,
+    cost: Cost,
 }
 
 impl ChosenBtreeCandidate {
@@ -239,26 +240,26 @@ fn unique_key_order_needs_no_lookup(
 
 /// The inputs of the search for the best access method of one table at one
 /// place in a join order.
-pub(crate) struct AccessMethodSearch<'a, 'p> {
-    pub planning_context: &'a JoinPlanningContext<'p>,
+pub(super) struct AccessMethodSearch<'a, 'p> {
+    pub(super) planning_context: &'a JoinPlanningContext<'p>,
     /// The table to read. It is the last table of `join_order`.
-    pub rhs_table: &'a JoinedTable,
+    pub(super) rhs_table: &'a JoinedTable,
     /// The constraints of `rhs_table`. They give positions in the WHERE terms
     /// of `planning_context`.
-    pub rhs_constraints: &'a TableConstraints,
+    pub(super) rhs_constraints: &'a TableConstraints,
     /// The tables joined before `rhs_table`.
-    pub lhs_mask: &'a TableMask,
+    pub(super) lhs_mask: &'a TableMask,
     /// The join order up to `rhs_table`.
-    pub join_order: &'a [JoinOrderMember],
+    pub(super) join_order: &'a [JoinOrderMember],
     /// The WHERE terms that can run after `rhs_table` and not before it, each
     /// with its number of steps.
-    pub ready_where: &'a [(usize, usize)],
+    pub(super) ready_where: &'a [(usize, usize)],
     /// The number of rows that the tables of `lhs_mask` give.
-    pub input_cardinality: f64,
-    pub table_rows: TableRows,
+    pub(super) input_cardinality: f64,
+    pub(super) table_rows: TableRows,
     /// The parts of the multi-index planning that the join order search keeps
     /// for `rhs_table`, or `None` to do them again.
-    pub multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
+    pub(super) multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -294,7 +295,6 @@ impl AccessMethodSearch<'_, '_> {
             available_indexes,
             analyze_stats,
             params,
-            resolver,
             ..
         } = *planning_context;
         let keeps_right_rows = rhs_table
@@ -452,7 +452,6 @@ impl AccessMethodSearch<'_, '_> {
                             &rhs_constraints.constraints,
                             order_target,
                             0,
-                            resolver,
                         )
                     };
                     let forwards = consumption(IterationDirection::Forwards);
@@ -757,7 +756,7 @@ impl AccessMethodSearch<'_, '_> {
                         continue;
                     }
                     let constrained_column = &rhs_table.table.columns()[col_pos];
-                    let idx_aff = constrained_column.comparison_affinity();
+                    let idx_aff = constrained_column.affinity();
                     if !constraint.satisfies_index_affinity(idx_aff) {
                         continue;
                     }
@@ -784,7 +783,7 @@ impl AccessMethodSearch<'_, '_> {
                 }
 
                 let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
-                    btree.columns()[col_pos].comparison_affinity()
+                    btree.columns()[col_pos].affinity()
                 } else {
                     Affinity::Integer
                 };
@@ -827,9 +826,14 @@ impl AccessMethodSearch<'_, '_> {
     }
 
     /// Return the best [AccessMethod] for a given join order.
-    pub fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
+    pub(super) fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
         match &self.rhs_table.table {
             Table::BTree(_) => self.find_best_access_method_for_btree(),
+            Table::Virtual(vtab)
+                if matches!(vtab.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+            {
+                self.find_best_access_method_for_function_scan()
+            }
             Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
             Table::FromClauseSubquery(subquery) => {
                 self.find_best_access_method_for_subquery(subquery)
@@ -850,6 +854,50 @@ impl AccessMethodSearch<'_, '_> {
                 params: AccessMethodParams::RecursiveCteInput,
             })),
         }
+    }
+
+    /// The scan of a function in FROM, or None when an argument reads a table that is not on its
+    /// left in the join order.
+    fn find_best_access_method_for_function_scan(&self) -> Result<Option<AccessMethod>> {
+        let crate::translate::plan::Operation::Scan(crate::translate::plan::Scan::VirtualTable {
+            constraints,
+            ..
+        }) = &self.rhs_table.op
+        else {
+            unreachable!("name binding gives a function in FROM the scan of its arguments");
+        };
+        let table_references = self.planning_context.table_references;
+        let own_index = table_references
+            .joined_tables()
+            .iter()
+            .position(|table| table.internal_id == self.rhs_table.internal_id);
+        for argument in constraints {
+            let mut read = table_mask_from_expr(argument, table_references, &[])?;
+            if let Some(own_index) = own_index {
+                read.clear(own_index);
+            }
+            if !self.lhs_mask.contains_all_set_bits_of(&read) {
+                return Ok(None);
+            }
+        }
+        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
+        // most set-returning functions). The dialect does not return the estimate yet.
+        let rows = RowCountEstimate::HardcodedFallback(1000.0);
+        Ok(Some(AccessMethod {
+            cost: estimate_cost_for_scan_or_seek(
+                None,
+                &[],
+                &[],
+                self.input_cardinality,
+                rows,
+                false,
+                self.planning_context.params,
+                None,
+            ),
+            estimated_rows_per_outer_row: 1000.0,
+            consumed_where_terms: Default::default(),
+            params: AccessMethodParams::FunctionScan,
+        }))
     }
 
     /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
@@ -1486,19 +1534,20 @@ fn one_table_in_expr(expr: &ast::Expr) -> Option<TableInternalId> {
 
 /// Return the two tables used by one equal test.
 /// The two tables of an equal test that a hash join can use: each side reads
-/// one table, and the test compares with a collation that can be hashed.
+/// one table, and a hash table can find the pairs of rows that pass the test
+/// ([crate::translate::expr::Comparison::hash_use]).
 pub(super) fn tables_in_hashable_equal_test(
     expr: &ast::Expr,
     tables: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
 ) -> Result<Option<(TableInternalId, TableInternalId)>> {
-    let Ok(Some((left, operator, right))) = as_binary_components(expr) else {
+    let Ok(Some(comparison)) = comparison_of(expr) else {
         return Ok(None);
     };
-    if !matches!(operator.as_ast_operator(), Some(ast::Operator::Equals)) {
+    let Some((left, right)) = comparison.equality_operands() else {
         return Ok(None);
-    }
+    };
     let (Some(left_table), Some(right_table)) = (one_table_in_expr(left), one_table_in_expr(right))
     else {
         return Ok(None);
@@ -1518,7 +1567,16 @@ pub(super) fn tables_in_hashable_equal_test(
     if !reads_only(left, left_table)? || !reads_only(right, right_table)? {
         return Ok(None);
     }
-    if !comparison_collation(left, right, &ExprContext::new(Some(tables), resolver))?.can_hash() {
+    // The emitter of the hash join asks the same question, so the two agree
+    // on which terms a hash table can serve. The answer is the same for a
+    // hash table on each of the two operands.
+    let context = ExprContext::new(Some(tables), resolver);
+    let Some(hash_use) = comparison.hash_use(BinaryExprSide::Lhs, &context)? else {
+        return Ok(None);
+    };
+    // When equal keys do not prove the term, the join runs the term again on each pair. A volatile
+    // term cannot run twice.
+    if !hash_use.exact && expr_is_volatile(expr, resolver)? {
         return Ok(None);
     }
     Ok(Some((left_table, right_table)))
@@ -1562,7 +1620,7 @@ fn find_hash_join_keys(
 /// - Probe phase: Looking up each probe row in the hash table (one scan of probe table)
 /// - Match phase: Visiting matching rows and scanning unmatched build rows
 /// - Memory pressure: Additional IO cost if the hash table spills to disk
-pub fn estimate_hash_join_cost(
+pub(super) fn estimate_hash_join_cost(
     build_cardinality: f64,
     probe_cardinality: f64,
     rows_visited: f64,
@@ -1614,7 +1672,7 @@ pub fn estimate_hash_join_cost(
 
 /// Try to create a hash join access method for joining two tables.
 #[expect(clippy::too_many_arguments)]
-pub fn try_hash_join_access_method(
+pub(super) fn try_hash_join_access_method(
     build_table: &JoinedTable,
     probe_table: &JoinedTable,
     build_table_idx: usize,
@@ -1989,19 +2047,23 @@ fn intrinsic_subquery_scan_direction(
     maybe_order_target: Option<&OrderTarget>,
     table_materialization_required: bool,
     resolver: &Resolver,
-) -> Option<IterationDirection> {
-    let order_target = maybe_order_target?;
+) -> Result<Option<IterationDirection>> {
+    let Some(order_target) = maybe_order_target else {
+        return Ok(None);
+    };
     let cols = &order_target.columns;
+    let need = order_target.purpose.key_need();
 
     let matches_forwards = subquery_intrinsic_order_consumed(
         rhs_table.internal_id,
         subquery,
         IterationDirection::Forwards,
         cols,
+        need,
         resolver,
-    ) == cols.len();
+    )? == cols.len();
     if matches_forwards {
-        return Some(IterationDirection::Forwards);
+        return Ok(Some(IterationDirection::Forwards));
     }
 
     let matches_backwards = table_materialization_required
@@ -2010,9 +2072,10 @@ fn intrinsic_subquery_scan_direction(
             subquery,
             IterationDirection::Backwards,
             cols,
+            need,
             resolver,
-        ) == cols.len();
-    matches_backwards.then_some(IterationDirection::Backwards)
+        )? == cols.len();
+    Ok(matches_backwards.then_some(IterationDirection::Backwards))
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -2110,23 +2173,24 @@ impl AccessMethodSearch<'_, '_> {
         // subquery could probe. Because the index is ephemeral, we can order its
         // key columns to fit the chosen seek shape: equality columns first, then
         // range-only columns, then the remaining payload columns.
-        let usable: Vec<(usize, &Constraint)> = rhs_constraints
-            .constraints
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                matches!(
-                    c.operator.as_ast_operator(),
-                    Some(
-                        ast::Operator::Equals
-                            | ast::Operator::Greater
-                            | ast::Operator::GreaterEquals
-                            | ast::Operator::Less
-                            | ast::Operator::LessEquals
-                    )
-                ) && c.can_drive_index_seek(&subquery.columns)
-            })
-            .collect();
+        let mut usable: Vec<(usize, &Constraint)> = Vec::new();
+        for (i, c) in rhs_constraints.constraints.iter().enumerate() {
+            if matches!(
+                c.operator.as_ast_operator(),
+                Some(
+                    ast::Operator::Equals
+                        | ast::Operator::Greater
+                        | ast::Operator::GreaterEquals
+                        | ast::Operator::Less
+                        | ast::Operator::LessEquals
+                )
+            ) && c.can_drive_index_seek(
+                &subquery.columns,
+                planning_context.resolver.catalog.typer_if_any(),
+            )? {
+                usable.push((i, c));
+            }
+        }
 
         // For extremum (MIN/MAX) targets we can reuse the subquery's intrinsic
         // order as a plain scan when every usable constraint is on the extremum
@@ -2155,7 +2219,7 @@ impl AccessMethodSearch<'_, '_> {
                 maybe_order_target,
                 table_materialization_required,
                 planning_context.resolver,
-            ) {
+            )? {
                 return Ok(Some(AccessMethod {
                     cost: scan_cost,
                     estimated_rows_per_outer_row: *base_row_count,
@@ -2238,8 +2302,12 @@ impl AccessMethodSearch<'_, '_> {
             }));
         }
 
-        let ephemeral_index =
-            materialized_subquery_ephemeral_index(rhs_table, subquery, &key_col_positions)?;
+        let ephemeral_index = materialized_subquery_ephemeral_index(
+            rhs_table,
+            subquery,
+            &key_col_positions,
+            planning_context.resolver.catalog.typer_if_any(),
+        )?;
         let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
             materialized_subquery_order_properties(
                 rhs_table,
@@ -2247,7 +2315,6 @@ impl AccessMethodSearch<'_, '_> {
                 &usable_constraint_refs,
                 &rhs_constraints.constraints,
                 maybe_order_target,
-                planning_context.resolver,
                 base_row_count,
                 params,
             );
@@ -2366,6 +2433,7 @@ fn materialized_subquery_ephemeral_index(
     rhs_table: &JoinedTable,
     subquery: &FromClauseSubquery,
     key_col_positions: &[usize],
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Arc<Index>> {
     let mut index_columns: crate::alloc::Vec<IndexColumn> =
         crate::alloc::Vec::try_with_capacity_ext(subquery.columns.len())?;
@@ -2385,7 +2453,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, true, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2403,7 +2471,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, false, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2435,14 +2503,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
-#[expect(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
     constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
-    resolver: &Resolver,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> (IterationDirection, bool, Cost) {
@@ -2460,7 +2526,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();
@@ -2472,7 +2537,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();

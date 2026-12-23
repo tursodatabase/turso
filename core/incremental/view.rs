@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 /// table name. Version 1 is the interpreter layout released on `main`;
 /// version 2 is the VDBE-maintained operator-DAG layout developed on this
 /// branch. Bump this only after a layout has shipped or been shared.
-pub const DBSP_CIRCUIT_VERSION: u32 = 2;
+pub(crate) const DBSP_CIRCUIT_VERSION: u32 = 2;
 
 pub(crate) fn dbsp_version_marker_table_name(view_name: &str) -> String {
     format!(
@@ -82,7 +82,7 @@ pub(crate) fn state_table_belongs_to_view(table_name: &str, view_name: &str) -> 
 
 /// The automatic primary-key index of a view's internal state table, derived
 /// from the state table's PRIMARY KEY (the group columns).
-pub fn create_dbsp_state_index(
+pub(crate) fn create_dbsp_state_index(
     root_page: i64,
     state_table: &BTreeTable,
 ) -> Result<crate::schema::Index> {
@@ -158,7 +158,7 @@ pub(crate) struct SpillSegment {
     /// Stable table identities present in this segment. Individual event
     /// identities spill with their row images; only this segment-level routing
     /// index stays resident.
-    pub(crate) table_ids: Arc<HashSet<TableChangeId>>,
+    pub(super) table_ids: Arc<HashSet<TableChangeId>>,
     /// Number of events in this segment.
     pub(crate) rows: usize,
 }
@@ -174,7 +174,7 @@ pub(crate) struct CapturedDelta {
 }
 
 impl CapturedDelta {
-    pub(crate) fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             file: None,
             spilled: Vec::new(),
@@ -522,7 +522,7 @@ impl TransactionChanges {
     }
 
     /// Construct a lightweight handle over this transaction's shared log.
-    pub fn view_subscription(&self, view_name: &str) -> Arc<ViewChangeSubscription> {
+    fn view_subscription(&self, view_name: &str) -> Arc<ViewChangeSubscription> {
         Arc::new(ViewChangeSubscription::new(
             view_name.to_string(),
             self.log().clone(),
@@ -601,14 +601,14 @@ impl TransactionChanges {
     /// their direct subscription length: a downstream view has no direct
     /// delta until its upstream view is maintained, but a read must still
     /// drive the dependency-ordered maintenance batch inside the transaction.
-    pub fn change_revision(&self) -> u64 {
+    pub(super) fn change_revision(&self) -> u64 {
         self.change_log
             .get()
             .map_or(0, |change_log| *change_log.revision.lock())
     }
 
     /// Get all views subscribed to the transaction stream.
-    pub fn get_view_names(&self) -> Result<crate::alloc::Vec<String>> {
+    pub(crate) fn get_view_names(&self) -> Result<crate::alloc::Vec<String>> {
         let Some(change_log) = self.change_log.get() else {
             return Ok(crate::alloc::vec![]);
         };
@@ -639,7 +639,7 @@ impl TransactionChanges {
 
     /// Record a deletion once and subscribe every dependent view. See
     /// `insert` for the return value.
-    pub fn delete(
+    pub(crate) fn delete(
         &self,
         table: &BTreeTable,
         view_names: &[String],
@@ -657,7 +657,7 @@ impl TransactionChanges {
     /// dependent view. Materialized-view records use their trailing physical
     /// multiplicity as this logical weight. See `insert` for the return
     /// value.
-    pub fn change(
+    pub(crate) fn change(
         &self,
         table: &BTreeTable,
         view_names: &[String],
@@ -677,7 +677,7 @@ impl TransactionChanges {
 
     /// Wait for a spill that `insert`/`delete`/`change` started. The caller
     /// must not record another change until this returns `Done`.
-    pub fn finish_spill(&self) -> Result<IOResult<()>> {
+    pub(crate) fn finish_spill(&self) -> Result<IOResult<()>> {
         match self.change_log.get() {
             Some(change_log) => change_log.finish_pending_spill(),
             None => Ok(IOResult::Done(())),
@@ -745,10 +745,10 @@ impl crate::Connection {
 pub struct IncrementalView {
     name: String,
     // The SELECT statement that defines how to transform input data
-    pub select_stmt: ast::Select,
+    pub(crate) select_stmt: ast::Select,
 
     // The view's column schema with table relationships
-    pub column_schema: ViewColumnSchema,
+    pub(crate) column_schema: ViewColumnSchema,
     // Root page of the btree storing the materialized state (0 for unmaterialized)
     root_page: i64,
 }
@@ -758,7 +758,7 @@ crate::assert::assert_send_sync!(IncrementalView);
 impl IncrementalView {
     /// Builds the view from its `CREATE MATERIALIZED VIEW` text. `namespace`
     /// is the namespace the view is in, where its unqualified names resolve.
-    pub fn from_sql(
+    pub(crate) fn from_sql(
         dialect: &dyn crate::dialect::Dialect,
         sql: &str,
         schema: &Schema,
@@ -794,7 +794,7 @@ impl IncrementalView {
     }
 
     /// Get the root page for this materialized view's btree
-    pub fn get_root_page(&self) -> i64 {
+    pub(crate) fn get_root_page(&self) -> i64 {
         self.root_page
     }
 }

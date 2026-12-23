@@ -17,6 +17,16 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on smallvec, distributed by the Servo Project Developers:
+
+* License: licenses/bindings/rust/smallvec-mit-license.md (MIT License)
+* Homepage: https://github.com/servo/rust-smallvec
+
+This project depends on compact_str, distributed by Parker Timmerman:
+
+* License: licenses/ast/compact_str-mit-license.md (MIT License)
+* Homepage: https://github.com/ParkMyCar/compact_str
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
@@ -176,3 +186,8 @@ The PostgreSQL frontend depends on Ryū, distributed by its authors:
 
 * License: licenses/ryu-boost-license.md (Boost Software License 1.0)
 * Homepage: https://github.com/dtolnay/ryu
+
+The PostgreSQL frontend depends on postgres-types, distributed by the rust-postgres project:
+
+* License: licenses/postgres-types-mit-license.md (MIT License)
+* Homepage: https://github.com/sfackler/rust-postgres

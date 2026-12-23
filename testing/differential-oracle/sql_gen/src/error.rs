@@ -5,9 +5,9 @@ use std::fmt;
 /// Error that can occur during SQL generation.
 #[derive(Debug, Clone)]
 pub struct GenError {
-    pub kind: GenErrorKind,
-    pub scope: String,
-    pub context: Vec<String>,
+    kind: GenErrorKind,
+    scope: String,
+    context: Vec<String>,
 }
 
 /// Kind of generation error.
@@ -28,7 +28,7 @@ pub enum GenErrorKind {
 
 impl GenError {
     /// Create an exhausted error.
-    pub fn exhausted(scope: &str, reason: impl Into<String>) -> Self {
+    pub(crate) fn exhausted(scope: &str, reason: impl Into<String>) -> Self {
         Self {
             kind: GenErrorKind::Exhausted {
                 reason: reason.into(),
@@ -39,7 +39,7 @@ impl GenError {
     }
 
     /// Create a schema empty error.
-    pub fn schema_empty(needed: impl Into<String>) -> Self {
+    pub(crate) fn schema_empty(needed: impl Into<String>) -> Self {
         Self {
             kind: GenErrorKind::SchemaEmpty {
                 needed: needed.into(),
@@ -70,7 +70,7 @@ impl GenError {
     }
 
     /// Add context to the error.
-    pub fn with_context(mut self, ctx: impl Into<String>) -> Self {
+    pub(crate) fn with_context(mut self, ctx: impl Into<String>) -> Self {
         self.context.push(ctx.into());
         self
     }

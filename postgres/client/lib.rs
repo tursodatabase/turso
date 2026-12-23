@@ -288,7 +288,7 @@ impl PgConn {
 }
 
 /// Parses a `RowDescription` message body.
-pub fn parse_row_description(body: &[u8]) -> Result<Vec<Column>> {
+fn parse_row_description(body: &[u8]) -> Result<Vec<Column>> {
     let mut r = Reader::new(body);
     let nfields = r.u16()? as usize;
     let mut columns = Vec::with_capacity(nfields);
