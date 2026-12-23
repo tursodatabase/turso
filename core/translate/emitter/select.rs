@@ -911,7 +911,13 @@ fn collect_materialized_payload_columns(
                 payload_columns.push(col_ref);
             }
         }
-        if table.btree().is_some_and(|btree| btree.has_rowid) {
+        let has_rowid = match &table.table {
+            crate::schema::Table::BTree(btree) => btree.has_rowid,
+            crate::schema::Table::Virtual(_) => true,
+            crate::schema::Table::FromClauseSubquery(_)
+            | crate::schema::Table::RecursiveCteInput(_) => false,
+        };
+        if has_rowid {
             let rowid_ref = MaterializedColumnRef::RowId {
                 table_id: table.internal_id,
             };

@@ -58,3 +58,20 @@ expect {
     id|alice
     name|
 }
+
+# The hash join with z stores the rows of the joins before it. The stored row has the row id of
+# json_each, which is NULL when the LEFT JOIN found no match.
+test left-join-json-each-rowid-in-a-stored-hash-join-input {
+    CREATE TABLE k (a INTEGER PRIMARY KEY);
+    CREATE TABLE y (a INT, b INT);
+    CREATE INDEX y_a ON y (a);
+    CREATE TABLE z (b INT);
+    INSERT INTO k VALUES (1), (2), (3);
+    WITH RECURSIVE c(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM c WHERE a < 100) INSERT INTO y SELECT a, a % 50 FROM c;
+    INSERT INTO z SELECT a FROM y WHERE a <= 20;
+    SELECT k.a, s.rowid IS NULL, z.b FROM k LEFT JOIN json_each('[7,5]') s ON s.value = k.a JOIN y ON y.a = coalesce(s.value, 2) JOIN z ON z.b = y.b WHERE k.a IN (1, 2) ORDER BY k.a;
+}
+expect {
+    1|1|2
+    2|1|2
+}
