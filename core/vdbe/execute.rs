@@ -41,8 +41,8 @@ use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
-    compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, SeekResult, Text,
+    compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
+    IOCompletions, IOResult, ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -9614,14 +9614,9 @@ pub(super) fn op_sorter_compare(
         insn
     );
 
-    let previous_sorter_values = {
-        let Register::Record(record) = &state.registers[*sorted_record_reg] else {
-            mark_unlikely();
-            return Err(
-                LimboError::InternalError("Sorted record must be a record".to_string()).into(),
-            );
-        };
-        &record.get_values_range(0..*num_regs)?
+    let Register::Record(previous) = &state.registers[*sorted_record_reg] else {
+        mark_unlikely();
+        return Err(LimboError::InternalError("Sorted record must be a record".to_string()).into());
     };
 
     // Inlined `state.get_cursor` to prevent borrowing conflit with `state.registers`
@@ -9638,17 +9633,16 @@ pub(super) fn op_sorter_compare(
         return Err(LimboError::InternalError("Sorter must have a record".to_string()).into());
     };
 
-    let current_sorter_values = &current_sorter_record.get_values_range(0..*num_regs)?;
-    // If the current sorter record has a NULL in any of the significant fields, the comparison is not equal.
-    let is_equal = current_sorter_values
-        .iter()
-        .all(|v| !matches!(v, ValueRef::Null))
-        && compare_immutable(
-            previous_sorter_values,
-            current_sorter_values,
-            cursor.key_info(),
-        )?
-        .is_eq();
+    // The sort can have more keys than the comparison: CREATE UNIQUE INDEX
+    // also sorts by rowid.
+    let key_info = &cursor.key_info()[..*num_regs];
+    // A NULL in any of the compared fields makes the records different.
+    let is_equal =
+        compare_immutable_iter(previous.iter()?, current_sorter_record.iter()?, key_info)?.is_eq()
+            && !current_sorter_record
+                .iter()?
+                .take(*num_regs)
+                .any(|value| matches!(value, Ok(ValueRef::Null)));
     if is_equal {
         state.pc += 1;
     } else {
@@ -12425,20 +12419,17 @@ pub(super) fn op_idx_insert(
                 };
                 // Cursor is pointing at a record; if the index has a rowid, exclude it from the comparison since it's a pointer to the table row;
                 // UNIQUE indexes disallow duplicates like (a=1,b=2,rowid=1) and (a=1,b=2,rowid=2).
-                let existing_key = if has_rowid {
-                    let count = record.column_count();
-                    &record.get_values_range(0..count.saturating_sub(1))?
-                } else {
-                    &record.get_values()?[..]
-                };
-                let inserted_key_vals = &record_to_insert.get_values()?;
-                if existing_key.len() != inserted_key_vals.len() {
+                let existing_key_len = record.column_count().saturating_sub(usize::from(has_rowid));
+                if existing_key_len != record_to_insert.column_count() {
                     break 'i false;
                 }
 
-                let conflict =
-                    compare_immutable(existing_key, inserted_key_vals, &index_info.key_info)?
-                        == std::cmp::Ordering::Equal;
+                let conflict = compare_immutable_iter(
+                    record.iter()?,
+                    record_to_insert.iter()?,
+                    &index_info.key_info,
+                )?
+                .is_eq();
                 if conflict {
                     if flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
                         break 'i true;
