@@ -1,4 +1,7 @@
-# A subquery of RETURNING. The expected rows are PostgreSQL 18's.
+# In PostgreSQL, a subquery in RETURNING reads the table of the statement as
+# it was before the statement. tursopg runs the subquery after each written
+# row, so it refuses such a subquery with 0A000 (FIXME(pg-snapshot)). The
+# expected rows are PostgreSQL 18's.
 
 @database :memory:
 
@@ -6,6 +9,74 @@ setup rows {
     CREATE TABLE t (a int, b text);
     INSERT INTO t VALUES (1, 'x');
 }
+
+@setup rows
+@compat-gap "syntax:returning"
+test insert-returning-a-count-of-its-table {
+    INSERT INTO t VALUES (2, 'y') RETURNING (SELECT count(*) FROM t);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test update-returning-a-subquery-of-its-table {
+    UPDATE t SET b = 'z' RETURNING (SELECT max(b) FROM t);
+}
+expect {
+    x
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test delete-returning-a-count-of-its-table {
+    DELETE FROM t RETURNING (SELECT count(*) FROM t);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test insert-returning-an-exists-over-its-table {
+    INSERT INTO t VALUES (2, 'y') RETURNING EXISTS (SELECT 1 FROM t WHERE a = 2);
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test insert-returning-a-with-query-of-its-table {
+    WITH c AS (SELECT count(*) AS n FROM t) INSERT INTO t VALUES (2, 'y') RETURNING (SELECT n FROM c);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test on-conflict-do-update-returning-a-subquery-of-its-table {
+    CREATE TABLE u (k int PRIMARY KEY, v int);
+    INSERT INTO u VALUES (1, 1);
+    INSERT INTO u VALUES (1, 5) ON CONFLICT (k) DO UPDATE SET v = 9 RETURNING (SELECT max(v) FROM u);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup rows
 test insert-returning-a-subquery-of-another-table {

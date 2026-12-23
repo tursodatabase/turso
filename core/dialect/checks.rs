@@ -216,6 +216,12 @@ pub trait DialectChecks {
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
+
+    /// Checks a RETURNING subquery that reads the table being written. Example: for
+    /// `INSERT INTO t VALUES (1), (2) RETURNING (SELECT count(*) FROM t)` on an empty `t`,
+    /// SQLite returns 1 and 2. PostgreSQL returns 0 and 0, which core cannot compute, so
+    /// the PostgreSQL frontend fails with 0A000.
+    fn check_returning_subquery_reads_target(&self, table: &str) -> Result<()>;
 }
 
 /// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).

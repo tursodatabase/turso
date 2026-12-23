@@ -1010,7 +1010,21 @@ impl BoundReturning {
             self.columns.iter_mut().map(|column| &mut column.expr),
             bound,
             resolver,
-        )
+        )?;
+        let target = &tables.joined_tables()[0];
+        let target_name = target.table.name();
+        if self
+            .subqueries
+            .iter()
+            .any(|subquery| subquery.reads_table(target.namespace, target_name))
+        {
+            resolver
+                .catalog
+                .dialect
+                .checks()
+                .check_returning_subquery_reads_target(target_name)?;
+        }
+        Ok(())
     }
 }
 

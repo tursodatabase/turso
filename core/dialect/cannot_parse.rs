@@ -452,6 +452,10 @@ impl DialectChecks for DialectThatCannotParse {
     ) -> Result<()> {
         crate::dialect::sqlite_column_type_check(column, table_name, is_strict)
     }
+
+    fn check_returning_subquery_reads_target(&self, _table: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {
