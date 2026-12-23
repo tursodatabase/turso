@@ -8078,3 +8078,17 @@ expect {
     1,NULL
     NULL,NULL
 }
+
+@cross-check-integrity
+test fk-delete-parent-with-child-index-on-expression-named-like-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b, "b + 1" REFERENCES p);
+    CREATE INDEX ci ON c(b + 1);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (0, 2);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

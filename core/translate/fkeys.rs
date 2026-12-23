@@ -1279,25 +1279,20 @@ fn child_index_for_fk(
             .count(),
     )?;
 
-    let child_cols = &fk_ref.fk.child_columns;
     resolver
         .with_schema(database_id, |s| {
             s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
                 .find(|ix| {
                     ix.where_clause.is_none()
                         && ix.index_method.is_none()
-                        && ix.columns.len() == child_cols.len()
+                        && ix.columns.len() == fk_ref.columns.len()
                         && ix
                             .columns
                             .iter()
-                            .zip(child_cols.iter())
                             .zip(fk_ref.columns.iter())
-                            .all(|((ic, cc), column)| {
-                                crate::schema::ident::same(
-                                    resolver.schema().ident_rules(),
-                                    &ic.name,
-                                    cc,
-                                ) && ic.collation == column.parent.collation
+                            .all(|(ic, column)| {
+                                ic.pos_in_table == column.child_pos
+                                    && ic.collation == column.parent.collation
                             })
                 })
                 .cloned()
