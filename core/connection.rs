@@ -174,6 +174,9 @@ impl DeferredFkViolations {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RollbackValues {
     pub(crate) deferred_fk_violations: DeferredFkViolations,
+    /// The rollback also removes the CDC rows written since the save, so the
+    /// CDC transaction id must not stay set by one of them.
+    cdc_transaction_id: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -2079,6 +2082,7 @@ impl Connection {
     pub(crate) fn rollback_values(&self) -> RollbackValues {
         RollbackValues {
             deferred_fk_violations: self.deferred_fk_violations(),
+            cdc_transaction_id: self.get_cdc_transaction_id(),
         }
     }
 
@@ -2088,6 +2092,7 @@ impl Connection {
             .store(violations.deferred_keys, Ordering::Release);
         self.fk_deferred_violations_of_immediate_keys
             .store(violations.immediate_keys, Ordering::Release);
+        self.set_cdc_transaction_id(values.cdc_transaction_id);
     }
 
     /// Forgets the violations that COMMIT checks, and returns them.
