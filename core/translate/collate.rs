@@ -111,6 +111,13 @@ impl CollationSeq {
             (Self::Text(collation), ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
                 collation.compare_strings(lhs.as_str(), rhs.as_str())
             }
+            // The rowid at the end of an index key is an integer. This arm keeps the compare
+            // inline: the general order of values is a function call.
+            (
+                Self::Text(_),
+                ValueRef::Numeric(Numeric::Integer(lhs)),
+                ValueRef::Numeric(Numeric::Integer(rhs)),
+            ) => lhs.cmp(&rhs),
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
             (Self::Dialect(_), _, _) => {
                 unreachable!("a dialect comparison can fail: use CollationSeq::try_compare")
