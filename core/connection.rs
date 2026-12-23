@@ -2802,6 +2802,8 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
+        // The restored frames come without SQL, so this API needs its own check.
+        self.check_encryption_setup_complete()?;
         let encryption_key = self.encryption_key.get().map(Box::as_ref).cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
