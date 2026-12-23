@@ -77,6 +77,7 @@ fn ints(conn: &Arc<Connection>, sql: &str) -> Vec<i64> {
 }
 
 const NO_ROWS: [i64; 0] = [];
+const ORPHANS: &str = "SELECT pid FROM x.c WHERE NOT EXISTS (SELECT 1 FROM x.p WHERE p.id = c.pid)";
 
 fn is_conflict(error: &LimboError) -> bool {
     matches!(
@@ -481,6 +482,65 @@ fn schema_change_of_main_does_not_conflict_in_the_attached_database() {
     writer.execute("COMMIT").unwrap();
 
     assert_eq!(ints(&ddl, "SELECT id FROM x.p ORDER BY id"), vec![2, 7, 8]);
+}
+
+/// What this test checks: The first write of a BEGIN transaction to an attached
+/// database takes the write lock of that database, whatever the transaction did
+/// in the main database before. So no other connection can write the other side
+/// of the foreign key. Why this matters: A BEGIN transaction relies on the
+/// write lock, and not on a check at COMMIT. Without the lock, two
+/// transactions leave an orphan row.
+#[test]
+fn begin_transaction_locks_the_attached_database_when_it_writes() {
+    let child_insert = "INSERT INTO x.c VALUES (2)";
+    let parent_delete = "DELETE FROM x.p WHERE id = 2";
+    let before_the_write: [&[&str]; 3] = [
+        &[],
+        &["SELECT a FROM m"],
+        &["SELECT a FROM m", "INSERT INTO m VALUES (1)"],
+    ];
+
+    for in_main in before_the_write {
+        for (first, second) in [(child_insert, parent_delete), (parent_delete, child_insert)] {
+            for second_begins in [&[][..], &["BEGIN"], &["BEGIN", "SELECT a FROM m"]] {
+                let case = format!("{in_main:?}, {first}, {second_begins:?}, {second}");
+                let (main, attached) = main_and_attached();
+                let conn = connect(&main, &attached);
+                let other = connect(&main, &attached);
+
+                conn.execute("BEGIN").unwrap();
+                execute_all(&conn, in_main);
+                execute_all(&other, second_begins);
+                conn.execute(first).unwrap();
+                let error = other.execute(second).unwrap_err();
+                assert!(matches!(error, LimboError::Busy), "{case}: {error:?}");
+                conn.execute("COMMIT").unwrap();
+
+                if !other.get_auto_commit() {
+                    other.execute("ROLLBACK").unwrap();
+                }
+
+                assert_eq!(ints(&conn, ORPHANS), NO_ROWS, "{case}");
+            }
+        }
+    }
+}
+
+/// What this test checks: A BEGIN transaction that wrote the main database
+/// reads an attached database without its write lock. Why this matters: A read
+/// must not make the writers of the attached database busy.
+#[test]
+fn begin_transaction_does_not_lock_the_attached_database_when_it_reads() {
+    let (main, attached) = main_and_attached();
+    let conn = connect(&main, &attached);
+    let other = connect(&main, &attached);
+    execute_all(&conn, &["BEGIN", "INSERT INTO m VALUES (1)"]);
+    assert_eq!(ints(&conn, "SELECT id FROM x.p"), vec![2]);
+
+    other.execute("INSERT INTO x.p VALUES (3)").unwrap();
+
+    assert_eq!(ints(&conn, "SELECT id FROM x.p"), vec![2]);
+    conn.execute("COMMIT").unwrap();
 }
 
 /// Yields at random points of each statement of a connection.
