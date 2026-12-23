@@ -1061,7 +1061,7 @@ fn translate_other_statement(
         ast::Stmt::Optimize { idx_name } => {
             translate_optimize(idx_name, resolver, program, connection)?
         }
-        ast::Stmt::Release { name } => translate_release(program, name)?,
+        ast::Stmt::Release { name } => translate_release(program, resolver, name)?,
         ast::Stmt::Rollback {
             tx_name,
             savepoint_name,

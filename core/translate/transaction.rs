@@ -96,7 +96,7 @@ pub(super) fn translate_tx_commit(
 ) -> Result<()> {
     program.extend(&ProgramBuilderOpts::new(0, 0, 0));
 
-    emit_cdc_explicit_commit_insns(program, schema, resolver)?;
+    emit_cdc_explicit_commit_insns(program, schema, resolver, None)?;
 
     program.emit_insn(Insn::AutoCommit {
         auto_commit: true,

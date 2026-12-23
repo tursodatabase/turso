@@ -815,7 +815,7 @@ PRAGMA capture_data_changes_conn('off');
 
 CDC respects transaction boundaries. Changes are only recorded when a transaction commits. If a transaction rolls back, no CDC entries are created.
 
-A transaction that captured changes ends with one COMMIT record (`change_type = 2`). A `COMMIT` that fails and leaves the transaction open writes no COMMIT record.
+A transaction that captured changes ends with one COMMIT record (`change_type = 2`). This includes a transaction that starts with `SAVEPOINT` and commits with the `RELEASE` of that savepoint. A `COMMIT` or `RELEASE` that fails and leaves the transaction open writes no COMMIT record.
 
 ## Encryption
 
