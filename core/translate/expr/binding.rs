@@ -1384,7 +1384,9 @@ fn wrap_as_inlinable_call(
         ..*scope
     };
     let bound = resolver.catalog.as_caller_of_function_body(|| {
-        bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        typing.in_sql_body(function, || {
+            bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        })
     });
     binding.inlined_depth = depth;
     binding.inlined_functions.pop();

@@ -775,3 +775,13 @@ expect {
 expect @tursopg error {
     a call of the SQL function obj_description that reads a volatile argument in a subquery of its body is not supported
 }
+
+# The body of shobj_description() reads pg_shdescription of pg_catalog, not the user's table.
+test shobj-description-does-not-read-a-table-of-the-user {
+    CREATE TABLE public.pg_shdescription (objoid oid, classoid oid, description text);
+    INSERT INTO public.pg_shdescription VALUES (1, 1262, 'user table');
+    SELECT shobj_description(1, 'pg_database');
+}
+expect {
+    default template for new databases
+}

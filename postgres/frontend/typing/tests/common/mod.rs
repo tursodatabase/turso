@@ -72,6 +72,11 @@ const F_ARRAY_IN: u32 = 750;
 struct Env;
 
 impl Environment for Env {
+    /// The input functions of the tests look up no name.
+    fn searching(&self, _path: &SearchPath) -> Arc<dyn Environment> {
+        Arc::new(Env)
+    }
+
     fn input(
         &self,
         input_function: u32,

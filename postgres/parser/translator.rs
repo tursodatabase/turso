@@ -96,11 +96,22 @@ pub struct PostgreSQLTranslator {
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
     parameter_types: Vec<ast::Type>,
+    /// Whether a table that is written without a schema is a table of pg_catalog.
+    tables_are_catalogs: bool,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For the body of a built-in SQL function, which names a table of pg_catalog without the
+    /// schema and each other table with it.
+    pub fn for_built_in_function() -> Self {
+        Self {
+            tables_are_catalogs: true,
+            ..Self::default()
+        }
     }
 
     /// Sets the types that PREPARE declares for `$1`, `$2` and so on. Later ones have no type.
@@ -167,7 +178,7 @@ impl PostgreSQLTranslator {
             .filter(|a| !a.aliasname.is_empty())
             .map(|a| exact_name(&a.aliasname));
         let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
+            (self.tables_are_catalogs || is_catalog_table_name(name.as_str())).then_some("main")
         } else {
             Some(schema_qualifier(&range_var.schemaname)?)
         };

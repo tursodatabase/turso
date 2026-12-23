@@ -4268,6 +4268,11 @@ mod typing {
             })
         }
 
+        // The mock looks names up without a search path, so a body looks them up as its caller.
+        fn enter_sql_body(&mut self, _function: FunctionId) {}
+
+        fn leave_sql_body(&mut self) {}
+
         fn coerce_sql_body_to_result(
             &mut self,
             body: &mut Expr,

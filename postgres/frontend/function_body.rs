@@ -31,9 +31,7 @@ pub(crate) fn sql_body(
     if row.prolang != SQLLANGUAGE_ID {
         return Ok(None);
     }
-    let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
-    // FIXME(pg-search-path): PostgreSQL binds a built-in body with search path pg_catalog. We use
-    // the caller's path. A statement typer hook that binds with pg_catalog replaces this.
+    let translator = turso_pg_parser::translator::PostgreSQLTranslator::for_built_in_function();
     let body = match built_in_body(row) {
         BuiltInBody::Select(source) => translator.translate_function_body(source),
         // `RETURN expr` is `SELECT expr`.
