@@ -4572,6 +4572,7 @@ impl TryClone for FromClauseSubquery {
             columns: self.columns.try_clone()?,
             renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
+            is_view: self.is_view,
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
@@ -6397,6 +6398,8 @@ pub struct FromClauseSubquery {
     /// derived table, not the inner result expressions. Each item describes
     /// the column at the same position in `columns`.
     pub(crate) parenthesized_join_columns: Option<Vec<ParenthesizedJoinColumn>>,
+    /// Whether this is the query of a view that FROM names.
+    pub(crate) is_view: bool,
     /// The start register for the result columns of the derived table;
     /// must be set before data is read from it.
     pub(crate) result_columns_start_reg: Option<usize>,

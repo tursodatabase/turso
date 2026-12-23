@@ -19,6 +19,7 @@ use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
+use crate::vtab::VirtualTableType;
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -1182,7 +1183,7 @@ fn bind_and_type(
             other if is_typed_node(other) => return Ok(()),
             // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
             // columns, and the typer types the row below.
-            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow { .. }) => {}
+            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow(_)) => {}
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -1971,6 +1972,7 @@ fn bind_set_returning_call(
         &name,
         None,
         None,
+        crate::dialect::ExprClauseKind::Result,
         resolver,
         binder,
         tables,
@@ -3015,7 +3017,8 @@ fn whole_row(
     // Each field is the column of this table, also when JOIN USING merges the column with one of
     // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
     let mut fields = Vec::new();
-    let mut read_columns = Vec::new();
+    let mut colnames = Vec::new();
+    let mut columns = Vec::new();
     for (index, column) in table.columns().iter().enumerate() {
         if column.hidden() {
             continue;
@@ -3027,15 +3030,22 @@ fn whole_row(
             column: index,
             is_rowid_alias: column.is_rowid_alias(),
         });
-        read_columns.push(index);
+        colnames.push(table.column_name_in_query(index).to_string());
+        columns.push(index);
     }
-    let stored = stored_table(table, namespace);
-    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
-    for index in read_columns {
+    let source = row_source(table, namespace);
+    let has_rowid = match table {
+        Table::BTree(table) => table.has_rowid,
+        Table::Virtual(_) | Table::FromClauseSubquery(_) => true,
+        Table::RecursiveCteInput(_) => false,
+    };
+    for &index in &columns {
         tables.mark_column_used(table_id, index);
     }
+    resolver.typing.typer().add_whole_row(table_id, columns);
     // The code of the row reads the row id to see a row that an outer join left out. The read
-    // is a child of the node, so that each walk of the expression sees it.
+    // is a child of the node, so that each walk of the expression sees it. For a subquery, the
+    // read gives a mark that the loop of the subquery keeps in place of a row id.
     let row_id = has_rowid.then(|| {
         tables.mark_rowid_referenced(table_id);
         Expr::RowId {
@@ -3043,14 +3053,16 @@ fn whole_row(
             table: table_id,
         }
     });
-    Ok(Some(Expr::Unresolved(Box::new(
-        ast::Unresolved::WholeRow {
+    Ok(Some(Expr::Unresolved(Box::new(ast::Unresolved::WholeRow(
+        ast::WholeRow {
             table: table_id,
-            stored,
+            refname: name.to_string(),
+            source,
             row_id,
             fields,
+            colnames,
         },
-    ))))
+    )))))
 }
 
 /// The FROM items of the query, except `excluded`, that `name` names. A join in parentheses is
@@ -3097,15 +3109,23 @@ fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
         })
 }
 
-/// `table` of `namespace` as a table that a database stores, or None.
-fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+/// What `table` reads. `namespace` is the namespace of a table that a database stores.
+fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
     match table {
-        Table::BTree(btree) => Some(ast::StoredTable {
+        Table::BTree(btree) => ast::RowSource::Stored(ast::StoredTable {
             database: namespace.database_id,
             namespace: namespace.id.as_u32(),
             name: btree.name.as_str().to_string(),
         }),
-        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+        Table::Virtual(table) => match &table.vtab_type {
+            VirtualTableType::Function(scan) if scan.ordinality => ast::RowSource::Query,
+            VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
+            VirtualTableType::Pragma(_)
+            | VirtualTableType::External(_)
+            | VirtualTableType::Internal(_) => ast::RowSource::Virtual(table.name.clone()),
+        },
+        Table::FromClauseSubquery(subquery) if subquery.is_view => ast::RowSource::View,
+        Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => ast::RowSource::Query,
     }
 }
 

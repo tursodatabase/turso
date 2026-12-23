@@ -259,12 +259,7 @@ impl ParseState<'_> {
                     format: CoercionForm::ImplicitCast,
                 }))
             }
-            Unresolved::WholeRow {
-                table,
-                stored,
-                row_id,
-                fields,
-            } => self.transform_whole_row_ref(table, stored, row_id, fields),
+            Unresolved::WholeRow(row) => self.transform_whole_row_ref(row),
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
             Unresolved::SqlValueFunction {
                 function,
@@ -289,60 +284,61 @@ impl ParseState<'_> {
         }
     }
 
-    /// `transformWholeRowRef` with `makeWholeRowVar`: the row of table `table` of the query as
-    /// one value of the row type of the table. Example: `t` in `SELECT to_json(t) FROM t`.
-    /// - `stored`: the table that the engine stores for `table`.
-    /// - `fields`: the columns of the table.
-    fn transform_whole_row_ref(
-        &mut self,
-        table: ast::TableInternalId,
-        stored: Option<ast::StoredTable>,
-        row_id: Option<Expr>,
-        fields: Vec<Expr>,
-    ) -> Result<Expr> {
-        // FIXME(pg-composite): makeWholeRowVar gives the row of a subquery, a join, VALUES and a
-        // CTE the type record, whose fields a registry of record types holds
-        // (assign_record_type_typmod). The typer has no such registry. The row of a catalog has
-        // the row type of the catalog, and the engine reads a catalog as a table with other
-        // columns. A registry of record types, and catalogs with the columns of pg_attribute,
-        // replace this refusal. Example: `SELECT s FROM (SELECT 1 AS a) s`.
-        let Some(stored) = stored else {
-            return Err(Report::unsupported(
-                "a reference to the row of a FROM item that is not a table of a user is not supported",
-            )
-            .into());
+    /// `transformWholeRowRef` with `makeWholeRowVar`: the row of a table of the query as one
+    /// value. Example: `t` in `SELECT to_json(t) FROM t`.
+    fn transform_whole_row_ref(&mut self, mut row: ast::WholeRow) -> Result<Expr> {
+        refuse_row_in_stored_expression(&row)?;
+        let mut colnames = None;
+        let ty = match &row.source {
+            // FIXME(pg-composite): the catalog of the typer has the relations of the main database
+            // only, so a table that the engine stores for itself has no row type. A pg_class row
+            // for each stored table replaces this refusal.
+            ast::RowSource::Stored(stored) => {
+                // The engine sees a row that an outer join left out by its row id.
+                assert!(
+                    row.row_id.is_some(),
+                    "each table of a user has a row id: the frontend refuses a table without one"
+                );
+                self.catalog
+                    .reltype_of_stored_table(stored)
+                    .ok_or_else(|| {
+                        Report::unsupported(format!(
+                            "a reference to the row of \"{}\" is not supported",
+                            stored.name
+                        ))
+                    })?
+            }
+            // The value of a function that returns no row type is the value of its one column.
+            ast::RowSource::Function(TypeId(ty)) if !type_is_rowtype(self, *ty)? => {
+                assert_eq!(
+                    row.fields.len(),
+                    1,
+                    "a function gives a scalar in one column"
+                );
+                return Ok(row.fields.remove(0));
+            }
+            ast::RowSource::Function(TypeId(RECORDOID)) | ast::RowSource::Query => {
+                colnames = Some(row.colnames);
+                RECORDOID
+            }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a view, a catalog and a
+            // function with a named row type that type. The session has the columns of the row
+            // type of a table only (CatalogLookup::relation_attributes), and the engine reads a
+            // catalog as a table with other columns. A catalog with the pg_attribute rows of each
+            // relation replaces this refusal. Example: `SELECT to_json(n) FROM pg_namespace n`.
+            ast::RowSource::Function(_) | ast::RowSource::Virtual(_) | ast::RowSource::View => {
+                return Err(Report::unsupported(
+                    "a reference to the row of a view or a catalog is not supported",
+                )
+                .into());
+            }
         };
-        // FIXME(pg-composite): PostgreSQL accepts the row of the table in a CHECK constraint, a
-        // policy or an index expression. The printer of stored expressions writes no whole-row Var
-        // (get_variable), and a stored row needs the dropped columns of the row type. Both
-        // replace this refusal. Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
-        if table.is_self_table() {
-            return Err(Report::unsupported(format!(
-                "a reference to the row of table \"{}\" in a stored expression is not supported",
-                stored.name
-            ))
-            .into());
-        }
-        // FIXME(pg-composite): the catalog of the typer has the relations of the main database
-        // only, so a table that the engine stores for itself has no row type. A pg_class row for
-        // each stored table replaces this refusal.
-        let Some(reltype) = self.catalog.reltype_of_stored_table(&stored) else {
-            return Err(Report::unsupported(format!(
-                "a reference to the row of \"{}\" is not supported",
-                stored.name
-            ))
-            .into());
-        };
-        // The engine sees a row that an outer join left out by its row id.
-        assert!(
-            row_id.is_some(),
-            "each table of a user has a row id: the frontend refuses a table without one"
-        );
         Ok(typed(Typed::WholeRow {
-            table,
-            row_id,
-            fields,
-            ty: TypeId(reltype),
+            table: row.table,
+            row_id: row.row_id,
+            fields: row.fields,
+            colnames,
+            ty: TypeId(ty),
         }))
     }
 
@@ -1249,6 +1245,23 @@ fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
         Ordering::Greater => "subquery has too few columns",
     };
     Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
+}
+
+/// Refuses the row of the table of a stored expression, such as a CHECK constraint.
+fn refuse_row_in_stored_expression(row: &ast::WholeRow) -> Result<()> {
+    // FIXME(pg-stored-text): PostgreSQL accepts the row in a CHECK constraint, a policy,
+    // an index expression and a generated column of `(t).a`. It stores the expression as a tree.
+    // The engine stores the text, where a later column with the name of the table hides the row,
+    // and a rename of the table does not change the name. A stored tree replaces this refusal.
+    // Example: `CREATE TABLE t (a int CHECK (t IS NOT NULL))`.
+    if row.table.is_self_table() {
+        return Err(Report::unsupported(format!(
+            "a reference to the row of table \"{}\" in a stored expression is not supported",
+            row.refname
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Port of `transformSQLValueFunction`.

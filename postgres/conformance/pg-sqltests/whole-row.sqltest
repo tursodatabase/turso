@@ -4,9 +4,9 @@
 # operand is the same value. The row of a table that an outer join left out
 # is NULL.
 #
-# tursopg has the row of a table of a user only. The tests with
-# `@compat-gap` record the parts that it refuses: the row of another FROM
-# item, a field of a row, a comparison of rows, a row in a stored
+# row-of-a-query.sqltest has the row of a subquery and of a function. The
+# tests with `@compat-gap` record the parts that tursopg refuses: the row of
+# a catalog, a field of a row, a comparison of rows, a row in a stored
 # expression and a column of a row type. tursopg does not check the
 # ungrouped columns of a query that groups its rows (`syntax:group-by`).
 
@@ -439,7 +439,6 @@ expect error {
 }
 
 @setup t_and_u
-@compat-gap "syntax:whole-row"
 test row-of-a-subquery-a-cte-and-values {
     SELECT row_to_json(s) FROM (SELECT a, b FROM t WHERE a = 1) s;
     WITH s AS (SELECT a, b FROM t WHERE a = 1) SELECT row_to_json(s) FROM s;
@@ -449,10 +448,6 @@ expect {
     {"a":1,"b":"x"}
     {"a":1,"b":"x"}
     {"column1":1,"column2":"a"}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a reference to the row of a FROM item that is not a table of a user is not supported
 }
 
 @setup t_and_u
@@ -538,7 +533,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a reference to the row of a FROM item that is not a table of a user is not supported
+    a reference to the row of a view or a catalog is not supported
 }
 
 @setup t_and_u

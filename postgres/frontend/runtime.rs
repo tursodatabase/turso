@@ -164,6 +164,10 @@ impl CatalogLookup for ConnectionSession<'_> {
                     .collect())
             })
     }
+
+    fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
+        self.state.record_type_attributes(typmod)
+    }
 }
 
 /// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
@@ -839,14 +843,13 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
-        // FIXME(pg-composite): ExecInitExprRec gives a row of the type `record` a type modifier
-        // of the registry of the backend (BlessTupleDesc), by which a function finds the types of
-        // its fields. A registry of the anonymous row types of a session replaces this refusal.
-        // Example: `SELECT ROW(1, 'a')`.
-        NodeOp::Row { ty } if ty.0 == RECORDOID => {
+        // FIXME(pg-composite): transformRowExpr names the fields of `ROW(1, 'a')` f1 and f2 and
+        // keeps the names in the node. A typed node of a ROW constructor with the names of its
+        // fields replaces this refusal.
+        NodeOp::Row { ty, colnames: None } if ty.0 == RECORDOID => {
             Err(unsupported("a ROW constructor is not supported"))
         }
-        NodeOp::Row { ty } => Ok(Arc::new(RowConstructor { ty: ty.0 })),
+        NodeOp::Row { ty, colnames } => Ok(Arc::new(RowConstructor { ty: ty.0, colnames })),
         NodeOp::RowNullTest { is_null } => Ok(Arc::new(RowNullTest { is_null })),
         NodeOp::SqlValue { function, ty } => {
             use ast::SqlValueFunction::*;
@@ -1185,18 +1188,37 @@ impl DialectScalarFunc for SqlDateTime {
     }
 }
 
-/// The implementation of a row of the composite type `ty`: ExecEvalRow of execExprInterp.c.
+/// The implementation of a row of the composite type `ty`: ExecEvalRow and ExecEvalWholeRowVar
+/// of execExprInterp.c.
 #[derive(Debug)]
 struct RowConstructor {
-    /// The type of the row (RowExpr.row_typeid), which is not `record`.
+    /// The type of the row.
     ty: Oid,
+    /// The names of the fields of a `record`. None for a type that a catalog has.
+    colnames: Option<Vec<String>>,
 }
 
 impl DialectScalarFunc for RowConstructor {
-    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+    fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let typmod = match &self.colnames {
+            None => -1,
+            // BlessTupleDesc. The session gives equal columns the same type modifier.
+            Some(colnames) => {
+                let columns = colnames.iter().zip(&context.site.arguments);
+                let tupdesc: Vec<Attribute> = columns
+                    .map(|(name, column)| Attribute {
+                        attname: name.clone(),
+                        atttypid: column.ty.id.0,
+                        attisdropped: false,
+                    })
+                    .collect();
+                crate::session::session_state(context.connection)?
+                    .assign_record_type_typmod(tupdesc)
+            }
+        };
         Ok(heap_form_tuple(
             self.ty,
-            -1,
+            typmod,
             args.iter().map(Register::get_value),
         ))
     }

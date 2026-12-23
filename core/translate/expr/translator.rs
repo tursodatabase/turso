@@ -2161,6 +2161,10 @@ fn translate_rowid_expr(
         });
         return Ok(target_register);
     }
+    if let Table::FromClauseSubquery(_) = table {
+        emit_subquery_row_read(program, *table_ref_id, target_register);
+        return Ok(target_register);
+    }
     let Table::BTree(btree) = table else {
         crate::bail_error!(UndefinedColumn, "no such column: rowid");
     };
@@ -2219,6 +2223,36 @@ fn translate_rowid_expr(
         });
     }
     Ok(target_register)
+}
+
+/// Writes to `target_register` a value that is NULL exactly when an outer join left out the row
+/// of the FROM subquery `table`, as the rowid of a table is.
+fn emit_subquery_row_read(
+    program: &mut ProgramBuilder,
+    table: ast::TableInternalId,
+    target_register: usize,
+) {
+    if let Some(row_register) = program.subquery_row_register(table) {
+        program.emit_insn(Insn::Copy {
+            src_reg: row_register,
+            dst_reg: target_register,
+            extra_amount: 0,
+        });
+        return;
+    }
+    // The rows of the subquery are in an index only, and expressions read its cursor.
+    let cursor_id = program.resolve_any_index_cursor_id_for_table(table);
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Integer {
+        value: 1,
+        dest: target_register,
+    });
+    program.emit_insn(Insn::IfNullRow {
+        cursor_id,
+        target_pc: done,
+        dest: target_register,
+    });
+    program.preassign_label_to_next_insn(done);
 }
 
 #[inline(never)]

@@ -132,6 +132,11 @@ impl TyperHandle {
             .map_or(0, |typing| typing.volatile_calls.get())
     }
 
+    /// The columns of the row of `table`, when the statement names the row: `t` in `SELECT to_json(t) FROM t`.
+    pub(super) fn whole_row_columns(&self, table: TableInternalId) -> Option<Vec<usize>> {
+        self.0.as_ref()?.whole_rows.borrow().get(&table).cloned()
+    }
+
     /// Calls [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,
@@ -485,6 +490,8 @@ pub(crate) struct StatementTypingState {
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
     /// See [TyperHandle::volatile_calls].
     volatile_calls: Cell<usize>,
+    /// The columns of each table whose row the statement names.
+    whole_rows: RefCell<HashMap<TableInternalId, Vec<usize>>>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,
 }
@@ -504,6 +511,7 @@ impl StatementTypingState {
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
             volatile_calls: Cell::default(),
+            whole_rows: RefCell::default(),
             clock,
         }
     }
@@ -535,6 +543,11 @@ impl StatementTypingState {
     /// Records that the statement calls a volatile function.
     pub(super) fn count_volatile_call(&self) {
         self.volatile_calls.set(self.volatile_calls.get() + 1);
+    }
+
+    /// Records that the statement names the row of `table`, which has the columns `columns`.
+    pub(super) fn add_whole_row(&self, table: TableInternalId, columns: Vec<usize>) {
+        self.whole_rows.borrow_mut().insert(table, columns);
     }
 
     /// Keeps the call site and function of the aggregate call `call`, for the planner.
@@ -789,18 +802,24 @@ impl StatementTypingState {
         }
     }
 
-    /// Calls [StatementTyper::function_columns] for a call in FROM.
+    /// Calls [StatementTyper::function_columns].
     pub(super) fn function_columns(
         &self,
         call: &Expr,
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.typer
-            .borrow()
-            .function_columns(call, name, alias, columns, &self.bound_names(tables))
+        self.typer.borrow().function_columns(
+            call,
+            name,
+            alias,
+            columns,
+            clause,
+            &self.bound_names(tables),
+        )
     }
 
     /// Calls [Self::value_type] for a schema expression of `self_table`, whose own columns are bound

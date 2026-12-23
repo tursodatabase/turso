@@ -3769,6 +3769,24 @@ pub(super) fn whole_row_name(expr: &ast::Expr, tables: &TableReferences) -> Opti
         .map(|name| name.to_string())
 }
 
+/// The name of a result column that was written as `name`, when `name` is a function in FROM
+/// whose row is the value of its one column: `g` in `SELECT g FROM generate_series(1, 2) g(n)`.
+/// `expr` is the bound expression, the column.
+pub(super) fn function_value_name(
+    expr: &ast::Expr,
+    name: &str,
+    tables: &TableReferences,
+) -> Option<String> {
+    let ast::Expr::Column { table, column, .. } = expr else {
+        return None;
+    };
+    let (_, scan) = tables.find_table_by_internal_id(*table)?;
+    let is_function = matches!(scan, Table::Virtual(table) if matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)));
+    let is_column =
+        crate::schema::ident::same(scan.ident_rules(), &scan.columns()[*column].name, name);
+    (is_function && !is_column).then(|| name.to_string())
+}
+
 /// The name that the dialect gives a result column without a name after a
 /// scalar subquery in `expr`, the bound expression of the column. `subqueries`
 /// holds the subqueries that binding `expr` added, with their plans.
@@ -3907,6 +3925,7 @@ impl JoinedTable {
             columns,
             renamed_columns,
             parenthesized_join_columns: None,
+            is_view: false,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
@@ -3970,6 +3989,7 @@ impl JoinedTable {
                 columns,
                 renamed_columns,
                 parenthesized_join_columns: None,
+                is_view: names == OutputColumnNames::Resolved,
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,

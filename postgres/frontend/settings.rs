@@ -8,6 +8,7 @@ use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
 use crate::functions::bool::parse_bool;
+use crate::functions::session::Attribute;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -34,6 +35,15 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    record_types: Mutex<RecordTypes>,
+}
+
+/// The anonymous row types of a session: the record cache of `typcache.c`. The type modifier of
+/// a value of the type `record` is the position of its row type in `by_typmod`.
+#[derive(Default)]
+struct RecordTypes {
+    by_typmod: Vec<Arc<[Attribute]>>,
+    typmods: HashMap<Arc<[Attribute]>, i32>,
 }
 
 impl PgSessionState {
@@ -58,6 +68,26 @@ impl PgSessionState {
             Some((kept, definition)) if kept == sql => Some(definition),
             _ => None,
         }
+    }
+
+    /// `assign_record_type_typmod` of `typcache.c`: the type modifier of the anonymous row type
+    /// with the columns `tupdesc`. Equal columns have the same type modifier.
+    pub(crate) fn assign_record_type_typmod(&self, tupdesc: Vec<Attribute>) -> i32 {
+        let mut types = self.record_types.lock().unwrap();
+        if let Some(typmod) = types.typmods.get(tupdesc.as_slice()) {
+            return *typmod;
+        }
+        let tupdesc: Arc<[Attribute]> = tupdesc.into();
+        let typmod = i32::try_from(types.by_typmod.len()).expect("a session has few row types");
+        types.by_typmod.push(tupdesc.clone());
+        types.typmods.insert(tupdesc, typmod);
+        typmod
+    }
+
+    /// The columns of the anonymous row type with the type modifier `typmod`, or None.
+    pub(crate) fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
+        let types = self.record_types.lock().unwrap();
+        types.by_typmod.get(usize::try_from(typmod).ok()?).cloned()
     }
 
     /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
@@ -738,7 +768,32 @@ fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_parameter, ConfigParameter, Parameter, FIXED_PARAMETERS};
+    use super::{find_parameter, ConfigParameter, Parameter, PgSessionState, FIXED_PARAMETERS};
+    use crate::functions::session::Attribute;
+
+    /// A statement that runs again adds no row type to the session.
+    #[test]
+    fn equal_anonymous_row_types_have_one_type_modifier() {
+        let state = PgSessionState::default();
+        let columns = |name: &str, atttypid| {
+            vec![Attribute {
+                attname: name.to_string(),
+                atttypid,
+                attisdropped: false,
+            }]
+        };
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 25)), 2);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(
+            state.record_type_attributes(2).as_deref(),
+            Some(columns("a", 25).as_slice())
+        );
+        assert_eq!(state.record_type_attributes(3), None);
+        assert_eq!(state.record_type_attributes(-1), None);
+    }
 
     #[test]
     fn config_parameter_parses_sql_names() {

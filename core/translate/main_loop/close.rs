@@ -780,6 +780,12 @@ fn emit_null_row_for_source(
                     });
                 }
             }
+            if let Some(row_register) = program.subquery_row_register(table.internal_id) {
+                program.emit_insn(Insn::Null {
+                    dest: row_register,
+                    dest_end: None,
+                });
+            }
         }
         Table::BTree(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => {}
     }

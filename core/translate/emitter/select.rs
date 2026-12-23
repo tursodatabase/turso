@@ -536,7 +536,8 @@ pub(in crate::translate) fn emit_materialized_build_inputs(
                 || build_read_is_in_seek
                 || build_table.selected_index_stores_used_columns()
             {
-                let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
+                let payload_columns =
+                    collect_materialized_payload_columns(plan, &included_tables, resolver)?;
                 // The table stores the hash table's keys.
                 let context = ExprContext::new(Some(&plan.table_references), resolver);
                 let key_exprs: Vec<Expr> = hash_join_op
@@ -892,6 +893,7 @@ fn materialization_prefix(
 fn collect_materialized_payload_columns(
     plan: &SelectPlan,
     included_tables: &TableMask,
+    resolver: &Resolver,
 ) -> Result<Vec<MaterializedColumnRef>> {
     let mut payload_columns: Vec<MaterializedColumnRef> = Vec::new();
     let mut seen: HashSet<MaterializedColumnRef> = HashSet::default();
@@ -914,8 +916,12 @@ fn collect_materialized_payload_columns(
         let has_rowid = match &table.table {
             crate::schema::Table::BTree(btree) => btree.has_rowid,
             crate::schema::Table::Virtual(_) => true,
-            crate::schema::Table::FromClauseSubquery(_)
-            | crate::schema::Table::RecursiveCteInput(_) => false,
+            // The row of a subquery as one value reads the mark that stands in for its rowid.
+            crate::schema::Table::FromClauseSubquery(_) => resolver
+                .typing
+                .whole_row_columns(table.internal_id)
+                .is_some(),
+            crate::schema::Table::RecursiveCteInput(_) => false,
         };
         if has_rowid {
             let rowid_ref = MaterializedColumnRef::RowId {

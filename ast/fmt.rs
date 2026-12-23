@@ -2759,7 +2759,7 @@ impl WriteSql for crate::Unresolved {
                 comma(elements, s, context)?;
                 s.punct("]")
             }
-            Unresolved::WholeRow { table, .. } => s.text(&format!("{table}.*")),
+            Unresolved::WholeRow(row) => s.text(&format!("{}.*", row.table)),
             Unresolved::BitString(text) => {
                 let (prefix, digits) = text.split_at(text.len().min(1));
                 s.text(&format!("{}'{digits}'", prefix.to_uppercase()))

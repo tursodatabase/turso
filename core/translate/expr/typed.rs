@@ -489,7 +489,10 @@ pub(super) fn translate_typed_node(
         ast::Typed::Row { args, ty, .. } => translate_node_call(
             program,
             referenced_tables,
-            NodeOp::Row { ty: *ty },
+            NodeOp::Row {
+                ty: *ty,
+                colnames: None,
+            },
             args.iter(),
             typed.value_type(boolean),
             target_register,
@@ -499,21 +502,19 @@ pub(super) fn translate_typed_node(
             table,
             row_id,
             fields,
+            colnames,
             ty,
         } => {
             let tables = referenced_tables.expect("a whole row reads a table of the query");
             let done = program.allocate_label();
             if tables.outer_join_may_null_extend(*table) {
                 // The row id is NULL exactly when an outer join left the row out.
-                // FIXME(pg-composite): PostgreSQL gives a NULL row for any relation that an outer
-                // join left out, also a subquery in FROM, which has no row id. A mark of such a
-                // row that a sorter row keeps too replaces this refusal.
-                let Some(row_id) = row_id else {
-                    return Err(LimboError::NotSupported(
-                        "the row of a table without a row id that an outer join can leave out"
-                            .to_string(),
-                    ));
-                };
+                // Only the row of a recursive query inside itself has none, and PostgreSQL
+                // refuses that query on the side of an outer join that can be left out
+                // (checkWellFormedRecursion).
+                let row_id = row_id
+                    .as_ref()
+                    .expect("a row that an outer join can leave out has a row id");
                 translate_expr(
                     program,
                     referenced_tables,
@@ -529,7 +530,10 @@ pub(super) fn translate_typed_node(
             translate_node_call(
                 program,
                 referenced_tables,
-                NodeOp::Row { ty: *ty },
+                NodeOp::Row {
+                    ty: *ty,
+                    colnames: colnames.clone(),
+                },
                 fields.iter(),
                 typed.value_type(boolean),
                 target_register,

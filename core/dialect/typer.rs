@@ -309,13 +309,16 @@ pub trait StatementTyper {
 
     /// The table name and the columns of a function call in FROM.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
-    /// `call` is the typed call, after [Self::finish_expr].
+    /// - `call`: the typed call, after [Self::finish_expr].
+    /// - `clause`: [ExprClauseKind::FromFunction] for a call in FROM, or
+    ///   [ExprClauseKind::Result] for a call that returns a set in a select list.
     fn function_columns(
         &self,
         call: &ast::Expr,
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
 

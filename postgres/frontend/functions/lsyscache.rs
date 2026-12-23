@@ -26,7 +26,7 @@
 //! refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::typing::{Builtins, Catalog, TypeRow};
 use turso_core::{LimboError, Result, Value};
@@ -585,14 +585,15 @@ fn composite_properties(
 pub(crate) fn lookup_rowtype_tupdesc(
     session: &dyn CatalogLookup,
     type_id: Oid,
-    _typmod: i32,
-) -> Result<Vec<Attribute>> {
+    typmod: i32,
+) -> Result<Arc<[Attribute]>> {
     if type_id == RECORDOID {
-        // FIXME(pg-composite): PostgreSQL finds the row type of a `record` by the type modifier
-        // of the value, in the registry of the backend (assign_record_type_typmod). No value
-        // here has a registered type modifier. A registry of the anonymous row types of a
-        // session replaces this refusal. Example: `SELECT ROW(1, 'a')::text`.
-        return Err(Report::unsupported("a value of the type record is not supported").into());
+        return session.record_type_attributes(typmod).ok_or_else(|| {
+            ereport(
+                ERRCODE_WRONG_OBJECT_TYPE,
+                "record type has not been registered",
+            )
+        });
     }
     // lookup_type_cache with TYPECACHE_TUPDESC, then the check of
     // lookup_rowtype_tupdesc_internal.
@@ -606,7 +607,7 @@ pub(crate) fn lookup_rowtype_tupdesc(
             ),
         ));
     }
-    relation_attributes(session, row.typrelid)
+    Ok(relation_attributes(session, row.typrelid)?.into())
 }
 
 /// The columns of the relation `relid` in the order of `attnum`, as the tuple descriptor of

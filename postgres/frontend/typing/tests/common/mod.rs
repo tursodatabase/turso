@@ -1529,8 +1529,14 @@ impl T {
                 }));
             }
             typer.finish_expr(&mut call, ExprClauseKind::FromFunction, &CX)?;
-            let (table, columns) =
-                typer.function_columns(&call, &name, alias, columns.as_ref(), &CX)?;
+            let (table, columns) = typer.function_columns(
+                &call,
+                &name,
+                alias,
+                columns.as_ref(),
+                ExprClauseKind::FromFunction,
+                &CX,
+            )?;
             let columns: Vec<String> = columns
                 .into_iter()
                 .map(|(name, ty)| format!("{name} {}", render_value_type(ty)))
