@@ -1273,7 +1273,7 @@ fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
 
 /// Splits the outermost COLLATE from an index key.
 /// Example: `col1 COLLATE NOCASE` gives `NOCASE` and `col1`.
-fn extract_collation(expr: &Expr) -> crate::Result<(Option<&ast::Name>, &Expr)> {
+pub(super) fn extract_collation(expr: &Expr) -> crate::Result<(Option<&ast::Name>, &Expr)> {
     let mut current = expr;
     let mut collation = None;
     loop {

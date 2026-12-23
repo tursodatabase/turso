@@ -64,7 +64,6 @@ expect {
     1|1
 }
 
-@compat-gap "syntax:on-conflict"
 test target-with-the-collation-of-the-index {
     CREATE TABLE s (k text, v int);
     CREATE UNIQUE INDEX s_k ON s (k);
@@ -75,9 +74,119 @@ test target-with-the-collation-of-the-index {
 expect {
     x|1
 }
-@sqlstate 0A000
+
+test target-with-another-collation-than-the-index-errors {
+    CREATE TABLE s (k text UNIQUE);
+    INSERT INTO s VALUES ('x') ON CONFLICT (k COLLATE "C") DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+test target-with-the-collation-of-the-column {
+    CREATE TABLE s (k text COLLATE "C" PRIMARY KEY, v int);
+    INSERT INTO s VALUES ('x', 1);
+    INSERT INTO s VALUES ('x', 2) ON CONFLICT (k COLLATE pg_catalog."C") DO UPDATE SET v = excluded.v;
+    SELECT k, v FROM s;
+}
+expect {
+    x|2
+}
+
+test target-with-the-default-collation-of-a-column-with-another-one-errors {
+    CREATE TABLE s (k text COLLATE "C" UNIQUE);
+    INSERT INTO s VALUES ('x') ON CONFLICT (k COLLATE "default") DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+# The COLLATE of the key counts, not the one of the column. A target with no
+# COLLATE matches a key of any collation.
+setup index_in_c {
+    CREATE TABLE s (k text, v int);
+    CREATE UNIQUE INDEX s_k ON s (k COLLATE "C");
+    INSERT INTO s VALUES ('x', 1);
+}
+
+@setup index_in_c
+test target-with-the-collation-of-the-index-key {
+    INSERT INTO s VALUES ('x', 2) ON CONFLICT (k COLLATE "C") DO UPDATE SET v = excluded.v;
+    SELECT k, v FROM s;
+    INSERT INTO s VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET v = excluded.v;
+    SELECT k, v FROM s;
+}
+expect {
+    x|2
+    x|3
+}
+
+@setup index_in_c
+test target-with-the-collation-of-the-column-but-not-of-the-index-key-errors {
+    INSERT INTO s VALUES ('x', 2) ON CONFLICT (k COLLATE "default") DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+test target-with-a-collation-on-one-of-two-columns {
+    CREATE TABLE s (a int, k text, UNIQUE (a, k));
+    INSERT INTO s VALUES (1, 'x');
+    INSERT INTO s VALUES (1, 'x'), (2, 'x') ON CONFLICT (k COLLATE "default", a) DO NOTHING;
+    SELECT a, k FROM s ORDER BY a;
+}
+expect {
+    1|x
+    2|x
+}
+
+@setup table
+test target-with-a-collation-on-an-int-column-errors {
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a COLLATE "C") DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+test target-with-a-collation-that-does-not-exist-errors {
+    CREATE TABLE s (k text UNIQUE);
+    INSERT INTO s VALUES ('x') ON CONFLICT (k COLLATE nosuch) DO NOTHING;
+}
+@sqlstate 42704
+expect error {
+    collation "nosuch" for encoding "UTF8" does not exist
+}
+
+# PostgreSQL ignores a repeated target. tursopg refuses it.
+@setup table
+@compat-gap "syntax:on-conflict"
+test target-that-repeats-a-column {
+    INSERT INTO t VALUES (1, 2, 2) ON CONFLICT (a, a) DO NOTHING;
+    SELECT a, b FROM t;
+    CREATE TABLE p (id int PRIMARY KEY);
+    INSERT INTO p VALUES (1), (1) ON CONFLICT (id, id) DO NOTHING;
+    SELECT id FROM p;
+}
+expect {
+    1|1
+    1
+}
+@sqlstate 42P10
 expect @tursopg error {
-    a COLLATE in an ON CONFLICT target is not supported
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+test target-that-repeats-one-of-two-columns-errors {
+    CREATE TABLE p (a int, b int, UNIQUE (a, b));
+    INSERT INTO p VALUES (1, 1) ON CONFLICT (a, a) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
 }
 
 # tursopg cannot make a partial index now: it reads the stored WHERE with

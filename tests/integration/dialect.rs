@@ -3014,6 +3014,10 @@ mod typing {
             Ok(ty)
         }
 
+        fn collation_named(&self, _collation: &ast::Name) -> Result<CollationId> {
+            Ok(CollationId::NONE)
+        }
+
         fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
             let (family, equal, less, compare) = match ty.ty.id {
                 INT => (INT_FAMILY, INT_EQ.0, INT_LT.0, INT_CMP),

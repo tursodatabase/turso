@@ -2020,11 +2020,7 @@ impl PostgreSQLTranslator {
                     "CREATE INDEX: index element has no name or expression",
                 ));
             };
-            // `s COLLATE "C"` is the key `s` in the order of "C".
-            let expr = match elem.collation.as_slice() {
-                [] => Box::new(expr),
-                names => Box::new(ast::Expr::Collate(Box::new(expr), collation_name(names)?)),
-            };
+            let expr = with_key_collation(expr, &elem.collation)?;
 
             let order = match pg_query::protobuf::SortByDir::try_from(elem.ordering) {
                 Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
@@ -4896,15 +4892,9 @@ impl PostgreSQLTranslator {
                                     "an expression in an ON CONFLICT target",
                                 ));
                             }
-                            // FIXME(pg-catalog): PostgreSQL matches the index key's collation.
-                            // The index key collations in the catalog replace this refusal.
-                            if !idx_elem.collation.is_empty() {
-                                return Err(ParseError::not_supported(
-                                    "a COLLATE in an ON CONFLICT target",
-                                ));
-                            }
+                            let expr = ast::Expr::Id(exact_name(&idx_elem.name));
                             Ok(ast::SortedColumn {
-                                expr: Box::new(ast::Expr::Id(exact_name(&idx_elem.name))),
+                                expr: with_key_collation(expr, &idx_elem.collation)?,
                                 order: None,
                                 nulls: None,
                             })
@@ -9507,6 +9497,18 @@ fn operator_name(names: &[pg_query::protobuf::Node]) -> Result<ast::OperatorName
     }
 }
 
+/// The index key `key` with the COLLATE of its `IndexElem`, whose name is `collation`.
+/// Example: `s COLLATE "C"` is the key `s` in the order of "C".
+fn with_key_collation(
+    key: ast::Expr,
+    collation: &[pg_query::protobuf::Node],
+) -> Result<Box<ast::Expr>, ParseError> {
+    Ok(Box::new(match collation {
+        [] => key,
+        names => ast::Expr::Collate(Box::new(key), collation_name(names)?),
+    }))
+}
+
 /// The name of a collation as the statement writes it, without a schema.
 fn collation_name(names: &[pg_query::protobuf::Node]) -> Result<ast::Name, ParseError> {
     let names = extract_key_columns(names)?;
@@ -12935,9 +12937,8 @@ mod tests {
             "an operator class in an ON CONFLICT target",
         );
         assert_translates("INSERT INTO t VALUES ('a') ON CONFLICT (a) WHERE a > 'a' DO NOTHING");
-        assert_not_supported(
+        assert_translates(
             "INSERT INTO t VALUES ('a') ON CONFLICT (a COLLATE \"en_US\") DO NOTHING",
-            "a COLLATE in an ON CONFLICT target",
         );
     }
 
