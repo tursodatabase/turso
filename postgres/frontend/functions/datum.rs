@@ -48,6 +48,13 @@ pub(crate) fn bool(value: bool) -> Value {
     Value::from_i64(i64::from(value))
 }
 
+/// What an inverse transition function returns when it took the value out of an `internal` state.
+/// C returns the pointer to the state. Here it is only a value that is not NULL, because NULL
+/// means that the function cannot take the value out.
+pub(super) fn state_pointer() -> Value {
+    bool(true)
+}
+
 /// `PG_RETURN_INT16`.
 pub(crate) fn int16(value: i16) -> Value {
     Value::from_i64(i64::from(value))

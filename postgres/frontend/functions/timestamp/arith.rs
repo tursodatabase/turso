@@ -377,7 +377,7 @@ pub(super) fn interval_avg_accum_inv(call: &Call<'_>) -> Result<Value> {
     if !call.is_null(1) {
         do_interval_discard(&mut state, &get_interval(call.datum(1)))?;
     }
-    Ok(Value::Null)
+    Ok(datum::state_pointer())
 }
 
 /// `interval_avg`: the final function of `avg(interval)`.
