@@ -13685,6 +13685,7 @@ pub(super) fn op_drop_table(
             schema.remove_triggers_for_table(*namespace, table_name);
             schema.remove_table(*namespace, table_name);
         })?;
+        conn.forget_cdc_changes_of_dropped_table();
         // SQLite also removes temp triggers that target the dropped table.
         // Only needed when dropping from a non-temp database. We must
         // scope the removal to triggers whose `target_database_id`

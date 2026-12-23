@@ -35,7 +35,7 @@ use crate::{
     translate,
     translate::collate::TextCollation,
     util::IOExt,
-    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
+    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback, CaptureDataChangesExt,
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
     EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
@@ -2963,6 +2963,34 @@ impl Connection {
     pub(crate) fn set_cdc_transaction_id(&self, id: i64) {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
+
+    /// Forgets the captured changes of the transaction when it dropped the CDC
+    /// table that has them. An open savepoint that started after a captured
+    /// change can bring the table back, and then its changes still need a
+    /// COMMIT record.
+    pub(crate) fn forget_cdc_changes_of_dropped_table(&self) {
+        if self.get_cdc_transaction_id() == -1 {
+            return;
+        }
+        let has_cdc_table = self
+            .get_capture_data_changes_info()
+            .table()
+            .is_some_and(|cdc_table| {
+                self.schema
+                    .read()
+                    .get_table(NamespaceId::ROOT, cdc_table)
+                    .is_some()
+            });
+        let can_come_back = self.with_named_savepoints(|savepoints| {
+            savepoints
+                .iter()
+                .any(|savepoint| savepoint.rollback_values.cdc_transaction_id != -1)
+        });
+        if !has_cdc_table && !can_come_back {
+            self.set_cdc_transaction_id(-1);
+        }
+    }
+
     pub fn get_page_size(&self) -> PageSize {
         self.pager.load().get_page_size_unchecked()
     }
@@ -5418,6 +5446,9 @@ impl Connection {
             .rposition(|savepoint| savepoint.name == name)
             .expect("a savepoint of the storage is a savepoint of the connection");
         savepoints.truncate(target_idx);
+        drop(savepoints);
+        // A released savepoint can no longer bring back a dropped CDC table.
+        self.forget_cdc_changes_of_dropped_table();
     }
 
     pub(crate) fn rollback_named_savepoint_frame(&self, name: &str) -> Option<RollbackFrameInfo> {

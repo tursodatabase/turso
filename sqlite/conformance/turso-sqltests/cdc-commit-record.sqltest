@@ -132,3 +132,88 @@ expect {
     1
     0
 }
+
+# DROP TABLE removes the captured changes, so CDC can be turned off.
+@setup cdc
+test cdc-off-after-drop-of-cdc-table {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    DROP TABLE turso_cdc;
+    PRAGMA capture_data_changes_conn('off');
+    INSERT INTO t VALUES (2, 2);
+    COMMIT;
+    SELECT x FROM t;
+}
+expect {
+    1
+    2
+}
+
+# DROP TABLE of the CDC table also captures its own change.
+@setup cdc
+test cdc-off-after-drop-of-cdc-table-as-only-change {
+    SAVEPOINT s1;
+    DROP TABLE turso_cdc;
+    PRAGMA capture_data_changes_conn('off');
+    INSERT INTO t VALUES (2, 2);
+    RELEASE s1;
+    SELECT x FROM t;
+}
+expect {
+    2
+}
+
+# After RELEASE, no ROLLBACK TO can bring back the table that the savepoint
+# dropped.
+@setup cdc
+test cdc-off-after-release-of-savepoint-that-dropped-cdc-table {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    SAVEPOINT s1;
+    DROP TABLE turso_cdc;
+    RELEASE s1;
+    PRAGMA capture_data_changes_conn('off');
+    INSERT INTO t VALUES (2, 2);
+    COMMIT;
+    SELECT x FROM t;
+}
+expect {
+    1
+    2
+}
+
+# The changes in the new table get the id of their own first change.
+@setup cdc
+test cdc-table-change-after-release-of-savepoint-that-dropped-cdc-table {
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t VALUES (2, 2);
+    DELETE FROM turso_cdc WHERE change_id = 1;
+    SAVEPOINT s2;
+    SAVEPOINT s3;
+    DROP TABLE turso_cdc;
+    RELEASE s2;
+    PRAGMA capture_data_changes_conn('full,other_cdc');
+    INSERT INTO t VALUES (3, 3);
+    RELEASE s1;
+    SELECT change_id, change_txn_id, change_type FROM other_cdc ORDER BY change_id;
+}
+expect {
+    1|1|1
+    2|1|2
+}
+
+@setup cdc
+test cdc-commit-after-rollback-of-dropped-cdc-table {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    SAVEPOINT s1;
+    DROP TABLE turso_cdc;
+    ROLLBACK TO s1;
+    COMMIT;
+    SELECT change_id, change_txn_id, change_type FROM turso_cdc ORDER BY change_id;
+}
+expect {
+    1|1|1
+    2|1|2
+}
