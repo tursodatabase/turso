@@ -4,6 +4,7 @@
 //! [CatalogSession] does them on one schema version ([PgCatalog]) and one search_path:
 //! the session's, or the statement's for a constant like `'t'::regclass`.
 
+use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use crate::functions::error::{
@@ -190,8 +191,8 @@ impl CatalogLookup for CatalogSession {
         crate::user_types::enum_type_of_label(self.typer(), self.catalog.user_types(), label)
     }
 
-    fn enum_sort_order(&self, label: Oid) -> Option<f32> {
-        self.catalog.user_types().enum_labels().sort_order(label)
+    fn compare_enum_labels(&self, a: Oid, b: Oid) -> Option<Ordering> {
+        self.catalog.user_types().enum_labels().compare(a, b)
     }
 
     fn enum_row_is_uncommitted(&self, oid: Oid) -> bool {

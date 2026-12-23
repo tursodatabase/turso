@@ -1,5 +1,5 @@
-//! The sort order of enum labels, which all connections of an open database share, and the enum
-//! rows that a running transaction added.
+//! The order of enum labels, which all connections of an open database share, and the enum rows
+//! that a running transaction added.
 //!
 //! Example: an index has keys of the enum `('sad', 'ok')`, and then
 //! `ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'` runs. Each key in memory has the
@@ -9,6 +9,7 @@
 //! label. PostgreSQL does the same: `compare_values_of_enum` reads pg_enum again
 //! when its type cache does not have a label.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -21,18 +22,32 @@ use crate::typing::Oid;
 /// open. A schema is built again many times.
 #[derive(Debug, Default)]
 pub(crate) struct EnumLabels {
-    /// `enumsortorder` by label oid. It keeps the labels of dropped types, because an index can
-    /// still hold a deleted key.
-    sort_orders: RwLock<HashMap<Oid, f32>>,
+    /// The place of each label among the labels of its enum. It is not `enumsortorder`: ALTER
+    /// TYPE can give all labels a new `enumsortorder`, and a rollback takes them back.
+    /// It keeps the labels of dropped types, because an index can still hold a deleted key.
+    places: RwLock<HashMap<Oid, usize>>,
 }
 
 impl EnumLabels {
-    pub(crate) fn add_label(&self, label: Oid, sort_order: f32) {
-        self.sort_orders.write().insert(label, sort_order);
+    /// `labels` are all labels of one enum in a schema version, in their order.
+    ///
+    /// Two labels never change their order. So an old schema version has nothing new, and must
+    /// not remove the place of a newer label. When a label is new, no other label of the enum is
+    /// missing from `labels`, except a rolled-back one, which no key has.
+    pub(crate) fn set_order(&self, labels: &[Oid]) {
+        let mut places = self.places.write();
+        let known: Vec<_> = labels.iter().map(|label| places.get(label)).collect();
+        if known.iter().all(Option::is_some) && known.is_sorted_by(|a, b| a < b) {
+            return;
+        }
+        places.extend(labels.iter().copied().zip(0..));
     }
 
-    pub(crate) fn sort_order(&self, label: Oid) -> Option<f32> {
-        self.sort_orders.read().get(&label).copied()
+    /// The order of two labels of one enum. None when a label is not known. It reads both places
+    /// under one lock, because [Self::set_order] can change both.
+    pub(crate) fn compare(&self, a: Oid, b: Oid) -> Option<Ordering> {
+        let places = self.places.read();
+        Some(places.get(&a)?.cmp(places.get(&b)?))
     }
 }
 

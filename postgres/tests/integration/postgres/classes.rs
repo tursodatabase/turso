@@ -1929,6 +1929,44 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
     }
 }
 
+/// The second connection has a snapshot from before the label that gives all labels new sort
+/// orders. It compares keys of that snapshot while the numbers are uncommitted, after the commit
+/// and after a rollback.
+#[turso_macros::test(mvcc)]
+fn new_sort_orders_of_an_enum_keep_the_order_of_an_older_snapshot(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    let run = |conn: &turso_pg::PgConnection, sql: &str| conn.execute(sql).unwrap();
+    let by_mood = "SELECT m::text AS label FROM t WHERE m > 'a' ORDER BY m";
+
+    run(&first, "CREATE TYPE mood AS ENUM ('a', 'b')");
+    run(&first, "CREATE TABLE t (m mood PRIMARY KEY)");
+    for n in 1..=23 {
+        run(
+            &first,
+            &format!("ALTER TYPE mood ADD VALUE 'x{n}' AFTER 'a'"),
+        );
+    }
+    run(&first, "INSERT INTO t VALUES ('b'), ('x23'), ('a'), ('x1')");
+
+    for end in ["ROLLBACK", "COMMIT"] {
+        run(&second, "BEGIN");
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&first, "BEGIN");
+        run(&first, "ALTER TYPE mood ADD VALUE 'x24' AFTER 'a'");
+        assert_eq!(rows(&first, by_mood), "x23 ; x1 ; b");
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&first, end);
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&second, "COMMIT");
+    }
+    run(&second, "INSERT INTO t VALUES ('x24'), ('x12')");
+    for conn in [&first, &second] {
+        assert_eq!(rows(conn, by_mood), "x24 ; x23 ; x12 ; x1 ; b");
+    }
+}
+
 /// The statement was prepared, and its connection last ran a statement, before the label.
 #[turso_macros::test(mvcc)]
 fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) {

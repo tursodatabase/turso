@@ -229,6 +229,38 @@ fn recovery_reads_index_keys_older_than_a_label_put_between_their_labels() {
     );
 }
 
+/// The log has a transaction that gives all labels new sort orders, and one that adds a label
+/// after that.
+#[test]
+fn recovery_reads_index_keys_older_than_new_sort_orders() {
+    let labels: Vec<String> = (1..=26)
+        .map(|n| format!("ALTER TYPE mood ADD VALUE 'x{n}' AFTER 'a'"))
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let file = [
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+        "CREATE TABLE t (m mood PRIMARY KEY)",
+        "INSERT INTO t VALUES ('b')",
+    ];
+    let log = [
+        &["INSERT INTO t VALUES ('a')"],
+        &labels[..23],
+        &["INSERT INTO t VALUES ('x23'), ('x1')"],
+        &labels[23..],
+        &["INSERT INTO t VALUES ('x26'), ('x24')"],
+    ]
+    .concat();
+    check_reopen(
+        &file,
+        &log,
+        &[(
+            "SELECT m::text AS label FROM t ORDER BY m",
+            "a ; x26 ; x24 ; x23 ; x1 ; b",
+        )],
+        &[],
+    );
+}
+
 /// The labels are added after the reopen, to an index whose keys come from the file and the log.
 #[test]
 fn an_index_that_recovery_read_takes_a_label_put_between_the_labels_of_its_keys() {

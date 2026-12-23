@@ -16,9 +16,9 @@ use crate::functions::arrayfuncs::construct_array;
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
 use crate::functions::error::{
-    ereport, Report, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_BINARY_REPRESENTATION,
-    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
+    ereport, Report, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
 };
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::pqformat::pq_getmsgtext;
@@ -139,18 +139,14 @@ fn enum_cmp_internal(call: &Call<'_>, arg1: Oid, arg2: Oid) -> Result<Ordering> 
     compare_values_of_enum(call.session(), arg1, arg2)
 }
 
-/// `compare_values_of_enum` of `typcache.c`: the order of the sort orders
-/// of the two labels.
+/// `compare_values_of_enum` of `typcache.c`.
 fn compare_values_of_enum(session: &dyn Session, arg1: Oid, arg2: Oid) -> Result<Ordering> {
-    let sort_order = |arg: Oid| {
-        session
-            .enum_sort_order(arg)
-            .ok_or_else(|| invalid_internal_value(arg))
-    };
-    let (order1, order2) = (sort_order(arg1)?, sort_order(arg2)?);
-    Ok(order1
-        .partial_cmp(&order2)
-        .expect("the sort order of an enum label is a number"))
+    session.compare_enum_labels(arg1, arg2).ok_or_else(|| {
+        ereport(
+            ERRCODE_INTERNAL_ERROR,
+            format!("enum value {arg1} or {arg2} not found in cache"),
+        )
+    })
 }
 
 fn enum_lt(call: &Call<'_>) -> Result<Value> {

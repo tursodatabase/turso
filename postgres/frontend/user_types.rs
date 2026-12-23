@@ -168,6 +168,9 @@ impl TypeCatalog {
         for (type_oid, label) in labels.into_values() {
             catalog.add_label(type_oid, label)?;
         }
+        for type_oid in catalog.labels.keys() {
+            catalog.share_label_order(*type_oid);
+        }
         for (domain, constraint) in constraints.into_values() {
             catalog.add_domain_constraint(domain, constraint)?;
         }
@@ -326,11 +329,21 @@ impl TypeCatalog {
                 PgEnum::NAME
             )));
         }
-        self.enum_labels.add_label(label.oid, label.sort_order);
         self.label_types.insert(label.oid, type_oid);
         let position = labels.partition_point(|other| other.sort_order < label.sort_order);
         labels.insert(position, label);
         Ok(())
+    }
+
+    /// Gives the labels of an enum to the comparison functions of all connections. Call it when
+    /// this catalog has all labels of the enum.
+    fn share_label_order(&self, type_oid: Oid) {
+        let labels: Vec<Oid> = self
+            .labels(type_oid)
+            .iter()
+            .map(|label| label.oid)
+            .collect();
+        self.enum_labels.set_order(&labels);
     }
 
     fn rename_label(&mut self, type_oid: Oid, label_oid: Oid, new: &str) {
@@ -1839,13 +1852,36 @@ fn emit_add_enum_value(
         }
         return Err(label_exists(label));
     }
-    let sort_order = new_label_sort_order(labels, neighbor)?;
+    let mut labels = labels.to_vec();
+    let found = new_label_sort_order(&labels, neighbor)?;
+    let renumbers = found.is_none();
+    let sort_order = match found {
+        Some(sort_order) => sort_order,
+        None => {
+            renumber_labels(&mut labels);
+            new_label_sort_order(&labels, neighbor)?
+                .expect("a number is between two neighboring whole numbers")
+        }
+    };
     // The new oid is the largest, so it sorts right unless an even label sorts after
     // it. Then it gets an odd oid, and enum_cmp compares by sort order.
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
+    if renumbers {
+        // From the last label to the first, as PostgreSQL does. No label gets a smaller number
+        // than it had, so the number that a label gets is never one that another label still has.
+        for label in labels.iter().rev() {
+            let row = emit_seek(program, &enums, label.oid);
+            enums.update(program, &row, &[ENUMSORTORDER_COLUMN], |program| {
+                program.emit_insn(Insn::Real {
+                    value: f64::from(label.sort_order),
+                    dest: row.column(ENUMSORTORDER_COLUMN),
+                })
+            });
+        }
+    }
     let oid_reg = emit_allocate_oid_of_parity(program, ctx, misorders)?;
     let row = enums.alloc_row(program);
     copy(program, oid_reg, row.rowid);
@@ -1863,6 +1899,7 @@ fn emit_add_enum_value(
         program,
         EnumLabelAdded {
             type_oid: stored.oid,
+            renumbers,
             sort_order,
             label: label.to_string(),
         },
@@ -2002,13 +2039,16 @@ fn not_an_existing_label(label: &str) -> LimboError {
     )
 }
 
-/// A new label's `enumsortorder`: after the last label, or next to `neighbor`.
+/// A new label's `enumsortorder`: after the last label, or next to `neighbor`. None when float4
+/// has no number between the two labels at that place.
 fn new_label_sort_order(
     labels: &[EnumLabel],
     neighbor: Option<(&str, bool)>,
-) -> turso_core::Result<f32> {
+) -> turso_core::Result<Option<f32>> {
     let Some((neighbor, after)) = neighbor else {
-        return Ok(labels.last().map_or(1.0, |last| last.sort_order + 1.0));
+        return Ok(Some(
+            labels.last().map_or(1.0, |last| last.sort_order + 1.0),
+        ));
     };
     let position = labels
         .iter()
@@ -2021,19 +2061,17 @@ fn new_label_sort_order(
         position.checked_sub(1).map(|other| &labels[other])
     };
     let Some(other) = other else {
-        return Ok(if after { next_to + 1.0 } else { next_to - 1.0 });
+        return Ok(Some(if after { next_to + 1.0 } else { next_to - 1.0 }));
     };
     let midpoint = (next_to + other.sort_order) / 2.0;
-    if midpoint == next_to || midpoint == other.sort_order {
-        // FIXME(pg-user-types): PostgreSQL renumbers all labels (RenumberEnumType) and
-        // tries again.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported",
-            None,
-        ));
+    Ok((midpoint != next_to && midpoint != other.sort_order).then_some(midpoint))
+}
+
+/// `RenumberEnumType` of `pg_enum.c`: the sort orders 1, 2, 3 and so on, in the same order.
+fn renumber_labels(labels: &mut [EnumLabel]) {
+    for (position, label) in labels.iter_mut().enumerate() {
+        label.sort_order = sort_order(position);
     }
-    Ok(midpoint)
 }
 
 /// Fails when a stored expression has a string constant that contains `label`.
@@ -2334,6 +2372,7 @@ impl CatalogApply for EnumCreated {
                     },
                 )?;
             }
+            types.share_label_order(type_oid);
             Ok(())
         })
     }
@@ -2478,6 +2517,8 @@ impl CatalogApply for DomainCreated {
 #[derive(Debug)]
 struct EnumLabelAdded {
     type_oid: Oid,
+    /// The statement also wrote the sort orders of [renumber_labels].
+    renumbers: bool,
     sort_order: f32,
     label: String,
 }
@@ -2487,6 +2528,9 @@ impl CatalogApply for EnumLabelAdded {
         let oid = written_oids(values, 1, "ALTER TYPE")?[0];
         change_schema_state(schema, |state| {
             let types = Arc::make_mut(&mut state.types);
+            if self.renumbers {
+                renumber_labels(types.labels.entry(self.type_oid).or_default());
+            }
             types.add_label(
                 self.type_oid,
                 EnumLabel {
@@ -2495,6 +2539,7 @@ impl CatalogApply for EnumLabelAdded {
                     label: self.label.clone(),
                 },
             )?;
+            types.share_label_order(self.type_oid);
             types.new_enum_rows.add(oid);
             Ok(())
         })
