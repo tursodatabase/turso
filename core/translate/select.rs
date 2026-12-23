@@ -1135,7 +1135,7 @@ fn bind_select_clauses(
             sort_order: Vec::new(),
             nulls_order: Vec::new(),
             sort_elided: false,
-            columns_read_by_group_subqueries: Vec::new(),
+            exprs_saved_for_output: Vec::new(),
             synthesized: false,
         })
     });
@@ -1418,7 +1418,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -1511,7 +1511,7 @@ pub(super) fn plan_bound_select(
                 .iter()
                 .map(|column| &column.expr)
                 .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.computed_exprs()))
                 .chain(windows.iter().flat_map(|window| {
                     window
                         .partition_by
@@ -2072,7 +2072,7 @@ fn validate_expr_correct_column_counts(
         }
     }
     for aggregate in plan.aggregates.iter() {
-        for arg in aggregate.input_exprs() {
+        for arg in aggregate.computed_exprs() {
             let vec_size = expr_vector_size(arg)?;
             if vec_size != 1 {
                 crate::bail_parse_error!("row value misused");

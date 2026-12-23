@@ -7594,6 +7594,16 @@ fn typer_runs_ordered_set_aggregates() {
         "SELECT id, joined('/') WITHIN GROUP (ORDER BY b), list(b ORDER BY b DESC) FROM g GROUP BY id",
         &["1|'/:B/a'|'a,B'", "2|'/:d/C'|'C,d'"],
     );
+    // A direct argument can read a GROUP BY value, and no other column.
+    check(
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM g WHERE b IS NOT NULL GROUP BY b",
+        &["'d:d'", "'C:C'", "'B:B'", "'a:a'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM k",
+        "a direct argument of an ordered-set aggregate that reads a column outside GROUP BY",
+    );
 }
 
 #[test]
