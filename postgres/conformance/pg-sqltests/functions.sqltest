@@ -1571,7 +1571,6 @@ expect {
     2|-1
 }
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-pads-the-shorter-ones-with-null {
     SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['a', 'b']) AS t(a, b);
     SELECT * FROM unnest(ARRAY['a', 'b'], ARRAY[1, 2, 3]) AS t(a, b);
@@ -1589,10 +1588,7 @@ expect {
     |z|30
     ||40
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-keeps-null-elements {
     SELECT * FROM unnest(ARRAY[1, NULL, 3], ARRAY[NULL, 'x']) AS t(a, b);
 }
@@ -1601,10 +1597,7 @@ expect {
     |x
     3|
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-reads-arrays-of-more-dimensions-element-by-element {
     SELECT * FROM unnest(ARRAY[[1, 2], [3, 4]], ARRAY['a', 'b', 'c', 'd', 'e']) AS t(a, b);
     SELECT * FROM unnest(ARRAY[[[1], [2]], [[3], [4]]], ARRAY[[10, 20], [30, 40]], ARRAY[100]) AS t(a, b, c);
@@ -1623,10 +1616,7 @@ expect {
     1|10
     2|
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-null-and-empty-arrays-have-no-elements {
     SELECT * FROM unnest(ARRAY[1, 2], NULL::int[], '{}'::text[]) AS t(a, b, c);
     SELECT count(*) FROM unnest(NULL::int[], NULL::int[]) AS t(a, b);
@@ -1640,10 +1630,7 @@ expect {
     0
     1||
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-with-ordinality {
     SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['a', 'b']) WITH ORDINALITY AS t(a, b, n);
     SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a']) WITH ORDINALITY AS t(a, b);
@@ -1655,8 +1642,6 @@ expect {
     1|a|1
     2||2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test unnest-of-an-array-of-bytea-keeps-each-element {
     SELECT * FROM unnest(ARRAY['\x01'::bytea, '\x0203'::bytea]);
@@ -1676,7 +1661,6 @@ expect {
     4
 }
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-column-names {
     SELECT x, unnest FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(x);
     SELECT t.b, t.a FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(a, b) WHERE b IS NULL;
@@ -1691,10 +1675,7 @@ expect {
     1|3
     2|
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-of-table-columns {
     CREATE TABLE unnest_several (id int, a int[], b text[], c int[][]);
     INSERT INTO unnest_several VALUES
@@ -1725,8 +1706,6 @@ expect {
     3|0|0
     4|1|0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:create-view"
 test unnest-several-arrays-in-a-view {
@@ -1744,7 +1723,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-several-arrays-joined-to-each-other {
     SELECT * FROM unnest(ARRAY[1, 2], ARRAY[3, 4]) AS x(a, b) JOIN unnest(ARRAY[2, 1], ARRAY['two', 'one']) AS y(a, n) USING (a) ORDER BY a;
     SELECT a, b FROM unnest(ARRAY[3, 1, 2], ARRAY['c', 'a', 'b']) AS t(a, b) ORDER BY b DESC LIMIT 2;
@@ -1755,10 +1733,7 @@ expect {
     3|c
     2|b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-column-alias-list-longer-than-the-arrays-errors {
     SELECT * FROM unnest(ARRAY[1], ARRAY[2]) AS t(a, b, c);
 }
@@ -1766,8 +1741,6 @@ test unnest-column-alias-list-longer-than-the-arrays-errors {
 expect error {
     table "t" has 2 columns available but 3 columns specified
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test unnest-column-definition-list-errors {
     SELECT * FROM unnest(ARRAY[1,2]) AS t(x int);
@@ -1829,14 +1802,44 @@ expect error {
     function unnest\(\) does not exist
 }
 
-# PostgreSQL returns two columns named unnest.
-@skip-if postgres "tursopg cannot return two columns of a function with the same name"
-test unnest-several-arrays-without-distinct-column-names-is-not-supported {
-    SELECT * FROM unnest(ARRAY[1], ARRAY[2]);
+# Both columns are named unnest.
+test unnest-several-arrays-without-column-names {
+    SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a', 'b']);
+    SELECT u.* FROM unnest(ARRAY[1], ARRAY[2]) AS u;
+    SELECT count(*) FROM unnest(ARRAY[1], ARRAY[2]);
 }
-@sqlstate 0A000
+expect {
+    1|a
+    2|b
+    1|2
+    1
+}
+
+test insert-from-unnest-of-several-parameters {
+    CREATE TABLE t (n int, s text);
+    PREPARE p(int[], text[]) AS INSERT INTO t SELECT * FROM unnest($1, $2);
+    EXECUTE p('{1,2}', '{a,b}');
+    SELECT n, s FROM t ORDER BY n;
+}
+expect {
+    1|a
+    2|b
+}
+
+test column-of-unnest-of-several-arrays-without-column-names {
+    SELECT unnest FROM unnest(ARRAY[1], ARRAY[2]);
+}
+@sqlstate 42702
 expect error {
-    UNNEST\(\) with several arguments is not supported
+    column reference "unnest" is ambiguous
+}
+
+test qualified-column-of-unnest-of-several-arrays-without-column-names {
+    SELECT u.unnest FROM unnest(ARRAY[1], ARRAY[2]) AS u;
+}
+@sqlstate 42702
+expect error {
+    column reference "unnest" is ambiguous
 }
 
 test json-to-recordset-column-list {
@@ -3249,7 +3252,7 @@ expect {
     2|2|3
 }
 
-@compat-gap "function:unnest"
+@compat-gap "syntax:whole-row"
 test to-json-of-the-row-of-a-function-in-from-with-two-columns {
     SELECT to_json(g), to_jsonb(u.*)
     FROM generate_series(1, 2) WITH ORDINALITY g(a, b), unnest(ARRAY[7], ARRAY['x']) u(p, q);

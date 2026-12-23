@@ -3179,11 +3179,6 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::SelectTable, ParseError> {
         use pg_query::protobuf::node::Node;
 
-        if range_func.functions.len() > 1 {
-            return Err(ParseError::not_supported(
-                "ROWS FROM with several functions",
-            ));
-        }
         let mut calls = Vec::new();
         for func_item in &range_func.functions {
             // Each item is a list of the call and its column definition list.
@@ -3212,17 +3207,19 @@ impl PostgreSQLTranslator {
                 func_call.funcname.as_slice(),
                 [name] if matches!(&name.node, Some(Node::String(name)) if name.sval == "unnest")
             );
-            // PostgreSQL turns a plain `unnest(a, b)` into `unnest(a), unnest(b)` side by side.
+            // PostgreSQL's transformRangeFunction turns a plain `unnest(a, b)` into
+            // `pg_catalog.unnest(a), pg_catalog.unnest(b)` side by side.
             if unnest_name && func_call.args.len() > 1 && definitions.node.is_none() {
-                if !range_func.coldeflist.is_empty() {
-                    return Err(ParseError::syntax_error(
-                        "UNNEST() with multiple arguments cannot have a column definition list",
-                    )
-                    .with_hint(
-                        "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
-                    ));
+                for arg in &func_call.args {
+                    calls.push(ast::RowsFromCall {
+                        call: function_call(
+                            &qualified_function_name("pg_catalog", "unnest"),
+                            vec![self.translate_expr(arg)?],
+                        ),
+                        definitions: Vec::new(),
+                    });
                 }
-                return Err(ParseError::not_supported("UNNEST() with several arguments"));
+                continue;
             }
             let definitions = match &definitions.node {
                 None => &[][..],
@@ -3257,7 +3254,21 @@ impl PostgreSQLTranslator {
         // A plain call puts the column definition list in the RangeFunction.
         if !range_func.coldeflist.is_empty() {
             let [call] = calls.as_mut_slice() else {
-                unreachable!("several functions are refused above");
+                return Err(if range_func.is_rowsfrom {
+                    ParseError::syntax_error(
+                        "ROWS FROM() with multiple functions cannot have a column definition list",
+                    )
+                    .with_hint(
+                        "Put a separate column definition list for each function inside ROWS FROM().",
+                    )
+                } else {
+                    ParseError::syntax_error(
+                        "UNNEST() with multiple arguments cannot have a column definition list",
+                    )
+                    .with_hint(
+                        "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
+                    )
+                });
             };
             if range_func.ordinality {
                 return Err(ParseError::syntax_error(
@@ -12872,11 +12883,10 @@ mod tests {
 
     #[test]
     fn range_function_clauses() {
-        assert_not_supported(
-            "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(1, 5))",
-            "several functions",
-        );
         for sql in [
+            "SELECT * FROM ROWS FROM (json_to_record('{}') AS (a int), generate_series(1, 5))",
+            "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(1, 5))",
+            "SELECT * FROM unnest(ARRAY[1], ARRAY[2])",
             "SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS ordinality",
             "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(x, o)",
             "SELECT * FROM ROWS FROM (f() AS (a int, b text))",
@@ -12887,10 +12897,6 @@ mod tests {
         ] {
             assert_translates(sql);
         }
-        assert_not_supported(
-            "SELECT * FROM unnest(ARRAY[1], ARRAY[2])",
-            "several arguments",
-        );
     }
 
     #[test]
