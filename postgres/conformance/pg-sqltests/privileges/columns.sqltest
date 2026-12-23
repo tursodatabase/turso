@@ -1643,3 +1643,138 @@ test explain-needs-the-privileges-on-the-columns-of-the-statement {
 expect error {
     permission denied for table t
 }
+
+# A write that reads the row of t needs the SELECT privilege on each column of t, not on t.
+test row-in-update-where-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_update_where;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_update_where;
+    GRANT SELECT (id, s) ON t TO cp_row_update_where;
+    SET ROLE cp_row_update_where;
+    UPDATE t SET s = 'z' WHERE t IS NOT NULL RETURNING id;
+}
+expect {
+    1
+    2
+}
+
+test row-in-update-value-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_update_value;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_update_value;
+    GRANT SELECT (id, s) ON t TO cp_row_update_value;
+    SET ROLE cp_row_update_value;
+    UPDATE t SET s = to_json(t)::text WHERE id = 1 RETURNING s;
+}
+expect {
+    {"id":1,"s":"a"}
+}
+
+test row-in-update-returning-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_update_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_update_returning;
+    GRANT SELECT (id, s) ON t TO cp_row_update_returning;
+    SET ROLE cp_row_update_returning;
+    UPDATE t SET s = 'z' WHERE id = 1 RETURNING to_json(t);
+}
+expect {
+    {"id":1,"s":"z"}
+}
+
+test row-in-delete-where-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_delete_where;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_delete_where;
+    GRANT SELECT (id, s) ON t TO cp_row_delete_where;
+    SET ROLE cp_row_delete_where;
+    DELETE FROM t WHERE t IS NOT NULL RETURNING id;
+}
+expect {
+    1
+    2
+}
+
+test row-in-delete-returning-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_delete_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_delete_returning;
+    GRANT SELECT (id, s) ON t TO cp_row_delete_returning;
+    SET ROLE cp_row_delete_returning;
+    DELETE FROM t WHERE id = 1 RETURNING to_json(t);
+}
+expect {
+    {"id":1,"s":"a"}
+}
+
+test row-in-insert-returning-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_insert_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_insert_returning;
+    GRANT SELECT (id, s) ON t TO cp_row_insert_returning;
+    SET ROLE cp_row_insert_returning;
+    INSERT INTO t VALUES (3, 'c') RETURNING to_json(t);
+}
+expect {
+    {"id":3,"s":"c"}
+}
+
+test row-in-do-update-value-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_do_update_value;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_do_update_value;
+    GRANT SELECT (id, s) ON t TO cp_row_do_update_value;
+    SET ROLE cp_row_do_update_value;
+    INSERT INTO t VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET s = to_json(t)::text || to_json(excluded)::text RETURNING s;
+}
+expect {
+    {"id":1,"s":"a"}{"id":1,"s":"c"}
+}
+
+test row-in-a-nested-subquery-of-update-with-the-privilege-on-each-column {
+    CREATE ROLE cp_row_a_nested_subquery_of_update;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_a_nested_subquery_of_update;
+    GRANT SELECT (id, s) ON t TO cp_row_a_nested_subquery_of_update;
+    SET ROLE cp_row_a_nested_subquery_of_update;
+    UPDATE t SET s = (SELECT (SELECT to_json(t)::text)) WHERE id = 1 RETURNING s;
+}
+expect {
+    {"id":1,"s":"a"}
+}
+
+test row-in-delete-where-without-the-privilege-on-a-column {
+    CREATE ROLE cp_row_no_delete_where;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_no_delete_where;
+    GRANT SELECT (id) ON t TO cp_row_no_delete_where;
+    SET ROLE cp_row_no_delete_where;
+    DELETE FROM t WHERE t IS NOT NULL;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test row-in-a-nested-subquery-of-update-without-the-privilege-on-a-column {
+    CREATE ROLE cp_row_no_a_nested_subquery_of_update;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT INSERT, UPDATE, DELETE ON t TO cp_row_no_a_nested_subquery_of_update;
+    GRANT SELECT (id) ON t TO cp_row_no_a_nested_subquery_of_update;
+    SET ROLE cp_row_no_a_nested_subquery_of_update;
+    UPDATE t SET s = (SELECT (SELECT to_json(t)::text));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}

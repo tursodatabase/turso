@@ -37,6 +37,7 @@ use crate::translate::trigger_exec::{
     fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
     FiringTriggers, UpdatedColumns,
 };
+use crate::translate::typing::TyperHandle;
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
@@ -375,12 +376,18 @@ impl BoundDoUpdate {
         &self,
         sets: &[ast::Set],
         where_clause: Option<&ast::Expr>,
+        typing: &TyperHandle,
     ) -> crate::Result<roles::ColumnsRead> {
         let target = self.tables.joined_tables()[0].internal_id;
         let mut read = roles::ColumnsRead::default();
         for table in [target, self.excluded] {
             let exprs = sets.iter().map(|set| set.expr.as_ref()).chain(where_clause);
-            read.add(&roles::columns_read_of(table, exprs, &self.subqueries)?)?;
+            read.add(&roles::columns_read_of(
+                typing,
+                table,
+                exprs,
+                &self.subqueries,
+            )?)?;
         }
         Ok(read)
     }
