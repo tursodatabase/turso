@@ -772,7 +772,10 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
-    /// Number of active top-level write statements on this connection.
+    /// Number of active top-level write statements on this connection. A
+    /// statement counts from the start of its first write `Transaction`
+    /// instruction, which can wait for I/O before the write transaction is
+    /// open.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
     /// second same-connection writer to start.

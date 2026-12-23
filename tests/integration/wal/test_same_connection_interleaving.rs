@@ -89,8 +89,55 @@ fn two_write_statements(path: &str, setup: &[&str]) {
 }
 
 #[test]
+fn two_write_statements_on_a_new_database() {
+    two_write_statements("two-writes-new.db", &[]);
+}
+
+#[test]
 fn two_write_statements_on_an_initialized_database() {
     two_write_statements("two-writes-initialized.db", &["CREATE TABLE seed(x)"]);
+}
+
+/// A write that joined the read transaction of a SELECT ends the transaction,
+/// also when the SELECT ends while the write waits for page 1.
+#[test]
+fn reader_ends_while_a_write_transaction_starts() {
+    for reset_reader in [true, false] {
+        for reset_writer in [true, false] {
+            let io = Arc::new(QueuedIo::new());
+            let path = format!("reader-ends-in-start-{reset_reader}-{reset_writer}.db");
+            let (db, conn) = open(&io, &path);
+            let mut reader = conn
+                .prepare(
+                    "SELECT value, (SELECT count(*) FROM sqlite_schema) FROM generate_series(1, 2)",
+                )
+                .unwrap();
+            assert!(matches!(reader.step().unwrap(), StepResult::Row));
+            let mut writer = conn.prepare("CREATE TABLE t(x)").unwrap();
+            step_to_first_write(&io, &mut writer);
+            if reset_reader {
+                reader.reset().unwrap();
+            } else {
+                assert!(matches!(reader.step().unwrap(), StepResult::Row));
+                assert!(matches!(reader.step().unwrap(), StepResult::Done));
+            }
+
+            let observer = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            if reset_writer {
+                writer.reset().unwrap();
+                // The connection has no open transaction, so it sees the
+                // table of the other connection and can write to it.
+                observer.execute("CREATE TABLE t(x)").unwrap();
+            } else {
+                finish(&io, &mut writer);
+            }
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let rows: Vec<(i64,)> = observer.exec_rows("SELECT x FROM t");
+            assert_eq!(rows, [(1,)], "{path}");
+        }
+    }
 }
 
 /// Every statement that can end a transaction, and every kind of statement

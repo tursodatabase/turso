@@ -3824,6 +3824,12 @@ pub(super) fn op_transaction(
         Err(err) => {
             state.active_op_state.clear();
             state.stop_counting_as_reader(connection);
+            if !state.is_active_write {
+                // Once an earlier Transaction instruction has opened a write
+                // transaction, the statement keeps it while it is busy here,
+                // so no other statement may write.
+                state.stop_counting_as_writer(connection);
+            }
             Err(err)
         }
     }
@@ -4139,14 +4145,20 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
-                if statement_writes_db
-                    && !conn.is_nested_stmt()
-                    && !state.is_active_write
-                    && active_writers > 0
-                {
-                    return Err(
-                        LimboError::StatementsInProgress("cannot start a write statement").into(),
-                    );
+                //
+                // The statement counts from here, because opening the write
+                // transaction can already suspend: the first write to a new
+                // database creates page 1. The count is released if this
+                // instruction fails or returns busy.
+                if statement_writes_db && !conn.is_nested_stmt() && !state.is_counted_as_writer {
+                    if active_writers > 0 {
+                        return Err(LimboError::StatementsInProgress(
+                            "cannot start a write statement",
+                        )
+                        .into());
+                    }
+                    conn.n_active_writes.fetch_add(1, Ordering::SeqCst);
+                    state.is_counted_as_writer = true;
                 }
                 // Like SQLite's OP_Destroy, refuse to free a b-tree while another
                 // statement on this connection reads a database: its cursors
@@ -4667,13 +4679,8 @@ fn op_transaction_inner(
                 }
 
                 let is_top_level_statement = !connection.is_nested_stmt();
-                if statement_writes_db && is_top_level_statement {
+                if statement_writes_db && state.is_counted_as_writer {
                     if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"

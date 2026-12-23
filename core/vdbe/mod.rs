@@ -1370,8 +1370,12 @@ pub struct ProgramState {
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
     uses_subjournal: bool,
-    /// Whether this statement is an active write inside an explicit transaction.
+    /// Whether this statement has passed a write `Transaction` instruction,
+    /// so it can have written something.
     pub(crate) is_active_write: bool,
+    /// Whether this statement is counted in `Connection::n_active_writes`.
+    /// Set before `is_active_write`, when the `Transaction` instruction starts.
+    is_counted_as_writer: bool,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
     is_active_read: bool,
@@ -1503,6 +1507,7 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
+            is_counted_as_writer: false,
             is_active_read: false,
             is_active_destroy: false,
             tx_read_only_at_start: false,
@@ -1647,8 +1652,8 @@ impl ProgramState {
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
-            !self.is_active_read && !self.is_active_destroy,
-            "resetting a statement still counted as an active reader"
+            !self.is_active_read && !self.is_active_destroy && !self.is_counted_as_writer,
+            "resetting a statement still counted as an active reader or writer"
         );
         turso_assert!(
             self.caller.is_none(),
@@ -1876,14 +1881,15 @@ impl ProgramState {
 
     /// Removes this statement from the connection's count of write statements.
     pub(crate) fn stop_counting_as_writer(&mut self, connection: &Connection) {
-        if self.is_active_write {
+        if self.is_counted_as_writer {
             let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
             turso_assert!(
                 previous == 1,
                 "ending a writer with {previous} active writer(s)"
             );
-            self.is_active_write = false;
+            self.is_counted_as_writer = false;
         }
+        self.is_active_write = false;
     }
 
     fn record_statement_change(&self) {
@@ -4453,6 +4459,11 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            if !state.is_active_write {
+                // The statement ended before it could write. It is no sibling
+                // writer that must keep the transaction.
+                state.stop_counting_as_writer(connection);
+            }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
