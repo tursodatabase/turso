@@ -93,3 +93,19 @@ test pragma-cache-size-float-reads-leading-digits {
 expect {
     1000
 }
+
+# Only a number without a sign can be hexadecimal. SQLite reads -0x10 as the
+# integer at its start, which is 0.
+test pragma-integer-value-negative-hexadecimal {
+    PRAGMA user_version = -0x10;
+    PRAGMA user_version;
+    PRAGMA user_version = +0x10;
+    PRAGMA user_version;
+    PRAGMA application_id = -0x10;
+    PRAGMA application_id;
+}
+expect {
+    0
+    16
+    0
+}

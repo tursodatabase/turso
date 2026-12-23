@@ -394,8 +394,9 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            // In SQLite the value can also be a size. A text that is neither a
-            // number nor a boolean word enables the spill, except a size of zero.
+            // In SQLite the value can also be a size. A text that is not a
+            // boolean word and does not start with a digit enables the spill,
+            // except a size of zero.
             let text = pragma_value_text(&value);
             let enabled = pragma_boolean(&text, pragma_int32(&text) != Some(0));
             connection.get_pager().set_spill_enabled(enabled);
@@ -1877,6 +1878,16 @@ fn parse_pragma_enabled(expr: &Expr) -> bool {
     pragma_boolean(&pragma_value_text(expr), false)
 }
 
+/// Reads the value of an integer pragma as sqlite3Atoi() of SQLite does: a
+/// value that is not an integer of 32 bits reads as 0. Returns `None` for a
+/// value that is not a number.
+fn pragma_int_value(expr: &Expr, data: &Value) -> Option<i32> {
+    match data {
+        Value::Numeric(_) => Some(pragma_int32(&pragma_value_text(expr)).unwrap_or(0)),
+        _ => None,
+    }
+}
+
 /// The text of a pragma value as SQLite passes it to a pragma: a plus sign is
 /// not part of it, and a minus sign is.
 fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
@@ -1887,7 +1898,7 @@ fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
         Expr::Unary(ast::UnaryOperator::Negative, operand) => {
             format!("-{}", pragma_value_text(operand)).into()
         }
-        _ => "".into(),
+        _ => unreachable!("the parser builds no such pragma value: {expr:?}"),
     }
 }
 
@@ -1907,7 +1918,9 @@ fn pragma_boolean(text: &str, default: bool) -> bool {
 }
 
 /// sqlite3GetInt32() of SQLite: the integer at the start of `text`, if there
-/// is one and it fits in 32 bits. The text after the integer is ignored.
+/// is one and it fits in 32 bits. The text after the integer is ignored, so
+/// `8.192e3` is 8, and `-0x10` is 0 because only a text without a sign can be
+/// hexadecimal.
 fn pragma_int32(text: &str) -> Option<i32> {
     let leading = |digits: &str, radix: u32| -> usize {
         digits
@@ -1918,7 +1931,6 @@ fn pragma_int32(text: &str) -> Option<i32> {
         Some(digits) => (true, digits),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    // Only a text without a sign can be hexadecimal.
     if digits.len() == text.len() {
         let hex = text
             .strip_prefix("0x")
@@ -2104,34 +2116,6 @@ fn emit_columns_for_table_info(
 
         program.emit_result_row(base_reg, 6 + if extended { 1 } else { 0 });
     }
-}
-
-/// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:
-/// only the leading digits of a float literal count, so `8.192e3` is 8, and a
-/// value outside the 32-bit range reads as 0. Returns `None` for a value that
-/// is not a number.
-fn pragma_int_value(expr: &ast::Expr, data: &Value) -> Option<i32> {
-    let value = match data {
-        Value::Numeric(Numeric::Integer(i)) => *i,
-        Value::Numeric(Numeric::Float(_)) => {
-            let (negative, literal) = match expr {
-                Expr::Unary(ast::UnaryOperator::Negative, inner) => (true, inner.as_ref()),
-                Expr::Unary(_, inner) => (false, inner.as_ref()),
-                literal => (false, literal),
-            };
-            let Expr::Literal(Literal::Numeric(digits)) = literal else {
-                return None;
-            };
-            let leading = crate::numeric::str_to_i64(digits).unwrap_or(0);
-            if negative {
-                leading.checked_neg().unwrap_or(0)
-            } else {
-                leading
-            }
-        }
-        _ => return None,
-    };
-    Some(i32::try_from(value).unwrap_or(0))
 }
 
 fn update_cache_size(
