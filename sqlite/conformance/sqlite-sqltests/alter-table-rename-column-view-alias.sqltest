@@ -825,3 +825,77 @@ test rename-column-keeps-temp-trigger-reference-to-a-temp-view-that-hides-a-view
 expect {
     6
 }
+
+# The name of a FROM item hides the table of the trigger too, as in SQLite.
+# With `u AS t`, `t.a` names the column of u, also in a SELECT inside the
+# SELECT of that item, so the rename keeps these references.
+test rename-column-keeps-trigger-reference-to-a-from-item-with-the-name-of-the-trigger-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES (5);
+    CREATE TABLE lg(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO lg VALUES ((SELECT t.a FROM u AS t));
+        INSERT INTO lg SELECT t.a + 1 FROM u AS t;
+        INSERT INTO lg SELECT (SELECT t.a FROM t AS t2 WHERE t2.b = new.b) FROM u AS t;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x FROM lg ORDER BY rowid;
+}
+expect {
+    5
+    6
+    5
+}
+
+# The ORDER BY of a compound SELECT in a trigger reads a group of FROM items in
+# parentheses as the FROM clause does. So with `FROM (t)`, the term `t.a`
+# takes the new name, as the result column does.
+test rename-column-renames-trigger-compound-order-by-term-over-a-from-item-in-parentheses {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE TABLE log(v);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO log SELECT c FROM u UNION ALL SELECT t.a FROM (t) ORDER BY t.a;
+    END;
+    INSERT INTO t VALUES (2), (1);
+    INSERT INTO u VALUES (3);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+    2
+    3
+}
+
+# SQLite's parser builds a group in parentheses into the FROM list when the
+# group starts the list and has no alias, or when it has one item, which then
+# takes the alias of the group. So `t` names `u` in each of these FROM
+# clauses, and the rename keeps `t.a`.
+test rename-column-keeps-trigger-reference-to-a-from-item-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    CREATE TABLE w(z);
+    INSERT INTO u VALUES (5);
+    INSERT INTO w VALUES (7);
+    CREATE TABLE lg(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO lg SELECT t.a FROM (u AS t);
+        INSERT INTO lg SELECT t.a + 1 FROM (w JOIN u AS t);
+        INSERT INTO lg SELECT t.a + 2 FROM ((u AS t));
+        INSERT INTO lg SELECT t.a + 3 FROM (u AS k) AS t;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x FROM lg ORDER BY rowid;
+}
+expect {
+    5
+    6
+    7
+    8
+}

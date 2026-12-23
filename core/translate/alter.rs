@@ -3424,6 +3424,11 @@ struct TargetQualifiers {
     /// the new name: the renamed table, or a view, subquery or CTE that reads
     /// its column.
     renamed_column_in_scope: bool,
+    /// The names of the FROM items in scope that have a column of the old
+    /// name, in this SELECT and in the SELECTs around it, normalized. As in
+    /// SQLite, such a name hides the table of the trigger and the table of an
+    /// UPDATE or DELETE: with `FROM u AS t`, `t.a` names a column of `u`.
+    item_names: Vec<String>,
     ctes: rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
 }
 
@@ -3441,9 +3446,11 @@ impl TargetQualifiers {
         } = *rename;
         let rules = resolver.schema().ident_rules();
         let mut names = self.names.clone();
+        let mut item_names = self.item_names.clone();
         let mut from_has_target_table = false;
         let mut other_table_has_column = false;
-        for select_table in from_tables {
+        for select_table in &scope_items(from_tables) {
+            let select_table: &ast::SelectTable = select_table;
             let qualifier = from_item_qualifier(select_table, rules);
             // The renamed table, or a view, subquery or CTE whose column of
             // the old name takes the new name, so a reference to that column
@@ -3475,6 +3482,7 @@ impl TargetQualifiers {
             // old name, `x.a` names the column of an outer item `x`.
             if let (true, Some(qualifier)) = (has_column, &qualifier) {
                 names.retain(|name| name != qualifier);
+                item_names.push(qualifier.clone());
             }
             if renames_column {
                 from_has_target_table = true;
@@ -3488,8 +3496,62 @@ impl TargetQualifiers {
             unqualified_column_is_from_other_table: !from_has_target_table
                 && (other_table_has_column || self.unqualified_column_is_from_other_table),
             renamed_column_in_scope: from_has_target_table || self.renamed_column_in_scope,
+            item_names,
             ctes: self.ctes.clone(),
         })
+    }
+}
+
+/// The FROM items that `from_tables`, the items of one FROM list in order,
+/// put in scope. SQLite's parser builds a group in parentheses into the list
+/// in two cases (seltablist in parse.y), and the planner reads it in the
+/// same way. A group without an alias that starts the list is a part of the
+/// list (unwrap_leading_from_groups in expand.rs), and a group of one item
+/// is that item with the alias of the group (parse_one_source_group). So in
+/// `FROM (u AS t)`, the name `t` names `u`, and in `FROM x, (u AS t)`, only
+/// `u` does. A group of more items stays one item, because SQLite's rename
+/// does not find the names in such a nested FROM.
+fn scope_items<'a>(
+    from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
+) -> Vec<std::borrow::Cow<'a, ast::SelectTable>> {
+    let mut items = Vec::new();
+    for (index, select_table) in from_tables.into_iter().enumerate() {
+        push_scope_items(select_table, index == 0, &mut items);
+    }
+    items
+}
+
+/// Adds to `items` the FROM items that `select_table` puts in scope, as
+/// [scope_items] says. `starts_list` is true when it is the first item of
+/// its FROM list.
+fn push_scope_items<'a>(
+    select_table: &'a ast::SelectTable,
+    starts_list: bool,
+    items: &mut Vec<std::borrow::Cow<'a, ast::SelectTable>>,
+) {
+    match select_table {
+        ast::SelectTable::Sub(from, None) if starts_list => {
+            push_scope_items(&from.select, true, items);
+            for join in &from.joins {
+                push_scope_items(&join.table, false, items);
+            }
+        }
+        ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
+            let mut item =
+                super::expand::replace_select_table_alias(from.select.clone(), alias.clone());
+            loop {
+                match *item {
+                    ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
+                        item = super::expand::replace_select_table_alias(from.select, alias);
+                    }
+                    item => {
+                        items.push(std::borrow::Cow::Owned(item));
+                        break;
+                    }
+                }
+            }
+        }
+        _ => items.push(std::borrow::Cow::Borrowed(select_table)),
     }
 }
 
@@ -4007,8 +4069,10 @@ impl TriggerColumnRename<'_> {
     ) -> Result<TriggerOrderByScope> {
         let rules = self.resolver.schema().ident_rules();
         let normalize = |name: &ast::Name| normalize_ident(rules, name.as_str());
-        from_clause_tables(from)
+        scope_items(from_clause_tables(from))
+            .iter()
             .map(|select_table| {
+                let select_table: &ast::SelectTable = select_table;
                 let name = match select_table {
                     ast::SelectTable::Table(name, _, _)
                     | ast::SelectTable::TableCall(name, _, _, _) => Some(name),
@@ -4451,7 +4515,9 @@ impl TriggerColumnRename<'_> {
                 } else if let Some((_, ctx_name_norm, is_renaming_ctx)) = context_table
                     .as_ref()
                     .filter(|(_, ctx_name_norm, is_renaming_ctx)| {
-                        *is_renaming_ctx && ns_norm == **ctx_name_norm
+                        *is_renaming_ctx
+                            && ns_norm == **ctx_name_norm
+                            && !from_target_qualifiers.item_names.contains(&ns_norm)
                     })
                 {
                     let _ = (ctx_name_norm, is_renaming_ctx);
@@ -4462,6 +4528,7 @@ impl TriggerColumnRename<'_> {
                     }
                 } else if is_renaming_trigger_table
                     && crate::schema::ident::same(rules, &ns_norm, trigger_table_name)
+                    && !from_target_qualifiers.item_names.contains(&ns_norm)
                     && trigger_table.get_column(col.as_str()).is_some()
                 {
                     if let Some(new_col_norm) = mode.rewritten_name() {

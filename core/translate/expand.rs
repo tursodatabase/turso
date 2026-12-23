@@ -1214,7 +1214,9 @@ fn parse_from_clause_table(
     }
 }
 
-fn replace_select_table_alias(
+/// `table` with the alias `alias` in place of its own, as SQLite gives a
+/// group of one FROM item the alias of the group.
+pub(super) fn replace_select_table_alias(
     mut table: Box<ast::SelectTable>,
     alias: Option<ast::As>,
 ) -> Box<ast::SelectTable> {
