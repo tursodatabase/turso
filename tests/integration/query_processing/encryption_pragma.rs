@@ -708,3 +708,17 @@ fn encryption_pragmas_are_refused_with_multiprocess_wal() {
     assert_refused(conn.execute(cipher_sql(CIPHER)), "multiprocess WAL");
     assert_refused(conn.execute(key_sql(KEY)), "multiprocess WAL");
 }
+
+/// An assignment changes the encryption of the database file, so it is not
+/// read-only, like `PRAGMA journal_mode`. A pool that sends the read-only
+/// statements to other connections thus keeps both values on one connection.
+#[test]
+fn encryption_pragma_assignments_are_not_read_only() {
+    let env = Env::new();
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    for sql in [cipher_sql(CIPHER), key_sql(KEY)] {
+        let stmt = conn.prepare(&sql).unwrap();
+        assert!(!stmt.get_program().prepared().is_readonly(), "{sql}");
+    }
+}
