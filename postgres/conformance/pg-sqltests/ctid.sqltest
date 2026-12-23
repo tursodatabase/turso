@@ -887,6 +887,93 @@ expect {
 
 # A term that compares ctid for equality finds each row directly. It does not read the table.
 
+@setup clients-and-projects
+@skip-if postgres "the plan text is the one of the engine"
+test plan-of-a-join-with-an-array-of-ctid-values-searches-the-table {
+    EXPLAIN SELECT "projects"."id" FROM "public"."projects" AS "projects", unnest('{"(0,2)","(0,1)"}'::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    EXPLAIN DELETE FROM "public"."projects" WHERE ctid IN (SELECT "ids".value FROM unnest('{"(0,2)","(0,1)"}'::tid[]) WITH ORDINALITY AS "ids"(value, key));
+}
+expect {
+    1|0|0|SCAN ids
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    15|0|0|USE SORTER FOR ORDER BY
+    2|0|0|LIST SUBQUERY 1
+    6|2|0|SCAN ids
+    19|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@setup clients-and-projects
+@skip-if postgres "the plan text is the one of the engine"
+test plan-of-each-equality-with-ctid-searches-the-table {
+    EXPLAIN SELECT id FROM projects WHERE ctid = '(0,2)';
+    EXPLAIN SELECT id FROM projects WHERE '(0,2)' = ctid;
+    EXPLAIN SELECT id FROM projects WHERE ctid IN ('(0,2)', '(0,1)');
+    EXPLAIN SELECT id FROM projects WHERE ctid = ANY(ARRAY['(0,2)'::tid, '(0,1)']);
+    EXPLAIN SELECT id FROM projects WHERE ctid IN (SELECT '(0,2)'::tid);
+    EXPLAIN SELECT id FROM projects WHERE ctid = '(0,1)' OR ctid = '(0,2)';
+    EXPLAIN UPDATE projects SET name = 'x' WHERE ctid = '(0,2)';
+    EXPLAIN DELETE FROM projects WHERE ctid = '(0,2)';
+    EXPLAIN SELECT y.id FROM projects x JOIN projects y ON x.ctid = y.ctid;
+}
+expect {
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|LIST SUBQUERY 1
+    5|1|0|SCAN CONSTANT ROW
+    15|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|MULTI-INDEX OR projects (PRIMARY KEY, PRIMARY KEY)
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SCAN projects AS x
+    2|0|0|SEARCH y USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+# The order of ctid values is not the order of the row ids: a negative row id has a large ctid.
+@setup clients-and-projects
+@skip-if postgres "the plan text is the one of the engine"
+test plan-of-an-order-comparison-with-ctid-reads-the-table {
+    EXPLAIN SELECT id FROM projects WHERE ctid > '(0,1)';
+}
+expect {
+    1|0|0|SCAN projects
+}
+
+# The planner has no search for the elements of an array, for any column.
+@setup clients-and-projects
+@skip-if postgres "the plan text is the one of the engine"
+test plan-of-ctid-in-an-array-value-reads-the-table {
+    EXPLAIN SELECT id FROM projects WHERE ctid = ANY('{"(0,2)"}');
+    EXPLAIN SELECT id FROM projects WHERE id = ANY('{2}');
+}
+expect {
+    1|0|0|SCAN projects
+    1|0|0|SCAN projects
+}
+
+@setup clients-and-projects
+@skip-if postgres "the plan text is the one of the engine"
+test plan-of-ctid-with-row-security-searches-the-table {
+    CREATE ROLE ctid_role_18;
+    ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON projects USING (client_id = 1);
+    GRANT ALL ON projects TO ctid_role_18;
+    SET ROLE ctid_role_18;
+    EXPLAIN SELECT id FROM projects WHERE ctid = '(0,3)';
+    EXPLAIN SELECT "projects"."id" FROM "public"."projects" AS "projects", unnest('{"(0,2)","(0,1)"}'::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    EXPLAIN DELETE FROM "public"."projects" WHERE ctid IN (SELECT "ids".value FROM unnest('{"(0,2)","(0,1)"}'::tid[]) WITH ORDINALITY AS "ids"(value, key));
+}
+expect {
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SCAN ids
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    21|0|0|USE SORTER FOR ORDER BY
+    2|0|0|LIST SUBQUERY 1
+    6|2|0|SCAN ids
+    19|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+}
+
 # The results of a search by ctid.
 
 @setup clients-and-projects
@@ -1100,4 +1187,15 @@ expect {
     -1
     -2147483648
     -1
+}
+
+test large-key-in-another-row-does-not-stop-a-search {
+    CREATE TABLE big (id bigint PRIMARY KEY);
+    INSERT INTO big VALUES (1), (9223372036854775807);
+    SELECT id FROM big WHERE ctid = '(0,1)';
+    DELETE FROM big WHERE ctid = ANY('{"(0,1)"}') RETURNING id;
+}
+expect {
+    1
+    1
 }

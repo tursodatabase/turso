@@ -686,6 +686,8 @@ SELECT ctid, a FROM t;                                  -- (0,1) | 1  and  (0,2)
 DELETE FROM t WHERE ctid = '(0,2)' RETURNING ctid, a;   -- (0,2) | 1
 ```
 
+`ctid = value`, `ctid IN (...)` and a join on `ctid` find the rows directly and do not read the whole table. `ctid = ANY ($1)` reads the whole table. Use `ctid IN (SELECT unnest($1::tid[]))` instead.
+
 Unlike in PostgreSQL, an `UPDATE` changes the `ctid` only when it changes a primary key of one `smallint`, `integer` or `bigint` column. A row with a `bigint` key below -140737488355328 or above 140737488355327 has no `ctid` (SQLSTATE `0A000`). `rowid` is not a system column in this frontend: `SELECT rowid FROM t` fails with SQLSTATE `42703` when the table has no column with that name.
 
 ## PostgreSQL Catalog Queries

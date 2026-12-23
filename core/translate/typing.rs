@@ -988,6 +988,8 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
     match node {
         Expr::Typed(_)
         | Expr::Column { .. }
+        // The typer writes it in a comparison of row ids.
+        | Expr::RowId { .. }
         | Expr::IsNull(_)
         | Expr::NotNull(_)
         | Expr::SubqueryResult { .. }

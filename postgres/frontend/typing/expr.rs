@@ -22,8 +22,8 @@ use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
     type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
-    BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
-    TIDOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
+    BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, INT8OID, NAMEOID, OIDVECTOROID, RECORDOID,
+    TEXTOID, TIDOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
@@ -68,6 +68,9 @@ impl OpIndexInterpretation {
         }
     }
 }
+
+/// The oid of `=` for two values of type tid.
+const TID_EQUAL_OPERATOR: Oid = 387;
 
 /// The result of [ParseState::row_comparison_columns]: the comparison of each pair of fields,
 /// and for two or more pairs the btree meaning that all operators share and the btree families
@@ -1199,6 +1202,117 @@ impl ParseState<'_> {
             ty,
             collation: CollationId(coll_oid),
         }))
+    }
+
+    /// Changes each `ctid = value` of `condition` to a comparison of row ids, which the planner
+    /// can use to find the row without a scan. The result is the same, because each tid stands
+    /// for one row id. The `ctid` of an outer query stays, because that query can group by it.
+    // FIXME: SLOW. `ctid = ANY (array)` reads the whole table when the array is not `ARRAY[..]`.
+    // The planner has no search for the elements of such an array, for any column.
+    pub(super) fn compare_row_ids(&mut self, condition: &mut Expr) -> Result<()> {
+        let equals = OperatorName::unqualified("=");
+        match condition {
+            Expr::Binary(left, Operator::And | Operator::Or, right) => {
+                self.compare_row_ids(left)?;
+                self.compare_row_ids(right)?;
+            }
+            Expr::SubqueryResult {
+                lhs: Some(lhs),
+                query_type: SubqueryType::In { tests, .. },
+                ..
+            } if self.is_own_ctid(lhs) => {
+                let left = self.row_id_of(std::mem::take(lhs));
+                let [test] = tests.as_mut_slice() else {
+                    unreachable!("a left side that is not a row has one test");
+                };
+                let right = self.row_id_of(std::mem::take(&mut test.value));
+                let comparison = self.make_op(&equals, Some(left), right)?;
+                let (operator, function, left, value, _, input_collation) = op_parts(comparison);
+                **lhs = left;
+                *test = InSubqueryColumnTest {
+                    operator,
+                    function,
+                    input_collation,
+                    value,
+                };
+            }
+            Expr::Typed(node) => match &mut **node {
+                Typed::Op { operator, args, .. }
+                    if operator.0 == TID_EQUAL_OPERATOR
+                        && args.iter().any(|arg| self.is_own_ctid(arg)) =>
+                {
+                    let right = self.row_id_of(args.pop().expect("`=` has two operands"));
+                    let left = self.row_id_of(args.pop().expect("`=` has two operands"));
+                    *condition = self.make_op(&equals, Some(left), right)?;
+                }
+                Typed::ScalarArrayOp {
+                    operator,
+                    any: true,
+                    scalar,
+                    array,
+                    ..
+                } if operator.0 == TID_EQUAL_OPERATOR && self.is_own_ctid(scalar) => {
+                    let left = self.row_id_of(std::mem::take(scalar));
+                    let array_type = get_array_type(self, INT8OID)?;
+                    let mut right = std::mem::take(array);
+                    let list = match &mut right {
+                        Expr::Typed(node) => match &mut **node {
+                            Typed::Array {
+                                ty,
+                                element,
+                                elements,
+                                multidims: false,
+                                ..
+                            } => Some((ty, element, elements)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((ty, element, elements)) = list {
+                        (*ty, *element) = (TypeId(array_type), TypeId(INT8OID));
+                        for value in elements {
+                            *value = self.row_id_of(std::mem::take(value));
+                        }
+                    } else {
+                        let element = typed(Typed::CaseTest {
+                            ty: dialect_type(TIDOID, -1),
+                            collation: CollationId::NONE,
+                        });
+                        right = typed(Typed::ArrayCoerce {
+                            arg: right,
+                            element: row_id_cast(element, INT8OID),
+                            ty: dialect_type(array_type, -1),
+                            collation: CollationId::NONE,
+                            format: CoercionForm::ImplicitCast,
+                        });
+                    }
+                    *condition = self.make_scalar_array_op(&equals, true, left, right)?;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The row id that the tid `value` stands for.
+    fn row_id_of(&self, value: Expr) -> Expr {
+        if !self.is_own_ctid(&value) {
+            return row_id_cast(value, INT8OID);
+        }
+        match value {
+            Expr::Typed(node) => match *node {
+                Typed::RowIdCast { arg, .. } => arg,
+                _ => unreachable!("ctid is a conversion of a row id"),
+            },
+            _ => unreachable!("ctid is a typed node"),
+        }
+    }
+
+    /// Whether `expr` is the `ctid` of a table of this query.
+    fn is_own_ctid(&self, expr: &Expr) -> bool {
+        matches!(as_typed(expr), Some(Typed::RowIdCast { arg: Expr::RowId { table, .. }, .. })
+            if self.cx.column_level(*table) == 0)
     }
 
     /// The IN part of `transformSubLink`: the `=` comparison of `lefthand` with each of the

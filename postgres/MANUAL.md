@@ -721,6 +721,12 @@ INSERT INTO t VALUES (1), (1);
 DELETE FROM t WHERE ctid = '(0,2)' RETURNING ctid, a;   -- (0,2) | 1
 ```
 
+`ctid` works on every table. A term that compares it for equality finds the row
+directly, as a search by primary key does. Examples: `ctid = $1`,
+`ctid IN ($1, $2)`, `ctid IN (SELECT ..)`, and a join on `ctid`. Terms such as
+`ctid > $1` and `ctid = ANY ($1)` read the whole table. For an array, use
+`ctid IN (SELECT unnest($1::tid[]))`, which does not.
+
 No privilege on a column covers `ctid`, so a statement that reads it needs
 `SELECT` on the table.
 

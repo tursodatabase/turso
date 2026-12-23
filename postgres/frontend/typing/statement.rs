@@ -102,7 +102,15 @@ impl StatementTyperState {
             | ExprClauseKind::Stored
             | ExprClauseKind::ValuesRow => {}
         }
-        parse.assign_expr_collations(expr)
+        parse.assign_expr_collations(expr)?;
+        // HAVING can only read the ctid that GROUP BY gives, not the row id.
+        if let ExprClauseKind::Condition {
+            clause: "WHERE" | "JOIN/ON",
+        } = place
+        {
+            parse.compare_row_ids(expr)?;
+        }
+        Ok(())
     }
 
     /// Converts `expr` to the type of the column `target`.
