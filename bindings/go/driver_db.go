@@ -739,42 +739,80 @@ func (c *tursoDbConnection) executeFully(ctx context.Context, stmt TursoStatemen
 // Named values are resolved via turso_statement_parameter_name, otherwise ordinal positions are used (1-based).
 func bindArgs(stmt TursoStatement, args []driver.NamedValue) error {
 	paramCount := int(turso_statement_parameters_count(stmt))
-	if paramCount >= 0 && len(args) != paramCount {
-		return fmt.Errorf("turso: got %d args, want %d", len(args), paramCount)
-	}
-
-	// Build bare-name → position map from statement metadata.
-	// Go's database/sql strips the SQL prefix from named parameters:
-	// sql.Named("a", v) arrives as Name="a", but the statement knows
-	// the full name (e.g. ":a", "@a", "$a"). We strip the prefix from
-	// the statement's parameter names to build the lookup table.
 	var nameMap map[string]int
-	if paramCount > 0 {
-		nameMap = make(map[string]int, paramCount)
-		for i := 1; i <= paramCount; i++ {
-			pname := turso_statement_parameter_name(stmt, i)
-			if pname == "" {
-				continue
-			}
-			bare := strings.TrimLeft(pname, ":@$")
-			if bare != "" {
-				nameMap[bare] = i
-			}
+	for _, nv := range args {
+		if nv.Name != "" {
+			nameMap = buildParamNameMap(stmt, paramCount)
+			break
 		}
 	}
+	var posBuf [16]int
+	positions, err := resolveArgPositions(posBuf[:0], args, paramCount, nameMap)
+	if err != nil {
+		return err
+	}
+	return bindResolvedArgs(stmt, positions, args)
+}
 
+// buildParamNameMap builds a bare-name -> 1-based position map from statement metadata.
+// Go's database/sql strips the SQL prefix from named parameters:
+// sql.Named("a", v) arrives as Name="a", but the statement knows
+// the full name (e.g. ":a", "@a", "$a").
+func buildParamNameMap(stmt TursoStatement, paramCount int) map[string]int {
+	if paramCount <= 0 {
+		return nil
+	}
+	var nameMap map[string]int
+	for i := 1; i <= paramCount; i++ {
+		pname := turso_statement_parameter_name(stmt, i)
+		if pname == "" {
+			continue
+		}
+		bare := strings.TrimLeft(pname, ":@$")
+		if bare != "" {
+			if nameMap == nil {
+				nameMap = make(map[string]int, paramCount)
+			}
+			nameMap[bare] = i
+		}
+	}
+	return nameMap
+}
+
+// resolveArgPositions validates argument count and resolves named parameters
+// to 1-based positions before mutating statement state.
+func resolveArgPositions(dst []int, args []driver.NamedValue, paramCount int, nameMap map[string]int) ([]int, error) {
+	if paramCount >= 0 && len(args) != paramCount {
+		return nil, fmt.Errorf("turso: got %d args, want %d", len(args), paramCount)
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var positions []int
+	if len(args) <= cap(dst) {
+		positions = dst[:len(args)]
+	} else {
+		positions = make([]int, len(args))
+	}
 	for idx, nv := range args {
 		pos := idx + 1
 		if nv.Name != "" {
 			p, ok := nameMap[nv.Name]
 			if !ok {
-				return fmt.Errorf("turso: unknown named parameter %q", nv.Name)
+				return nil, fmt.Errorf("turso: unknown named parameter %q", nv.Name)
 			}
 			pos = p
 		} else if nv.Ordinal > 0 {
 			pos = nv.Ordinal
 		}
-		if err := bindOne(stmt, pos, nv.Value); err != nil {
+		positions[idx] = pos
+	}
+	return positions, nil
+}
+
+func bindResolvedArgs(stmt TursoStatement, positions []int, args []driver.NamedValue) error {
+	for idx, nv := range args {
+		if err := bindOne(stmt, positions[idx], nv.Value); err != nil {
 			return err
 		}
 	}
