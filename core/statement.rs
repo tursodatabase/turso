@@ -1912,7 +1912,7 @@ impl Statement {
     }
 
     pub fn row(&self) -> Option<&Row> {
-        self.state.result_row.as_ref()
+        self.state.row()
     }
 
     pub fn get_sql(&self) -> &str {

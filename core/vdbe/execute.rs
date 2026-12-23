@@ -67,7 +67,15 @@ use crate::vector::{
     vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
 };
 use crate::{
-    connection::Row,
+    error::{
+        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
+        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
+        SQLITE_ERROR, SQLITE_FULL,
+    },
+    function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
+    translate::emitter::TransactionMode,
+};
+use crate::{
     get_cursor, info, is_attached_db,
     storage::wal::CheckpointResult,
     turso_assert,
@@ -80,15 +88,6 @@ use crate::{
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
     Database, DatabaseStorage, Double, IOExt, MvCursor, OpenFlags, QueryMode, Statement,
     TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
-};
-use crate::{
-    error::{
-        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
-        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
-        SQLITE_ERROR, SQLITE_FULL,
-    },
-    function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
-    translate::emitter::TransactionMode,
 };
 use branches::{mark_unlikely, unlikely};
 use either::Either;
@@ -2995,11 +2994,7 @@ pub(super) fn op_result_row(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
-    let row = Row {
-        values: &state.registers[*start_reg] as *const Register,
-        count: *count,
-    };
-    state.result_row = Some(row);
+    state.result_row = Some(*start_reg..*start_reg + *count);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Row)
 }

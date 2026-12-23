@@ -100,10 +100,11 @@ use explain::{
 // The maps of ProgramState have keys that are register, cursor or instruction
 // numbers, and some opcodes read them for each row. SipHash, the hash of the
 // standard HashMap, costs much more than FxHash for these keys.
+use bytemuck::TransparentWrapper;
 use rustc_hash::FxHashMap;
 use std::{
     num::NonZero,
-    ops::Deref,
+    ops::{Deref, Range},
     sync::{
         atomic::{AtomicI64, Ordering},
         Arc,
@@ -716,13 +717,11 @@ impl Register {
     }
 }
 
-/// A row is a the list of registers that hold the values for a filtered row. This row is a pointer, therefore
-/// after stepping again, row will be invalidated to be sure it doesn't point to somewhere unexpected.
-#[derive(Debug)]
-pub struct Row {
-    values: *const Register,
-    count: usize,
-}
+/// The registers that hold the values of a result row. It borrows them from the
+/// [`ProgramState`], so the statement cannot be stepped while the row is in use.
+#[derive(Debug, TransparentWrapper)]
+#[repr(transparent)]
+pub struct Row([Register]);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TxnCleanup {
@@ -1227,7 +1226,8 @@ pub struct ProgramState {
     caller: Option<CallerRegisters>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
-    pub(crate) result_row: Option<Row>,
+    /// The registers of the current result row. See [`ProgramState::row`].
+    result_row: Option<Range<usize>>,
     last_compare: Option<std::cmp::Ordering>,
     /// The DeferredSeek that waits on each table cursor. Empty until the
     /// first DeferredSeek instruction runs, because most programs have none.
@@ -1418,15 +1418,21 @@ impl std::fmt::Debug for Program {
 }
 
 // See: https://github.com/tursodatabase/turso/issues/1552
-// SAFETY: Rust cannot derive Send + Sync automatically mainly because of `Row` struct
-// as it contains a `*const Register`.
-// Program + Program State upholds Rust aliasing rules with `Row` by only giving out immutable references to
-// the internal `result_row` and by invalidating the result row whenever the program is stepped.
+// SAFETY: Rust cannot derive Send and Sync, because of the sorters, the hash tables, the
+// JSON cache and the external aggregates in the state. All of them change only through
+// `&mut ProgramState`, or while the one thread that steps the statement runs.
 unsafe impl Send for ProgramState {}
 unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// The current result row, or `None` when the last step returned no row.
+    #[inline]
+    pub(crate) fn row(&self) -> Option<&Row> {
+        let registers = self.result_row.clone()?;
+        Some(Row::wrap_ref(&self.registers[registers]))
+    }
+
     /// The start times of the statement and its transaction, fixed until the statement
     /// ends. See `ScalarFuncContext::statement_times`.
     fn times_of_statement(&mut self, connection: &Connection) -> crate::dialect::StatementTimes {
@@ -1672,7 +1678,6 @@ impl ProgramState {
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
-            // The previous result row was cleared, so its pointers are no longer used.
             self.registers.resize(max_registers);
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
@@ -3029,10 +3034,7 @@ impl Program {
         state.registers.set_value(5, p4);
         state.registers.set_int(6, p5);
         state.registers.set_value(7, Value::from_text(comment));
-        state.result_row = Some(Row {
-            values: &state.registers[0] as *const Register,
-            count: EXPLAIN_COLUMNS.len(),
-        });
+        state.result_row = Some(0..EXPLAIN_COLUMNS.len());
         state.pc += 1;
         Ok(StepResult::Row)
     }
@@ -3082,10 +3084,7 @@ impl Program {
             state
                 .registers
                 .set_value(3, Value::from_text(detail.to_string()));
-            state.result_row = Some(Row {
-                values: &state.registers[0] as *const Register,
-                count: EXPLAIN_QUERY_PLAN_COLUMNS.len(),
-            });
+            state.result_row = Some(0..EXPLAIN_QUERY_PLAN_COLUMNS.len());
             state.pc += 1;
             return Ok(StepResult::Row);
         }
@@ -3124,10 +3123,7 @@ impl Program {
             0,
             Value::from_text(crate::translate::eqp::program_plan_json(self)),
         );
-        state.result_row = Some(Row {
-            values: &state.registers[0] as *const Register,
-            count: EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(),
-        });
+        state.result_row = Some(0..EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len());
         state.pc = 1;
         Ok(StepResult::Row)
     }
@@ -4896,46 +4892,31 @@ impl<'a> FromValueRow<'a> for &'a Value {
 }
 
 impl Row {
+    /// Panics when `idx` is not less than [`Row::len`].
     pub fn get<'a, T: FromValueRow<'a> + 'a>(&'a self, idx: usize) -> Result<T> {
-        let value = unsafe {
-            self.values
-                .add(idx)
-                .as_ref()
-                .expect("row value pointer should be valid")
-        };
-        let value = match value {
-            Register::Value(value) => value,
-            _ => unreachable!("a row should be formed of values only"),
-        };
-        T::from_value(value)
+        T::from_value(self.get_value(idx))
     }
 
+    /// Panics when `idx` is not less than [`Row::len`].
     pub fn get_value(&self, idx: usize) -> &Value {
-        let value = unsafe {
-            self.values
-                .add(idx)
-                .as_ref()
-                .expect("row value pointer should be valid")
-        };
-        match value {
+        match &self.0[idx] {
             Register::Value(value) => value,
             _ => unreachable!("a row should be formed of values only"),
         }
     }
 
     pub fn get_values(&self) -> impl Iterator<Item = &Value> {
-        let values = unsafe { std::slice::from_raw_parts(self.values, self.count) };
         // This should be ownedvalues
         // TODO: add check for this
-        values.iter().map(|v| v.get_value())
+        self.0.iter().map(|v| v.get_value())
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.0.is_empty()
     }
 }
 
@@ -5540,15 +5521,8 @@ mod tests {
     }
 }
 
-/// Shuttle tests for validating the `unsafe impl Send + Sync for ProgramState` safety claims.
-///
-/// The safety claims are:
-/// 1. `Row` contains a `*const Register` pointing into `ProgramState.registers`
-/// 2. Only immutable references (`&Row`) are given out via `result_row.as_ref()`
-/// 3. `result_row` is invalidated (via `.take()`) at the start of each step iteration
-///
-/// These tests verify that the implementation correctly upholds these invariants
-/// under concurrent access patterns.
+/// Shuttle tests that move a `ProgramState` between threads and read its result
+/// row from several threads.
 
 #[cfg(all(shuttle, test))]
 mod shuttle_tests {
@@ -5562,8 +5536,7 @@ mod shuttle_tests {
         ProgramState::new(num_registers, num_cursors)
     }
 
-    /// Test that ProgramState can be safely sent between threads.
-    /// This validates the `unsafe impl Send for ProgramState` claim.
+    /// Test that ProgramState can be sent between threads.
     #[test]
     fn shuttle_program_state_send() {
         shuttle::check_random(
@@ -5602,8 +5575,8 @@ mod shuttle_tests {
         );
     }
 
-    /// Test that ProgramState with a set result_row can be safely sent.
-    /// The Row contains a raw pointer that must remain valid after the send.
+    /// Test that a ProgramState with a result row can be sent, and that the other
+    /// thread reads the same row.
     #[test]
     fn shuttle_program_state_send_with_row() {
         shuttle::check_random(
@@ -5615,19 +5588,11 @@ mod shuttle_tests {
                 state.registers.set_int(1, 2);
                 state.registers.set_int(2, 3);
 
-                // Create a result_row pointing to registers
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 3,
-                });
+                state.result_row = Some(0..3);
 
-                // Send to another thread - the pointer must remain valid
-                // because it points to memory owned by state (the registers Vec)
                 let handle = thread::spawn(move || {
-                    // The row pointer should still be valid because registers moved with state
-                    if let Some(row) = &state.result_row {
+                    if let Some(row) = state.row() {
                         assert_eq!(row.len(), 3);
-                        // Read through the pointer - this validates the pointer is still valid
                         let val = row.get::<i64>(0).unwrap();
                         assert_eq!(val, 1);
                         let val = row.get::<i64>(1).unwrap();
@@ -5646,8 +5611,7 @@ mod shuttle_tests {
         );
     }
 
-    /// Test concurrent reads of result_row through shared reference.
-    /// This validates the `unsafe impl Sync for ProgramState` claim for read access.
+    /// Test concurrent reads of the result row through a shared reference.
     #[test]
     fn shuttle_program_state_sync_concurrent_reads() {
         shuttle::check_random(
@@ -5659,10 +5623,7 @@ mod shuttle_tests {
                 state.registers.set_int(1, 43);
 
                 // Create result_row
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 2,
-                });
+                state.result_row = Some(0..2);
 
                 let state = Arc::new(state);
                 let state2 = Arc::clone(&state);
@@ -5670,21 +5631,21 @@ mod shuttle_tests {
 
                 // Multiple threads reading concurrently
                 let h1 = thread::spawn(move || {
-                    if let Some(row) = &state.result_row {
+                    if let Some(row) = state.row() {
                         let val = row.get::<i64>(0).unwrap();
                         assert_eq!(val, 42);
                     }
                 });
 
                 let h2 = thread::spawn(move || {
-                    if let Some(row) = &state2.result_row {
+                    if let Some(row) = state2.row() {
                         let val = row.get::<i64>(1).unwrap();
                         assert_eq!(val, 43);
                     }
                 });
 
                 let h3 = thread::spawn(move || {
-                    if let Some(row) = &state3.result_row {
+                    if let Some(row) = state3.row() {
                         assert_eq!(row.len(), 2);
                     }
                 });
@@ -5697,10 +5658,9 @@ mod shuttle_tests {
         );
     }
 
-    /// Test that Row values read through the pointer are consistent.
     /// Multiple threads reading the same row values should see the same data.
     #[test]
-    fn shuttle_row_pointer_consistency() {
+    fn shuttle_row_consistency() {
         shuttle::check_random(
             || {
                 let mut state = create_test_state(10, 2);
@@ -5710,10 +5670,7 @@ mod shuttle_tests {
                     state.registers.set_int(i, i as i64 * 10);
                 }
 
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 5,
-                });
+                state.result_row = Some(0..5);
 
                 let state = Arc::new(state);
                 let mut handles = vec![];
@@ -5721,7 +5678,7 @@ mod shuttle_tests {
                 for _ in 0..4 {
                     let state_clone = Arc::clone(&state);
                     let h = thread::spawn(move || {
-                        if let Some(row) = &state_clone.result_row {
+                        if let Some(row) = state_clone.row() {
                             // All threads should see the same values
                             for i in 0..5 {
                                 let val = row.get::<i64>(i).unwrap();
@@ -5750,23 +5707,14 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 state.registers.set_int(0, 100);
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 1,
-                });
+                state.result_row = Some(0..1);
 
                 // Simulate the invalidation pattern from normal_step
                 // In real code, this requires &mut self, so there's no concurrent access
                 let taken_row = state.result_row.take();
 
-                // After take(), result_row should be None
-                assert!(state.result_row.is_none());
-
-                // The taken row still holds valid data (until dropped)
-                if let Some(row) = taken_row {
-                    let val = row.get::<i64>(0).unwrap();
-                    assert_eq!(val, 100);
-                }
+                assert_eq!(taken_row, Some(0..1));
+                assert!(state.row().is_none());
             },
             1000,
         );
@@ -5781,10 +5729,7 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 state.registers.set_int(0, 1);
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 1,
-                });
+                state.result_row = Some(0..1);
 
                 // Invalidate row (simulating what normal_step does)
                 let _ = state.result_row.take();
@@ -5792,14 +5737,11 @@ mod shuttle_tests {
                 // Now safe to modify registers
                 state.registers.set_int(0, 999);
 
-                // Create new row pointing to modified registers
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 1,
-                });
+                // Create a new row of the modified registers
+                state.result_row = Some(0..1);
 
                 // New row should see new value
-                if let Some(row) = &state.result_row {
+                if let Some(row) = state.row() {
                     let val = row.get::<i64>(0).unwrap();
                     assert_eq!(val, 999);
                 }
@@ -5915,23 +5857,20 @@ mod shuttle_tests {
                 state.registers.set_int(1, 20);
                 state.registers.set_int(2, 30);
 
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 3,
-                });
+                state.result_row = Some(0..3);
 
                 let state = Arc::new(state);
                 let state2 = Arc::clone(&state);
 
                 let h1 = thread::spawn(move || {
-                    if let Some(row) = &state.result_row {
+                    if let Some(row) = state.row() {
                         let values: Vec<_> = row.get_values().collect();
                         assert_eq!(values.len(), 3);
                     }
                 });
 
                 let h2 = thread::spawn(move || {
-                    if let Some(row) = &state2.result_row {
+                    if let Some(row) = state2.row() {
                         let mut sum = 0i64;
                         for val in row.get_values() {
                             if let Value::Numeric(Numeric::Integer(i)) = val {
@@ -5961,10 +5900,7 @@ mod shuttle_tests {
                     state.registers.set_int(i, i as i64 * 100);
                 }
 
-                state.result_row = Some(Row {
-                    values: &state.registers[0] as *const Register,
-                    count: 20,
-                });
+                state.result_row = Some(0..20);
 
                 let state = Arc::new(state);
                 let mut handles = vec![];
@@ -5974,7 +5910,7 @@ mod shuttle_tests {
                     let h = thread::spawn(move || {
                         // Each thread reads different parts
                         let start = (thread_id as usize * 3) % 20;
-                        if let Some(row) = &state_clone.result_row {
+                        if let Some(row) = state_clone.row() {
                             for i in 0..3 {
                                 let idx = (start + i) % row.len();
                                 let val = row.get::<i64>(idx).unwrap();
