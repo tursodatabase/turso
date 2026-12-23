@@ -20,7 +20,7 @@ use crate::{
     io_yield_one,
     schema::{BTreeTable, Index},
     storage::{
-        pager::{BtreePageAllocMode, Pager},
+        pager::{BtreePageAllocMode, PageBytes, Pager},
         sqlite3_ondisk::{
             payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
             PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
@@ -1905,10 +1905,8 @@ impl BTreeCursor {
                     continue;
                 }
                 let mem_page = self.stack.top_ref();
-                let contents = mem_page.get_contents();
+                let (is_leaf, cell_count) = mem_page.get_contents().leaf_and_cell_count();
                 let cell_idx = self.stack.current_cell_index();
-                let cell_count = contents.cell_count();
-                let is_leaf = contents.is_leaf();
                 if cell_idx != -1 && is_leaf && cell_idx as usize + 1 < cell_count {
                     self.stack.advance();
                     return Ok(IOResult::Done(true));
@@ -2178,7 +2176,7 @@ impl BTreeCursor {
         loop {
             let (old_top_idx, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
-                let contents = page.get_contents();
+                let contents = page.get_contents().bytes();
                 (
                     self.stack.current(),
                     contents.is_leaf(),
@@ -2249,7 +2247,11 @@ impl BTreeCursor {
         // go. The caller persists the state once afterwards, before the child
         // page read below, which is the only step here that can yield.
         {
-            let contents = self.stack.get_page_contents_at_level(old_top_idx).unwrap();
+            let contents = self
+                .stack
+                .get_page_contents_at_level(old_top_idx)
+                .unwrap()
+                .bytes();
             if matches!(seek_op, SeekOp::GE { .. } | SeekOp::LE { .. }) {
                 tablebtree_search_interior::<true>(contents, rowid, seek_op, state)?;
             } else {
@@ -2258,7 +2260,7 @@ impl BTreeCursor {
 
             #[inline]
             fn tablebtree_search_interior<const INCLUSIVE: bool>(
-                contents: &PageContent,
+                contents: PageBytes<'_>,
                 rowid: i64,
                 seek_op: SeekOp,
                 state: &mut InteriorPageBinarySearchState,
@@ -2676,8 +2678,7 @@ impl BTreeCursor {
         };
         if search_tree {
             return_if_io!(self.move_to(SeekKey::TableRowId(rowid), seek_op));
-            let page = self.stack.top_ref();
-            let contents = page.get_contents();
+            let contents = self.stack.top_ref().get_contents().bytes();
             turso_assert!(
                 contents.is_leaf(),
                 "tablebtree_seek() called on non-leaf page"
@@ -2703,7 +2704,7 @@ impl BTreeCursor {
         let outcome = Self::tablebtree_leaf_search(
             rowid,
             seek_op,
-            self.stack.top_ref().get_contents(),
+            self.stack.top_ref().get_contents().bytes(),
             &mut search,
         )?;
         self.seek_state = CursorSeekState::LeafPageBinarySearch { state: search };
@@ -2746,7 +2747,7 @@ impl BTreeCursor {
         let (seek, cell_count) = {
             let page = self.stack.top_ref();
             turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
-            let contents = page.get_contents();
+            let contents = page.get_contents().bytes();
             if !contents.is_table() || !contents.is_leaf() {
                 return Ok(CurrentTableLeafSeek::SearchFromRoot);
             }
@@ -2806,7 +2807,7 @@ impl BTreeCursor {
     fn tablebtree_leaf_search(
         rowid: i64,
         seek_op: SeekOp,
-        contents: &PageContent,
+        contents: PageBytes<'_>,
         state: &mut LeafPageBinarySearchState,
     ) -> Result<LeafSearchOutcome> {
         if matches!(seek_op, SeekOp::GE { eq_only: true }) {
@@ -2819,7 +2820,7 @@ impl BTreeCursor {
         fn leaf_search<const EXACT_FORWARD: bool>(
             rowid: i64,
             seek_op: SeekOp,
-            contents: &PageContent,
+            contents: PageBytes<'_>,
             state: &mut LeafPageBinarySearchState,
         ) -> Result<LeafSearchOutcome> {
             let seek_op = if EXACT_FORWARD {
@@ -4268,18 +4269,18 @@ impl BTreeCursor {
                         let cell_pointer_array_offset =
                             old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
+                        let bytes = old_page_contents.bytes();
                         for cell_idx in 0..cell_count {
-                            let cell_pointer = old_page_contents.read_u16_no_offset(
+                            let cell_pointer = bytes.read_u16_no_offset(
                                 cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
                             );
-                            let (cell_start, cell_len, _) = old_page_contents
-                                .cell_get_raw_region_at(
-                                    cell_pointer as usize,
-                                    usable_space,
-                                    max_local,
-                                    min_local,
-                                    page_type,
-                                )?;
+                            let (cell_start, cell_len, _) = bytes.cell_get_raw_region_at(
+                                cell_pointer as usize,
+                                usable_space,
+                                max_local,
+                                min_local,
+                                page_type,
+                            )?;
                             cell_array.cells.push(CellRef {
                                 source: CellSource::Page(i as u8),
                                 start: cell_start as u16,
@@ -5303,7 +5304,7 @@ impl BTreeCursor {
 
                 let cell = crate::storage::sqlite3_ondisk::read_btree_cell(
                     cell_buf,
-                    contents,
+                    contents.page_type().unwrap(),
                     0,
                     usable_space,
                 )
@@ -5523,7 +5524,7 @@ impl BTreeCursor {
                     let cell_buf: &[u8] = &cells_debug[current_index_cell - 1];
                     let cell = crate::storage::sqlite3_ondisk::read_btree_cell(
                         cell_buf,
-                        contents,
+                        contents.page_type().unwrap(),
                         0,
                         usable_space,
                     )
@@ -8475,8 +8476,7 @@ impl BTreeCursor {
             // read already found where it starts.
             if size <= self.payload_limits.max_local_table {
                 let start = noted.start as usize;
-                let contents = self.stack.top_ref().get_contents();
-                if start + size <= contents.as_ptr().len() {
+                if start + size <= self.payload_limits.usable_size {
                     return Ok(IOResult::Done(Some(LocatedPayload {
                         start,
                         local_len: size,
@@ -9794,8 +9794,9 @@ fn find_free_slot(
     const CELL_SIZE_MIN: usize = 4;
     // NOTE: freelist is in ascending order of keys and pc
     // unuse_space is reserved bytes at the end of page, therefore we must substract from maxpc
+    let bytes = page_ref.bytes();
     let mut prev_block = None;
-    let mut cur_block = match page_ref.first_freeblock() {
+    let mut cur_block = match bytes.first_freeblock() {
         0 => None,
         first_block => Some(first_block as usize),
     };
@@ -9811,7 +9812,7 @@ fn find_free_slot(
             let cur_u16: u16 = cur
                 .try_into()
                 .unwrap_or_else(|_| panic!("cur={cur} is too large to fit in a u16"));
-            let (next, size) = page_ref.read_freeblock(cur_u16);
+            let (next, size) = bytes.read_freeblock(cur_u16);
             (next as usize, size as usize)
         };
 
@@ -10335,8 +10336,9 @@ fn free_cell_range(
     if unlikely(end > usable_space) {
         return_corrupt!("free_cell_range: freed range extends beyond usable space: offset={offset} len={len} end={end} usable_space={usable_space}");
     }
-    let cur_content_area = page.cell_content_area() as usize;
-    let first_block = page.first_freeblock() as usize;
+    let bytes = page.bytes();
+    let cur_content_area = bytes.cell_content_area() as usize;
+    let first_block = bytes.first_freeblock() as usize;
     if first_block == 0 {
         if unlikely(offset < cur_content_area) {
             return_corrupt!("free_cell_range: free block before content area: offset={offset} cell_content_area={cur_content_area}");
@@ -10372,7 +10374,7 @@ fn free_cell_range(
             break;
         }
         prev_block = Some(next);
-        next_block = match page.read_u16_no_offset(next) {
+        next_block = match bytes.read_u16_no_offset(next) {
             // Freed range extends beyond the last freeblock, so we are creating a new freeblock.
             0 => None,
             next => Some(next as usize),
@@ -10396,14 +10398,14 @@ fn free_cell_range(
                 return_corrupt!("free_cell_range: freed range overlaps next freeblock: end={end} next_block={next}");
             }
             removed_fragmentation = (next - end) as u8;
-            let next_size = page.read_u16_no_offset(next + 2) as usize;
+            let next_size = bytes.read_u16_no_offset(next + 2) as usize;
             end = next + next_size;
             if unlikely(end > usable_space) {
                 return_corrupt!("free_cell_range: coalesced block extends beyond page: offset={offset} len={len} end={end} usable_space={usable_space}");
             }
             size = end - offset;
             // Since we merged the two freeblocks, we need to update the next_block to the next freeblock in the list.
-            next_block = match page.read_u16_no_offset(next) {
+            next_block = match bytes.read_u16_no_offset(next) {
                 0 => None,
                 next => Some(next as usize),
             };
@@ -10412,7 +10414,7 @@ fn free_cell_range(
 
     // If the freed range extends into the previous freeblock, we will merge them similarly as above.
     if let Some(prev) = prev_block {
-        let prev_size = page.read_u16_no_offset(prev + 2) as usize;
+        let prev_size = bytes.read_u16_no_offset(prev + 2) as usize;
         let prev_end = prev + prev_size;
         if unlikely(prev_end > offset) {
             return_corrupt!(
@@ -10428,7 +10430,7 @@ fn free_cell_range(
         }
     }
 
-    let cur_frag_free_bytes = page.num_frag_free_bytes();
+    let cur_frag_free_bytes = bytes.num_frag_free_bytes();
     if unlikely(removed_fragmentation > cur_frag_free_bytes) {
         return_corrupt!("free_cell_range: invalid fragmentation count: removed_fragmentation={removed_fragmentation} num_frag_free_bytes={cur_frag_free_bytes}");
     }
@@ -10767,7 +10769,8 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
                 "new_offset exceeds PageSize::MAX",
                 { "new_offset": new_offset, "page_size_max": PageSize::MAX }
             );
-            page.write_u16_no_offset(pointer_location, new_offset as u16);
+            buffer[pointer_location..pointer_location + CELL_PTR_SIZE_BYTES]
+                .copy_from_slice(&(new_offset as u16).to_be_bytes());
         }
 
         page.write_cell_content_area(cbrk);
@@ -10789,9 +10792,10 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     let min_local = payload_overflow_threshold_min(page_type, usable_space);
 
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
+    let bytes = page.bytes();
     for i in 0..cell_count {
-        let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page.cell_get_raw_region_at(
+        let pc = bytes.read_u16_no_offset(cell_offset + (i * 2));
+        let (_, size, _) = bytes.cell_get_raw_region_at(
             pc as usize,
             usable_space,
             max_local,
@@ -10914,6 +10918,7 @@ fn _insert_into_cell(
         "attempting to add cell to incorrect place",
         { "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cell_count(), "page_type": format!("{:?}", page.page_type()) }
     );
+    let cell_count = page.cell_count();
     let already_has_overflow = page.has_overflow_cells();
     let free = compute_free_space(page, usable_space)?;
     let enough_space = if already_has_overflow && !allow_regular_insert_despite_overflow {
@@ -10947,7 +10952,7 @@ fn _insert_into_cell(
     }
     turso_assert_less_than_or_equal!(
         cell_idx,
-        page.cell_count(),
+        cell_count,
         "cell_idx > cell_count without overflow cells"
     );
 
@@ -10965,11 +10970,11 @@ fn _insert_into_cell(
     buf[new_cell_data_pointer as usize..new_cell_data_pointer as usize + payload.len()]
         .copy_from_slice(payload);
     //  memmove(pIns+2, pIns, 2*(pPage->nCell - i));
-    let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
+    let cell_pointer_array_start = page.cell_pointer_array_offset();
     let cell_pointer_cur_idx = cell_pointer_array_start + (CELL_PTR_SIZE_BYTES * cell_idx);
 
     // move existing pointers forward by CELL_PTR_SIZE_BYTES...
-    let n_cells_forward = page.cell_count() - cell_idx;
+    let n_cells_forward = cell_count - cell_idx;
     let n_bytes_forward = CELL_PTR_SIZE_BYTES * n_cells_forward;
     if n_bytes_forward > 0 {
         buf.copy_within(
@@ -10978,10 +10983,11 @@ fn _insert_into_cell(
         );
     }
     // ...and insert new cell pointer at the current index
-    page.write_u16_no_offset(cell_pointer_cur_idx, new_cell_data_pointer);
+    buf[cell_pointer_cur_idx..cell_pointer_cur_idx + CELL_PTR_SIZE_BYTES]
+        .copy_from_slice(&new_cell_data_pointer.to_be_bytes());
 
     // update cell count
-    let new_n_cells = (page.cell_count() + 1) as u16;
+    let new_n_cells = (cell_count + 1) as u16;
     page.write_cell_count(new_n_cells);
     debug_validate_cells!(page, usable_space);
     Ok(())
@@ -11013,6 +11019,7 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
     // Usable space, not the same as free space, simply means:
     // space that is not reserved for extensions by sqlite. Usually reserved_space is 0.
 
+    let page = page.bytes();
     let header = page.btree_free_space_fields();
     let first_cell = page.offset() + header.header_size + (2 * header.cell_count);
     if unlikely(first_cell > usable_space) {
@@ -11114,11 +11121,12 @@ fn allocate_cell_space(
         amount = MINIMUM_CELL_SIZE;
     }
 
-    let unallocated_region_start = page_ref.unallocated_region_start();
-    let mut cell_content_area_start = page_ref.cell_content_area() as usize;
+    let bytes = page_ref.bytes();
+    let unallocated_region_start = bytes.unallocated_region_start();
+    let mut cell_content_area_start = bytes.cell_content_area() as usize;
 
     // there are free blocks and enough space to fit a new 2-byte cell pointer
-    if page_ref.first_freeblock() != 0
+    if bytes.first_freeblock() != 0
         && unallocated_region_start + CELL_PTR_SIZE_BYTES <= cell_content_area_start
     {
         // find slot
@@ -11467,15 +11475,17 @@ fn delete_may_need_balancing(
 fn drop_cell(page: &PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
     let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
-    if page.cell_count() > 1 {
+    let cell_count = page.cell_count();
+    if cell_count > 1 {
         shift_pointers_left(page, cell_idx);
     } else {
         page.write_cell_content_area(usable_space);
         page.write_first_freeblock(0);
         page.write_fragmented_bytes_count(0);
     }
-    page.write_cell_count(page.cell_count() as u16 - 1);
+    page.write_cell_count(cell_count as u16 - 1);
 
+    #[cfg(debug_assertions)]
     for overflow_cell in page.overflow_cells().iter() {
         turso_debug_assert!(
             overflow_cell.index <= cell_idx,
@@ -11615,13 +11625,14 @@ fn cmp_index_payloads(a: &[u8], b: &[u8], key_info: &[crate::types::KeyInfo]) ->
 /// the empty space that's not needed
 #[inline]
 fn shift_pointers_left(page: &PageContent, cell_idx: usize) {
-    turso_assert_greater_than!(page.cell_count(), 0);
-    let buf = page.as_ptr();
-    let (start, _) = page.cell_pointer_array_offset_and_size();
-    let start = start + (cell_idx * 2) + 2;
-    let right_cells = page.cell_count() - cell_idx - 1;
+    let bytes = page.bytes();
+    let cell_count = bytes.cell_count();
+    turso_assert_greater_than!(cell_count, 0);
+    let start = bytes.cell_pointer_array_offset() + (cell_idx * 2) + 2;
+    let right_cells = cell_count - cell_idx - 1;
     let amount_to_shift = right_cells * 2;
-    buf.copy_within(start..start + amount_to_shift, start - 2);
+    page.as_ptr()
+        .copy_within(start..start + amount_to_shift, start - 2);
 }
 
 #[cfg(test)]
@@ -16684,7 +16695,7 @@ mod tests {
                     "freeblock before cell content area"
                 );
                 assert!(cur + 4 <= usable_space, "freeblock header out of bounds");
-                let (next, size_u16) = page.read_freeblock(cur as u16);
+                let (next, size_u16) = page.bytes().read_freeblock(cur as u16);
                 let size = size_u16 as usize;
                 assert!(size >= 4, "freeblock size too small");
                 assert!(

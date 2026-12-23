@@ -313,166 +313,94 @@ mod page_inner {
     }
 }
 
-impl PageInner {
+/// The bytes of a page, to read several things from it. [PageInner] loads the address, the
+/// length and the header offset of its bytes again for each read, and the compiler cannot
+/// combine those loads, because the fields are atomic. A [PageBytes] loads them once.
+#[derive(Clone, Copy)]
+pub(super) struct PageBytes<'a> {
+    bytes: &'a [u8],
+    header_offset: usize,
+}
+
+impl<'a> PageBytes<'a> {
+    /// The position where page content starts, as [PageInner::offset] gives it.
+    #[inline(always)]
+    pub(super) fn offset(self) -> usize {
+        self.header_offset
+    }
+
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn read_u8(&self, pos: usize) -> u8 {
-        let buf = self.as_ptr();
-        buf[self.offset() + pos]
+    fn read_u8(self, pos: usize) -> u8 {
+        let buf = self.bytes;
+        buf[self.header_offset + pos]
     }
 
     /// Read a u16 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn read_u16(&self, pos: usize) -> u16 {
-        let pos = self.offset() + pos;
-        let bytes = &self.as_ptr()[pos..pos + 2];
+    fn read_u16(self, pos: usize) -> u16 {
+        let pos = self.header_offset + pos;
+        let bytes = &self.bytes[pos..pos + 2];
         u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline]
-    fn read_u32(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
-        read_u32(buf, self.offset() + pos)
-    }
-
-    /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset() + pos] = value;
-    }
-
-    /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+    fn read_u32(self, pos: usize) -> u32 {
+        let buf = self.bytes;
+        read_u32(buf, self.header_offset + pos)
     }
 
     #[inline]
-    pub fn page_type(&self) -> crate::Result<PageType> {
+    pub(super) fn page_type(self) -> crate::Result<PageType> {
         self.read_u8(BTREE_PAGE_TYPE).try_into()
     }
 
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
+    pub(super) fn read_u16_no_offset(self, pos: usize) -> u16 {
+        let buf = self.bytes;
         u16::from_be_bytes([buf[pos], buf[pos + 1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
+    fn read_u32_no_offset(self, pos: usize) -> u32 {
+        let buf = self.bytes;
         u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
     }
 
-    /// Write a u16 at the given absolute offset (no db header offset).
-    #[inline(always)]
-    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a u32 at the given absolute offset (no db header offset).
-    #[inline(always)]
-    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
-    }
-
-    pub(super) fn write_page_type(&self, value: u8) {
-        self.write_u8(BTREE_PAGE_TYPE, value);
-    }
-
-    pub(super) fn write_rightmost_ptr(&self, value: u32) {
-        self.write_u32(BTREE_RIGHTMOST_PTR, value);
-    }
-
-    pub(super) fn write_first_freeblock(&self, value: u16) {
-        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
-    }
-
-    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
-        self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
-        self.write_freeblock_size(offset, size);
-    }
-
-    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
-        self.write_u16_no_offset(offset as usize + 2, size);
-    }
-
-    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
-        self.write_u16_no_offset(offset as usize, next_block);
-    }
-
-    pub(super) fn read_freeblock(&self, offset: u16) -> (u16, u16) {
+    #[inline]
+    pub(super) fn read_freeblock(self, offset: u16) -> (u16, u16) {
         (
             self.read_u16_no_offset(offset as usize),
             self.read_u16_no_offset(offset as usize + 2),
         )
     }
 
-    #[inline(always)]
-    pub(super) fn write_cell_count(&self, value: u16) {
-        self.write_u16(BTREE_CELL_COUNT, value);
-    }
-
-    #[inline(always)]
-    pub(super) fn write_cell_content_area(&self, value: usize) {
-        turso_debug_assert!(value <= PageSize::MAX as usize);
-        let value = value as u16;
-        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
-    }
-
-    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
-        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
-    }
-
     #[inline]
-    pub fn first_freeblock(&self) -> u16 {
+    pub(super) fn first_freeblock(self) -> u16 {
         self.read_u16(BTREE_FIRST_FREEBLOCK)
     }
 
     #[inline(always)]
-    pub fn cell_count(&self) -> usize {
+    pub(super) fn cell_count(self) -> usize {
         self.read_u16(BTREE_CELL_COUNT) as usize
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_size(&self) -> usize {
+    fn cell_pointer_array_size(self) -> usize {
         self.cell_count() * CELL_PTR_SIZE_BYTES
     }
 
     #[inline]
-    pub fn unallocated_region_start(&self) -> usize {
+    pub(super) fn unallocated_region_start(self) -> usize {
         let (cell_ptr_array_start, cell_ptr_array_size) = self.cell_pointer_array_offset_and_size();
         cell_ptr_array_start + cell_ptr_array_size
     }
 
     #[inline]
-    pub fn unallocated_region_size(&self) -> usize {
-        self.cell_content_area() as usize - self.unallocated_region_start()
-    }
-
-    #[inline]
-    pub fn cell_content_area(&self) -> u32 {
+    pub(super) fn cell_content_area(self) -> u32 {
         let offset = self.read_u16(BTREE_CELL_CONTENT_AREA);
         if offset == 0 {
             PageSize::MAX
@@ -482,21 +410,21 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn header_size(&self) -> usize {
+    fn header_size(self) -> usize {
         let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
         (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
             + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
     }
 
     #[inline]
-    pub fn num_frag_free_bytes(&self) -> u8 {
+    pub(super) fn num_frag_free_bytes(self) -> u8 {
         self.read_u8(BTREE_FRAGMENTED_BYTES_COUNT)
     }
 
     #[inline(always)]
-    pub(super) fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
-        let buf = self.as_ptr();
-        let header = self.offset();
+    pub(super) fn btree_free_space_fields(self) -> BtreeFreeSpaceFields {
+        let buf = self.bytes;
+        let header = self.header_offset;
         let window = &buf[header..header + LEAF_PAGE_HEADER_SIZE_BYTES];
         let is_interior = window[BTREE_PAGE_TYPE] <= PageType::TableInterior as u8;
         let cell_content_area = u16::from_be_bytes([
@@ -522,7 +450,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn rightmost_pointer(&self) -> crate::Result<Option<u32>> {
+    fn rightmost_pointer(self) -> crate::Result<Option<u32>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => {
                 Ok(Some(self.read_u32(BTREE_RIGHTMOST_PTR)))
@@ -533,19 +461,19 @@ impl PageInner {
 
     /// Where the page number of the rightmost child is in the bytes of this page.
     #[inline]
-    pub(super) fn rightmost_pointer_offset(&self) -> crate::Result<Option<usize>> {
+    fn rightmost_pointer_offset(self) -> crate::Result<Option<usize>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => {
-                Ok(Some(self.offset() + BTREE_RIGHTMOST_PTR))
+                Ok(Some(self.header_offset + BTREE_RIGHTMOST_PTR))
             }
             PageType::IndexLeaf | PageType::TableLeaf => Ok(None),
         }
     }
 
     #[inline]
-    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'_>> {
+    pub(super) fn cell_get(self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'a>> {
         tracing::trace!("cell_get(idx={})", idx);
-        let buf = self.as_ptr();
+        let buf = self.bytes;
 
         let ncells = self.cell_count();
         turso_assert_less_than!(idx, ncells,
@@ -556,13 +484,13 @@ impl PageInner {
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
 
-        read_btree_cell(buf, self, cell_pointer, usable_size)
+        read_btree_cell(buf, self.page_type()?, cell_pointer, usable_size)
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_interior_read_rowid(self, idx: usize) -> crate::Result<i64> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableInterior)));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -575,12 +503,12 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+    fn cell_interior_read_left_child_page(self, idx: usize) -> crate::Result<u32> {
         turso_debug_assert!(matches!(
             self.page_type(),
             Ok(PageType::TableInterior) | Ok(PageType::IndexInterior)
         ));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -599,7 +527,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_leaf_read_rowid(self, idx: usize) -> crate::Result<i64> {
         Ok(self.cell_table_leaf_read_header(idx)?.rowid)
     }
 
@@ -607,13 +535,13 @@ impl PageInner {
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
-    pub(super) fn decode_leaf_cell_without_overflow(
-        &self,
+    fn decode_leaf_cell_without_overflow(
+        self,
         cell_index: usize,
         limits: &PayloadLimits,
     ) -> Option<(usize, usize)> {
-        let buf = self.as_ptr();
-        let header = self.offset();
+        let buf = self.bytes;
+        let header = self.header_offset;
         let page_type = *buf.get(header + BTREE_PAGE_TYPE)?;
         let is_table = page_type == PageType::TableLeaf as u8;
         if !is_table && page_type != PageType::IndexLeaf as u8 {
@@ -645,14 +573,11 @@ impl PageInner {
     /// Reads the two varints that start a table leaf cell: the payload size
     /// and the rowid. The payload starts right after them.
     #[inline(always)]
-    pub(super) fn cell_table_leaf_read_header(
-        &self,
-        idx: usize,
-    ) -> crate::Result<TableLeafCellHeader> {
+    fn cell_table_leaf_read_header(self, idx: usize) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let pointer_slot =
-            self.offset() + LEAF_PAGE_HEADER_SIZE_BYTES + (idx * CELL_PTR_SIZE_BYTES);
+            self.header_offset + LEAF_PAGE_HEADER_SIZE_BYTES + (idx * CELL_PTR_SIZE_BYTES);
         // Bound-check the array entry: `idx` is the untrusted on-disk cell count.
         crate::assert_or_bail_corrupt!(
             pointer_slot + CELL_PTR_SIZE_BYTES <= buf.len(),
@@ -679,12 +604,12 @@ impl PageInner {
     ///
     /// Returns: (payload_slice, offset of the payload on the page, payload_size, first_overflow_page)
     #[inline(always)]
-    pub(super) fn cell_read_payload_at(
-        &self,
+    fn cell_read_payload_at(
+        self,
         cell_idx: usize,
         limits: PayloadLimits,
-    ) -> crate::Result<(&[u8], usize, u64, Option<u32>)> {
-        let buf = self.as_ptr();
+    ) -> crate::Result<(&'a [u8], usize, u64, Option<u32>)> {
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (cell_idx * CELL_PTR_SIZE_BYTES);
         let cell_offset = self.read_u16(cell_pointer) as usize;
@@ -759,7 +684,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+    fn cell_pointer_array_offset_and_size(self) -> (usize, usize) {
         (
             self.cell_pointer_array_offset(),
             self.cell_pointer_array_size(),
@@ -767,20 +692,20 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset(&self) -> usize {
-        self.offset() + self.header_size()
+    pub(super) fn cell_pointer_array_offset(self) -> usize {
+        self.header_offset + self.header_size()
     }
 
     #[inline]
-    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
+    fn cell_get_raw_start_offset(self, idx: usize) -> usize {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
     }
 
     #[inline]
-    pub fn cell_get_raw_region(
-        &self,
+    pub(super) fn cell_get_raw_region(
+        self,
         idx: usize,
         usable_size: usize,
     ) -> crate::Result<(usize, usize)> {
@@ -788,8 +713,8 @@ impl PageInner {
         Ok((start, len))
     }
 
-    pub(super) fn cell_get_raw_region_and_overflow(
-        &self,
+    fn cell_get_raw_region_and_overflow(
+        self,
         idx: usize,
         usable_size: usize,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
@@ -810,8 +735,8 @@ impl PageInner {
     // Always inlined: the balance and defragment loops call it once for each
     // cell of a page, and a call returns its Result through memory.
     #[inline(always)]
-    pub(super) fn _cell_get_raw_region_faster(
-        &self,
+    fn _cell_get_raw_region_faster(
+        self,
         idx: usize,
         usable_size: usize,
         cell_count: usize,
@@ -831,14 +756,14 @@ impl PageInner {
     /// type for each cell to find the array.
     #[inline(always)]
     pub(super) fn cell_get_raw_region_at(
-        &self,
+        self,
         start: usize,
         usable_size: usize,
         max_local: usize,
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
@@ -921,14 +846,14 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn is_leaf(&self) -> bool {
+    pub(super) fn is_leaf(self) -> bool {
         self.read_u8(BTREE_PAGE_TYPE) > PageType::TableInterior as u8
     }
 
     #[inline(always)]
-    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
-        let buf = self.as_ptr();
-        let base = self.offset();
+    fn leaf_and_cell_count(self) -> (bool, usize) {
+        let buf = self.bytes;
+        let base = self.header_offset;
         let header = &buf[base..base + BTREE_CELL_COUNT + 2];
         (
             header[BTREE_PAGE_TYPE] > PageType::TableInterior as u8,
@@ -939,9 +864,274 @@ impl PageInner {
     /// True for table pages (interior or leaf). A corrupt page type byte
     /// answers false; the record reader reports it when it parses the cell.
     #[inline(always)]
-    pub(super) fn is_table(&self) -> bool {
+    pub(super) fn is_table(self) -> bool {
         let page_type = self.read_u8(BTREE_PAGE_TYPE);
         page_type == PageType::TableLeaf as u8 || page_type == PageType::TableInterior as u8
+    }
+}
+
+impl PageInner {
+    /// The bytes of this page, for a run of reads with no write in between.
+    #[inline(always)]
+    pub(super) fn bytes(&self) -> PageBytes<'_> {
+        PageBytes {
+            bytes: self.as_ptr(),
+            header_offset: self.offset(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn page_type(&self) -> crate::Result<PageType> {
+        self.bytes().page_type()
+    }
+
+    #[inline(always)]
+    pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
+        self.bytes().read_u16_no_offset(pos)
+    }
+
+    #[inline(always)]
+    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
+        self.bytes().read_u32_no_offset(pos)
+    }
+
+    #[inline(always)]
+    pub fn first_freeblock(&self) -> u16 {
+        self.bytes().first_freeblock()
+    }
+
+    #[inline(always)]
+    pub fn cell_count(&self) -> usize {
+        self.bytes().cell_count()
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_pointer_array_size(&self) -> usize {
+        self.bytes().cell_pointer_array_size()
+    }
+
+    #[inline(always)]
+    pub fn unallocated_region_start(&self) -> usize {
+        self.bytes().unallocated_region_start()
+    }
+
+    #[inline(always)]
+    pub fn cell_content_area(&self) -> u32 {
+        self.bytes().cell_content_area()
+    }
+
+    #[inline(always)]
+    pub(super) fn header_size(&self) -> usize {
+        self.bytes().header_size()
+    }
+
+    #[inline(always)]
+    pub fn num_frag_free_bytes(&self) -> u8 {
+        self.bytes().num_frag_free_bytes()
+    }
+
+    #[inline(always)]
+    pub fn rightmost_pointer(&self) -> crate::Result<Option<u32>> {
+        self.bytes().rightmost_pointer()
+    }
+
+    #[inline(always)]
+    pub(super) fn rightmost_pointer_offset(&self) -> crate::Result<Option<usize>> {
+        self.bytes().rightmost_pointer_offset()
+    }
+
+    #[inline(always)]
+    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'_>> {
+        self.bytes().cell_get(idx, usable_size)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+        self.bytes().cell_interior_read_left_child_page(idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+        self.bytes().cell_table_leaf_read_rowid(idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn decode_leaf_cell_without_overflow(
+        &self,
+        cell_index: usize,
+        limits: &PayloadLimits,
+    ) -> Option<(usize, usize)> {
+        self.bytes()
+            .decode_leaf_cell_without_overflow(cell_index, limits)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_table_leaf_read_header(
+        &self,
+        idx: usize,
+    ) -> crate::Result<TableLeafCellHeader> {
+        self.bytes().cell_table_leaf_read_header(idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_read_payload_at(
+        &self,
+        cell_idx: usize,
+        limits: PayloadLimits,
+    ) -> crate::Result<(&[u8], usize, u64, Option<u32>)> {
+        self.bytes().cell_read_payload_at(cell_idx, limits)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+        self.bytes().cell_pointer_array_offset_and_size()
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_pointer_array_offset(&self) -> usize {
+        self.bytes().cell_pointer_array_offset()
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
+        self.bytes().cell_get_raw_start_offset(idx)
+    }
+
+    #[inline(always)]
+    pub fn cell_get_raw_region(
+        &self,
+        idx: usize,
+        usable_size: usize,
+    ) -> crate::Result<(usize, usize)> {
+        self.bytes().cell_get_raw_region(idx, usable_size)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_get_raw_region_and_overflow(
+        &self,
+        idx: usize,
+        usable_size: usize,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        self.bytes()
+            .cell_get_raw_region_and_overflow(idx, usable_size)
+    }
+
+    #[inline(always)]
+    pub(super) fn _cell_get_raw_region_faster(
+        &self,
+        idx: usize,
+        usable_size: usize,
+        cell_count: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        self.bytes()._cell_get_raw_region_faster(
+            idx,
+            usable_size,
+            cell_count,
+            max_local,
+            min_local,
+            page_type,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn is_leaf(&self) -> bool {
+        self.bytes().is_leaf()
+    }
+
+    #[inline(always)]
+    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
+        self.bytes().leaf_and_cell_count()
+    }
+
+    #[inline(always)]
+    pub(super) fn is_table(&self) -> bool {
+        self.bytes().is_table()
+    }
+
+    /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u8(&self, pos: usize, value: u8) {
+        tracing::trace!("write_u8(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[self.offset() + pos] = value;
+    }
+
+    /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u16(&self, pos: usize, value: u16) {
+        tracing::trace!("write_u16(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u32(&self, pos: usize, value: u32) {
+        tracing::trace!("write_u32(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u16 at the given absolute offset (no db header offset).
+    #[inline(always)]
+    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
+        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u32 at the given absolute offset (no db header offset).
+    #[inline(always)]
+    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
+        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub(super) fn write_page_type(&self, value: u8) {
+        self.write_u8(BTREE_PAGE_TYPE, value);
+    }
+
+    pub(super) fn write_rightmost_ptr(&self, value: u32) {
+        self.write_u32(BTREE_RIGHTMOST_PTR, value);
+    }
+
+    pub(super) fn write_first_freeblock(&self, value: u16) {
+        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
+    }
+
+    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
+        self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
+        self.write_freeblock_size(offset, size);
+    }
+
+    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
+        self.write_u16_no_offset(offset as usize + 2, size);
+    }
+
+    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
+        self.write_u16_no_offset(offset as usize, next_block);
+    }
+
+    #[inline(always)]
+    pub(super) fn write_cell_count(&self, value: u16) {
+        self.write_u16(BTREE_CELL_COUNT, value);
+    }
+
+    #[inline(always)]
+    pub(super) fn write_cell_content_area(&self, value: usize) {
+        turso_debug_assert!(value <= PageSize::MAX as usize);
+        let value = value as u16;
+        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
+    }
+
+    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
+        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
     }
 
     fn write_database_header(&self, header: &DatabaseHeader) {

@@ -841,11 +841,10 @@ pub struct IndexLeafCell<'a> {
 /// buffer input "page" is static because we want the cell to point to the data in the page in case it has any payload.
 pub(super) fn read_btree_cell<'a>(
     page: &'a [u8],
-    page_content: &PageContent,
+    page_type: PageType,
     pos: usize,
     usable_size: usize,
 ) -> Result<BTreeCell<'a>> {
-    let page_type = page_content.page_type()?;
     let max_local = payload_overflow_threshold_max(page_type, usable_size);
     let min_local = payload_overflow_threshold_min(page_type, usable_size);
     match page_type {
