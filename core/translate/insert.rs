@@ -4245,10 +4245,8 @@ fn emit_insert_select_into_temp_table(
         cursor: temp_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        // since we are not doing an Insn::NewRowid or an Insn::NotExists here, we need to seek to ensure the insertion happens in the correct place.
-        flag: InsertFlags::new()
-            .require_seek()
-            .is_ephemeral_table_insert(),
+        // NewRowid put the cursor after the last row, so the insert needs no seek.
+        flag: InsertFlags::new().is_ephemeral_table_insert(),
         table_name: CompactString::default(),
     });
     // loop back

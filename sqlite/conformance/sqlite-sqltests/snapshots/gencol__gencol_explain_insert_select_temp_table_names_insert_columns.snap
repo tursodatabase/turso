@@ -27,7 +27,7 @@ addr  opcode         p1  p2  p3  p4              p5  comment
   10    Yield         2  15   0                   0
   11    MakeRecord    3   2   5                   0  r[5]=mkrec(r[3..4])
   12    NewRowid      2   6   0                   0  r[6]=rowid
-  13    Insert        2   5   6                   6  intkey=r[6] data=r[5]
+  13    Insert        2   5   6                   4  intkey=r[6] data=r[5]
   14  Goto            0  10   0                   0
   15  OpenWrite       1   2   0                   0  root=2; iDb=0
   16  Rewind          2  31   0                   0  Rewind  ephemeral(t)
