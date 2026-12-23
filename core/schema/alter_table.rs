@@ -5,6 +5,7 @@ use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
     extract_view_columns, takes_renamed_column_name, ViewColumnSchema, ViewTable,
 };
+use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
 use crate::util::normalize_ident;
 use crate::{
@@ -466,39 +467,117 @@ mod rename_column_view {
             outer_scopes: &[&[ViewSourceInfo]],
             changed: &mut bool,
         ) -> Result<Vec<ViewSourceInfo>> {
-            let first_source = self.rewrite_select_table(
+            let mut sources = Vec::new();
+            self.rewrite_from_item(
                 &mut from_clause.select,
-                &[],
+                true,
+                &mut sources,
                 ctes,
                 outer_scopes,
                 changed,
             )?;
-            let mut sources = vec![first_source];
-
             for join in &mut from_clause.joins {
-                let right_source = self.rewrite_select_table(
-                    &mut join.table,
-                    &sources,
-                    ctes,
-                    outer_scopes,
-                    changed,
-                )?;
-                sources.push(right_source);
-                match &mut join.constraint {
-                    Some(ast::JoinConstraint::On(expr)) => {
-                        self.rewrite_expr(expr, &sources, outer_scopes, changed)?;
+                self.rewrite_join(join, &mut sources, ctes, outer_scopes, changed)?;
+            }
+            Ok(sources)
+        }
+
+        /// Rewrites `join`, a join of a FROM list whose items before it put
+        /// `sources` in scope, and adds the sources of its item.
+        fn rewrite_join(
+            &mut self,
+            join: &mut ast::JoinedSelectTable,
+            sources: &mut Vec<ViewSourceInfo>,
+            ctes: &HashMap<String, ViewSourceInfo>,
+            outer_scopes: &[&[ViewSourceInfo]],
+            changed: &mut bool,
+        ) -> Result<()> {
+            self.rewrite_from_item(&mut join.table, false, sources, ctes, outer_scopes, changed)?;
+            match &mut join.constraint {
+                Some(ast::JoinConstraint::On(expr)) => {
+                    self.rewrite_expr(expr, sources, outer_scopes, changed)?;
+                }
+                Some(ast::JoinConstraint::Using(cols)) => {
+                    let (right_source, left_sources) = sources
+                        .split_last()
+                        .expect("sources should include the right-hand side join source");
+                    *changed |= self.rewrite_using_columns(cols, left_sources, right_source);
+                }
+                None => {}
+            }
+            Ok(())
+        }
+
+        /// Rewrites the FROM item `select_table`, and adds the sources that it
+        /// puts in scope to `sources`. A group in parentheses puts its items
+        /// in scope as the planner reads it ([from_group]), so in
+        /// `FROM (t)`, the name `t` names the table. `starts_list` is true
+        /// for the first item of its FROM list.
+        fn rewrite_from_item(
+            &mut self,
+            select_table: &mut ast::SelectTable,
+            starts_list: bool,
+            sources: &mut Vec<ViewSourceInfo>,
+            ctes: &HashMap<String, ViewSourceInfo>,
+            outer_scopes: &[&[ViewSourceInfo]],
+            changed: &mut bool,
+        ) -> Result<()> {
+            match from_group(select_table, starts_list) {
+                Some(FromGroup::PartOfList) => {
+                    let ast::SelectTable::Sub(from, _) = select_table else {
+                        unreachable!("only a group in parentheses is a part of the list");
+                    };
+                    self.rewrite_from_item(
+                        &mut from.select,
+                        true,
+                        sources,
+                        ctes,
+                        outer_scopes,
+                        changed,
+                    )?;
+                    for join in &mut from.joins {
+                        self.rewrite_join(join, sources, ctes, outer_scopes, changed)?;
                     }
-                    Some(ast::JoinConstraint::Using(cols)) => {
-                        let (right_source, left_sources) = sources
-                            .split_last()
-                            .expect("sources should include the right-hand side join source");
-                        *changed |= self.rewrite_using_columns(cols, left_sources, right_source);
+                }
+                Some(FromGroup::OneItem) => {
+                    let ast::SelectTable::Sub(from, alias) = select_table else {
+                        unreachable!("only a group in parentheses has one item");
+                    };
+                    // The item takes the alias of the outer group, also when
+                    // that group has none.
+                    let alias = alias.clone();
+                    let mut item: &mut ast::SelectTable = &mut from.select;
+                    while from_group(item, false) == Some(FromGroup::OneItem) {
+                        let ast::SelectTable::Sub(inner, _) = item else {
+                            unreachable!("only a group in parentheses has one item");
+                        };
+                        item = &mut inner.select;
                     }
-                    None => {}
+                    let mut source =
+                        self.rewrite_select_table(item, sources, ctes, outer_scopes, changed)?;
+                    let table_name = match &*item {
+                        ast::SelectTable::Table(name, _, _) => Some(normalize_ident(
+                            self.schema.ident_rules(),
+                            name.name.as_str(),
+                        )),
+                        _ => None,
+                    };
+                    source.qualifiers =
+                        item_qualifiers(self.schema.ident_rules(), &alias, table_name);
+                    sources.push(source);
+                }
+                Some(FromGroup::Nested) | None => {
+                    let source = self.rewrite_select_table(
+                        select_table,
+                        sources,
+                        ctes,
+                        outer_scopes,
+                        changed,
+                    )?;
+                    sources.push(source);
                 }
             }
-
-            Ok(sources)
+            Ok(())
         }
 
         fn rewrite_select_table(
@@ -520,10 +599,11 @@ mod rename_column_view {
                     // An alias hides the name of the table, as in SQLite: with
                     // `t AS k`, only `k.a` names the column, and `t.a` names a
                     // column of another FROM item `t`.
-                    let mut qualifiers = alias_qualifiers(self.schema.ident_rules(), alias);
-                    if qualifiers.is_empty() {
-                        qualifiers.push(table_name_norm.clone());
-                    }
+                    let qualifiers = item_qualifiers(
+                        self.schema.ident_rules(),
+                        alias,
+                        Some(table_name_norm.clone()),
+                    );
                     if table_db_norm.is_none() {
                         if let Some(cte) = ctes.get(&table_name_norm) {
                             return Ok(ViewSourceInfo {
@@ -885,6 +965,21 @@ mod rename_column_view {
             }
         }
         None
+    }
+
+    /// The names that qualify the columns of a FROM item with the alias
+    /// `alias`: the alias, or else `table_name`, the normalized name of the
+    /// table that the item reads.
+    fn item_qualifiers(
+        rules: &dyn IdentRules,
+        alias: &Option<ast::As>,
+        table_name: Option<String>,
+    ) -> Vec<String> {
+        let mut qualifiers = alias_qualifiers(rules, alias);
+        if qualifiers.is_empty() {
+            qualifiers.extend(table_name);
+        }
+        qualifiers
     }
 
     fn alias_qualifiers(rules: &dyn IdentRules, alias: &Option<ast::As>) -> Vec<String> {

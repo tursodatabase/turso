@@ -872,6 +872,32 @@ expect {
     3
 }
 
+# A view reads a group of FROM items in parentheses as the planner does. So
+# `t` and `k` name the renamed table in each of these views, also `t` in
+# `FROM u, (t AS k)`, where the group without an alias takes the alias of the
+# item away. Each reference takes the new name, as in SQLite.
+test rename-column-renames-view-references-to-a-from-item-in-parentheses {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1);
+    INSERT INTO u VALUES (2);
+    CREATE VIEW v1 AS SELECT t.a FROM (t);
+    CREATE VIEW v2 AS SELECT k.a FROM (t AS k JOIN u);
+    CREATE VIEW v3 AS SELECT m.a FROM u, (t AS k) AS m;
+    CREATE VIEW v4 AS SELECT t.a FROM u, (t AS k);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+    SELECT * FROM v4;
+}
+expect {
+    1
+    1
+    1
+    1
+}
+
 # SQLite's parser builds a group in parentheses into the FROM list when the
 # group starts the list and has no alias, or when it has one item, which then
 # takes the alias of the group. So `t` names `u` in each of these FROM
