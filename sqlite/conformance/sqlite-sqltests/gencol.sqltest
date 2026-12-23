@@ -7084,3 +7084,39 @@ expect {
     1|2|5|y
     2|3|7|x
 }
+
+# A STRICT table checks the types of its STORED generated columns with the
+# whole row, after the rowid conflict, so a row that the conflict skips can
+# hold a generated value of a wrong type.
+test gencol_strict_stored_type_check_after_rowid_conflict {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t1(id, a) VALUES (1, '1');
+    INSERT OR IGNORE INTO t1(id, a) VALUES (1, 'x');
+    INSERT INTO t1(id, a) VALUES (1, 'x') ON CONFLICT (id) DO NOTHING;
+    SELECT * FROM t1;
+}
+expect {
+    1|1|1
+}
+
+@skip-if sqlite "SQLite only checks the types of STRICT generated columns with the whole row from 3.51; the CI runner binary is older"
+test gencol_strict_stored_type_check_after_do_update_rowid_conflict {
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t2(id, a) VALUES (1, '1'), (2, '2');
+    INSERT INTO t2(id, a) VALUES (2, '2') ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x';
+}
+expect error {
+    UNIQUE constraint failed: t2.id
+}
+
+# The VIRTUAL generated columns are checked when they are computed, before
+# the rowid conflict and before the STORED generated columns.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_rowid_conflict {
+    CREATE TABLE t3(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    INSERT INTO t3(id, a) VALUES (1, '1'), (2, '2');
+    UPDATE OR IGNORE t3 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t3.h
+}

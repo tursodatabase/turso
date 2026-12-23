@@ -26,9 +26,9 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
    9  MustBeInt       2   0   0                                  0
   10  Goto            0  12   0                                  0
   11  NewRowid        1   2   0                                  0  r[2]=rowid
-  12  Affinity        3   3   0                                  0  r[3..6] = D, B, B
-  13  NotExists       1  15   2                                  0
-  14  Halt         1555   0   0  tree.id                         0  ABORT
+  12  NotExists       1  14   2                                  0
+  13  Halt         1555   0   0  tree.id                         0  ABORT
+  14  Affinity        3   3   0                                  0  r[3..6] = D, B, B
   15  Copy            4   7   0                                  0  r[7]=r[4]
   16  Copy            2   8   0                                  0  r[8]=r[2]
   17  Affinity        7   1   0                                  0  r[7..8] = B

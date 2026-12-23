@@ -30,9 +30,9 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   13        Column          1   1   9                      0  r[9]=parent.k
   14        Add             9  10   7                      0  r[7]=r[9]+r[10]
   15        Column          1   2   8                      0  r[8]=parent.v
-  16        Affinity        6   3   0                      0  r[6..9] = D, D, D
-  17        RowId           1  11   0                      0  r[11]=parent.rowid
-  18        ColumnRange     1   1  12  2                   0  r[12..13]=parent.k..v
+  16        RowId           1  11   0                      0  r[11]=parent.rowid
+  17        ColumnRange     1   1  12  2                   0  r[12..13]=parent.k..v
+  18        Affinity        6   3   0                      0  r[6..9] = D, D, D
   19        Copy            7  14   0                      0  r[14]=r[7]
   20        Copy            5  15   0                      0  r[15]=r[5]
   21        Affinity       14   1   0                      0  r[14..15] = D

@@ -28,13 +28,13 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   11      MustBeInt         7   0   0                      0
   12      Null              0   5   0                      0  r[5]=NULL
   13        Column          1   1   6                      0  r[6]=p_rowid.v
-  14        Affinity        5   2   0                      0  r[5..7] = D, B
-  15        RowId           1   8   0                      0  r[8]=p_rowid.rowid
-  16        Column          1   1   9                      0  r[9]=p_rowid.v
-  17        Eq              7   4  20  Binary              0  if r[7]==r[4] goto 20
-  18        NotExists       1  20   7                      0
-  19        Halt         1555   0   0  p_rowid.id          0  ABORT
-  20        NotExists       1  78   4                      0
+  14        RowId           1   8   0                      0  r[8]=p_rowid.rowid
+  15        Column          1   1   9                      0  r[9]=p_rowid.v
+  16        Eq              7   4  19  Binary              0  if r[7]==r[4] goto 19
+  17        NotExists       1  19   7                      0
+  18        Halt         1555   0   0  p_rowid.id          0  ABORT
+  19        NotExists       1  78   4                      0
+  20        Affinity        5   2   0                      0  r[5..7] = D, B
   21        Eq              4   7  43  Binary              0  if r[4]==r[7] goto 43
   22        Goto            0  23   0                      0
   23        IsNull          4  33   0                      0  if (r[4]==NULL) goto 33

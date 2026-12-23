@@ -29,8 +29,8 @@ addr  opcode           p1  p2  p3  p4                  p5  comment
   12      Column        1   0   4                       0  r[4]=t.a
   13      Column        1   1   6                       0  r[6]=t.b
   14      Add           6   7   5                       0  r[5]=r[6]+r[7]
-  15      Affinity      4   2   0                       0  r[4..6] = D, D
-  16      ColumnRange   1   0   8  2                    0  r[8..9]=t.a..b
+  15      ColumnRange   1   0   8  2                    0  r[8..9]=t.a..b
+  16      Affinity      4   2   0                       0  r[4..6] = D, D
   17      MakeRecord    4   2  10                       0  r[10]=mkrec(r[4..5])
   18      NotExists     1  29   3                       0
   19      Delete        1   0   0  t                    0

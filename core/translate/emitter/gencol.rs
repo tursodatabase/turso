@@ -89,9 +89,13 @@ pub(in crate::translate) fn compute_virtual_columns(
     )
 }
 
+/// Which generated columns a step reads or writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GeneratedColumns {
+pub(in crate::translate) enum GeneratedColumns {
     All,
+    /// Only the VIRTUAL generated columns. SQLite checks their types when it
+    /// computes them, and the types of the STORED ones at the conversion of
+    /// the whole row ([super::new_values::RowConversion::row]).
     VirtualOnly,
 }
 

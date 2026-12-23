@@ -27,8 +27,8 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
   10    RowId         0   3   0                       0  r[3]=ephemeral(ephemeral_scratch).rowid
   11    NotExists     1  21   3                       0
   12    Column        1   0   4                       0  r[4]=t.a
-  13    Affinity      4   3   0                       0  r[4..7] = D, D, D
-  14    ColumnRange   1   0   7  3                    0  r[7..9]=t.a..c
+  13    ColumnRange   1   0   7  3                    0  r[7..9]=t.a..c
+  14    Affinity      4   3   0                       0  r[4..7] = D, D, D
   15    MakeRecord    4   3  10                       0  r[10]=mkrec(r[4..6])
   16    NotExists     1  21   3                       0
   17    Delete        1   0   0  t                    0

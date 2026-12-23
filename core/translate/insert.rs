@@ -8,9 +8,10 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
-use crate::translate::emitter::gencol;
+use crate::translate::emitter::gencol::{self, GeneratedColumns};
 use crate::translate::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, StatementValues,
+    checks_virtual_generated_early, emit_generated_column_type_check, emit_input_conversion,
+    emit_whole_row_type_check, row_conversion, RowConversionPoint, RowWrite, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
@@ -828,28 +829,65 @@ pub(super) fn compile_insert(
     // the order of sqlite3Insert:
     //   1. BEFORE triggers, which see the row converted to the column types
     //   2. rowid: NewRowid or MustBeInt
-    //   3. NOT NULL, conversion to the column types, generated columns
-    //   4. CHECK, uniqueness, foreign keys
-    //   5. MakeRecord, Insert, AFTER triggers
+    //   3. NOT NULL, CHECK, uniqueness, foreign keys, with the conversion of the row to the
+    //      column types at the points of `conversion`
+    //   4. MakeRecord, Insert, AFTER triggers
     let has_before_triggers = !before_triggers.is_empty();
+    let conversion = row_conversion(
+        resolver,
+        connection,
+        ctx.table,
+        RowWrite::Insert {
+            has_before_triggers,
+            triggers_assign_new: !before_triggers.assigned_new_columns().is_empty(),
+        },
+        &ctx.table.check_constraints,
+    );
+    // Whether the row itself, not a copy, is converted before the BEFORE triggers, so that the
+    // conversion below only checks it.
+    let before_triggers_read_row =
+        has_before_triggers && conversion.values == RowConversionPoint::NotNullChecks;
     if has_before_triggers {
         let new_key_reg =
             emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
-        // SQLite gives the BEFORE triggers a converted copy of the row. Here the triggers read
-        // the registers of the row itself, so the row is converted here, after the check of the
-        // rowid as in SQLite, and step 3 does not convert it again. Without BEFORE triggers,
-        // step 3 converts it after the first NOT NULL checks.
-        emit_input_conversion(
-            program,
-            resolver,
-            ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
-            StatementValues::of_insert(program),
-        )?;
-        let new_registers =
-            emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
-        emit_generated_column_type_check(program, ctx.table, insertion.first_col_register())?;
+        let new_registers = if before_triggers_read_row {
+            // The triggers read the registers of the row itself as NEW: a trigger of the dialect
+            // can assign NEW.
+            emit_input_conversion(
+                program,
+                resolver,
+                ctx.table,
+                insertion.first_col_register(),
+                &ctx.table.column_layout()?,
+                StatementValues::of_insert(program),
+            )?;
+            let new_registers = emit_row_for_before_triggers(
+                program,
+                resolver,
+                &insertion,
+                &btree_table,
+                new_key_reg,
+            )?;
+            emit_generated_column_type_check(
+                program,
+                ctx.table,
+                insertion.first_col_register(),
+                GeneratedColumns::All,
+            )?;
+            new_registers
+        } else {
+            turso_assert!(
+                before_triggers.assigned_new_columns().is_empty(),
+                "a BEFORE trigger that assigns NEW makes the row convert before NOT NULL"
+            );
+            emit_converted_copy_for_before_triggers(
+                program,
+                resolver,
+                ctx.table,
+                &insertion,
+                new_key_reg,
+            )?
+        };
         // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
         let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
         fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
@@ -927,45 +965,70 @@ pub(super) fn compile_insert(
     //    2. compute `b`
     //    3. check that `b` isn't null (the NOT NULL constraint)
     //
-    // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
-    // then the row is type checked first, before computing the generated columns. With BEFORE
-    // triggers, the row was converted before the triggers, so NOT NULL comes after the
-    // conversion too, as in SQLite. Another order would change which error a statement
-    // reports first.
+    // The NOT NULL checks run here, unless `conversion.values` is
+    // NotNullChecks: then they run after the conversion. The order decides
+    // which error a statement reports first.
     let maybe_type_check_table = ctx.table.is_strict.then(|| Arc::clone(ctx.table));
-    let types_checked_first = insertion.has_generated_columns()
-        || has_before_triggers
-        || resolver.facts().writes.converts_values_before_not_null;
-    if !types_checked_first {
+    if conversion.values != RowConversionPoint::NotNullChecks {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated()
         })?;
     }
-    if !has_before_triggers {
-        emit_input_conversion(
-            program,
-            resolver,
-            ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
-            StatementValues::of_insert(program),
-        )?;
-    }
-    if let Some(type_check_table) = &maybe_type_check_table {
-        // We don't check generated columns in this initial pass because their dependencies could
-        // still be REPLACEd.
-        program.emit_insn(Insn::TypeCheck {
-            start_reg: insertion.first_col_register(),
-            count: insertion.num_non_virtual_cols,
-            check_generated: false,
-            table_reference: Arc::clone(type_check_table),
-        });
+    let table_ref = ctx.table;
+    let layout = ctx.table.column_layout()?;
+    let convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
+        if !before_triggers_read_row {
+            emit_input_conversion(
+                program,
+                resolver,
+                table_ref,
+                insertion.first_col_register(),
+                &layout,
+                StatementValues::of_insert(program),
+            )?;
+        }
+        if let Some(type_check_table) = &maybe_type_check_table {
+            // We don't check generated columns in this initial pass because their dependencies
+            // could still be REPLACEd.
+            program.emit_insn(Insn::TypeCheck {
+                start_reg: insertion.first_col_register(),
+                count: insertion.num_non_virtual_cols,
+                check_generated: false,
+                table_reference: Arc::clone(type_check_table),
+            });
+        }
+        Ok(())
+    };
+    // RowConversionPoint::UniqueChecks converts the row in
+    // emit_preflight_constraint_checks.
+    if conversion.values != RowConversionPoint::UniqueChecks {
+        convert_row(program, resolver)?;
     }
     emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
-        !column.is_generated() && types_checked_first
+        !column.is_generated() && conversion.values == RowConversionPoint::NotNullChecks
     })?;
 
-    if insertion.has_generated_columns() {
+    // The type check of the whole row at `conversion.row`: it checks the STORED generated
+    // columns, which the type check above leaves out, and again the values that NOT NULL ON
+    // CONFLICT REPLACE put in place of a NULL.
+    let has_generated_columns = insertion.has_generated_columns();
+    let checks_virtual_early = conversion.row != RowConversionPoint::NotNullChecks
+        && checks_virtual_generated_early(
+            ctx.table,
+            conversion.row == RowConversionPoint::UniqueChecks,
+        );
+    let check_whole_row = |program: &mut ProgramBuilder| -> Result<()> {
+        if has_generated_columns {
+            emit_whole_row_type_check(
+                program,
+                table_ref,
+                insertion.first_col_register(),
+                checks_virtual_early,
+            )?;
+        }
+        Ok(())
+    };
+    if has_generated_columns {
         compute_generated_columns(
             program,
             &ctx.table.columns_topo_sort()?,
@@ -973,16 +1036,15 @@ pub(super) fn compile_insert(
             resolver,
             &btree_table,
         )?;
-
-        if let Some(type_check_table) = maybe_type_check_table {
-            program.emit_insn(Insn::TypeCheck {
-                start_reg: insertion.first_col_register(),
-                count: ctx.table.columns().len(),
-                //TODO here we could eventually type-check only virtual columns and the stored
-                // columns that have NOT NULL REPLACE.
-                check_generated: true,
-                table_reference: type_check_table,
-            });
+        if conversion.row == RowConversionPoint::NotNullChecks {
+            check_whole_row(program)?;
+        } else if checks_virtual_early {
+            emit_generated_column_type_check(
+                program,
+                ctx.table,
+                insertion.first_col_register(),
+                GeneratedColumns::VirtualOnly,
+            )?;
         }
 
         emit_notnulls(
@@ -993,6 +1055,9 @@ pub(super) fn compile_insert(
             true,
             Column::is_generated,
         )?;
+    }
+    if conversion.row == RowConversionPoint::CheckConstraints {
+        check_whole_row(program)?;
     }
 
     // Rows that row-level security does not let the role write fail before
@@ -1087,6 +1152,16 @@ pub(super) fn compile_insert(
         .register_columns
         .insert(insertion.key_register(), RegisterColumn::rowid());
 
+    // At RowConversionPoint::UniqueChecks, emit_preflight_constraint_checks converts the given
+    // values and checks the types of the whole row.
+    let mut convert_at_unique_checks =
+        |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
+            if conversion.values == RowConversionPoint::UniqueChecks {
+                convert_row(program, resolver)?;
+            }
+            check_whole_row(program)?;
+            Ok(())
+        };
     emit_preflight_constraint_checks(
         program,
         &mut ctx,
@@ -1094,6 +1169,8 @@ pub(super) fn compile_insert(
         &insertion,
         &constraints,
         &mut preflight_ctx,
+        (conversion.row == RowConversionPoint::UniqueChecks)
+            .then_some(&mut convert_at_unique_checks),
     )?;
 
     // Create and insert the record
@@ -1379,6 +1456,46 @@ fn emit_row_for_before_triggers(
 
     Ok(new_registers
         .into_iter()
+        .chain(std::iter::once(new_key_reg))
+        .collect())
+}
+
+/// Copies the row of `insertion` and converts the copy to the column types for the BEFORE
+/// INSERT triggers, as sqlite3Insert does (`sqlite3TableAffinity(v, pTab, regCols+1)` before
+/// the triggers). The row itself is converted later, at its conversion point. Returns the
+/// register of each column of NEW, followed by `new_key_reg`, the register of its rowid.
+/// The table has no generated column: generated columns convert the row itself.
+fn emit_converted_copy_for_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    insertion: &Insertion,
+    new_key_reg: usize,
+) -> Result<Vec<usize>> {
+    let layout = table.column_layout()?;
+    let column_count = layout.num_non_virtual_cols();
+    turso_assert!(
+        column_count == table.columns().len(),
+        "the copy for the BEFORE triggers is only made for a table without generated columns"
+    );
+    let copy_start = program.alloc_registers(column_count);
+    program.emit_insn(Insn::Copy {
+        src_reg: insertion.first_col_register(),
+        dst_reg: copy_start,
+        extra_amount: column_count - 1,
+    });
+    emit_input_conversion(
+        program,
+        resolver,
+        table,
+        copy_start,
+        &layout,
+        StatementValues::of_insert(program),
+    )?;
+    // NEW reads the rowid alias column as the rowid.
+    Ok(layout
+        .row_registers(table.columns(), copy_start, new_key_reg)
+        .map(|(_, register)| register)
         .chain(std::iter::once(new_key_reg))
         .collect())
 }
@@ -3765,6 +3882,10 @@ fn emit_unique_index_check(
 // DO UPDATE (matching target) -> fetch conflicting rowid and jump to `upsert_entry`.
 //
 // otherwise, raise SQLITE_CONSTRAINT_UNIQUE
+//
+// `convert_row`, when given, converts the row at RowConversionPoint::UniqueChecks: before the
+// first index check, before a rowid check that REPLACEs or whose conflict runs a DO UPDATE, or
+// after the checks when the table has no index.
 fn emit_preflight_constraint_checks(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3772,6 +3893,7 @@ fn emit_preflight_constraint_checks(
     insertion: &Insertion,
     constraints: &ConstraintsToCheck,
     preflight: &mut PreflightCtx,
+    mut convert_row: Option<impl FnMut(&mut ProgramBuilder, &Resolver) -> Result<()>>,
 ) -> Result<()> {
     let mut seen_replace = false;
     for (constraint, position) in &constraints.constraints_to_check {
@@ -3812,6 +3934,29 @@ fn emit_preflight_constraint_checks(
 
         match constraint {
             ResolvedUpsertTarget::PrimaryKey => {
+                // A REPLACE deletes the conflicting row here, and when the
+                // statement has no savepoint nothing undoes that delete if a
+                // later type check fails. A REPLACE never skips the row, so a
+                // wrong type fails the statement in both orders. Only the
+                // reported error can differ. The PRIMARY KEY of a WITHOUT ROWID
+                // table is an index in SQLite, which converts the row before
+                // its first index (`bAffinityDone` in
+                // sqlite3GenerateConstraintChecks). A DO UPDATE reads the row
+                // as `excluded`, so SQLite converts the row before the rowid
+                // check from 3.55.
+                let runs_do_update = position
+                    .or(constraints.upsert_catch_all_position)
+                    .is_some_and(|position| {
+                        matches!(
+                            preflight.upsert_actions[position].2.do_clause,
+                            UpsertDo::Set { .. }
+                        )
+                    });
+                if on_replace || runs_do_update || !ctx.table.has_rowid {
+                    if let Some(mut convert_row) = convert_row.take() {
+                        convert_row(program, resolver)?;
+                    }
+                }
                 emit_pk_uniqueness_check(
                     program,
                     ctx,
@@ -3823,6 +3968,9 @@ fn emit_preflight_constraint_checks(
                 )?;
             }
             ResolvedUpsertTarget::Index(index) => {
+                if let Some(mut convert_row) = convert_row.take() {
+                    convert_row(program, resolver)?;
+                }
                 emit_index_uniqueness_check(
                     program,
                     ctx,
@@ -3859,6 +4007,9 @@ fn emit_preflight_constraint_checks(
             }
         }
         program.preassign_label_to_next_insn(recheck_done);
+    }
+    if let Some(mut convert_row) = convert_row {
+        convert_row(program, resolver)?;
     }
     Ok(())
 }

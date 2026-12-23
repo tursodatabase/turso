@@ -27,13 +27,13 @@ addr  opcode           p1  p2  p3  p4                  p5  comment
   10      RowId         0   3   0                       0  r[3]=ephemeral(ephemeral_scratch).rowid
   11      NotExists     1  31   3                       0
   12      Column        1   1   5                       0  r[5]=t.b
-  13      Affinity      4   2   0                       0  r[4..6] = D, D
-  14      ColumnRange   1   0   8  2                    0  r[8..9]=t.a..b
-  15      Copy          8  12   0                       0  r[12]=r[8]
-  16      Copy          9  13   0                       0  r[13]=r[9]
-  17      Add          12  13  10                       0  r[10]=r[12]+r[13]
-  18      Copy         10  14   0                       0  r[14]=r[10]
-  19      Multiply     14  15  11                       0  r[11]=r[14]*r[15]
+  13      ColumnRange   1   0   8  2                    0  r[8..9]=t.a..b
+  14      Copy          8  12   0                       0  r[12]=r[8]
+  15      Copy          9  13   0                       0  r[13]=r[9]
+  16      Add          12  13  10                       0  r[10]=r[12]+r[13]
+  17      Copy         10  14   0                       0  r[14]=r[10]
+  18      Multiply     14  15  11                       0  r[11]=r[14]*r[15]
+  19      Affinity      4   2   0                       0  r[4..6] = D, D
   20      Copy          4  16   0                       0  r[16]=r[4]
   21      Copy          5  17   0                       0  r[17]=r[5]
   22      Add          16  17   6                       0  r[6]=r[16]+r[17]

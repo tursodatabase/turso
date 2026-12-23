@@ -30,9 +30,9 @@ addr  opcode       p1  p2  p3  p4       p5  comment
   13  NewRowid      2   2   0            0  r[2]=rowid
   14  IsNull        4  40   0            0  if (r[4]==NULL) goto 40
   15  IsNull        5  40   0            0  if (r[5]==NULL) goto 40
-  16  Affinity      3   4   0            0  r[3..7] = D, B, B, B
-  17  NotExists     2  19   2            0
-  18  Goto          0  40   0            0
+  16  NotExists     2  18   2            0
+  17  Goto          0  40   0            0
+  18  Affinity      3   4   0            0  r[3..7] = D, B, B, B
   19  Copy          5   8   0            0  r[8]=r[5]
   20  Copy          2   9   0            0  r[9]=r[2]
   21  Affinity      8   1   0            0  r[8..9] = B

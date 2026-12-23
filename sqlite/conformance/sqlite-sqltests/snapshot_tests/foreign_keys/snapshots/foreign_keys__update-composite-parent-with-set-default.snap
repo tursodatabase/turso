@@ -30,8 +30,8 @@ addr  opcode               p1  p2  p3  p4                  p5  comment
   13      RowId             0   5   0                       0  r[5]=ephemeral(ephemeral_scratch).rowid
   14      NotExists         2  88   5                       0
   15      Column            2   0   6                       0  r[6]=p_pair.a
-  16        Affinity        6   2   0                       0  r[6..8] = D, B
-  17        ColumnRange     2   0   8  2                    0  r[8..9]=p_pair.a..b
+  16        ColumnRange     2   0   8  2                    0  r[8..9]=p_pair.a..b
+  17        Affinity        6   2   0                       0  r[6..8] = D, B
   18        Copy            6  10   0                       0  r[10]=r[6]
   19        Copy            7  11   0                       0  r[11]=r[7]
   20        Copy            5  12   0                       0  r[12]=r[5]
