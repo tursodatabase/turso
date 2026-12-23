@@ -1757,30 +1757,51 @@ mod immutable_record {
     /// The rowid that ends the record `payload` of an index entry. None when the
     /// last value is not an integer.
     pub(crate) fn index_rowid(payload: &[u8]) -> Option<i64> {
-        return integer_at_end(payload).or_else(|| match last_value(payload) {
+        integer_at_end(payload).or_else(|| match last_value(payload) {
             Some(Ok(ValueRef::Numeric(Numeric::Integer(rowid)))) => Some(rowid),
             _ => None,
-        });
+        })
+    }
 
-        /// Reads the integer from the ends of the header and the data, without a
-        /// walk over the other columns, as sqlite3VdbeIdxRowid does. None when
-        /// the end of the header can be a part of a longer serial type.
-        #[inline]
-        fn integer_at_end(payload: &[u8]) -> Option<i64> {
-            let (header_size, _) = read_varint(payload).ok()?;
-            let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
-            // The serial type of an integer is one byte. The last byte of the
-            // header is a serial type only when the byte before it ends a varint.
-            let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
-                return None;
-            };
-            if before >= 0x80 {
-                return None;
-            }
-            let size = get_serial_type_size(u64::from(serial_type)).ok()?;
-            let value = &data[data.len().checked_sub(size)?..];
-            try_read_integer(value, serial_type).map(|(value, _)| value)
+    /// Reads the integer that ends a record from the ends of its header and its data, without a
+    /// walk over the other columns, as sqlite3VdbeIdxRowid does. None when the last value is not
+    /// an integer, and when the end of the header can be a part of a longer serial type.
+    // The loops of an index search call this function for each entry with an equal first column.
+    #[inline(always)]
+    pub(crate) fn integer_at_end(payload: &[u8]) -> Option<i64> {
+        let (header_size, _) = read_varint(payload).ok()?;
+        let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
+        // The serial type of an integer is one byte. The last byte of the
+        // header is a serial type only when the byte before it ends a varint.
+        let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
+            return None;
+        };
+        if before >= 0x80 {
+            return None;
         }
+        let size = get_serial_type_size(u64::from(serial_type)).ok()?;
+        let value = &data[data.len().checked_sub(size)?..];
+        try_read_integer(value, serial_type).map(|(value, _)| value)
+    }
+
+    /// The first value of a record if it is an integer, and the header size
+    /// and the first serial type take one byte each, as in most index keys.
+    /// Else None, also for a record that is not valid: the general
+    /// comparison then gives the order or the error. This function makes no
+    /// error value, because an error value adds code to each inlined copy
+    /// of the comparison.
+    #[inline(always)]
+    pub(crate) fn first_integer(payload: &[u8]) -> Option<i64> {
+        let &[header_size, serial_type, ..] = payload else {
+            return None;
+        };
+        // A header size of 0x80 or more takes more than one byte, and a
+        // header of fewer than two bytes has no serial type.
+        if !(2..0x80).contains(&header_size) {
+            return None;
+        }
+        let data = payload.get(usize::from(header_size)..)?;
+        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
@@ -2219,7 +2240,7 @@ mod immutable_record {
     }
 }
 
-pub(crate) use immutable_record::index_rowid;
+pub(crate) use immutable_record::{first_integer, index_rowid, integer_at_end};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -3312,7 +3333,10 @@ where
 /// Thus this function does not need the code of the full UTF-8 validation and
 /// of the errors, and [compare_payload_string] keeps a small stack frame.
 #[inline(always)]
-fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_first_text_binary(
+    left_packed: &[u8],
+    rhs: &[u8],
+) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
     if serial_type < 13 || serial_type & 1 == 0 {
