@@ -7,8 +7,7 @@ use std::num::NonZeroUsize;
 
 const KEY_PREFIX: &str = "commit_receipt:";
 const FORMAT_VERSION: i64 = 1;
-pub(crate) const RECEIPT_FILTER: &str =
-    "k >= 'commit_receipt:' AND k < 'commit_receipt;'";
+pub(crate) const RECEIPT_FILTER: &str = "k >= 'commit_receipt:' AND k < 'commit_receipt;'";
 
 impl Connection {
     pub fn stage_mvcc_commit_receipt(self: &Arc<Self>, revision: u64, id: [u8; 16]) -> Result<()> {
