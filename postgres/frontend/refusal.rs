@@ -1,13 +1,13 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
-use turso_core::dialect::{Refusal, SelfReference};
+use turso_core::dialect::{Refusal, SelfReference, WindowPart};
 use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION,
-    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
-    ERRCODE_WINDOWING_ERROR,
+    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -46,6 +46,12 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "GROUP BY in the recursive term of a recursive query is not supported",
             None,
         ),
+        // FIXME(pg-recursive-union): the window would see one row, for the same reason.
+        Refusal::WindowInRecursiveTerm => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a window function in the recursive term of a recursive query is not supported",
+            None,
+        ),
         Refusal::PositionNotInSelectList {
             clause, position, ..
         } => sqlstate_error(
@@ -53,18 +59,26 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             format!("{clause} position {position} is not in select list"),
             None,
         ),
-        Refusal::AggregateNotAllowed { clause, .. } => {
-            let message = match clause {
-                Some("JOIN/USING") => {
-                    "aggregate functions are not allowed in JOIN conditions".to_string()
-                }
-                Some(clause) => format!("aggregate functions are not allowed in {clause}"),
+        Refusal::AggregateNotAllowed { clause, .. }
+        | Refusal::WindowCallNotAllowed { clause, .. } => {
+            let (code, calls) = match refusal {
+                Refusal::AggregateNotAllowed { .. } => (ERRCODE_GROUPING_ERROR, "aggregate"),
+                _ => (ERRCODE_WINDOWING_ERROR, "window"),
+            };
+            let place = match clause {
+                Some("JOIN/ON" | "JOIN/USING") => "in JOIN conditions".to_string(),
+                Some("LATERAL") => "in FROM clause of their own query level".to_string(),
+                Some(clause) => format!("in {clause}"),
                 // FIXME(pg-typer-hooks): for `INSERT INTO t VALUES (count(*))` PostgreSQL says
                 // "not allowed in VALUES". Core does not name that clause. Each clause that binds
                 // an expression must name itself.
-                None => "aggregate functions are not allowed here".to_string(),
+                None => "here".to_string(),
             };
-            sqlstate_error(ERRCODE_GROUPING_ERROR, message, None)
+            sqlstate_error(
+                code,
+                format!("{calls} functions are not allowed {place}"),
+                None,
+            )
         }
         Refusal::AggregateOrWindowInSchemaExpr { window, kind, .. } => {
             let place = match kind {
@@ -88,6 +102,47 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 )
             }
         }
+        Refusal::MissingWindow { name } => sqlstate_error(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!("window \"{name}\" does not exist"),
+            None,
+        ),
+        Refusal::DuplicateWindow { name } => sqlstate_error(
+            ERRCODE_WINDOWING_ERROR,
+            format!("window \"{name}\" is already defined"),
+            None,
+        ),
+        Refusal::WindowOverride { window, part } => {
+            let message = match part {
+                WindowPart::PartitionBy => {
+                    format!("cannot override PARTITION BY clause of window \"{window}\"")
+                }
+                WindowPart::OrderBy => {
+                    format!("cannot override ORDER BY clause of window \"{window}\"")
+                }
+                WindowPart::Frame { .. } => {
+                    format!("cannot copy window \"{window}\" because it has a frame clause")
+                }
+            };
+            if let WindowPart::Frame {
+                only_parentheses: true,
+            } = part
+            {
+                return sqlstate_error_with_hint(
+                    ERRCODE_WINDOWING_ERROR,
+                    message,
+                    "Omit the parentheses in this OVER clause.",
+                );
+            }
+            sqlstate_error(ERRCODE_WINDOWING_ERROR, message, None)
+        }
+        // FIXME(pg-window): the aggregate and the window run in different queries, and the subquery
+        // needs a value from both. A subquery that can run after the window would replace this.
+        Refusal::OuterAggregateInWindowQuery { .. } => LimboError::NotSupported(
+            "a subquery that reads an aggregate of the query around it is not supported in a \
+             query with window functions"
+                .to_string(),
+        ),
         // PostgreSQL quotes only an unqualified name.
         Refusal::MissingColumn {
             table: Some(table),

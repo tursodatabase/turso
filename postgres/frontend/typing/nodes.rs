@@ -128,6 +128,7 @@ pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             Typed::Func { result, .. }
             | Typed::NullIf { result, .. }
             | Typed::Aggregate { result, .. }
+            | Typed::WindowFunc { result, .. }
             | Typed::SubscriptingRef { result, .. } => result.id.0,
             Typed::Op { result, .. } => result.0,
             Typed::CoerceViaIo { ty, .. }
@@ -200,6 +201,7 @@ pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
             }
             Typed::Op { .. }
             | Typed::Aggregate { .. }
+            | Typed::WindowFunc { .. }
             | Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::CoerceViaIo { .. }
@@ -253,6 +255,7 @@ pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
             | Typed::ExecParam { collation, .. }
             | Typed::Func { collation, .. }
             | Typed::Aggregate { collation, .. }
+            | Typed::WindowFunc { collation, .. }
             | Typed::Op { collation, .. }
             | Typed::NullIf { collation, .. }
             | Typed::Relabel { collation, .. }

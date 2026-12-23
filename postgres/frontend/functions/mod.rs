@@ -96,6 +96,7 @@ pub(crate) use call::{oid_function_call, Call, Internal, ResultColumn, Site, INV
 pub(crate) use session::{
     CatalogLookup, EnumLabel, EnumType, FixedSession, ProcDescription, Session,
 };
+pub(crate) use windowfuncs::window_function;
 
 /// A port of a C function that returns one value.
 pub(crate) type PgFunction = fn(&Call<'_>) -> Result<Value>;
@@ -230,7 +231,6 @@ const FAMILIES: &[&[Port]] = &[
     pg_publication::PORTS,
     ruleutils::PORTS,
     version::PORTS,
-    windowfuncs::PORTS,
     xid::PORTS,
     crate::backend_functions::PORTS,
 ];
