@@ -5,7 +5,9 @@
 //! The binder calls the typer on a node after its children are typed. So each function here
 //! is the part of a PostgreSQL `transform*` function that runs after the children.
 
-use turso_ast::typed::{BooleanTest, SqlValueFunction};
+use std::cmp::Ordering;
+
+use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
@@ -18,13 +20,13 @@ use crate::functions::anytimestamp_typmod_check;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
-    type_is_array, type_is_rowtype, BOOLOID, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
     TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
-use crate::typing::catalog::Oid;
+use crate::typing::catalog::{AmopRow, Oid};
 use crate::typing::coerce::CoercionContext;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
@@ -33,7 +35,7 @@ use crate::typing::nodes::{
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
-use turso_core::{LimboError, Result};
+use turso_core::Result;
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +47,35 @@ enum CompareType {
     Gt = 5,
     Ne = 6,
 }
+
+/// What an operator means in one btree family (`OpIndexInterpretation`).
+/// Example: `<` on int4 is `Lt` in the family `integer_ops`.
+#[derive(Debug, Clone, Copy)]
+struct OpIndexInterpretation {
+    cmptype: CompareType,
+    opfamily_id: Oid,
+    oplefttype: Oid,
+    oprighttype: Oid,
+}
+
+impl OpIndexInterpretation {
+    fn new(cmptype: CompareType, amop: &AmopRow) -> Self {
+        Self {
+            cmptype,
+            opfamily_id: amop.amopfamily,
+            oplefttype: amop.amoplefttype,
+            oprighttype: amop.amoprighttype,
+        }
+    }
+}
+
+/// The result of [ParseState::row_comparison_columns]: the comparison of each pair of fields,
+/// and for two or more pairs the btree meaning that all operators share and the btree families
+/// of each operator.
+type RowComparisonColumns = (
+    Vec<Expr>,
+    Option<(CompareType, Vec<Vec<OpIndexInterpretation>>)>,
+);
 
 impl ParseState<'_> {
     /// Port of `transformExprRecurse` for one node whose children are typed.
@@ -351,20 +382,12 @@ impl ParseState<'_> {
     ) -> Result<Expr> {
         if let Some(lexpr) = &lexpr {
             if is_row_expr(lexpr) {
-                if matches!(
-                    rexpr,
-                    Expr::SubqueryResult {
-                        query_type: SubqueryType::RowValue { .. },
-                        ..
-                    }
-                ) {
-                    // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
-                    // column. Core's subquery node reads one column. A subquery node that
-                    // carries a comparison per column replaces this.
-                    return Err(Report::unsupported(
-                        "the comparison of a row with a subquery is not supported",
-                    )
-                    .into());
+                if let Some(columns) = rexpr.row_subquery_columns() {
+                    // A ROWCOMPARE SubLink compares the row with the subquery's columns as with
+                    // a row constructor: `(a, b) < (SELECT 1, 2)` is like `(a, b) < (1, 2)`.
+                    let largs = row_args(lexpr.clone());
+                    check_sublink_column_count(largs.len(), columns.len())?;
+                    return self.make_row_comparison_op(name, largs, columns.collect());
                 }
                 if is_row_expr(&rexpr) {
                     let (largs, rargs) = (row_args(lexpr.clone()), row_args(rexpr));
@@ -384,26 +407,31 @@ impl ParseState<'_> {
     ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        // Report a wrong column count first, as PostgreSQL does.
         let comparisons = self.in_subquery_comparisons(lhs, &columns)?;
-        if is_row {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
-            // column. Core keeps the left side as one value and cannot read a row field by
-            // field. A row node that core can read replaces this.
-            return Err(Report::unsupported("IN of a row with a subquery is not supported").into());
-        }
-        let [comparison] = <[Expr; 1]>::try_from(comparisons)
-            .expect("one comparison for a left side that is not a row");
-        let (operator, function, left, value, _, input_collation) = op_parts(comparison);
-        Ok((
-            left,
-            vec![InSubqueryColumnTest {
+        let mut lefts = Vec::with_capacity(comparisons.len());
+        let mut tests = Vec::with_capacity(comparisons.len());
+        for comparison in comparisons {
+            let (operator, function, left, value, _, input_collation) = op_parts(comparison);
+            lefts.push(left);
+            tests.push(InSubqueryColumnTest {
                 operator,
                 function,
                 input_collation,
                 value,
-            }],
-        ))
+            });
+        }
+        let lhs = if is_row {
+            typed(Typed::Row {
+                args: lefts,
+                ty: TypeId(RECORDOID),
+                format: CoercionForm::ImplicitCast,
+            })
+        } else {
+            lefts
+                .pop()
+                .expect("one comparison for a left side that is not a row")
+        };
+        Ok((lhs, tests))
     }
 
     /// Port of `transformAExprDistinct`. `distinct` is true for IS DISTINCT FROM.
@@ -487,32 +515,75 @@ impl ParseState<'_> {
         largs: Vec<Expr>,
         rargs: Vec<Expr>,
     ) -> Result<Expr> {
-        let (mut opexprs, cmptype) = self.row_comparison_columns(opname, largs, rargs)?;
-        if opexprs.len() == 1 {
+        let (mut opexprs, interpretation) = self.row_comparison_columns(opname, largs, rargs)?;
+        let Some((cmptype, opinfo_lists)) = interpretation else {
             return Ok(opexprs.remove(0));
-        }
-        let cmptype = cmptype.expect("several columns have a common comparison type");
-        // `=` needs every pair equal. `<>` needs one pair not equal.
-        let or = match cmptype {
-            CompareType::Eq => false,
-            CompareType::Ne => true,
-            CompareType::Lt | CompareType::Le | CompareType::Ge | CompareType::Gt => {
-                return Err(row_compare_unsupported());
-            }
         };
-        let mut opexprs = opexprs.into_iter();
-        let first = opexprs.next().expect("more than one comparison");
-        Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)))
+        // `=` needs every pair equal. `<>` needs one pair not equal.
+        let (or, strategy) = match cmptype {
+            CompareType::Eq => (false, None),
+            CompareType::Ne => (true, None),
+            CompareType::Lt => (false, Some(Strategy::Less)),
+            CompareType::Le => (false, Some(Strategy::LessEqual)),
+            CompareType::Ge => (false, Some(Strategy::GreaterEqual)),
+            CompareType::Gt => (false, Some(Strategy::Greater)),
+        };
+        let Some(strategy) = strategy else {
+            let mut opexprs = opexprs.into_iter();
+            let first = opexprs.next().expect("more than one comparison");
+            return Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)));
+        };
+        // For each pair, uses the first btree family that lists the operator with the shared
+        // meaning, and that family's comparison function, as PostgreSQL does (ExecInitExprRec).
+        let nopers = opexprs.len();
+        let mut operators = Vec::with_capacity(nopers);
+        let mut compares = Vec::with_capacity(nopers);
+        let mut left = Vec::with_capacity(nopers);
+        let mut right = Vec::with_capacity(nopers);
+        for (opexpr, opinfos) in opexprs.into_iter().zip(opinfo_lists) {
+            let opinfo = opinfos
+                .into_iter()
+                .find(|opinfo| opinfo.cmptype == cmptype)
+                .expect("each operator has the common meaning");
+            let proc = self.get_opfamily_proc(
+                opinfo.opfamily_id,
+                opinfo.oplefttype,
+                opinfo.oprighttype,
+                BTORDER_PROC,
+            );
+            if !oid_is_valid(proc) {
+                return Err(Report::internal(format!(
+                    "missing support function {BTORDER_PROC}({},{}) in opfamily {}",
+                    opinfo.oplefttype, opinfo.oprighttype, opinfo.opfamily_id
+                ))
+                .into());
+            }
+            let (operator, _, larg, rarg, _, _) = op_parts(opexpr);
+            operators.push(operator);
+            compares.push(FunctionId(proc));
+            left.push(larg);
+            right.push(rarg);
+        }
+        Ok(typed(Typed::RowCompare {
+            strategy,
+            operators,
+            compares,
+            // Placeholders. Collation assignment sets the collation of each pair.
+            input_collations: vec![CollationId::NONE; nopers],
+            left,
+            right,
+        }))
     }
 
-    /// The first part of `make_row_comparison_op`: the comparison of each pair of fields,
-    /// and for several pairs what the operators mean in their btree operator families.
+    /// Types the comparison of each pair of fields (the first part of `make_row_comparison_op`).
+    /// For two or more pairs, also returns the btree meaning that all operators share, such as
+    /// `<`, and the btree families of each operator.
     fn row_comparison_columns(
         &mut self,
         opname: &OperatorName,
         largs: Vec<Expr>,
         rargs: Vec<Expr>,
-    ) -> Result<(Vec<Expr>, Option<CompareType>)> {
+    ) -> Result<RowComparisonColumns> {
         let nopers = largs.len();
         if nopers != rargs.len() {
             return Err(Report::new(
@@ -554,11 +625,14 @@ impl ParseState<'_> {
         }
         // All operators must mean the same: all `=`, all `<>`, or all the same inequality.
         let mut cmptypes: Option<Vec<CompareType>> = None;
+        let mut opinfo_lists = Vec::with_capacity(nopers);
         for cmp in &opexprs {
             let Some(Typed::Op { operator, .. }) = as_typed(cmp) else {
                 unreachable!("make_op makes an operator node");
             };
-            let this_cmptypes = self.get_op_index_interpretation(operator.0)?;
+            let opinfos = self.get_op_index_interpretation(operator.0)?;
+            let this_cmptypes: Vec<CompareType> =
+                opinfos.iter().map(|opinfo| opinfo.cmptype).collect();
             cmptypes = Some(match cmptypes {
                 None => this_cmptypes,
                 Some(cmptypes) => cmptypes
@@ -566,6 +640,7 @@ impl ParseState<'_> {
                     .filter(|cmptype| this_cmptypes.contains(cmptype))
                     .collect(),
             });
+            opinfo_lists.push(opinfos);
         }
         let Some(cmptype) = cmptypes.unwrap_or_default().into_iter().min() else {
             return Err(Report::unsupported(format!(
@@ -575,24 +650,25 @@ impl ParseState<'_> {
             .hint("Row comparison operators must be associated with btree operator families.")
             .into());
         };
-        Ok((opexprs, Some(cmptype)))
+        Ok((opexprs, Some((cmptype, opinfo_lists))))
     }
 
     /// Port of `get_op_index_interpretation`.
-    fn get_op_index_interpretation(&self, opno: Oid) -> Result<Vec<CompareType>> {
+    fn get_op_index_interpretation(&self, opno: Oid) -> Result<Vec<OpIndexInterpretation>> {
         let mut result = Vec::new();
         for amop in self.catalog.amops_of_operator(opno) {
             if amop.amopmethod != BTREE_AM_OID {
                 continue;
             }
-            result.push(match amop.amopstrategy {
+            let cmptype = match amop.amopstrategy {
                 BT_LESS_STRATEGY_NUMBER => CompareType::Lt,
                 BT_LESS_EQUAL_STRATEGY_NUMBER => CompareType::Le,
                 BT_EQUAL_STRATEGY_NUMBER => CompareType::Eq,
                 BT_GREATER_EQUAL_STRATEGY_NUMBER => CompareType::Ge,
                 BT_GREATER_STRATEGY_NUMBER => CompareType::Gt,
                 _ => continue,
-            });
+            };
+            result.push(OpIndexInterpretation::new(cmptype, &amop));
         }
         if result.is_empty() {
             let op_negator = self.operator_row(opno)?.oprnegate;
@@ -601,7 +677,7 @@ impl ParseState<'_> {
                     if amop.amopmethod == BTREE_AM_OID
                         && amop.amopstrategy == BT_EQUAL_STRATEGY_NUMBER
                     {
-                        result.push(CompareType::Ne);
+                        result.push(OpIndexInterpretation::new(CompareType::Ne, &amop));
                     }
                 }
             }
@@ -990,7 +1066,7 @@ impl ParseState<'_> {
                                 format_type_be(self, coerce_type)?
                             ),
                         )
-                        .into())
+                        .into());
                     }
                 }
             } else {
@@ -1146,27 +1222,33 @@ impl ParseState<'_> {
                 })
             })
             .collect();
-        if left_list.len() < right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too many columns",
-            )
-            .into());
-        }
-        if left_list.len() > right_list.len() {
-            return Err(Report::new(
-                errcodes::ERRCODE_SYNTAX_ERROR,
-                "subquery has too few columns",
-            )
-            .into());
-        }
-        let (mut comparisons, _) =
+        check_sublink_column_count(left_list.len(), right_list.len())?;
+        let (mut comparisons, interpretation) =
             self.row_comparison_columns(&OperatorName::unqualified("="), left_list, right_list)?;
+        if interpretation.is_some_and(|(cmptype, _)| cmptype != CompareType::Eq) {
+            // FIXME(pg-row-compare): `(a, b) IN (SELECT ..)` with an `=` operator that a btree
+            // family lists as `<>` or `<` fails with 0A000. PostgreSQL tests such rows with OR or
+            // with a RowCompareExpr. An IN probe that runs the test on each row would replace this.
+            return Err(Report::unsupported(
+                "IN of a row with a subquery by an operator that is not a btree equality is not supported",
+            )
+            .into());
+        }
         for comparison in &mut comparisons {
             self.assign_expr_collations(comparison)?;
         }
         Ok(comparisons)
     }
+}
+
+/// The check in `transformSubLink` that the left side has one value for each subquery column.
+fn check_sublink_column_count(left: usize, columns: usize) -> Result<()> {
+    let message = match left.cmp(&columns) {
+        Ordering::Equal => return Ok(()),
+        Ordering::Less => "subquery has too many columns",
+        Ordering::Greater => "subquery has too few columns",
+    };
+    Err(Report::new(errcodes::ERRCODE_SYNTAX_ERROR, message).into())
 }
 
 /// Port of `transformSQLValueFunction`.
@@ -1285,12 +1367,6 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
     found
 }
 
-fn row_compare_unsupported() -> LimboError {
-    // FIXME(pg-row-compare): `(a, b) < (1, 2)` compares field by field (make_row_comparison_op).
-    // Core has no node for this comparison. A typed RowCompareExpr node replaces this refusal.
-    Report::unsupported("row comparisons with <, <=, > and >= are not supported").into()
-}
-
 /// Returns the value of a non-NULL boolean constant.
 fn constant_bool(expr: &Expr) -> Option<bool> {
     match as_typed(expr)? {
@@ -1324,6 +1400,7 @@ fn can_drop_arm(expr: &Expr) -> bool {
                     | Typed::Coalesce { .. }
                     | Typed::MinMax { .. }
                     | Typed::BooleanTest { .. }
+                    | Typed::RowCompare { .. }
             );
             let mut children_can_drop = true;
             node.for_each_child(&mut |child| children_can_drop &= can_drop_arm(child));

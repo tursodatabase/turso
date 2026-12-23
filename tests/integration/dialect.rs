@@ -3740,6 +3740,29 @@ mod typing {
                     };
                     (node, ty)
                 }
+                // `row_lt(a, b, c, d)` is `(a, b) < (c, d)`, and so on.
+                ("row_lt" | "row_le" | "row_ge" | "row_gt", [_, _, _, _]) => {
+                    let mut args = take_arguments(call);
+                    for arg in &mut args {
+                        self.settle(arg, INT, context);
+                    }
+                    let right = args.split_off(2);
+                    let strategy = match name {
+                        "row_lt" => Strategy::Less,
+                        "row_le" => Strategy::LessEqual,
+                        "row_ge" => Strategy::GreaterEqual,
+                        _ => Strategy::Greater,
+                    };
+                    let node = Typed::RowCompare {
+                        strategy,
+                        operators: vec![INT_LT.0; 2],
+                        compares: vec![INT_CMP; 2],
+                        input_collations: vec![CollationId::NONE; 2],
+                        left: args,
+                        right,
+                    };
+                    (node, BOOL)
+                }
                 (
                     "is_true" | "is_not_true" | "is_false" | "is_not_false" | "is_unknown"
                     | "is_not_unknown",
@@ -4273,10 +4296,13 @@ mod typing {
             let mut strict = true;
             turso_core::walk_expr(body, &mut |node: &Expr| {
                 if let Expr::Typed(typed) = node {
+                    // `(1, NULL) < (2, 0)` is true, so a row comparison is not strict.
+                    strict &= !matches!(**typed, Typed::RowCompare { .. });
                     strict &= typed
-                        .function()
-                        .and_then(find_function)
-                        .is_none_or(|function| function.strict);
+                        .functions()
+                        .iter()
+                        .filter_map(|function| find_function(*function))
+                        .all(|function| function.strict);
                 }
                 Ok(turso_core::WalkControl::Continue)
             })?;
@@ -6285,6 +6311,37 @@ fn typer_runs_coalesce_greatest_and_least() {
     assert_eq!(
         typed_rows(&conn, "SELECT greatest(a, 2), least(a, 2) FROM t"),
         ["2|1", "2|2", "3|2"]
+    );
+}
+
+/// Rows compare pair by pair, and the first pair that is not equal decides.
+/// A NULL in a pair that the comparison reaches returns NULL. Later pairs are not compared.
+#[test]
+fn typer_runs_row_comparisons() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_row_comparisons.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, 2, 1, 3), row_lt(1, 3, 1, 3), row_le(1, 3, 1, 3), \
+             row_ge(1, 3, 1, 3), row_gt(1, 3, 1, 3), row_gt(2, 0, 1, 9), row_le(2, 0, 1, 9)"
+        ),
+        ["1|0|1|1|0|1|0"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 12);
+    dialect.reset_calls();
+    // The first pair decides before the NULL of the second pair.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, nullif(1, 1), 2, 0), row_lt(1, nullif(1, 1), 1, 0), \
+             row_lt(nullif(1, 1), 0, 1, 0)"
+        ),
+        ["1|NULL|NULL"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 2);
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t WHERE row_ge(a, 0, 2, 0)"),
+        ["2", "3"]
     );
 }
 

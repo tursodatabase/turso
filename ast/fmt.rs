@@ -2888,6 +2888,7 @@ impl WriteSql for crate::Typed {
                 "row_is_not_null"
             })
             .to_string(),
+            Typed::RowCompare { strategy, .. } => format!("row_compare_{strategy:?}"),
         };
         s.text(&head)?;
         s.punct("(")?;

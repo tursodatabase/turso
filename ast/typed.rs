@@ -303,6 +303,7 @@ pub struct OperatorFamily(pub u32);
 /// What an operator tests in a btree family's order (pg_amop.amopstrategy).
 /// Example: `Less` for `<`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Strategy {
     Less,
     LessEqual,
@@ -625,6 +626,24 @@ pub enum Typed {
     /// `row IS [NOT] NULL`. It tests every field.
     /// Example: `ROW(1, NULL) IS NULL` and `ROW(1, NULL) IS NOT NULL` are both false.
     RowNullTest { arg: Expr, is_null: bool },
+    /// `(a, b) < (c, d)` with `<`, `<=`, `>` or `>=` (RowCompareExpr).
+    /// The first pair that is not equal decides. A NULL in a pair that the comparison reaches
+    /// returns NULL. Example: `(1, NULL) < (2, 0)` is true and `(1, NULL) < (1, 0)` is NULL.
+    /// `(a, b) = (c, d)` is not a RowCompare. It becomes `a = c AND b = d`, and `<>` becomes
+    /// `a <> c OR b <> d`.
+    /// The vectors have one item for each pair, and there are at least two pairs.
+    RowCompare {
+        /// What the operator of every pair means, such as `Less` for `<`.
+        strategy: Strategy,
+        /// The operator of each pair. Only a printer reads it.
+        operators: Vec<OperatorId>,
+        /// The btree comparison function of each pair (pg_amproc support function 1).
+        /// It returns a negative, zero or positive integer.
+        compares: Vec<FunctionId>,
+        input_collations: Vec<CollationId>,
+        left: Vec<Expr>,
+        right: Vec<Expr>,
+    },
     /// A function that SQL writes as a keyword (SQLValueFunction). Example: `CURRENT_DATE`.
     SqlValueFunction {
         function: SqlValueFunction,
@@ -737,21 +756,25 @@ impl Typed {
             Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
-            | Typed::RowNullTest { .. } => plain(boolean, CollationId::NONE),
+            | Typed::RowNullTest { .. }
+            | Typed::RowCompare { .. } => plain(boolean, CollationId::NONE),
             Typed::InlinableCall { call, body: _ } => inlinable_call_node(call).value_type(boolean),
         }
     }
 
-    /// The function that the node calls, if any. Example: `int4lt` for `a < 5`.
-    pub fn function(&self) -> Option<FunctionId> {
+    /// The functions that the node calls. Example: `int4lt` for `a < 5`.
+    pub fn functions(&self) -> &[FunctionId] {
         match self {
             Typed::Func { function, .. }
             | Typed::Op { function, .. }
             | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
-            | Typed::ScalarArrayOp { function, .. } => Some(*function),
-            Typed::MinMax { compare, .. } => Some(*compare),
+            | Typed::ScalarArrayOp { function, .. }
+            | Typed::MinMax {
+                compare: function, ..
+            } => std::slice::from_ref(function),
+            Typed::RowCompare { compares, .. } => compares,
             Typed::Const { .. }
             | Typed::Param { .. }
             | Typed::ExecParam { .. }
@@ -772,7 +795,7 @@ impl Typed {
             | Typed::SqlValueFunction { .. }
             | Typed::SubscriptingRef { .. }
             | Typed::ArraySubLink { .. }
-            | Typed::InlinableCall { .. } => None,
+            | Typed::InlinableCall { .. } => &[],
         }
     }
 
@@ -1142,6 +1165,24 @@ impl Typed {
                 },
             ) => n1 == n2,
             (
+                RowCompare {
+                    strategy: s1,
+                    operators: o1,
+                    compares: f1,
+                    input_collations: i1,
+                    left: l1,
+                    right: _,
+                },
+                RowCompare {
+                    strategy: s2,
+                    operators: o2,
+                    compares: f2,
+                    input_collations: i2,
+                    left: l2,
+                    right: _,
+                },
+            ) => s1 == s2 && o1 == o2 && f1 == f2 && i1 == i2 && l1.len() == l2.len(),
+            (
                 SqlValueFunction {
                     function: f1,
                     ty: t1,
@@ -1219,6 +1260,7 @@ impl Typed {
                 | MinMax { .. }
                 | BooleanTest { .. }
                 | RowNullTest { .. }
+                | RowCompare { .. }
                 | SqlValueFunction { .. }
                 | Aggregate { .. }
                 | SubscriptingRef { .. }
@@ -1263,6 +1305,13 @@ impl Typed {
             Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left);
                 visit(right);
+            }
+            // ExecInitExprRec computes the fields pair by pair.
+            Typed::RowCompare { left, right, .. } => {
+                for (left, right) in left.iter().zip(right) {
+                    visit(left);
+                    visit(right);
+                }
             }
             Typed::ScalarArrayOp { scalar, array, .. } => {
                 visit(scalar);
@@ -1367,6 +1416,12 @@ impl Typed {
             Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left)?;
                 visit(right)?;
+            }
+            Typed::RowCompare { left, right, .. } => {
+                for (left, right) in left.iter_mut().zip(right) {
+                    visit(left)?;
+                    visit(right)?;
+                }
             }
             Typed::ScalarArrayOp { scalar, array, .. } => {
                 visit(scalar)?;

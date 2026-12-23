@@ -37,8 +37,8 @@ use crate::{
             EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
-            bind_names_and_subqueries, get_expr_affinity, translate_expr, unwrap_parens, walk_expr,
-            walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
+            bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
+            walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
         optimizer::optimize_select_plan,
         plan::{
@@ -399,28 +399,33 @@ fn plan_subquery_result(
         planned.push(subquery);
     }
     if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
-        // Binding splits SET (a, b) = (SELECT ...) into two references to
-        // one result. Each keeps its column offset and width.
-        if let (
-            SubqueryType::RowValue {
-                result_reg_start,
-                row_count_reg,
-                ..
-            },
-            SubqueryType::RowValue {
-                result_reg_start: start,
-                row_count_reg: count,
-                ..
-            },
-        ) = (&mut *query_type, &subquery.query_type)
-        {
-            *result_reg_start = *start;
-            *row_count_reg = *count;
-        } else {
-            *query_type = subquery.query_type.clone();
-        }
+        read_subquery_output(query_type, &subquery.query_type);
     }
     Ok(WalkControl::SkipChildren)
+}
+
+/// Makes `query_type`, the type of a node that reads a subquery, read the registers or the cursor
+/// in `output`. A node of a row value keeps its column and width, because several nodes can read
+/// one subquery. Example: `SET (a, b) = (SELECT x, y ..)` has a node for x and a node for y.
+pub(super) fn read_subquery_output(query_type: &mut SubqueryType, output: &SubqueryType) {
+    if let (
+        SubqueryType::RowValue {
+            result_reg_start,
+            row_count_reg,
+            ..
+        },
+        SubqueryType::RowValue {
+            result_reg_start: start,
+            row_count_reg: count,
+            ..
+        },
+    ) = (&mut *query_type, output)
+    {
+        *result_reg_start = *start;
+        *row_count_reg = *count;
+    } else {
+        *query_type = output.clone();
+    }
 }
 
 /// Plans a bound subquery and gives it the registers or the cursor of its
@@ -710,13 +715,13 @@ fn finish_in_subquery_plan(
 ) -> Result<SubqueryType> {
     // The column types come from the typer. Without a typer they are None.
     let types = plan.result_value_types();
-    let typed_key_collation = match &types {
+    let typed_key_collations = match &types {
         Some(types) => {
             turso_assert!(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(typed_in_subquery_collation(
+            Some(typed_in_subquery_collations(
                 lhs,
                 referenced_tables,
                 &tests,
@@ -730,16 +735,13 @@ fn finish_in_subquery_plan(
             None
         }
     };
-    let typed = typed_key_collation.is_some();
+    let typed = typed_key_collations.is_some();
     let lhs = &*lhs;
     let result_columns = plan.select_result_columns();
     let table_references = plan.select_table_references();
     // e.g. (x,y) IN (SELECT ...)
     // or x IN (SELECT ...)
-    let lhs_columns = match unwrap_parens(lhs)? {
-        ast::Expr::Parenthesized(exprs) => either::Left(exprs.iter().map(|e| e.as_ref())),
-        expr => either::Right(core::iter::once(expr)),
-    };
+    let lhs_columns = in_operand_columns(lhs)?;
     let lhs_column_count = lhs_columns.len();
     if lhs_column_count != result_columns.len() {
         crate::bail_parse_error!(
@@ -752,7 +754,7 @@ fn finish_in_subquery_plan(
     // for its NotFound/Found probes.
     let mut affinity_chars = String::with_capacity(lhs_column_count);
     let mut lhs_exprs = Vec::with_capacity(lhs_column_count);
-    for (i, lhs_expr) in lhs_columns.enumerate() {
+    for (i, lhs_expr) in lhs_columns.into_iter().enumerate() {
         lhs_exprs.push(lhs_expr);
         if typed {
             // Typed values get no SQLite affinity.
@@ -778,10 +780,11 @@ fn finish_in_subquery_plan(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            // The typer refuses a row on the left side, so a typed IN has one column.
-            // A scan reads every stored value, so the order of the index does not matter.
-            let collation = if let Some(collation) = &typed_key_collation {
-                collation.clone().unwrap_or(CollationSeq::BINARY)
+            // A scan reads every stored row, so the order of the index does not matter.
+            let collation = if let Some(collations) = &typed_key_collations {
+                collations
+                    .as_ref()
+                    .map_or(CollationSeq::BINARY, |collations| collations[i].clone())
             } else {
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
@@ -826,44 +829,53 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
         tests,
-        scan: matches!(typed_key_collation, Some(None)),
+        scan: matches!(typed_key_collations, Some(None)),
     })
 }
 
-/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, or None when an index
-/// search cannot run the typer's `=` and the probe must call it on each stored value.
+/// Returns the collation of each ephemeral index column for a typed `lhs IN (subquery)`, or None
+/// when an index search cannot run the typer's `=` of each column and the probe must call it on
+/// each stored row.
 // FIXME(pg-opfamily): SLOW. None makes `date_col IN (SELECT timestamp_col ..)` read every stored
-// value for each left value. An index search compares the left value with the stored values as if
+// row for each left value. An index search compares the left value with the stored values as if
 // both had one type. It must use PostgreSQL's comparison function for the two types, such as
 // `date_cmp_timestamp`. See https://github.com/tursodatabase/turso/issues/14119
-fn typed_in_subquery_collation(
+fn typed_in_subquery_collations(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
     tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
-) -> Result<Option<CollationSeq>> {
+) -> Result<Option<Vec<CollationSeq>>> {
     let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
-    let [test] = tests else {
-        unreachable!("the typer refuses a row on the left side of IN (subquery)");
-    };
-    let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
-        Ok(typer
-            .key_search(test.operator, test.input_collation, key, key_side)?
-            .filter(|search| search.strategy == Strategy::Equal)
-            .map(|search| search.order))
-    };
-    // The optimizer can also search an index on the left side with each stored value,
-    // so a search keyed on the left side must run the operator too.
-    let stored = typing.value_type(&test.value, None);
-    let left = typing.value_type(lhs, Some(referenced_tables));
-    let (Some(order), Some(_)) = (
-        search(stored, BinaryExprSide::Rhs)?,
-        search(left, BinaryExprSide::Lhs)?,
-    ) else {
-        return Ok(None);
-    };
-    crate::translate::collate::key_order_collation(typer, stored, order).map(Some)
+    let lhs_columns = in_operand_columns(lhs)?;
+    turso_assert!(
+        lhs_columns.len() == tests.len(),
+        "the typer compares each field of the left side with one column"
+    );
+    let mut collations = Vec::with_capacity(tests.len());
+    for (lhs, test) in lhs_columns.into_iter().zip(tests) {
+        let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
+            Ok(typer
+                .key_search(test.operator, test.input_collation, key, key_side)?
+                .filter(|search| search.strategy == Strategy::Equal)
+                .map(|search| search.order))
+        };
+        // The optimizer can also search an index on the left side with each stored value,
+        // so a search keyed on the left side must run the operator too.
+        let stored = typing.value_type(&test.value, None);
+        let left = typing.value_type(lhs, Some(referenced_tables));
+        let (Some(order), Some(_)) = (
+            search(stored, BinaryExprSide::Rhs)?,
+            search(left, BinaryExprSide::Lhs)?,
+        ) else {
+            return Ok(None);
+        };
+        collations.push(crate::translate::collate::key_order_collation(
+            typer, stored, order,
+        )?);
+    }
+    Ok(Some(collations))
 }
 
 /// Assigns registers and cursors to the bound subqueries of a statement clause.

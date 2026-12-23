@@ -58,15 +58,12 @@ expect {
 }
 
 @setup oids_and_integers
-@compat-gap "syntax:in-subquery"
 test row-of-an-oid-in-a-subquery-of-integers {
     SELECT id FROM o WHERE (id, 1) IN (SELECT i, 1 FROM ints WHERE i > 0);
 }
 expect {
     23
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup oids_and_integers
 test catalog-oid-in-a-subquery-of-integers {

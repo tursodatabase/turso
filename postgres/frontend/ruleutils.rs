@@ -743,6 +743,26 @@ impl<'a> Printer<'a> {
             // with `.*`, or the name alone. The typer refuses the row of the table of a stored
             // expression, so no text that this printer writes has one.
             Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
+            Typed::RowCompare {
+                operators,
+                left,
+                right,
+                ..
+            } => {
+                // PostgreSQL always prints the parentheses and ROW: `(ROW(a, b) < ROW(1, 2))`.
+                self.buf.push_str("(ROW(");
+                self.get_rule_expr_list(&left.iter().collect::<Vec<_>>(), true)?;
+                // PostgreSQL prints the first pair's operator for the whole row.
+                let opname = self.typer.generate_operator_name(
+                    operators[0].0,
+                    self.expr_type(&left[0])?.0,
+                    self.expr_type(&right[0])?.0,
+                )?;
+                self.buf.push_str(&format!(") {opname} ROW("));
+                self.get_rule_expr_list(&right.iter().collect::<Vec<_>>(), true)?;
+                self.buf.push_str("))");
+                Ok(())
+            }
             Typed::RowNullTest { arg, is_null } => {
                 self.open_paren();
                 self.get_rule_expr_paren(arg, true, node)?;
@@ -916,9 +936,10 @@ impl<'a> Printer<'a> {
             | Typed::RowNullTest { .. }
             | Typed::DistinctFrom { .. } => Ok(self.is_simple_test(parent)),
             // "Those we don't know: in dubio complexo."
-            Typed::ScalarArrayOp { .. } | Typed::Collate { .. } | Typed::CaseTest { .. } => {
-                Ok(false)
-            }
+            Typed::ScalarArrayOp { .. }
+            | Typed::Collate { .. }
+            | Typed::CaseTest { .. }
+            | Typed::RowCompare { .. } => Ok(false),
         }
     }
 

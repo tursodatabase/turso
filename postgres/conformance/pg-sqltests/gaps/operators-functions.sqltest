@@ -916,7 +916,6 @@ expect @tursopg error {}
 
 # B-110: row comparison (a,b) > (x,y) (keyset pagination)
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "operator:row-compare"
 test row-comparison-a-b-x-y-keyset-pagination {
     SELECT id FROM t WHERE (id, s) > (2, 'Abd') ORDER BY id;
 }
@@ -924,8 +923,6 @@ expect {
     3
     4
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-111: CASE returning bool
 test case-returning-bool {

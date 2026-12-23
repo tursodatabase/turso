@@ -199,6 +199,23 @@ impl ParseState<'_> {
                     }
                     return Ok(());
                 }
+                Typed::RowCompare {
+                    left,
+                    right,
+                    input_collations,
+                    ..
+                } => {
+                    // Each pair gets the common collation of its two fields, or none when two
+                    // implicit collations conflict. The boolean result has no collation.
+                    input_collations.clear();
+                    for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+                        let mut pair = CollationState::new();
+                        self.merge_expr_collation(left, &mut pair)?;
+                        self.merge_expr_collation(right, &mut pair)?;
+                        input_collations.push(CollationId(pair.common_collation(self, true)?));
+                    }
+                    return Ok(());
+                }
                 Typed::InlinableCall { call, body } => {
                     // The call sets the collation. The body replaces the call at plan time,
                     // so it needs its own collations too. PostgreSQL assigns them when it
@@ -566,5 +583,8 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::RowNullTest { .. }
         | Typed::SqlValueFunction { .. }
         | Typed::InlinableCall { .. } => {}
+        Typed::RowCompare { .. } => {
+            unreachable!("assign_collations_walker gives a row comparison its collations")
+        }
     }
 }

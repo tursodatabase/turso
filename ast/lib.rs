@@ -980,6 +980,38 @@ impl Expr {
         Expr::Raise(resolve_type, expr.map(Box::new))
     }
 
+    /// The columns of a subquery that returns one row, each as its own expression.
+    /// None when `self` is not such a subquery.
+    /// Example: `(SELECT x, y FROM t)` gives one expression that reads `x` and one that reads `y`.
+    pub fn row_subquery_columns(&self) -> Option<impl ExactSizeIterator<Item = Expr> + '_> {
+        let Expr::SubqueryResult {
+            subquery_id,
+            lhs,
+            not_in,
+            query_type:
+                SubqueryType::RowValue {
+                    result_reg_start,
+                    num_regs,
+                    column,
+                    row_count_reg,
+                },
+        } = self
+        else {
+            return None;
+        };
+        Some((0..*num_regs).map(move |index| Expr::SubqueryResult {
+            subquery_id: *subquery_id,
+            lhs: lhs.clone(),
+            not_in: *not_in,
+            query_type: SubqueryType::RowValue {
+                result_reg_start: *result_reg_start,
+                num_regs: 1,
+                column: column + index,
+                row_count_reg: *row_count_reg,
+            },
+        }))
+    }
+
     pub const fn can_be_null(&self) -> bool {
         // todo: better handling columns. Check sqlite3ExprCanBeNull
         match self {
