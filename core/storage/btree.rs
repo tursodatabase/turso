@@ -461,6 +461,9 @@ impl std::ops::Deref for PinGuard {
 pub enum BTreeKey<'a> {
     TableRowId((i64, Option<&'a ImmutableRecord>)),
     IndexKey(ImmutableRecordRef<'a>),
+    /// A key that is not in the index: the caller looked for it. Thus an insert does not compare
+    /// it with the entry under the cursor to find out if it must overwrite this entry.
+    NewIndexKey(ImmutableRecordRef<'a>),
 }
 
 impl<'a> BTreeKey<'a> {
@@ -479,7 +482,7 @@ impl<'a> BTreeKey<'a> {
     fn get_record(&self) -> Option<ImmutableRecordRef<'_>> {
         match self {
             BTreeKey::TableRowId((_, record)) => record.map(|record| record.as_record_ref()),
-            BTreeKey::IndexKey(record) => Some(record.reborrow()),
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => Some(record.reborrow()),
         }
     }
 
@@ -487,7 +490,7 @@ impl<'a> BTreeKey<'a> {
     fn maybe_rowid(&self) -> Option<i64> {
         match self {
             BTreeKey::TableRowId((rowid, _)) => Some(*rowid),
-            BTreeKey::IndexKey(_) => None,
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => None,
         }
     }
 
@@ -495,7 +498,7 @@ impl<'a> BTreeKey<'a> {
     fn to_rowid(&self) -> i64 {
         match self {
             BTreeKey::TableRowId((rowid, _)) => *rowid,
-            BTreeKey::IndexKey(_) => {
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => {
                 panic!("BTreeKey::to_rowid called on IndexKey")
             }
         }
@@ -596,7 +599,7 @@ impl CursorContext {
     fn seek_eq_only(key: &BTreeKey<'_>) -> Self {
         let key = match key {
             BTreeKey::TableRowId((rowid, _)) => CursorContextKey::TableRowId(*rowid),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let payload = crate::types::value_blob_from_slice(record.get_payload())
                     .expect(crate::alloc::ALLOC_ERR_MSG);
                 let owned = ImmutableRecord::from_bin_record(payload);
@@ -3360,7 +3363,9 @@ impl BTreeCursor {
 
                     // if the cell index is less than the total cells, check: if its an existing
                     // rowid, we are going to update / overwrite the cell
-                    if cell_idx < page.get_contents().cell_count() {
+                    if cell_idx < page.get_contents().cell_count()
+                        && !matches!(bkey, BTreeKey::NewIndexKey(_))
+                    {
                         let cell = page.get_contents().cell_get(cell_idx, usable_space)?;
                         match cell {
                             BTreeCell::TableLeafCell(tbl_leaf) => {
@@ -3570,16 +3575,20 @@ impl BTreeCursor {
     }
 
     /// Returns true when an index key can go into the slot of the cursor: the cell before the
-    /// slot is less than the key and the cell at the slot is not less than the key. The insert
-    /// code puts the new cell at the slot and does not seek, so the slot must be correct.
+    /// slot is less than the key and the cell at the slot is not less than the key. It is greater
+    /// than a key that is not in the index. The insert code puts the new cell at the slot and does
+    /// not seek, so the slot must be correct.
     /// A cell with overflow pages is not compared. Only the specs use this function.
     #[cfg(anodized_panic)]
     fn index_insert_slot_fits(&self, bkey: &BTreeKey) -> bool {
-        let (BTreeKey::IndexKey(record), Some((page, key_info, cell_idx))) =
-            (bkey, self.spec_top_index_page())
+        let (
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record),
+            Some((page, key_info, cell_idx)),
+        ) = (bkey, self.spec_top_index_page())
         else {
             return true;
         };
+        let is_new = matches!(bkey, BTreeKey::NewIndexKey(_));
         let usable_space = self.usable_space();
         let key = record.get_payload();
         let slot = cell_idx.max(0) as usize;
@@ -3590,7 +3599,11 @@ impl BTreeCursor {
         slot <= page.cell_count()
             && (slot == 0 || cmp_at(slot - 1).is_none_or(|ord| ord == Ordering::Greater))
             && (slot == page.cell_count()
-                || cmp_at(slot).is_none_or(|ord| ord != Ordering::Greater))
+                || cmp_at(slot).is_none_or(|ord| match ord {
+                    Ordering::Less => true,
+                    Ordering::Equal => !is_new,
+                    Ordering::Greater => false,
+                }))
     }
 
     /// Returns true when, after an index insert, the cursor points at a cell equal to the key
@@ -3602,7 +3615,7 @@ impl BTreeCursor {
     /// before it deletes the old row with the same key columns.
     #[cfg(anodized_panic)]
     fn index_insert_landed(&self, bkey: &BTreeKey) -> bool {
-        let BTreeKey::IndexKey(record) = bkey else {
+        let (BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record)) = bkey else {
             return true;
         };
         let Some((page, key_info, cell_idx)) = self.spec_top_index_page() else {

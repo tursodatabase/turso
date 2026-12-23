@@ -12266,7 +12266,10 @@ pub(super) enum OpIdxInsertState {
     /// Optional unique constraint check done before an insert.
     UniqueConstraintCheck,
     /// Main insert step. This is always performed.
-    Insert,
+    Insert {
+        /// The index does not hold the key, because a seek did not find it.
+        key_is_new: bool,
+    },
 }
 
 pub(super) fn op_idx_insert(
@@ -12335,7 +12338,8 @@ pub(super) fn op_idx_insert(
                 if flags.has(IdxInsertFlags::APPEND)
                     || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
                 {
-                    *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                    *state.active_op_state.idx_insert() =
+                        OpIdxInsertState::Insert { key_is_new: true };
                     continue;
                 }
 
@@ -12360,7 +12364,7 @@ pub(super) fn op_idx_insert(
                 *state.active_op_state.idx_insert() = if found && index_meta.unique {
                     OpIdxInsertState::UniqueConstraintCheck
                 } else {
-                    OpIdxInsertState::Insert
+                    OpIdxInsertState::Insert { key_is_new: !found }
                 };
             }
             OpIdxInsertState::UniqueConstraintCheck => {
@@ -12385,7 +12389,8 @@ pub(super) fn op_idx_insert(
                         .is_eq()
                 };
                 if !conflict {
-                    *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                    *state.active_op_state.idx_insert() =
+                        OpIdxInsertState::Insert { key_is_new: false };
                     continue;
                 }
                 if !flags.has(IdxInsertFlags::NO_OP_DUPLICATE) {
@@ -12398,14 +12403,17 @@ pub(super) fn op_idx_insert(
                 state.active_op_state.clear();
                 return Ok(InsnFunctionStepResult::Step);
             }
-            OpIdxInsertState::Insert => {
+            OpIdxInsertState::Insert { key_is_new } => {
                 {
+                    let record = record_to_insert.as_record_ref();
+                    let key = if key_is_new {
+                        BTreeKey::NewIndexKey(record)
+                    } else {
+                        BTreeKey::IndexKey(record)
+                    };
                     let cursor = get_cursor!(state, cursor_id);
                     let cursor = cursor.as_btree_mut();
-                    return_if_io!(
-                        state,
-                        cursor.insert(&BTreeKey::new_index_key(record_to_insert.as_record_ref()))
-                    );
+                    return_if_io!(state, cursor.insert(&key));
                 }
                 if flags.has(IdxInsertFlags::NCHANGE) {
                     state.record_rows_written(1);
