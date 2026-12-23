@@ -512,10 +512,12 @@ pub(super) fn bind_do_update(
 /// would violate a UNIQUE/PRIMARY KEY constraint and that the user requested
 /// `ON CONFLICT ... DO UPDATE`.
 ///
+/// The table cursor is on the conflicting row, and `conflict_rowid_reg` holds its rowid.
+///
 /// High-level flow:
-/// 1. Seek to the conflicting row by rowid and load the current row snapshot
-///    into a contiguous set of registers.
-/// 2. Optionally duplicate CURRENT into BEFORE* (for index rebuild and CDC).
+/// 1. Load the current row snapshot into a contiguous set of registers.
+/// 2. Take CURRENT as BEFORE* (for index rebuild and CDC), or a copy of it if
+///    BEFORE UPDATE triggers can change the row.
 /// 3. Copy CURRENT into NEW, then evaluate SET expressions into NEW,
 ///    with all references to the target table columns rewritten to read from
 ///    the CURRENT registers (per SQLite semantics).
@@ -546,12 +548,6 @@ pub(super) fn emit_upsert(
     // The messages and the instructions below have the lowercase name.
     let table_name = table.legacy_name();
 
-    // Seek & snapshot CURRENT
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: ctx.cursor_id,
-        src_reg: ctx.conflict_rowid_reg,
-        target_pc: ctx.loop_labels.row_done,
-    });
     if let Some(written_rowids_cursor_id) = ctx.written_rowids_cursor_id {
         let row_not_written = program.allocate_label();
         program.emit_insn(Insn::NotExists {
@@ -584,8 +580,24 @@ pub(super) fn emit_upsert(
         .collect();
     emit_row_from_cursor(program, ctx.table, ctx.cursor_id, &current_regs, resolver)?;
 
-    // BEFORE for index maintenance / CDC
-    let before_start = if ctx.cdc_table.is_some() || !ctx.idx_cursors.is_empty() {
+    let upsert_namespace: NamespaceRef = ctx.namespace;
+    let table_btree = table.btree();
+    let firing = table_btree.as_ref().map(|btree_table| {
+        do_update_firing_statement(btree_table, upsert_namespace, set_column_names)
+    });
+    let before_update_triggers = match &firing {
+        Some(firing) => resolver.triggers().of(firing, TriggerTime::Before)?,
+        None => FiringTriggers::default(),
+    };
+
+    // BEFORE for index maintenance / CDC. A BEFORE UPDATE trigger can change the row on disk.
+    // Then BEFORE is read again after the trigger, and CURRENT stays the row that the
+    // expressions and the triggers see.
+    let before_start = if ctx.cdc_table.is_none() && ctx.idx_cursors.is_empty() {
+        None
+    } else if before_update_triggers.is_empty() {
+        Some(current_start)
+    } else {
         let s = program.alloc_registers(num_cols);
         program.emit_insn(Insn::Copy {
             src_reg: current_start,
@@ -593,8 +605,6 @@ pub(super) fn emit_upsert(
             extra_amount: num_cols - 1,
         });
         Some(s)
-    } else {
-        None
     };
 
     // NEW = CURRENT, then apply SET
@@ -669,16 +679,7 @@ pub(super) fn emit_upsert(
     let set_pairs = &do_update.assignments;
     let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
     let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
-    let upsert_namespace: NamespaceRef = ctx.namespace;
     let upsert_database_id = upsert_namespace.database_id;
-    let table_btree = table.btree();
-    let firing = table_btree.as_ref().map(|btree_table| {
-        do_update_firing_statement(btree_table, upsert_namespace, set_column_names)
-    });
-    let before_update_triggers = match &firing {
-        Some(firing) => resolver.triggers().of(firing, TriggerTime::Before)?,
-        None => FiringTriggers::default(),
-    };
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
     // them.

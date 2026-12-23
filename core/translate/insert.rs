@@ -3661,6 +3661,11 @@ fn emit_unique_index_check(
                     cursor_id: idx_cursor_id,
                     dest: ctx.conflict_rowid_reg,
                 });
+                program.emit_insn(Insn::SeekRowid {
+                    cursor_id: ctx.cursor_id,
+                    src_reg: ctx.conflict_rowid_reg,
+                    target_pc: ctx.loop_labels.row_done,
+                });
                 program.emit_insn(Insn::Goto {
                     target_pc: preflight.upsert_actions[position].1,
                 });
@@ -3671,6 +3676,11 @@ fn emit_unique_index_check(
         program.emit_insn(Insn::IdxRowId {
             cursor_id: idx_cursor_id,
             dest: ctx.conflict_rowid_reg,
+        });
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id: ctx.cursor_id,
+            src_reg: ctx.conflict_rowid_reg,
+            target_pc: ctx.halt_label,
         });
         emit_replace_delete_conflicting_row(program, resolver, ctx, preflight)?;
         program.emit_insn(Insn::Goto { target_pc: ok });
@@ -4527,17 +4537,13 @@ pub(super) fn autoincrement_bookkeeping_insert_flags() -> InsertFlags {
     InsertFlags::new().skip_all_change_counts()
 }
 
+/// Deletes the row that conflicts with the new row. The table cursor is on this row.
 fn emit_replace_delete_conflicting_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     ctx: &mut InsertEmitCtx,
     preflight: &mut PreflightCtx,
 ) -> Result<()> {
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: ctx.cursor_id,
-        src_reg: ctx.conflict_rowid_reg,
-        target_pc: ctx.halt_label,
-    });
     let table_internal_id = preflight.table_references.joined_tables()[0].internal_id;
     emit_replace_delete(
         program,
