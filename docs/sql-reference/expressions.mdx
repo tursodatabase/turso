@@ -403,7 +403,7 @@ The text of a row is the text of each column in parentheses, with a comma betwee
 
 These uses of a row fail with SQLSTATE 0A000, where PostgreSQL accepts them:
 
-- the row of a catalog table;
+- the row of a view of `information_schema`;
 - `(t).*` and `a(t)`, a field of a row that is not the row of a table of the query, as `(ROW(1, 2)).f1`, and a function that is written as a field, as `(t).row_to_json`;
 - the row of a table with the name of its schema, as `to_json(public.t.*)`;
 - a comparison of two rows, and `ORDER BY`, `DISTINCT`, `GROUP BY`, `UNION`, `min` and `max` of rows;

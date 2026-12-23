@@ -616,19 +616,25 @@ fn relation_attributes(session: &dyn CatalogLookup, relid: Oid) -> Result<Vec<At
     if relid >= FIRST_NORMAL_OBJECT_ID {
         return session.relation_attributes(relid);
     }
+    Ok(builtin_relation_attributes(relid))
+}
+
+/// The columns of the built-in relation `relid` in the order of `attnum`. Empty for a relation
+/// that is not built in.
+pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
     let mut columns: Vec<_> = PG_ATTRIBUTE
         .iter()
         .filter(|attr| attr.attrelid == relid && attr.attnum > 0)
         .collect();
     columns.sort_by_key(|attr| attr.attnum);
-    Ok(columns
+    columns
         .into_iter()
         .map(|attr| Attribute {
             attname: attr.attname.to_string(),
             atttypid: attr.atttypid,
             attisdropped: attr.attisdropped,
         })
-        .collect())
+        .collect()
 }
 
 /// `GetDefaultOpClass` of `indexcmds.c`: the default operator class of the

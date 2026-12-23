@@ -13,14 +13,15 @@ use turso_ast::{
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
     UnaryOperator, Unresolved, ValueType,
 };
-use turso_pg_catalog::errcodes;
+use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
 use crate::functions::anytime_typmod_check;
 use crate::functions::anytimestamp_typmod_check;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    format_type_be, get_array_type, get_base_type_and_typmod, get_element_type, lookup_type_cache,
-    type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
+    builtin_relation_attributes, existing_type_row, format_type_be, get_array_type,
+    get_base_type_and_typmod, get_element_type, lookup_type_cache, type_is_array, type_is_rowtype,
+    BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
     TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
@@ -36,7 +37,7 @@ use crate::typing::nodes::{
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
-use turso_core::Result;
+use turso_core::{LimboError, Result};
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -323,14 +324,20 @@ impl ParseState<'_> {
                 colnames = Some(row.colnames);
                 RECORDOID
             }
-            // FIXME(pg-composite): makeWholeRowVar gives the row of a view, a catalog and a
-            // function with a named row type that type. The session has the columns of the row
-            // type of a table only (CatalogLookup::relation_attributes), and the engine reads a
-            // catalog as a table with other columns. A catalog with the pg_attribute rows of each
-            // relation replaces this refusal. Example: `SELECT to_json(n) FROM pg_namespace n`.
-            ast::RowSource::Function(_) | ast::RowSource::Virtual(_) | ast::RowSource::View => {
+            ast::RowSource::Virtual(name) => {
+                let (reltype, fields) = self.row_of_catalog(name, &row.fields, &row.colnames)?;
+                row.fields = fields;
+                reltype
+            }
+            // FIXME(pg-composite): makeWholeRowVar gives the row of a view and of a function with
+            // a named row type that type. The session has the columns of the row type of a table
+            // only (CatalogLookup::relation_attributes). A catalog with the pg_attribute rows of
+            // each relation replaces this refusal.
+            // Example: `CREATE VIEW v AS SELECT 1 AS a; SELECT to_json(v) FROM v`, when tursopg
+            // has CREATE VIEW.
+            ast::RowSource::Function(_) | ast::RowSource::View => {
                 return Err(Report::unsupported(
-                    "a reference to the row of a view or a catalog is not supported",
+                    "a reference to the row of a view is not supported",
                 )
                 .into());
             }
@@ -342,6 +349,46 @@ impl ParseState<'_> {
             colnames,
             ty: TypeId(ty),
         }))
+    }
+
+    /// `makeWholeRowVar` for the catalog `name`, such as `pg_class`: the row type of the catalog,
+    /// and those of `fields`, with the names `colnames`, that are its columns.
+    fn row_of_catalog(
+        &self,
+        name: &str,
+        fields: &[Expr],
+        colnames: &[String],
+    ) -> Result<(Oid, Vec<Expr>)> {
+        // FIXME(pg-composite): the built-in rows of pg_type have no row type for a view of
+        // information_schema, and a catalog can have fewer columns here than in PostgreSQL. A
+        // pg_type row and a pg_attribute row for each relation and column replace this refusal.
+        // Example: `SELECT to_json(x) FROM information_schema.tables x`.
+        let refused = || {
+            LimboError::from(Report::unsupported(format!(
+                "a reference to the row of the catalog {name} is not supported"
+            )))
+        };
+        let reltype = self
+            .catalog
+            .type_by_name(name, PG_CATALOG_NAMESPACE)
+            .ok_or_else(refused)?;
+        let relid = existing_type_row(self, reltype)?.typrelid;
+        let attributes = builtin_relation_attributes(relid);
+        if attributes.is_empty() {
+            return Err(refused());
+        }
+        let mut row = Vec::with_capacity(attributes.len());
+        for attribute in &attributes {
+            let index = colnames
+                .iter()
+                .position(|column| *column == attribute.attname)
+                .ok_or_else(refused)?;
+            if self.expr_type(&fields[index])? != attribute.atttypid {
+                return Err(refused());
+            }
+            row.push(fields[index].clone());
+        }
+        Ok((reltype, row))
     }
 
     /// Port of the column case of `ParseFuncOrColumn`, with `ParseComplexProjection` and

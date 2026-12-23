@@ -6,8 +6,8 @@
 #
 # row-of-a-query.sqltest has the row of a subquery and of a function. The
 # tests with `@compat-gap` record the parts that tursopg refuses: the row of
-# a catalog, a comparison of rows, a row in a stored expression and a
-# column of a row type. tursopg does not check the
+# a view of information_schema, a comparison of rows, a row in a stored
+# expression and a column of a row type. tursopg does not check the
 # ungrouped columns of a query that groups its rows (`syntax:group-by`).
 
 @database :memory:
@@ -524,16 +524,59 @@ expect error {
     argument of LIMIT must not contain variables
 }
 
-@compat-gap "syntax:whole-row"
 test row-of-a-catalog {
     SELECT row_to_json(c) IS NOT NULL FROM pg_class c WHERE relname = 'pg_class';
 }
 expect {
     t
 }
+
+test row-of-a-catalog-as-json-and-as-text {
+    SELECT row_to_json(n) FROM pg_namespace n WHERE oid = 11;
+    SELECT a, a IS NULL, pg_typeof(a) FROM pg_am a WHERE oid = 403;
+    SELECT row_to_json(c)->>'relname' FROM pg_class c WHERE c.oid = 1259;
+}
+expect {
+    {"oid":"11","nspname":"pg_catalog","nspowner":"10","nspacl":["postgres=UC/postgres","=U/postgres"]}
+    (403,btree,bthandler,i)|f|pg_am
+    pg_class
+}
+
+test row-of-a-catalog-that-an-outer-join-left-out {
+    SELECT x.k, a, a IS NULL FROM (VALUES (403::oid), (1::oid)) x(k) LEFT JOIN pg_am a ON a.oid = x.k ORDER BY 1;
+}
+expect {
+    1||t
+    403|(403,btree,bthandler,i)|f
+}
+
+test row-of-a-catalog-has-the-new-row-of-a-table {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(c)->>'relkind' FROM pg_class c WHERE relname = 'whole_row_new';
+}
+expect {
+    r
+}
+
+test row-of-a-system-view {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(x) FROM pg_tables x WHERE tablename = 'whole_row_new';
+}
+expect {
+    {"schemaname":"public","tablename":"whole_row_new","tableowner":"postgres","tablespace":null,"hasindexes":false,"hasrules":false,"hastriggers":false,"rowsecurity":false}
+}
+
+@compat-gap "syntax:whole-row"
+test row-of-a-view-of-information-schema {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(x)->>'table_type' FROM information_schema.tables x WHERE table_name = 'whole_row_new';
+}
+expect {
+    BASE TABLE
+}
 @sqlstate 0A000
 expect @tursopg error {
-    a reference to the row of a view or a catalog is not supported
+    a reference to the row of the catalog .* is not supported
 }
 
 # A table can store no row of a query, also not in an array.
