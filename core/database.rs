@@ -744,21 +744,43 @@ impl Drop for OpenDbAsyncState {
 
 impl OpenDbAsyncState {
     fn clear_open_resources(&mut self) {
-        self.schema_guard = None;
-        self.make_from_btree_state = schema::MakeFromBtreeState::new();
-        self.mvcc_convert_stmt = None;
-        self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
-        self.schema_loader = None;
-        self.mvcc_bootstrap_conn = None;
-        self.conn = None;
-        self.pager = None;
-        self.db = None;
-        self.building_db = None;
-        self.encryption_key = None;
-        if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
+        // Name every field, with no `..`, so that a new field does not compile
+        // until its author decides whether a completed or failed open drops it.
+        let Self {
+            // The caller sets the phase.
+            phase: _,
+            db,
+            pager,
+            encryption_key,
+            make_from_btree_state,
+            schema_guard,
+            // `open_async` registers or removes the entry after this call.
+            registry_key: _,
+            building_db,
+            // A value from the options, which holds no resource.
+            requested_page_size: _,
+            header_validation_state,
+            mvcc_bootstrap_conn,
+            mvcc_bootstrap_state,
+            mvcc_convert_stmt,
+            schema_loader,
+            conn,
+        } = self;
+        *schema_guard = None;
+        *make_from_btree_state = schema::MakeFromBtreeState::new();
+        *mvcc_convert_stmt = None;
+        *mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
+        *schema_loader = None;
+        *mvcc_bootstrap_conn = None;
+        *conn = None;
+        *pager = None;
+        *db = None;
+        *building_db = None;
+        *encryption_key = None;
+        if let HeaderValidationState::Start { init, .. } = header_validation_state {
             init.cancel();
         }
-        self.header_validation_state = HeaderValidationState::default();
+        *header_validation_state = HeaderValidationState::default();
     }
 }
 
