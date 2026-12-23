@@ -3521,6 +3521,13 @@ impl Schema {
                         }
                     };
 
+                    // Loading an extension reads the rows of the tables that the
+                    // schema already has. Do not call the module for them.
+                    self.check_object_name_conflict(
+                        NamespaceId::ROOT,
+                        name,
+                        SchemaObjectType::Table,
+                    )?;
                     // a virtual table is found in the sqlite_schema, but it's no
                     // longer in the in-memory schema. We need to recreate it if
                     // the module is loaded in the symbol table.
