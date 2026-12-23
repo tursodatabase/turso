@@ -1,0 +1,33 @@
+# An UPDATE and the DO UPDATE of an upsert evaluate every CHECK constraint of
+# the new row, also one that reads no changed column (ExecConstraints in
+# execMain.c). The CHECK calls nextval, so it fails at its third evaluation. In
+# the upsert test, the evaluations are the INSERT, the row that the upsert
+# proposes, then the updated row. In the UPDATE test, they are the INSERT and
+# the two UPDATEs. The expected answers come from PostgreSQL 17.
+
+@database :memory:
+
+setup table {
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int CHECK (nextval('s') < 3));
+    INSERT INTO t VALUES (1, 1, 1);
+}
+
+@setup table
+test upsert-do-update-evaluates-check-on-unchanged-column {
+    INSERT INTO t VALUES (1, 0, 0) ON CONFLICT (id) DO UPDATE SET a = 5;
+}
+@sqlstate 23514
+expect error {
+    new row for relation "t" violates check constraint "t_check"
+}
+
+@setup table
+test update-evaluates-check-on-unchanged-column {
+    UPDATE t SET a = 5;
+    UPDATE t SET a = 6;
+}
+@sqlstate 23514
+expect error {
+    new row for relation "t" violates check constraint "t_check"
+}

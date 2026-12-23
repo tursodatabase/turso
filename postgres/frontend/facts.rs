@@ -79,6 +79,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         generates_integer_primary_keys: false,
         insert_counts_generated_columns: true,
         converts_values_before_not_null: true,
+        update_evaluates_every_check: true,
         constraint_errors_show_values: true,
         // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
         // byte order of their names: `tgname` has the collation C, so `"B"` and
