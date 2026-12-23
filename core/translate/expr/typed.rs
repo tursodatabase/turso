@@ -537,6 +537,15 @@ pub(super) fn translate_typed_node(
             )?;
             program.preassign_label_to_next_insn(done);
         }
+        ast::Typed::RowIdCast { arg, .. } => translate_node_call(
+            program,
+            referenced_tables,
+            NodeOp::RowIdCast,
+            std::iter::once(arg),
+            typed.value_type(boolean),
+            target_register,
+            resolver,
+        )?,
         ast::Typed::RowNullTest { arg, is_null } => translate_node_call(
             program,
             referenced_tables,

@@ -556,6 +556,8 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         ast::Typed::CoerceViaIo { .. } | ast::Typed::ArrayCoerce { .. } => true,
         // The constraints of the domain refuse some values.
         ast::Typed::CoerceToDomain { .. } => true,
+        // The type of the system column cannot hold every row id.
+        ast::Typed::RowIdCast { arg, .. } => matches!(arg, ast::Expr::RowId { .. }),
         // The sub-arrays must have the same dimensions.
         ast::Typed::Array { multidims, .. } => *multidims,
         // The rows that are arrays must have the same dimensions.
@@ -759,6 +761,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::Array { .. }
         | ast::Typed::Row { .. }
         | ast::Typed::WholeRow { .. }
+        | ast::Typed::RowIdCast { .. }
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }

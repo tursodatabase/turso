@@ -9,10 +9,31 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WINDOWING_ERROR,
 };
+use turso_pg_parser::translator::is_system_column;
 
 /// PostgreSQL's error for `refusal`.
 pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
     match refusal {
+        // transformAssignedExpr finds a system column. checkInsertTargets does not.
+        Refusal::MissingUpdateColumn { column, .. } | Refusal::MissingUpsertColumn { column, .. }
+            if is_system_column(column) =>
+        {
+            sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("cannot assign to system column \"{column}\""),
+                None,
+            )
+        }
+        Refusal::SystemColumnInSchemaExpr { column, is_check: true } => sqlstate_error(
+            ERRCODE_INVALID_COLUMN_REFERENCE,
+            format!("system column \"{column}\" reference in check constraint is invalid"),
+            None,
+        ),
+        Refusal::SystemColumnInSchemaExpr { .. } => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported",
+            None,
+        ),
         // PostgreSQL names the relation without its schema.
         Refusal::MissingInsertColumn { table, column }
         | Refusal::MissingUpdateColumn { table, column, .. }

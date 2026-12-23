@@ -743,6 +743,7 @@ impl<'a> Printer<'a> {
             // with `.*`, or the name alone. The typer refuses the row of the table of a stored
             // expression, so no text that this printer writes has one.
             Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
+            Typed::RowIdCast { .. } => Err(unprintable("a system column")),
             Typed::RowCompare {
                 operators,
                 left,
@@ -902,7 +903,8 @@ impl<'a> Printer<'a> {
             Typed::Const { .. }
             | Typed::Param { .. }
             | Typed::CoerceToDomainValue { .. }
-            | Typed::WholeRow { .. } => Ok(true),
+            | Typed::WholeRow { .. }
+            | Typed::RowIdCast { .. } => Ok(true),
             // Function-like: `name(..)` or `name[..]`. CASE keywords act as parentheses.
             Typed::SubscriptingRef { .. }
             | Typed::Array { .. }

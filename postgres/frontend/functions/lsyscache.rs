@@ -54,6 +54,7 @@ pub(crate) const INT2VECTOROID: Oid = 22;
 pub(crate) const INT4OID: Oid = 23;
 pub(crate) const TEXTOID: Oid = 25;
 pub(crate) const OIDOID: Oid = 26;
+pub(crate) const TIDOID: Oid = 27;
 pub(crate) const OIDVECTOROID: Oid = 30;
 pub(super) const JSONOID: Oid = 114;
 pub(super) const FLOAT4OID: Oid = 700;

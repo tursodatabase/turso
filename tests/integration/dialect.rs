@@ -2570,6 +2570,7 @@ mod typing {
                             .all(|field| matches!(field, Value::Null) == is_null),
                     }))
                 }
+                NodeOp::RowIdCast => unreachable!("the test dialect has no system column"),
                 NodeOp::SqlValue { .. } => {
                     count_call(&self.calls, "sql_value");
                     Ok(text_value("today"))
@@ -3203,7 +3204,7 @@ mod typing {
                         NodeOp::Relabel { .. } => {
                             unreachable!("the test dialect converts no relabeled value")
                         }
-                        NodeOp::Subscript { .. } => false,
+                        NodeOp::Subscript { .. } | NodeOp::RowIdCast => false,
                         NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
                             unreachable!("the test dialect has no domains")
                         }

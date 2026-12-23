@@ -153,6 +153,9 @@ pub enum NodeOp {
     },
     /// [ast::Typed::Row] and [ast::Typed::WholeRow]: builds a row from its fields.
     Row { ty: ast::TypeId },
+    /// [ast::Typed::RowIdCast]. Fails for a row id that the system column cannot show. Each value
+    /// of the system column has a row id.
+    RowIdCast,
     /// [ast::Typed::RowNullTest]: IS NULL or IS NOT NULL on a row.
     RowNullTest { is_null: bool },
     /// [ast::Typed::SqlValueFunction]. No arguments.

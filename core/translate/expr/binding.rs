@@ -437,6 +437,9 @@ fn resolve_qualified_on_ref(
             is_rowid_alias: col.is_rowid_alias(),
         }));
     }
+    if dialect.facts().names.system_row_id == Some(normalized_id) {
+        return Ok(has_system_row_id(table).then_some(QualifiedMatch::RowId));
+    }
 
     match table {
         Table::BTree(btree) => {
@@ -456,6 +459,90 @@ fn resolve_qualified_on_ref(
     }
 
     Ok(None)
+}
+
+/// Whether a FROM item has the system column of [crate::dialect::NameFacts::system_row_id]. A
+/// parenthesized join has those of its tables.
+fn has_system_row_id(table: &Table) -> bool {
+    match table {
+        Table::BTree(_) => true,
+        Table::Virtual(table) => {
+            !matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
+        }
+        Table::FromClauseSubquery(_) => table.parenthesized_join_columns().is_some(),
+        Table::RecursiveCteInput(_) => false,
+    }
+}
+
+/// The table whose row id the unqualified system column `name` reads, in the nearest query that has
+/// one. None when that query has only a column of a subquery with that name. As in colNameToVar,
+/// both together are ambiguous.
+fn find_system_row_id(
+    name: &str,
+    tables: &TableReferences,
+    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<Option<TableInternalId>> {
+    let joined = tables.joined_tables().iter();
+    let outer = tables.outer_query_refs().iter();
+    let mut sources: Vec<(usize, TableInternalId, bool)> = joined
+        .filter(|table| !excluded.contains(&table.internal_id))
+        .map(|table| (0, table.internal_id, &table.table))
+        .chain(
+            outer
+                .filter(|table| table.scope_depth < scope.queries_named())
+                .map(|table| (table.scope_depth + 1, table.internal_id, &table.table)),
+        )
+        .filter_map(|(depth, id, table)| {
+            let is_column = table.get_column_by_name(name).is_some();
+            (is_column || has_system_row_id(table)).then_some((depth, id, is_column))
+        })
+        .collect();
+    let nearest = sources.iter().map(|(depth, ..)| *depth).min();
+    sources.retain(|(depth, ..)| Some(*depth) == nearest);
+    match sources[..] {
+        [(_, table, false)] => Ok(Some(table)),
+        _ if sources.iter().all(|(_, _, is_column)| *is_column) => Ok(None),
+        _ => {
+            Err(resolver
+                .catalog
+                .dialect
+                .refusal_error(crate::dialect::Refusal::AmbiguousColumn {
+                    table: None,
+                    column: name,
+                }))
+        }
+    }
+}
+
+/// Fails when the clause of `scope` cannot read the system column of `table`.
+fn check_system_row_id(
+    table: TableInternalId,
+    tables: Option<&TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let Some(column) = resolver.facts().names.system_row_id else {
+        return Err(LimboError::NotSupported(
+            "the row id of a table has no type in this dialect".to_string(),
+        ));
+    };
+    if let Some(kind) = scope.self_reference {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::SystemColumnInSchemaExpr {
+                column,
+                is_check: matches!(kind, SelfReference::Check),
+            },
+        ));
+    }
+    match tables.and_then(|tables| tables.find_table_by_internal_id(table)) {
+        Some((_, Table::BTree(_))) => Ok(()),
+        _ => Err(LimboError::NotSupported(
+            "a system column of a system catalog or of a join in parentheses is not supported"
+                .to_string(),
+        )),
+    }
 }
 
 /// The result of one qualified-name search in one table reference.
@@ -1164,12 +1251,8 @@ fn bind_and_type(
             Expr::Literal(_) => {}
             Expr::RowId {
                 database: _database,
-                table: _table,
-            } => {
-                return Err(LimboError::NotSupported(
-                    "the row id of a table has no type in this dialect".to_string(),
-                ));
-            }
+                table,
+            } => check_system_row_id(*table, binding.tables.as_deref(), scope, resolver)?,
             // FIXME(pg-typer-hooks): see typed_using_equality. The merged
             // column of a FULL or RIGHT JOIN needs a typed COALESCE.
             Expr::MergedColumn(_) => {
@@ -2725,6 +2808,14 @@ fn bind_id(
         &normalized_id,
     );
     if alias.is_none() || !scope.aliases_before_columns {
+        if resolver.facts().names.system_row_id == Some(&*normalized_id) {
+            let table =
+                find_system_row_id(&normalized_id, referenced_tables, excluded, scope, resolver)?;
+            if let Some(table) = table {
+                bind_qualified_name(expr, referenced_tables, table, QualifiedMatch::RowId);
+                return Ok(WalkControl::Continue);
+            }
+        }
         let joined_tables = referenced_tables.joined_tables();
         // First check joined tables
         if let Some(resolved_column) = resolve_unqualified_column_except(
@@ -2919,14 +3010,25 @@ fn bind_qualified(
     let normalized_table_name = rules.key(tbl.as_str());
     let normalized_id = rules.key(id.as_str());
 
-    let qualified_match = resolve_qualified_name(
+    let system_row_id = resolver.facts().names.system_row_id;
+    let qualified_match = match resolve_qualified_name(
         referenced_tables,
         resolver,
         None,
         &normalized_table_name,
         &normalized_id,
         scope,
-    )?;
+    )? {
+        // `excluded` is not a row of a table yet.
+        QualifiedNameMatch::Found(table, QualifiedMatch::RowId)
+            if system_row_id.is_some()
+                && std::iter::successors(Some(scope), |scope| scope.parent)
+                    .any(|scope| scope.pseudo_tables.contains(&table)) =>
+        {
+            QualifiedNameMatch::NoColumn
+        }
+        found => found,
+    };
 
     // --- Error reporting. ---
     if matches!(qualified_match, QualifiedNameMatch::NoTable) {
@@ -2939,7 +3041,8 @@ fn bind_qualified(
     }
     match qualified_match {
         QualifiedNameMatch::Found(table_id, column) => {
-            if let Some(kind) = scope.self_reference {
+            // [check_system_row_id] refuses a system column.
+            if let Some(kind) = scope.self_reference.filter(|_| system_row_id.is_none()) {
                 kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
             }
             bind_qualified_name(expr, referenced_tables, table_id, column)

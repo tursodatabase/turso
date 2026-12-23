@@ -50,6 +50,8 @@ pub enum Refusal<'a> {
         table: Option<&'a str>,
         column: &'a str,
     },
+    /// A CHECK, or an index when `is_check` is false, reads the system column `column`.
+    SystemColumnInSchemaExpr { column: &'a str, is_check: bool },
     /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
     /// More than one table in scope has `column`. `table` is the qualifier, if any.
@@ -86,6 +88,7 @@ impl Refusal<'_> {
             | Self::MissingUpdateColumn { .. }
             | Self::MissingUpsertColumn { .. }
             | Self::MissingColumn { .. }
+            | Self::SystemColumnInSchemaExpr { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
             Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
@@ -156,7 +159,8 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: None,
                 column,
-            } => format!("no such column: {column}"),
+            }
+            | Self::SystemColumnInSchemaExpr { column, .. } => format!("no such column: {column}"),
             Self::AmbiguousColumn {
                 table: Some(table),
                 column,

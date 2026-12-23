@@ -1,0 +1,1103 @@
+# Each row of a table has the system column ctid, which names the row in
+# predicates and in RETURNING, also in a table without a primary key.
+
+@database :memory:
+
+# Two rows are equal in every column, so only ctid tells them apart. The
+# user column rowid is ordinary data.
+setup duplicates {
+    CREATE TABLE d (a int, rowid int);
+    INSERT INTO d VALUES (1, 7), (1, 7), (2, 7);
+}
+
+setup two-tables {
+    CREATE TABLE p (id int PRIMARY KEY, v int);
+    INSERT INTO p VALUES (1, 10), (2, 20);
+    CREATE TABLE q (id int, w int);
+    INSERT INTO q VALUES (1, 5);
+}
+
+@setup duplicates
+test select {
+    SELECT ctid, d.ctid, public.d.ctid, a, rowid FROM d;
+}
+expect {
+    (0,1)|(0,1)|(0,1)|1|7
+    (0,2)|(0,2)|(0,2)|1|7
+    (0,3)|(0,3)|(0,3)|2|7
+}
+
+@setup duplicates
+test is-not-in-star {
+    SELECT * FROM d WHERE ctid = '(0,3)';
+}
+expect {
+    2|7
+}
+
+@setup duplicates
+test type-and-casts {
+    SELECT pg_typeof(ctid), ctid::text, ctid::text::tid = ctid FROM d WHERE a = 2;
+}
+expect {
+    tid|(0,3)|t
+}
+
+@setup duplicates
+test delete-one-of-two-equal-rows {
+    DELETE FROM d WHERE ctid = '(0,2)' RETURNING ctid, a, rowid;
+    SELECT ctid, a, rowid FROM d;
+}
+expect {
+    (0,2)|1|7
+    (0,1)|1|7
+    (0,3)|2|7
+}
+
+@setup duplicates
+test update-one-of-two-equal-rows {
+    UPDATE d SET a = 9 WHERE ctid = '(0,1)' RETURNING ctid IS NOT NULL, a;
+    SELECT a, rowid FROM d ORDER BY a;
+}
+expect {
+    t|9
+    1|7
+    2|7
+    9|7
+}
+
+@setup two-tables
+test upsert-returning {
+    INSERT INTO p VALUES (1, 11), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE p.ctid IS NOT NULL RETURNING ctid IS NOT NULL, id, v;
+}
+expect {
+    t|1|11
+    t|3|30
+}
+
+@setup duplicates
+test keep-one-of-each-duplicate {
+    DELETE FROM d WHERE ctid <> (SELECT min(o.ctid) FROM d o WHERE o.a = d.a);
+    SELECT ctid, a FROM d;
+}
+expect {
+    (0,1)|1
+    (0,3)|2
+}
+
+@setup duplicates
+test delete-by-a-list-of-rows {
+    DELETE FROM d WHERE ctid = ANY(ARRAY(SELECT ctid FROM d WHERE a = 1)) RETURNING ctid;
+    SELECT count(*) FROM d;
+}
+expect {
+    (0,1)
+    (0,2)
+    1
+}
+
+@setup duplicates
+test ctid-of-a-subquery-column {
+    SELECT s.ctid, s.a FROM (SELECT ctid, a FROM d) s WHERE s.ctid > '(0,1)';
+}
+expect {
+    (0,2)|1
+    (0,3)|2
+}
+
+@setup duplicates
+test self-join {
+    SELECT count(*) FROM d x JOIN d y ON x.ctid = y.ctid;
+}
+expect {
+    3
+}
+
+@setup two-tables
+test left-join-gives-null {
+    SELECT p.ctid, q.ctid FROM p LEFT JOIN q ON p.id = q.id ORDER BY p.id;
+}
+expect {
+    (0,1)|(0,1)
+    (0,2)|
+}
+
+# The scan reads only the index, which also has the row id.
+test covering-index {
+    CREATE TABLE i (a int, b int);
+    CREATE INDEX i_a ON i (a);
+    INSERT INTO i VALUES (3, 0), (2, 0), (1, 0);
+    SELECT ctid, a FROM i WHERE a > 1 ORDER BY a;
+}
+expect {
+    (0,2)|2
+    (0,1)|3
+}
+
+test group-by-ctid {
+    CREATE TABLE g (a int);
+    INSERT INTO g VALUES (1), (1);
+    SELECT ctid, count(*) FROM g GROUP BY ctid ORDER BY ctid;
+}
+expect {
+    (0,1)|1
+    (0,2)|1
+}
+
+# A subquery reads the ctid that the outer query groups by.
+@setup two-tables
+test subquery-compares-a-grouped-ctid {
+    SELECT ctid, (SELECT count(*) FROM p b WHERE b.ctid = p.ctid) FROM p GROUP BY ctid ORDER BY ctid;
+    SELECT (SELECT 1 WHERE p.ctid = '(0,1)') FROM p GROUP BY ctid ORDER BY ctid;
+    SELECT ctid FROM p GROUP BY ctid HAVING ctid = '(0,1)';
+}
+expect {
+    (0,1)|1
+    (0,2)|1
+    1
+
+    (0,1)
+}
+
+# Every row id of an int4 key has its own ctid, also a negative one.
+test negative-keys {
+    CREATE TABLE neg (id int PRIMARY KEY);
+    INSERT INTO neg VALUES (-2147483648), (-1), (0), (1), (2147483647);
+    SELECT count(DISTINCT ctid) FROM neg;
+    SELECT x.id FROM neg x JOIN neg y ON x.ctid = y.ctid ORDER BY x.id;
+}
+expect {
+    5
+    -2147483648
+    -1
+    0
+    1
+    2147483647
+}
+
+@setup two-tables
+test only-tables-have-ctid {
+    SELECT ctid FROM q, (SELECT 1 AS x) s;
+    SELECT (SELECT ctid FROM (SELECT 1 AS x) s) FROM q;
+}
+expect {
+    (0,1)
+    (0,1)
+}
+
+@setup two-tables
+test ambiguous-in-a-join {
+    SELECT ctid FROM p, q;
+}
+@sqlstate 42702
+expect error {
+    column reference "ctid" is ambiguous
+}
+
+@setup two-tables
+test ambiguous-with-a-subquery-column {
+    SELECT ctid FROM p, (SELECT ctid FROM q) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "ctid" is ambiguous
+}
+
+@setup two-tables
+test ambiguous-in-an-enclosing-query {
+    SELECT (SELECT ctid FROM (SELECT 1 AS x) s) FROM p, q;
+}
+@sqlstate 42702
+expect error {
+    column reference "ctid" is ambiguous
+}
+
+@setup two-tables
+test subquery-has-no-ctid {
+    SELECT s.ctid FROM (SELECT id FROM p) s;
+}
+@sqlstate 42703
+expect error {
+    column s.ctid does not exist
+}
+
+test function-has-no-ctid {
+    SELECT ctid FROM generate_series(1, 2);
+}
+@sqlstate 42703
+expect error {
+    column "ctid" does not exist
+}
+
+@setup two-tables
+test quoted-name-in-upper-case {
+    SELECT "CTID" FROM p;
+}
+@sqlstate 42703
+expect error {
+    column "CTID" does not exist
+}
+
+@setup two-tables
+test excluded-has-no-ctid {
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 1 WHERE excluded.ctid IS NOT NULL;
+}
+@sqlstate 42703
+expect error {
+    column excluded.ctid does not exist
+}
+
+@setup two-tables
+test insert-cannot-name-ctid {
+    INSERT INTO p (ctid, id) VALUES ('(0,1)', 5);
+}
+@sqlstate 42703
+expect error {
+    column "ctid" of relation "p" does not exist
+}
+
+@setup two-tables
+test update-cannot-set-ctid {
+    UPDATE p SET ctid = '(0,1)';
+}
+@sqlstate 0A000
+expect error {
+    cannot assign to system column "ctid"
+}
+
+@setup two-tables
+test upsert-cannot-set-ctid {
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET ctid = '(0,1)';
+}
+@sqlstate 0A000
+expect error {
+    cannot assign to system column "ctid"
+}
+
+test check-cannot-read-ctid {
+    CREATE TABLE c (a int CHECK (ctid IS NOT NULL));
+}
+@sqlstate 42P10
+expect error {
+    system column "ctid" reference in check constraint is invalid
+}
+
+@setup two-tables
+test index-expression-cannot-read-ctid {
+    CREATE INDEX ON q ((ctid::text));
+}
+@sqlstate 0A000
+expect error {
+    index creation on system columns is not supported
+}
+
+@setup two-tables
+test index-expression-cannot-read-qualified-ctid {
+    CREATE INDEX ON q ((q.ctid::text));
+}
+@sqlstate 0A000
+expect error {
+    index creation on system columns is not supported
+}
+
+@setup two-tables
+test index-predicate-cannot-read-ctid {
+    CREATE INDEX ON q (w) WHERE ctid IS NOT NULL;
+}
+@sqlstate 0A000
+expect error {
+    index creation on system columns is not supported
+}
+
+# SELECT on one column does not let a role read ctid.
+@setup two-tables
+test column-privilege-does-not-cover-ctid {
+    CREATE ROLE ctid_reader;
+    GRANT SELECT (v) ON p TO ctid_reader;
+    SET ROLE ctid_reader;
+    SELECT v FROM p WHERE ctid IS NOT NULL;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+# A client can write rows, keep their ctid values, and then read or delete the same rows with an
+# array of these values. The array is a parameter, as text.
+
+setup clients-and-projects {
+    CREATE TABLE clients (id bigint PRIMARY KEY, name text NOT NULL);
+    CREATE TABLE projects (id bigint PRIMARY KEY, name text, client_id bigint REFERENCES clients (id));
+    INSERT INTO clients VALUES (1, 'Microsoft'), (2, 'Apple');
+    INSERT INTO projects VALUES (1, 'Windows', 1), (2, 'Office', 1), (3, 'macOS', 2);
+}
+
+@setup clients-and-projects
+test insert-several-rows-and-read-them-back-in-order {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id", 'name', "projects"."name", 'clients', (SELECT json_build_object('name', "clients_1"."name") FROM "public"."clients" AS "clients_1" WHERE "clients_1"."id" = "projects"."client_id" LIMIT 1)) FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    BEGIN;
+    INSERT INTO "public"."projects" ("id", "name", "client_id") VALUES (4, 'iOS', 2), (5, 'Azure', 1) RETURNING ctid;
+    EXECUTE read_back('{"(0,4)","(0,5)"}');
+    COMMIT;
+}
+expect {
+    (0,4)
+    (0,5)
+    {"id" : 4, "name" : "iOS", "clients" : {"name" : "Apple"}}
+    {"id" : 5, "name" : "Azure", "clients" : {"name" : "Microsoft"}}
+}
+
+@setup clients-and-projects
+test read-back-order-follows-the-array {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id") FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    EXECUTE read_back('{"(0,3)","(0,1)","(0,2)"}');
+}
+expect {
+    {"id" : 3}
+    {"id" : 1}
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test read-back-gives-a-row-for-each-time-that-the-array-names-it {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id") FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    EXECUTE read_back('{"(0,2)","(0,1)","(0,2)"}');
+}
+expect {
+    {"id" : 2}
+    {"id" : 1}
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test read-back-skips-null-and-a-ctid-of-no-row {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id") FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    EXECUTE read_back('{NULL,"(0,2)","(0,99)","(4294967295,65535)"}');
+    EXECUTE read_back('{}');
+    EXECUTE read_back(NULL);
+}
+expect {
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test find-rows-then-read-them-back-then-delete-them {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id") FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."projects" WHERE ctid IN (SELECT "ids".value FROM unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key));
+    BEGIN;
+    SELECT "projects".ctid FROM "public"."projects" AS "projects" WHERE "projects"."client_id" = 1;
+    EXECUTE read_back('{"(0,1)","(0,2)"}');
+    EXECUTE delete_rows('{"(0,1)","(0,2)"}');
+    COMMIT;
+    SELECT id FROM projects;
+}
+expect {
+    (0,1)
+    (0,2)
+    {"id" : 1}
+    {"id" : 2}
+    3
+}
+
+@setup clients-and-projects
+test delete-with-an-array-that-names-a-row-twice {
+    PREPARE delete_rows AS DELETE FROM "public"."projects" WHERE ctid IN (SELECT "ids".value FROM unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key));
+    EXECUTE delete_rows('{"(0,2)",NULL,"(0,2)","(0,99)"}');
+    SELECT id FROM projects ORDER BY id;
+}
+expect {
+    1
+    3
+}
+
+# An UPDATE keeps the ctid in tursopg and changes it in PostgreSQL. The array has the values of
+# both, and a value that names no row gives no row.
+@setup clients-and-projects
+test update-with-a-filter-and-read-the-rows-back {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id", 'name', "projects"."name", 'clients', (SELECT json_build_object('name', "clients_1"."name") FROM "public"."clients" AS "clients_1" WHERE "clients_1"."id" = "projects"."client_id" LIMIT 1)) FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    BEGIN;
+    UPDATE "public"."projects" AS "projects" SET "name" = 'x' WHERE "projects"."client_id" = 1 AND "projects"."id" < 3 RETURNING ctid IS NOT NULL;
+    EXECUTE read_back('{"(0,1)","(0,2)","(0,4)","(0,5)"}');
+    COMMIT;
+}
+expect {
+    t
+    t
+    {"id" : 1, "name" : "x", "clients" : {"name" : "Microsoft"}}
+    {"id" : 2, "name" : "x", "clients" : {"name" : "Microsoft"}}
+}
+
+# An UPDATE keeps the ctid in tursopg and changes it in PostgreSQL. The array has the values of
+# both, and a value that names no row gives no row.
+@setup clients-and-projects
+test upsert-that-updates-and-inserts-then-read-the-rows-back {
+    PREPARE read_back AS SELECT json_build_object('id', "clients"."id", 'name', "clients"."name") FROM "public"."clients" AS "clients", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "clients".ctid ORDER BY "ids".key;
+    BEGIN;
+    INSERT INTO "public"."clients" ("id", "name") VALUES (1, 'a') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "name" = excluded."name" RETURNING ctid IS NOT NULL;
+    INSERT INTO "public"."clients" ("id", "name") VALUES (4, 'b') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "name" = excluded."name" RETURNING ctid;
+    EXECUTE read_back('{"(0,1)","(0,3)","(0,4)"}');
+    COMMIT;
+    SELECT id, name FROM clients ORDER BY id;
+}
+expect {
+    t
+    (0,4)
+    {"id" : 1, "name" : "a"}
+    {"id" : 4, "name" : "b"}
+    1|a
+    2|Apple
+    4|b
+}
+
+@setup clients-and-projects
+test upsert-that-ignores-a-row-returns-no-ctid-for-it {
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id", 'name', "projects"."name") FROM "public"."projects" AS "projects", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".ctid ORDER BY "ids".key;
+    BEGIN;
+    INSERT INTO "public"."projects" ("id", "name") VALUES (1, 'a') ON CONFLICT ("id") DO NOTHING RETURNING ctid;
+    INSERT INTO "public"."projects" ("id") VALUES (4) ON CONFLICT ("id") DO NOTHING RETURNING ctid;
+    EXECUTE read_back('{"(0,4)"}');
+    COMMIT;
+    SELECT id, name FROM projects ORDER BY id;
+}
+expect {
+    (0,4)
+    {"id" : 4, "name" : null}
+    1|Windows
+    2|Office
+    3|macOS
+    4|
+}
+
+test booleans-keep-their-type-in-the-rows-that-are-read-back {
+    CREATE TABLE todos (id bigint PRIMARY KEY, title text, done boolean);
+    INSERT INTO todos VALUES (1, 'a', true), (2, 'b', false), (3, 'c', NULL);
+    PREPARE read_back AS SELECT json_build_object('id', "todos"."id", 'done', "todos"."done") FROM "public"."todos" AS "todos", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "todos".ctid ORDER BY "ids".key;
+    INSERT INTO "public"."todos" ("id", "title", "done") VALUES (4, 'p', false), (5, 'q', true) RETURNING ctid;
+    EXECUTE read_back('{"(0,4)","(0,5)"}');
+    SELECT id, done FROM todos WHERE id >= 4 ORDER BY id;
+}
+expect {
+    (0,4)
+    (0,5)
+    {"id" : 4, "done" : false}
+    {"id" : 5, "done" : true}
+    4|f
+    5|t
+}
+
+# The rows are equal and the user column rowid holds duplicates, so only ctid tells rows apart.
+@setup duplicates
+test write-and-read-back-rows-of-a-table-with-no-primary-key {
+    PREPARE read_back AS SELECT json_build_object('a', "d"."a", 'rowid', "d"."rowid") FROM "public"."d" AS "d", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "d".ctid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."d" WHERE ctid IN (SELECT "ids".value FROM unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key));
+    BEGIN;
+    INSERT INTO "public"."d" ("a", "rowid") VALUES (4, 7), (4, 7) RETURNING ctid;
+    EXECUTE read_back('{"(0,5)","(0,4)"}');
+    SELECT "d".ctid FROM "public"."d" AS "d" WHERE "d"."a" = 1;
+    EXECUTE read_back('{"(0,1)","(0,2)"}');
+    EXECUTE delete_rows('{"(0,1)","(0,5)"}');
+    COMMIT;
+    SELECT ctid, a, rowid FROM d;
+}
+expect {
+    (0,4)
+    (0,5)
+    {"a" : 4, "rowid" : 7}
+    {"a" : 4, "rowid" : 7}
+    (0,1)
+    (0,2)
+    {"a" : 1, "rowid" : 7}
+    {"a" : 1, "rowid" : 7}
+    (0,2)|1|7
+    (0,3)|2|7
+    (0,4)|4|7
+}
+
+# An UPDATE keeps the ctid in tursopg and changes it in PostgreSQL. The array has the values of
+# both, and a value that names no row gives no row.
+@setup duplicates
+test update-and-read-back-rows-of-a-table-with-no-primary-key {
+    PREPARE read_back AS SELECT json_build_object('a', "d"."a", 'rowid', "d"."rowid") FROM "public"."d" AS "d", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "d".ctid ORDER BY "ids".key;
+    UPDATE "public"."d" AS "d" SET "a" = 9 WHERE "d"."a" = 1 RETURNING ctid IS NOT NULL;
+    EXECUTE read_back('{"(0,1)","(0,2)","(0,4)","(0,5)"}');
+    SELECT a, rowid FROM d ORDER BY a;
+}
+expect {
+    t
+    t
+    {"a" : 9, "rowid" : 7}
+    {"a" : 9, "rowid" : 7}
+    2|7
+    9|7
+    9|7
+}
+
+# Row-level security applies to each write, and to the read of the written rows by ctid.
+# PostgreSQL roles belong to the whole server, so every test uses its own role.
+
+test upsert-cannot-take-a-row-of-another-account {
+    CREATE ROLE ctid_role_1;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_1 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_1 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_1 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_1 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_1;
+    SET ROLE ctid_role_1;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000b', 'hijack') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "user_id" = excluded."user_id", "body" = excluded."body" RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "notes"
+}
+
+test upsert-with-a-default-account-cannot-take-a-row-of-another-account {
+    CREATE ROLE ctid_role_2;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_2 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_2 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_2 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_2 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_2;
+    SET ROLE ctid_role_2;
+    INSERT INTO "public"."notes" ("id", "body") VALUES (1, 'hijack') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "body" = excluded."body" RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "notes"
+}
+
+test upsert-checks-the-updated-row {
+    CREATE ROLE ctid_role_3;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_3 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_3 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_3 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_3 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_3;
+    SET ROLE ctid_role_3;
+    INSERT INTO "public"."notes" ("id", "status") VALUES (2, 'locked') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "status" = excluded."status" RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+test upsert-checks-the-proposed-row-also-when-it-conflicts {
+    CREATE ROLE ctid_role_4;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_4 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_4 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_4 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_4 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_4;
+    SET ROLE ctid_role_4;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (2, '00000000-0000-0000-0000-00000000000a', 'b2') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "user_id" = excluded."user_id", "body" = excluded."body" RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+test upsert-that-ignores-duplicates-checks-the-proposed-row {
+    CREATE ROLE ctid_role_5;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_5 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_5 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_5 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_5 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_5;
+    SET ROLE ctid_role_5;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000a', 'x') ON CONFLICT ("id") DO NOTHING RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+# An UPDATE keeps the ctid in tursopg and changes it in PostgreSQL. The array has the values of
+# both, and a value that names no row gives no row.
+# The row (0,1) belongs to another account, so the role does not see it.
+test upsert-of-an-own-row-and-read-it-back {
+    CREATE ROLE ctid_role_6;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_6 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_6 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_6 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_6 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_6;
+    SET ROLE ctid_role_6;
+    PREPARE read_back AS SELECT json_build_object('id', "notes"."id", 'user_id', "notes"."user_id", 'body', "notes"."body") FROM "public"."notes" AS "notes", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "notes".ctid ORDER BY "ids".key;
+    INSERT INTO "public"."notes" ("id", "body") VALUES (2, 'b2') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "body" = excluded."body" RETURNING ctid IS NOT NULL;
+    EXECUTE read_back('{"(0,1)","(0,2)","(0,3)"}');
+    RESET ROLE;
+    SELECT id, body FROM notes ORDER BY id;
+}
+expect {
+    t
+    {"id" : 2, "user_id" : "00000000-0000-0000-0000-00000000000b", "body" : "b2"}
+    1|a
+    2|b2
+}
+
+test upsert-that-ignores-a-row-of-another-account {
+    CREATE ROLE ctid_role_7;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_7 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_7 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_7 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_7 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_7;
+    SET ROLE ctid_role_7;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000b', 'x') ON CONFLICT ("id") DO NOTHING RETURNING ctid;
+    RESET ROLE;
+    SELECT id, body FROM notes ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+}
+
+test update-checks-the-whole-new-row {
+    CREATE ROLE ctid_role_8;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_8 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_8 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_8 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_8 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_8;
+    UPDATE notes SET status = 'locked' WHERE id = 2;
+    SET ROLE ctid_role_8;
+    UPDATE "public"."notes" AS "notes" SET "body" = 'x' WHERE "notes"."id" = 2 RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+test update-of-no-row-checks-no-row {
+    CREATE ROLE ctid_role_9;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_9 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_9 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_9 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_9 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_9;
+    SET ROLE ctid_role_9;
+    UPDATE "public"."notes" AS "notes" SET "status" = 'locked' WHERE "notes"."id" = 999 RETURNING ctid;
+    SELECT id, status FROM notes;
+}
+expect {
+    2|open
+}
+
+test read-back-and-delete-skip-a-row-that-a-policy-hides {
+    CREATE ROLE ctid_role_10;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO ctid_role_10 USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO ctid_role_10 WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO ctid_role_10 USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO ctid_role_10 USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO ctid_role_10;
+    SET ROLE ctid_role_10;
+    PREPARE read_back AS SELECT json_build_object('id', "notes"."id") FROM "public"."notes" AS "notes", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "notes".ctid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."notes" WHERE ctid IN (SELECT "ids".value FROM unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key));
+    EXECUTE read_back('{"(0,1)","(0,2)"}');
+    SELECT id FROM notes WHERE ctid = '(0,1)';
+    UPDATE notes SET body = 'x' WHERE ctid = '(0,1)' RETURNING id;
+    EXECUTE delete_rows('{"(0,1)","(0,2)"}');
+    RESET ROLE;
+    SELECT id, body FROM notes;
+}
+expect {
+    {"id" : 2}
+    1|a
+}
+
+test insert-checks-the-stored-row-with-its-defaults {
+    CREATE ROLE ctid_role_11;
+    CREATE TABLE items (id bigint PRIMARY KEY, owner text, status text DEFAULT 'open');
+    ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON items FOR SELECT TO ctid_role_11 USING (true);
+    CREATE POLICY ins ON items FOR INSERT TO ctid_role_11 WITH CHECK (owner = current_user AND status = 'open');
+    GRANT ALL ON items TO ctid_role_11;
+    SET ROLE ctid_role_11;
+    PREPARE read_back AS SELECT json_build_object('id', "items"."id", 'status', "items"."status") FROM "public"."items" AS "items", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "items".ctid ORDER BY "ids".key;
+    INSERT INTO "public"."items" ("id", "owner") VALUES (1, 'ctid_role_11') RETURNING ctid;
+    EXECUTE read_back('{"(0,1)"}');
+}
+expect {
+    (0,1)
+    {"id" : 1, "status" : "open"}
+}
+
+test insert-without-the-checked-column-fails {
+    CREATE ROLE ctid_role_12;
+    CREATE TABLE items (id bigint PRIMARY KEY, owner text, status text DEFAULT 'open');
+    ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON items FOR SELECT TO ctid_role_12 USING (true);
+    CREATE POLICY ins ON items FOR INSERT TO ctid_role_12 WITH CHECK (owner = current_user AND status = 'open');
+    GRANT ALL ON items TO ctid_role_12;
+    SET ROLE ctid_role_12;
+    INSERT INTO "public"."items" ("id") VALUES (2) RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "items"
+}
+
+test returning-ctid-needs-a-select-policy-for-the-new-row {
+    CREATE ROLE ctid_role_13;
+    CREATE TABLE drafts (id bigint PRIMARY KEY, body text);
+    ALTER TABLE drafts ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY ins ON drafts FOR INSERT TO ctid_role_13 WITH CHECK (true);
+    CREATE POLICY upd ON drafts FOR UPDATE TO ctid_role_13 USING (true);
+    CREATE POLICY del ON drafts FOR DELETE TO ctid_role_13 USING (true);
+    INSERT INTO drafts VALUES (1, 'a'), (2, 'b');
+    GRANT ALL ON drafts TO ctid_role_13;
+    SET ROLE ctid_role_13;
+    INSERT INTO "public"."drafts" ("id") VALUES (4) RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "drafts"
+}
+
+test without-a-select-policy-ctid-finds-no-row {
+    CREATE ROLE ctid_role_14;
+    CREATE TABLE drafts (id bigint PRIMARY KEY, body text);
+    ALTER TABLE drafts ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY ins ON drafts FOR INSERT TO ctid_role_14 WITH CHECK (true);
+    CREATE POLICY upd ON drafts FOR UPDATE TO ctid_role_14 USING (true);
+    CREATE POLICY del ON drafts FOR DELETE TO ctid_role_14 USING (true);
+    INSERT INTO drafts VALUES (1, 'a'), (2, 'b');
+    GRANT ALL ON drafts TO ctid_role_14;
+    SET ROLE ctid_role_14;
+    PREPARE read_back AS SELECT json_build_object('id', "drafts"."id") FROM "public"."drafts" AS "drafts", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "drafts".ctid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."drafts" WHERE ctid IN (SELECT "ids".value FROM unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key));
+    INSERT INTO "public"."drafts" ("id") VALUES (3);
+    SELECT "drafts".ctid FROM "public"."drafts" AS "drafts" WHERE "drafts"."id" = 1;
+    UPDATE "public"."drafts" AS "drafts" SET "body" = 'x' WHERE "drafts"."id" = 1 RETURNING ctid;
+    EXECUTE read_back('{"(0,1)"}');
+    EXECUTE delete_rows('{"(0,1)"}');
+    RESET ROLE;
+    SELECT id, body FROM drafts ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+    3|
+}
+
+test update-that-returns-ctid-checks-the-select-policy-on-the-new-row {
+    CREATE ROLE ctid_role_15;
+    CREATE TABLE cards (id bigint PRIMARY KEY, v text);
+    ALTER TABLE cards ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON cards FOR SELECT TO ctid_role_15 USING (v <> 'hidden');
+    CREATE POLICY upd ON cards FOR UPDATE TO ctid_role_15 USING (true) WITH CHECK (true);
+    INSERT INTO cards VALUES (1, 'shown');
+    GRANT ALL ON cards TO ctid_role_15;
+    SET ROLE ctid_role_15;
+    UPDATE "public"."cards" AS "cards" SET "v" = 'hidden' WHERE "cards"."id" = 1 RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "cards"
+}
+
+test insert-of-several-rows-names-the-restrictive-policy-that-fails {
+    CREATE ROLE ctid_role_16;
+    CREATE TABLE t (id bigint PRIMARY KEY, v text);
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t FOR ALL TO ctid_role_16 USING (true) WITH CHECK (true);
+    CREATE POLICY r ON t AS RESTRICTIVE FOR INSERT TO ctid_role_16 WITH CHECK (v <> 'bad');
+    GRANT ALL ON t TO ctid_role_16;
+    SET ROLE ctid_role_16;
+    INSERT INTO "public"."t" ("id", "v") VALUES (1, 'ok'), (2, 'bad') RETURNING ctid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy "r" for table "t"
+}
+
+# An UPDATE keeps the ctid in tursopg and changes it in PostgreSQL. The array has the values of
+# both, and a value that names no row gives no row.
+test read-back-with-a-subquery-applies-the-select-policy-of-the-other-table {
+    CREATE ROLE ctid_role_17;
+    CREATE TABLE parents (id bigint PRIMARY KEY, name text);
+    CREATE TABLE secrets (id bigint PRIMARY KEY, parent_id bigint REFERENCES parents (id), owner text, value text);
+    ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON secrets FOR SELECT TO ctid_role_17 USING (owner = current_user);
+    INSERT INTO parents VALUES (1, 'p1'), (2, 'p2');
+    INSERT INTO secrets VALUES (10, 1, 'other', 'a-secret'), (11, 2, 'ctid_role_17', 'b-secret');
+    GRANT ALL ON parents, secrets TO ctid_role_17;
+    SET ROLE ctid_role_17;
+    PREPARE read_back AS SELECT json_build_object('id', "parents"."id", 'secrets', (SELECT coalesce(json_agg("s"."j"), '[]') FROM (SELECT json_build_object('value', "secrets_1"."value") AS "j" FROM "public"."secrets" AS "secrets_1" WHERE "secrets_1"."parent_id" = "parents"."id") AS "s")) FROM "public"."parents" AS "parents", unnest($1::tid[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "parents".ctid ORDER BY "ids".key;
+    UPDATE "public"."parents" AS "parents" SET "name" = 'y' WHERE "parents"."id" = 1 RETURNING ctid IS NOT NULL;
+    EXECUTE read_back('{"(0,1)","(0,3)","(0,2)"}');
+    RESET ROLE;
+    EXECUTE read_back('{"(0,1)","(0,3)"}');
+}
+expect {
+    t
+    {"id" : 1, "secrets" : []}
+    {"id" : 2, "secrets" : [{"value" : "b-secret"}]}
+    {"id" : 1, "secrets" : [{"value" : "a-secret"}]}
+}
+
+# A term that compares ctid for equality finds each row directly. It does not read the table.
+
+# The results of a search by ctid.
+
+@setup clients-and-projects
+test ctid-equal-to-a-list-gives-each-row-one-time {
+    SELECT id FROM projects WHERE ctid IN ('(0,2)', '(0,1)', '(0,2)', NULL, '(0,99)') ORDER BY id;
+    SELECT id FROM projects WHERE ctid = ANY('{"(0,2)",NULL,"(0,2)"}');
+    SELECT id FROM projects WHERE ctid = ANY('{ {"(0,1)","(0,2)"}, {"(0,3)","(0,1)"} }') ORDER BY id;
+    SELECT id FROM projects WHERE ctid = ANY(NULL::tid[]);
+    SELECT id FROM projects WHERE ctid = NULL;
+    SELECT id FROM projects WHERE ctid = '(0,99)';
+    SELECT id FROM projects WHERE ctid = '(0,1)' OR ctid IN ('(0,1)', '(0,3)') OR ctid = ANY('{"(0,3)"}') ORDER BY id;
+}
+expect {
+    1
+    2
+    2
+    1
+    2
+    3
+    1
+    3
+}
+
+@setup clients-and-projects
+test ctid-and-another-term-must-both-be-true {
+    SELECT id FROM projects WHERE ctid = '(0,1)' AND id = 1;
+    SELECT id FROM projects WHERE ctid = '(0,1)' AND id = 2;
+    SELECT id FROM projects WHERE ctid = '(0,2)' AND id > 1 AND name = 'Office';
+    SELECT id FROM projects WHERE ctid = '(0,2)' AND ctid > '(0,2)';
+}
+expect {
+    1
+    2
+}
+
+@setup clients-and-projects
+test join-with-ctid-values-in-a-table {
+    CREATE TABLE saved (k int, one tid, many tid[]);
+    INSERT INTO saved VALUES (1, '(0,3)', '{"(0,2)","(0,1)",NULL,"(0,2)"}'), (2, NULL, NULL), (3, '(0,99)', '{}'), (4, '(0,1)', '{"(0,3)"}');
+    SELECT k, id FROM saved LEFT JOIN projects ON projects.ctid = one ORDER BY k;
+    SELECT k, id FROM saved LEFT JOIN projects ON projects.ctid = ANY(many) ORDER BY k, id;
+    SELECT k, (SELECT name FROM projects WHERE ctid = saved.one) FROM saved ORDER BY k;
+}
+expect {
+    1|3
+    2|
+    3|
+    4|1
+    1|1
+    1|2
+    2|
+    3|
+    4|3
+    1|macOS
+    2|
+    3|
+    4|Windows
+}
+
+test write-to-the-rows-that-a-subquery-on-the-same-table-finds {
+    CREATE TABLE w (id int PRIMARY KEY, n int);
+    INSERT INTO w SELECT g, g FROM generate_series(1, 300) g;
+    UPDATE w SET n = n + 1000 WHERE ctid IN (SELECT ctid FROM w WHERE n > 100);
+    SELECT count(*), min(n), max(n) FROM w WHERE n > 1000;
+    UPDATE w SET id = id + 1000 WHERE ctid = ANY(ARRAY(SELECT ctid FROM w WHERE id > 200));
+    SELECT count(*), min(id), max(id) FROM w WHERE id > 1000;
+    DELETE FROM w WHERE ctid IN (SELECT ctid FROM w WHERE id > 1000);
+    SELECT count(*), max(id) FROM w;
+}
+expect {
+    200|1101|1300
+    100|1201|1300
+    200|200
+}
+
+# How the value depends on the key of the table: see also gaps/operators-functions.sqltest.
+
+test ctid-in-a-table-with-no-key {
+    CREATE TABLE k (id int, v int);
+    INSERT INTO k VALUES (1, 1), (2, 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 9 WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 9);
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-a-smallint-key {
+    CREATE TABLE k (id smallint PRIMARY KEY, v int);
+    INSERT INTO k VALUES (1, 1), (2, 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 9 WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 9);
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-an-integer-key {
+    CREATE TABLE k (id integer PRIMARY KEY, v int);
+    INSERT INTO k VALUES (1, 1), (2, 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 9 WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 9);
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-a-bigint-key {
+    CREATE TABLE k (id bigint PRIMARY KEY, v int);
+    INSERT INTO k VALUES (1, 1), (2, 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 9 WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 9);
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-a-uuid-key {
+    CREATE TABLE k (id uuid PRIMARY KEY, v int);
+    INSERT INTO k VALUES ('00000000-0000-0000-0000-00000000000a', 1), ('00000000-0000-0000-0000-00000000000b', 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = '00000000-0000-0000-0000-00000000000c' WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = '00000000-0000-0000-0000-00000000000c');
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-a-text-key {
+    CREATE TABLE k (id text PRIMARY KEY, v int);
+    INSERT INTO k VALUES ('a', 1), ('b', 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 'c' WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 'c');
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test ctid-in-a-table-with-a-key-of-two-columns {
+    CREATE TABLE k (id int, v int, PRIMARY KEY (id, v));
+    INSERT INTO k VALUES (1, 1), (2, 2) RETURNING ctid;
+    SELECT v FROM k WHERE ctid = '(0,2)';
+    UPDATE k SET id = 9 WHERE ctid = '(0,2)' RETURNING ctid IS NOT NULL, v;
+    SELECT x.v FROM k x WHERE x.ctid = (SELECT ctid FROM k WHERE id = 9);
+    DELETE FROM k WHERE ctid = '(0,1)';
+    SELECT v FROM k;
+}
+expect {
+    (0,1)
+    (0,2)
+    2
+    t|2
+    2
+    2
+}
+
+test negative-key-is-found-by-its-ctid {
+    CREATE TABLE neg (id int PRIMARY KEY);
+    INSERT INTO neg VALUES (-2147483648), (-1), (0), (1), (2147483647);
+    SELECT x.id FROM neg x WHERE x.ctid = (SELECT ctid FROM neg WHERE id = -1);
+    SELECT x.id FROM neg x WHERE x.ctid IN (SELECT ctid FROM neg WHERE id < 0) ORDER BY x.id;
+}
+expect {
+    -1
+    -2147483648
+    -1
+}

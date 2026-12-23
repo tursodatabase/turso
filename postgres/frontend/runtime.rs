@@ -847,6 +847,7 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             Err(unsupported("a ROW constructor is not supported"))
         }
         NodeOp::Row { ty } => Ok(Arc::new(RowConstructor { ty: ty.0 })),
+        NodeOp::RowIdCast => Ok(Arc::new(RowIdCast)),
         NodeOp::RowNullTest { is_null } => Ok(Arc::new(RowNullTest { is_null })),
         NodeOp::SqlValue { function, ty } => {
             use ast::SqlValueFunction::*;
@@ -1199,6 +1200,19 @@ impl DialectScalarFunc for RowConstructor {
             -1,
             args.iter().map(Register::get_value),
         ))
+    }
+}
+
+/// The implementation of `ctid`, and of the row id that a tid stands for.
+#[derive(Debug)]
+struct RowIdCast;
+
+impl DialectScalarFunc for RowIdCast {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        match args[0].get_value() {
+            Value::Null => Ok(Value::Null),
+            value => crate::functions::tid::convert_row_id(value),
+        }
     }
 }
 

@@ -192,6 +192,8 @@ impl ParseState<'_> {
                         loccontext.collation2,
                     );
                 }
+                // The types tid and int8 have no collation.
+                Typed::RowIdCast { .. } => return Ok(()),
                 Typed::Row { args, .. } | Typed::WholeRow { fields: args, .. } => {
                     // A row has no collation, and its fields do not affect the node around it.
                     for arg in args {
@@ -579,6 +581,7 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::CoerceToDomainValue { .. }
         | Typed::Row { .. }
         | Typed::WholeRow { .. }
+        | Typed::RowIdCast { .. }
         | Typed::BooleanTest { .. }
         | Typed::RowNullTest { .. }
         | Typed::SqlValueFunction { .. }

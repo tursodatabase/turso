@@ -23,7 +23,7 @@ use crate::functions::lsyscache::{
     type_is_array, type_is_rowtype, BOOLOID, BTORDER_PROC, BTREE_AM_OID, BT_EQUAL_STRATEGY_NUMBER,
     BT_GREATER_EQUAL_STRATEGY_NUMBER, BT_GREATER_STRATEGY_NUMBER, BT_LESS_EQUAL_STRATEGY_NUMBER,
     BT_LESS_STRATEGY_NUMBER, DATEOID, INT2VECTOROID, NAMEOID, OIDVECTOROID, RECORDOID, TEXTOID,
-    TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
+    TIDOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UNKNOWNOID,
 };
 use crate::functions::INVALID_OID;
 use crate::typing::catalog::{AmopRow, Oid};
@@ -98,6 +98,8 @@ impl ParseState<'_> {
             Expr::Parameter(parameter) => self.make_param(&parameter),
             // DEFAULT gets its type later, from the column that it is assigned to.
             Expr::Column { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
+            // `ctid`. No other name reads the row id.
+            Expr::RowId { .. } => Ok(row_id_cast(expr, TIDOID)),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: Some(lhs),
@@ -1239,6 +1241,13 @@ impl ParseState<'_> {
         }
         Ok(comparisons)
     }
+}
+
+fn row_id_cast(arg: Expr, ty: Oid) -> Expr {
+    typed(Typed::RowIdCast {
+        arg,
+        ty: TypeId(ty),
+    })
 }
 
 /// The check in `transformSubLink` that the left side has one value for each subquery column.

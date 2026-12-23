@@ -3459,7 +3459,10 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // No column of the table gives a system column its name.
+                                last_string(&col_ref.fields)
+                                    .filter(|name| is_system_column(name))
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };

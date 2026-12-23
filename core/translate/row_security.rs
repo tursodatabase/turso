@@ -941,6 +941,19 @@ fn prepare_policy_expr(
 ) -> Result<()> {
     let table_name = table.name.key();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
+        // FIXME(pg-system-columns): PostgreSQL accepts it. The printer of a stored policy writes no
+        // system column. Such a printer replaces this refusal.
+        if let ast::Expr::Id(name)
+        | ast::Expr::Qualified(_, name)
+        | ast::Expr::DoublyQualified(_, _, name) = expr
+        {
+            if resolver.facts().names.system_row_id == Some(name.as_str()) {
+                return Err(LimboError::NotSupported(format!(
+                    "system column \"{}\" in a policy is not supported",
+                    name.as_str()
+                )));
+            }
+        }
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {

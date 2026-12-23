@@ -675,6 +675,19 @@ ORDER BY p.price DESC
 LIMIT 20;
 ```
 
+## Row Identifier in the PostgreSQL Frontend
+
+In the PostgreSQL frontend, each row of a table has the system column `ctid` of type `tid`. `SELECT *` does not return it. Use it in a predicate or in `RETURNING` to name one row, also in a table without a primary key:
+
+```sql
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (1);
+SELECT ctid, a FROM t;                                  -- (0,1) | 1  and  (0,2) | 1
+DELETE FROM t WHERE ctid = '(0,2)' RETURNING ctid, a;   -- (0,2) | 1
+```
+
+Unlike in PostgreSQL, an `UPDATE` changes the `ctid` only when it changes a primary key of one `smallint`, `integer` or `bigint` column. A row with a `bigint` key below -140737488355328 or above 140737488355327 has no `ctid` (SQLSTATE `0A000`). `rowid` is not a system column in this frontend: `SELECT rowid FROM t` fails with SQLSTATE `42703` when the table has no column with that name.
+
 ## PostgreSQL Catalog Queries
 
 `pg_catalog.pg_class` lists public-schema sequences with `relkind = 'S'`,

@@ -582,14 +582,137 @@ expect {
 
 # B-76: ctid
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "syntax:system-column"
 test ctid {
     SELECT ctid FROM t WHERE id = 1;
 }
 expect {
     (0,1)
 }
-@sqlstate 42703
+
+# B-76: PostgreSQL gives the new version of an updated row a new ctid.
+@setup t_id_s_n_arr_ia_j_ok_with_rows
+@compat-gap "syntax:system-column"
+test ctid-of-an-updated-row {
+    UPDATE t SET n = 11 WHERE ctid = '(0,1)';
+    SELECT id FROM t WHERE ctid = '(0,1)';
+}
+expect {
+}
+expect @tursopg {
+    1
+}
+
+# B-76: an UPDATE of the key changes the ctid only when the key is one smallint, integer or bigint
+# column. The tables have no key, a smallint, integer, bigint, text, two-column and uuid key.
+@compat-gap "syntax:system-column"
+test ctid-after-an-update-of-each-type-of-key {
+    CREATE TABLE k0 (id int);
+    INSERT INTO k0 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k0 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k1 (id smallint PRIMARY KEY);
+    INSERT INTO k1 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k1 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k2 (id integer PRIMARY KEY);
+    INSERT INTO k2 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k2 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k3 (id bigint PRIMARY KEY);
+    INSERT INTO k3 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k3 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k4 (id text PRIMARY KEY);
+    INSERT INTO k4 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k4 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k5 (id int, v int DEFAULT 0, PRIMARY KEY (id, v));
+    INSERT INTO k5 (id) VALUES ('1') RETURNING ctid;
+    UPDATE k5 SET id = '11' WHERE ctid = '(0,1)' RETURNING ctid;
+    CREATE TABLE k6 (id uuid PRIMARY KEY);
+    INSERT INTO k6 VALUES ('00000000-0000-0000-0000-000000000001') RETURNING ctid;
+    UPDATE k6 SET id = '00000000-0000-0000-0000-000000000011' WHERE ctid = '(0,1)' RETURNING ctid;
+}
+expect {
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+    (0,1)
+    (0,2)
+}
+expect @tursopg {
+    (0,1)
+    (0,1)
+    (0,1)
+    (0,11)
+    (0,1)
+    (0,11)
+    (0,1)
+    (0,11)
+    (0,1)
+    (0,1)
+    (0,1)
+    (0,1)
+    (0,1)
+    (0,1)
+}
+
+# B-76: with an integer key, a saved ctid can name another row later.
+@compat-gap "syntax:system-column"
+test saved-ctid-names-another-row {
+    CREATE TABLE s (id int PRIMARY KEY, v text);
+    INSERT INTO s VALUES (1, 'first') RETURNING ctid;
+    UPDATE s SET id = 11 WHERE id = 1;
+    INSERT INTO s VALUES (1, 'second');
+    SELECT v FROM s WHERE ctid = '(0,1)';
+}
+expect {
+    (0,1)
+}
+expect @tursopg {
+    (0,1)
+    second
+}
+
+# B-76: a ctid has 48 bits, and tursopg makes it from the value of the primary key.
+@compat-gap "syntax:system-column"
+test ctid-of-a-row-with-a-large-key {
+    CREATE TABLE big (id bigint PRIMARY KEY);
+    INSERT INTO big VALUES (140737488355328);
+    SELECT ctid FROM big;
+}
+expect {
+    (0,1)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# B-76: a system catalog has a ctid too.
+@compat-gap "syntax:system-column"
+test ctid-of-a-catalog {
+    SELECT count(*) > 0 FROM pg_class WHERE ctid IS NOT NULL;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# B-76: a policy can read a system column.
+@setup t_id_s_n_arr_ia_j_ok_with_rows
+@compat-gap "syntax:system-column"
+test ctid-in-a-policy {
+    CREATE POLICY p ON t USING (ctid IS NOT NULL);
+    SELECT polname FROM pg_policy;
+}
+expect {
+    p
+}
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-77: now() text format has offset and micros

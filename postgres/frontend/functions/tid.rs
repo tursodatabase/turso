@@ -20,7 +20,9 @@ use turso_core::{Result, Value};
 
 use crate::functions::call::Call;
 use crate::functions::datum;
-use crate::functions::error::{ereport, ERRCODE_INVALID_TEXT_REPRESENTATION};
+use crate::functions::error::{
+    ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_TEXT_REPRESENTATION,
+};
 use crate::functions::hashfn::{hash_any, hash_any_extended};
 use crate::functions::pqformat::Message;
 use crate::functions::xid::strtoul;
@@ -81,6 +83,29 @@ fn tid(block: u32, offset: u16) -> Value {
         ip_posid[0],
         ip_posid[1],
     ])
+}
+
+/// Converts between a row id of the engine and its `ctid`. The low 16 bits of the row id are the
+/// offset, and the next 32 bits are the block, so row id 1 is `(0,1)`. A row id that needs more
+/// than these 48 bits has no `ctid` and fails. Each `ctid` has a row id.
+///
+/// FIXME(pg-heap): PostgreSQL gives each version of a row its own place, so an UPDATE changes the
+/// `ctid`. The engine keeps the row id, which is the value of an int2, int4 or int8 primary key.
+/// A stored place for each row version replaces this.
+pub(crate) fn convert_row_id(value: &Value) -> Result<Value> {
+    let Some(row_id) = value.as_int() else {
+        let tid = get_tid(value);
+        // The top bit of the block is the sign of the row id.
+        let row_id = (i64::from(tid.block as i32) << 16) | i64::from(tid.offset);
+        return Ok(Value::from_i64(row_id));
+    };
+    if i32::try_from(row_id >> 16).is_err() {
+        return Err(ereport(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("ctid of the row with the primary key {row_id} is not supported"),
+        ));
+    }
+    Ok(tid((row_id >> 16) as u32, row_id as u16))
 }
 
 const LDELIM: u8 = b'(';

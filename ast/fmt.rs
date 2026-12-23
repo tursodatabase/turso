@@ -2865,6 +2865,7 @@ impl WriteSql for crate::Typed {
             Typed::Array { ty, .. } => format!("array_t{}", ty.0),
             Typed::Row { .. } => "row".to_string(),
             Typed::WholeRow { table, ty, .. } => format!("whole_row_{table}_t{}", ty.0),
+            Typed::RowIdCast { ty, .. } => format!("row_id_cast_t{}", ty.0),
             Typed::ArraySubLink { ty, .. } => format!("array_sublink_t{}", ty.0),
             // The call, as a printer shows the node.
             Typed::InlinableCall { call, body: _ } => return call.write_sql(s, context),

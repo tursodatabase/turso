@@ -711,11 +711,49 @@ a constraint, the error shows the values of the row or the key only to a role
 with `SELECT` on the table. PostgreSQL also shows the values of the columns
 that the role has `SELECT` on.
 
-tursopg lets a statement name the rowid of a table, as `rowid`, which
-PostgreSQL does not have. No privilege on a column covers the rowid. A
-statement that reads the rowid needs `SELECT` on the table. A statement that
-gives the rowid a value needs `INSERT` or `UPDATE` on the table, or on the
-integer primary key column when the table has one.
+Each row of a table has the system column `ctid`, of type `tid`, as in
+PostgreSQL. It names the row in predicates and in `RETURNING`, also in a table
+without a primary key:
+
+```sql
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (1);
+DELETE FROM t WHERE ctid = '(0,2)' RETURNING ctid, a;   -- (0,2) | 1
+```
+
+No privilege on a column covers `ctid`, so a statement that reads it needs
+`SELECT` on the table.
+
+An `UPDATE` does not always change the `ctid`. In PostgreSQL it always does.
+
+- With no primary key, a `uuid` or `text` key, or a key of several columns, the
+  `ctid` does not come from the key. An `UPDATE` does not change it.
+- With a key of one `smallint`, `integer` or `bigint` column, the `ctid` comes
+  from the key. An `UPDATE` of the key changes it. After such an `UPDATE`, use
+  the `ctid` that `RETURNING` gives.
+
+With such an integer key, a `ctid` that you saved before an `UPDATE` of the key
+can name another row later. A key value that you saved has the same problem.
+
+```sql
+CREATE TABLE s (id int PRIMARY KEY, v text);
+INSERT INTO s VALUES (1, 'first') RETURNING ctid;   -- (0,1)
+UPDATE s SET id = 11 WHERE id = 1 RETURNING ctid;   -- (0,11)
+INSERT INTO s VALUES (1, 'second');
+SELECT v FROM s WHERE ctid = '(0,1)';               -- second   PostgreSQL: no row
+```
+
+A `bigint` key below -140737488355328 or above 140737488355327 has no `ctid`.
+Use the key for such a row. A statement that reads its `ctid` fails:
+
+```sql
+CREATE TABLE b (id bigint PRIMARY KEY);
+INSERT INTO b VALUES (140737488355328);
+SELECT ctid FROM b;                                 -- error 0A000
+```
+
+The `ctid` of a system catalog, and `ctid` in a policy, fail with SQLSTATE
+0A000. The other system columns, such as `xmin`, do not exist.
 
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`

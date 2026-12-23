@@ -59,6 +59,10 @@ pub struct NameFacts {
     /// with 42703.
     pub row_id_names: &'static [&'static str],
 
+    /// The system column that shows the row id of a table in a type of the dialect, as `ctid` in
+    /// PostgreSQL ([crate::ast::Typed::RowIdCast]). No statement can write it.
+    pub system_row_id: Option<&'static str>,
+
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
@@ -250,6 +254,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &ROWID_STRS,
+        system_row_id: None,
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {

@@ -606,6 +606,10 @@ pub enum Typed {
         fields: Vec<Expr>,
         ty: TypeId,
     },
+    /// A conversion between the row id of the engine and the system column that shows it, to the
+    /// type `ty`. NULL gives NULL. `ctid` is this node on the [Expr::RowId] of its table (a Var
+    /// with attribute number -1). `ctid = '(0,5)'` converts the other operand to a row id.
+    RowIdCast { arg: Expr, ty: TypeId },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
     Coalesce {
         ty: TypeId,
@@ -748,7 +752,9 @@ impl Typed {
             | Typed::Coalesce { ty, collation, .. }
             | Typed::MinMax { ty, collation, .. }
             | Typed::ArraySubLink { ty, collation, .. } => plain(*ty, *collation),
-            Typed::Row { ty, .. } | Typed::WholeRow { ty, .. } => plain(*ty, CollationId::NONE),
+            Typed::Row { ty, .. } | Typed::WholeRow { ty, .. } | Typed::RowIdCast { ty, .. } => {
+                plain(*ty, CollationId::NONE)
+            }
             Typed::SqlValueFunction { ty, .. } => ValueType {
                 ty: *ty,
                 collation: CollationId::NONE,
@@ -789,6 +795,7 @@ impl Typed {
             | Typed::Array { .. }
             | Typed::Row { .. }
             | Typed::WholeRow { .. }
+            | Typed::RowIdCast { .. }
             | Typed::Coalesce { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. }
@@ -1123,6 +1130,7 @@ impl Typed {
                     ty: t2,
                 },
             ) => r1 == r2 && i1.is_some() == i2.is_some() && f1.len() == f2.len() && t1 == t2,
+            (RowIdCast { ty: t1, .. }, RowIdCast { ty: t2, .. }) => t1 == t2,
             (
                 Coalesce {
                     ty: t1,
@@ -1256,6 +1264,7 @@ impl Typed {
                 | Array { .. }
                 | Row { .. }
                 | WholeRow { .. }
+                | RowIdCast { .. }
                 | Coalesce { .. }
                 | MinMax { .. }
                 | BooleanTest { .. }
@@ -1327,6 +1336,7 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
+            | Typed::RowIdCast { arg, .. }
             | Typed::ArraySubLink { subquery: arg, .. } => visit(arg),
             Typed::InlinableCall { call, body } => {
                 // The arguments and the body, which reads them as `$n`. The call node itself
@@ -1437,6 +1447,7 @@ impl Typed {
             | Typed::Collate { arg, .. }
             | Typed::BooleanTest { arg, .. }
             | Typed::RowNullTest { arg, .. }
+            | Typed::RowIdCast { arg, .. }
             | Typed::ArraySubLink { subquery: arg, .. } => visit(arg)?,
             Typed::InlinableCall { call, body } => {
                 inlinable_call_node_mut(call).for_each_child_mut(&mut *visit)?;
