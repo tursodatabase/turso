@@ -192,7 +192,7 @@ impl ParseState<'_> {
                         loccontext.collation2,
                     );
                 }
-                Typed::Row { args, .. } => {
+                Typed::Row { args, .. } | Typed::WholeRow { fields: args, .. } => {
                     // A row has no collation, and its fields do not affect the node around it.
                     for arg in args {
                         self.assign_expr_collations(arg)?;
@@ -561,6 +561,7 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::CaseTest { .. }
         | Typed::CoerceToDomainValue { .. }
         | Typed::Row { .. }
+        | Typed::WholeRow { .. }
         | Typed::BooleanTest { .. }
         | Typed::RowNullTest { .. }
         | Typed::SqlValueFunction { .. }

@@ -129,6 +129,17 @@ pub(crate) fn user_proc_row(function: &SqlFunction) -> ProcRow {
 
 #[turso_macros::delegate(to = Builtins)]
 impl Catalog for PgCatalog {
+    fn reltype_of_stored_table(&self, table: &turso_core::ast::StoredTable) -> Option<Oid> {
+        // The catalogs of the frontend are those of the main database.
+        if table.database != turso_core::MAIN_DB_ID {
+            return None;
+        }
+        let namespace = turso_core::NamespaceId::new(table.namespace);
+        let class = self.classes.get_by_name(namespace, &table.name)?;
+        let relation = Oid::try_from(class.oid).expect("the oid of a relation is an oid");
+        Some(self.types.row_type_of(relation)?.oid)
+    }
+
     fn namespace_by_name(&self, name: &str) -> Option<Oid> {
         let Some(namespaces) = &self.namespaces else {
             return Builtins.namespace_by_name(name);

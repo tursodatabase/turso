@@ -1,9 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource, JoinOrder,
-    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
-    QueryDestination, Search, TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, whole_row_name, Distinctness,
+    InSeekSource, JoinOrder, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
+    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -1633,6 +1633,9 @@ fn bind_result_columns(
                             .map(CompactString::from),
                             _ => None,
                         };
+                        let alias = whole_row_name(&expr, &plan.table_references)
+                            .map(CompactString::from)
+                            .or(alias);
                         (alias, None, written_name)
                     }
                 };

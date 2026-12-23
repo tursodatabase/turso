@@ -495,6 +495,48 @@ pub(super) fn translate_typed_node(
             target_register,
             resolver,
         )?,
+        ast::Typed::WholeRow {
+            table,
+            row_id,
+            fields,
+            ty,
+        } => {
+            let tables = referenced_tables.expect("a whole row reads a table of the query");
+            let done = program.allocate_label();
+            if tables.outer_join_may_null_extend(*table) {
+                // The row id is NULL exactly when an outer join left the row out.
+                // FIXME(pg-composite): PostgreSQL gives a NULL row for any relation that an outer
+                // join left out, also a subquery in FROM, which has no row id. A mark of such a
+                // row that a sorter row keeps too replaces this refusal.
+                let Some(row_id) = row_id else {
+                    return Err(LimboError::NotSupported(
+                        "the row of a table without a row id that an outer join can leave out"
+                            .to_string(),
+                    ));
+                };
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    row_id,
+                    target_register,
+                    resolver,
+                )?;
+                program.emit_insn(Insn::IsNull {
+                    reg: target_register,
+                    target_pc: done,
+                });
+            }
+            translate_node_call(
+                program,
+                referenced_tables,
+                NodeOp::Row { ty: *ty },
+                fields.iter(),
+                typed.value_type(boolean),
+                target_register,
+                resolver,
+            )?;
+            program.preassign_label_to_next_insn(done);
+        }
         ast::Typed::RowNullTest { arg, is_null } => translate_node_call(
             program,
             referenced_tables,

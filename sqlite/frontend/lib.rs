@@ -335,8 +335,13 @@ impl Dialect for SqliteDialect {
     }
 }
 
-/// SQLite accepts each of these statements.
+/// SQLite accepts each of these statements, except a name of a table as a value.
 impl DialectChecks for SqliteDialect {
+    // The name of a table is not a value: `SELECT t FROM t` fails with "no such column: t".
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()> {
+        Err(missing_column.sqlite_error())
+    }
+
     fn validate_attach(&self) -> Result<()> {
         Ok(())
     }

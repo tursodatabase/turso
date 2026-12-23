@@ -739,6 +739,10 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
+            // FIXME(pg-composite): get_variable prints a whole-row Var as the name of its table
+            // with `.*`, or the name alone. The typer refuses the row of the table of a stored
+            // expression, so no text that this printer writes has one.
+            Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
             Typed::RowNullTest { arg, is_null } => {
                 self.open_paren();
                 self.get_rule_expr_paren(arg, true, node)?;
@@ -875,9 +879,10 @@ impl<'a> Printer<'a> {
         match typed {
             Typed::InlinableCall { call, body: _ } => self.is_simple_node(call, parent),
             // One word.
-            Typed::Const { .. } | Typed::Param { .. } | Typed::CoerceToDomainValue { .. } => {
-                Ok(true)
-            }
+            Typed::Const { .. }
+            | Typed::Param { .. }
+            | Typed::CoerceToDomainValue { .. }
+            | Typed::WholeRow { .. } => Ok(true),
             // Function-like: `name(..)` or `name[..]`. CASE keywords act as parentheses.
             Typed::SubscriptingRef { .. }
             | Typed::Array { .. }

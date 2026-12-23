@@ -3752,6 +3752,23 @@ fn output_column_names_in_query(
         .collect()
 }
 
+/// The name of a result column without a name whose bound expression `expr` is the row of a
+/// table of `tables`: the name of the table in the query, as `t` in `SELECT t FROM t`.
+pub(super) fn whole_row_name(expr: &ast::Expr, tables: &TableReferences) -> Option<String> {
+    let ast::Expr::Typed(node) = expr else {
+        return None;
+    };
+    let ast::Typed::WholeRow { table, .. } = &**node else {
+        return None;
+    };
+    let joined = tables.find_joined_table_by_internal_id(*table);
+    let outer = || tables.find_outer_query_ref_by_internal_id(*table);
+    joined
+        .map(|table| &table.identifier)
+        .or_else(|| outer().map(|table| &table.identifier))
+        .map(|name| name.to_string())
+}
+
 /// The name that the dialect gives a result column without a name after a
 /// scalar subquery in `expr`, the bound expression of the column. `subqueries`
 /// holds the subqueries that binding `expr` added, with their plans.

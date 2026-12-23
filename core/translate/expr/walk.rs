@@ -582,6 +582,7 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         | ast::Typed::CaseTest { .. }
         | ast::Typed::CoerceToDomainValue { .. }
         | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }
@@ -751,6 +752,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::CaseTest { .. }
         | ast::Typed::Array { .. }
         | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }

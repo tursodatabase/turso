@@ -425,6 +425,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()> {
+        Err(missing_column.sqlite_error())
+    }
+
     fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }

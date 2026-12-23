@@ -751,6 +751,15 @@ impl PostgresDialect {
 }
 
 impl DialectChecks for PostgresDialect {
+    // transformColumnRef reads a name that is no column and names a table of the query as the
+    // row of the table (transformWholeRowRef).
+    fn check_whole_row_reference(
+        &self,
+        _missing_column: turso_core::dialect::Refusal<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // PostgreSQL checks this in cookDefault, ComputeIndexAttrs and CheckPredicate. It
     // accepts a CHECK or policy that is not immutable: `CHECK (a < now())` works.
     fn check_schema_expression_is_immutable(

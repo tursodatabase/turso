@@ -231,7 +231,7 @@ impl TypeCatalog {
     }
 
     /// The row type of a pg_class oid. Indexes and sequences have none.
-    fn row_type_of(&self, relation: Oid) -> Option<&StoredType> {
+    pub(crate) fn row_type_of(&self, relation: Oid) -> Option<&StoredType> {
         self.oids_by_relation
             .get(&relation)
             .and_then(|oid| self.by_oid.get(oid))

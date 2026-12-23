@@ -945,6 +945,25 @@ impl BoundNames<'_> {
 /// Panics when `expr` has a node that the typer must replace.
 fn assert_typed(expr: &Expr) {
     let checked = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        // The row id of the row of a table is a read that name binding wrote, as a column is. It
+        // has no type, and no rule reads one.
+        if let Expr::Typed(typed) = node {
+            if let ast::Typed::WholeRow {
+                table,
+                row_id,
+                fields,
+                ..
+            } = &**typed
+            {
+                let is_row_id_of_table = |row_id: &Expr| matches!(row_id, Expr::RowId { table: read, .. } if read == table);
+                assert!(
+                    row_id.as_ref().is_none_or(is_row_id_of_table),
+                    "the row id of the row of a table is the read that name binding wrote"
+                );
+                fields.iter().for_each(assert_typed);
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
         let name: &'static str = node.into();
         assert!(
             is_typed_node(node),

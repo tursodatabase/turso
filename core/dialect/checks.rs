@@ -1,6 +1,6 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::Dependent;
+use super::{Dependent, Refusal};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema};
 use crate::translate::expr::SelfReference;
@@ -108,8 +108,9 @@ pub trait DialectChecks {
     /// - `clauses`: the names of the clauses that name an unknown column, in the order of
     ///   the query.
     /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
-    ///   column it names. It returns the error of the bind when the expression names a
-    ///   hidden rowid or no declared column.
+    ///   column it names. It returns the error of the bind when the expression names no
+    ///   column. A dialect with [super::NameFacts::row_id_names] must not call it: it counts the
+    ///   row id as a column.
     fn check_row_count_column(
         &self,
         clauses: &[&str],
@@ -216,6 +217,14 @@ pub trait DialectChecks {
     /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
     /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
+
+    /// Checks a name that is no column and names a table of the query: `t` or `t.*` in
+    /// `SELECT to_json(t) FROM t`. `missing_column` is the refusal of the name as a column.
+    ///
+    /// PostgreSQL reads the name as the row of the table, one value. Name binding then writes an
+    /// [crate::ast::Unresolved::WholeRow], which the typer of the dialect types. In SQLite the name is a
+    /// column that does not exist.
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()>;
 }
 
 /// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).
