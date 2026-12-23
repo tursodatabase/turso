@@ -930,3 +930,130 @@ expect {
     101|9
     110|14
 }
+
+# A subquery in an UPDATE or DELETE of the renamed table can name a column
+# of that table, qualified or not. These references take the new name, as
+# in SQLite.
+test rename-column-renames-references-to-the-changed-table-in-subqueries-of-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE w(x);
+    INSERT INTO t VALUES (1, 0), (5, 0);
+    INSERT INTO u VALUES (2, 6), (0, 9);
+    INSERT INTO w VALUES (3);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        UPDATE t SET b = (SELECT max(c) FROM u WHERE u.a > t.a);
+        UPDATE t SET b = b + (SELECT count(*) FROM w WHERE w.x > a);
+        DELETE FROM t WHERE (SELECT count(*) FROM u WHERE u.a < t.a) > 1;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    1|7
+}
+
+# A FROM item in parentheses in such a subquery hides the table of the
+# UPDATE as SQLite's parser builds it. `(u AS t)` at the start of the FROM
+# list is `u AS t`, so `t.a` stays. In `x, (u AS t)`, the group is `u`. And
+# SQLite's rename does not find the names in the nested FROM of
+# `x, (w JOIN u AS t)`. So in these two, `t.a` names the updated table and
+# takes the new name, as in SQLite.
+test rename-column-keeps-trigger-subquery-reference-to-a-from-item-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    CREATE TABLE w(z);
+    CREATE TABLE x(y);
+    INSERT INTO t VALUES (1, 0);
+    INSERT INTO u VALUES (5);
+    INSERT INTO w VALUES (7);
+    INSERT INTO x VALUES (9);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        UPDATE t SET b = (SELECT t.a FROM (u AS t)) WHERE new.g = 1;
+        UPDATE t SET b = (SELECT t.a FROM x, (w JOIN u AS t)) WHERE new.g = 2;
+        UPDATE t SET b = (SELECT t.a FROM x, (u AS t)) WHERE new.g = 3;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM t;
+    UPDATE t SET b = 0;
+    INSERT INTO go VALUES (2);
+    SELECT * FROM t;
+    UPDATE t SET b = 0;
+    INSERT INTO go VALUES (3);
+    SELECT * FROM t;
+}
+expect {
+    1|5
+    1|1
+    1|1
+}
+
+# In a TEMP trigger, the table of an UPDATE or DELETE is a TEMP table when one
+# has its name, so its subqueries keep the references to its columns.
+test rename-column-of-a-table-of-main-keeps-subqueries-of-temp-trigger-statements {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (5, 7);
+    INSERT INTO temp.t VALUES (1, 0, 0), (9, 0, 0);
+    CREATE TEMP TABLE go(g);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON go BEGIN
+        UPDATE t SET b = (SELECT max(c) FROM u WHERE u.a > t.a);
+        DELETE FROM t WHERE (SELECT count(*) FROM u WHERE u.a < t.a) > 0;
+    END;
+    ALTER TABLE main.t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM temp.t;
+}
+expect {
+    1|7|0
+}
+
+# In a subquery of an UPDATE of the renamed table, a FROM item that has no
+# column of the old name does not hide the table, as in SQLite. So with
+# `w AS t`, `t.a` names the column of the updated table, and takes the new
+# name.
+test rename-column-renames-update-subquery-reference-through-a-from-item-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(z);
+    CREATE TABLE go(g);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        UPDATE t SET b = (SELECT t.a FROM w AS t) + 1;
+    END;
+    INSERT INTO t VALUES (5, 0);
+    INSERT INTO w VALUES (9);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    5|6
+}
+
+# The DO UPDATE of an upsert into the renamed table is an UPDATE of that
+# table, so the references in its subqueries to a column of the table or of
+# `excluded` take the new name.
+test rename-column-renames-references-in-subqueries-of-a-trigger-upsert {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE go(g);
+    INSERT INTO t VALUES (1, 0);
+    INSERT INTO u VALUES (5, 7), (0, 3);
+    CREATE TRIGGER tr AFTER INSERT ON go BEGIN
+        INSERT INTO t VALUES (1, 0) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(c) FROM u WHERE u.a > t.a) WHERE new.g = 1;
+        INSERT INTO t VALUES (1, 0) ON CONFLICT(a) DO UPDATE SET b = (SELECT min(c) FROM u WHERE u.a < excluded.a) WHERE new.g = 2;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO go VALUES (1);
+    SELECT * FROM t;
+    INSERT INTO go VALUES (2);
+    SELECT * FROM t;
+}
+expect {
+    1|7
+    1|3
+}

@@ -3733,8 +3733,9 @@ impl TriggerColumnRename<'_> {
                 // qualifier, so a TEMP trigger finds it in temp before main.
                 let is_renaming_update_table =
                     self.names_renamed_table(self.database_id, tbl_name.as_str(), None);
-                let from_target_qualifiers =
-                    TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
+                let from_target_qualifiers = self
+                    .changed_table_qualifiers(tbl_name.as_str())
+                    .with_from_tables(from_clause_tables(from), self)?;
 
                 if is_renaming_update_table {
                     for set in sets.iter_mut() {
@@ -3814,7 +3815,7 @@ impl TriggerColumnRename<'_> {
                         where_expr,
                         ColumnRenameExprTraversal::Normal,
                         Some(tbl_name.as_str()),
-                        &TargetQualifiers::default(),
+                        &self.changed_table_qualifiers(tbl_name.as_str()),
                     )?;
                 }
             }
@@ -3831,6 +3832,13 @@ impl TriggerColumnRename<'_> {
         let old_col_norm = self.old_col_norm;
         let insert_targets_renamed_table =
             self.names_renamed_table(self.database_id, insert_table_name, None);
+        // The DO UPDATE is an UPDATE of the table of the INSERT, so a
+        // subquery in it can name a column of that table as an outer column,
+        // and `excluded` names a row of that table too.
+        let mut update_qualifiers = self.changed_table_qualifiers(insert_table_name);
+        if insert_targets_renamed_table {
+            update_qualifiers.names.push("excluded".to_string());
+        }
 
         if let Some(index) = &mut upsert.index {
             for target in &mut index.targets {
@@ -3892,36 +3900,16 @@ impl TriggerColumnRename<'_> {
                     &mut set.expr,
                     ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
-                    &TargetQualifiers::default(),
+                    &update_qualifiers,
                 )?;
-                if insert_targets_renamed_table {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(
-                            self.trigger_table.name.rules(),
-                            &mut set.expr,
-                            old_col_norm,
-                            new_col_norm,
-                        )?;
-                    }
-                }
             }
             if let Some(expr) = where_clause {
                 self.expr(
                     expr,
                     ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
-                    &TargetQualifiers::default(),
+                    &update_qualifiers,
                 )?;
-                if insert_targets_renamed_table {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(
-                            self.trigger_table.name.rules(),
-                            expr,
-                            old_col_norm,
-                            new_col_norm,
-                        )?;
-                    }
-                }
             }
         }
 
@@ -3930,6 +3918,25 @@ impl TriggerColumnRename<'_> {
         }
 
         Ok(())
+    }
+
+    /// The qualifiers that the expressions of an UPDATE or DELETE of the
+    /// table `tbl_name`, or of the DO UPDATE of an upsert into it, start
+    /// with. A subquery in them can name a column of that table as an outer
+    /// column, so when it is the renamed table, such a reference takes the
+    /// new name.
+    fn changed_table_qualifiers(&self, tbl_name: &str) -> TargetQualifiers {
+        if !self.names_renamed_table(self.database_id, tbl_name, None) {
+            return TargetQualifiers::default();
+        }
+        TargetQualifiers {
+            names: vec![normalize_ident(
+                self.resolver.schema().ident_rules(),
+                tbl_name,
+            )],
+            renamed_column_in_scope: true,
+            ..TargetQualifiers::default()
+        }
     }
 
     fn select(
