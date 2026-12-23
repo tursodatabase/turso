@@ -137,6 +137,25 @@ expect {
     '€x'
 }
 
+test concat-of-two-blobs-is-text {
+    SELECT typeof(x'46' || x'47'), quote(x'46' || x'47'), (x'46' || x'47') = 'FG';
+    SELECT typeof(x'' || x''), quote(x'' || x'');
+    SELECT typeof(zeroblob(2) || zeroblob(1)), hex(zeroblob(2) || zeroblob(1));
+}
+expect {
+    text|'FG'|1
+    text|''
+    text|000000
+}
+
+# The two bytes of é are in different blobs.
+test concat-of-two-blobs-joins-a-split-character {
+    SELECT quote(x'61c3' || x'a962'), length(x'61c3' || x'a962');
+}
+expect {
+    'aéb'|3
+}
+
 test concat-multibyte-text {
     SELECT quote('héllo' || '—');
     SELECT length('héllo' || '—');

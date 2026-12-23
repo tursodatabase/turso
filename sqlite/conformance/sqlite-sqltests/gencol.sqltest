@@ -7084,3 +7084,13 @@ expect {
     1|2|5|y
     2|3|7|x
 }
+
+# Found by the differential fuzzer (seed 13070675579515844522).
+test gencol_concat_of_two_blobs_is_text {
+    CREATE TABLE t1(a, s REAL AS (X'46' || a) STORED, v AS (X'46' || a) VIRTUAL);
+    INSERT INTO t1(a) VALUES (X'4A7A775E20626B516A417B4D354B2C50');
+    SELECT typeof(s), hex(s), typeof(v), hex(v) FROM t1;
+}
+expect {
+    text|464A7A775E20626B516A417B4D354B2C50|text|464A7A775E20626B516A417B4D354B2C50
+}
