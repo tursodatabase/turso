@@ -601,7 +601,21 @@ pub trait IO: Clock + Send + Sync {
         Ok(())
     }
 
+    /// Calls `step` until `c` is finished, and returns the error of `c` if it has one.
+    #[aristo::intent(
+        "A wait on an explicit yield runs at least one I/O step before it \
+         returns, although an explicit yield counts as finished from the \
+         start. The code that yielded can depend on a read that is in \
+         flight, and only a step completes that read. Handling an explicit \
+         yield like any other finished completion would make a blocking \
+         caller yield and retry forever.",
+        verify = "neural",
+        id = "wait_on_explicit_yield_steps_io"
+    )]
     fn wait_for_completion(&self, c: Completion) -> Result<()> {
+        if c.is_explicit_yield() {
+            return self.step();
+        }
         while !c.finished() {
             self.step()?
         }
