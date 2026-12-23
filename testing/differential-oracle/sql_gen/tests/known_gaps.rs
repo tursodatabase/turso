@@ -581,14 +581,6 @@ fn inserts_with_clause(
     table: &str,
     clause: &str,
 ) -> (usize, usize) {
-    let mut strict = Table::new(
-        "strict_table",
-        vec![
-            ColumnDef::new("id", DataType::Integer).primary_key(),
-            ColumnDef::new("v", DataType::Integer),
-        ],
-    );
-    strict.strict = true;
     let self_reference = Table::new(
         "tree",
         vec![
@@ -605,10 +597,7 @@ fn inserts_with_clause(
         on_update: FkAction::NoAction,
         deferred: false,
     });
-    let schema = SchemaBuilder::new()
-        .table(strict)
-        .table(self_reference)
-        .build();
+    let schema = SchemaBuilder::new().table(self_reference).build();
     let mut policy = Policy {
         avoided_gaps: avoided,
         ..Policy::default().with_foreign_keys()
@@ -632,18 +621,11 @@ fn inserts_with_clause(
 
 #[test]
 fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
-    let cases = [
-        (
-            KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
-            "tree",
-            "OR REPLACE",
-        ),
-        (
-            KnownGap::StrictTypeCheckBeforeRowidConflict,
-            "strict_table",
-            "OR IGNORE",
-        ),
-    ];
+    let cases = [(
+        KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
+        "tree",
+        "OR REPLACE",
+    )];
     for (gap, table, clause) in cases {
         let (written, count) = inserts_with_clause(AvoidedGaps::all(), gap, table, clause);
         assert_eq!(written, 0, "{gap:?}");
@@ -824,6 +806,61 @@ fn no_multi_row_do_update_in_a_transaction_while_the_gap_is_avoided() {
     assert_eq!(written, 0);
     assert!(count > 0);
     assert!(multi_row_do_updates(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_rowid_do_update_of_a_mistyped_strict_row_while_the_gap_is_avoided() {
+    // The column `b` accepts only blobs, and the generator also writes other
+    // literals to it.
+    let schema = SchemaBuilder::new()
+        .table(Table::new_strict(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Blob).not_null(),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::RowidDoUpdateSkipsTypeCheckInBundledSqlite;
+    let mistyped_do_updates = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.upsert_do_nothing_probability = 0.0;
+        policy.insert_config.cte_probability = 0.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+        let mut count = 0;
+        let mut mistyped = 0;
+        let mut do_updates = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            let stmt = sql_gen::generate::stmt::generate_insert(&generator, &mut ctx)
+                .expect("the statement is generated");
+            count += ctx.avoided_gap_count(gap);
+            let sql = stmt.to_string();
+            if !sql.contains("DO UPDATE") {
+                continue;
+            }
+            do_updates += 1;
+            let (rows, _) = sql
+                .split_once(" ON CONFLICT ")
+                .expect("a DO UPDATE follows ON CONFLICT");
+            // Every INSERT writes `b`, a NOT NULL column, as the last value. A
+            // NULL passes the type check, and fails the NOT NULL check in both.
+            let typed = rows.matches(", X'").count() + rows.matches(", NULL)").count();
+            if typed < values_rows(&sql) {
+                mistyped += 1;
+            }
+        }
+        (mistyped, do_updates, count)
+    };
+    let (mistyped, do_updates, count) = mistyped_do_updates(AvoidedGaps::all());
+    assert_eq!(mistyped, 0);
+    assert!(do_updates > 0);
+    assert!(count > 0);
+    assert!(mistyped_do_updates(AvoidedGaps::none()).0 > 0);
 }
 
 /// The number of rows in the VALUES clause of the INSERT `sql`: the

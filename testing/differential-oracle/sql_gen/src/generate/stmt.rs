@@ -437,7 +437,7 @@ fn generate_insert_into_one_of<C: Capabilities>(
 
     // --- Upsert ---
     let upsert = if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        generate_upsert(generator, ctx, &table, &columns, values.len())?
+        generate_upsert(generator, ctx, &table, &columns, &values)?
     } else {
         None
     };
@@ -983,9 +983,6 @@ pub(super) fn without_conflict_gap(
         }
         ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
             KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
-        }
-        ConflictClause::Ignore if table.strict && write == Write::Insert => {
-            KnownGap::StrictTypeCheckBeforeRowidConflict
         }
         ConflictClause::Replace
         | ConflictClause::Ignore
