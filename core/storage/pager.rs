@@ -1820,6 +1820,14 @@ impl SharedPagerState {
         self.set_initial_page_1(Some(page_1));
         let result = self.encryption.set(identity);
         turso_assert!(result.is_ok(), "database encryption is set only one time");
+        // Lets the encryption shuttle tests run another thread just after the
+        // cipher shows.
+        #[cfg(all(test, shuttle))]
+        {
+            crate::sync::encryption_schedule_point(true);
+            crate::thread::yield_now();
+            crate::sync::encryption_schedule_point(false);
+        }
     }
 
     pub(crate) fn is_init_locked(&self) -> bool {

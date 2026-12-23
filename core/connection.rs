@@ -6284,6 +6284,71 @@ mod shuttle_encryption_tests {
         });
     }
 
+    /// While `PRAGMA hexkey` makes the database encrypted, another thread of
+    /// the same connection sees the plaintext database, or the encrypted
+    /// database with its codec. It never sees an encrypted database that the
+    /// pager cannot read yet. The scheduler can run that thread just after the
+    /// cipher shows, at the labelled point in `SharedPagerState::set_encryption`.
+    #[test]
+    fn seeded_encryption_pragma_publishes_the_cipher_last() {
+        seeded("encryption PRAGMA publishes the cipher last", || {
+            let db = Database::open(
+                Arc::new(crate::MemoryIO::new()),
+                ":memory:",
+                crate::OpenOptions::new(Arc::new(
+                    crate::dialect::cannot_parse::DialectThatCannotParse,
+                ))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+            )
+            .unwrap();
+            let owner = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            owner
+                .set_encryption_pragma(EncryptionSetting::Cipher(CipherMode::Aegis256))
+                .unwrap();
+            let pager = owner.get_pager();
+            let done = Arc::new(crate::sync::atomic::AtomicBool::new(false));
+            let observer = {
+                let done = done.clone();
+                thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        if pager.encryption_cipher() != CipherMode::None {
+                            assert!(
+                                pager.is_authenticated(),
+                                "the database was encrypted before its pager was verified"
+                            );
+                            assert!(
+                                pager.is_encryption_ctx_set(),
+                                "the database was encrypted before its pager had the codec"
+                            );
+                            assert_eq!(
+                                pager.get_reserved_space(),
+                                Some(CipherMode::Aegis256.metadata_size() as u8),
+                                "the database was encrypted before its pager had the reserved space"
+                            );
+                        }
+                        // A shared-state access, where the scheduler can run the other thread.
+                        pager.db_initialized();
+                    }
+                })
+            };
+            let owner = thread::spawn(move || {
+                owner
+                    .set_encryption_pragma(EncryptionSetting::Key(key(1)))
+                    .unwrap();
+                done.store(true, Ordering::Release);
+                owner
+            });
+            let owner = owner.join().unwrap();
+            observer.join().unwrap();
+            assert_eq!(
+                owner.get_encryption_cipher_mode(),
+                Some(CipherMode::Aegis256)
+            );
+        });
+    }
+
     fn connections() -> (Arc<Database>, Arc<Connection>, Arc<Connection>) {
         let db = Database::open(
             Arc::new(crate::MemoryIO::new()),
