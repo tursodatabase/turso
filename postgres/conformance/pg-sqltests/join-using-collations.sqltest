@@ -1,0 +1,230 @@
+@database :memory:
+
+# A JOIN USING of two text columns with different collations. A named collation wins over the
+# default one in the comparison, and two different named ones are an error. The merged column has
+# the collation of the column that gives its value. In a FULL JOIN, COALESCE(left, right) gives it.
+
+setup tables {
+    CREATE TABLE c (s text COLLATE "C", cv int);
+    CREATE TABLE d (s text, dv int);
+    CREATE TABLE d2 (s text, d2v int);
+    CREATE TABLE p (s text COLLATE "POSIX", pv int);
+    CREATE TABLE cv (s varchar COLLATE "C", vv int);
+    CREATE TABLE none (s text COLLATE "POSIX");
+    INSERT INTO c VALUES ('a', 1), ('B', 2), ('c', 3);
+    INSERT INTO d VALUES ('a', 10), ('B', 20), ('d', 40);
+    INSERT INTO d2 VALUES ('a', 100), ('B', 200);
+    INSERT INTO p VALUES ('a', 1000), ('B', 2000);
+    INSERT INTO cv VALUES ('a', 5), ('B', 6);
+}
+
+@setup tables
+test a-named-and-the-default-collation-give-rows {
+    SELECT s, cv, dv FROM c INNER JOIN d USING (s) ORDER BY s COLLATE "C";
+    SELECT s, cv, dv FROM c LEFT JOIN d USING (s) ORDER BY s COLLATE "C";
+    SELECT s, cv, dv FROM c RIGHT JOIN d USING (s) ORDER BY s COLLATE "C";
+    SELECT s, cv, dv FROM c FULL JOIN d USING (s) ORDER BY s COLLATE "C";
+}
+expect {
+    B|2|20
+    a|1|10
+    B|2|20
+    a|1|10
+    c|3|
+    B|2|20
+    a|1|10
+    d||40
+    B|2|20
+    a|1|10
+    c|3|
+    d||40
+}
+
+@setup tables
+test natural-join-of-a-named-and-the-default-collation {
+    SELECT s, cv, dv FROM c NATURAL JOIN d ORDER BY s;
+}
+expect {
+    B|2|20
+    a|1|10
+}
+
+@setup tables
+test order-by-min-and-less-than-of-the-merged-column {
+    SELECT s FROM c LEFT JOIN d USING (s) ORDER BY s;
+    SELECT s FROM d RIGHT JOIN c USING (s) ORDER BY s;
+    SELECT s FROM d FULL JOIN c USING (s) ORDER BY s;
+    SELECT min(s), max(s) FROM d FULL JOIN c USING (s);
+    SELECT s FROM d FULL JOIN c USING (s) WHERE s < 'a';
+}
+expect {
+    B
+    a
+    c
+    B
+    a
+    c
+    B
+    a
+    c
+    d
+    B|d
+    B
+}
+
+@setup tables
+test chain-of-joins-with-one-named-collation {
+    SELECT s, dv, cv, d2v FROM d JOIN c USING (s) JOIN d2 USING (s) ORDER BY dv;
+}
+expect {
+    a|10|1|100
+    B|20|2|200
+}
+
+# A UNION with a POSIX column shows the collation of the merged column: the default one gives
+# rows, and "C" is an error.
+@setup tables
+test merged-column-with-the-default-collation {
+    SELECT s FROM d JOIN c USING (s) UNION SELECT s FROM p ORDER BY 1;
+    SELECT s FROM d LEFT JOIN c USING (s) UNION SELECT s FROM p ORDER BY 1;
+    SELECT s FROM c RIGHT JOIN d USING (s) UNION SELECT s FROM p ORDER BY 1;
+    SELECT s FROM d JOIN c USING (s) JOIN d2 USING (s) UNION SELECT s FROM p ORDER BY 1;
+}
+expect {
+    B
+    a
+    B
+    a
+    d
+    B
+    a
+    d
+    B
+    a
+}
+
+@setup tables
+test inner-join-with-the-named-collation-on-the-left {
+    SELECT s FROM c JOIN d USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test left-join-with-the-named-collation-on-the-left {
+    SELECT s FROM c LEFT JOIN d USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test right-join-with-the-named-collation-on-the-right {
+    SELECT s FROM d RIGHT JOIN c USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test full-join-with-the-named-collation-on-the-left {
+    SELECT s FROM c FULL JOIN d USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test full-join-with-the-named-collation-on-the-right {
+    SELECT s FROM d FULL JOIN c USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test chain-of-full-joins-with-one-named-collation {
+    SELECT s FROM d FULL JOIN c USING (s) FULL JOIN d2 USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test full-join-of-text-and-varchar-with-a-named-collation {
+    SELECT s FROM d FULL JOIN cv USING (s) UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test subquery-with-a-full-join-of-a-named-collation {
+    SELECT s FROM (SELECT * FROM d FULL JOIN c USING (s)) q UNION SELECT s FROM p;
+}
+@sqlstate 42P21
+expect error {
+    collation mismatch between implicit collations "C" and "POSIX"
+}
+
+@setup tables
+test two-different-named-collations {
+    SELECT s FROM c JOIN p USING (s);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+@setup tables
+test left-join-of-two-different-named-collations {
+    SELECT s FROM c LEFT JOIN p USING (s);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+@setup tables
+test full-join-of-two-different-named-collations {
+    SELECT s FROM c FULL JOIN p USING (s) ORDER BY s;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+@setup tables
+test two-different-named-collations-and-an-empty-table {
+    SELECT s FROM c JOIN none USING (s);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+@setup tables
+test full-join-of-two-different-named-collations-and-an-empty-table {
+    SELECT s FROM c FULL JOIN none USING (s);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+@setup tables
+test two-different-named-collations-in-a-chain {
+    SELECT s FROM c JOIN d USING (s) JOIN p USING (s);
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}

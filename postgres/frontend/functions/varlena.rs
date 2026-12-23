@@ -1170,7 +1170,7 @@ impl<'a> TextPositionState<'a> {
 }
 
 /// `check_collation_set`: refuses a comparison that has no collation.
-fn check_collation_set(collid: Oid) -> Result<()> {
+pub(crate) fn check_collation_set(collid: Oid) -> Result<()> {
     if collid == crate::functions::INVALID_OID {
         return Err(Report::new(
             ERRCODE_INDETERMINATE_COLLATION,
