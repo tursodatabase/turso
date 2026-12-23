@@ -12056,6 +12056,43 @@ fn test_nextval_inner_tx_retry_keeps_outer_concurrent_tx_committable() {
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
 
+/// A conflict in `nextval` takes a new value for the current row only. The rows
+/// that the statement already returned are not returned again.
+#[test]
+fn test_nextval_retry_does_not_restart_statement() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let other = db.connect();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+
+    conn.reset_sequence_inner_retries();
+    for conflict_after_steps in 1..120 {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let other = other.clone();
+        let done = AtomicBool::new(false);
+        conn.set_progress_handler(
+            conflict_after_steps,
+            Some(Box::new(move || {
+                if !done.swap(true, Ordering::SeqCst) {
+                    other.execute("BEGIN CONCURRENT").unwrap();
+                    other.execute("SELECT nextval('s')").unwrap();
+                    other.execute("COMMIT").unwrap();
+                }
+                false
+            })),
+        );
+        // The constant 7 is loaded once, before the scan.
+        let rows = get_rows(&conn, "SELECT x, 7, nextval('s') FROM t");
+        conn.set_progress_handler(0, None);
+        conn.execute("COMMIT").unwrap();
+        let xs: Vec<_> = rows.iter().map(|row| row[0].as_int().unwrap()).collect();
+        assert_eq!(xs, [1, 2, 3], "conflict after {conflict_after_steps} steps");
+    }
+    assert!(conn.sequence_inner_retries() > 0, "no nextval retried");
+}
+
 #[test]
 fn test_sequence_write_conflict_rolls_back_outer_tx_and_rejects_commit() {
     let db = MvccTestDbNoConn::new();
