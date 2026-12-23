@@ -1698,7 +1698,7 @@ impl BTreeCursor {
         payload_size: u64,
     ) -> IOResultOr<()> {
         let page = self.stack.top_ref().clone();
-        let local = &page.get_contents().as_ptr()[local];
+        let local = &page.get_contents().as_slice()[local];
         self.process_overflow_read(local, first_overflow_page, payload_size)
     }
 
@@ -1794,7 +1794,7 @@ impl BTreeCursor {
                 next_page,
                 page,
             } = self.read_overflow_state.as_mut().unwrap();
-            let buf = page.get_contents().as_ptr();
+            let buf = page.get_contents().as_slice();
             // The buffer usually has the capacity already. `extend_from_slice`
             // copies with `memcpy`, where the iterator could copy byte by byte.
             crate::with_btree_allocation_site!(OverflowRead, payload.try_reserve(to_read))?;
@@ -4190,7 +4190,7 @@ impl BTreeCursor {
                                     parent_min_local,
                                     parent_page_type,
                                 )?;
-                            let buf = parent_contents.as_ptr();
+                            let buf = parent_contents.as_slice();
                             divider_buffer
                                 .extend_from_slice(&buf[cell_start..cell_start + cell_len]);
                         }
@@ -5095,7 +5095,7 @@ impl BTreeCursor {
 
                         let child_top = first_child_contents.cell_content_area() as usize;
                         let parent_buf = parent_contents.as_ptr();
-                        let child_buf = first_child_contents.as_ptr();
+                        let child_buf = first_child_contents.as_slice();
                         let content_size = usable_space - child_top;
 
                         // Copy cell contents
@@ -5214,7 +5214,7 @@ impl BTreeCursor {
                 .cell_get_raw_region(divider_cell_insert_idx_in_parent, usable_space)
                 .unwrap();
             read_u32(
-                &parent_contents.as_ptr()[cell_start..cell_start + cell_len],
+                &parent_contents.as_slice()[cell_start..cell_start + cell_len],
                 0,
             )
         } else {
@@ -5291,7 +5291,7 @@ impl BTreeCursor {
                 let (cell_start, cell_len) = contents
                     .cell_get_raw_region(cell_idx, usable_space)
                     .unwrap();
-                let buf = contents.as_ptr();
+                let buf = contents.as_slice();
                 let cell_buf = &buf[cell_start..cell_start + cell_len];
                 let cell_buf_in_array = &cells_debug[current_index_cell];
                 if cell_buf != cell_buf_in_array {
@@ -5353,7 +5353,7 @@ impl BTreeCursor {
                 current_index_cell += 1;
             }
             // Now check divider cells and their pointers.
-            let parent_buf = parent_contents.as_ptr();
+            let parent_buf = parent_contents.as_slice();
             let cell_divider_idx = balance_info.first_divider_cell + page_idx;
             if sibling_count_new == 0 {
                 // Balance-shallower case
@@ -5446,7 +5446,7 @@ impl BTreeCursor {
                         .cell_get_raw_region(parent_cell_idx, usable_space)
                         .unwrap();
 
-                    let buf = contents.as_ptr();
+                    let buf = contents.as_slice();
                     let cell_buf = &buf[cell_start..cell_start + cell_len];
                     let parent_cell_buf =
                         &parent_buf[parent_cell_start..parent_cell_start + parent_cell_len];
@@ -5687,7 +5687,7 @@ impl BTreeCursor {
             "child must be marked dirty as freshly allocated page"
         );
 
-        let root_buf = root_contents.as_ptr();
+        let root_buf = root_contents.as_slice();
         let child_contents = child.get_contents();
         let child_buf = child_contents.as_ptr();
         let (root_pointer_start, root_pointer_len) =
@@ -6459,13 +6459,13 @@ impl BTreeCursor {
             match self.blob_span(off + done, len - done) {
                 // Local bytes are on the resident leaf page — no IO.
                 BlobSpan::Local { page_off, take } => {
-                    let src = self.stack.top_ref().get_contents().as_ptr();
+                    let src = self.stack.top_ref().get_contents().as_slice();
                     sink(&src[page_off..page_off + take]);
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
                     let page = return_if_io!(self.blob_overflow_page(idx));
-                    let src = page.get_contents().as_ptr();
+                    let src = page.get_contents().as_slice();
                     sink(&src[4 + within..4 + within + take]);
                     done += take;
                 }
@@ -8454,7 +8454,7 @@ impl BTreeCursor {
     /// The bytes that [Self::locate_payload] found, for as long as the cursor does not move.
     #[inline(always)]
     fn local_payload(&self, payload: LocatedPayload) -> &[u8] {
-        let page = self.stack.top_ref().get_contents().as_ptr();
+        let page = self.stack.top_ref().get_contents().as_slice();
         &page[payload.start..payload.start + payload.local_len]
     }
 
@@ -8523,7 +8523,7 @@ impl BTreeCursor {
             .as_deref()
             .expect("ensure_payload_layout made the blob cache");
         let contents = self.stack.top_ref().get_contents();
-        if c.local_off + c.local_len > contents.as_ptr().len() {
+        if c.local_off + c.local_len > contents.as_slice().len() {
             return Err(LimboError::Corrupt(format!(
                 "cell payload {}..{} is outside the page",
                 c.local_off,
@@ -8905,7 +8905,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid next pointer {}. header_bytes={:02x?}",
                         page.get().id(),
                         next_freelist_trunk_page,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -8930,7 +8930,7 @@ pub fn integrity_check(
                 )?;
             }
             let page_pointers = contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
-            let page_size = contents.as_ptr().len();
+            let page_size = contents.as_slice().len();
             let max_pointers =
                 page_size.saturating_sub(FREELIST_TRUNK_HEADER_SIZE) / FREELIST_LEAF_PTR_SIZE;
             if unlikely(page_pointers as usize > max_pointers) {
@@ -8939,7 +8939,7 @@ pub fn integrity_check(
                     page.get().id(),
                     page_pointers,
                     max_pointers,
-                    &contents.as_ptr()[0..16]
+                    &contents.as_slice()[0..16]
                 );
                 push_integrity_error(
                     errors,
@@ -8959,7 +8959,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid leaf offset {}. header_bytes={:02x?}",
                         page.get().id(),
                         offset,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -8977,7 +8977,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid leaf pointer {}. header_bytes={:02x?}",
                         page.get().id(),
                         page_pointer,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -9756,7 +9756,7 @@ impl BalanceCells<'_> {
                 .as_ref()
                 .expect("a cell comes from a page of the balance")
                 .get_contents()
-                .as_ptr(),
+                .as_slice(),
             CellSource::Overflow { page, nth } => {
                 &self.cell_array.overflow_cells[page as usize][nth as usize].payload
             }
@@ -10859,7 +10859,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             "cell overlaps cell pointer array",
             { "idx": i }
         );
-        let _buf = &page.as_ptr()[offset..offset + size];
+        let _buf = &page.as_slice()[offset..offset + size];
         // E.g. the following table btree cell may just have two bytes:
         // Payload size 0 (stored as SerialTypeKind::ConstInt0)
         // Rowid 1 (stored as SerialTypeKind::ConstInt1)
@@ -10869,7 +10869,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             { "idx": i, "offset": offset, "buf": _buf }
         );
         if page.is_leaf() {
-            turso_assert!(page.as_ptr()[offset] != 0);
+            turso_assert!(page.as_slice()[offset] != 0);
         }
         turso_assert_less_than_or_equal!(
             offset + size,
@@ -10900,7 +10900,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             || page_layout_consistent(page, usable_space, None),
         |out| !ok0 || out.is_err() || page.overflow_cell_count() != overflow0 || (
             page.cell_count() == count0 + 1
-                && page.as_ptr().get(page.cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
+                && page.as_slice().get(page.cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
                 && compute_free_space(page, usable_space).ok()
                     == free0.map(|f| f - payload.len().max(MINIMUM_CELL_SIZE) - CELL_PTR_SIZE_BYTES)
         ),
@@ -11559,7 +11559,7 @@ fn page_cell_bytes(page: &PageContent, usable_space: usize) -> Option<Vec<Vec<u8
     (0..page.cell_count())
         .map(|i| {
             let (start, len) = page.cell_get_raw_region(i, usable_space).ok()?;
-            page.as_ptr().get(start..start + len).map(<[u8]>::to_vec)
+            page.as_slice().get(start..start + len).map(<[u8]>::to_vec)
         })
         .collect()
 }
@@ -11588,7 +11588,7 @@ fn page_cells_match(
                 return false;
             };
             len == cell.len().max(MINIMUM_CELL_SIZE)
-                && page.as_ptr().get(start..start + cell.len()) == Some(cell.as_slice())
+                && page.as_slice().get(start..start + cell.len()) == Some(cell.as_slice())
         })
 }
 

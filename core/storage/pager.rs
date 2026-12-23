@@ -87,7 +87,7 @@ impl HeaderRef {
     pub(crate) fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
         let content = self.0.get_contents();
-        bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
+        bytemuck::from_bytes::<DatabaseHeader>(&content.as_slice()[0..DatabaseHeader::SIZE])
     }
 }
 
@@ -216,7 +216,21 @@ mod page_inner {
             slot.take()
         }
 
-        /// Returns the page data as a mutable slice.
+        /// Returns the page data for reads.
+        #[inline(always)]
+        pub fn as_slice(&self) -> &[u8] {
+            // SAFETY: the address and the length are valid as in [PageInner::as_ptr]. The
+            // caller must not write to the page while the slice is in use.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.data_ptr.load(Ordering::Relaxed),
+                    self.data_len.load(Ordering::Relaxed),
+                )
+            }
+        }
+
+        /// Returns the page data as a mutable slice, for writes. Reads use
+        /// [PageInner::as_slice].
         #[inline(always)]
         #[allow(clippy::mut_from_ref)]
         pub fn as_ptr(&self) -> &mut [u8] {
@@ -878,7 +892,7 @@ impl PageInner {
     #[inline(always)]
     pub(super) fn bytes(&self) -> PageBytes<'_> {
         PageBytes {
-            bytes: self.as_ptr(),
+            bytes: self.as_slice(),
             header_offset: self.offset(),
         }
     }
@@ -1904,7 +1918,7 @@ impl SharedPagerState {
     ) -> Result<Self> {
         let page_size = init_page_1.as_ref().map_or(0, |page| {
             let contents = page.get_contents();
-            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_ptr()[0..DatabaseHeader::SIZE])
+            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_slice()[0..DatabaseHeader::SIZE])
                 .page_size
                 .get()
         });
@@ -1914,11 +1928,11 @@ impl SharedPagerState {
             let context = EncryptionContext::new(
                 cipher,
                 key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
+                contents.as_slice().len(),
             )?;
             Some(
                 context
-                    .encrypt_page(contents.as_ptr(), 1)?
+                    .encrypt_page(contents.as_slice(), 1)?
                     .into_boxed_slice(),
             )
         } else {
@@ -2486,7 +2500,7 @@ impl Pager {
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
-            let contents_buffer = contents.as_ptr();
+            let contents_buffer = contents.as_slice();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
@@ -3083,7 +3097,7 @@ impl Pager {
                     let page_content = ptrmap_page.get_contents();
                     let ptrmap_pg_no = page_content.id();
 
-                    let full_buffer_slice: &[u8] = page_content.as_ptr();
+                    let full_buffer_slice: &[u8] = page_content.as_slice();
 
                     // Ptrmap pages are not page 1, so their internal offset within their buffer should be 0.
                     // The actual page data starts at page_content.offset() within the full_buffer_slice.

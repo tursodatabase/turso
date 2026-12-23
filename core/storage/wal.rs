@@ -4941,7 +4941,7 @@ impl Wal for WalFile {
 
         for (idx, page) in pages.iter().enumerate() {
             let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
+            let plain = page.get_contents().as_slice();
 
             // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
             // however it might not be present in this batch so we cannot assert its presence
@@ -5119,7 +5119,7 @@ impl Wal for WalFile {
                 &header,
                 page_number,
                 frame_db_size,
-                page.get_contents().as_ptr(),
+                page.get_contents().as_slice(),
                 &page_transform,
             )?;
             if !stale {
