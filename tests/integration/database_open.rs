@@ -647,6 +647,48 @@ fn passive_checkpoint_busy(conn: &Arc<Connection>) -> turso_core::Result<i64> {
     })
 }
 
+/// OpenFlags::Create is about the database file. A missing -wal file of a
+/// writable database is created without it, as in SQLite.
+#[cfg(feature = "fs")]
+#[test]
+fn writable_open_without_create_creates_a_missing_wal_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("existing.db");
+    let path = path.to_str().unwrap();
+    {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.close().unwrap();
+    }
+    let wal_path = format!("{path}-wal");
+    if std::path::Path::new(&wal_path).exists() {
+        std::fs::remove_file(&wal_path).unwrap();
+    }
+
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file_with_flags(
+        io,
+        path,
+        OpenFlags::None,
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT x FROM t"),
+        vec![vec![rusqlite::types::Value::Integer(1)]]
+    );
+}
+
 #[test]
 fn location_page_codec_uses_full_page_id() {
     let input = vec![0; 512];

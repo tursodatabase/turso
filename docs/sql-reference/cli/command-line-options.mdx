@@ -104,7 +104,7 @@ tursodb -t trace.log mydata.db
 
 ### `--readonly`
 
-Open the database in read-only mode. Write operations will return an error.
+Open the database in read-only mode. Write operations will return an error. The temp database stays writable, as in SQLite: `CREATE TEMP TABLE` and changes to temp objects work.
 
 ```bash
 tursodb --readonly production.db "SELECT count(*) FROM users;"
