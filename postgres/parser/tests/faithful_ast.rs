@@ -1286,16 +1286,57 @@ fn a_function_in_from_is_rows_from_with_one_call() {
         vec!["a", "b"]
     );
     for (sql, part_of_message) in [
-        (
-            "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(1, 5))",
-            "several functions",
-        ),
         ("SELECT * FROM f(VARIADIC ARRAY[1])", "VARIADIC"),
         ("SELECT * FROM f(a => 1)", "named"),
         ("SELECT * FROM CURRENT_DATE", "not a function call"),
     ] {
         assert_not_supported(sql, part_of_message);
     }
+}
+
+#[test]
+fn unnest_with_several_arrays_and_rows_from_with_several_functions_are_rows_from() {
+    let calls = |rows_from: &ast::RowsFrom| {
+        rows_from
+            .calls
+            .iter()
+            .map(|ast::RowsFromCall { call, definitions }| {
+                let Expr::FunctionCall { name, args, .. } = call else {
+                    panic!("not a function call: {call:?}");
+                };
+                (
+                    name.as_str().to_string(),
+                    args.iter().map(|arg| (**arg).clone()).collect(),
+                    definitions.len(),
+                )
+            })
+            .collect::<Vec<(String, Vec<Expr>, usize)>>()
+    };
+    // PostgreSQL's parser calls pg_catalog.unnest once for each array.
+    let unnest = rows_from("SELECT * FROM unnest(1, 2) WITH ORDINALITY AS u(a, b)");
+    assert_eq!(
+        calls(&unnest),
+        vec![
+            ("pg_catalog.unnest".to_string(), vec![num("1")], 0),
+            ("pg_catalog.unnest".to_string(), vec![num("2")], 0),
+        ]
+    );
+    assert!(unnest.ordinality);
+    assert_eq!(unnest.aliases, vec![name("a"), name("b")]);
+    assert_eq!(unnest.alias, Some(ast::As::Elided(name("u"))));
+    // Each call of ROWS FROM keeps its own column definition list.
+    let several = rows_from(
+        "SELECT * FROM ROWS FROM (json_to_record('{}') AS (a int, b text), generate_series(1, 3))",
+    );
+    assert_eq!(
+        calls(&several),
+        vec![
+            ("json_to_record".to_string(), vec![string("{}")], 2),
+            ("generate_series".to_string(), vec![num("1"), num("3")], 0),
+        ]
+    );
+    assert!(!several.ordinality);
+    assert!(several.alias.is_none());
 }
 
 #[test]
