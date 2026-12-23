@@ -12,11 +12,12 @@
 
 use super::test_db::MvccTestDbNoConn;
 use crate::common::{ExecRows, SyncCountingIo, TempDatabase};
+use crate::queued_io::QueuedIo;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use turso_core::alloc::DynAllocator;
-use turso_core::io::{PlatformIO, IO};
+use turso_core::io::{FileId, PlatformIO, IO};
 use turso_core::mvcc::cursor::CursorYieldPoint;
 use turso_core::mvcc::database::checkpoint::{
     CheckpointState, CheckpointStateMachine, CheckpointYieldPoint, COLLECT_PREEMPTION_THRESHOLD,
@@ -29,8 +30,8 @@ use turso_core::state_machine::{StateTransition, TransitionResult};
 use turso_core::sync::Mutex;
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
-    CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, StatementStatusCounter, StepResult, Value,
+    Buffer, CheckpointMode, Clock, Completion, ConnectOpts, Connection, Database, DatabaseOpts,
+    File, IOResult, LimboError, OpenFlags, SessionRole, StatementStatusCounter, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -7040,4 +7041,158 @@ fn run_while_auto_checkpoint_paused(sql: &str) -> (MvccTestDbNoConn, Arc<Connect
     let rows = get_rows(&other, "SELECT id, v FROM t");
     assert_eq!(rows.len(), 1, "row lost: {rows:?}");
     (db, other)
+}
+
+/// A checkpoint waits for its IO inside one call, so nobody else runs the IO for it. Here the
+/// read of the third sibling of a balance yields while the read of the first one is in flight,
+/// and the balance starts again with the first sibling. The checkpoint must then run the IO
+/// that completes this read. If it does not, it asks for the same page forever.
+#[test]
+fn checkpoint_runs_io_while_a_sibling_read_is_in_flight() {
+    for use_pragma in [false, true] {
+        let io = Arc::new(LivelockDetectingIo::new());
+        let path = format!("mvcc-checkpoint-sibling-in-flight-{use_pragma}.db");
+        let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")
+            .unwrap();
+        for id in 1..=60 {
+            conn.execute(format!("INSERT INTO t VALUES ({id}, zeroblob(400))"))
+                .unwrap();
+        }
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        // The new row does not fit in its leaf, so the checkpoint balances the leaf with the
+        // leaves on its left and right. The page cache of a new connection does not hold them.
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("UPDATE t SET b = zeroblob(3500) WHERE id = 30")
+            .unwrap();
+        let root: Vec<(i64,)> =
+            conn.exec_rows("SELECT rootpage FROM sqlite_schema WHERE name = 't'");
+        let db_file = io.open_file(&path, OpenFlags::None, false).unwrap();
+        let (left, right) = siblings_of_leaf_with_row(&*db_file, &*io, root[0].0, 30);
+        let pager = conn.get_pager();
+        for page in [left, right] {
+            assert!(
+                !pager.cache_contains(page as usize),
+                "the checkpoint must have to read page {page}"
+            );
+        }
+
+        // The balance reads its siblings from right to left.
+        pager.arm_spill_yield_on_read(left, 0);
+        io.panic_on_livelock.store(true, Ordering::SeqCst);
+        if use_pragma {
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        } else {
+            conn.checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        }
+        let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT count(*), sum(length(b)) FROM t");
+        assert_eq!(rows, vec![(60, 59 * 400 + 3500)]);
+        let check: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(check, vec![("ok".to_string(),)]);
+        assert!(
+            matches!(pager.read_page(left), Ok(IOResult::Done(_))),
+            "the checkpoint did not read the left sibling, so the armed yield is still there"
+        );
+    }
+}
+
+/// Returns the pages to the left and right of the leaf that holds `rowid` in a checkpointed
+/// table. The root of the table must be the parent of its leaves, and all rowids must be below
+/// 128. It reads the file, because a query would put pages into the cache.
+fn siblings_of_leaf_with_row(
+    db_file: &dyn File,
+    io: &dyn IO,
+    root_page: i64,
+    rowid: u8,
+) -> (i64, i64) {
+    let buffer = Arc::new(Buffer::new_temporary(4096));
+    let read = Completion::new_read(buffer.clone(), |_| None);
+    let read = db_file.pread((root_page as u64 - 1) * 4096, read).unwrap();
+    io.wait_for_completion(read).unwrap();
+    let root = buffer.as_slice();
+    let u16_at = |at: usize| u16::from_be_bytes([root[at], root[at + 1]]) as usize;
+    let page_at = |at: usize| u32::from_be_bytes(root[at..at + 4].try_into().unwrap()) as i64;
+    assert_eq!(root[0], 5, "the root must be a table interior page");
+    // An interior cell is the page number of a child, then the largest rowid of that child.
+    let cells: Vec<usize> = (0..u16_at(3)).map(|i| u16_at(12 + 2 * i)).collect();
+    let mut children: Vec<i64> = cells.iter().map(|&cell| page_at(cell)).collect();
+    children.push(page_at(8));
+    let leaf = cells.iter().position(|&cell| rowid <= root[cell + 4]);
+    let leaf = leaf.expect("the row must not be in the last leaf");
+    (children[leaf - 1], children[leaf + 1])
+}
+
+/// Requests complete only when `step` runs them. After `panic_on_livelock` is set, it panics
+/// when a blocking wait gets many explicit yields in a row while requests wait to run.
+struct LivelockDetectingIo {
+    inner: QueuedIo,
+    panic_on_livelock: AtomicBool,
+    /// Explicit yields since the last request ran.
+    yields_without_io: AtomicUsize,
+    requests_run: AtomicUsize,
+}
+
+impl LivelockDetectingIo {
+    fn new() -> Self {
+        Self {
+            inner: QueuedIo::new(),
+            panic_on_livelock: AtomicBool::new(false),
+            yields_without_io: AtomicUsize::new(0),
+            requests_run: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for LivelockDetectingIo {}
+
+impl IO for LivelockDetectingIo {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> turso_core::Result<Arc<dyn File>> {
+        self.inner.open_file(path, flags, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> turso_core::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn file_id(&self, path: &str) -> turso_core::Result<FileId> {
+        self.inner.file_id(path)
+    }
+
+    fn step(&self) -> turso_core::Result<()> {
+        self.inner.step()
+    }
+
+    fn wait_for_completion(&self, completion: Completion) -> turso_core::Result<()> {
+        if self.panic_on_livelock.load(Ordering::SeqCst) && completion.is_explicit_yield() {
+            let requests_run = self.inner.records().len();
+            if self.requests_run.swap(requests_run, Ordering::SeqCst) != requests_run {
+                self.yields_without_io.store(0, Ordering::SeqCst);
+            }
+            let yields = self.yields_without_io.fetch_add(1, Ordering::SeqCst);
+            let waiting = self.inner.pending_events();
+            assert!(
+                yields < 100 || waiting.is_empty(),
+                "livelock: {yields} yields in a row while these requests wait: {waiting:?}"
+            );
+        }
+        self.inner.wait_for_completion(completion)
+    }
 }

@@ -602,6 +602,13 @@ pub trait IO: Clock + Send + Sync {
     }
 
     fn wait_for_completion(&self, c: Completion) -> Result<()> {
+        // An explicit yield is finished from the start, but its sender can wait for IO that it
+        // has no completion for, such as a read of the same page that another caller started.
+        // The caller runs again right after this wait, so without a step here nothing would
+        // complete that IO, and the caller would get the same yield forever.
+        if c.is_explicit_yield() {
+            return self.step();
+        }
         while !c.finished() {
             self.step()?
         }
