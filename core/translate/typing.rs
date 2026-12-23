@@ -97,6 +97,18 @@ impl TyperHandle {
         }
     }
 
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
+        }
+    }
+
     /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
@@ -582,6 +594,20 @@ impl StatementTypingState {
         self.typer
             .borrow_mut()
             .resolve_call(call, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_frame] and makes sure that each offset got a type.
+    pub(super) fn window_frame(
+        &self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .window_frame(frame, order_by, &self.bound_names(tables))?;
+        frame.offsets().for_each(assert_typed);
+        Ok(())
     }
 
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.
