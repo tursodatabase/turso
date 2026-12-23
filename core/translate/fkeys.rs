@@ -320,7 +320,8 @@ where
 /// Iterate the entries of the child index open on `icur` whose key is equal
 /// to the parent key in the registers starting at `parent_key_start`. Index
 /// column `i` holds key column `key_positions[i]`, and the seek uses the first
-/// `seek_columns` of them (see [child_index_for_fk]).
+/// `seek_columns` of them (see [child_index_for_fk]). A key column that the
+/// index does not have is compared in the table row.
 /// Each later key column is compared in the loop, as a table scan compares
 /// it, as SQLite does when an index column cannot take part in the seek.
 ///
@@ -336,12 +337,19 @@ fn index_scan_match_any<F>(
     key_positions: &[usize],
     seek_columns: NonZeroUsize,
     self_exclude_rowid: Option<usize>,
+    database_id: usize,
+    resolver: &Resolver,
     mut on_match: F,
 ) -> Result<()>
 where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
     let seek_columns = seek_columns.get();
+    let other_key_positions: Vec<usize> = (0..fk_ref.columns.len())
+        .filter(|pos| !key_positions.contains(pos))
+        .collect();
+    let ccur = (!other_key_positions.is_empty())
+        .then(|| open_read_table(program, &fk_ref.child_table, database_id));
     let probe_start = copy_with_affinity(
         program,
         parent_key_start,
@@ -396,6 +404,28 @@ where
         });
         program.preassign_label_to_next_insn(cont);
     }
+    if let Some(ccur) = ccur {
+        let child_rowid = program.alloc_register();
+        program.emit_insn(Insn::IdxRowId {
+            cursor_id: icur,
+            dest: child_rowid,
+        });
+        program.emit_insn(Insn::SeekRowid {
+            cursor_id: ccur,
+            src_reg: child_rowid,
+            target_pc: next_row,
+        });
+        emit_child_key_columns_eq(
+            program,
+            fk_ref,
+            search,
+            ccur,
+            &other_key_positions,
+            parent_key_start,
+            next_row,
+            resolver,
+        )?;
+    }
     if let Some(parent_rowid) = self_exclude_rowid {
         let child_rowid = program.alloc_register();
         program.emit_insn(Insn::IdxRowId {
@@ -423,6 +453,9 @@ where
 
     program.preassign_label_to_next_insn(done);
     program.emit_insn(Insn::Close { cursor_id: icur });
+    if let Some(ccur) = ccur {
+        program.emit_insn(Insn::Close { cursor_id: ccur });
+    }
     Ok(())
 }
 
@@ -1198,15 +1231,15 @@ fn emit_fk_parent_key_probe(
 /// [child_index_for_fk]).
 struct ChildIndex {
     index: Arc<Index>,
-    /// For each leading column of the index, the position of its column in
-    /// the child key.
+    /// For each leading column of the index that holds a child key column, the
+    /// position of that column in the child key.
     key_positions: Vec<usize>,
     /// The number of leading key columns that the seek uses. The search
     /// compares each later key column in its loop.
     seek_columns: NonZeroUsize,
 }
 
-/// An index that starts with the child key columns, in any order, that can find the child rows of
+/// An index that starts with some child key columns, in any order, that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (the collation of the parent column),
 /// otherwise a seek would miss or wrongly find child rows. For the same
@@ -1217,7 +1250,8 @@ struct ChildIndex {
 /// comparison casts the value of each child row has no index of the cast
 /// values. A partial index cannot find the rows, because it has no entries for
 /// the child rows that fail its WHERE clause. An index method, such as an FTS
-/// index, has no B-tree to seek.
+/// index, has no B-tree to seek. Of these indexes, the one whose seek uses the
+/// most key columns is used.
 fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
@@ -1234,25 +1268,23 @@ fn child_index_for_fk(
         return None;
     }
     let child_tbl = &fk_ref.child_table;
-    let ncols = fk_ref.columns.len();
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, child_tbl.name.as_str())
             .filter(|ix| ix.where_clause.is_none() && ix.index_method.is_none())
-            .find_map(|ix| {
-                let key_positions = ix
-                    .columns
-                    .iter()
-                    .take(ncols)
-                    .map(|ic| {
-                        fk_ref.columns.iter().position(|column| {
-                            ic.pos_in_table == column.child_pos
-                                && ic.collation == column.parent.collation
-                        })
-                    })
-                    .collect::<Option<Vec<usize>>>()?;
-                // An index such as (b, b) matches b twice and never compares c.
-                if !(0..ncols).all(|pos| key_positions.contains(&pos)) {
-                    return None;
+            .filter_map(|ix| {
+                let mut key_positions = Vec::new();
+                for ic in ix.columns.iter() {
+                    let Some(pos) = fk_ref.columns.iter().position(|column| {
+                        ic.pos_in_table == column.child_pos
+                            && ic.collation == column.parent.collation
+                    }) else {
+                        break;
+                    };
+                    // In an index such as (b, b), the second b adds no key column.
+                    if key_positions.contains(&pos) {
+                        break;
+                    }
+                    key_positions.push(pos);
                 }
                 let seek_columns = NonZeroUsize::new(
                     key_positions
@@ -1271,6 +1303,7 @@ fn child_index_for_fk(
                     seek_columns,
                 })
             })
+            .max_by_key(|child_index| (child_index.seek_columns, child_index.key_positions.len()))
     })
 }
 
@@ -2705,6 +2738,8 @@ where
             &key_positions,
             seek_columns,
             skip_child_rowid,
+            database_id,
+            resolver,
             on_match,
         )?;
     } else {
