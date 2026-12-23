@@ -447,6 +447,82 @@ fn test_stale_statement_keeps_the_snapshot_of_a_running_select(tmp_db: TempDatab
     Ok(())
 }
 
+/// A transaction keeps the schema of its snapshot after another connection
+/// changes the schema. A statement that goes stale in the transaction, and a
+/// new statement after it, must compile against that schema.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_keeps_the_schema_of_its_transaction(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a)")?;
+    conn.execute("INSERT INTO t VALUES (0)")?;
+    let mut select = conn.prepare("SELECT * FROM t")?;
+
+    for (make_stale, new_column, in_transaction, after_commit) in [
+        (
+            "PRAGMA busy_timeout = 100",
+            "b DEFAULT 1",
+            row![0],
+            row![0, 1],
+        ),
+        (
+            "PRAGMA cache_size = 100",
+            "c DEFAULT 2",
+            row![0, 1],
+            row![0, 1, 2],
+        ),
+        (
+            "SAVEPOINT s; ROLLBACK TO s",
+            "d DEFAULT 3",
+            row![0, 1, 2],
+            row![0, 1, 2, 3],
+        ),
+    ] {
+        conn.execute("BEGIN")?;
+        assert_that!(run_again(&mut select)?).is_equal_to(vec![in_transaction.clone()]);
+
+        other.execute(format!("ALTER TABLE t ADD COLUMN {new_column}"))?;
+        conn.prepare_execute_batch(make_stale)?;
+        let reprepares = select.stmt_status(StatementStatusCounter::Reprepare);
+        assert_that!(run_again(&mut select)?)
+            .named(make_stale)
+            .is_equal_to(vec![in_transaction.clone()]);
+        assert_that!(select.stmt_status(StatementStatusCounter::Reprepare))
+            .named(make_stale)
+            .is_equal_to(reprepares + 1);
+        assert_that!(conn.prepare("SELECT * FROM t")?.run_collect_rows()?)
+            .named(make_stale)
+            .is_equal_to(vec![in_transaction]);
+
+        conn.execute("COMMIT")?;
+        assert_that!(run_again(&mut select)?)
+            .named(make_stale)
+            .is_equal_to(vec![after_commit]);
+    }
+    Ok(())
+}
+
+/// A stale statement reads the snapshot of a SELECT that is part-way through
+/// its rows, so it must also compile against the schema of that snapshot.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_uses_the_schema_of_a_running_select(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+    let mut stale = conn.prepare("SELECT * FROM t ORDER BY a")?;
+    let mut select = conn.prepare("SELECT a FROM t ORDER BY a")?;
+    assert_that!(step_to_first_row(&mut select)?).is_equal_to(row![1]);
+
+    other.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7")?;
+    conn.execute("PRAGMA foreign_keys = ON")?;
+
+    assert_that!(run_again(&mut stale)?).is_equal_to(vec![row![1], row![2]]);
+    assert_that!(select.run_collect_rows()?).is_equal_to(vec![row![2]]);
+    assert_that!(run_again(&mut stale)?).is_equal_to(vec![row![1, 7], row![2, 7]]);
+    Ok(())
+}
+
 /// With no other statement running, a stale statement is prepared again and
 /// runs with the new setting.
 #[turso_macros::test(mvcc)]
@@ -500,6 +576,11 @@ fn test_stale_statement_uses_defer_foreign_keys(tmp_db: TempDatabase) -> Result<
     conn.execute("ROLLBACK")?;
     assert_eq!(count_rows(&conn, "child")?, Value::from_i64(0));
     Ok(())
+}
+
+fn run_again(stmt: &mut turso_core::Statement) -> Result<Vec<Vec<Value>>> {
+    stmt.reset()?;
+    stmt.run_collect_rows()
 }
 
 fn step_to_first_row(stmt: &mut turso_core::Statement) -> Result<Vec<Value>> {
