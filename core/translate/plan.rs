@@ -4083,7 +4083,8 @@ impl JoinedTable {
         if join_info.is_outer() {
             return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
         }
-        true
+        // The ON term of another outer join does not remove rows of this table.
+        !term.origin.is_outer_join()
     }
 
     /// Provided an index that may contain expression keys, remove any

@@ -2347,3 +2347,46 @@ test partial-index-where-current-time-rejected {
 }
 expect error {
 }
+
+# The ON clause of a LEFT JOIN keeps the rows of the tables on its left, so it
+# does not prove the WHERE clause of a partial index on such a table.
+setup partial_index_left_of_outer_join {
+    CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE coupons(id INTEGER PRIMARY KEY, code TEXT);
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INT, coupon_id INT);
+    INSERT INTO customers VALUES (1, 'ann'), (2, 'bob');
+    INSERT INTO coupons VALUES (7, 'SAVE10');
+    INSERT INTO orders VALUES (100, 1, 7), (101, 1, NULL), (102, 2, NULL);
+    CREATE INDEX orders_with_coupon ON orders(customer_id) WHERE coupon_id IS NOT NULL;
+}
+
+@setup partial_index_left_of_outer_join
+test partial-index-not-proved-by-later-left-join {
+    SELECT o.id, k.code FROM customers c JOIN orders o ON o.customer_id = c.id
+    LEFT JOIN coupons k ON k.id = o.coupon_id WHERE c.id = 1 ORDER BY o.id;
+}
+expect {
+    100|SAVE10
+    101|
+}
+
+@setup partial_index_left_of_outer_join
+test partial-index-not-proved-by-later-left-join-after-null-rejected-left-join {
+    SELECT o.id, k.code FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+    LEFT JOIN coupons k ON k.id = o.coupon_id WHERE c.id = 1 AND o.id > 0 ORDER BY o.id;
+}
+expect {
+    100|SAVE10
+    101|
+}
+
+@setup partial_index_left_of_outer_join
+test partial-index-not-proved-by-later-left-join-with-same-term {
+    CREATE INDEX first_coupon ON orders(customer_id) WHERE coupon_id = 7;
+    SELECT o.id, k.code FROM customers c JOIN orders o ON o.customer_id = c.id
+    LEFT JOIN coupons k ON o.coupon_id = 7 AND k.id = 7 WHERE c.id = 1 ORDER BY o.id;
+}
+expect {
+    100|SAVE10
+    101|
+}
