@@ -231,10 +231,9 @@ func (c *tursoDbConnection) ExecContext(ctx context.Context, query string, args 
 // Caller must hold c.mu and have checked that c is open.
 func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	// Multi-statement support for Exec-family
-	var totalAffected int64
+	var res tursoDbResult
 	offset := 0
 	first := true
-	var lastInsert int64 = 0
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -263,26 +262,19 @@ func (c *tursoDbConnection) execLocked(ctx context.Context, query string, args [
 		}
 		// Execute statement fully
 		affected, err := c.executeFully(ctx, stmt)
+		if err == nil {
+			res.recordStatement(c.conn, affected)
+		}
 		// finalize and deinit regardless of status
 		_ = turso_statement_finalize(stmt)
 		turso_statement_deinit(stmt)
 		if err != nil {
 			return nil, err
 		}
-		// rows affected is capped at MaxInt64
-		if affected > uint64(math.MaxInt64-totalAffected) {
-			totalAffected = math.MaxInt64
-		} else {
-			totalAffected += int64(affected)
-		}
-		lastInsert = turso_connection_last_insert_rowid(c.conn)
 		first = false
 		// continue with the rest of the query string
 	}
-	return &tursoDbResult{
-		lastInsertId: lastInsert,
-		rowsAffected: totalAffected,
-	}, nil
+	return &res, nil
 }
 
 func (c *tursoDbConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -608,6 +600,15 @@ func (r *tursoDbResult) LastInsertId() (int64, error) {
 
 func (r *tursoDbResult) RowsAffected() (int64, error) {
 	return r.rowsAffected, nil
+}
+
+func (r *tursoDbResult) recordStatement(conn TursoConnection, affected uint64) {
+	if affected > uint64(math.MaxInt64-r.rowsAffected) {
+		r.rowsAffected = math.MaxInt64
+	} else {
+		r.rowsAffected += int64(affected)
+	}
+	r.lastInsertId = turso_connection_last_insert_rowid(conn)
 }
 
 // --- driver.Tx ---
