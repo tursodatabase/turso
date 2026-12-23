@@ -61,6 +61,18 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
+    /// Checks a column name in the USING list of a join. A NATURAL JOIN has a USING list too: the
+    /// names that both sides have.
+    /// - `problem`: finds the first problem of the name. Call it only if needed.
+    ///
+    /// Example: `(t CROSS JOIN (SELECT 1 AS a) x) JOIN u USING (a)`, where `t` has a column `a`.
+    /// SQLite joins on `t.a`. PostgreSQL fails with 42702.
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()>;
+
     /// Checks a statement that names `table`.
     /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
     ///   It looks up the schema, so call it only if needed.
@@ -247,4 +259,15 @@ pub enum RowCountColumn {
     OfQuery,
     /// Only an enclosing query.
     OfEnclosingQuery,
+}
+
+/// A problem of a column name in the USING list of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsingColumnProblem {
+    /// The USING list has the name earlier too. Example: `USING (a, a)`.
+    RepeatedInList,
+    /// The tables on the left of the join give two columns with the name.
+    TwiceOnLeft,
+    /// The table on the right of the join gives two columns with the name.
+    TwiceOnRight,
 }

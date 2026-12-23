@@ -1,4 +1,112 @@
+# The column names of JOIN USING and NATURAL JOIN. PostgreSQL refuses a name
+# that is the name of two columns of one side of the join, and a name that the
+# USING list has twice (transformFromClauseItem).
+
 @database :memory:
+
+setup tables {
+    CREATE TABLE ca (x int);
+    CREATE TABLE cb (y int);
+    CREATE TABLE pa (x int, y int);
+    INSERT INTO ca VALUES (1);
+    INSERT INTO cb VALUES (2), (4);
+    INSERT INTO pa VALUES (1, 10), (2, 20);
+}
+
+@setup tables
+test using-name-twice-in-the-right-subquery {
+    SELECT * FROM ca JOIN (SELECT 1 AS x, 2 AS x) s USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test using-name-twice-in-the-left-subquery {
+    SELECT * FROM (SELECT 1 AS x, 2 AS x) s JOIN ca USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-name-in-two-tables-on-the-left {
+    SELECT * FROM ca JOIN pa ON true JOIN ca c2 USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-name-in-two-tables-of-the-right-parenthesized-join {
+    SELECT * FROM ca JOIN (pa JOIN ca c2 ON true) USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test natural-join-name-twice-on-one-side {
+    SELECT * FROM (SELECT 1 AS x, 2 AS x) s NATURAL JOIN ca;
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test natural-join-name-twice-on-the-right-side {
+    SELECT * FROM ca NATURAL JOIN (SELECT 1 AS x, 2 AS x) s;
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test using-name-in-two-tables-before-an-outer-join {
+    SELECT * FROM ca CROSS JOIN pa FULL JOIN ca c2 USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-with-a-repeated-name {
+    SELECT * FROM ca JOIN pa USING (x, x);
+}
+@sqlstate 42701
+expect error {
+    column name "x" appears more than once in USING clause
+}
+
+# The first USING merges the two columns x, so the left side of the second
+# join has the name one time.
+@setup tables
+test using-name-that-an-earlier-using-merged {
+    SELECT * FROM ca JOIN pa USING (x) JOIN ca c3 USING (x);
+    SELECT count(*) FROM pa JOIN pa p2 USING (y) JOIN cb USING (y);
+    SELECT * FROM pa JOIN pa p2 USING (x, y) ORDER BY 1;
+}
+expect {
+    1|10
+    0
+    1|10
+    2|20
+}
+
+@setup tables
+test other-name-twice-on-one-side-is-no-error {
+    SELECT * FROM (SELECT 1 AS x, 2 AS q, 3 AS q) s JOIN ca USING (x);
+}
+expect {
+    1|2|3
+}
 
 # PostgreSQL types the `=` of a USING column before it looks for the common
 # type of the two columns. So two types that have no `=` operator fail with

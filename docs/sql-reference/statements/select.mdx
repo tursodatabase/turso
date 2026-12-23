@@ -228,7 +228,7 @@ Joins on the specified column that must exist in both tables. The shared column 
 SELECT * FROM orders JOIN customers USING (customer_id);
 ```
 
-With SQLite syntax `SELECT *` gives the shared column in its place in the left table. In the PostgreSQL frontend it gives the shared columns first, as in PostgreSQL.
+With SQLite syntax `SELECT *` gives the shared column in its place in the left table. In the PostgreSQL frontend it gives the shared columns first, as in PostgreSQL. `USING (i, i)` fails there, and `USING (i)` fails when one side of the join has two columns named `i`.
 
 ### Multi-Table Joins
 
