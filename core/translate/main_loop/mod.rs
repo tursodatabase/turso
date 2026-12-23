@@ -23,16 +23,17 @@ use super::{
     },
 };
 use crate::{
+    dialect::KeyRequirement,
     emit_explain,
     schema::{Index, IndexColumn, Table},
     translate::{
-        collate::CollationSeq,
+        collate::{dialect_key_collation, search_order, CollationSeq},
         emitter::{prepare_cdc_if_necessary, HashCtx},
         planner::{expr_reads_an_outer_query, table_mask_from_expr, TableMask},
         result_row::emit_select_result,
     },
     turso_assert, turso_assert_eq,
-    types::SeekOp,
+    types::{IndexInfo, SeekOp},
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, HashBuildSignature, ProgramBuilder},

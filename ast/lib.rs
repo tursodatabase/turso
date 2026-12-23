@@ -5,9 +5,9 @@ pub mod keyword;
 pub mod typed;
 
 pub use typed::{
-    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
-    OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
-    ValueType,
+    BooleanTest, CoercionForm, CollationId, CrossTypeOrder, Datum, DialectType, FunctionId,
+    InSubqueryColumnTest, OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId,
+    TypeMod, Typed, Unresolved, ValueType,
 };
 
 use std::{num::NonZeroU32, sync::Arc};
@@ -887,11 +887,23 @@ pub enum SubqueryType {
         /// The typer's comparison for each subquery column. Empty in SQLite, which compares
         /// by `affinity_str`.
         tests: Vec<InSubqueryColumnTest>,
-        /// True when the probe calls the function of each test on every stored value, because
-        /// a search of the ephemeral index cannot run the operator. No other index is searched
-        /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
-        scan: bool,
+        probe: InSubqueryProbe,
     },
+}
+
+/// How `x IN (SELECT y ...)` looks for x in the ephemeral index of the values of y.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InSubqueryProbe {
+    /// Searches with the order of the index.
+    OwnOrder,
+    /// Searches with the comparison function of the two types.
+    /// Example: `float8_col IN (SELECT float4_col ..)`.
+    CrossType(CrossTypeOrder),
+    /// Calls the function of the test on every stored value, because the types have no common
+    /// order. No other index is searched with the stored values then.
+    /// Example: `xid_col IN (SELECT int4_col ..)`.
+    EachValue,
 }
 
 impl Expr {

@@ -131,6 +131,7 @@ use smallvec::SmallVec;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::Plan;
 
+use super::constraints::SeekValue;
 use crate::function::AggFunc;
 use crate::schema::Table;
 use crate::sync::Arc;
@@ -403,7 +404,11 @@ fn search_key_is_unique_in_outer_table(
             .iter()
             .enumerate()
             .filter_map(|(position, constraint)| match &constraint.eq {
-                Some((ast::Operator::Equals, expr, _)) => {
+                Some(SeekValue {
+                    operator: ast::Operator::Equals,
+                    expr,
+                    ..
+                }) => {
                     let collation = index
                         .as_ref()
                         .and_then(|index| index.columns.get(position))
@@ -1817,7 +1822,6 @@ fn find_in_term(where_clause: &[WhereTerm], subquery_id: TableInternalId) -> Opt
         // compares with the typer's operator, stays a subquery. Build the join term from the
         // operator and the function in `tests`, and also rewrite an IN whose subquery reads no
         // outer column. Then `float8_col IN (SELECT float4_col ..)` can use a hash join.
-        // See https://github.com/tursodatabase/turso/issues/14119
         let Expr::SubqueryResult {
             subquery_id: id,
             lhs: Some(left),

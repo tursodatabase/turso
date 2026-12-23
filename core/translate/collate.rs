@@ -4,9 +4,11 @@ use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{DialectOrdering, KeyRequirement};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
+use smallvec::SmallVec;
 
 use crate::{
     function::ExternalCollation,
+    schema::Index,
     sync::{Arc, LazyLock, RwLock, Weak},
     translate::{
         catalog::CatalogContext,
@@ -14,7 +16,7 @@ use crate::{
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
     },
-    types::ValueRef,
+    types::{IndexInfo, ValueRef},
     LimboError, Numeric, Result,
 };
 
@@ -94,11 +96,7 @@ impl CollationSeq {
     pub fn name(&self) -> String {
         match self {
             Self::Text(collation) => collation.name(),
-            Self::Dialect(ordering) => {
-                let function = ordering.order.compare;
-                let function = function.expect("a dialect order has a comparison function");
-                format!("function {}", function.0)
-            }
+            Self::Dialect(ordering) => format!("function {}", ordering.function().0),
         }
     }
 
@@ -802,6 +800,34 @@ pub(crate) fn key_order_collation(
     DialectOrdering::new(typer, ty, order)?
         .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
         .ok_or_else(no_native_comparison_error)
+}
+
+/// The order of a search of `index`, or None when each value has the type of its column.
+/// - `cross_types`: for each value of the search key, how it compares with a column of another
+///   type.
+pub(super) fn search_order<'a>(
+    index: &Index,
+    cross_types: impl IntoIterator<Item = Option<&'a ast::CrossTypeOrder>>,
+    resolver: &Resolver,
+) -> Result<Option<Arc<IndexInfo>>> {
+    let cross_types: SmallVec<[_; 4]> = cross_types.into_iter().collect();
+    if cross_types.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let connection = resolver
+        .connection
+        .expect("a statement that searches an index has a connection");
+    let orders = cross_types
+        .into_iter()
+        .map(|cross_type| {
+            cross_type
+                .map(|order| {
+                    DialectOrdering::for_search(resolver.catalog.typer(), order, connection)
+                })
+                .transpose()
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(Arc::new(IndexInfo::for_search(index, orders)?)))
 }
 
 /// Returns BINARY when all `keys` have one dialect type that sorts by its stored value,

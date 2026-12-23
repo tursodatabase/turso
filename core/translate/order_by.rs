@@ -427,6 +427,7 @@ impl EmitOrderBy {
                 start_reg,
                 num_regs: order_by_len,
                 target_pc: skip_label,
+                search_order: None,
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: *sort_cursor,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::types::ValueRef;
 use crate::vdbe::Register;
-use crate::{ast, Connection, IOResult, Result, Value};
+use crate::{ast, turso_assert, Connection, IOResult, Result, Value};
 
 /// What is known about a call when the statement is prepared.
 /// Example: for `lower(name)`, the function `lower`, a text argument, a text result and the
@@ -191,13 +191,11 @@ pub struct DialectCall {
 
 /// A sort order for keys that core cannot compare itself, such as numeric.
 /// Core places the NULL keys, and the dialect's comparison function orders the rest.
-// FIXME(pg-opfamily): it compares two keys of one type only, so a timestamp index cannot be
-// searched with a date. A search needs a second function, for the key type and the type of the
-// searched value (`timestamp_cmp_date`). See https://github.com/tursodatabase/turso/issues/14119
+///
+/// [Self::for_search] makes the order of a search with a value of another type. There the first
+/// argument is always the index key and the second one is the value.
 #[derive(Debug)]
 pub struct DialectOrdering {
-    pub ty: ast::ValueType,
-    pub(crate) order: super::KeyOrder,
     site: CallSite,
     func: Arc<dyn DialectCompareFunc>,
     /// The answer of [DialectCompareFunc::infallible].
@@ -221,15 +219,44 @@ impl DialectOrdering {
             result: ty,
             input_collation: order.collation,
         };
-        let code = typer.compare_func(function)?;
-        let total = code.infallible(&site);
-        Ok(Some(Self {
-            ty,
-            order,
-            site,
-            func: code,
-            total,
-        }))
+        Ok(Some(Self::of_site(site, typer.compare_func(function)?)))
+    }
+
+    /// The order of a search of an index with a value of another type.
+    pub(crate) fn for_search(
+        typer: &dyn super::DialectTyper,
+        order: &ast::CrossTypeOrder,
+        connection: &Arc<Connection>,
+    ) -> Result<Self> {
+        let site = CallSite {
+            function: Some(order.function),
+            arguments: vec![order.key, order.value],
+            result: order.key,
+            input_collation: order.collation,
+        };
+        let func = typer.search_func(order.function, connection)?;
+        let ordering = Self::of_site(site, func);
+        turso_assert!(
+            ordering.total,
+            "a search in the MVCC index cannot report an error"
+        );
+        Ok(ordering)
+    }
+
+    fn of_site(site: CallSite, func: Arc<dyn DialectCompareFunc>) -> Self {
+        let total = func.infallible(&site);
+        Self { site, func, total }
+    }
+
+    pub(crate) fn function(&self) -> ast::FunctionId {
+        self.site
+            .function
+            .expect("an order has a comparison function")
+    }
+
+    /// Whether this is an order of [Self::for_search].
+    pub(crate) fn is_cross_type(&self) -> bool {
+        self.site.arguments[0].ty.id != self.site.arguments[1].ty.id
     }
 
     /// See [DialectCompareFunc::infallible].
@@ -247,14 +274,15 @@ impl DialectOrdering {
         }
     }
 
-    /// What makes two orders the same: the key type, the comparison function and the collation.
-    fn identity(&self) -> (u32, i32, u32, Option<u32>, u32) {
+    /// What makes two orders the same: the types, the comparison function and the collation.
+    fn identity(&self) -> ([(u32, i32, u32); 2], u32, u32) {
+        let [lhs, rhs] = self.site.arguments[..] else {
+            unreachable!("a comparison function has two arguments");
+        };
         (
-            self.ty.ty.id.0,
-            self.ty.ty.modifier.0,
-            self.ty.collation.0,
-            self.order.compare.map(|function| function.0),
-            self.order.collation.0,
+            [lhs, rhs].map(|ty| (ty.ty.id.0, ty.ty.modifier.0, ty.collation.0)),
+            self.function().0,
+            self.site.input_collation.0,
         )
     }
 }

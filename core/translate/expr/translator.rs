@@ -372,7 +372,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             affinity_str,
             tests,
-            scan,
+            probe,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
@@ -442,7 +442,28 @@ fn translate_subquery_result_expr(
                 label_skip_row
             };
 
-            if *scan {
+            let label_found = if *not_in {
+                label_skip_row
+            } else {
+                label_include_row
+            };
+            if let ast::InSubqueryProbe::CrossType(order) = probe {
+                let index = program.resolve_index_for_cursor_id(*cursor_id);
+                let search_order = search_order(&index, [Some(order)], resolver)?;
+                program.emit_insn(Insn::SeekGE {
+                    is_index: true,
+                    cursor_id: *cursor_id,
+                    start_reg: lhs_column_regs_start,
+                    num_regs: 1,
+                    target_pc: label_null_rewind,
+                    eq_only: true,
+                    null_matching_mask: Default::default(),
+                    search_order,
+                });
+                program.emit_insn(Insn::Goto {
+                    target_pc: label_found,
+                });
+            } else if *probe == ast::InSubqueryProbe::EachValue {
                 let [test] = tests.as_slice() else {
                     unreachable!("the typer refuses a row on the left side of IN (subquery)");
                 };
@@ -453,11 +474,7 @@ fn translate_subquery_result_expr(
                     (lhs_columns[0], lhs_column_regs_start),
                     (*cursor_id, test),
                     typed::InScanTargets {
-                        found: if *not_in {
-                            label_skip_row
-                        } else {
-                            label_include_row
-                        },
+                        found: label_found,
                         null: label_null_result,
                         not_found: label_on_no_null,
                     },

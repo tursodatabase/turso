@@ -170,7 +170,8 @@ fn current_pos_is_only_row_of_seek_key(
     })
 }
 
-/// Whether at most one row can match the equality seek key `seek_key`.
+/// Whether at most one row can match the equality seek key `seek_key`. False when it does not
+/// know, as for a [SeekKey::Search].
 fn seek_key_names_one_row(seek_key: &SeekKey<'_>, mv_cursor_type: &MvccCursorType) -> Result<bool> {
     Ok(match (seek_key, mv_cursor_type) {
         (SeekKey::TableRowId(_), MvccCursorType::Table) => true,
@@ -261,13 +262,14 @@ enum EntryKey<'k> {
 }
 
 impl EntryKey<'_> {
-    /// Compares the key with `other` as `RowKey::cmp` compares the `RowKey` of the entry.
-    fn cmp(self, other: &RowKey) -> Ordering {
-        match (self, other) {
-            (EntryKey::Row(key), other) => key.cmp(other),
-            (EntryKey::Index(key), RowKey::Record(other)) => key.cmp(other.as_ref()),
+    /// The order of `other` relative to the key, as `RowKey::cmp` orders `other` and the `RowKey`
+    /// of the entry. `other` comes first because it can be the key of a search.
+    fn order_of(self, other: &RowKey) -> Ordering {
+        match (other, self) {
+            (other, EntryKey::Row(key)) => other.cmp(key),
+            (RowKey::Record(other), EntryKey::Index(key)) => other.as_ref().cmp(key),
             // RowKey orders Int before Record.
-            (EntryKey::Index(_), RowKey::Int(_)) => Ordering::Greater,
+            (RowKey::Int(_), EntryKey::Index(_)) => Ordering::Less,
         }
     }
 }
@@ -1321,7 +1323,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // the B-tree key with the entry in both directions. `Ord` makes that the reverse of
         // the comparison of the entry with the B-tree key, which a forward turn does.
         let comes_first = |key: EntryKey<'_>| {
-            if eq_bound.is_some_and(|bound| !key.cmp(&bound.key).is_eq()) {
+            if eq_bound.is_some_and(|bound| !key.order_of(&bound.key).is_eq()) {
                 return false;
             }
             let Some(btree_key) = btree_key else {
@@ -1329,7 +1331,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             let btree_order = match (key, &btree_probe) {
                 (EntryKey::Index(key), Some(probe)) => probe.cmp(key),
-                _ => key.cmp(btree_key).reverse(),
+                _ => key.order_of(btree_key),
             };
             btree_order == btree_after
         };
@@ -1523,7 +1525,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         match eq_bound {
             // For an index, the bound can be a prefix of the key. The comparison of
             // SortableIndexKey compares only the columns that both keys have.
-            Some(bound) if !key.cmp(&bound.key).is_eq() => None,
+            Some(bound) if !bound.key.cmp(key).is_eq() => None,
             _ => Some(key),
         }
     }
@@ -1794,9 +1796,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             RowKey::Int(rowid) => self
                 .btree_cursor_mut()
                 .seek(SeekKey::TableRowId(*rowid), op),
-            RowKey::Record(record) => self
-                .btree_cursor_mut()
-                .seek(SeekKey::IndexKey(record.key.clone()), op),
+            RowKey::Record(record) => {
+                let values = record.key.clone();
+                self.btree_cursor_mut().seek(
+                    if record.metadata.is_cross_type() {
+                        SeekKey::Search {
+                            values,
+                            order: &record.metadata,
+                        }
+                    } else {
+                        SeekKey::IndexKey(values)
+                    },
+                    op,
+                )
+            }
         });
         cursor_work(&self.work).btree_seek();
         match result {
@@ -1896,6 +1909,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 RowKey::Record(Arc::new(SortableIndexKey::new_from_payload_in(
                     index_key,
                     index_info,
+                    self.db.allocator(),
+                )?))
+            }
+            SeekKey::Search { values, order } => {
+                RowKey::Record(Arc::new(SortableIndexKey::new_from_payload_in(
+                    values,
+                    Arc::clone(order),
                     self.db.allocator(),
                 )?))
             }

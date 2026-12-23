@@ -4,7 +4,9 @@ use crate::translate::optimizer::constraints::ConstraintOperator;
 use crate::turso_assert;
 use tracing::{instrument, Level};
 
-use super::collate::{comparison_collation, first_collation, in_list_collation, CollationSeq};
+use super::collate::{
+    comparison_collation, first_collation, in_list_collation, search_order, CollationSeq,
+};
 use super::emitter::Resolver;
 use super::expr_context::{ExprContext, ExprProperties};
 use super::optimizer::Optimizable;

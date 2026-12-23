@@ -147,6 +147,8 @@ pub(crate) enum AccessMethodParams {
     InSeek {
         index: Option<Arc<Index>>,
         affinity: Affinity,
+        /// See [crate::translate::optimizer::constraints::Constraint::cross_type].
+        cross_type: Option<ast::CrossTypeOrder>,
         where_term_idx: usize,
     },
 }
@@ -193,6 +195,8 @@ impl ChosenBtreeCandidate {
 pub(super) struct ChosenInSeekCandidate {
     pub(super) index: Option<Arc<Index>>,
     pub(super) affinity: Affinity,
+    /// See [crate::translate::optimizer::constraints::Constraint::cross_type].
+    pub(super) cross_type: Option<ast::CrossTypeOrder>,
     pub(super) constraint_idx: usize,
     pub(super) cost: Cost,
     pub(super) estimated_rows_per_outer_row: f64,
@@ -792,6 +796,7 @@ impl AccessMethodSearch<'_, '_> {
                 best_in_seek = Some(ChosenInSeekCandidate {
                     index: candidate.index.clone(),
                     affinity,
+                    cross_type: constraint.cross_type.as_deref().copied(),
                     constraint_idx: constraint.where_clause_pos.0,
                     cost: in_cost,
                     estimated_rows_per_outer_row: (constraint.selectivity * base).max(1.0),
@@ -818,6 +823,7 @@ impl AccessMethodSearch<'_, '_> {
                 params: AccessMethodParams::InSeek {
                     index: chosen.index,
                     affinity: chosen.affinity,
+                    cross_type: chosen.cross_type,
                     where_term_idx: chosen.constraint_idx,
                 },
             })

@@ -4419,7 +4419,7 @@ impl<'a> Iterator for SeekDefKeyIterator<'a, SeekKeyComponent<&'a ast::Expr>> {
     fn next(&mut self) -> Option<Self::Item> {
         let result = if self.pos < self.seek_def.prefix.len() {
             Some(SeekKeyComponent::Expr(
-                &self.seek_def.prefix[self.pos].eq.as_ref().unwrap().1,
+                &self.seek_def.prefix[self.pos].eq.as_ref().unwrap().expr,
             ))
         } else if self.pos == self.seek_def.prefix.len() {
             match &self.seek_key.last_component {
@@ -4440,7 +4440,7 @@ impl<'a> Iterator for SeekDefKeyIterator<'a, Affinity> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let result = if self.pos < self.seek_def.prefix.len() {
-            Some(self.seek_def.prefix[self.pos].eq.as_ref().unwrap().2)
+            Some(self.seek_def.prefix[self.pos].eq.as_ref().unwrap().affinity)
         } else if self.pos == self.seek_def.prefix.len() {
             match &self.seek_key.last_component {
                 SeekKeyComponent::Expr(..) => Some(self.seek_key.affinity),
@@ -4493,6 +4493,24 @@ impl SeekDef {
         }
     }
 
+    /// The [SeekValue::cross_type] of each value in the given seek key.
+    pub(super) fn iter_cross_type<'a>(
+        &'a self,
+        key: &'a SeekKey,
+    ) -> impl Iterator<Item = Option<&'a ast::CrossTypeOrder>> {
+        let prefix = self.prefix.iter().map(|component| {
+            let eq = component.eq.as_ref();
+            eq.expect("a prefix component is an equality")
+                .cross_type
+                .as_ref()
+        });
+        prefix.chain(match key.last_component {
+            SeekKeyComponent::Expr(_) => Some(key.cross_type.as_ref()),
+            SeekKeyComponent::Null => Some(None),
+            SeekKeyComponent::None => None,
+        })
+    }
+
     /// Whether the key component at `pos` is an IN column: the search reads
     /// the IN values in a loop and seeks once for each value.
     pub(super) fn is_in_key_component(&self, pos: usize) -> bool {
@@ -4523,10 +4541,9 @@ impl SeekDef {
     /// behaves exactly like `x = 5`.
     pub(super) fn is_null_matching_key_component(&self, pos: usize) -> bool {
         self.prefix.get(pos).is_some_and(|component| {
-            component
-                .eq
-                .as_ref()
-                .is_some_and(|(op, expr, _)| *op == ast::Operator::Is && !is_non_null_literal(expr))
+            component.eq.as_ref().is_some_and(|eq| {
+                eq.operator == ast::Operator::Is && !is_non_null_literal(&eq.expr)
+            })
         })
     }
 }
@@ -4595,6 +4612,9 @@ pub struct SeekKey {
 
     /// Affinity of the comparison
     pub(super) affinity: Affinity,
+
+    /// The [SeekValue::cross_type] of `last_component`.
+    pub(super) cross_type: Option<ast::CrossTypeOrder>,
 }
 
 /// Represents the type of table scan performed during query execution.
@@ -4658,10 +4678,25 @@ pub(crate) enum InSeekSource {
     LiteralList {
         values: Vec<ast::Expr>,
         affinity: Affinity,
+        cross_type: Option<ast::CrossTypeOrder>,
     },
     /// Subquery already materialized by emit_non_from_clause_subquery;
     /// open_loop reuses the existing ephemeral cursor.
-    Subquery { cursor_id: CursorID },
+    Subquery {
+        cursor_id: CursorID,
+        cross_type: Option<ast::CrossTypeOrder>,
+    },
+}
+
+impl InSeekSource {
+    /// How the seek compares the column with a value, when the values have another type.
+    pub(super) fn cross_type(&self) -> Option<&ast::CrossTypeOrder> {
+        match self {
+            Self::LiteralList { cross_type, .. } | Self::Subquery { cross_type, .. } => {
+                cross_type.as_ref()
+            }
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]

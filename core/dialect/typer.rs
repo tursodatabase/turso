@@ -13,7 +13,7 @@ use super::funcs::{
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
 pub use crate::translate::optimizer::constraints::BinaryExprSide;
-use crate::{ast, Result};
+use crate::{ast, Connection, Result};
 
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
@@ -131,6 +131,17 @@ pub trait DialectTyper {
     /// Example: PostgreSQL's `numeric_cmp` for a numeric column.
     fn compare_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectCompareFunc>>;
 
+    /// Returns the comparison function of a [ast::CrossTypeOrder], which only a search calls.
+    /// Unlike [Self::compare_func], the function can read the session of `connection`, because no
+    /// index is stored in its order. Example: PostgreSQL's `timestamp_cmp_timestamptz` reads the
+    /// `TimeZone` setting. It reads the value at each call, because a prepared statement can run
+    /// after a SET.
+    fn search_func(
+        &self,
+        function: ast::FunctionId,
+        connection: &Arc<Connection>,
+    ) -> Result<Arc<dyn DialectCompareFunc>>;
+
     /// Returns an aggregate function.
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
@@ -174,6 +185,9 @@ pub struct KeySearch {
     pub strategy: Strategy,
     /// The sort order of the index keys.
     pub order: KeyOrder,
+    /// Set when the operator's other operand has another type and core cannot compare the two
+    /// stored values. Example: `timestamp_col = date`. None for `int4_col = int8`.
+    pub cross_type: Option<ast::CrossTypeOrder>,
 }
 
 /// The result of [DialectTyper::hash_keys]: the expression to hash on each side.

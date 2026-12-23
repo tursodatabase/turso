@@ -18,7 +18,7 @@ use crate::{
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
-    types::KeyInfo,
+    types::{IndexInfo, KeyInfo},
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
@@ -1339,6 +1339,9 @@ pub enum Insn {
         /// Key columns that use `IS` instead of `=`. NULL may match in these
         /// columns, so the seek must not stop when their key value is NULL.
         null_matching_mask: NullMatchingMask,
+        /// The order of the search, when a value has another type than its column. Else None,
+        /// and the search uses the order of the index.
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// If cursor_id refers to an SQL table (B-Tree that uses integer keys), use the value in start_reg as the key.
@@ -1350,6 +1353,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// cursor_id is a cursor pointing to a B-Tree index that uses integer keys, this op writes the value obtained from MakeRecord into the index.
@@ -1379,6 +1384,8 @@ pub enum Insn {
         /// Key columns that use `IS` instead of `=`. NULL may match in these
         /// columns, so the seek must not stop when their key value is NULL.
         null_matching_mask: NullMatchingMask,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     // If cursor_id refers to an SQL table (B-Tree that uses integer keys), use the value in start_reg as the key.
@@ -1390,6 +1397,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     // The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
@@ -1399,6 +1408,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
@@ -1408,6 +1419,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
@@ -1417,6 +1430,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
@@ -1426,6 +1441,8 @@ pub enum Insn {
         start_reg: usize,
         num_regs: usize,
         target_pc: BranchOffset,
+        /// As in [Insn::SeekGE].
+        search_order: Option<Arc<IndexInfo>>,
     },
 
     /// Decrement the given register and jump to the given PC if the result is zero.

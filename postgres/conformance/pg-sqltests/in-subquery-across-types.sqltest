@@ -1,9 +1,9 @@
 @database :memory:
 
 # `x IN (SELECT y ..)` compares with the `=` operator of the types of x and y,
-# such as float84eq, date_eq_timestamp and timestamp_eq_timestamptz. No index
-# search can run these operators, so the probe calls the operator on each value
-# of the subquery. A NULL result of a call, and no true result, gives NULL.
+# such as float84eq, date_eq_timestamp and timestamp_eq_timestamptz. The probe
+# searches the values of the subquery with the comparison function of the two
+# types, such as btfloat84cmp. A NULL value, and no equal value, gives NULL.
 
 setup floats {
     CREATE TABLE f (id int, d float8);
@@ -123,7 +123,7 @@ expect {
     2|
 }
 
-# xid has `=` but no order, so no index search can run xideq either.
+# xid has `=` but no order, so the probe calls the operator on each value.
 test xid-in-a-subquery-of-xid {
     SELECT '5'::xid IN (SELECT '5'::xid), '5'::xid IN (SELECT '6'::xid UNION ALL SELECT NULL), '5'::xid NOT IN (SELECT '6'::xid);
 }

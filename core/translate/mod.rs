@@ -467,6 +467,7 @@ fn new_resolver<'a>(
     {
         resolver.require_usage_for(connection.current_role());
     }
+    resolver.connection = Some(connection);
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]

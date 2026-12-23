@@ -333,6 +333,7 @@ where
         target_pc: done,
         eq_only: true,
         null_matching_mask: Default::default(),
+        search_order: None,
     });
 
     let loop_top = program.allocate_label();
@@ -342,6 +343,7 @@ where
         start_reg: probe_start,
         num_regs,
         target_pc: done,
+        search_order: None,
     });
 
     let next_row = program.allocate_label();

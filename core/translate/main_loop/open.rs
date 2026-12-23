@@ -660,21 +660,24 @@ pub(super) fn emit_table_read_start(
                     // the key, and when the loop reads the values in the
                     // order of the scan. The values must be a literal list,
                     // because the values of a subquery are not encoded and
-                    // sorted as the index sorts them.
+                    // sorted as the index sorts them. The values must have
+                    // the type of the column, because the loop compares them
+                    // with the value in that row by the order of the index.
                     let in_values_skip = match (seek_def.in_key_component(), in_values.as_ref()) {
-                        (Some((key_pos, InSeekSource::LiteralList { .. })), Some(meta))
-                            if index.as_ref().is_some_and(|index| {
-                                index.columns[key_pos].order == SortOrder::Asc
-                            }) && seek_def.iter_dir == IterationDirection::Forwards
-                                && key_pos + 1 == seek_def.prefix.len()
-                                && matches!(
-                                    seek_def.start.last_component,
-                                    SeekKeyComponent::None
-                                )
-                                && matches!(
-                                    seek_def.end.last_component,
-                                    SeekKeyComponent::None
-                                ) =>
+                        (
+                            Some((
+                                key_pos,
+                                InSeekSource::LiteralList {
+                                    cross_type: None, ..
+                                },
+                            )),
+                            Some(meta),
+                        ) if index.as_ref().is_some_and(|index| {
+                            index.columns[key_pos].order == SortOrder::Asc
+                        }) && seek_def.iter_dir == IterationDirection::Forwards
+                            && key_pos + 1 == seek_def.prefix.len()
+                            && matches!(seek_def.start.last_component, SeekKeyComponent::None)
+                            && matches!(seek_def.end.last_component, SeekKeyComponent::None) =>
                         {
                             Some(InValuesSkip {
                                 cursor_id: meta.ephemeral_cursor_id,

@@ -334,12 +334,14 @@ pub(super) fn emit_first_member(
         target_pc: none_label,
         eq_only: false,
         null_matching_mask: Default::default(),
+        search_order: None,
     });
     program.emit_insn(Insn::IdxGT {
         cursor_id: table.index_cursor_id,
         start_reg: prefix_start,
         num_regs: prefix_width,
         target_pc: none_label,
+        search_order: None,
     });
     for column in 0..count {
         program.emit_insn(Insn::Column {

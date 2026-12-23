@@ -1,0 +1,261 @@
+@database :memory:
+
+# A search of an index with a value of another type than the column, such as
+# `timestamp_col = date`. PostgreSQL compares the two with a function of the
+# pair, such as timestamp_cmp_date. The tests check the rows. index_use.rs
+# checks that these statements search the index.
+
+setup times {
+    CREATE TABLE t (id int PRIMARY KEY, d date, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES
+        (1, '-infinity', '-infinity', '-infinity'),
+        (2, '2000-01-04', '2000-01-04 23:59:59.999999', '2000-01-04 23:59:59.999999+00'),
+        (3, '2000-01-05', '2000-01-05', '2000-01-05 00:00+00'),
+        (4, '2000-01-06', '2000-01-05 00:00:00.000001', '2000-01-05 00:00:00.000001+00'),
+        (5, '5874897-12-31', '294276-12-31 23:00', '294276-12-31 23:00+00'),
+        (6, 'infinity', 'infinity', 'infinity'),
+        (7, NULL, NULL, NULL);
+    CREATE INDEX t_d ON t (d);
+    CREATE INDEX t_ts ON t (ts DESC);
+    CREATE INDEX t_tz ON t (tz);
+    SET TimeZone = 'UTC';
+}
+
+setup floats {
+    CREATE TABLE f (id int PRIMARY KEY, r float4, d float8);
+    INSERT INTO f VALUES
+        (1, '-infinity', '-infinity'),
+        (2, 1.1, 1.1),
+        (3, 1.5, 1.5),
+        (4, '1e38', '1e300'),
+        (5, 'infinity', 'infinity'),
+        (6, 'NaN', 'NaN'),
+        (7, NULL, NULL),
+        (8, '-0', '0');
+    CREATE INDEX f_r ON f (r DESC);
+    CREATE INDEX f_d ON f (d);
+}
+
+@setup times
+test timestamp-column-with-a-date {
+    SELECT id FROM t WHERE ts = '2000-01-05'::date ORDER BY id;
+    SELECT id FROM t WHERE ts < '2000-01-05'::date ORDER BY id;
+    SELECT id FROM t WHERE '2000-01-05'::date <= ts ORDER BY id;
+    SELECT id FROM t WHERE ts > '2000-01-05'::date AND ts < 'infinity'::date ORDER BY id;
+    SELECT id FROM t WHERE ts = '-infinity'::date OR ts = 'infinity'::date ORDER BY id;
+    SELECT id FROM t WHERE ts = NULL::date;
+}
+expect {
+    3
+    1
+    2
+    3
+    4
+    5
+    6
+    4
+    5
+    1
+    6
+}
+
+# 5874897-12-31 is after the last timestamp, and before infinity. A cast of the
+# date to a timestamp fails, so the search cannot cast.
+@setup times
+test timestamp-column-with-a-date-that-is-no-timestamp {
+    SELECT id FROM t WHERE ts < '5874897-12-31'::date ORDER BY id;
+    SELECT id FROM t WHERE ts > '5874897-12-31'::date ORDER BY id;
+    SELECT id FROM t WHERE ts = '5874897-12-31'::date ORDER BY id;
+    SELECT id FROM t WHERE tz > '5874897-12-31'::date ORDER BY id;
+    SELECT id FROM t WHERE d > '294276-12-31 23:00'::timestamp ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+    6
+    6
+    5
+    6
+}
+
+@setup times
+test date-column-with-a-timestamp {
+    SELECT id FROM t WHERE d = '2000-01-05'::timestamp ORDER BY id;
+    SELECT id FROM t WHERE d = '2000-01-05 00:00:00.000001'::timestamp ORDER BY id;
+    SELECT id FROM t WHERE d >= '2000-01-04 12:00'::timestamp AND d < '2000-01-06'::date ORDER BY id;
+    SELECT id FROM t WHERE d BETWEEN '2000-01-04'::timestamp AND '2000-01-05 01:00+00'::timestamptz ORDER BY id;
+}
+expect {
+    3
+    3
+    2
+    3
+}
+
+@setup times
+test search-with-a-timestamptz {
+    SELECT id FROM t WHERE ts = '2000-01-05 02:00+02'::timestamptz ORDER BY id;
+    SELECT id FROM t WHERE d = '2000-01-05 00:00+00'::timestamptz ORDER BY id;
+    SELECT id FROM t WHERE tz = '2000-01-05'::date ORDER BY id;
+    SELECT id FROM t WHERE tz >= '2000-01-05'::date ORDER BY id;
+    SELECT id FROM t WHERE tz < '2000-01-05'::timestamp ORDER BY id;
+}
+expect {
+    3
+    3
+    3
+    3
+    4
+    5
+    6
+    1
+    2
+}
+
+@setup times
+test timestamp-column-after-now {
+    SELECT id FROM t WHERE ts > now() ORDER BY id;
+    SELECT id FROM t WHERE ts <= now() ORDER BY ts DESC;
+}
+expect {
+    5
+    6
+    4
+    3
+    2
+    1
+}
+
+# 1.1::float4 is another number than 1.1::float8.
+@setup floats
+test float8-column-with-a-float4 {
+    SELECT id FROM f WHERE d = 1.5::float4 ORDER BY id;
+    SELECT id FROM f WHERE d = 1.1::float4 ORDER BY id;
+    SELECT id FROM f WHERE d < 1.1::float4 ORDER BY id;
+    SELECT id FROM f WHERE d >= 'NaN'::float4 ORDER BY id;
+    SELECT id FROM f WHERE d > '1e38'::float4 AND d < 'infinity'::float4 ORDER BY id;
+    SELECT id FROM f WHERE d = '-0'::float4 ORDER BY id;
+}
+expect {
+    3
+    1
+    2
+    8
+    6
+    4
+    8
+}
+
+# 1e300 is out of the range of float4, and before infinity.
+@setup floats
+test float4-column-with-a-float8 {
+    SELECT id FROM f WHERE r = 1.5::float8 ORDER BY id;
+    SELECT id FROM f WHERE r = 1.1::float8 ORDER BY id;
+    SELECT id FROM f WHERE r > 1.1::float8 AND r <= 1.5::float8 ORDER BY id;
+    SELECT id FROM f WHERE r > '1e300'::float8 ORDER BY id;
+    SELECT id FROM f WHERE r < '1e300'::float8 ORDER BY id;
+}
+expect {
+    3
+    2
+    3
+    5
+    6
+    1
+    2
+    3
+    4
+    8
+}
+
+@setup times
+test join-of-a-date-with-a-timestamp {
+    SELECT a.id, b.id FROM t a JOIN t b ON a.d = b.ts ORDER BY 1, 2;
+    SELECT a.id, b.id FROM t a LEFT JOIN t b ON b.tz = a.d AND b.id > 2 ORDER BY 1, 2;
+}
+expect {
+    1|1
+    3|3
+    6|6
+    1|
+    2|
+    3|3
+    4|
+    5|
+    6|6
+    7|
+}
+
+# The columns before the range have a value of the type of the column, or of
+# another type.
+test index-of-several-columns {
+    CREATE TABLE m (id int PRIMARY KEY, d date, f float8, ts timestamp);
+    INSERT INTO m SELECT n, '2000-01-01'::date + n % 3, n % 2 + 0.5, '2000-01-01'::timestamp + n * interval '6 hours' FROM generate_series(1, 24) n;
+    CREATE INDEX m_dfts ON m (d, f DESC, ts);
+    SELECT id FROM m WHERE d = '2000-01-02'::timestamp AND f = 1.5::float4 AND ts > '2000-01-03'::date ORDER BY id;
+    SELECT id FROM m WHERE d = '2000-01-02'::date AND f = 1.5::float4 AND ts <= '2000-01-03'::date ORDER BY id;
+    SELECT id FROM m WHERE d = '2000-01-02'::timestamp AND f > 0.5::float4 ORDER BY ts DESC LIMIT 2;
+    SELECT id FROM m WHERE d = '2000-01-02'::timestamp AND f IN (0.5, 7) AND ts >= '2000-01-05'::date ORDER BY id;
+}
+expect {
+    13
+    19
+    1
+    7
+    19
+    13
+    16
+    22
+}
+
+# An IN list on a later column of the index. The list can have the same value
+# twice, values in any order, NULL, and values that no date is equal to.
+test in-list-of-another-type-on-a-later-column {
+    CREATE TABLE m (id int PRIMARY KEY, a int, d date, f float4);
+    INSERT INTO m SELECT n, n % 2, '2000-01-01'::date + n / 4, n % 3 + 0.5 FROM generate_series(1, 40) n;
+    INSERT INTO m VALUES (41, 1, NULL, NULL), (42, 1, 'infinity', 'NaN'), (43, NULL, '2000-01-05', 0.5);
+    CREATE INDEX m_ad ON m (a, d);
+    CREATE INDEX m_afd ON m (a, f DESC, d);
+    SELECT id FROM m WHERE a = 1 AND d IN ('2000-01-06'::timestamp, '2000-01-05'::timestamp, NULL, '2000-01-06'::timestamp, '2000-01-05 12:00'::timestamp) ORDER BY id;
+    SELECT id, d FROM m WHERE a = 1 AND d IN ('infinity'::timestamptz, '2000-01-06'::timestamptz, '2000-01-03'::timestamptz) ORDER BY d, id;
+    SELECT id FROM m WHERE a = 1 AND d IN ('2000-01-06'::timestamp, '2000-01-03'::timestamp) ORDER BY d DESC, id LIMIT 3;
+    SELECT count(*) FROM m WHERE a = 1 AND d IN (NULL::timestamp, '1999-01-01'::timestamp);
+    SELECT id FROM m WHERE a = 1 AND f IN ('NaN'::float8, 2.5::float8, 7::float8, 2.5::float8) AND d > '2000-01-07'::timestamp ORDER BY id;
+}
+expect {
+    17
+    19
+    21
+    23
+    9|2000-01-03
+    11|2000-01-03
+    21|2000-01-06
+    23|2000-01-06
+    42|infinity
+    21
+    23
+    9
+    0
+    29
+    35
+    42
+}
+
+@setup times
+test update-and-delete-with-a-value-of-another-type {
+    UPDATE t SET ts = ts + interval '1 day' WHERE ts >= '2000-01-05'::date AND ts < '2000-01-06'::date;
+    SELECT id, ts FROM t WHERE ts BETWEEN '2000-01-05'::date AND '2000-01-08'::date ORDER BY id;
+    DELETE FROM t WHERE tz = '2000-01-05'::date;
+    SELECT id FROM t WHERE tz < 'infinity'::date ORDER BY id;
+}
+expect {
+    3|2000-01-06 00:00:00
+    4|2000-01-06 00:00:00.000001
+    1
+    2
+    4
+    5
+}

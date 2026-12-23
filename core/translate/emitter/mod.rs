@@ -193,6 +193,8 @@ pub struct Resolver<'a> {
     origin: StatementOrigin,
     /// The statement's typer. Forks share it, because they compile parts of the same statement.
     pub(super) typing: crate::translate::typing::TyperHandle,
+    /// The connection that runs the statement. None for the expressions of a stored schema.
+    pub(super) connection: Option<&'a Arc<Connection>>,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -445,6 +447,7 @@ impl<'a> Resolver<'a> {
             row_security_role,
             origin,
             typing,
+            connection: None,
         }
     }
 
@@ -536,6 +539,7 @@ impl<'a> Resolver<'a> {
             row_security_role: self.row_security_role,
             origin: self.origin,
             typing: self.typing.clone(),
+            connection: self.connection,
         }
     }
 
@@ -559,6 +563,7 @@ impl<'a> Resolver<'a> {
             row_security_role: self.row_security_role,
             origin: self.origin,
             typing: self.typing.clone(),
+            connection: self.connection,
         }
     }
 

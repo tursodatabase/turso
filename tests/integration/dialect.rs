@@ -3097,7 +3097,11 @@ mod typing {
             if key_type != probe_type && (key_type, probe_type) != (BIG, INT) {
                 return Ok(None);
             }
-            Ok(Some(KeySearch { strategy, order }))
+            Ok(Some(KeySearch {
+                strategy,
+                order,
+                cross_type: None,
+            }))
         }
 
         // The test dialect has no hash functions.
@@ -3210,6 +3214,14 @@ mod typing {
                 })),
                 other => unreachable!("{other:?} is no comparison function"),
             }
+        }
+
+        fn search_func(
+            &self,
+            function: FunctionId,
+            _connection: &Arc<Connection>,
+        ) -> Result<Arc<dyn DialectCompareFunc>> {
+            unreachable!("{function:?}: key_search names no cross-type order")
         }
 
         fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
@@ -3959,7 +3971,7 @@ mod typing {
                             cursor_id,
                             affinity_str,
                             tests: _tests,
-                            scan,
+                            probe,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -3999,7 +4011,7 @@ mod typing {
                                 input_collation,
                                 value,
                             }],
-                            scan,
+                            probe,
                         },
                     };
                 }
