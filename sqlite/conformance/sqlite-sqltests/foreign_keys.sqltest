@@ -8092,3 +8092,18 @@ test fk-delete-parent-with-child-index-on-expression-named-like-key {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# ci has c first, so the probe must be (2, 1), not (1, 2).
+@cross-check-integrity
+test fk-delete-parent-with-child-in-index-in-other-order {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(c, b);
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO c VALUES (1, 2);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

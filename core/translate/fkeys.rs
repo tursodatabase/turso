@@ -239,23 +239,24 @@ pub(super) fn open_read_table(
     tcur
 }
 
-/// Copy the first `len` registers of the key starting at `src_start` to a
-/// fresh block and apply the affinities of the comparison that `search`
-/// selects for those key columns. As in SQLite, a comparison without
+/// Copy the registers at `src_start` + `key_positions` to a fresh block and
+/// apply the affinities of the comparison that `search` selects for those key
+/// columns. As in SQLite, a comparison without
 /// affinity does not convert the key. Returns the destination start
 /// register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
-    len: usize,
+    key_positions: &[usize],
     fk_ref: &ResolvedFkRef,
     search: ChildRowsSearch,
 ) -> usize {
+    let len = key_positions.len();
     let dst = program.alloc_registers(len);
-    for i in 0..len {
+    for (i, pos) in key_positions.iter().enumerate() {
         program.emit_insn(Insn::Copy {
-            src_reg: src_start + i,
+            src_reg: src_start + pos,
             dst_reg: dst + i,
             extra_amount: 0,
         });
@@ -264,11 +265,9 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: fk_ref
-                .columns
+            affinities: key_positions
                 .iter()
-                .take(len)
-                .map(|column| search.affinity(column).aff_mask())
+                .map(|&pos| search.affinity(&fk_ref.columns[pos]).aff_mask())
                 .collect(),
         });
     }
@@ -319,8 +318,9 @@ where
 }
 
 /// Iterate the entries of the child index open on `icur` whose key is equal
-/// to the parent key in the registers starting at `parent_key_start`. The
-/// seek uses the first `seek_columns` key columns (see [child_index_for_fk]).
+/// to the parent key in the registers starting at `parent_key_start`. Index
+/// column `i` holds key column `key_positions[i]`, and the seek uses the first
+/// `seek_columns` of them (see [child_index_for_fk]).
 /// Each later key column is compared in the loop, as a table scan compares
 /// it, as SQLite does when an index column cannot take part in the seek.
 ///
@@ -333,6 +333,7 @@ fn index_scan_match_any<F>(
     fk_ref: &ResolvedFkRef,
     search: ChildRowsSearch,
     parent_key_start: usize,
+    key_positions: &[usize],
     seek_columns: NonZeroUsize,
     self_exclude_rowid: Option<usize>,
     mut on_match: F,
@@ -341,7 +342,13 @@ where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
     let seek_columns = seek_columns.get();
-    let probe_start = copy_with_affinity(program, parent_key_start, seek_columns, fk_ref, search);
+    let probe_start = copy_with_affinity(
+        program,
+        parent_key_start,
+        &key_positions[..seek_columns],
+        fk_ref,
+        search,
+    );
     let done = program.allocate_label();
     program.emit_insn(Insn::SeekGE {
         is_index: true,
@@ -363,7 +370,8 @@ where
     });
 
     let next_row = program.allocate_label();
-    for (i, column) in fk_ref.columns.iter().enumerate().skip(seek_columns) {
+    for (i, &pos) in key_positions.iter().enumerate().skip(seek_columns) {
+        let column = &fk_ref.columns[pos];
         let value = program.alloc_register();
         turso_macros::funnel_bypass!(
             id = "table-column-read",
@@ -378,7 +386,7 @@ where
         let cont = program.allocate_label();
         program.emit_insn(Insn::Eq {
             lhs: value,
-            rhs: parent_key_start + i,
+            rhs: parent_key_start + pos,
             target_pc: cont,
             flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
             collation: column.parent.collation.clone(),
@@ -1234,12 +1242,15 @@ fn emit_fk_parent_key_probe(
 /// [child_index_for_fk]).
 struct ChildIndex {
     index: Arc<Index>,
+    /// For each leading column of the index, the position of its column in
+    /// the child key.
+    key_positions: Vec<usize>,
     /// The number of leading key columns that the seek uses. The search
     /// compares each later key column in its loop.
     seek_columns: NonZeroUsize,
 }
 
-/// An index that starts with the child key columns that can find the child rows of
+/// An index that starts with the child key columns, in any order, that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (the collation of the parent column),
 /// otherwise a seek would miss or wrongly find child rows. For the same
@@ -1267,40 +1278,44 @@ fn child_index_for_fk(
         return None;
     }
     let child_tbl = &fk_ref.child_table;
-    let seek_columns = NonZeroUsize::new(
-        fk_ref
-            .columns
-            .iter()
-            .take_while(|column| {
-                child_tbl.columns()[column.child_pos]
-                    .affinity()
-                    .index_affinity_ok(search.affinity(column))
-            })
-            .count(),
-    )?;
-
-    resolver
-        .with_schema(database_id, |s| {
-            s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
-                .find(|ix| {
-                    ix.where_clause.is_none()
-                        && ix.index_method.is_none()
-                        && ix.columns.len() >= fk_ref.columns.len()
-                        && ix
-                            .columns
-                            .iter()
-                            .zip(fk_ref.columns.iter())
-                            .all(|(ic, column)| {
-                                ic.pos_in_table == column.child_pos
-                                    && ic.collation == column.parent.collation
-                            })
+    let ncols = fk_ref.columns.len();
+    resolver.with_schema(database_id, |s| {
+        s.get_indices(fk_ref.child_namespace, child_tbl.name.as_str())
+            .filter(|ix| ix.where_clause.is_none() && ix.index_method.is_none())
+            .find_map(|ix| {
+                let key_positions = ix
+                    .columns
+                    .iter()
+                    .take(ncols)
+                    .map(|ic| {
+                        fk_ref.columns.iter().position(|column| {
+                            ic.pos_in_table == column.child_pos
+                                && ic.collation == column.parent.collation
+                        })
+                    })
+                    .collect::<Option<Vec<usize>>>()?;
+                // An index such as (b, b) matches b twice and never compares c.
+                if !(0..ncols).all(|pos| key_positions.contains(&pos)) {
+                    return None;
+                }
+                let seek_columns = NonZeroUsize::new(
+                    key_positions
+                        .iter()
+                        .take_while(|&&pos| {
+                            let column = &fk_ref.columns[pos];
+                            child_tbl.columns()[column.child_pos]
+                                .affinity()
+                                .index_affinity_ok(search.affinity(column))
+                        })
+                        .count(),
+                )?;
+                Some(ChildIndex {
+                    index: ix.clone(),
+                    key_positions,
+                    seek_columns,
                 })
-                .cloned()
-        })
-        .map(|index| ChildIndex {
-            index,
-            seek_columns,
-        })
+            })
+    })
 }
 
 /// Build a parent key vector (in FK parent-column order) into `dest_start`.
@@ -2720,6 +2735,7 @@ where
 
     if let Some(ChildIndex {
         index,
+        key_positions,
         seek_columns,
     }) = child_index_for_fk(resolver, database_id, fk_ref, search)
     {
@@ -2730,6 +2746,7 @@ where
             fk_ref,
             search,
             parent_key_start,
+            &key_positions,
             seek_columns,
             skip_child_rowid,
             on_match,
