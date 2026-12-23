@@ -44,9 +44,9 @@ use crate::{
             order::OrderTarget,
         },
         plan::{
-            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery, NameSource,
-            NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
-            SubqueryOrigin, SubqueryState, WriteSetPlan,
+            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery, JoinOrder,
+            NameSource, NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan,
+            SeekKeyComponent, SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
         trigger_exec::{has_triggers_including_temp, UpdatedColumns},
     },
@@ -2120,7 +2120,8 @@ pub(super) fn write_set_plan(
     }
 }
 
-fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
+/// The join order of the tables in the order of the FROM clause.
+fn default_join_order(table_references: &TableReferences) -> JoinOrder {
     table_references
         .joined_tables()
         .iter()
@@ -2883,7 +2884,7 @@ fn optimize_table_access(
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     initial_input_cardinality: f64,
-) -> Result<Option<Vec<JoinOrderMember>>> {
+) -> Result<Option<JoinOrder>> {
     let Some(plan) = find_table_access_plan(
         schema,
         resolver,
@@ -3591,7 +3592,7 @@ fn apply_table_access_plan(
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     group_by: &mut Option<Box<GroupBy>>,
     plan: TableAccessPlan,
-) -> Result<Vec<JoinOrderMember>> {
+) -> Result<JoinOrder> {
     let TableAccessPlan {
         access_methods: mut access_methods_arena,
         constraints: constraints_per_table,
@@ -3726,7 +3727,7 @@ fn apply_table_access_plan(
 
     // A collect of a filter does not know the number of tables, so its list
     // starts with room for 4 entries, also for one table.
-    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_plan.data.len());
+    let mut best_join_order = JoinOrder::with_capacity(best_plan.data.len());
     best_join_order.extend(
         best_plan
             .table_numbers()
@@ -5051,6 +5052,7 @@ fn build_seek_def_from_constraints(
 /// since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
 /// So when you see e.g. a SeekOp::GT for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
 ///
+#[turso_macros::spec(requires: key.iter().rev().skip(1).all(|k| k.eq.is_some()))]
 fn build_seek_def(
     iter_dir: IterationDirection,
     mut key: Vec<SeekRangeConstraint>,

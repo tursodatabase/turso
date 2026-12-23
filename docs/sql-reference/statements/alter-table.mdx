@@ -148,6 +148,8 @@ The following constraints are supported on added columns:
 - `COLLATE`
 - `GENERATED ALWAYS AS (expression)` (virtual generated columns)
 
+In the PostgreSQL frontend, a `NOT NULL` column that `ADD COLUMN` adds gets a row with `contype` `n` in `pg_constraint`, as in PostgreSQL 18. The constraint has the name `<table>_<column>_not_null`, or the name that `CONSTRAINT name NOT NULL` gives it. A name that another constraint of the table has fails with SQLSTATE `42710`.
+
 ### Examples
 
 #### Add a simple column

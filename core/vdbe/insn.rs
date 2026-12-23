@@ -569,7 +569,10 @@ pub struct ConstraintInfo {
     /// names of the columns of the row are not kept: only the translation
     /// reads them, see `emit_constraint_values_output`.
     pub(crate) row_values: bool,
-    pub(crate) foreign_key: Option<crate::ForeignKeyViolation>,
+    /// The side of the foreign key, for a foreign key constraint. It is
+    /// boxed, because few constraints are foreign keys, and inline it makes
+    /// each constraint 48 bytes larger.
+    pub(crate) foreign_key: Option<Box<crate::ForeignKeyViolation>>,
 }
 
 impl ConstraintInfo {
@@ -661,7 +664,9 @@ impl ConstraintInfo {
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
-            foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
+            foreign_key: Some(Box::new(crate::ForeignKeyViolation::MissingParent {
+                parent_table,
+            })),
         }
     }
 }

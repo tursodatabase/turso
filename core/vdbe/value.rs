@@ -2343,6 +2343,7 @@ fn replace_all(
 /// byte, which costs less than the setup of the general search. A UTF-8
 /// needle can only match at the start of a character, so the offset is the
 /// same.
+#[turso_macros::spec(ensures: |out| *out == haystack.find(needle))]
 fn find_text(haystack: &str, needle: &str) -> Option<usize> {
     let needle_bytes = needle.as_bytes();
     match needle_bytes {
@@ -2498,6 +2499,12 @@ fn glob_ascii(pattern: &[u8], text: &[u8]) -> bool {
 /// without case, as LIKE compares them. Both case variants of the needle's
 /// first byte are searched at once; the bytes of a multi-byte UTF-8
 /// character are all at least 0x80, so a match cannot start inside one.
+#[turso_macros::spec(
+    requires: !needle.is_empty(),
+    ensures: |out| *out == haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle)),
+)]
 fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr2(

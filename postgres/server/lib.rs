@@ -21,7 +21,10 @@ use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
 use turso_pg_parser::ParseResult;
 
-use pgwire::api::auth::StartupHandler;
+use pgwire::api::auth::{
+    finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata,
+    DefaultServerParameterProvider, StartupHandler,
+};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
     send_execution_response, send_query_response, send_ready_for_query, ExtendedQueryHandler,
@@ -34,8 +37,7 @@ use pgwire::api::results::{
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
-    ClientInfo, ClientPortalStore, NoopHandler, PgWireConnectionState, PgWireServerHandlers, Type,
-    DEFAULT_NAME,
+    ClientInfo, ClientPortalStore, PgWireConnectionState, PgWireServerHandlers, Type, DEFAULT_NAME,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
@@ -231,8 +233,15 @@ impl StartupHandler for UtcOnlyStartupHandler {
                 }
                 return Err(PgWireError::UserError(Box::new(info)));
             }
+            // The steps of pgwire's `NoopHandler`, with the version of
+            // tursopg in place of the version that pgwire gives.
+            protocol_negotiation(client, startup).await?;
+            save_startup_parameters_to_metadata(client, startup);
+            let mut parameters = DefaultServerParameterProvider::default();
+            turso_pg::SERVER_VERSION.clone_into(&mut parameters.server_version);
+            finish_authentication(client, &parameters).await?;
         }
-        NoopHandler.on_startup(client, message).await
+        Ok(())
     }
 }
 

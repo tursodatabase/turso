@@ -59,9 +59,11 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
-    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
-    PgType, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
+    PgDefaultAcl, PgDepend, PgDescription, PgEnum, PgEventTrigger, PgForeignDataWrapper, PgIndex,
+    PgInitPrivs, PgLargeobjectMetadata, PgNamespace, PgParameterAcl, PgPolicy, PgPublication,
+    PgPublicationNamespace, PgPublicationRel, PgSequence, PgStatisticExt, PgSubscription,
+    PgTrigger, PgType, PgUserMapping, RowObject, RowSink,
 };
 
 use crate::casts::CastType;
@@ -87,8 +89,17 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 26]> = LazyLock::new(|| {
     [
+        // The statements that create, rename and drop a relation, those
+        // that change its owner, its privileges or its row-level security,
+        // and those that change the columns or the constraints of a table
+        // write it, and the load of the schema state reads it.
+        Catalog {
+            hides_builtin_row: Some(crate::classes::hides_builtin_row),
+            hides_stored_row: Some(crate::classes::hides_stored_row),
+            ..Catalog::of::<PgClass>()
+        },
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
         Catalog::of::<PgNamespace>(),
@@ -122,6 +133,137 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         // it, and the load of the schema state reads the owner of each
         // sequence.
         Catalog::of::<PgDepend>(),
+        // No statement writes it yet. GRANT ... ON PARAMETER, which tursopg
+        // does not have, writes it in PostgreSQL.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog (is_catalog_table_name). A write to a table of the
+        // user's with this name, such as public.pg_parameter_acl, is thus
+        // refused, and the name without a schema is the catalog also when
+        // the search path has public before pg_catalog. A lookup of the name
+        // in pg_class, through the schemas of the search path, would
+        // replace it.
+        // FIXME(pg-catalog): paracl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. A row of pg_type for
+        // aclitem would replace it.
+        Catalog::of::<PgParameterAcl>(),
+        // No statement writes it yet.
+        Catalog::of::<PgPublication>(),
+        // No statement writes it yet: CREATE PUBLICATION is not supported.
+        // FIXME(pg-catalog): regnamespace and regrole have no registered
+        // type, so a value of one is numeric, and a comparison of it with
+        // an oid column, such as `pnnspid = 'public'::regnamespace`, finds
+        // no operator. Registered types for them, which take the operators
+        // of oid through their rows of pg_cast as regclass does, replace
+        // this.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 6237` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        // FIXME(pg-catalog): `pnpubid || 'x'` finds no operator, because
+        // `||` has no row for an operand that is not text. The row of
+        // pg_operator for anynonarray || text, which casts the operand to
+        // text with its output function, replaces this.
+        Catalog::of::<PgPublicationNamespace>(),
+        // No statement writes it yet: CREATE PUBLICATION is not supported.
+        Catalog::of::<PgPublicationRel>(),
+        // No statement writes it yet: CREATE SERVER is not supported.
+        // FIXME(pg-catalog): regrole, regnamespace and regproc have no
+        // registered type, so a value of one is numeric, and a comparison
+        // of it with an oid column, such as
+        // `srvowner = 'postgres'::regrole`, finds no operator. Registered
+        // types for them, which take the operators of oid through their
+        // rows of pg_cast as regclass does, replace this.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 1417` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        // FIXME(pg-catalog): srvacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. A UNION of srvacl with
+        // an ACL column that a hand-written catalog declares text[], such
+        // as pg_language.lanacl, thus finds no common type. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<turso_pg_catalog::PgForeignServer>(),
+        // No statement writes it yet.
+        // FIXME(pg-catalog): subskiplsn has the type text, because tursopg
+        // has no pg_lsn type. PostgreSQL has pg_lsn. A row of pg_type for
+        // pg_lsn would replace it.
+        Catalog::of::<PgSubscription>(),
+        // No statement writes it yet. ALTER DEFAULT PRIVILEGES is not
+        // supported, so the catalog has no rows.
+        // FIXME(pg-catalog): regnamespace and regrole have no
+        // registered type, so a value of one is numeric, and a comparison
+        // of it with an oid column, such as
+        // `defaclnamespace = 'public'::regnamespace`, finds no operator. Registered
+        // types for them, which take the operators of oid through their
+        // rows of pg_cast as regclass does, replace this.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 826` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        // FIXME(pg-catalog): defaclacl has the type text, because tursopg
+        // has no aclitem type. PostgreSQL has aclitem[]. A row of pg_type
+        // for aclitem would replace it.
+        Catalog::of::<PgDefaultAcl>(),
+        // No statement writes it yet: CREATE EVENT TRIGGER is not supported.
+        // FIXME(pg-catalog): A comparison of an oid column of this catalog
+        // (oid, evtowner, evtfoid) with a value of regrole, regproc or
+        // another reg* type that is not regclass or regtype fails with
+        // "operator does not exist: oid = numeric", because tursopg gives
+        // such a value the type numeric. PostgreSQL casts the value to oid
+        // with the implicit cast of pg_cast and compares with oideq. An
+        // expression tree that carries the reg* type and a lookup in pg_cast
+        // would replace it.
+        Catalog::of::<PgEventTrigger>(),
+        // No statement writes it yet: CREATE STATISTICS is refused.
+        // FIXME(pg-search-path): The name alone decides that a relation is
+        // this catalog (is_catalog_table_name). A write to a table of the
+        // user's with this name, such as public.pg_statistic_ext, is thus
+        // refused. A check of the schema that the statement names, or a
+        // lookup of the name in pg_class through the schemas of the search
+        // path, would replace it.
+        // FIXME(pg-catalog): stxexprs has the type text, because tursopg has
+        // no pg_node_tree type. A row of pg_type for pg_node_tree would
+        // replace it.
+        Catalog::of::<PgStatisticExt>(),
+        // No statement writes it yet: CREATE TRIGGER does not write a row.
+        // FIXME(pg-catalog): tgqual has the type text, because tursopg has
+        // no pg_node_tree type. PostgreSQL has pg_node_tree. A row of
+        // pg_type for pg_node_tree would replace it.
+        // FIXME(pg-catalog): The hidden column tableoid of the overlay has
+        // the type oid but the operator rows do not check it, so core
+        // compares it and refuses an integer: `tableoid = 2620` fails. The
+        // implicit casts of pg_cast from int4 and int8 to oid, applied to
+        // each operand of a comparison, replace this.
+        Catalog::of::<PgTrigger>(),
+        // No statement writes it yet: CREATE USER MAPPING is not supported.
+        // FIXME(pg-search-path): the name alone makes a relation this
+        // catalog. PostgreSQL finds a relation through the schema that the
+        // statement names, or else through search_path. A write of a user
+        // table public.pg_user_mapping is thus refused as a write of the
+        // catalog, and the name without a schema is the catalog also when
+        // search_path has public before pg_catalog. A lookup of the name
+        // in pg_class by the schemas of search_path would replace the
+        // list of names of is_catalog_table_name.
+        Catalog::of::<PgUserMapping>(),
+        // No statement writes it yet. pg_dump reads it to find the
+        // functions of a transform.
+        Catalog::of::<turso_pg_catalog::PgTransform>(),
+        // No statement writes it yet.
+        // FIXME(pg-catalog): fdwacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. A UNION of fdwacl with
+        // an ACL column that a hand-written catalog declares text[], such
+        // as pg_language.lanacl, thus finds no common type. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<PgForeignDataWrapper>(),
+        // No statement writes it yet: the frontend has no large objects.
+        // FIXME(pg-catalog): lomacl has the type text, because tursopg has
+        // no aclitem type. PostgreSQL has aclitem[]. The array operators
+        // @>, <@ and && thus refuse lomacl, and its attndims is 0. A row of
+        // pg_type for aclitem would replace it.
+        Catalog::of::<PgLargeobjectMetadata>(),
     ]
 });
 
@@ -211,6 +353,14 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
+    /// Whether a statement does not see a built-in row, for a catalog with
+    /// built-in rows of objects that tursopg does not have. The function
+    /// gets the schema of the connection and the values of the row.
+    hides_builtin_row: Option<fn(&Schema, &[Value]) -> bool>,
+    /// Whether a statement does not see a stored row, for a catalog with
+    /// stored rows that a statement must not see. The function gets the
+    /// schema of the connection and the values of the row.
+    hides_stored_row: Option<fn(&Schema, &[Value]) -> bool>,
 }
 
 impl Catalog {
@@ -275,6 +425,8 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
+            hides_builtin_row: None,
+            hides_stored_row: None,
         };
         // A tombstone names a built-in row by its key, so a catalog without
         // a key has none.
@@ -962,7 +1114,7 @@ impl CatalogCursor {
     /// it returned I/O continues the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
-        if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
+        while let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             if self.builtin_rows.is_empty() {
                 self.row.clear();
                 self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
@@ -974,7 +1126,13 @@ impl CatalogCursor {
                 self.builtin_rows[index] = Some(row);
             }
             self.current = Current::Builtin(index);
-            return Ok(IOResult::Done(true));
+            let hidden = self
+                .catalog
+                .hides_builtin_row
+                .is_some_and(|hides| hides(&self.conn.current_schema(), self.values()));
+            if !hidden {
+                return Ok(IOResult::Done(true));
+            }
         }
         let Some(position) = self.active else {
             self.current = Current::Done;
@@ -984,30 +1142,39 @@ impl CatalogCursor {
         let statement = self.statements[position]
             .as_mut()
             .expect("the statement of the filter is prepared");
-        match statement.step()? {
-            StepResult::Row => {
-                let row = statement.row().expect("a step that returns a row has one");
-                let mut values: Vec<Value> = row.get_values().cloned().collect();
-                let rowid = values
-                    .pop()
-                    .and_then(|rowid| rowid.as_int())
-                    .ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "a row of {} has no integer rowid",
-                            self.catalog.name()
-                        ))
-                    })?;
-                self.row = values;
-                self.current = Current::Stored(rowid);
-                Ok(IOResult::Done(true))
+        loop {
+            match statement.step()? {
+                StepResult::Row => {
+                    let row = statement.row().expect("a step that returns a row has one");
+                    let mut values: Vec<Value> = row.get_values().cloned().collect();
+                    let rowid = values
+                        .pop()
+                        .and_then(|rowid| rowid.as_int())
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "a row of {} has no integer rowid",
+                                self.catalog.name()
+                            ))
+                        })?;
+                    let hidden = self
+                        .catalog
+                        .hides_stored_row
+                        .is_some_and(|hides| hides(&self.conn.current_schema(), &values));
+                    if hidden {
+                        continue;
+                    }
+                    self.row = values;
+                    self.current = Current::Stored(rowid);
+                    return Ok(IOResult::Done(true));
+                }
+                StepResult::Done => {
+                    self.active = None;
+                    self.current = Current::Done;
+                    self.row.clear();
+                    return Ok(IOResult::Done(false));
+                }
+                waiting => return Ok(IOResult::IO(completions_of(statement, waiting)?)),
             }
-            StepResult::Done => {
-                self.active = None;
-                self.current = Current::Done;
-                self.row.clear();
-                Ok(IOResult::Done(false))
-            }
-            waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
         }
     }
 }

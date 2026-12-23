@@ -1589,7 +1589,7 @@ pub(super) fn op_vopen(
         ),
         _ => {
             let cursor = virtual_table.open(connection.clone())?;
-            state.cursors[*cursor_id].replace(Cursor::Virtual(cursor));
+            state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
     state.pc += 1;
@@ -4189,7 +4189,7 @@ pub(crate) fn halt(
             // errors (e.g. WriteWriteConflict) to the writer's own step
             // instead of whichever sibling happens to finish last.
             if let Some(cdc_info) = state.pending_cdc_info.take() {
-                connection.set_capture_data_changes_info(cdc_info);
+                connection.set_capture_data_changes_info(*cdc_info);
             }
             if program.change_cnt_on {
                 connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -4210,7 +4210,7 @@ pub(crate) fn halt(
         index_method_register_transaction_all(state, connection)?;
         // Apply deferred CDC state after successful statement completion
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         if program.change_cnt_on {
             connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -4267,7 +4267,7 @@ fn build_constraint_violation_error(
                 .collect();
             violation.row_values = info.row_values;
         }
-        violation.foreign_key.clone_from(&info.foreign_key);
+        violation.foreign_key = info.foreign_key.as_deref().cloned();
         violation.existing_row = program.checks_existing_rows;
     }
     LimboError::ConstraintViolation(Box::new(violation))
@@ -4295,15 +4295,20 @@ pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
 /// across resumptions and avoids attachment-order ambiguity.
 #[inline]
 pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IOResultOr<()> {
-    if state.index_methods_finalized || !has_index_method_work(state) {
+    if state
+        .index_methods
+        .as_deref()
+        .is_some_and(|index_methods| index_methods.finalized)
+        || !has_index_method_work(state)
+    {
         return Ok(IOResult::Done(()));
     }
     return stage_statement_all_cold(state);
 
     #[inline(never)]
     fn stage_statement_all_cold(state: &mut ProgramState) -> IOResultOr<()> {
-        while state.index_method_finalize_cursor < state.cursors.len() {
-            let cursor_id = state.index_method_finalize_cursor;
+        while state.index_methods_mut().finalize_cursor < state.cursors.len() {
+            let cursor_id = state.index_methods_mut().finalize_cursor;
             if matches!(
                 state.cursors[cursor_id].as_ref(),
                 Some(Cursor::IndexMethod(_))
@@ -4325,18 +4330,19 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                     IOResult::Done(()) => {}
                     IOResult::IO(io) => return Ok(IOResult::IO(io)),
                 }
-                state.index_method_finalize_cursor += 1;
+                state.index_methods_mut().finalize_cursor += 1;
                 crate::mvcc::yield_points::inject_io_yield!(
                     context,
                     crate::index_method::IndexMethodYieldPoint::AfterPrepareStatement
                 );
                 continue;
             }
-            state.index_method_finalize_cursor += 1;
+            state.index_methods_mut().finalize_cursor += 1;
         }
 
-        let subprogram_keys = state
-            .index_method_finalize_subprogram_keys
+        let index_methods = state.index_methods.get_or_insert_with(Box::default);
+        let subprogram_keys = index_methods
+            .finalize_subprogram_keys
             .get_or_insert_with(|| {
                 let mut keys = state
                     .subprogram_stmt_cache
@@ -4346,20 +4352,20 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                 keys.sort_unstable();
                 keys
             });
-        while state.index_method_finalize_subprogram < subprogram_keys.len() {
-            let key = subprogram_keys[state.index_method_finalize_subprogram];
+        while index_methods.finalize_subprogram < subprogram_keys.len() {
+            let key = subprogram_keys[index_methods.finalize_subprogram];
             let statement = state
                 .subprogram_stmt_cache
                 .as_deref_mut()
                 .and_then(|cache| cache.get_mut(&key))
                 .expect("finalization key must reference a cached subprogram");
             match statement.prepare_index_methods()? {
-                IOResult::Done(()) => state.index_method_finalize_subprogram += 1,
+                IOResult::Done(()) => index_methods.finalize_subprogram += 1,
                 IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
 
-        state.index_methods_finalized = true;
+        index_methods.finalized = true;
         Ok(IOResult::Done(()))
     }
 }
@@ -4373,8 +4379,9 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
             continue;
         };
         let Some(context) = state
-            .index_method_contexts
-            .get(cursor_id)
+            .index_methods
+            .as_deref()
+            .and_then(|index_methods| index_methods.contexts.get(cursor_id))
             .and_then(Option::as_ref)
         else {
             // Every opcode that installs an index-method cursor builds its
@@ -4387,8 +4394,10 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
         };
         cursor.abort_statement(context);
     }
-    for (cursor, context) in &mut state.closed_index_method_cursors {
-        cursor.abort_statement(context);
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in &mut index_methods.closed_cursors {
+            cursor.abort_statement(context);
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4397,10 +4406,9 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
     {
         statement.abort_index_methods();
     }
-    state.index_method_finalize_cursor = 0;
-    state.index_method_finalize_subprogram_keys = None;
-    state.index_method_finalize_subprogram = 0;
-    state.index_methods_finalized = false;
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        index_methods.restart_finalization();
+    }
 }
 
 /// Publish safe in-memory state after a durable autocommit outcome.
@@ -4414,7 +4422,10 @@ pub(crate) fn index_method_on_transaction_committed_all(
             .iter()
             .filter(|cursor| matches!(cursor, Some(Cursor::IndexMethod(_))))
             .count(),
-        closed_cursors = state.closed_index_method_cursors.len(),
+        closed_cursors = state
+            .index_methods
+            .as_deref()
+            .map_or(0, |index_methods| index_methods.closed_cursors.len()),
         subprograms = state
             .subprogram_stmt_cache
             .as_ref()
@@ -4430,8 +4441,9 @@ pub(crate) fn index_method_on_transaction_committed_all(
             continue;
         };
         let Some(context) = state
-            .index_method_contexts
-            .get(cursor_id)
+            .index_methods
+            .as_deref()
+            .and_then(|index_methods| index_methods.contexts.get(cursor_id))
             .and_then(Option::as_ref)
         else {
             // Every opcode that installs an index-method cursor builds its
@@ -4444,8 +4456,10 @@ pub(crate) fn index_method_on_transaction_committed_all(
         };
         cursor.on_transaction_committed(context);
     }
-    for (cursor, context) in &mut state.closed_index_method_cursors {
-        cursor.on_transaction_committed(context);
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in &mut index_methods.closed_cursors {
+            cursor.on_transaction_committed(context);
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4495,11 +4509,13 @@ fn register_index_method_transactions(
         );
         registered += 1;
     }
-    for (cursor, context) in state.closed_index_method_cursors.drain(..) {
-        connection.register_index_method_transaction_cursor(
-            crate::index_method::TransactionIndexMethodCursor { cursor, context },
-        );
-        registered += 1;
+    if let Some(index_methods) = state.index_methods.as_deref_mut() {
+        for (cursor, context) in index_methods.closed_cursors.drain(..) {
+            connection.register_index_method_transaction_cursor(
+                crate::index_method::TransactionIndexMethodCursor { cursor, context },
+            );
+            registered += 1;
+        }
     }
     for statement in state
         .subprogram_stmt_cache
@@ -4520,7 +4536,10 @@ fn register_index_method_transactions(
 /// every statement has none, and every halt calls the hooks.
 #[inline]
 fn has_index_method_work(state: &ProgramState) -> bool {
-    !state.closed_index_method_cursors.is_empty()
+    state
+        .index_methods
+        .as_deref()
+        .is_some_and(|index_methods| !index_methods.closed_cursors.is_empty())
         || state
             .subprogram_stmt_cache
             .as_ref()
@@ -7940,6 +7959,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   payload `Vec` (one push per row); the leading slots hold a running count and, for the
 ///   ordered-set aggregates, the collation / percentile fraction to use at finalize time.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::AggAccumulate)]
+#[turso_macros::spec(maintains: agg_payload_has_init_shape(func, payload))]
 fn update_agg_payload_with_limit(
     func: &AggFunc,
     arg: &Value,                // first argument
@@ -8362,6 +8382,24 @@ fn update_agg_payload_with_limit(
         }
     }
     Ok(())
+}
+
+/// Returns true if the slots that `update_agg_payload` reads as counters hold
+/// integers, as `init_agg_payload` writes them.
+#[cfg(anodized_panic)]
+fn agg_payload_has_init_shape(func: &AggFunc, payload: &[Value]) -> bool {
+    let integers = |range: std::ops::Range<usize>| {
+        payload.len() >= range.end
+            && payload[range]
+                .iter()
+                .all(|v| matches!(v, Value::Numeric(Numeric::Integer(_))))
+    };
+    match func {
+        AggFunc::Count | AggFunc::Count0 => integers(0..1),
+        AggFunc::Avg => integers(2..5),
+        AggFunc::Sum | AggFunc::Total => integers(2..7),
+        _ => true,
+    }
 }
 
 /// Max limit of aggregate Vecs we keep around to reuse their allocations. This is a very naive
@@ -15172,6 +15210,11 @@ const SEQ_COMMIT_STATUS_CONFLICT_RETRY: i64 = 1;
 /// Format: 9 bytes — 8-byte little-endian u64 tx_id followed by 1-byte
 /// mode tag (0=Read, 1=Write/exclusive, 2=Concurrent). Empty Blob means
 /// "no prior mv_tx for this db" (must be restored to `None`).
+#[turso_macros::spec(ensures: |out| decode_saved_outer_mv_tx(out)
+    == outer.map(|(tx_id, mode)| (tx_id, match mode {
+        crate::translate::emitter::TransactionMode::None => crate::translate::emitter::TransactionMode::Read,
+        mode => mode,
+    })))]
 fn encode_saved_outer_mv_tx(
     outer: Option<(TxID, crate::translate::emitter::TransactionMode)>,
 ) -> crate::ValueBlob {
@@ -15542,7 +15585,10 @@ pub(super) fn op_close(
         let context = state
             .take_index_method_context(*cursor_id)
             .expect("index-method context checked above");
-        state.closed_index_method_cursors.push((cursor, context));
+        state
+            .index_methods_mut()
+            .closed_cursors
+            .push((cursor, context));
     }
     let cursors = &mut state.cursors;
     cursors
@@ -15926,7 +15972,7 @@ pub(super) fn op_init_cdc_version(
     if state.active_op_state.init_cdc_version().is_none() {
         // "off" — disable CDC (table and version entry are preserved).
         if CaptureDataChangesInfo::parse(cdc_mode, None)?.is_none() {
-            state.pending_cdc_info = Some(None);
+            state.pending_cdc_info = Some(Box::new(None));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -15941,7 +15987,7 @@ pub(super) fn op_init_cdc_version(
             })
         {
             let opts = CaptureDataChangesInfo::parse(cdc_mode, info.version)?;
-            state.pending_cdc_info = Some(opts);
+            state.pending_cdc_info = Some(Box::new(opts));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -16074,7 +16120,7 @@ fn drive_init_cdc_version(
                     // Defer enabling CDC until the program completes
                     // successfully (Halt). Ensures rollback leaves the
                     // connection's CDC state unchanged.
-                    state.pending_cdc_info = Some(opts);
+                    state.pending_cdc_info = Some(Box::new(opts));
                     state.active_op_state.clear();
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -16106,10 +16152,10 @@ pub(super) fn op_populate_materialized_views(
     // population program opens its own cursor.
     loop {
         if state.populate_matviews_state.is_none() {
-            state.populate_matviews_state = Some(crate::vdbe::PopulateMatViewsState {
+            state.populate_matviews_state = Some(Box::new(crate::vdbe::PopulateMatViewsState {
                 view_idx: 0,
                 stmt: None,
-            });
+            }));
         }
         let view_idx = state
             .populate_matviews_state

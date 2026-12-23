@@ -20,9 +20,9 @@ use crate::{
         plan::NameSource,
         plan::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
-            IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
-            Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            IndexMethodQuery, JoinOrder, JoinOrderMember, NonFromClauseSubquery, Operation,
+            QueryDestination, Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate,
+            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, TableReferences,
         },
         planner::table_mask_from_expr,
         select::emit_simple_count,
@@ -832,7 +832,7 @@ fn materialization_prefix(
     plan: &SelectPlan,
     build_table_idx: usize,
     probe_table_idx: usize,
-) -> Result<(Vec<JoinOrderMember>, TableMask)> {
+) -> Result<(JoinOrder, TableMask)> {
     let mut join_order = plan.join_order.clone();
     if join_order
         .iter()
@@ -855,7 +855,7 @@ fn materialization_prefix(
 
     // Only include tables prior to the probe table. The materialization subplan
     // should filter the build table using prior join constraints, not scan the probe.
-    let mut prefix_join_order = join_order[..probe_pos].to_vec();
+    let mut prefix_join_order = JoinOrder::from_slice(&join_order[..probe_pos]);
     if prefix_join_order
         .iter()
         .all(|member| member.original_idx != build_table_idx)

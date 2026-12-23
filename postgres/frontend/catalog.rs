@@ -35,12 +35,14 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
-    PgNamespace, PgPolicy, PgSequence, PgType,
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDefaultAcl, PgDepend, PgDescription, PgEnum,
+    PgEventTrigger, PgForeignDataWrapper, PgIndex, PgInitPrivs, PgLargeobjectMetadata, PgNamespace,
+    PgParameterAcl, PgPolicy, PgPublication, PgPublicationNamespace, PgPublicationRel, PgSequence,
+    PgStatisticExt, PgSubscription, PgTrigger, PgType, PgUserMapping,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -608,6 +610,10 @@ impl Dialect for PostgresDialect {
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         false
+    }
+
+    fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
+        turso_core::dialect::CompoundOrderByTerms::FirstArmName
     }
 
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
@@ -1208,6 +1214,41 @@ impl DialectChecks for PostgresDialect {
         )
     }
 
+    fn check_row_count_column(
+        &self,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<turso_core::dialect::RowCountColumn>,
+    ) -> Result<()> {
+        // PostgreSQL checks OFFSET before LIMIT (transformSelectStmt), and `clauses` has
+        // the LIMIT first. Only a clause that PostgreSQL accepts can give 0A000, so that
+        // error waits until every clause is checked.
+        let mut enclosing_column_in = None;
+        for i in (0..clauses.len()).rev() {
+            match column(i)? {
+                turso_core::dialect::RowCountColumn::OfQuery => {
+                    return Err(sqlstate_error(
+                        ERRCODE_INVALID_COLUMN_REFERENCE,
+                        format!("argument of {} must not contain variables", clauses[i]),
+                        None,
+                    ))
+                }
+                turso_core::dialect::RowCountColumn::OfEnclosingQuery => {
+                    enclosing_column_in = enclosing_column_in.or(Some(clauses[i]));
+                }
+            }
+        }
+        match enclosing_column_in {
+            // FIXME(pg-correlated-limit): PostgreSQL's LIMIT and OFFSET can read an outer
+            // column and are computed per outer row. Core binds them with no tables, once.
+            Some(clause) => Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("a column of an enclosing query in {clause} is not supported"),
+                None,
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// PostgreSQL makes an index with the default btree operator class of the
     /// type of each key column. It fails for a type that has no such class.
     fn check_index_key_type(
@@ -1232,6 +1273,26 @@ impl DialectChecks for PostgresDialect {
         Err(sqlstate_error(
             ERRCODE_UNDEFINED_OBJECT,
             format!("data type {shown} has no default operator class for access method \"btree\""),
+            None,
+        ))
+    }
+
+    fn check_update_from_returning(
+        &self,
+        binds_with_target: bool,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // PostgreSQL reads the list with the target and the FROM tables, so an error
+        // there is PostgreSQL's error, such as 42702 for a column of both tables.
+        binds_with_from()?;
+        if binds_with_target {
+            return Ok(());
+        }
+        // FIXME(pg-update-from-returning): core keeps only the target row for RETURNING,
+        // not the joined FROM rows.
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "RETURNING a column of a table of FROM in UPDATE is not supported",
             None,
         ))
     }
@@ -1778,8 +1839,15 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
-            // pg_constraint, pg_depend, pg_description, pg_enum, pg_index,
-            // pg_init_privs, pg_namespace, pg_policy, pg_sequence and pg_type.
+            // pg_class, pg_constraint, pg_default_acl, pg_depend,
+            // pg_description, pg_enum, pg_event_trigger,
+            // pg_foreign_data_wrapper, pg_foreign_server, pg_index,
+            // pg_init_privs, pg_largeobject_metadata, pg_namespace,
+            // pg_parameter_acl, pg_policy, pg_publication,
+            // pg_publication_namespace, pg_publication_rel, pg_sequence,
+            // pg_statistic_ext, pg_subscription, pg_transform, pg_trigger,
+            // pg_type and pg_user_mapping.
+            (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgConstraint::OID as i64, PgConstraint::NAME, RelationKind::Table, false),
@@ -1789,8 +1857,56 @@ macro_rules! builtin_catalogs {
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgParameterAcl::OID as i64, PgParameterAcl::NAME, RelationKind::Table, true),
             (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
+            (PgPublication::OID as i64, PgPublication::NAME, RelationKind::Table, false),
+            (PgPublicationNamespace::OID as i64, PgPublicationNamespace::NAME, RelationKind::Table, false),
+            (PgPublicationRel::OID as i64, PgPublicationRel::NAME, RelationKind::Table, false),
+            (turso_pg_catalog::PgForeignServer::OID as i64, turso_pg_catalog::PgForeignServer::NAME, RelationKind::Table, false),
+            (PgSubscription::OID as i64, PgSubscription::NAME, RelationKind::Table, true),
+            (PgDefaultAcl::OID as i64, PgDefaultAcl::NAME, RelationKind::Table, false),
+            (PgEventTrigger::OID as i64, PgEventTrigger::NAME, RelationKind::Table, false),
+            (PgStatisticExt::OID as i64, PgStatisticExt::NAME, RelationKind::Table, false),
+            (PgTrigger::OID as i64, PgTrigger::NAME, RelationKind::Table, false),
+            (PgUserMapping::OID as i64, PgUserMapping::NAME, RelationKind::Table, false),
+            (
+                turso_pg_catalog::PgTransform::OID as i64,
+                turso_pg_catalog::PgTransform::NAME,
+                RelationKind::Table,
+                false,
+            ),
+            (
+                PgForeignDataWrapper::OID as i64,
+                PgForeignDataWrapper::NAME,
+                RelationKind::Table,
+                false,
+            ),
+            (
+                PgLargeobjectMetadata::OID as i64,
+                PgLargeobjectMetadata::NAME,
+                RelationKind::Table,
+                false,
+            ),
+            // register_catalog_modules registers these, which have no rows
+            // and the number of columns of PostgreSQL.
+            (3079, "pg_extension", RelationKind::Table, false),
+            (2611, "pg_inherits", RelationKind::Table, false),
+            (3118, "pg_foreign_table", RelationKind::Table, false),
+            (3350, "pg_partitioned_table", RelationKind::Table, false),
+            (3456, "pg_collation", RelationKind::Table, false),
+            (12099, "pg_seclabels", RelationKind::View, false),
+            (1213, "pg_tablespace", RelationKind::Table, true),
+            (2616, "pg_opclass", RelationKind::Table, false),
+            (2753, "pg_opfamily", RelationKind::Table, false),
+            (3601, "pg_ts_parser", RelationKind::Table, false),
+            (3764, "pg_ts_template", RelationKind::Table, false),
+            (3600, "pg_ts_dict", RelationKind::Table, false),
+            (3602, "pg_ts_config", RelationKind::Table, false),
+            (2607, "pg_conversion", RelationKind::Table, false),
+            (3541, "pg_range", RelationKind::Table, false),
+            (2602, "pg_amop", RelationKind::Table, false),
+            (2603, "pg_amproc", RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1807,7 +1923,6 @@ builtin_catalogs! {
     (1249, "pg_attribute", PgAttributeTable, Table, false),
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
-    (PG_CLASS_OID, "pg_class", PgClassTable, Table, false),
     (1262, "pg_database", PgDatabaseTable, Table, true),
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (2612, "pg_language", PgLanguageTable, Table, false),
@@ -1831,77 +1946,15 @@ pub(crate) fn builtin_catalog_columns(
     if let Some(columns) = crate::catalog_table::overlay_columns(name) {
         return columns;
     }
-    let table = schema.get_table(NamespaceId::ROOT, name);
-    let fallback;
-    let columns = if let Some(table) = table.as_ref() {
-        table.columns()
-    } else {
-        // pg_class is not registered when bootstrap statements are built.
-        assert_eq!(name, "pg_class", "a registered catalog has a schema");
-        fallback = PostgresDialect::default()
-            .parse_table_sql(PgClassTable::SCHEMA, 0)
-            .expect("catalog DDL is valid");
-        fallback.columns()
-    };
-    columns
+    let table = schema
+        .get_table(NamespaceId::ROOT, name)
+        .unwrap_or_else(|| panic!("the catalog {name} is registered"));
+    table
+        .columns()
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
         .collect()
-}
-
-/// Combines stored user relations with catalog definitions from this binary.
-#[derive(Debug)]
-struct PgClassTable;
-
-impl SnapshotRows for PgClassTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_class (\
-    oid INTEGER PRIMARY KEY, \
-    relname name NOT NULL, \
-    relnamespace INTEGER NOT NULL, \
-    reltype INTEGER NOT NULL, \
-    reloftype INTEGER NOT NULL, \
-    relowner INTEGER NOT NULL, \
-    relam INTEGER NOT NULL, \
-    relfilenode INTEGER NOT NULL, \
-    reltablespace INTEGER NOT NULL, \
-    relpages INTEGER NOT NULL, \
-    reltuples REAL NOT NULL, \
-    relallvisible INTEGER NOT NULL, \
-    relallfrozen INTEGER NOT NULL, \
-    reltoastrelid INTEGER NOT NULL, \
-    relhasindex BOOLEAN NOT NULL, \
-    relisshared BOOLEAN NOT NULL, \
-    relpersistence \"char\" NOT NULL, \
-    relkind \"char\" NOT NULL, \
-    relnatts INTEGER NOT NULL, \
-    relchecks INTEGER NOT NULL, \
-    relhasrules BOOLEAN NOT NULL, \
-    relhastriggers BOOLEAN NOT NULL, \
-    relhassubclass BOOLEAN NOT NULL, \
-    relrowsecurity BOOLEAN NOT NULL, \
-    relforcerowsecurity BOOLEAN NOT NULL, \
-    relispopulated BOOLEAN NOT NULL, \
-    relreplident \"char\" NOT NULL, \
-    relispartition BOOLEAN NOT NULL, \
-    relrewrite INTEGER NOT NULL, \
-    relfrozenxid INTEGER NOT NULL, \
-    relminmxid INTEGER NOT NULL, \
-    relacl TEXT, \
-    reloptions TEXT, \
-    relpartbound TEXT, \
-    tableoid INTEGER HIDDEN) STRICT";
-    /// Fixed PostgreSQL OID of pg_class, which describes tables and indexes.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 1000.0;
-    const ESTIMATED_ROWS: u32 = 100;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        crate::classes::class_catalog(&schema)
-            .map_or_else(Vec::new, |catalog| catalog.rows(&schema))
-    }
 }
 
 /// The `(oid, name)` of each schema that `pg_namespace` lists: the built-in
@@ -2049,26 +2102,30 @@ fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
 
 fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {
     let namespaces = namespace_names(conn);
-    let oid = column_index::<PgClassTable>("oid");
-    let name = column_index::<PgClassTable>("relname");
-    let namespace = column_index::<PgClassTable>("relnamespace");
-    let kind = column_index::<PgClassTable>("relkind");
-    let mut relations: Vec<_> = PgClassTable::load_rows(conn)
+    let schema = conn.current_schema();
+    let mut relations: Vec<_> = crate::classes::class_catalog(&schema)
         .into_iter()
-        .filter_map(|row| {
-            let is_view = match row[kind].to_text()? {
-                "r" => false,
-                "v" => true,
+        .flat_map(|catalog| catalog.classes())
+        .filter_map(|class| {
+            let is_view = match class.relkind {
+                // As in pg_class, the query of CREATE TABLE ... AS does not
+                // see the table that its statement creates, which the
+                // schema does not have yet.
+                RelationKind::Table => {
+                    schema.get_btree_table(class.relnamespace, &class.relname)?;
+                    false
+                }
+                RelationKind::View => true,
                 _ => return None,
             };
-            let schema = namespaces.get(&row[namespace].as_int()?)?;
+            let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
             if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
                 return None;
             }
             Some(InformationSchemaRelation {
-                oid: row[oid].as_int()?,
+                oid: class.oid,
                 schema: schema.clone(),
-                name: row[name].to_text()?.to_string(),
+                name: class.relname.clone(),
                 is_view,
             })
         })
@@ -2598,15 +2655,13 @@ impl SnapshotRows for PgAttributeTable {
             attrelid INTEGER,
             attname name,
             atttypid INTEGER,
-            attstattarget INTEGER,
             attlen INTEGER,
             attnum INTEGER,
-            attndims INTEGER,
-            attcacheoff INTEGER,
             atttypmod INTEGER,
+            attndims INTEGER,
             attbyval BOOLEAN,
-            attstorage \"char\",
             attalign \"char\",
+            attstorage \"char\",
             attcompression \"char\",
             attnotnull BOOLEAN,
             atthasdef BOOLEAN,
@@ -2617,6 +2672,7 @@ impl SnapshotRows for PgAttributeTable {
             attislocal BOOLEAN,
             attinhcount INTEGER,
             attcollation INTEGER,
+            attstattarget INTEGER,
             attacl TEXT,
             attoptions TEXT,
             attfdwoptions TEXT,
@@ -2667,15 +2723,13 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(table_oid),                         // attrelid
                     Value::Text(col_name.into()),                       // attname
                     Value::from_i64(type_oid),                          // atttypid
-                    Value::from_i64(-1),                                // attstattarget
                     Value::from_i64(-1),                                // attlen
                     Value::from_i64(attnum),                            // attnum
-                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
-                    Value::from_i64(-1),                                // attcacheoff
                     Value::from_i64(attribute_typmod(col)),             // atttypmod
+                    Value::from_i64(i64::from(col.array_dimensions())), // attndims
                     Value::from_i64(1),                                 // attbyval
-                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
+                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("".into()),
                     Value::from_i64(notnull),      // attnotnull
                     Value::from_i64(has_def),      // atthasdef
@@ -2686,6 +2740,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(1),            // attislocal
                     Value::from_i64(0),            // attinhcount
                     Value::from_i64(0),            // attcollation
+                    Value::Null,                   // attstattarget
                     acl,                           // attacl
                     Value::Null,                   // attoptions
                     Value::Null,                   // attfdwoptions
@@ -2773,14 +2828,12 @@ fn simple_attribute_row(
         Value::build_text(column.name.clone()),
         Value::from_i64(attribute_type_oid(schema, column, true)),
         Value::from_i64(-1),
-        Value::from_i64(-1),
         Value::from_i64(position as i64 + 1),
-        Value::from_i64(i64::from(column.array_dimensions())),
-        Value::from_i64(-1),
         Value::from_i64(attribute_typmod(column)),
+        Value::from_i64(i64::from(column.array_dimensions())),
         Value::from_i64(1),
-        Value::build_text("p"),
         Value::build_text("i"),
+        Value::build_text("p"),
         Value::build_text(""),
         Value::from_i64(i64::from(column.notnull())),
         Value::from_i64(0),
@@ -2792,10 +2845,32 @@ fn simple_attribute_row(
         Value::from_i64(0),
         Value::from_i64(0),
         Value::Null,
+        // pg_dump compares attacl with the row of the column in
+        // pg_init_privs, and writes a REVOKE when they differ.
+        builtin_column_acl(oid, position).map_or(Value::Null, Value::build_text),
         Value::Null,
         Value::Null,
         Value::Null,
     ]
+}
+
+/// The `attacl` that PostgreSQL gives the column at `position` of the
+/// built-in catalog `oid` at initdb, as text. None for a column without one.
+fn builtin_column_acl(oid: i64, position: usize) -> Option<String> {
+    let key = (oid, PG_CLASS_OID, position as i64 + 1);
+    let privs = &turso_pg_catalog::PG_INIT_PRIVS;
+    let found = privs
+        .binary_search_by_key(&key, |row| {
+            (
+                i64::from(row.objoid),
+                i64::from(row.classoid),
+                i64::from(row.objsubid),
+            )
+        })
+        .ok()?;
+    let mut acl = String::new();
+    turso_pg_catalog::push_array(privs[found].initprivs, &mut acl);
+    Some(acl)
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
@@ -3078,6 +3153,7 @@ impl SnapshotRows for PgProcTable {
             procost REAL,
             prorows REAL,
             provariadic INTEGER,
+            prosupport TEXT,
             prokind \"char\",
             prosecdef BOOLEAN,
             proleakproof BOOLEAN,
@@ -3119,6 +3195,7 @@ impl SnapshotRows for PgProcTable {
                     Value::from_f64(proc.cost),
                     Value::from_f64(proc.rows),
                     Value::from_i64(proc.variadic_type),
+                    Value::build_text(support_function_name(proc.oid)),
                     Value::build_text(proc.kind),
                     Value::from_i64(0),
                     Value::from_i64(i64::from(proc.leakproof)),
@@ -3198,6 +3275,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::from_f64(definition.hints.cost),                          // procost
                 Value::from_f64(0.0),                                            // prorows
                 Value::from_i64(0),                                              // provariadic
+                Value::build_text("-"),                                          // prosupport
                 Value::build_text("f"),                                          // prokind
                 Value::from_i64(0),                                              // prosecdef
                 Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
@@ -3224,6 +3302,19 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// `prosupport` of the built-in function `oid`, as the type regproc
+/// prints it: the name of the planner support function, or `-` for none.
+// FIXME(pg-catalog): tursopg has no type regproc, so the column
+// `pg_proc.prosupport` is text that holds the output of regproc. An oid
+// column of type regproc replaces this text.
+fn support_function_name(oid: i64) -> &'static str {
+    u32::try_from(oid)
+        .ok()
+        .and_then(turso_pg_catalog::PgProc::by_oid)
+        .and_then(|row| turso_pg_catalog::PgProc::by_oid(row.prosupport))
+        .map_or("-", |support| support.proname)
+}
+
 /// Virtual table implementation for pg_catalog.pg_database
 /// Returns one row per database, deriving the name from the database file path.
 #[derive(Debug)]
@@ -3238,14 +3329,16 @@ impl SnapshotRows for PgDatabaseTable {
             datlocprovider \"char\",
             datistemplate BOOLEAN,
             datallowconn BOOLEAN,
+            dathasloginevt BOOLEAN,
             datconnlimit INTEGER,
             datfrozenxid INTEGER,
             datminmxid INTEGER,
             dattablespace INTEGER,
             datcollate TEXT,
             datctype TEXT,
-            daticulocale TEXT,
+            datlocale TEXT,
             daticurules TEXT,
+            datcollversion TEXT,
             datacl TEXT,
             tableoid INTEGER HIDDEN
         ) STRICT";
@@ -3263,14 +3356,16 @@ impl SnapshotRows for PgDatabaseTable {
             Value::build_text("c"),           // datlocprovider (libc)
             Value::from_i64(0),               // datistemplate
             Value::from_i64(1),               // datallowconn
+            Value::from_i64(0),               // dathasloginevt
             Value::from_i64(-1),              // datconnlimit (unlimited)
             Value::from_i64(0),               // datfrozenxid
             Value::from_i64(0),               // datminmxid
             Value::from_i64(1663),            // dattablespace (pg_default)
             Value::build_text("en_US.UTF-8"), // datcollate
             Value::build_text("en_US.UTF-8"), // datctype
-            Value::Null,                      // daticulocale
+            Value::Null,                      // datlocale
             Value::Null,                      // daticurules
+            Value::Null,                      // datcollversion
             Value::Null,                      // datacl
         ]]
     }
@@ -3914,6 +4009,22 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             create: PgGetTableDefTable::new,
         },
     );
+    // FIXME(pg-range-function): This table function is written by hand for
+    // one row of pg_proc, `pg_get_sequence_data` (oid 6427). The engine runs
+    // a function in FROM only as a table function module, so it cannot run
+    // such a function from its row of pg_proc. pg_dump 18 needs this
+    // function: for a server of version 18 it reads the state of all
+    // sequences with `FROM pg_sequence, pg_get_sequence_data(seqrelid)`.
+    // Remove this module when tursopg runs a function in FROM directly from
+    // its row of pg_proc.
+    options = options.native_module(
+        SEQUENCE_DATA_MODULE,
+        VTabKind::TableValuedFunction,
+        CatalogModule {
+            schema: PgGetSequenceDataTable::schema,
+            create: PgGetSequenceDataTable::new,
+        },
+    );
 
     options = options.native_module(
         "pg_input_error_info",
@@ -3937,16 +4048,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
         },
     );
 
-    options = options.native_module(
-        "pg_trigger",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
-    );
-    options = options.native_module(
-        "pg_statistic_ext",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_statistic_ext (oid INTEGER, stxrelid INTEGER, stxname name, stxnamespace INTEGER, stxowner INTEGER, stxstattarget INTEGER, stxkeys TEXT, stxkind TEXT, stxexprs TEXT, tableoid INTEGER HIDDEN) STRICT".to_string() },
-    );
     options = options.native_module(
         "pg_inherits",
         VTabKind::TableValuedFunction,
@@ -3974,7 +4075,7 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
                 collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
-                collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
+                collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
@@ -3993,22 +4094,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
         },
     );
     options = options.native_module(
-        "pg_publication",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
-    );
-    options = options.native_module(
-        "pg_publication_namespace",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication_namespace (oid INTEGER, pnpubid INTEGER, pnnspid INTEGER, tableoid INTEGER HIDDEN)".to_string() },
-    );
-    options = options.native_module(
-        "pg_publication_rel",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication_rel (oid INTEGER, prpubid INTEGER, prrelid INTEGER, prqual TEXT, prattrs TEXT, tableoid INTEGER HIDDEN)".to_string() },
-    );
-
-    options = options.native_module(
         "pg_tablespace",
         VTabKind::TableValuedFunction,
         EmptyPgCatalogTable {
@@ -4017,18 +4102,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
                 tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
-        },
-    );
-
-    options = options.native_module(
-        "pg_transform",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable {
-            create_sql: "CREATE TABLE pg_transform (
-                oid INTEGER, trftype INTEGER, trflang INTEGER, trffromsql INTEGER,
-                trftosql INTEGER, tableoid INTEGER HIDDEN
-            )"
-            .to_string(),
         },
     );
 
@@ -4078,27 +4151,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
         ) STRICT",
         ),
         (
-            "pg_foreign_data_wrapper",
-            "CREATE TABLE pg_foreign_data_wrapper (
-            oid INTEGER, fdwname name, fdwowner INTEGER, fdwhandler INTEGER,
-            fdwvalidator INTEGER, fdwacl TEXT[], fdwoptions TEXT[], tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_foreign_server",
-            "CREATE TABLE pg_foreign_server (
-            oid INTEGER, srvname name, srvowner INTEGER, srvfdw INTEGER, srvtype TEXT,
-            srvversion TEXT, srvacl TEXT[], srvoptions TEXT[], tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_default_acl",
-            "CREATE TABLE pg_default_acl (
-            oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype \"char\",
-            defaclacl TEXT[], tableoid INTEGER HIDDEN
-        )",
-        ),
-        (
             "pg_conversion",
             "CREATE TABLE pg_conversion (
             oid INTEGER, conname name, connamespace INTEGER, conowner INTEGER,
@@ -4112,29 +4164,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             rngtypid INTEGER, rngsubtype INTEGER, rngmultitypid INTEGER,
             rngcollation INTEGER, rngsubopc INTEGER, rngcanonical INTEGER,
             rngsubdiff INTEGER, tableoid INTEGER HIDDEN
-        )",
-        ),
-        (
-            "pg_event_trigger",
-            "CREATE TABLE pg_event_trigger (
-            oid INTEGER, evtname name, evtevent name, evtowner INTEGER, evtfoid INTEGER,
-            evtenabled \"char\", evttags TEXT[], tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_subscription",
-            "CREATE TABLE pg_subscription (
-            oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
-            subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
-            subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
-            subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
-            suborigin TEXT, tableoid INTEGER HIDDEN
-        ) STRICT",
-        ),
-        (
-            "pg_largeobject_metadata",
-            "CREATE TABLE pg_largeobject_metadata (
-            oid INTEGER, lomowner INTEGER, lomacl TEXT[], tableoid INTEGER HIDDEN
         )",
         ),
         (
@@ -4987,6 +5016,203 @@ impl VirtualTable for PgInputErrorInfoTable {
     }
 }
 
+/// The table function `pg_get_sequence_data(sequence_oid regclass)` of
+/// PostgreSQL 18. It returns one row `(last_value, is_called)`. As in
+/// PostgreSQL, the two values are NULL when the oid is not the oid of a
+/// sequence, and when the role does not have SELECT on the sequence.
+///
+/// The translator casts the argument to regclass, so it is an oid or NULL here.
+#[derive(Debug)]
+struct PgGetSequenceDataTable;
+
+/// The oid of the row of `pg_proc` for `pg_get_sequence_data`.
+const PG_GET_SEQUENCE_DATA_OID: u32 = 6427;
+
+/// The name of the table function. It is not the name of the function,
+/// because the engine finds a table function also as a relation: with the
+/// name of the function, `FROM pg_get_sequence_data WHERE sequence_oid = 1`
+/// would read it without a call. PostgreSQL has no such relation.
+const SEQUENCE_DATA_MODULE: &str = "__turso_internal_pg_get_sequence_data";
+
+/// The number of columns in the result of `pg_get_sequence_data`.
+const SEQUENCE_DATA_RESULT_COLUMNS: usize = 2;
+
+impl PgGetSequenceDataTable {
+    fn new() -> Self {
+        Self
+    }
+
+    /// The columns come from the row of `pg_proc`: first the OUT arguments,
+    /// which are the result, then the IN argument as a hidden column.
+    fn schema() -> String {
+        let function = turso_pg_catalog::PgProc::by_oid(PG_GET_SEQUENCE_DATA_OID)
+            .expect("pg_proc has pg_get_sequence_data");
+        let (Some(types), Some(modes), Some(names)) = (
+            function.proallargtypes,
+            function.proargmodes,
+            function.proargnames,
+        ) else {
+            unreachable!("pg_get_sequence_data has OUT arguments");
+        };
+        let column = |index: usize| {
+            let type_name = turso_pg_catalog::PgType::by_oid(types[index])
+                .expect("pg_type has the type of each argument")
+                .typname;
+            format!("{} {type_name}", names[index])
+        };
+        let is_result = |index: &usize| modes[*index] == 'o';
+        let results: Vec<String> = (0..names.len()).filter(is_result).map(column).collect();
+        assert_eq!(results.len(), SEQUENCE_DATA_RESULT_COLUMNS);
+        let arguments = (0..names.len())
+            .filter(|index| !is_result(index))
+            .map(|index| format!("{} HIDDEN", column(index)));
+        let columns: Vec<String> = results.into_iter().chain(arguments).collect();
+        format!(
+            "CREATE TABLE {SEQUENCE_DATA_MODULE} ({})",
+            columns.join(", ")
+        )
+    }
+}
+
+impl VirtualTable for PgGetSequenceDataTable {
+    type Cursor = PgGetSequenceDataCursor;
+
+    fn open(&self, conn: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(PgGetSequenceDataCursor {
+            conn,
+            statement: None,
+            row: [Value::Null, Value::Null],
+        })
+    }
+
+    fn best_index(
+        &self,
+        constraints: &[ConstraintInfo],
+        _order_by: &[OrderByInfo],
+    ) -> Result<IndexInfo, ResultCode> {
+        use turso_ext::{ConstraintOp, ConstraintUsage};
+
+        let constraint_usages = constraints
+            .iter()
+            .map(|constraint| {
+                let is_argument = constraint.usable
+                    && constraint.op == ConstraintOp::Eq
+                    && constraint.column_index as usize == SEQUENCE_DATA_RESULT_COLUMNS;
+                ConstraintUsage {
+                    argv_index: is_argument.then_some(1),
+                    omit: is_argument,
+                }
+            })
+            .collect();
+        Ok(IndexInfo {
+            idx_num: 0,
+            idx_str: None,
+            order_by_consumed: false,
+            estimated_cost: 1.0,
+            estimated_rows: 1,
+            constraint_usages,
+        })
+    }
+}
+
+struct PgGetSequenceDataCursor {
+    conn: Arc<Connection>,
+    /// The statement that reads the sequence, while it waits for I/O.
+    statement: Option<Statement>,
+    row: [Value; 2],
+}
+
+impl PgGetSequenceDataCursor {
+    /// The statement that reads the state of the sequence that `argument`
+    /// names. None when `argument` names no sequence that the role may read.
+    fn sequence_statement(&self, argument: &Value) -> Result<Option<Statement>> {
+        let Some(oid) = argument.as_int() else {
+            return Ok(None);
+        };
+        let schema = self.conn.current_schema();
+        let Some(class) = crate::classes::class_catalog(&schema)
+            .and_then(|catalog| catalog.get_by_oid(oid))
+            .filter(|class| class.relkind == RelationKind::Sequence)
+        else {
+            return Ok(None);
+        };
+        let may_select = self.conn.current_role_is_superuser()
+            || crate::classes::role_has_relation_privilege(
+                &schema,
+                class.relnamespace,
+                class.relname.as_str(),
+                self.conn.current_role(),
+                ast::Privilege::Select,
+            );
+        if !may_select {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT last_value, is_called FROM {}.{}",
+            quote_identifier(schema_name_of(&schema, class.relnamespace)),
+            quote_identifier(class.relname.as_str())
+        );
+        self.conn.prepare_internal(&sql).map(Some)
+    }
+}
+
+impl VirtualTableCursor for PgGetSequenceDataCursor {
+    fn next(&mut self) -> turso_core::types::IOResultOr<bool> {
+        Ok(IOResult::Done(false))
+    }
+
+    fn rowid(&self) -> i64 {
+        0
+    }
+
+    fn column(&mut self, column: usize) -> turso_core::types::IOResultOr<Value> {
+        Ok(IOResult::Done(
+            self.row.get(column).cloned().unwrap_or(Value::Null),
+        ))
+    }
+
+    fn filter(
+        &mut self,
+        args: &[Value],
+        _idx_str: Option<&str>,
+        _idx_num: i32,
+    ) -> turso_core::types::IOResultOr<bool> {
+        // A call always has the argument. Without it, the statement names
+        // the table function as a relation, and PostgreSQL has no such
+        // relation.
+        let Some(argument) = args.first() else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_TABLE,
+                "relation \"pg_get_sequence_data\" does not exist",
+                None,
+            )
+            .into());
+        };
+        // The engine calls filter again with the same arguments after the
+        // statement waited for I/O.
+        if self.statement.is_none() {
+            self.row = [Value::Null, Value::Null];
+            self.statement = self.sequence_statement(argument)?;
+        }
+        if let Some(statement) = &mut self.statement {
+            let cells = &mut self.row;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                *cells = [row.get_value(0).clone(), row.get_value(1).clone()];
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => self.statement = None,
+                Err(error) => {
+                    self.statement = None;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(IOResult::Done(true))
+    }
+}
+
 /// Virtual table for getting PostgreSQL-compatible CREATE TABLE statements
 #[derive(Debug)]
 struct PgGetTableDefTable;
@@ -5530,7 +5756,7 @@ pub(crate) enum IndexDefinitionPart {
 }
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).
-/// Uses the same OID assignment as [PgClassTable].
+/// The oid is the one that `pg_class` has for the index.
 pub(crate) fn pg_get_indexdef(
     conn: &Connection,
     target_oid: i64,
@@ -5938,11 +6164,9 @@ mod tests {
 
     #[test]
     fn column_index_finds_a_column_by_its_name_in_the_declared_schema() {
-        assert_eq!(column_index::<PgClassTable>("oid"), 0);
-        assert_eq!(column_index::<PgClassTable>("relnamespace"), 2);
-        assert_eq!(column_index::<PgClassTable>("relkind"), 17);
+        assert_eq!(column_index::<PgAttributeTable>("attrelid"), 0);
         assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
-        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
+        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 25);
     }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};
@@ -5957,59 +6181,64 @@ mod tests {
         conn
     }
 
+    /// The load of the schema state gives each stored row of pg_class
+    /// the relation of the schema that it describes.
     #[test]
-    fn builtin_catalog_column_changes_preserve_stored_relations() {
+    fn stored_class_rows_load_with_the_relations_of_the_schema() {
         let db = crate::session::open_database_with_io(
             Arc::new(turso_core::MemoryIO::new()),
-            "builtin-catalog-column-changes.db",
+            "stored-class-rows.db",
             crate::OpenFlags::default(),
             crate::DatabaseOpts::new(),
         )
         .unwrap();
         let conn = connect_with_public(&db);
-        conn.execute("CREATE TABLE kept (id int PRIMARY KEY)")
+        conn.execute("CREATE TABLE kept (id int PRIMARY KEY, a text UNIQUE, b text UNIQUE)")
             .unwrap();
-        let mut schema =
-            turso_core::alloc::TryClone::try_clone(conn.current_schema().as_ref()).unwrap();
-        let rows = conn
-            .prepare_engine_schema_statement(
-                &crate::classes::schema_state_query(&schema)
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        let oid = crate::classes::class_catalog(&schema)
-            .unwrap()
-            .classes()
-            .find(|class| class.relname == "kept")
-            .unwrap()
-            .oid;
-        // Simulate a new binary exposing fewer columns without changing the file.
-        let table = schema.table_mut(NamespaceId::ROOT, "pg_am").unwrap();
-        let Table::Virtual(table) = Arc::make_mut(table) else {
-            panic!("pg_am is virtual")
+        conn.execute("CREATE INDEX kept_b ON kept (b)").unwrap();
+        let schema = conn.current_schema();
+        let rows = |sql: &str| {
+            conn.prepare_engine_schema_statement(sql)
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()
         };
-        Arc::make_mut(table).columns[0].set_hidden(true);
-        let index_rows = conn
-            .prepare_engine_schema_statement(&crate::indexes::schema_state_query(&schema).unwrap())
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        let mut catalog = crate::classes::ClassCatalog::from_rows(&rows).unwrap();
-        catalog.set_index_tables(&index_rows).unwrap();
-        let catalog = catalog.complete(&schema).unwrap();
-        assert_eq!(catalog.get_by_oid(oid).unwrap().relname, "kept");
-        let am = catalog
-            .rows(&schema)
-            .into_iter()
-            .find(|row| row[0].as_int() == Some(2601))
-            .unwrap();
+        let class_rows = rows(&crate::classes::schema_state_query(&schema).unwrap());
+        let index_rows = rows(&crate::indexes::schema_state_query(&schema).unwrap());
+        let mut catalog =
+            crate::classes::ClassCatalog::from_rows(&class_rows, schema_roles(&schema)).unwrap();
+        let index_keys = catalog.set_index_tables(&index_rows).unwrap();
+        let catalog = catalog.complete(&schema, &index_keys).unwrap();
+        let engine_name = |relname: &str| {
+            catalog
+                .classes()
+                .find(|class| class.relname == relname)
+                .unwrap_or_else(|| panic!("{relname} has a class"))
+                .engine_name
+                .clone()
+        };
+        assert_eq!(engine_name("kept").as_deref(), Some("kept"));
+        assert_eq!(engine_name("kept_b").as_deref(), Some("kept_b"));
+        // The primary key of a rowid table has no index in the schema.
+        assert_eq!(engine_name("kept_pkey"), None);
         assert_eq!(
-            am[18].as_int(),
-            Some(builtin_catalog_columns(&schema, "pg_am").len() as i64)
+            engine_name("kept_a_key").as_deref(),
+            Some("sqlite_autoindex___turso_ns2200_kept_1")
         );
+        assert_eq!(
+            engine_name("kept_b_key").as_deref(),
+            Some("sqlite_autoindex___turso_ns2200_kept_2")
+        );
+        // The catalog that the connection loaded has the same names.
+        let loaded = crate::classes::class_catalog(&schema).unwrap();
+        for class in catalog.classes() {
+            assert_eq!(
+                loaded.get_by_oid(class.oid).map(|class| &class.engine_name),
+                Some(&class.engine_name),
+                "{}",
+                class.relname
+            );
+        }
     }
 
     #[test]
@@ -6307,16 +6536,11 @@ mod tests {
             "pg_settings",
             "pg_extension",
             "pg_policies",
-            "pg_trigger",
-            "pg_statistic_ext",
             "pg_inherits",
             "pg_rewrite",
             "pg_foreign_table",
             "pg_partitioned_table",
             "pg_collation",
-            "pg_publication",
-            "pg_publication_namespace",
-            "pg_publication_rel",
         ];
         for mvcc in [false, true] {
             let db = crate::session::open_database_with_io(

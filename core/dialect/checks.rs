@@ -138,6 +138,20 @@ pub trait DialectChecks {
         condition_type: &TypeRef,
     ) -> Result<()>;
 
+    /// Checks the LIMIT and OFFSET of a query when they name a column. Example:
+    /// `SELECT (SELECT 1 LIMIT t.a) FROM t` works in PostgreSQL. SQLite refuses every column
+    /// name there.
+    /// - `clauses`: the names of the clauses that name an unknown column, in the order of
+    ///   the query.
+    /// - `column`: binds the expression of `clauses[i]` in the query's scope and says whose
+    ///   column it names. It returns the error of the bind when the expression names a
+    ///   hidden rowid or no declared column.
+    fn check_row_count_column(
+        &self,
+        clauses: &[&str],
+        column: &mut dyn FnMut(usize) -> Result<RowCountColumn>,
+    ) -> Result<()>;
+
     /// Fails when an index key cannot have a column of the type `column_type`.
     /// `base_type` is the type of the values of the column: `column_type`
     /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
@@ -145,6 +159,20 @@ pub trait DialectChecks {
     ///
     /// SQLite indexes values of any type.
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+
+    /// Checks the RETURNING list of an UPDATE ... FROM. Example:
+    /// `UPDATE t SET a = 2 FROM u WHERE t.a = u.a RETURNING u.a` works in PostgreSQL.
+    /// SQLite fails with "no such column: u.a". Core keeps only the target row, so the
+    /// PostgreSQL frontend fails with 0A000. PostgreSQL also reads a name in the list
+    /// with the FROM tables, so `RETURNING a` fails with 42702 when `u` has a column `a`
+    /// too. SQLite reads only the target table there.
+    /// - `binds_with_target`: the list binds with the target table alone.
+    /// - `binds_with_from`: binds RETURNING with the FROM tables too.
+    fn check_update_from_returning(
+        &self,
+        binds_with_target: bool,
+        binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
 
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
     /// the objects that depend on the table (see
@@ -194,4 +222,13 @@ pub trait DialectChecks {
 
     /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
     fn check_array_column_type(&self) -> Result<()>;
+}
+
+/// Which query owns the column that a LIMIT or OFFSET names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCountColumn {
+    /// The query that has the LIMIT or OFFSET.
+    OfQuery,
+    /// Only an enclosing query.
+    OfEnclosingQuery,
 }

@@ -8,10 +8,10 @@ use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, Dialect, DialectChecks, DialectTyper,
-    DialectTyping, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, TypeRef, Visibility,
+    CastDecision, CastSource, Catalog, ClauseKind, CompoundOrderByTerms, Dependent, Dialect,
+    DialectChecks, DialectTyper, DialectTyping, DropColumnInTableForeignKey, ExistsQuery,
+    ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice,
+    ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -400,6 +400,10 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
+        CompoundOrderByTerms::AnyArm
+    }
+
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
     }
@@ -659,7 +663,23 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_row_count_column(
+        &self,
+        _clauses: &[&str],
+        _column: &mut dyn FnMut(usize) -> Result<crate::dialect::RowCountColumn>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_update_from_returning(
+        &self,
+        _binds_with_target: bool,
+        _binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         Ok(())
     }
 

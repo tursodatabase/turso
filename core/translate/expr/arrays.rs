@@ -286,7 +286,7 @@ fn emit_element_domain_constraints(
 ) -> Result<()> {
     let element_type = ColumnCustomType {
         type_def: Arc::clone(&resolved.chain[0]),
-        params: col.ty_params.clone(),
+        params: col.ty_params.to_vec(),
     }
     .type_name();
     emit_domain_cast_constraints(program, resolved, &element_type, leaf_reg, resolver)

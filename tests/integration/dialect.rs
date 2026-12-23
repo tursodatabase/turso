@@ -4170,6 +4170,10 @@ mod typing {
             turso_core::dialect::LimitOffsetEvaluation::ByDialect
         }
 
+        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
+            turso_core::dialect::CompoundOrderByTerms::FirstArmName
+        }
+
         fn typer<'a>(
             &'a self,
             _schema: Option<&'a turso_core::schema::Schema>,
@@ -8792,6 +8796,50 @@ fn typer_types_a_copy_of_an_alias_with_a_subquery() {
         "SELECT a, (SELECT u.a FROM t u WHERE u.a + t.a = 4) AS k FROM t ORDER BY k",
         &["3|1", "2|2", "1|3"],
     );
+}
+
+/// A compound ORDER BY term can be limited to a column number or a column name of the
+/// first SELECT.
+#[test]
+fn compound_order_by_names_a_column_of_the_first_select() {
+    let (_dialect, _db, conn) =
+        typed_table_db("compound_order_by_names_a_column_of_the_first_select.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY x",
+        &["0", "1", "2", "3"],
+    );
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY 1 DESC",
+        &["3", "2", "1", "0"],
+    );
+    for (sql, error) in [
+        // A column name of the second SELECT.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
+            "column \"y\" does not exist",
+        ),
+        // A table column name that the result column does not have.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
+            "column \"a\" does not exist",
+        ),
+        (
+            "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
+            "ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        (
+            "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+    ] {
+        let found = typed_error(&conn, sql).to_string();
+        assert!(found.contains(error), "{sql}: {found}");
+    }
 }
 
 /// The aggregate gets each group's rows in the dialect's order.

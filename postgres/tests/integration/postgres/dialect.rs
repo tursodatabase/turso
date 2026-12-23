@@ -4512,7 +4512,10 @@ fn test_postgres_catalog_conkey_any_matches_the_columns_of_the_constraint(db: Te
         .unwrap();
 
     let mut stmt = conn
-        .prepare("SELECT count(*) FROM pg_constraint WHERE conrelid = 'pkt'::regclass")
+        .prepare(
+            "SELECT count(*) FROM pg_constraint \
+             WHERE conrelid = 'pkt'::regclass AND contype = 'p'",
+        )
         .unwrap();
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
@@ -4526,8 +4529,8 @@ fn test_postgres_catalog_conkey_any_matches_the_columns_of_the_constraint(db: Te
     let mut stmt = conn
         .prepare(
             "SELECT a.attname FROM pg_attribute a, pg_constraint c \
-             WHERE c.conrelid = 'pkt'::regclass AND a.attrelid = c.conrelid \
-             AND a.attnum = ANY(c.conkey) ORDER BY a.attnum",
+             WHERE c.conrelid = 'pkt'::regclass AND c.contype = 'p' \
+             AND a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) ORDER BY a.attnum",
         )
         .unwrap();
     let rows = stmt.run_collect_rows().unwrap();
@@ -4677,7 +4680,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_attrdef', 'pg_depend', 'pg_description', 'pg_enum', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_constraint', 'pg_namespace', 'pg_policy', 'pg_sequence', 'pg_type') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_attrdef', 'pg_depend', 'pg_description', 'pg_enum', 'pg_foreign_server', 'pg_event_trigger', 'pg_foreign_data_wrapper', 'pg_index', 'pg_init_privs', 'pg_largeobject_metadata', 'pg_class', 'pg_constraint', 'pg_default_acl', 'pg_namespace', 'pg_parameter_acl', 'pg_policy', 'pg_publication', 'pg_publication_namespace', 'pg_publication_rel', 'pg_sequence', 'pg_subscription', 'pg_statistic_ext', 'pg_trigger', 'pg_type', 'pg_user_mapping', 'pg_transform') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {

@@ -2532,11 +2532,11 @@ fn emit_fk_referenced_parent_violation(
             .collect(),
         violation_regs: parent_key_regs.into(),
         row_values: false,
-        foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
+        foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
             restrict: fails_at_once,
-        }),
+        })),
     };
     emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 

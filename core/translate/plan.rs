@@ -749,6 +749,12 @@ impl Plan {
     ///
     /// Panics if called on a DELETE or UPDATE plan, which have no result
     /// columns.
+    #[turso_macros::spec(requires: match self {
+        Plan::CompoundSelect { left, right_most, .. } => left
+            .iter()
+            .all(|(plan, _)| plan.result_columns.len() == right_most.result_columns.len()),
+        _ => true,
+    })]
     pub(super) fn select_result_columns(&self) -> &[ResultSetColumn] {
         match self {
             Plan::Select(select_plan) => &select_plan.result_columns,
@@ -966,6 +972,10 @@ impl QueryDestination {
         }
     }
 }
+
+/// The join order of a query. Most queries read one table, so the order
+/// keeps one member inline and needs no allocation for it.
+pub(super) type JoinOrder = smallvec::SmallVec<[JoinOrderMember; 1]>;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JoinOrderMember {
@@ -1331,7 +1341,7 @@ pub(super) enum SimpleAggregate {
 pub struct SelectPlan {
     pub(crate) table_references: TableReferences,
     /// The order in which the tables are joined. Tables have usize Ids (their index in joined_tables)
-    pub(super) join_order: Vec<JoinOrderMember>,
+    pub(super) join_order: JoinOrder,
     /// the columns inside SELECT ... FROM
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,
@@ -1944,6 +1954,12 @@ pub(crate) fn unqualified_column_sources<'a, S>(
 /// ```
 ///
 /// The planner and view metadata both use this, so they report the same errors.
+#[turso_macros::spec(ensures: |out| match out {
+    Ok(found) => (has_right_or_full_join || found.len() <= 1)
+        && found.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && found.last().is_none_or(|&(source_index, _)| source_index < sources.len()),
+    Err(_) => true,
+})]
 pub(crate) fn left_using_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
@@ -2195,6 +2211,16 @@ pub struct TableReferences {
     joined_tables: Vec<JoinedTable>,
     /// Tables from outer scopes that are referenced in this query scope.
     outer_query_refs: Vec<OuterQueryReference>,
+    /// None until the first record: see [ScopeRecords].
+    records: Option<Box<ScopeRecords>>,
+}
+
+/// The records of a [TableReferences] that only scalar subqueries and joins
+/// that hide tables from their ON condition add. Each plan, program builder
+/// and prepared program keeps a [TableReferences], and most queries add no
+/// record, so the lists are boxed at the first record.
+#[derive(Debug, Clone, Default)]
+struct ScopeRecords {
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
     /// The right table of each join whose ON condition cannot name some joined
@@ -2238,8 +2264,7 @@ impl TableReferences {
         Self {
             joined_tables,
             outer_query_refs,
-            scalar_subquery_affinities: Vec::new(),
-            join_condition_hidden_tables: Vec::new(),
+            records: None,
         }
     }
 
@@ -2252,8 +2277,16 @@ impl TableReferences {
         Self {
             joined_tables: vec![target_table],
             outer_query_refs: from_tables.outer_query_refs.to_vec(),
-            scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
-            join_condition_hidden_tables: Vec::new(),
+            records: from_tables
+                .records
+                .as_deref()
+                .filter(|records| !records.scalar_subquery_affinities.is_empty())
+                .map(|records| {
+                    Box::new(ScopeRecords {
+                        scalar_subquery_affinities: records.scalar_subquery_affinities.clone(),
+                        join_condition_hidden_tables: Vec::new(),
+                    })
+                }),
         }
     }
 
@@ -2261,8 +2294,7 @@ impl TableReferences {
         Self {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
-            scalar_subquery_affinities: Vec::new(),
-            join_condition_hidden_tables: Vec::new(),
+            records: None,
         }
     }
 
@@ -2300,21 +2332,31 @@ impl TableReferences {
         subquery_id: TableInternalId,
         affinity: Affinity,
     ) {
-        self.scalar_subquery_affinities
+        self.records_mut()
+            .scalar_subquery_affinities
             .push((subquery_id, affinity));
     }
 
     /// Take the recorded affinities of `other`, for when its WHERE terms move into this query.
     pub(super) fn take_scalar_subquery_affinities_from(&mut self, other: &mut TableReferences) {
-        self.scalar_subquery_affinities
-            .append(&mut other.scalar_subquery_affinities);
+        let Some(other_records) = other.records.as_deref_mut() else {
+            return;
+        };
+        if other_records.scalar_subquery_affinities.is_empty() {
+            return;
+        }
+        self.records_mut()
+            .scalar_subquery_affinities
+            .append(&mut other_records.scalar_subquery_affinities);
     }
 
     pub(super) fn scalar_subquery_affinity(
         &self,
         subquery_id: TableInternalId,
     ) -> Option<Affinity> {
-        self.scalar_subquery_affinities
+        self.records
+            .as_deref()?
+            .scalar_subquery_affinities
             .iter()
             .find(|(id, _)| *id == subquery_id)
             .map(|(_, affinity)| *affinity)
@@ -2326,7 +2368,8 @@ impl TableReferences {
         right_table: TableInternalId,
         hidden: Vec<TableInternalId>,
     ) {
-        self.join_condition_hidden_tables
+        self.records_mut()
+            .join_condition_hidden_tables
             .push((right_table, hidden));
     }
 
@@ -2335,10 +2378,20 @@ impl TableReferences {
         let WhereTermOrigin::Join(join) = origin else {
             return &[];
         };
-        self.join_condition_hidden_tables
-            .iter()
-            .find(|(id, _)| *id == join.right_table())
+        self.records
+            .as_deref()
+            .and_then(|records| {
+                records
+                    .join_condition_hidden_tables
+                    .iter()
+                    .find(|(id, _)| *id == join.right_table())
+            })
             .map_or(&[], |(_, hidden)| hidden)
+    }
+
+    /// The rare records, made if the references have none, for an insert.
+    fn records_mut(&mut self) -> &mut ScopeRecords {
+        self.records.get_or_insert_with(Box::default)
     }
 
     /// Returns an immutable reference to the [JoinedTable]s in the query plan.
@@ -2689,8 +2742,7 @@ impl TableReferences {
         let TableReferences {
             joined_tables,
             outer_query_refs,
-            scalar_subquery_affinities,
-            join_condition_hidden_tables,
+            records,
         } = other;
 
         // Avoid `Vec::extend` here: `JoinedTable` is large, and many prepare
@@ -2699,14 +2751,20 @@ impl TableReferences {
         // and copying every element into a fresh buffer.
         take_or_append(&mut self.joined_tables, joined_tables);
         take_or_append(&mut self.outer_query_refs, outer_query_refs);
-        take_or_append(
-            &mut self.scalar_subquery_affinities,
-            scalar_subquery_affinities,
-        );
-        take_or_append(
-            &mut self.join_condition_hidden_tables,
-            join_condition_hidden_tables,
-        );
+        if let Some(mut records) = records {
+            if let Some(own) = self.records.as_deref_mut() {
+                take_or_append(
+                    &mut own.scalar_subquery_affinities,
+                    std::mem::take(&mut records.scalar_subquery_affinities),
+                );
+                take_or_append(
+                    &mut own.join_condition_hidden_tables,
+                    std::mem::take(&mut records.join_condition_hidden_tables),
+                );
+            } else {
+                self.records = Some(records);
+            }
+        }
     }
 }
 
@@ -2962,6 +3020,7 @@ impl<T: From<usize>> BitSet<T>
 where
     usize: From<T>,
 {
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub fn set(&mut self, index: T) -> Result<(), alloc::TryReserveError> {
         let index: usize = index.into();
@@ -2977,7 +3036,16 @@ where
     fn set_overflow_bit(&mut self, index: usize) -> Result<(), alloc::TryReserveError> {
         let overflow_idx = (index - Self::INLINE_BITS) / 64;
         let bit = (index - Self::INLINE_BITS) % 64;
-        let overflow = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let overflow = match &mut self.overflow {
+            Some(overflow) => overflow,
+            None => {
+                let mut overflow = alloc::vec![];
+                overflow.try_reserve(overflow_idx + 1)?;
+                self.overflow.insert(overflow)
+            }
+        };
         if overflow_idx >= overflow.len() {
             overflow.try_reserve(overflow_idx + 1 - overflow.len())?;
             overflow.resize(overflow_idx + 1, 0);
@@ -3002,6 +3070,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     pub fn clear(&mut self, index: T) {
         let index: usize = index.into();
         if index < Self::INLINE_BITS {
@@ -3070,6 +3139,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     fn subtract(&mut self, other: &Self) {
         self.inline &= !other.inline;
         if let (Some(self_ov), Some(other_ov)) = (&mut self.overflow, &other.overflow) {
@@ -3080,6 +3150,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub(super) fn union_with(&mut self, other: &Self) -> Result<(), alloc::TryReserveError> {
         self.inline |= other.inline;
@@ -3092,7 +3163,16 @@ where
     #[cold]
     #[inline(never)]
     fn union_overflow_with(&mut self, other_ov: &[u64]) -> Result<(), alloc::TryReserveError> {
-        let self_ov = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let self_ov = match &mut self.overflow {
+            Some(self_ov) => self_ov,
+            None => {
+                let mut self_ov = alloc::vec![];
+                self_ov.try_reserve(other_ov.len())?;
+                self.overflow.insert(self_ov)
+            }
+        };
         if self_ov.len() < other_ov.len() {
             self_ov.try_reserve(other_ov.len() - self_ov.len())?;
             self_ov.resize(other_ov.len(), 0);
@@ -3213,6 +3293,10 @@ where
 impl<T> TryFrom<u128> for BitSet<T> {
     type Error = alloc::TryReserveError;
 
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(set) => set.overflow_is_trimmed(),
+        Err(_) => true,
+    })]
     fn try_from(from: u128) -> Result<Self, Self::Error> {
         let high = (from >> 64) as u64;
         let overflow = match high != 0 {
@@ -3224,6 +3308,18 @@ impl<T> TryFrom<u128> for BitSet<T> {
             overflow,
             _phantom: PhantomData,
         })
+    }
+}
+
+#[cfg(anodized_panic)]
+impl<T> BitSet<T> {
+    /// Checks the invariant of `overflow`: it is `None`, or its last word is
+    /// not zero.
+    #[cfg(anodized_panic)]
+    fn overflow_is_trimmed(&self) -> bool {
+        self.overflow
+            .as_ref()
+            .is_none_or(|ov| ov.last().is_some_and(|&word| word != 0))
     }
 }
 
@@ -5184,6 +5280,10 @@ impl NonFromClauseSubquery {
     /// the right-most loop that makes those tables available. For hash joins, this
     /// may map a build-table reference to the probe loop where its rows are produced.
     /// The optimizer can choose a later loop when that loop needs fewer calls.
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(EvalAt::Loop(i)) => *i < join_order.len(),
+        _ => true,
+    })]
     pub(super) fn get_eval_at(
         &self,
         join_order: &[JoinOrderMember],
@@ -6165,6 +6265,16 @@ mod tests {
             "final count mismatch, seed={seed}"
         );
         Ok(())
+    }
+
+    /// A failed reservation must leave the set unchanged. The index `usize::MAX`
+    /// needs about 2^61 bytes of overflow words, so the allocator refuses it.
+    #[test]
+    fn test_bitset_failed_set_keeps_set_empty() {
+        let mut mask: BitSet = BitSet::default();
+        assert!(mask.set(usize::MAX).is_err());
+        assert!(mask.is_empty());
+        assert_eq!(mask, BitSet::default());
     }
 
     #[test]

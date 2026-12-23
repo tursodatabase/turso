@@ -95,28 +95,60 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_namespace`, `pg_attribute`, `pg_type` (the built-in types that tursopg supports, with the values of PostgreSQL 18, the array of each, and the enum and domain types of the schema; a type without a row is not supported),
 `pg_enum`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
 `pg_database`, `pg_roles` (built-in `postgres` superuser and `pg_database_owner`, and roles from `CREATE ROLE`), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
-`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info`. Present but
+`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info` and
+`pg_get_sequence_data` (only as a function in FROM). Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
-`pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
+`pg_foreign_table`, `pg_user_mapping`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
+`pg_attribute`, `pg_proc` and `pg_database` have the columns of PostgreSQL 18, in its order.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
 `schema "pg_toast" does not exist`, where PostgreSQL creates the type.
-`pg_class` is a virtual table with all 34 PostgreSQL 18 columns and a hidden
-`tableoid`. It combines user relation rows from a private physical table with
-built-in catalog rows from the running binary. DDL updates the physical rows
-in the same transaction, and schema loading rejects missing or orphaned user
-identities. Column counts, check counts, index presence and ACL display text
-are derived from the current schema and roles instead of stored a second time.
+`pg_class` is a stored catalog with all 34 PostgreSQL 18 columns and a hidden
+`tableoid`. The stored table has the name, the columns and the indexes of
+PostgreSQL's `pg_class`, and it holds the rows of the user relations. A read
+adds built-in rows from the running binary. The binary has the 415 rows of a
+new PostgreSQL 18 database, and a read shows the 58 rows of the relations
+that tursopg serves: the implemented catalogs and views, and the catalogs
+that are present but always empty. The other rows are hidden: the indexes of
+the catalogs, the relations of `pg_toast` and `information_schema`, and the
+catalogs and views that tursopg does not have, such as `pg_stat_activity`.
+DDL updates the stored rows in the same
+transaction, and schema loading rejects missing or orphaned user identities.
+`relnatts`, `relchecks` and `relhasindex` are stored: ADD COLUMN, DROP COLUMN
+and ADD CONSTRAINT update them, and `relhasindex` stays true after the last
+index of a table is dropped, as in PostgreSQL before a VACUUM. `relacl` is
+stored with role names, as `pg_namespace.nspacl` is. The privileges on columns
+are in a private table, because `pg_attribute` is not a stored catalog.
 Changes to built-in catalog definitions do not require file updates.
 Views report zero pages and an unknown row estimate (`reltuples = -1`). Stored
 relations report initial estimates; collected PostgreSQL planner statistics are
 not implemented.
-Catalog indexes are not implemented, so built-in catalogs report
-`relhasindex = false`; PostgreSQL reports true for its indexed catalogs.
+The built-in rows have the values of PostgreSQL, also where tursopg differs:
+`relhasindex` is true for a catalog, and `pg_class` shows no row for the
+indexes of the catalogs.
 `pg_init_privs` has the 229 rows of a new PostgreSQL 18 database: the
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_largeobject_metadata` is a stored table with no rows, because large objects
+are not supported. `lomacl` has the type `text`, where PostgreSQL has
+`aclitem[]`, so the array operators `@>`, `<@` and `&&` do not accept it.
+`pg_parameter_acl` is a stored table with no rows: `GRANT ... ON PARAMETER`,
+which writes it in PostgreSQL, is not supported. `pg_class` lists it as a shared
+catalog. `paracl` has the type `text`, where PostgreSQL has `aclitem[]`.
+`pg_publication` is a stored table with no rows and the columns of PostgreSQL 18:
+`CREATE PUBLICATION`, which writes it in PostgreSQL, is not supported.
+`pg_subscription` has the columns of PostgreSQL 18, except that `subskiplsn`
+is `text`, and a row in `pg_class`. It is always empty: subscriptions are not
+supported, and no statement writes the catalog.
+`pg_default_acl` has the columns and the indexes of PostgreSQL 18 and a row in
+`pg_class`. It has no rows, because ALTER DEFAULT PRIVILEGES is not supported.
+`defaclacl` has the type `text`, where PostgreSQL has `aclitem[]`.
+`pg_transform` is a stored table with the columns and the indexes of
+PostgreSQL 18. It has no rows, because no statement writes it: `CREATE
+TRANSFORM` is not supported.
+`pg_foreign_data_wrapper` is a stored table with no rows: no statement writes
+it. `fdwacl` has the type `text`, where PostgreSQL has `aclitem[]`.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey` and `indoption` hold the columns of the index and
@@ -141,7 +173,7 @@ condition that it cannot print in that form, it prints the text that
 `CREATE POLICY` wrote. A policy that names `PUBLIC` and other roles has
 `polroles = '{0}'`, as in PostgreSQL.
 `pg_constraint` is a stored table with one row for each PRIMARY KEY, UNIQUE,
-FOREIGN KEY and CHECK constraint of a table. A constraint gets its oid when it
+FOREIGN KEY, CHECK and NOT NULL constraint of a table. A constraint gets its oid when it
 is made and keeps it. It also shows the rows of the constraints of
 PostgreSQL's system catalogs, which come from the running binary. `conkey` and
 `confkey` are arrays of column numbers, and `conindid` is the index that
@@ -153,8 +185,21 @@ only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
 are in the order in which PostgreSQL makes the constraints of a table, but
 the CHECK constraints of a table come before those of its columns. Two
 constraints of a new table with the same name are refused with 42710. A
-table has no rows for its NOT NULL constraints (`contype` `n` in
-PostgreSQL 18), and a domain has no rows for its CHECK constraints.
+column that is NOT NULL has a row with `contype` `n`, as in PostgreSQL 18:
+a column with NOT NULL, a column of a PRIMARY KEY, a serial column and an
+identity column, in CREATE TABLE and in ALTER TABLE ADD COLUMN. The row has
+the name `<table>_<column>_not_null`, or the name that `CONSTRAINT name NOT
+NULL` wrote, and `pg_get_constraintdef` prints it as `NOT NULL column`. The
+rows have the order and the names that PostgreSQL gives them, and a name that
+PostgreSQL refuses is refused with the same SQLSTATE (42710, 23505 or XX000).
+The 23505 error for a name that the table has already has no DETAIL. The
+constraint keeps its name when the column or the table gets a new name. Only
+the row has the name of the constraint, so a table of a database that an
+earlier version wrote has no such rows. A NOT NULL table constraint (`NOT NULL
+column`), ADD CONSTRAINT ... NOT NULL, SET NOT NULL, DROP NOT NULL and DROP
+CONSTRAINT are refused with 0A000, so the rows of a column change only when
+the column is dropped. A domain has no rows for its NOT NULL and CHECK
+constraints.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own
@@ -251,9 +296,13 @@ in the frontend.
 A literal next to a numeric that the engine stores as a double, and that a double does not keep exactly (`n = '9007199254740993'`), fails with 0A000, where PostgreSQL compares all the digits of a numeric. Still different from PostgreSQL: a literal next to an integer that has no registered type, such as an integer written in the statement or the result of a function, is checked
 against the range of bigint, a literal that is NaN, an infinity or a numeric past the range
 of a double next to a numeric is compared as text, `x IS DISTINCT FROM y` does not choose an operator unless an operand is a string literal, and `-'1'` is -1 where PostgreSQL fails with 42725.
-`pg_statistic_ext` exposes the hidden system column
-`tableoid` for pg_dump discovery. `pg_trigger` exposes `tgparentid` for
-parent-trigger lookup and hidden `tableoid` during dump discovery.
+`pg_statistic_ext` is a stored table with the columns and the indexes of
+PostgreSQL 18. No statement writes it, because `CREATE STATISTICS` is not
+supported, so it has no rows. `stxexprs` has the type `text`, where
+PostgreSQL has `pg_node_tree`. It exposes the hidden system column
+`tableoid` for pg_dump discovery. `pg_trigger` has the columns of
+PostgreSQL 18, such as `tgparentid` for parent-trigger lookup, and hidden
+`tableoid` during dump discovery.
 `pg_rewrite` also exposes hidden `tableoid` for rule discovery, and `pg_policy`
 exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
@@ -510,7 +559,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | date, timestamp and timestamptz data types | 🟡 Partial | Registered types. A date is stored as the days and a timestamp or timestamptz as the microseconds since 2000-01-01, as PostgreSQL stores them, so the stored numbers sort as the values do; `infinity` and `-infinity` are the largest and the smallest number. The OUTPUT writes the ISO style (`2024-01-05`, `2024-01-05 10:00:00.5`, `2024-01-05 10:00:00+00`, and ` BC` for the years before 1) in a result, `COPY`, an array, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `date_in`, `timestamp_in` and `timestamptz_in` read it, in a literal, a cast, a column, a default and a parameter: the ISO, month-name, slash, compact (`20240105`, `240105`), day-of-year, Julian, `T` and AM/PM forms, BC, `epoch`, `infinity`, `now`, `today`, `tomorrow` and `yesterday`, an offset or an abbreviation of PostgreSQL's default set, a zone of the time zone database (`Europe/Helsinki`, in any letter case) and a POSIX zone such as `utc+3` or `est5edt`; an abbreviation that PostgreSQL resolves with the rules of a zone, such as `MSK`, has the offset that it has in that zone around the date of the text. It was checked against PostgreSQL 18 on 8000 generated texts for each type. The session time zone is UTC, so a timestamptz is written in UTC. `AT TIME ZONE` and `timezone(zone, value)` work on a timestamp, a timestamptz, a date and an untyped literal, with the rules of the zone: the zone is an abbreviation of a fixed offset (`EST`), which PostgreSQL tries first, or an abbreviation that PostgreSQL resolves with the rules of a zone (`MSK`), which has the offset it has in its zone around the instant, or a zone of the database or a POSIX zone; an infinity stays one, and a result out of range fails with 22008. A zone given as an interval, and a `time`, fail with 0A000. The comparisons have the rows of `pg_operator`, also between the three types, and a string literal is read as the type; `date + integer`, `integer + date`, `date - integer` and `date - date` run the functions of their rows; `date_trunc` works on the stored number and fails with 22008 outside the range; `date_trunc(field, timestamptz, zone)` cuts the time down in the zone. A cast between the three types, and from and to text, follows `pg_cast`; any other cast fails with 42846. Gaps: `now` read as text is the clock when it is read, not the time the transaction started; the types have no arrays and no precision modifier; the binary format is refused. |
 | inet and cidr data types | 🟡 Partial | Registered types stored as the bytes of PostgreSQL's `inet_struct` (the family, the number of mask bits and the address). They are written as `network_out` writes them: inet without `/32` or `/128`, cidr with its mask, and a cast to text and `||` write the mask as `network_show` does. Text is read as `network_in` reads it in a literal, a cast, a column, a default and a parameter: the same IPv4 and IPv6 forms, cidr takes the abbreviated and hexadecimal forms and refuses bits to the right of the mask, and a bad text fails with 22P02. The values sort as `network_cmp` does: by family, then the network bits, the mask length and the address, so ORDER BY, DISTINCT, GROUP BY, UNIQUE, an index, `min` and `max` follow it. The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` for inet, a cidr takes them through its implicit cast, and a string literal is read as an inet, also in `IN`; a comparison with another type fails with 42883. The operators `<<`, `>>`, `&&`, `~`, `&`, `\|`, `+` and `-`, and the functions `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge` and `inet_same_family` run the functions of `network.c` of PostgreSQL, and give its answers and errors. A parameter or a literal of unknown type next to an inet, or as the argument of one of these functions, is read as an inet. A column of inet or cidr that an older version wrote holds text, and is not converted. A function that PostgreSQL has for text, such as `lower` and `length`, fails with 42883 for an inet, as it does there, because an inet casts to text only by assignment. `pg_cast` has the cast of cidr to inet and of inet to cidr, which clears the bits to the right of the mask; a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the operators `<<=` and `>>=` fail with 0A000, because the parser does not read them; the functions of inet fail with 42883 where a CHECK constraint, a generated column or an index expression calls them, because those expressions do not choose their functions; the functions that take any type (`concat`, `concat_ws`, `format`, `to_jsonb`, `array_to_string`) fail with 42883 for an inet, where PostgreSQL writes it with its output function, because the engine would write its stored bytes; a column of an array of inet or cidr is refused |
 | macaddr and macaddr8 data types | 🟡 Partial | Registered types stored as their 6 or 8 bytes, which sort as the values do, and written as `08:00:2b:01:02:03` by their OUTPUT, in a result, `COPY`, an array, a cast to text and `||`. Text is read as `macaddr_in` and `macaddr8_in` read it in a literal, a cast, a column, a default and a parameter: the same separators and groupings, a six-byte macaddr8 gets `ff:fe` after its third byte, and a bad text fails with 22P02 (22003 for a macaddr byte above 255). The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` and read a string literal as the type, also in `IN`; a comparison with another type fails with 42883, as in PostgreSQL. ORDER BY, DISTINCT, GROUP BY, UNIQUE and an index work. The types have no rows in `pg_cast`, so a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the casts between macaddr and macaddr8 and the operators `~`, `&` and `\|` fail where PostgreSQL has them; `trunc(macaddr)` gives NULL; `macaddr = macaddr8` fails with 42883 where PostgreSQL gives 42725 |
-| "char" data type | 🟡 Partial | The one-byte type, not `char(n)`. It is a registered type stored as the byte, a number from 0 to 255, so the values sort as unsigned bytes. Text is read as `charin` reads it: the first byte of the text, a backslash and three octal digits as that byte, and nothing as the byte 0. The OUTPUT writes the character, nothing for 0, and a backslash with three octal digits above 127. The comparisons have the rows of `pg_operator`, and a comparison with a text, a varchar or a bpchar casts the `"char"` to text. A function that takes text gets the `"char"` as text. `pg_cast` has the casts to and from int4, text, varchar and bpchar, and a cast to or from any other type fails with 42846. The catalog columns of that type (`relkind`, `typtype`, `contype`, `prokind` and the others of the tables that tursopg serves) are `"char"` columns: their rows are made as text and the table gives the engine the byte, and the internal table that stores the relations of `pg_class` keeps the letters. A gap, because the engine holds a `"char"` as a number and this path does not convert it: the regex operators and `SIMILAR TO` on a `"char"` never match, because the translator makes them calls of the engine's regex function. Also a quoted `"CHAR"` is read as `"char"`, because the type registry of the engine matches type names without regard to case; the binary format is refused |
+| "char" data type | 🟡 Partial | The one-byte type, not `char(n)`. It is a registered type stored as the byte, a number from 0 to 255, so the values sort as unsigned bytes. Text is read as `charin` reads it: the first byte of the text, a backslash and three octal digits as that byte, and nothing as the byte 0. The OUTPUT writes the character, nothing for 0, and a backslash with three octal digits above 127. The comparisons have the rows of `pg_operator`, and a comparison with a text, a varchar or a bpchar casts the `"char"` to text. A function that takes text gets the `"char"` as text. `pg_cast` has the casts to and from int4, text, varchar and bpchar, and a cast to or from any other type fails with 42846. The catalog columns of that type (`relkind`, `typtype`, `contype`, `prokind` and the others of the tables that tursopg serves) are `"char"` columns: their rows are made as text and the table gives the engine the byte, and the stored catalogs keep the byte. A gap, because the engine holds a `"char"` as a number and this path does not convert it: the regex operators and `SIMILAR TO` on a `"char"` never match, because the translator makes them calls of the engine's regex function. Also a quoted `"CHAR"` is read as `"char"`, because the type registry of the engine matches type names without regard to case; the binary format is refused |
 | time data type | 🟡 Partial | A registered type, stored as the microseconds since midnight, so the stored numbers sort as the values do, and `24:00:00` is the largest. The OUTPUT writes `10:00:00.5`, in a result, `COPY`, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `time_in` reads it (`DecodeTimeOnly`): a date and a time zone in the text are read and left out, as are the other forms of the timestamp INPUT, and a date alone, `epoch`, `infinity`, `today` and a month name fail with 22007. The comparisons have the rows of `pg_operator`, and a string literal is read as the type; a time compared with a date or a timestamp, or with an integer, fails, and a time compared with an interval is cast to an interval. A timestamp, timestamptz or interval casts to a time, which is the time of the day or the part of the interval below one day, and a time casts to an interval. `time ± interval`, `interval + time`, `time - time`, `date + time` and `time + date` are rows of `pg_operator`. Any other operator on a time (`time * 2`, `-time`, `timestamp + time`, `date - time`) runs as the operator of interval, as in PostgreSQL, and `time + time` fails with 42725. `sum` and `avg` of a time give an interval. `LOCALTIME` is `now()::time`. Gaps: the type has no arrays and no precision modifier; the binary format is refused. |
 | Multiranges | ❌ Not supported | |
 | NULLs in Array | ✅ Supported | `ARRAY[1, NULL, 3]` round-trips |
@@ -1005,7 +1054,6 @@ Not applicable: the Turso Postgres frontend is Rust and builds on every
 platform Turso supports; PostgreSQL's platform/compiler feature entries do
 not carry over.
 
-Only implemented catalogs have relation identities in `pg_class`; empty
-compatibility placeholders do not. Catalog relation identities come from the running binary. They use
-PostgreSQL 18's OIDs in `pg_catalog`. Their attribute counts describe the columns
-that this frontend exposes, and `pg_attribute` lists those same columns.
+Each built-in relation that tursopg serves has its row in `pg_class`, with
+PostgreSQL 18's OID and values. The rows come from the running binary.
+`pg_attribute` lists the columns of the same relations.

@@ -65,6 +65,7 @@ mod unnest;
 pub use catalog::{PostgresDialect, TypingMode};
 pub use copy::CopyTextEncoder;
 pub use error::{sql_parse_error, sqlstate_error, Error, ErrorReport, Result};
+pub use functions::SERVER_VERSION;
 pub use open::{open_database_async, OpenDatabaseState};
 pub use pg_type::type_input;
 pub use session::PgConnection as Connection;
