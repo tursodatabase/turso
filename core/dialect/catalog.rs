@@ -165,6 +165,9 @@ pub struct StoredSchemaRow<'a> {
     /// The text that the dialect stored for the object. None if it stored none.
     #[keep_visibility("a catalog outside core reads it to build the object")]
     pub definition: Option<&'a str>,
+    /// The table that VCreate made, when the statement that stored the row reads it. The
+    /// schema gets this table, because a second call to the module makes another one.
+    pub(crate) created_virtual_table: Option<&'a crate::sync::Arc<VirtualTable>>,
 }
 
 /// The rows of [`Catalog::state_tables`] that [`Catalog::build_schema`] gets.

@@ -335,6 +335,7 @@ impl LoadStep for SchemaRows {
                 table_name,
                 root_page,
                 definition: sql,
+                created_virtual_table: None,
             },
             &self.conn.syms.read(),
             unbuilt,

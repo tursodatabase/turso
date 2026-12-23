@@ -1278,6 +1278,8 @@ pub struct ProgramState {
     #[cfg(feature = "json")]
     json_cache: JsonCacheCell,
     active_op_state: ActiveOpStateSlot,
+    /// The table that VCreate made. The ParseSchema of the same statement adds it to the schema.
+    created_virtual_table: Option<Arc<crate::VirtualTable>>,
     seek_state: OpSeekState,
     /// Metrics collected for the lifetime of this prepared statement.
     /// `vm_steps` and `insn_executed` leave out the instructions that the
@@ -1481,6 +1483,7 @@ impl ProgramState {
             #[cfg(feature = "json")]
             json_cache: JsonCacheCell::new(),
             active_op_state: ActiveOpStateSlot::default(),
+            created_virtual_table: None,
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
             cursor_work: new_cursor_work_handle(),
@@ -1721,6 +1724,7 @@ impl ProgramState {
         // replacing commit_state with Ready.
         self.commit_state.cleanup_mvcc_checkpoint_state();
         self.active_op_state.clear();
+        self.created_virtual_table = None;
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
         // Drop any in-flight sequence inner-tx commit-state-machine. If

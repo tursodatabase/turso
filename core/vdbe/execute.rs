@@ -1570,9 +1570,7 @@ pub(super) fn op_vcreate(
         args,
         &conn.syms.read(),
     )?;
-    {
-        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
-    }
+    state.created_virtual_table = Some(table);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -1789,7 +1787,6 @@ pub(super) fn op_vdestroy(
         .vtab_txn_states
         .write()
         .retain(|other| other.id() != table.id());
-    Arc::make_mut(&mut connection.syms.write().vtabs).remove(&table.name);
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -14711,6 +14708,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 } else {
                     None
                 };
+                let mut created_virtual_table = state.created_virtual_table.take();
                 let syms = conn.syms.read();
                 let dialect = conn.dialect();
                 conn.with_database_schema_mut(db, |schema| {
@@ -14720,6 +14718,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     };
                     let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
+                        let created_virtual_table =
+                            created_virtual_table.take_if(|table| table.name == row.name);
                         dialect.catalog().add_stored_row(
                             schema,
                             &crate::dialect::StoredSchemaRow {
@@ -14728,6 +14728,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                                 table_name: &row.tbl_name,
                                 root_page: row.root_page,
                                 definition: row.sql.as_deref(),
+                                created_virtual_table: created_virtual_table.as_ref(),
                             },
                             &syms,
                             &mut unbuilt,
