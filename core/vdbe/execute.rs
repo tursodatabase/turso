@@ -4232,18 +4232,15 @@ fn op_transaction_inner(
                     match (current_state, write) {
                         // pending state means that we tried beginning a tx and the method returned IO.
                         // instead of ending the read tx, just update the state to pending.
-                        (TransactionState::PendingUpgrade { .. }, write) => {
-                            turso_assert!(
-                                write,
-                                "pending upgrade should only be set for write transactions"
-                            );
-                            (
-                                TransactionState::Write {
-                                    schema_did_change: false,
-                                },
-                                true,
-                            )
-                        }
+                        (TransactionState::PendingUpgrade { .. }, true) => (
+                            TransactionState::Write {
+                                schema_did_change: false,
+                            },
+                            true,
+                        ),
+                        // Another statement waits for its write transaction.
+                        // It has opened the read transaction already.
+                        (TransactionState::PendingUpgrade { .. }, false) => (current_state, false),
                         (TransactionState::Write { schema_did_change }, true) => {
                             (TransactionState::Write { schema_did_change }, false)
                         }

@@ -468,6 +468,62 @@ fn busy_begin_immediate_is_the_one_writer() {
     }
 }
 
+/// A SELECT that runs while the first write to a new database waits for
+/// page 1 reads an empty database, and does not end the transaction that the
+/// write opens. The SELECT starts at each I/O point of the other statement.
+#[test]
+fn select_while_a_write_transaction_starts() {
+    let starts: [(&[&str], &str); 3] = [
+        (&[], "CREATE TABLE t(x)"),
+        (&["BEGIN"], "CREATE TABLE t(x)"),
+        (&[], "BEGIN IMMEDIATE"),
+    ];
+    for (case, (setup, start)) in starts.into_iter().enumerate() {
+        let mut delay = 0;
+        loop {
+            let io = Arc::new(QueuedIo::new());
+            let (_db, conn) = open(&io, &format!("select-and-start-{case}-{delay}.db"));
+            for sql in setup {
+                conn.execute(sql).unwrap();
+            }
+            let mut start_stmt = conn.prepare(start).unwrap();
+            let mut select = conn.prepare("SELECT * FROM sqlite_schema").unwrap();
+            let mut done = false;
+            for turn in 0..=delay {
+                done = matches!(start_stmt.step().unwrap(), StepResult::Done);
+                if done {
+                    break;
+                }
+                if turn < delay {
+                    io.step_one().unwrap();
+                }
+            }
+            if done {
+                break;
+            }
+            loop {
+                match select.step() {
+                    Ok(StepResult::Done) => break,
+                    Ok(StepResult::IO) => drop(io.step_one().unwrap()),
+                    // The write is in its commit already.
+                    Err(LimboError::StatementsInProgress(_)) => break,
+                    result => panic!("SELECT in {start} after {delay}: {result:?}"),
+                }
+            }
+            drop(select);
+            finish(&io, &mut start_stmt);
+            drop(start_stmt);
+            if !conn.get_auto_commit() {
+                conn.execute("COMMIT").unwrap();
+            }
+            conn.execute("CREATE TABLE IF NOT EXISTS t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            delay += 1;
+        }
+        assert!(delay > 1, "{start} never waited for I/O");
+    }
+}
+
 /// COMMIT and ROLLBACK are rejected while a statement of the transaction
 /// waits for its write transaction. BEGIN IMMEDIATE fails in the end, because
 /// a transaction is open, but it opens the write transaction first.
