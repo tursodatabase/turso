@@ -353,6 +353,14 @@ pub(crate) fn float8out_internal(num: f64, extra_float_digits: i32) -> String {
     ascii
 }
 
+/// `value` as the conversion `%g` of PostgreSQL's `snprintf` writes it: 6
+/// significant digits, `NaN` and `Infinity`. [float8out_internal] writes
+/// `DBL_DIG + extra_float_digits` significant digits with the same code
+/// when `extra_float_digits` is not positive.
+pub(super) fn percent_g(value: f64) -> String {
+    float8out_internal(value, 6 - DBL_DIG)
+}
+
 fn float4abs(call: &Call<'_>) -> Result<Value> {
     Ok(datum::float4(call.float4(0).abs()))
 }
