@@ -2335,8 +2335,9 @@ struct BoundInsertValues {
     inserting_multiple_rows: bool,
 }
 
-/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or a typed
-/// dialect's ARRAY sublink).
+/// Check if an expression contains a subquery (Subquery, InSelect, InTable, Exists, or a
+/// typed dialect's ARRAY sublink). `x IN t` reads the table `t` with a subquery, as the
+/// binder plans it.
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
 pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
@@ -2349,7 +2350,7 @@ pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
         if is_array_sublink
             || matches!(
                 e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
+                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::InTable { .. } | Expr::Exists(_)
             )
         {
             found_subquery = true;

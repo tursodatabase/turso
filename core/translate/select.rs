@@ -2602,10 +2602,21 @@ fn resolve_compound_order_by_expr(
         // term matches no column when no arm matches.
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
+        // The term is only compared with the result columns, so the error
+        // that the binder holds for a misused aggregate call is dropped.
+        let held_error = std::cell::RefCell::new(None);
         let term_scope = BindScope {
             completion: crate::translate::expr::FinishMode::Place(
                 crate::dialect::ExprClauseKind::SortOrGroup,
             ),
+            // As in SQLite's resolveOrderByTermToExprList (NC_AllowAgg), the
+            // term can call an aggregate function, such as `count(*)`.
+            allows_aggregates: true,
+            // The name context of that function has no enclosing one (its
+            // pNext is 0), so the term names only the tables of this SELECT.
+            // An aggregate call can then only be one of this SELECT.
+            hides_enclosing_queries: true,
+            held_error: Some(&held_error),
             ..*root
         };
         if bind_and_rewrite_expr(
@@ -2653,17 +2664,39 @@ fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
 /// sqlite3ExprCompare compares. A column that is an alias of the rowid is the
 /// rowid of its table, as lookupName in resolve.c binds it. So `id` and
 /// `rowid` are the same expression when `id` is the INTEGER PRIMARY KEY of
-/// the table.
+/// the table. A call `f(*)` is the call `f()`, because SQLite's parser
+/// builds both with no argument list (sqlite3ExprFunction). So `count()` is
+/// `count(*)`.
 fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
-        if let Expr::Column {
-            database,
-            table,
-            is_rowid_alias: true,
-            ..
-        } = *node
-        {
-            *node = Expr::RowId { database, table };
+        match node {
+            Expr::Column {
+                database,
+                table,
+                column: _column,
+                is_rowid_alias: true,
+            } => {
+                *node = Expr::RowId {
+                    database: *database,
+                    table: *table,
+                };
+            }
+            Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr,
+            } => {
+                *node = Expr::FunctionCall {
+                    name: name.clone(),
+                    distinctness: None,
+                    args: Vec::new(),
+                    order_by: Vec::new(),
+                    within_group: Vec::new(),
+                    filter_over: filter_over.clone(),
+                    schema_expr: *schema_expr,
+                };
+            }
+            _ => {}
         }
         Ok(WalkControl::Continue)
     })?;
