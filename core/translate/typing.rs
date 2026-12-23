@@ -350,27 +350,28 @@ impl TyperHandle {
         Ok(())
     }
 
-    /// Returns NULL cast to the column's type, for a column with no DEFAULT that INSERT does not
-    /// set. The cast runs the domain's checks. Example: with `CREATE DOMAIN d AS int NOT NULL`
-    /// and a column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
-    pub(super) fn implicit_null_default(
+    /// Returns the DEFAULT of the column's type, else NULL, cast to the column's type, for a
+    /// column with no DEFAULT that INSERT does not set. The cast runs the domain's checks, as in
+    /// PostgreSQL's build_column_default. Example: with `CREATE DOMAIN d AS int NOT NULL` and a
+    /// column of type `d`, `INSERT INTO t DEFAULT VALUES` fails.
+    pub(super) fn type_default(
         &self,
         column: &Column,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<Option<Expr>> {
-        match &self.0 {
-            Some(_) => {
-                let mut null = Expr::Literal(ast::Literal::Null);
-                crate::translate::expr::bind_column_default(
-                    &mut null,
-                    crate::translate::expr::DefaultBind::Use,
-                    column,
-                    resolver,
-                )?;
-                Ok(Some(null))
-            }
-            None => Ok(None),
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        if self.0.is_none() {
+            return Ok(None);
         }
+        let type_default = match column.value_type() {
+            Some(value_type) => resolver.catalog.typer().type_default(value_type.ty.id)?,
+            None => None,
+        };
+        let mut default = type_default.unwrap_or(Expr::Literal(ast::Literal::Null));
+        resolver.in_stored_expression(|| {
+            bind_column_default(&mut default, DefaultBind::Stored, column, resolver)
+        })?;
+        Ok(Some(default))
     }
 
     /// Calls [crate::translate::select::assign_insert_source].

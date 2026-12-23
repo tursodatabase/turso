@@ -7859,7 +7859,7 @@ impl Column {
     }
 
     /// Sets the column's dialect type. The column then has no affinity.
-    pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
+    pub fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
         self.override_affinity(Affinity::Blob);
     }

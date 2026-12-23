@@ -634,13 +634,7 @@ fn translate_parsed<'a>(
         None => (Cow::Borrowed(sql), parse_result),
     };
     let (sql, parse_result) =
-        match crate::user_types::qualify_stored_type_names(&pg_conn.conn, &sql, &parse_result)? {
-            Some(sql) => {
-                let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
-                (Cow::Owned(sql), parse_result)
-            }
-            None => (sql, parse_result),
-        };
+        crate::user_types::qualify_stored_type_names(&pg_conn.conn, sql, parse_result)?;
     // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
     // before it resolves any name of the statement, and it decides that when
     // the statement runs.
@@ -1732,8 +1726,15 @@ impl DeferredOperation {
                                 None,
                             ));
                         }
+                        // CREATE DOMAIN stores its DEFAULT and CHECKs as text, so their names are
+                        // resolved in the statement, as in CREATE TABLE.
+                        let sql = Cow::Borrowed(stmt.sql.as_str());
+                        let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+                        let (sql, parse_result) =
+                            crate::user_types::qualify_stored_type_names(conn, sql, parse_result)?;
+                        let (sql, _) = resolve_reg_constants(conn, sql, parse_result)?;
                         vec![ast_statement(ast::Stmt::DialectCatalog {
-                            sql: stmt.sql.clone(),
+                            sql: sql.into_owned(),
                         })]
                     }
                     FrontendStmt::Truncate(stmt) => {
@@ -2137,6 +2138,7 @@ fn resolve_reg_constants<'a>(
         return Ok((sql, parse_result));
     }
     constants.sort_by_key(|constant| constant.location);
+    let creates_domain = CommandTag::of(&parse_result) == CommandTag::CreateDomain;
     let created = created_table(conn, &parse_result);
     let created_sequences = created_sequences(conn, &parse_result)?;
     let mut sql = sql.into_owned();
@@ -2165,8 +2167,16 @@ fn resolve_reg_constants<'a>(
             }
         }
         let oid = match constant.kind {
-            RegKind::Class => regclass_oid_of_text(conn, &constant.text)?,
-            RegKind::Type => regtype_oid_of_text(conn, &constant.text)?,
+            RegKind::Class => regclass_oid_of_text(conn, &constant.text),
+            RegKind::Type => regtype_oid_of_text(conn, &constant.text),
+        };
+        let oid = match oid {
+            Ok(oid) => oid,
+            // PostgreSQL first reports the errors of the parts before this constant, such as a
+            // name that is in use. The name stays, and the typer refuses it when CREATE DOMAIN
+            // comes to its DEFAULT or CHECK.
+            Err(_) if creates_domain => continue,
+            Err(error) => return Err(error),
         };
         let oid = oid.to_string();
         sql = turso_pg_parser::replace_string_constant(&sql, constant.location, &oid)

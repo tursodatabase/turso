@@ -660,10 +660,8 @@ fn analyze_policy_subquery_value(
 pub(crate) enum DefaultBind {
     /// The statement that creates the column, as `CREATE TABLE t (a int DEFAULT 1)`.
     Definition,
-    /// The DEFAULT comes from the stored schema.
+    /// The DEFAULT comes from the stored schema: the column's, its type's, or NULL without one.
     Stored,
-    /// An INSERT computes the DEFAULT of the column's type, or NULL for a column with no DEFAULT.
-    Use,
 }
 
 /// Binds a column DEFAULT and casts it to the column's type. A DEFAULT reads no column, so the

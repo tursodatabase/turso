@@ -3306,6 +3306,11 @@ mod typing {
         ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
             unreachable!("the test dialect has no domains")
         }
+
+        fn type_default(&self, _ty: TypeId) -> turso_core::Result<Option<Expr>> {
+            // The types of the test dialect have no DEFAULT.
+            Ok(None)
+        }
     }
 
     struct MockStatement {

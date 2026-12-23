@@ -3819,6 +3819,7 @@ pub(crate) fn pg_get_indexdef(
     };
     let mode = PrintMode {
         pretty,
+        indent: true,
         relation: crate::ruleutils::NamedRelation::Own,
     };
     Ok(Some(match part {
