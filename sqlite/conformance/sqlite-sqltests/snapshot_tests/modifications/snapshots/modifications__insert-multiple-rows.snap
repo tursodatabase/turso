@@ -52,9 +52,9 @@ addr  opcode           p1  p2  p3  p4              p5  comment
   30    NewRowid        1   8   0                   0  r[8]=rowid
   31    HaltIfNull   1299   0   4  products.name    0  ABORT
   32    HaltIfNull   1299   0   5  products.price   0  ABORT
-  33    Affinity        3   5   0                   0  r[3..8] = D, B, E, D, B
-  34    NotExists       1  36   8                   0
-  35    Halt         1555   0   0  products.id      0  ABORT
+  33    NotExists       1  35   8                   0
+  34    Halt         1555   0   0  products.id      0  ABORT
+  35    Affinity        3   5   0                   0  r[3..8] = D, B, E, D, B
   36    MakeRecord      3   5   9                   0  r[9]=mkrec(r[3..7])
   37    Copy            7  10   0                   0  r[10]=r[7]
   38    Copy            8  11   0                   0  r[11]=r[8]

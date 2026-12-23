@@ -193,11 +193,13 @@ pub struct WriteFacts {
     /// In SQLite, a column list that names the column is an error, also with DEFAULT.
     pub insert_counts_generated_columns: bool,
 
-    /// Whether a statement converts the new values of a row to the types of their columns before
-    /// it checks NOT NULL. PostgreSQL does, so a value that its conversion turns into NULL fails
-    /// the check. SQLite checks NOT NULL first, unless the table is STRICT and has generated
-    /// columns.
-    pub converts_values_before_not_null: bool,
+    /// Whether a statement converts the values of a new row to the types of their columns before
+    /// it checks any constraint of the row, also NOT NULL. PostgreSQL does: it converts each
+    /// value when it forms the row, so a value of a wrong type fails before a conflict can skip
+    /// the row, and a value that its conversion turns into NULL fails the NOT NULL check. SQLite
+    /// converts the row at a later point, which depends on the table and on the statement (see
+    /// `row_conversion`).
+    pub converts_new_row_before_checks: bool,
 
     /// Whether an UPDATE, also the DO UPDATE of an upsert, evaluates every CHECK constraint of
     /// the new row. PostgreSQL does (ExecConstraints). SQLite evaluates only the CHECK
@@ -296,7 +298,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         insert_counts_generated_columns: false,
-        converts_values_before_not_null: false,
+        converts_new_row_before_checks: false,
         update_evaluates_every_check: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,

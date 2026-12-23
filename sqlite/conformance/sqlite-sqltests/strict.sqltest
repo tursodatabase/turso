@@ -192,3 +192,234 @@ test strict-insert-before-trigger-type-error-before-not-null {
 expect error {
     cannot store TEXT value in INT column t10.a
 }
+
+# As in SQLite, the types of the row are checked after its rowid conflict, so
+# a row that the conflict skips can have values of a wrong type.
+test strict-insert-rowid-conflict-before-type-check {
+    CREATE TABLE t11 (id INTEGER PRIMARY KEY, a INTEGER) STRICT;
+    INSERT INTO t11 VALUES (1, 1);
+    INSERT OR IGNORE INTO t11 VALUES (1, 'x');
+    INSERT INTO t11 VALUES (1, 2.5) ON CONFLICT (id) DO NOTHING;
+    SELECT * FROM t11;
+}
+expect {
+    1|1
+}
+
+# A DO UPDATE reads the row as `excluded`, so the types of the row are checked
+# before a rowid conflict that runs a DO UPDATE, also when its WHERE is false.
+@skip-if sqlite "SQLite converts the row before a rowid conflict that runs a DO UPDATE from 3.55; the CI runner binary is older"
+test strict-upsert-type-check-before-rowid-do-update {
+    CREATE TABLE t28 (id INTEGER PRIMARY KEY, a INT) STRICT;
+    INSERT INTO t28 VALUES (1, 1);
+    INSERT INTO t28 VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET a = 9 WHERE 0;
+}
+expect error {
+    cannot store TEXT value in INT column t28.a
+}
+
+@skip-if sqlite "SQLite converts the row before a rowid conflict that runs a DO UPDATE from 3.55; the CI runner binary is older"
+test strict-upsert-type-check-before-do-update-without-target {
+    CREATE TABLE t29 (id INTEGER PRIMARY KEY, a INT) STRICT;
+    INSERT INTO t29 VALUES (1, 1);
+    INSERT INTO t29 VALUES (1, 'x') ON CONFLICT DO UPDATE SET a = 9;
+}
+expect error {
+    cannot store TEXT value in INT column t29.a
+}
+
+test strict-insert-rowid-on-conflict-ignore-before-type-check {
+    CREATE TABLE t14 (id INTEGER PRIMARY KEY ON CONFLICT IGNORE, a INTEGER) STRICT;
+    INSERT INTO t14 VALUES (1, 1);
+    INSERT INTO t14 VALUES (1, 'x');
+    SELECT * FROM t14;
+}
+expect {
+    1|1
+}
+
+# The types of the row are checked before its UNIQUE index conflicts.
+test strict-insert-type-check-before-unique-index-conflict {
+    CREATE TABLE t12 (id INTEGER PRIMARY KEY, k TEXT UNIQUE, a INTEGER) STRICT;
+    INSERT INTO t12 VALUES (1, 'k', 1);
+    INSERT OR IGNORE INTO t12 VALUES (2, 'k', 'x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column t12.a
+}
+
+# The PRIMARY KEY of a WITHOUT ROWID table is an index, so the types of the
+# row are checked before its conflict.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test strict-without-rowid-type-check-before-primary-key-conflict {
+    CREATE TABLE t24 (a INTEGER PRIMARY KEY, b INTEGER) STRICT, WITHOUT ROWID;
+    INSERT INTO t24 VALUES (1, 1);
+    INSERT OR IGNORE INTO t24 VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column t24.b
+}
+
+# A CHECK constraint reads the converted row, so the types of the row are
+# checked before its rowid conflict.
+test strict-insert-check-constraint-type-check-before-rowid-conflict {
+    CREATE TABLE t13 (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0)) STRICT;
+    INSERT INTO t13 VALUES (1, 1);
+    INSERT OR IGNORE INTO t13 VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column t13.a
+}
+
+# UPDATE also checks the types of the new row after the conflict of its new
+# rowid, so UPDATE OR IGNORE skips the row.
+test strict-update-rowid-conflict-before-type-check {
+    CREATE TABLE t15 (id INTEGER PRIMARY KEY, a INTEGER) STRICT;
+    INSERT INTO t15 VALUES (1, 1), (2, 2);
+    UPDATE OR IGNORE t15 SET id = 1, a = 'x' WHERE id = 2;
+    SELECT * FROM t15;
+}
+expect {
+    1|1
+    2|2
+}
+
+# The types of the new row are checked before its UNIQUE index conflicts.
+test strict-update-type-check-before-unique-index-conflict {
+    CREATE TABLE t16 (id INTEGER PRIMARY KEY, k TEXT UNIQUE, a INTEGER) STRICT;
+    INSERT INTO t16 VALUES (1, 'k', 1), (2, 'j', 2);
+    UPDATE OR IGNORE t16 SET k = 'k', a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INTEGER column t16.a
+}
+
+# A CHECK constraint reads the converted row, so the types of the new row are
+# checked before the conflict of its new rowid.
+test strict-update-check-constraint-type-check-before-rowid-conflict {
+    CREATE TABLE t17 (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0)) STRICT;
+    INSERT INTO t17 VALUES (1, 1), (2, 2);
+    UPDATE OR IGNORE t17 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INTEGER column t17.a
+}
+
+# UPDATE evaluates only a CHECK that reads a changed column, so a CHECK on an
+# unchanged column does not move the conversion before the rowid conflict.
+test strict-update-check-on-unchanged-column-after-rowid-conflict {
+    CREATE TABLE t18 (id INTEGER PRIMARY KEY, a INT, b INT CHECK (b > 0)) STRICT;
+    INSERT INTO t18 VALUES (1, 1, 1), (2, 2, 2);
+    UPDATE OR IGNORE t18 SET id = 1, a = 'x' WHERE id = 2;
+    SELECT * FROM t18;
+}
+expect {
+    1|1|1
+    2|2|2
+}
+
+# PRAGMA ignore_check_constraints turns off the CHECK constraints, so they do
+# not move the conversion before the rowid conflict.
+test strict-ignored-check-constraint-after-rowid-conflict {
+    CREATE TABLE t19 (id INTEGER PRIMARY KEY, a INT CHECK (a IS NOT 5)) STRICT;
+    INSERT INTO t19 VALUES (1, 1), (2, 2);
+    PRAGMA ignore_check_constraints = ON;
+    INSERT OR IGNORE INTO t19 VALUES (1, 'x');
+    UPDATE OR IGNORE t19 SET id = 1, a = 'x' WHERE id = 2;
+    PRAGMA ignore_check_constraints = OFF;
+    SELECT * FROM t19;
+}
+expect {
+    1|1
+    2|2
+}
+
+# Generated columns read the converted row, so the types are checked before
+# the conflict of the new rowid.
+test strict-update-generated-column-type-check-before-rowid-conflict {
+    CREATE TABLE t20 (id INTEGER PRIMARY KEY, a INT, g INT AS (a + 1)) STRICT;
+    INSERT INTO t20 (id, a) VALUES (1, 1), (2, 2);
+    UPDATE OR IGNORE t20 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t20.a
+}
+
+# The BEFORE triggers of an UPDATE read the converted row.
+test strict-update-before-trigger-type-check-before-rowid-conflict {
+    CREATE TABLE t21 (id INTEGER PRIMARY KEY, a INT) STRICT;
+    CREATE TRIGGER t21_before BEFORE UPDATE ON t21 BEGIN SELECT 1; END;
+    INSERT INTO t21 VALUES (1, 1), (2, 2);
+    UPDATE OR IGNORE t21 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t21.a
+}
+
+# The BEFORE triggers of an INSERT read a converted copy of the row, so a
+# wrong type fails before them.
+test strict-insert-before-trigger-type-check-before-rowid-conflict {
+    CREATE TABLE t22 (id INTEGER PRIMARY KEY, a INT) STRICT;
+    CREATE TRIGGER t22_before BEFORE INSERT ON t22 BEGIN SELECT 1; END;
+    INSERT INTO t22 VALUES (1, 1);
+    INSERT OR IGNORE INTO t22 VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t22.a
+}
+
+# An INTEGER PRIMARY KEY with REPLACE is checked after the indexes, so the
+# types are checked before it.
+test strict-insert-rowid-replace-type-check {
+    CREATE TABLE t23 (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a INT) STRICT;
+    CREATE INDEX t23_a ON t23 (a);
+    INSERT INTO t23 VALUES (1, 1), (2, 2);
+    INSERT INTO t23 VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INT column t23.a
+}
+
+# With several ON CONFLICT clauses, the row is converted before the first
+# index that the statement checks. When the rowid is the first target, with DO
+# NOTHING, its conflict skips the row before the conversion.
+test strict-upsert-rowid-target-before-index-target {
+    CREATE TABLE t25 (id INTEGER PRIMARY KEY, u INT UNIQUE, a INT) STRICT;
+    INSERT INTO t25 VALUES (1, 1, 1), (2, 2, 2);
+    INSERT INTO t25 VALUES (1, 9, 'x') ON CONFLICT (id) DO NOTHING ON CONFLICT (u) DO UPDATE SET a = 20;
+    SELECT * FROM t25;
+}
+expect {
+    1|1|1
+    2|2|2
+}
+
+# When an index is the first target, the row is converted before it, so a
+# wrong type fails also when the rowid conflicts.
+test strict-upsert-index-target-before-rowid-target {
+    CREATE TABLE t26 (id INTEGER PRIMARY KEY, u INT UNIQUE, a INT) STRICT;
+    INSERT INTO t26 VALUES (1, 1, 1), (2, 2, 2);
+    INSERT INTO t26 VALUES (1, 9, 'x') ON CONFLICT (u) DO UPDATE SET a = 20 ON CONFLICT (id) DO UPDATE SET a = 10;
+}
+expect error {
+    cannot store TEXT value in INT column t26.a
+}
+
+# Each row is converted at its own conversion point, so a row that a rowid
+# conflict skips does not change how the rows after it are converted.
+test strict-insert-or-ignore-converts-each-row {
+    CREATE TABLE t27 (id INTEGER PRIMARY KEY, a INT) STRICT;
+    CREATE TABLE t27_source (id, a);
+    INSERT INTO t27 VALUES (1, 1);
+    INSERT OR IGNORE INTO t27 VALUES (1, 'x'), (2, '2'), (2, 'y'), (3, 3);
+    INSERT INTO t27_source VALUES (1, 'x'), (4, '4');
+    INSERT OR IGNORE INTO t27 SELECT * FROM t27_source;
+    INSERT OR IGNORE INTO t27 SELECT id, 'z' FROM t27;
+    SELECT id, a, typeof(a) FROM t27;
+}
+expect {
+    1|1|integer
+    2|2|integer
+    3|3|integer
+    4|4|integer
+}
