@@ -2362,6 +2362,41 @@ fn virtual_table_can_be_renamed_after_vacuum() {
     );
 }
 
+#[test]
+fn virtual_table_can_be_written_after_vacuum() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = writable_rows_connection(&queue, &events);
+    conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+    conn.execute("VACUUM").unwrap();
+    for (end, last_event) in [("COMMIT", "commit"), ("ROLLBACK", "rollback")] {
+        events.lock().clear();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", last_event]);
+    }
+}
+
+/// Like in SQLite, the end of the transaction does not call the table that DROP TABLE destroyed.
+#[test]
+fn virtual_table_can_be_written_and_dropped_in_one_transaction() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = writable_rows_connection(&queue, &events);
+        conn.execute("CREATE VIRTUAL TABLE t USING rows").unwrap();
+        events.lock().clear();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO t(value) VALUES (13)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute("DROP TABLE t").unwrap();
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
+    }
+}
+
 /// A connection with the module `rows`, whose tables are writable and record their callbacks
 /// in `events`. VACUUM is enabled.
 fn writable_rows_connection(
