@@ -363,6 +363,63 @@ fn begin_immediate_is_the_one_writer() {
     }
 }
 
+/// Two statements that wait for the same read of page 1. Another connection
+/// has committed, so page 1 is no longer in the page cache.
+#[test]
+fn statements_wait_for_the_same_header_page() {
+    let select = "SELECT count(*) FROM t";
+    let pairs = [
+        ("INSERT INTO t VALUES (3)", select),
+        ("BEGIN IMMEDIATE", select),
+        (select, select),
+        (select, "INSERT INTO t VALUES (3)"),
+        (select, "BEGIN IMMEDIATE"),
+    ];
+    for (case, (first, second)) in pairs.into_iter().enumerate() {
+        for reset_first in [false, true] {
+            let io = Arc::new(QueuedIo::new());
+            let (db, conn) = open(&io, &format!("header-page-{case}-{reset_first}.db"));
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let other = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            other.execute("INSERT INTO t VALUES (2)").unwrap();
+
+            let mut first_stmt = conn.prepare(first).unwrap();
+            let mut second_stmt = conn.prepare(second).unwrap();
+            assert!(matches!(first_stmt.step().unwrap(), StepResult::IO));
+            assert!(io
+                .pending_events()
+                .iter()
+                .any(|event| event.kind == QueuedIoOpKind::Pread));
+            assert!(matches!(second_stmt.step().unwrap(), StepResult::IO));
+            if reset_first {
+                first_stmt.reset().unwrap();
+            }
+            for (sql, stmt) in [(second, &mut second_stmt), (first, &mut first_stmt)] {
+                loop {
+                    match stmt.step().unwrap() {
+                        StepResult::Done => break,
+                        StepResult::Row => {
+                            let count = stmt.row().unwrap().get::<i64>(0).unwrap();
+                            assert!((2..=3).contains(&count), "{sql} counted {count}");
+                        }
+                        StepResult::IO => drop(io.step_one().unwrap()),
+                        result => panic!("{sql}: unexpected result {result:?}"),
+                    }
+                }
+            }
+            if !conn.get_auto_commit() {
+                conn.execute("COMMIT").unwrap();
+            }
+            let inserted = first.starts_with("INSERT") || second.starts_with("INSERT");
+            let rows: Vec<(i64,)> = other.exec_rows(select);
+            assert_eq!(rows, [(2 + i64::from(inserted),)], "{first}, {second}");
+        }
+    }
+}
+
 /// BEGIN IMMEDIATE that is busy on an attached database keeps its write
 /// transaction on the main database, so it is still the one writer.
 #[test]

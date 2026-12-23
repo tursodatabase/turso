@@ -2204,6 +2204,12 @@ impl Pager {
                             *self.header_ref_state.write() = HeaderRefState::Start;
                             return Err(err.into());
                         }
+                        // The statements of a connection share this state, so
+                        // the read can belong to another statement that still
+                        // waits for it.
+                        if !c.finished() {
+                            io_yield_one!(c.clone());
+                        }
                     }
                     turso_assert!(page.is_loaded(), "page should be loaded");
                     turso_assert!(
