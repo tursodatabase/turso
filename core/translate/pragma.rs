@@ -351,20 +351,6 @@ fn update_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let parse_pragma_enabled = |expr: &ast::Expr| -> bool {
-        if let Expr::Literal(Literal::Numeric(n)) = expr {
-            return !matches!(n.as_str(), "0");
-        };
-        let name_bytes = match expr {
-            Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-            Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-            _ => "".as_bytes(),
-        };
-        match_ignore_ascii_case!(match name_bytes {
-            b"ON" | b"TRUE" | b"YES" | b"1" => true,
-            _ => false,
-        })
-    };
     match pragma {
         PragmaName::ApplicationId => {
             let data = parse_signed_number(&value)?;
@@ -1703,33 +1689,7 @@ fn query_pragma(
         }
         PragmaName::QueryOnly => {
             if let Some(value_expr) = value {
-                let is_query_only = match value_expr {
-                    ast::Expr::Literal(Literal::Numeric(i)) => i
-                        .parse::<i64>()
-                        .map(|v| v != 0)
-                        .or_else(|_| i.parse::<f64>().map(|v| v != 0.0))
-                        .map_err(|_| {
-                            LimboError::ParseError(format!(
-                                "Invalid numeric value for PRAGMA query_only: {i}"
-                            ))
-                        })?,
-                    ast::Expr::Literal(Literal::String(..)) | ast::Expr::Name(..) => {
-                        let s = match &value_expr {
-                            ast::Expr::Literal(Literal::String(s)) => s.as_bytes(),
-                            ast::Expr::Name(n) => n.as_str().as_bytes(),
-                            _ => unreachable!(),
-                        };
-                        match_ignore_ascii_case!(match s {
-                            b"1" | b"on" | b"true" => true,
-                            _ => false,
-                        })
-                    }
-                    _ => {
-                        return Err(LimboError::ParseError(format!(
-                            "Invalid value for PRAGMA query_only: {value_expr:?}"
-                        )));
-                    }
-                };
+                let is_query_only = parse_pragma_enabled(&value_expr);
                 connection.set_pragma_flag(program, CompiledSetting::QueryOnly, is_query_only);
                 return Ok(TransactionMode::None);
             };
@@ -1907,6 +1867,41 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
     }
+}
+
+/// Reads the value of a flag pragma as sqlite3GetBoolean() of SQLite does. A
+/// text that starts with a digit is an integer: its integer part if that fits
+/// in 32 bits, else zero. SQLite keeps the low 8 bits of the integer, so 256
+/// is false; SQLite 3.54 removed that step. Of the other texts only on, yes
+/// and true are true, so a negative number is false.
+fn parse_pragma_enabled(expr: &Expr) -> bool {
+    let text = match expr {
+        Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str(),
+        Expr::Name(name) | Expr::Id(name) => name.as_str(),
+        Expr::Unary(ast::UnaryOperator::Positive, operand) => match &**operand {
+            Expr::Literal(Literal::Numeric(text)) => text.as_str(),
+            _ => "",
+        },
+        _ => "",
+    };
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return match_ignore_ascii_case!(match text.as_bytes() {
+            b"on" | b"yes" | b"true" => true,
+            _ => false,
+        });
+    }
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (digits, radix) = match hex {
+        Some(hex) => (hex, 16),
+        None => (text, 10),
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    i32::from_str_radix(&digits[..end], radix).is_ok_and(|v| v as u8 != 0)
 }
 
 fn find_index_or_without_rowid_primary_key(

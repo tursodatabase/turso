@@ -423,7 +423,8 @@ PRAGMA query_only = 0;    -- disable read-only mode
 Legacy SQLite naming pragmas, kept for compatibility. Each is a per-connection boolean.
 As in SQLite, `full_column_names` is off by default and `short_column_names` is on by
 default. The read form returns `0` or `1`. A write enables the flag for `ON`, `TRUE`,
-`YES` (case-insensitively) or any positive number, and disables it for anything else.
+`YES` (case-insensitively) or a number whose integer part fits in 32 bits and is not a
+multiple of 256, and disables it for anything else. The other flag pragmas read their value in the same way.
 
 ```sql
 PRAGMA full_column_names;      -- 0

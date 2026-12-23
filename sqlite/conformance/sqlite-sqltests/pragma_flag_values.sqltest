@@ -1,0 +1,127 @@
+@database :memory:
+
+# SQLite reads the value of a flag pragma with sqlite3GetBoolean(). The words
+# on, yes and true are true, and each other word is false. A number is true
+# when its integer part fits in 32 bits and its low 8 bits are not zero.
+
+test pragma-flag-reads-a-plus-sign {
+    PRAGMA foreign_keys = 0;
+    PRAGMA foreign_keys = +1;
+    PRAGMA foreign_keys;
+}
+expect {
+    1
+}
+
+test pragma-flag-reads-a-negative-number-as-false {
+    PRAGMA foreign_keys = 1;
+    PRAGMA foreign_keys = -1;
+    PRAGMA foreign_keys;
+}
+expect {
+    0
+}
+
+test pragma-flag-reads-the-integer-part-of-a-number {
+    PRAGMA ignore_check_constraints = 1;
+    PRAGMA ignore_check_constraints = 0.5;
+    PRAGMA ignore_check_constraints;
+    PRAGMA ignore_check_constraints = 1;
+    PRAGMA ignore_check_constraints = 00;
+    PRAGMA ignore_check_constraints;
+    PRAGMA ignore_check_constraints = 1.5;
+    PRAGMA ignore_check_constraints;
+    PRAGMA ignore_check_constraints = 0;
+    PRAGMA ignore_check_constraints = '2abc';
+    PRAGMA ignore_check_constraints;
+}
+expect {
+    0
+    0
+    1
+    1
+}
+
+test pragma-flag-reads-a-hexadecimal-number {
+    PRAGMA foreign_keys = 1;
+    PRAGMA foreign_keys = 0x0;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 0x10;
+    PRAGMA foreign_keys;
+}
+expect {
+    0
+    1
+}
+
+test pragma-flag-reads-a-number-that-does-not-fit-in-32-bits-as-false {
+    PRAGMA foreign_keys = 1;
+    PRAGMA foreign_keys = 99999999999;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 2147483647;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 2147483648;
+    PRAGMA foreign_keys;
+}
+expect {
+    0
+    1
+    0
+}
+
+test pragma-flag-reads-on-yes-and-true-as-true {
+    PRAGMA query_only = ON;
+    PRAGMA query_only;
+    PRAGMA query_only = 0;
+    PRAGMA query_only = yes;
+    PRAGMA query_only;
+    PRAGMA query_only = 0;
+    PRAGMA query_only = 'true';
+    PRAGMA query_only;
+}
+expect {
+    1
+    1
+    1
+}
+
+test pragma-flag-reads-other-words-as-false {
+    PRAGMA query_only = 1;
+    PRAGMA query_only = OFF;
+    PRAGMA query_only;
+    PRAGMA query_only = 1;
+    PRAGMA query_only = no;
+    PRAGMA query_only;
+    PRAGMA query_only = 1;
+    PRAGMA query_only = maybe;
+    PRAGMA query_only;
+}
+expect {
+    0
+    0
+    0
+}
+
+# SQLite keeps the low 8 bits of the integer, so a multiple of 256 is false.
+test pragma-flag-reads-the-low-8-bits-of-a-number {
+    PRAGMA foreign_keys = 0;
+    PRAGMA foreign_keys = 255;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 256;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 257;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 1;
+    PRAGMA foreign_keys = +256;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 1;
+    PRAGMA foreign_keys = 0x100;
+    PRAGMA foreign_keys;
+}
+expect {
+    1
+    0
+    1
+    0
+    0
+}
