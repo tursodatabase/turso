@@ -3824,10 +3824,15 @@ pub(super) fn op_transaction(
         Err(err) => {
             state.active_op_state.clear();
             state.stop_counting_as_reader(connection);
-            if !state.is_active_write {
-                // Once an earlier Transaction instruction has opened a write
-                // transaction, the statement keeps it while it is busy here,
-                // so no other statement may write.
+            // Once an earlier Transaction instruction has opened a write
+            // transaction, the statement keeps it while it is busy here,
+            // so no other statement may write. In autocommit mode an open
+            // write transaction belongs to the one writer. BEGIN IMMEDIATE
+            // has no other sign that it opened one.
+            let keeps_write_tx = state.is_active_write
+                || (connection.get_auto_commit()
+                    && matches!(connection.get_tx_state(), TransactionState::Write { .. }));
+            if !keeps_write_tx {
                 state.stop_counting_as_writer(connection);
             }
             Err(err)
@@ -4098,9 +4103,9 @@ fn op_transaction_inner(
         TransactionMode::Write | TransactionMode::Concurrent
     );
     // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT need write-capable transaction
-    // access, but they are not themselves write statements. Only statements in
-    // `write_databases` count for same-connection writer blocking and
-    // active-writer cleanup.
+    // access, but they are not themselves write statements. They count for
+    // same-connection writer blocking until they end, but only statements in
+    // `write_databases` need active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
@@ -4150,7 +4155,7 @@ fn op_transaction_inner(
                 // transaction can already suspend: the first write to a new
                 // database creates page 1. The count is released if this
                 // instruction fails or returns busy.
-                if statement_writes_db && !conn.is_nested_stmt() && !state.is_counted_as_writer {
+                if write && !conn.is_nested_stmt() && !state.is_counted_as_writer {
                     if active_writers > 0 {
                         return Err(LimboError::StatementsInProgress(
                             "cannot start a write statement",
@@ -4838,9 +4843,10 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        // A COMMIT that records captured data changes is itself counted.
+        let other_writers =
+            conn.n_active_writes.load(Ordering::SeqCst) - i32::from(state.is_counted_as_writer);
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && other_writers > 0 {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4848,6 +4854,9 @@ pub(super) fn op_auto_commit(
             })
             .into());
         }
+        // A finished BEGIN IMMEDIATE must not block the writes of its
+        // transaction until the caller resets it.
+        state.stop_counting_as_writer(&conn);
 
         match tx_op {
             TxOp::Rollback => {

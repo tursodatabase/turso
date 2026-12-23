@@ -1374,7 +1374,8 @@ pub struct ProgramState {
     /// so it can have written something.
     pub(crate) is_active_write: bool,
     /// Whether this statement is counted in `Connection::n_active_writes`.
-    /// Set before `is_active_write`, when the `Transaction` instruction starts.
+    /// Set when a write `Transaction` instruction starts, so before
+    /// `is_active_write`. BEGIN IMMEDIATE only sets this flag.
     is_counted_as_writer: bool,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
