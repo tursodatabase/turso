@@ -1,5 +1,5 @@
 use crate::{
-    alloc::{TryReserveError, TursoTryWithCapacityExt, Vec},
+    alloc::{TryReserveError, TursoTryWithCapacityExt},
     turso_debug_assert,
     types::value_blob_from_slice,
     LimboError, Result, ValueBlob,
@@ -116,110 +116,39 @@ impl<'a> Vector<'a> {
             ))),
         }
     }
-    pub(super) fn from_f32(mut values_f32: Vec<f32>) -> Self {
-        let dims = values_f32.len();
-        #[cfg(not(nightly))]
-        let values = unsafe {
-            ValueBlob::from_raw_parts(
-                values_f32.as_mut_ptr() as *mut u8,
-                values_f32.len() * 4,
-                values_f32.capacity() * 4,
-            )
-        };
-        #[cfg(nightly)]
-        let values = unsafe {
-            ValueBlob::from_raw_parts_in(
-                values_f32.as_mut_ptr() as *mut u8,
-                values_f32.len() * 4,
-                values_f32.capacity() * 4,
-                crate::alloc::TursoAllocator,
-            )
-        };
-        std::mem::forget(values_f32);
-        Self {
+    pub(super) fn from_f32(values: &[f32]) -> std::result::Result<Self, TryReserveError> {
+        Ok(Self {
             vector_type: VectorType::Float32Dense,
-            dims,
-            owned: Some(values),
+            dims: values.len(),
+            owned: Some(value_blob_from_slice(bytemuck::cast_slice(values))?),
             refer: None,
-        }
+        })
     }
-    pub fn from_f64(mut values_f64: Vec<f64>) -> Self {
-        let dims = values_f64.len();
-        #[cfg(not(nightly))]
-        let values = unsafe {
-            ValueBlob::from_raw_parts(
-                values_f64.as_mut_ptr() as *mut u8,
-                values_f64.len() * 8,
-                values_f64.capacity() * 8,
-            )
-        };
-        #[cfg(nightly)]
-        let values = unsafe {
-            ValueBlob::from_raw_parts_in(
-                values_f64.as_mut_ptr() as *mut u8,
-                values_f64.len() * 8,
-                values_f64.capacity() * 8,
-                crate::alloc::TursoAllocator,
-            )
-        };
-        std::mem::forget(values_f64);
-        Self {
+    pub fn from_f64(values: &[f64]) -> std::result::Result<Self, TryReserveError> {
+        Ok(Self {
             vector_type: VectorType::Float64Dense,
-            dims,
-            owned: Some(values),
+            dims: values.len(),
+            owned: Some(value_blob_from_slice(bytemuck::cast_slice(values))?),
             refer: None,
-        }
+        })
     }
     #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::SparseConstruction)]
     pub(super) fn from_f32_sparse(
         dims: usize,
-        mut values_f32: Vec<f32>,
-        mut idx_u32: Vec<u32>,
+        values: &[f32],
+        idx: &[u32],
     ) -> std::result::Result<Self, TryReserveError> {
-        #[cfg(not(nightly))]
-        let mut values = unsafe {
-            ValueBlob::from_raw_parts(
-                values_f32.as_mut_ptr() as *mut u8,
-                values_f32.len() * 4,
-                values_f32.capacity() * 4,
-            )
-        };
-        #[cfg(nightly)]
-        let mut values = unsafe {
-            ValueBlob::from_raw_parts_in(
-                values_f32.as_mut_ptr() as *mut u8,
-                values_f32.len() * 4,
-                values_f32.capacity() * 4,
-                crate::alloc::TursoAllocator,
-            )
-        };
-        std::mem::forget(values_f32);
-
-        #[cfg(not(nightly))]
-        let idx = unsafe {
-            ValueBlob::from_raw_parts(
-                idx_u32.as_mut_ptr() as *mut u8,
-                idx_u32.len() * 4,
-                idx_u32.capacity() * 4,
-            )
-        };
-        #[cfg(nightly)]
-        let idx = unsafe {
-            ValueBlob::from_raw_parts_in(
-                idx_u32.as_mut_ptr() as *mut u8,
-                idx_u32.len() * 4,
-                idx_u32.capacity() * 4,
-                crate::alloc::TursoAllocator,
-            )
-        };
-        std::mem::forget(idx_u32);
-
-        values.try_reserve(idx.len())?;
-        values.extend_from_slice(&idx);
+        let values: &[u8] = bytemuck::cast_slice(values);
+        let idx: &[u8] = bytemuck::cast_slice(idx);
+        let mut data = <ValueBlob as TursoTryWithCapacityExt>::try_with_capacity_ext(
+            values.len() + idx.len(),
+        )?;
+        data.extend_from_slice(values);
+        data.extend_from_slice(idx);
         Ok(Self {
             vector_type: VectorType::Float32Sparse,
             dims,
-            owned: Some(values),
+            owned: Some(data),
             refer: None,
         })
     }
@@ -431,76 +360,41 @@ impl<'a> Vector<'a> {
         }
     }
 
-    /// # Safety
+    /// The entries of a Float32Dense vector.
     ///
-    /// This method is used to reinterpret the underlying `Vec<u8>` data
-    /// as a `&[f32]` slice. This is only valid if:
-    /// - The buffer is correctly aligned for `f32`
-    /// - The length of the buffer is exactly `dims * size_of::<f32>()`
+    /// Panics when the data is not aligned for `f32`.
     pub(super) fn as_f32_slice(&self) -> &[f32] {
         turso_debug_assert!(self.vector_type == VectorType::Float32Dense);
-        if self.dims == 0 {
-            return &[];
-        }
-
-        assert_eq!(
-            self.bin_len(),
-            self.dims * std::mem::size_of::<f32>(),
-            "data length must equal dims * size_of::<f32>()"
-        );
-
-        let ptr = self.bin_data().as_ptr();
-        let align = std::mem::align_of::<f32>();
-        assert_eq!(
-            ptr.align_offset(align),
-            0,
-            "data pointer must be aligned to {align} bytes for f32 access"
-        );
-
-        unsafe { std::slice::from_raw_parts(ptr as *const f32, self.dims) }
+        self.dense_entries()
     }
 
-    /// # Safety
+    /// The entries of a Float64Dense vector.
     ///
-    /// This method is used to reinterpret the underlying `Vec<u8>` data
-    /// as a `&[f64]` slice. This is only valid if:
-    /// - The buffer is correctly aligned for `f64`
-    /// - The length of the buffer is exactly `dims * size_of::<f64>()`
+    /// Panics when the data is not aligned for `f64`.
     pub(super) fn as_f64_slice(&self) -> &[f64] {
         turso_debug_assert!(self.vector_type == VectorType::Float64Dense);
-        if self.dims == 0 {
-            return &[];
-        }
-
-        assert_eq!(
-            self.bin_len(),
-            self.dims * std::mem::size_of::<f64>(),
-            "data length must equal dims * size_of::<f64>()"
-        );
-
-        let ptr = self.bin_data().as_ptr();
-        let align = std::mem::align_of::<f64>();
-        assert_eq!(
-            ptr.align_offset(align),
-            0,
-            "data pointer must be aligned to {align} bytes for f64 access"
-        );
-
-        unsafe { std::slice::from_raw_parts(ptr as *const f64, self.dims) }
+        self.dense_entries()
     }
 
+    fn dense_entries<T: bytemuck::Pod>(&self) -> &[T] {
+        let entries = cast_entries(self.bin_data());
+        assert_eq!(
+            entries.len(),
+            self.dims,
+            "data length must equal dims * size of an entry"
+        );
+        entries
+    }
+
+    /// The entries of a Float32Sparse vector.
+    ///
+    /// Panics when the data is not aligned for `f32`.
     pub(crate) fn as_f32_sparse(&self) -> VectorSparse<'_, f32> {
         turso_debug_assert!(self.vector_type == VectorType::Float32Sparse);
-        let ptr = self.bin_data().as_ptr();
-        let align = std::mem::align_of::<f32>();
-        assert_eq!(
-            ptr.align_offset(align),
-            0,
-            "data pointer must be aligned to {align} bytes for f32 access"
-        );
-        let length = self.bin_data().len() / 4 / 2;
-        let values = unsafe { std::slice::from_raw_parts(ptr as *const f32, length) };
-        let idx = unsafe { std::slice::from_raw_parts((ptr as *const u32).add(length), length) };
+        let data = self.bin_data();
+        let (values, idx) = data.split_at(data.len() / 2);
+        let values = cast_entries(values);
+        let idx = cast_entries(idx);
         turso_debug_assert!(idx.is_sorted());
         VectorSparse { idx, values }
     }
@@ -535,9 +429,18 @@ impl<'a> Vector<'a> {
     }
 }
 
+/// Reads `bytes` as entries of type `T`. The buffer of an empty vector has no
+/// allocation, so it is not aligned.
+fn cast_entries<T: bytemuck::Pod>(bytes: &[u8]) -> &[T] {
+    if bytes.is_empty() {
+        return &[];
+    }
+    bytemuck::cast_slice(bytes)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::alloc::{TursoIteratorExt, TursoVecExt, ALLOC_ERR_MSG};
+    use crate::alloc::{TursoIteratorExt, TursoVecExt, Vec, ALLOC_ERR_MSG};
     use crate::vector::operations;
 
     use super::*;
