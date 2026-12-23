@@ -1183,15 +1183,11 @@ test grant-column-privileges {
 expect {
 }
 
-# E-97: CREATE TABLE in pg_catalog
-@compat-gap "syntax:create-table"
 test create-table-in-pg-catalog {
     CREATE TABLE pg_catalog.zz (id int);
 }
 @sqlstate 42501
 expect error {}
-expect @tursopg {
-}
 
 # PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
 # before it resolves a regclass constant in a column default.

@@ -1053,7 +1053,12 @@ fn check_role_may_create_in(
         true => resolver
             .name_of_namespace(namespace)
             .expect("a namespace of the main database has a name"),
-        false => MAIN_SCHEMA_NAME.to_string(),
+        false => dialect
+            .facts()
+            .schema
+            .catalog_namespace_name
+            .unwrap_or(MAIN_SCHEMA_NAME)
+            .to_string(),
     };
     Err(permission_denied(PermissionDenied::privilege(
         Action::Create,

@@ -44,9 +44,9 @@ use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
-    create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
-    unnamed_index_name, unqualified_create_table_name_location, FrontendStmt, NameUse,
+    create_table_if_not_exists_name, created_relation, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, lock_table_names,
+    set_transaction_access_mode, unnamed_index_name, CreatedRelation, FrontendStmt, NameUse,
     PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
     PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
     PostgreSQLTranslator, SerialSequence, TranslateResult,
@@ -456,6 +456,7 @@ fn prepare_statement_inner(
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
         translated,
+        built_in_schema_refusal,
         command,
         sql,
         result_kind,
@@ -474,6 +475,9 @@ fn prepare_statement_inner(
             .conn
             .prepare_translated_cmd(translated.cmd, &sql)
             .map_err(|error| read_only_transaction_error(error, command))?;
+        if let Some(refusal) = built_in_schema_refusal {
+            return Err(refusal);
+        }
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -495,6 +499,14 @@ fn prepare_statement_inner(
         );
     }
     let cmd = translated.cmd;
+    if let Some(refusal) = built_in_schema_refusal {
+        // An error of the CREATE TABLE comes first, such as an unknown type. The missing
+        // sequence of a serial column is not one, because the sequence is not made yet.
+        return Err(match pg_conn.conn.prepare_translated_cmd(cmd, &sql) {
+            Err(error) if crate::error::sqlstate(&error) != ERRCODE_UNDEFINED_TABLE => error,
+            _ => refusal,
+        });
+    }
     // A placeholder for the command until it runs. DeferredWork::finish_statement swaps it in.
     let inner = match validated {
         Some(prereq) => prereq,
@@ -533,6 +545,10 @@ enum Translation<'a> {
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
     translated: TranslateResult,
+    /// The error of a statement that creates a table or sequence in a built-in schema. As in
+    /// PostgreSQL it comes after the errors that the prepare finds, such as an unknown type or a
+    /// name that the schema already has.
+    built_in_schema_refusal: Option<LimboError>,
     /// The command of the statement, for its errors.
     command: CommandTag,
     /// The SQL text of the statement, rewritten when the frontend named
@@ -617,7 +633,7 @@ fn translate_parsed<'a>(
     }
 
     let rewritten_sql = if let Some((location, schema)) =
-        create_table_schema_from_search_path(pg_conn, &parse_result)?
+        created_relation_schema_from_search_path(pg_conn, &parse_result)?
     {
         Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
@@ -776,13 +792,52 @@ fn translate_parsed<'a>(
         }
         _ => {}
     }
+    let built_in_schema_refusal = created_relation(&parse_result)
+        .and_then(|relation| new_relation_refusal(&relation, &translated));
     Ok(Translation::Translated(Box::new(TranslatedStatement {
         translated,
+        built_in_schema_refusal,
         command: CommandTag::of(&parse_result),
         sql,
         result_kind,
         marks_query_start,
     })))
+}
+
+/// The error for a statement that creates `relation` in a built-in schema, or None when that is
+/// allowed. A serial column's sequence is made before its table, so the error names the sequence.
+/// Example: `CREATE TABLE pg_catalog.x (a int)` fails with 42501.
+fn new_relation_refusal(
+    relation: &CreatedRelation<'_>,
+    translated: &TranslateResult,
+) -> Option<LimboError> {
+    let schema = relation.schema?;
+    let (ast::Stmt::CreateTable { tbl_name: name, .. }
+    | ast::Stmt::CreateSequence { seq_name: name, .. }) = translated
+        .prereqs
+        .first()
+        .unwrap_or_else(|| translated.cmd.stmt())
+    else {
+        unreachable!("the statement creates a table or sequence");
+    };
+    let name = name.name.as_str();
+    match schema {
+        // IF NOT EXISTS skips a relation that the schema has.
+        _ if catalog::is_catalog_relation_name(name) => None,
+        "information_schema" if is_information_schema_view(relation.name) => None,
+        "pg_catalog" => Some(sqlstate_error(
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to create \"pg_catalog.{name}\""),
+            Some("System catalog modifications are currently disallowed.".to_string()),
+        )),
+        // FIXME(pg-catalog): PostgreSQL lets a superuser create it. tursopg would store it with
+        // the engine's tables, where no statement finds it. A namespace of its own for
+        // information_schema replaces this refusal.
+        "information_schema" => Some(not_supported(format!(
+            "a table or sequence in the schema {schema}"
+        ))),
+        _ => None,
+    }
 }
 
 /// Turns core's read-only refusal of `command` into PostgreSQL's error.
@@ -2458,15 +2513,19 @@ fn information_schema_view_error(name: &str) -> LimboError {
 
 // FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
 // `Refusal::MissingNamespace { name }` replaces this.
-/// The schema that a CREATE TABLE statement naming its table without a
-/// schema creates the table in, with the byte offset of the table name: the
-/// first schema of `search_path` that exists, like PostgreSQL. None when the
-/// statement is not such a CREATE TABLE.
-fn create_table_schema_from_search_path(
+/// The schema that a statement creates its table or sequence in when it names no schema, with the
+/// byte offset of the name: the first schema of `search_path` that exists, like PostgreSQL. None
+/// for other statements.
+fn created_relation_schema_from_search_path(
     pg_conn: &Arc<PgConnectionInner>,
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<Option<(usize, String)>> {
-    let Some(location) = unqualified_create_table_name_location(parse_result) else {
+    let Some(CreatedRelation {
+        schema: None,
+        location,
+        ..
+    }) = created_relation(parse_result)
+    else {
         return Ok(None);
     };
     let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
@@ -2475,7 +2534,7 @@ fn create_table_schema_from_search_path(
 
 /// PostgreSQL's error for a statement that creates an object without naming
 /// a schema, when the search path has no schema to create it in.
-fn no_schema_to_create_in() -> LimboError {
+pub(crate) fn no_schema_to_create_in() -> LimboError {
     sqlstate_error(
         ERRCODE_INVALID_SCHEMA_NAME,
         "no schema has been selected to create in",
@@ -2670,15 +2729,11 @@ fn database_of(conn: &Connection, namespace: &Qualifier) -> String {
         .expect("the database of a namespace has a name")
 }
 
-/// The first schema of `search_path` that exists, which is what PostgreSQL's
-/// current_schema() returns. None when no schema of `search_path` exists.
-/// The default search_path, "$user", public, gives public, since there is no
-/// schema named after a user.
+/// PostgreSQL's current_schema(): the first schema of `search_path` that exists, or None when
+/// none exists. The default search_path, "$user", public, gives public, since there is no schema
+/// named after a user.
 pub(crate) fn current_schema(conn: &Connection) -> Option<String> {
-    conn.search_order()
-        .into_iter()
-        .next()
-        .map(|namespace| namespace.name)
+    current_schemas(conn, false).into_iter().next()
 }
 
 pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<String> {
