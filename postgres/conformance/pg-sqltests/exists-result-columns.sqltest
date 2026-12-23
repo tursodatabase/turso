@@ -55,29 +55,19 @@ expect error {
 }
 
 @setup tables
-@compat-gap "syntax:window-function"
 test exists-window-query-evaluates-column {
     SELECT EXISTS (SELECT sum(a) OVER (), a / 0 FROM t);
 }
 @sqlstate 22012
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
-}
 
 @setup tables
-@compat-gap "syntax:window-function"
 test exists-window-query-evaluates-column-of-first-row {
     SELECT EXISTS (SELECT a / (a - 1), count(*) OVER () FROM t);
 }
 @sqlstate 22012
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a window function call yet
 }
 
 @setup tables

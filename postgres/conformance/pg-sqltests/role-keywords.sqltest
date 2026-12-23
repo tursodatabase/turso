@@ -260,17 +260,12 @@ expect {
 }
 
 @setup people
-@compat-gap "syntax:window-function"
 test keyword-inside-a-function-in-a-window {
     SELECT row_number() OVER (ORDER BY length(user)), max(upper(current_role)) OVER () = upper(user)
     FROM people;
 }
 expect {
     1|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 test unknown-column-with-the-spelling-of-a-keyword {

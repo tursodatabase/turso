@@ -3738,16 +3738,11 @@ expect @tursopg error {
     window functions are not allowed in column generation expressions
 }
 
-@compat-gap "syntax:window-function"
 test star-argument-of-aggregate-and-window-functions {
     SELECT count(*), (SELECT row_number(*) OVER ());
 }
 expect {
     1|1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function row_number\(\) is not supported
 }
 
 # A function that is not an aggregate does not take ORDER BY, FILTER or OVER.
