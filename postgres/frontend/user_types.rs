@@ -4,6 +4,7 @@
 //! memory for the typer. Each write changes it through a [`CatalogApply`], so a
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -1217,6 +1218,15 @@ fn emit_create_domain(
             .1;
     let typnamespace = pg_namespace_oid(namespace);
     let domain_name = name.name.as_str();
+    let array_name = new_type_array_name(
+        program,
+        ctx.schema,
+        state,
+        namespace,
+        domain_name,
+        "a domain",
+        None,
+    )?;
     let base_type = state
         .typer()
         .typer()
@@ -1333,15 +1343,6 @@ fn emit_create_domain(
             None,
         ));
     }
-    let array_name = new_type_array_name(
-        program,
-        ctx.schema,
-        state,
-        namespace,
-        domain_name,
-        "a domain",
-        None,
-    )?;
     let domain = new_domain_type(
         domain_name,
         typnamespace,
@@ -1395,8 +1396,7 @@ fn emit_create_domain(
         };
         let check = match check {
             Some(condition) => {
-                let condition = qualified_domain_check(ctx.connection, condition)?;
-                let expr = domain_check_expr(&condition, &domain)?;
+                let expr = domain_check_expr(condition, &domain)?;
                 check_uses.push(crate::depends::ExpressionUses::of(
                     ctx.analyze_new_expression(
                         namespace,
@@ -1407,7 +1407,7 @@ fn emit_create_domain(
                     &ColumnNumbers::default(),
                 )?);
                 ctx.check_domain_constraint(expr)?;
-                Some(condition)
+                Some(condition.clone())
             }
             None => {
                 check_uses.push(crate::depends::ExpressionUses::default());
@@ -1479,20 +1479,6 @@ fn conflicting_null_constraints() -> LimboError {
         "conflicting NULL/NOT NULL constraints",
         None,
     )
-}
-
-/// The domain CHECK text with schema-qualified type names, like stored table
-/// text ([`qualify_stored_type_names`]).
-fn qualified_domain_check(conn: &Connection, condition: &str) -> turso_core::Result<String> {
-    let sql = format!("SELECT {condition}");
-    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
-    let Some(qualified) = qualify_stored_type_names(conn, &sql, &parse_result)? else {
-        return Ok(condition.to_string());
-    };
-    Ok(qualified
-        .strip_prefix("SELECT ")
-        .expect("the qualified text starts as the text did")
-        .to_string())
 }
 
 /// The domain's constraints for the typer. Checks are sorted by name, as in
@@ -2099,23 +2085,23 @@ fn find_type<'a>(
     }
 }
 
-/// `sql` with each unqualified user type name qualified, or None when none needs it.
-/// Stored table text is read with only pg_catalog on the search_path.
+/// `sql` with each unqualified user type name qualified.
+/// Stored text is read with only pg_catalog on the search_path.
 // FIXME(pg-search-path): user function calls in stored expressions keep the
 // written name, which a later search_path can resolve to another function.
-pub(crate) fn qualify_stored_type_names(
+pub(crate) fn qualify_stored_type_names<'a>(
     conn: &Connection,
-    sql: &str,
-    parse_result: &turso_pg_parser::ParseResult,
-) -> turso_core::Result<Option<String>> {
-    let names = turso_pg_parser::unqualified_type_names_of_table_statement(parse_result);
+    sql: Cow<'a, str>,
+    parse_result: turso_pg_parser::ParseResult,
+) -> turso_core::Result<(Cow<'a, str>, turso_pg_parser::ParseResult)> {
+    let names = turso_pg_parser::unqualified_type_names_of_table_statement(&parse_result);
     if names.is_empty() {
-        return Ok(None);
+        return Ok((sql, parse_result));
     }
     let schema = conn.current_schema();
     // Without the state there are no catalog tables, so every type is in pg_catalog.
     let Some(state) = schema_state(&schema) else {
-        return Ok(None);
+        return Ok((sql, parse_result));
     };
     let typer = state
         .typer()
@@ -2131,14 +2117,15 @@ pub(crate) fn qualify_stored_type_names(
         }
     }
     if splices.is_empty() {
-        return Ok(None);
+        return Ok((sql, parse_result));
     }
     splices.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut sql = sql.to_string();
+    let mut sql = sql.into_owned();
     for (location, schema) in splices {
         sql = turso_pg_parser::qualify_name_at(&sql, location, &schema);
     }
-    Ok(Some(sql))
+    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+    Ok((Cow::Owned(sql), parse_result))
 }
 
 /// `format_type_be`: the type's name, qualified when the search_path does not find it.

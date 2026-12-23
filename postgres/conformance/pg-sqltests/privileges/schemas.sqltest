@@ -1943,6 +1943,18 @@ expect error {
 }
 
 @setup usage_objects
+test a-domain-check-may-not-name-a-type-of-a-schema-without-usage {
+    CREATE ROLE su_regtype_domain_maker;
+    GRANT CREATE ON SCHEMA public TO su_regtype_domain_maker;
+    SET ROLE su_regtype_domain_maker;
+    CREATE DOMAIN public.su_regtype_domain AS regtype CHECK (VALUE <> 'su.mood'::regtype);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
 test a-column-default-may-not-name-a-type-of-a-schema-without-usage {
     CREATE ROLE su_regtype_default_maker;
     GRANT CREATE ON SCHEMA public TO su_regtype_default_maker;
