@@ -12,10 +12,12 @@ use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, StatementValues,
 };
-use super::emitter::update::checks_evaluated_by_update;
+use super::emitter::update::{
+    checks_evaluated_by_update, emit_new_rowid_conflict_check, OldRowSeek,
+};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
+use crate::error::SQLITE_ERROR;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
@@ -995,6 +997,24 @@ pub(super) fn emit_upsert(
         )?;
     }
 
+    // As in sqlite3GenerateConstraintChecks, the rowid is checked after the CHECK
+    // constraints, and before the foreign keys and the indexes. The foreign key checks
+    // read the old row from the cursor, so the cursor goes back to it after the probe.
+    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+    if let Some(rnew) = new_rowid_reg {
+        emit_new_rowid_conflict_check(
+            program,
+            &table_references.joined_tables()[0],
+            ctx.cursor_id,
+            ctx.conflict_rowid_reg,
+            rnew,
+            ast::ResolveType::Abort,
+            rowid_alias_idx,
+            ctx.loop_labels.row_done,
+            OldRowSeek::AfterProbe(ctx.loop_labels.row_done),
+        );
+    }
+
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
             affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
@@ -1004,7 +1024,6 @@ pub(super) fn emit_upsert(
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
     if let (Some(bt), Some(affected_cols)) = (table.btree(), &affected_columns) {
         if connection.foreign_keys_enabled() {
-            let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
             emit_fk_update_checks(
                 program,
                 &bt,
@@ -1012,7 +1031,7 @@ pub(super) fn emit_upsert(
                 ctx.cursor_id,
                 ctx.conflict_rowid_reg,
                 new_start,
-                rowid_new_reg,
+                new_rowid,
                 affected_cols,
                 upsert_namespace,
                 resolver,
@@ -1027,45 +1046,6 @@ pub(super) fn emit_upsert(
     // image before any index entry is touched: a constraint failure must
     // abort the statement without leaving the indexes out of sync with the
     // table (issue #6858).
-    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-
-    // If SET changed the rowid, ensure no other row already owns the new one.
-    if let Some(rnew) = new_rowid_reg {
-        let ok = program.allocate_label();
-
-        // If equal to old rowid, skip uniqueness probe
-        program.emit_insn(Insn::Eq {
-            lhs: rnew,
-            rhs: ctx.conflict_rowid_reg,
-            target_pc: ok,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // If another row already has rnew -> constraint
-        program.emit_insn(Insn::NotExists {
-            cursor: ctx.cursor_id,
-            rowid_reg: rnew,
-            target_pc: ok,
-        });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: compact_str::format_compact!(
-                "{}.{}",
-                table.name(),
-                table
-                    .columns()
-                    .iter()
-                    .find(|c| c.is_rowid_alias())
-                    .map_or("rowid", |c| c.name.as_str())
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
-        program.preassign_label_to_next_insn(ok);
-    }
-
     struct PendingIndexRebuild {
         idx_cid: usize,
         idx_meta: Arc<Index>,

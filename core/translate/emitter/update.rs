@@ -1660,67 +1660,23 @@ fn emit_update_insns<'a>(
         }
     }
 
-    // Non-REPLACE PK constraint check. It runs after the CHECK constraints and
-    // before the index preflight, in SQLite's order. So a CHECK error comes before
-    // a rowid conflict, and PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can
-    // silently skip the row.
-    if target_table.table.btree().is_some()
-        && updates_rowid
-        && !matches!(effective_rowid_alias_conflict, ResolveType::Replace)
-    {
-        let record_label = program.allocate_label();
-        let target_reg = rowid_set_clause_reg.unwrap();
-
-        // If the new rowid equals the old rowid, no conflict
-        program.emit_insn(Insn::Eq {
-            lhs: target_reg,
-            rhs: beg,
-            target_pc: record_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // If a row with the new rowid doesn't exist, no conflict
-        program.emit_insn(Insn::NotExists {
-            cursor: target_table_cursor_id,
-            rowid_reg: target_reg,
-            target_pc: record_label,
-        });
-
-        // Handle conflict resolution for rowid/primary key conflict.
-        // Replace is excluded by the outer guard; only Ignore/Abort/Fail/Rollback reach here.
-        match effective_rowid_alias_conflict {
-            ResolveType::Ignore => {
-                // For IGNORE, skip this row's update but continue with other rows
-                program.emit_insn(Insn::Goto {
-                    target_pc: skip_row_label,
-                });
-            }
-            _ => {
-                // ABORT/FAIL/ROLLBACK behavior
-                emit_rowid_conflict_halt(
-                    program,
-                    &target_table,
-                    rowid_alias_index,
-                    target_reg,
-                    effective_rowid_alias_conflict,
-                );
-            }
-        }
-
-        program.preassign_label_to_next_insn(record_label);
-    }
-
-    // After the PK check above, NotExists may have repositioned the cursor.
-    // Re-seek to the row under update so old-image reads in Phase 2 are correct.
-    if updates_rowid && !matches!(effective_rowid_alias_conflict, ResolveType::Replace) {
-        if let Some(label) = check_rowid_not_exists_label {
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: label,
-            });
-        }
+    // The check of the conflict of a new rowid that does not REPLACE. As in
+    // sqlite3GenerateConstraintChecks, it comes after the CHECK constraints and before the
+    // indexes, so a PK ABORT, FAIL or ROLLBACK fires before an index IGNORE can skip the row.
+    let new_rowid_without_replace = rowid_set_clause_reg
+        .filter(|_| !matches!(effective_rowid_alias_conflict, ResolveType::Replace));
+    if let Some(new_rowid_reg) = new_rowid_without_replace {
+        emit_new_rowid_conflict_check(
+            program,
+            &target_table,
+            target_table_cursor_id,
+            beg,
+            new_rowid_reg,
+            effective_rowid_alias_conflict,
+            rowid_alias_index,
+            skip_row_label,
+            check_rowid_not_exists_label.map_or(OldRowSeek::Never, OldRowSeek::Always),
+        );
     }
 
     if let Some(btree_table) = target_table.table.btree() {
@@ -2772,6 +2728,90 @@ fn emit_rowid_replace<'a>(
         target_pc: row_not_found_label,
     });
     Ok(())
+}
+
+/// What [emit_new_rowid_conflict_check] does with the table cursor after the
+/// check. The jump goes to the label when the row under update is gone.
+#[derive(Clone, Copy)]
+pub(in crate::translate) enum OldRowSeek {
+    /// Seek the row under update, also when the rowid does not change: a
+    /// BEFORE trigger can delete the row.
+    Always(BranchOffset),
+    /// Seek back to the row under update only when the probe of a new rowid
+    /// moved the cursor, because a step after the check reads the old row.
+    AfterProbe(BranchOffset),
+    /// Leave the cursor where the probe put it.
+    Never,
+}
+
+/// Checks the conflict of `new_rowid_reg`, the new rowid of the row under
+/// update, for an `on_conflict` that is not REPLACE: IGNORE skips the row, and
+/// the other resolutions halt. The check moves the table cursor; `seek` says
+/// when the cursor goes back to the row under update, whose rowid is in
+/// `old_rowid_reg`.
+#[expect(clippy::too_many_arguments)]
+pub(in crate::translate) fn emit_new_rowid_conflict_check(
+    program: &mut ProgramBuilder,
+    target_table: &JoinedTable,
+    target_table_cursor_id: usize,
+    old_rowid_reg: usize,
+    new_rowid_reg: usize,
+    on_conflict: ResolveType,
+    rowid_alias_index: Option<usize>,
+    skip_row_label: BranchOffset,
+    seek: OldRowSeek,
+) {
+    if target_table.table.btree().is_some() {
+        let no_conflict = program.allocate_label();
+        let rowid_unchanged = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: new_rowid_reg,
+            rhs: old_rowid_reg,
+            target_pc: rowid_unchanged,
+            flags: CmpInsFlags::default(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: new_rowid_reg,
+            target_pc: no_conflict,
+        });
+        match on_conflict {
+            ResolveType::Ignore => {
+                program.emit_insn(Insn::Goto {
+                    target_pc: skip_row_label,
+                });
+            }
+            ResolveType::Abort | ResolveType::Fail | ResolveType::Rollback => {
+                emit_rowid_conflict_halt(
+                    program,
+                    target_table,
+                    rowid_alias_index,
+                    new_rowid_reg,
+                    on_conflict,
+                );
+            }
+            ResolveType::Replace => {
+                unreachable!("a rowid conflict that REPLACEs deletes the conflicting row instead")
+            }
+        }
+        program.preassign_label_to_next_insn(no_conflict);
+        if let OldRowSeek::AfterProbe(label) = seek {
+            program.emit_insn(Insn::NotExists {
+                cursor: target_table_cursor_id,
+                rowid_reg: old_rowid_reg,
+                target_pc: label,
+            });
+        }
+        program.preassign_label_to_next_insn(rowid_unchanged);
+    }
+    if let OldRowSeek::Always(label) = seek {
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: old_rowid_reg,
+            target_pc: label,
+        });
+    }
 }
 
 /// Halt with the PRIMARY KEY error for a new rowid that is already taken.
