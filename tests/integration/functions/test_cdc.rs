@@ -2175,6 +2175,36 @@ fn test_cdc_commit_refused_by_running_write_writes_no_record(db: TempDatabase) {
     );
 }
 
+/// A COMMIT that was compiled while the CDC table was missing writes its record
+/// after another connection created the table again.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_prepared_without_cdc_table_writes_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let create_cdc_table = limbo_exec_rows(
+        &conn,
+        "SELECT sql FROM sqlite_schema WHERE name = 'turso_cdc'",
+    );
+    let Value::Text(create_cdc_table) = &create_cdc_table[0][0] else {
+        panic!("expected SQL text, got {create_cdc_table:?}");
+    };
+    conn.execute("DROP TABLE turso_cdc").unwrap();
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    db.connect_limbo().execute(create_cdc_table).unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    commit.run_ignore_rows().unwrap();
+
+    assert_eq!(
+        normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+        vec![v2_row(1, "t", 1, None, None, None), v2_commit()]
+    );
+}
+
 #[turso_macros::test]
 fn test_cdc_v2_schema_has_9_columns(db: TempDatabase) {
     let conn = db.connect_limbo();

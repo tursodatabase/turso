@@ -1937,11 +1937,20 @@ pub(super) fn emit_cdc_explicit_commit_insns(
         schema_cookie: schema.schema_version,
     });
 
-    // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
-    if let Some((cdc_cursor_id, _)) =
-        prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
-    {
-        emit_cdc_commit_insns(program, resolver, cdc_cursor_id)?;
+    // The transaction can drop the CDC table, and the captured changes with it. Then there is
+    // nothing to close. The Transaction above still checks the schema cookie, so a prepared
+    // statement is compiled again when the table is back.
+    let has_cdc_table = program
+        .capture_data_changes_info()
+        .table()
+        .is_some_and(|table| schema.get_table(NamespaceId::ROOT, table).is_some());
+    if has_cdc_table {
+        // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
+        if let Some((cdc_cursor_id, _)) =
+            prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
+        {
+            emit_cdc_commit_insns(program, resolver, cdc_cursor_id)?;
+        }
     }
 
     program.preassign_label_to_next_insn(skip_label);

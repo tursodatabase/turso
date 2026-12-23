@@ -36,3 +36,18 @@ expect {
     1|1|1
     1|2|
 }
+
+# With no CDC table there is no place for the record. COMMIT must still work.
+@setup cdc
+test cdc-commit-after-drop-of-cdc-table {
+    BEGIN;
+    INSERT INTO t VALUES (1, 1);
+    DROP TABLE turso_cdc;
+    COMMIT;
+    SELECT x FROM t;
+    SELECT count(*) FROM sqlite_schema WHERE name = 'turso_cdc';
+}
+expect {
+    1
+    0
+}
