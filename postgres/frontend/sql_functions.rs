@@ -506,7 +506,7 @@ pub(crate) fn check_is_not_built_in(
 /// FUNCTION and COMMENT ON FUNCTION find it, written as an error message
 /// names a function, such as `lower(text)`. None when `target` names no
 /// built-in function. The built-in functions are in the schema pg_catalog,
-/// which a name without a schema looks in before the search path.
+/// which a name without a schema looks in at its place in the search path.
 // FIXME(pg-catalog): an unqualified name finds a built-in only when no user function has
 // it. A pg_proc lookup over pg_catalog and the search path together replaces this.
 fn find_built_in_function(

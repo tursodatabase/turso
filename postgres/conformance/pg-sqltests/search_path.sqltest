@@ -870,8 +870,6 @@ expect {
     f
 }
 
-# The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
-# col_description also has the constant 'pg_class'::regclass.
 @compat-gap "syntax:catalog-dml"
 test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog {
     CREATE SCHEMA sp_index;
@@ -889,6 +887,20 @@ expect @tursopg error {
     pg_catalog table "pg_am"
 }
 
+test pg-catalog-listed-last-comment-on-an-index-that-has-the-name-of-a-catalog {
+    CREATE SCHEMA sp_index;
+    CREATE TABLE sp_index.t (a int);
+    CREATE INDEX pg_am ON sp_index.t (a);
+    SET search_path = sp_index, pg_catalog;
+    COMMENT ON INDEX pg_am IS 'mine';
+    SELECT obj_description('sp_index.pg_am'::regclass, 'pg_class');
+}
+expect {
+    mine
+}
+
+# The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
+# col_description also has the constant 'pg_class'::regclass.
 test pg-catalog-listed-last-does-not-change-the-tables-of-a-built-in-body {
     CREATE SCHEMA sp_body;
     CREATE TABLE sp_body.pg_class (id int);

@@ -26,7 +26,7 @@ use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole, Warning};
 use turso_core::ast::{self};
 use turso_core::schema::ident::Ident;
-use turso_core::schema::{Schema, Table};
+use turso_core::schema::{RelationKind, Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
@@ -2700,20 +2700,32 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
     schemas
 }
 
-/// Whether `name`, a relation name written without a schema, names a relation of pg_catalog.
+/// Whether `name`, the name of a table written without a schema, names a relation of pg_catalog.
 /// Example: with `search_path = s, pg_catalog` and a table `s.pg_class`, `pg_class` names
-/// `s.pg_class`.
+/// `s.pg_class`. As in core, an index does not hide a table.
 // FIXME(pg-search-path): this is core's lookup of a relation, for the checks that run before
 // core looks up the name. Checks at core's lookup of the relation replace this.
 pub(crate) fn finds_catalog_relation(conn: &Connection, name: &str) -> bool {
-    let schema = conn.current_schema();
     catalog::is_catalog_relation_name(name)
-        && !conn
-            .search_order_with_catalog()
-            .into_iter()
-            .take_while(|namespace| !namespace.id.is_root())
-            .filter_map(|namespace| schema.relation_kind(namespace.id, name))
-            .any(|kind| kind != turso_core::schema::RelationKind::Index)
+        && relation_kinds_before_catalog(conn, name)
+            .iter()
+            .all(|kind| *kind == RelationKind::Index)
+}
+
+/// Like [finds_catalog_relation], for a statement that can name a relation of each kind, such as
+/// `COMMENT ON INDEX pg_am`. An index hides a relation of pg_catalog too.
+pub(crate) fn finds_catalog_relation_of_any_kind(conn: &Connection, name: &str) -> bool {
+    catalog::is_catalog_relation_name(name) && relation_kinds_before_catalog(conn, name).is_empty()
+}
+
+/// The kinds of the relations `name` in the schemas that are searched before pg_catalog.
+fn relation_kinds_before_catalog(conn: &Connection, name: &str) -> Vec<RelationKind> {
+    let schema = conn.current_schema();
+    conn.search_order_with_catalog()
+        .into_iter()
+        .take_while(|namespace| !namespace.id.is_root())
+        .filter_map(|namespace| schema.relation_kind(namespace.id, name))
+        .collect()
 }
 
 /// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).
