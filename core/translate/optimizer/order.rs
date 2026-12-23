@@ -32,9 +32,9 @@ use super::{access_method::AccessMethod, cost::index_access_is_unique_point_look
 pub(crate) enum ColumnTarget {
     Column(usize),
     RowId,
-    /// We know that the ast lives at least as long as the Statement/Program,
-    /// so we store a raw pointer here to avoid cloning yet another ast::Expr
-    Expr(*const ast::Expr),
+    /// A copy, because the target is still in use after the planner removes terms from the
+    /// ORDER BY or the GROUP BY that the expression comes from.
+    Expr(Box<ast::Expr>),
 }
 
 /// A convenience struct for representing a (table_no, column_target, [SortOrder]) tuple.
@@ -831,7 +831,7 @@ fn expr_to_column_order(
     let table_id = tables.joined_tables()[table_no].internal_id;
     Some(column_order(
         table_id,
-        ColumnTarget::Expr(expr as *const ast::Expr),
+        ColumnTarget::Expr(Box::new(expr.clone())),
     ))
 }
 
@@ -870,7 +870,7 @@ fn target_matches_order_column(
     match (&target_col.target, idx_col.expr) {
         (ColumnTarget::Column(col_no), _) => idx_col.pos_in_table == *col_no,
         (ColumnTarget::Expr(expr), Some(idx_expr)) => {
-            schema_expr_is(Some(idx_expr), unsafe { &**expr }, table_ref)
+            schema_expr_is(Some(idx_expr), expr, table_ref)
         }
         _ => false,
     }
