@@ -4574,6 +4574,7 @@ impl TryClone for FromClauseSubquery {
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
+            auto_index_is_built: self.auto_index_is_built,
             cte: self.cte,
             rules: self.rules,
         })
@@ -6403,6 +6404,10 @@ pub struct FromClauseSubquery {
     /// The table cursor backing a materialized EphemeralTable representation of
     /// this subquery, if one was emitted.
     pub(crate) materialized_cursor_id: Option<CursorID>,
+    /// The register that says whether the automatic index on the ephemeral table has the rows
+    /// that are in the table now. It is set when each run of the query around the table reads a
+    /// sequence again for its rows. The index of any other table is built once in a statement.
+    pub(crate) auto_index_is_built: Option<usize>,
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,

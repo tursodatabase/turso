@@ -759,6 +759,7 @@ fn bind_expanded_select(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
 
     // Like SQLite's resolveSelectStep, every name of every clause is bound
@@ -1209,22 +1210,39 @@ pub(super) fn plan_bound_select(
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
-        let called = program.alloc_register();
-        super::sequence::emit_sequence_state_read(
-            program,
-            resolver,
-            namespace,
-            &sequence.name,
-            &sequence,
-            value,
-            called,
-        )?;
-        for (index, register) in [(0, value), (2, called)] {
-            let ast::Expr::Cast { expr, .. } = &mut plan.result_columns[index].expr else {
-                unreachable!("the sequence view casts its state columns");
-            };
-            **expr = ast::Expr::Register { register };
+        let is_called = program.alloc_register();
+        for (index, register) in [(0, value), (2, is_called)] {
+            let expr = &mut plan.result_columns[index].expr;
+            match expr {
+                ast::Expr::Cast {
+                    expr,
+                    type_name: _type_name,
+                } => **expr = ast::Expr::Register { register },
+                // A typer has already turned `CAST(NULL AS int8)` into a typed NULL, because
+                // the view is typed before the registers exist.
+                // FIXME(pg-typer-hooks): the view has no way to say "this column is a register
+                // of type int8". A typed node for a register would replace the NULL and this arm.
+                ast::Expr::Typed(typed)
+                    if matches!(
+                        typed.as_ref(),
+                        ast::Typed::Const {
+                            value: ast::Datum::Null,
+                            ..
+                        }
+                    ) =>
+                {
+                    *expr = ast::Expr::Register { register }
+                }
+                _ => unreachable!("the sequence view casts its state columns"),
+            }
         }
+        plan.sequence_state = Some(Box::new(super::sequence::SequenceStateRead {
+            namespace,
+            sequence,
+            value,
+            is_called,
+            emitted: false,
+        }));
     }
     super::row_security::plan_filters(
         program,
@@ -1969,6 +1987,7 @@ fn bind_values(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
 
     validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;

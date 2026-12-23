@@ -735,39 +735,178 @@ pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<Str
     ))
 }
 
-/// The relations that the FROM list of an UPDATE, or the USING list of a
-/// DELETE, joins with the target: the schema each name has, if any, and the
-/// name itself, in the order they are written. It leaves out a relation that
-/// only a subquery or a CTE names.
-pub fn write_from_relations(parse_result: &ParseResult) -> Vec<(Option<String>, String)> {
+/// A relation that PostgreSQL can join with the target of an UPDATE or a DELETE.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WriteFromRelation {
+    pub schema: Option<String>,
+    pub name: String,
+    /// Whether the relation is in a subquery or a CTE. PostgreSQL then joins it with the target
+    /// only when it can merge the subquery into the statement.
+    pub in_subquery: bool,
+}
+
+/// The relations that PostgreSQL can join with the target of an UPDATE or a DELETE: those of the
+/// FROM or USING list, and those of the IN and EXISTS subqueries of WHERE. It leaves out a
+/// subquery that PostgreSQL always runs as a query of its own, such as
+/// `SET a = (SELECT last_value FROM s)`.
+pub fn write_from_relations(parse_result: &ParseResult) -> Vec<WriteFromRelation> {
     use pg_query::NodeRef;
 
-    fn add(node: &pg_query::protobuf::Node, relations: &mut Vec<(Option<String>, String)>) {
+    let nodes = parse_result.protobuf.nodes();
+    let statement = nodes
+        .iter()
+        .map(|(node, ..)| node)
+        .find(|node| !matches!(node, NodeRef::ExplainStmt(_)));
+    let (list, condition, with) = match statement {
+        Some(NodeRef::UpdateStmt(update)) => (
+            &update.from_clause,
+            &update.where_clause,
+            &update.with_clause,
+        ),
+        Some(NodeRef::DeleteStmt(delete)) => (
+            &delete.using_clause,
+            &delete.where_clause,
+            &delete.with_clause,
+        ),
+        _ => return Vec::new(),
+    };
+    let mut joined = JoinedRelations::default();
+    joined.add_ctes(with.as_ref());
+    joined.add_from(list);
+    joined.add_condition(condition.as_deref());
+    joined.relations
+}
+
+/// Collects the relations for [write_from_relations].
+#[derive(Default)]
+struct JoinedRelations<'a> {
+    relations: Vec<WriteFromRelation>,
+    /// The CTEs that the names in the current subquery can mean, the innermost last.
+    ctes: Vec<VisibleCte<'a>>,
+    /// The recursive CTEs whose bodies are being read. A name of one of them adds nothing more.
+    open_recursive_ctes: Vec<&'a pg_query::protobuf::CommonTableExpr>,
+    subquery_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VisibleCte<'a> {
+    cte: &'a pg_query::protobuf::CommonTableExpr,
+    /// How many of [JoinedRelations::ctes] the body sees: those before it, and with
+    /// WITH RECURSIVE all of its WITH clause.
+    seen_by_body: usize,
+}
+
+impl<'a> JoinedRelations<'a> {
+    fn add_ctes(&mut self, with: Option<&'a pg_query::protobuf::WithClause>) {
+        let Some(with) = with else {
+            return;
+        };
+        let end = self.ctes.len() + with.ctes.len();
+        for cte in &with.ctes {
+            let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() else {
+                unreachable!("a WITH clause has only CTEs");
+            };
+            let seen_by_body = if with.recursive { end } else { self.ctes.len() };
+            self.ctes.push(VisibleCte { cte, seen_by_body });
+        }
+    }
+
+    fn add_from(&mut self, list: &'a [pg_query::protobuf::Node]) {
+        for node in list {
+            self.add_from_item(node);
+        }
+    }
+
+    fn add_from_item(&mut self, node: &'a pg_query::protobuf::Node) {
         match node.node.as_ref() {
-            Some(NodeEnum::RangeVar(relation)) => relations.push((
-                (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
-                relation.relname.clone(),
-            )),
+            Some(NodeEnum::RangeVar(relation)) => {
+                let is_cte = |visible: &VisibleCte| {
+                    relation.schemaname.is_empty() && visible.cte.ctename == relation.relname
+                };
+                if let Some(index) = self.ctes.iter().rposition(is_cte) {
+                    let VisibleCte { cte, seen_by_body } = self.ctes[index];
+                    if self
+                        .open_recursive_ctes
+                        .iter()
+                        .any(|open| std::ptr::eq(*open, cte))
+                    {
+                        return;
+                    }
+                    let hidden = self.ctes.split_off(seen_by_body);
+                    self.open_recursive_ctes.push(cte);
+                    self.add_subquery(cte.ctequery.as_deref());
+                    self.open_recursive_ctes.pop();
+                    self.ctes.extend(hidden);
+                    return;
+                }
+                self.relations.push(WriteFromRelation {
+                    schema: (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+                    name: relation.relname.clone(),
+                    in_subquery: self.subquery_depth > 0,
+                });
+            }
             Some(NodeEnum::JoinExpr(join)) => {
                 for side in [&join.larg, &join.rarg].into_iter().flatten() {
-                    add(side, relations);
+                    self.add_from_item(side);
                 }
+                self.add_condition(join.quals.as_deref());
+            }
+            Some(NodeEnum::RangeSubselect(subselect)) => {
+                self.add_subquery(subselect.subquery.as_deref());
             }
             _ => {}
         }
     }
 
-    let mut relations = Vec::new();
-    let nodes = parse_result.protobuf.nodes();
-    let list = match nodes.first() {
-        Some((NodeRef::UpdateStmt(update), ..)) => &update.from_clause,
-        Some((NodeRef::DeleteStmt(delete), ..)) => &delete.using_clause,
-        _ => return relations,
-    };
-    for node in list {
-        add(node, &mut relations);
+    /// PostgreSQL joins an IN or EXISTS subquery only when it is a term of the ANDs of the
+    /// condition, and a NOT EXISTS subquery too (prepjointree.c, pull_up_sublinks).
+    fn add_condition(&mut self, condition: Option<&'a pg_query::protobuf::Node>) {
+        use pg_query::protobuf::{BoolExprType, SubLinkType};
+
+        match condition.and_then(|condition| condition.node.as_ref()) {
+            Some(NodeEnum::BoolExpr(expr)) => {
+                let is_not_exists = expr.boolop() == BoolExprType::NotExpr
+                    && matches!(
+                        expr.args.first().and_then(|arg| arg.node.as_ref()),
+                        Some(NodeEnum::SubLink(link))
+                            if link.sub_link_type() == SubLinkType::ExistsSublink
+                    );
+                if expr.boolop() == BoolExprType::AndExpr || is_not_exists {
+                    for arg in &expr.args {
+                        self.add_condition(Some(arg));
+                    }
+                }
+            }
+            Some(NodeEnum::SubLink(link))
+                if matches!(
+                    link.sub_link_type(),
+                    SubLinkType::AnySublink | SubLinkType::ExistsSublink
+                ) =>
+            {
+                self.add_subquery(link.subselect.as_deref());
+            }
+            _ => {}
+        }
     }
-    relations
+
+    fn add_subquery(&mut self, query: Option<&'a pg_query::protobuf::Node>) {
+        if let Some(NodeEnum::SelectStmt(select)) = query.and_then(|query| query.node.as_ref()) {
+            self.add_select(select);
+        }
+    }
+
+    fn add_select(&mut self, select: &'a pg_query::protobuf::SelectStmt) {
+        let outer_ctes = self.ctes.len();
+        self.subquery_depth += 1;
+        self.add_ctes(select.with_clause.as_ref());
+        self.add_from(&select.from_clause);
+        self.add_condition(select.where_clause.as_deref());
+        for arm in [&select.larg, &select.rarg].into_iter().flatten() {
+            self.add_select(arm);
+        }
+        self.subquery_depth -= 1;
+        self.ctes.truncate(outer_ctes);
+    }
 }
 
 /// A table that a foreign key of a CREATE TABLE or ALTER TABLE statement

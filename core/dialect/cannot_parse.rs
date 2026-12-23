@@ -421,7 +421,11 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+    fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_reads_and_changes_sequence(&self, _sequence: &str) -> Result<()> {
         Ok(())
     }
 

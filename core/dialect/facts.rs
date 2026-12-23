@@ -87,6 +87,11 @@ pub struct QueryFacts {
     /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
     /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
     pub rejects_scalar_subquery_with_several_rows: bool,
+
+    /// The names of the types of `last_value`, `log_cnt` and `is_called`, in this order, when
+    /// FROM reads a sequence. Example: `SELECT is_called FROM s` is BOOLEAN in SQLite and `bool`
+    /// in PostgreSQL.
+    pub sequence_column_types: [&'static str; 3],
 }
 
 /// What values exist, and when they are computed.
@@ -250,6 +255,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
         rejects_scalar_subquery_with_several_rows: false,
+        sequence_column_types: ["BIGINT", "BIGINT", "BOOLEAN"],
     },
     values: ValueFacts {
         nan_is_a_value: false,

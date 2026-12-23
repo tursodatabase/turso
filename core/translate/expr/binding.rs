@@ -4552,13 +4552,22 @@ fn qualifier_names_table(
 }
 
 /// A schema name that matches the table's own database is already satisfied,
-/// so the table can then be matched by its alias.
+/// so the table can then be matched by its alias. A sequence in FROM is planned
+/// as a subquery, and its namespace is that of the sequence.
 fn database_id_to_match(
     table: &Table,
     table_namespace: NamespaceRef,
     namespace: Option<NamespaceRef>,
 ) -> Option<usize> {
-    if namespace == Some(table_namespace) && matches!(table, Table::BTree(_) | Table::Virtual(_)) {
+    let own_namespace = match table {
+        Table::BTree(_) | Table::Virtual(_) => Some(table_namespace),
+        Table::FromClauseSubquery(subquery) => match subquery.plan.as_ref() {
+            crate::translate::plan::Plan::Select(plan) => plan.sequence_namespace(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if namespace.is_some() && namespace == own_namespace {
         None
     } else {
         namespace.map(|namespace| namespace.database_id)

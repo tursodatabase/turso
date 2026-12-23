@@ -1361,6 +1361,10 @@ pub struct SelectPlan {
     pub(super) codegen_error: Option<crate::LimboError>,
     /// Clauses that still have their bound expressions until planning consumes them.
     pub(super) bound_clauses: Option<Box<super::select::BoundSelectClauses>>,
+    /// Set when this SELECT is a sequence in FROM: which sequence to read, and the registers
+    /// for `last_value` and `is_called`. The query that has the sequence in its FROM reads it
+    /// ([crate::translate::subquery::emit_sequence_state_reads]).
+    pub(super) sequence_state: Option<Box<super::sequence::SequenceStateRead>>,
 }
 
 impl SelectPlan {
@@ -1399,6 +1403,28 @@ impl SelectPlan {
                     Table::FromClauseSubquery(subquery) => plan_is_correlated(&subquery.plan),
                     _ => false,
                 })
+    }
+
+    /// The namespace of the sequence, when this SELECT is a sequence in FROM.
+    pub(super) fn sequence_namespace(&self) -> Option<NamespaceRef> {
+        let bound = self
+            .bound_clauses
+            .as_ref()
+            .and_then(|bound| bound.sequence.as_ref());
+        let planned = self.sequence_state.as_ref().map(|read| read.namespace);
+        bound.map(|(namespace, _)| *namespace).or(planned)
+    }
+
+    /// The SELECT form of [plan_reads_sequence_state].
+    pub(super) fn reads_sequence_state(&self) -> bool {
+        self.sequence_state.is_some()
+            || self.joined_tables().iter().any(|table| match &table.table {
+                Table::FromClauseSubquery(subquery) => {
+                    !subquery.requires_table_materialization()
+                        && plan_reads_sequence_state(&subquery.plan)
+                }
+                _ => false,
+            })
     }
 
     fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
@@ -3909,6 +3935,7 @@ impl JoinedTable {
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
+            auto_index_is_built: None,
             cte: None,
             rules: resolver.schema().ident_rules(),
         }));
@@ -3972,6 +3999,7 @@ impl JoinedTable {
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
+                auto_index_is_built: None,
                 cte,
                 rules: resolver.schema().ident_rules(),
             },
@@ -5293,6 +5321,26 @@ pub(super) fn plan_is_correlated(plan: &Plan) -> bool {
         Plan::RecursiveCte(recursive_cte) => {
             plan_is_correlated(&recursive_cte.initial_query)
                 || plan_is_correlated(&recursive_cte.recursive_query)
+        }
+        Plan::Delete(_) | Plan::Update(_) => false,
+    }
+}
+
+/// Whether a FROM clause subquery has a sequence in FROM. Its rows can differ between two runs
+/// in one statement, because the outer query can call nextval between them. A CTE that is kept
+/// in a table does not count: it reads the sequence once.
+pub(super) fn plan_reads_sequence_state(plan: &Plan) -> bool {
+    match plan {
+        Plan::Select(select_plan) => select_plan.reads_sequence_state(),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => {
+            left.iter().any(|(plan, _)| plan.reads_sequence_state())
+                || right_most.reads_sequence_state()
+        }
+        Plan::RecursiveCte(recursive_cte) => {
+            plan_reads_sequence_state(&recursive_cte.initial_query)
+                || plan_reads_sequence_state(&recursive_cte.recursive_query)
         }
         Plan::Delete(_) | Plan::Update(_) => false,
     }

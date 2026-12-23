@@ -287,6 +287,11 @@ pub(super) fn emit_sequence_function(
 
     program.begin_write_on_database(database_id, resolver)?;
 
+    if !is_nextval {
+        use crate::translate::sequence::{record_sequence_use, SequenceUseKind};
+        let change = SequenceUseKind::Change;
+        record_sequence_use(program, resolver, namespace, normalized_name, change)?;
+    }
     if is_nextval {
         // nextval() can fail at runtime with SequenceExhausted. It emits
         // SequenceComputeNext instead of Insn::Function, so mark the program

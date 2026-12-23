@@ -235,6 +235,13 @@ pub(crate) fn emit_disk_read_nextval(
     target_register: usize,
     is_nextval_call: bool,
 ) -> Result<()> {
+    record_sequence_use(
+        program,
+        resolver,
+        namespace,
+        seq_name,
+        SequenceUseKind::Change,
+    )?;
     let write = BackingTableWrite::begin(program, resolver, namespace, seq_name)?;
     let cursor_id = write.cursor_id;
     let database_id = namespace.database_id;
@@ -335,6 +342,18 @@ pub(crate) fn emit_disk_read_nextval(
     Ok(())
 }
 
+/// A read of a sequence's `last_value` and `is_called` into two registers
+/// ([emit_sequence_state_read]).
+#[derive(Debug, Clone)]
+pub(super) struct SequenceStateRead {
+    pub(super) namespace: NamespaceRef,
+    pub(super) sequence: Box<Sequence>,
+    pub(super) value: usize,
+    pub(super) is_called: usize,
+    /// Whether the read is emitted.
+    pub(super) emitted: bool,
+}
+
 /// Emit bytecode that reads the state row `(value, is_called)` of a sequence
 /// from its backing table into `value_reg` and `is_called_reg`. The read runs
 /// in a transaction of its own when the connection has one that may not see
@@ -350,6 +369,13 @@ pub(super) fn emit_sequence_state_read(
     is_called_reg: usize,
 ) -> Result<()> {
     let database_id = namespace.database_id;
+    record_sequence_use(
+        program,
+        resolver,
+        namespace,
+        seq_name,
+        SequenceUseKind::Read,
+    )?;
     let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
     program.begin_read_on_database(database_id, resolver)?;
 
@@ -394,6 +420,44 @@ pub(super) fn emit_sequence_state_read(
         saved_outer_reg,
         status_reg,
         read_only: true,
+    });
+    Ok(())
+}
+
+/// A use of a sequence by a program ([record_sequence_use]).
+pub(crate) struct SequenceUse {
+    namespace: NamespaceRef,
+    name: String,
+    kind: SequenceUseKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SequenceUseKind {
+    /// The sequence is in FROM.
+    Read,
+    /// nextval or setval, also in a column default.
+    Change,
+}
+
+/// Records a use of a sequence, and asks the dialect whether one statement can have both kinds
+/// ([crate::dialect::DialectChecks::check_reads_and_changes_sequence]).
+pub(super) fn record_sequence_use(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    kind: SequenceUseKind,
+) -> Result<()> {
+    let is_other_kind =
+        |used: &SequenceUse| used.kind != kind && used.namespace == namespace && used.name == name;
+    if program.sequence_uses.iter().any(is_other_kind) {
+        let checks = resolver.catalog.dialect.checks();
+        checks.check_reads_and_changes_sequence(name)?;
+    }
+    program.sequence_uses.push(SequenceUse {
+        namespace,
+        name: name.to_string(),
+        kind,
     });
     Ok(())
 }

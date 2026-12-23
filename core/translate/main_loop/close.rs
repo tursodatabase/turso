@@ -1075,6 +1075,8 @@ pub(super) struct AutoIndexBuild<'a> {
     pub(super) index: &'a Arc<Index>,
     pub(super) table_cursor_id: CursorID,
     pub(super) index_cursor_id: CursorID,
+    /// See [crate::schema::FromClauseSubquery::auto_index_is_built].
+    pub(super) is_built: Option<usize>,
     pub(super) table_has_rowid: bool,
     pub(super) num_seek_keys: usize,
     pub(super) seek_def: &'a SeekDef,
@@ -1097,6 +1099,7 @@ pub(super) fn emit_autoindex(
         index,
         table_cursor_id,
         index_cursor_id,
+        is_built,
         table_has_rowid,
         num_seek_keys,
         seek_def,
@@ -1108,10 +1111,21 @@ pub(super) fn emit_autoindex(
     } = build;
     turso_assert!(index.ephemeral, "index must be ephemeral", { "index_name": &index.name });
     let label_ephemeral_build_end = program.allocate_label();
-    // Since this typically happens in an inner loop, we only build it once.
-    program.emit_insn(Insn::Once {
-        target_pc_when_reentered: label_ephemeral_build_end,
-    });
+    // Since this typically happens in an inner loop, we only build it once for the rows that
+    // the table has.
+    match is_built {
+        Some(is_built) => {
+            program.emit_insn(Insn::If {
+                reg: is_built,
+                target_pc: label_ephemeral_build_end,
+                jump_if_null: false,
+            });
+            program.emit_int(1, is_built);
+        }
+        None => program.emit_insn(Insn::Once {
+            target_pc_when_reentered: label_ephemeral_build_end,
+        }),
+    }
     program.emit_insn(Insn::OpenAutoindex {
         cursor_id: index_cursor_id,
     });

@@ -2925,10 +2925,10 @@ mod typing {
             Ok(())
         }
 
-        // The typer has no types for a sequence's state.
-        fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        // This dialect refuses `SELECT log_cnt FROM s` after `SELECT nextval('s')`.
+        fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()> {
             Err(LimboError::NotSupported(
-                "reading a sequence as a relation is not supported".to_string(),
+                "reading log_cnt of a sequence is not supported".to_string(),
             ))
         }
 

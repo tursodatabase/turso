@@ -498,3 +498,314 @@ test query-only-blocks-setval-in-wal {
 expect error {
     readonly
 }
+
+# --- Reading a sequence in FROM ---
+
+# A query reads a sequence in FROM one time, not once for each row of the table
+# that it is joined with.
+test sequence-relation-cross-joined-with-nextval {
+    CREATE SEQUENCE join_cross_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_cross_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x CROSS JOIN join_cross_joined s ORDER BY x.n;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-comma-joined-first-with-nextval {
+    CREATE SEQUENCE join_comma_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_comma_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_comma_joined_first s, x ORDER BY x.n;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-inner-joined-with-nextval {
+    CREATE SEQUENCE join_inner_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_inner_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x JOIN join_inner_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-inner-joined-first-with-nextval {
+    CREATE SEQUENCE join_inner_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_inner_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_inner_joined_first s JOIN x ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-left-joined-with-nextval {
+    CREATE SEQUENCE join_left_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_left_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x LEFT JOIN join_left_joined s ON s.last_value = x.n;
+}
+expect {
+    1|1
+    2|
+    3|
+}
+
+test sequence-relation-left-joined-first-with-nextval {
+    CREATE SEQUENCE join_left_joined_first;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_left_joined_first') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM join_left_joined_first s LEFT JOIN x ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-right-joined-with-nextval {
+    CREATE SEQUENCE join_right_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_right_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x RIGHT JOIN join_right_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+}
+
+test sequence-relation-full-joined-with-nextval {
+    CREATE SEQUENCE join_full_joined;
+    WITH x AS NOT MATERIALIZED (SELECT nextval('join_full_joined') AS n FROM (VALUES (1), (2), (3)))
+    SELECT x.n, s.last_value FROM x FULL JOIN join_full_joined s ON s.last_value = x.n ORDER BY x.n;
+}
+expect {
+    1|1
+    2|
+    3|
+}
+
+test sequence-relation-in-a-subquery-joined-with-nextval {
+    CREATE SEQUENCE join_sub;
+    SELECT x.n, b.v FROM (SELECT nextval('join_sub') AS n FROM (VALUES (1), (2), (3))) x,
+        (SELECT last_value AS v FROM join_sub) b;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+test sequence-relation-full-joined-after-an-earlier-nextval {
+    CREATE SEQUENCE join_full5 START 5;
+    SELECT nextval('join_full5');
+    SELECT x.n, s.last_value
+    FROM (SELECT nextval('join_full5') AS n FROM (VALUES (1), (2), (3))) x
+    FULL JOIN join_full5 s ON s.last_value = x.n ORDER BY x.n IS NULL, x.n;
+}
+expect {
+    5
+    6|
+    7|
+    8|
+    |5
+}
+
+test sequence-relation-cross-joined-after-an-earlier-nextval {
+    CREATE SEQUENCE join_cross5 START 5;
+    SELECT nextval('join_cross5');
+    SELECT x.n, s.last_value
+    FROM (SELECT nextval('join_cross5') AS n FROM (VALUES (1), (2), (3))) x, join_cross5 s;
+}
+expect {
+    5
+    6|5
+    7|5
+    8|5
+}
+
+# A correlated subquery reads the sequence again each time it runs, so each
+# row sees the nextval of the rows before it.
+test sequence-relation-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_seq;
+    SELECT g.n, (SELECT last_value FROM rescan_seq WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_seq') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# A subquery that joins a sequence with itself keeps the rows of one side in a
+# table. The table is filled again for each outer row, so both sides agree.
+test joined-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_join;
+    SELECT g.n, (SELECT b.last_value FROM rescan_join a JOIN rescan_join b
+                 ON a.last_value = b.last_value WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_join') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# The UNION ALL and EXCEPT subqueries are kept in a table too. An automatic index on that table
+# is built again with the table.
+test compound-of-a-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_union;
+    SELECT g.n, (SELECT count(*) FROM (SELECT last_value AS v FROM rescan_union UNION ALL SELECT 100) q
+                 JOIN rescan_union r ON q.v = r.last_value WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_union') AS n FROM (VALUES (1), (2), (3))) g;
+    CREATE SEQUENCE rescan_except;
+    SELECT g.n, (SELECT max(q.v) FROM (SELECT last_value AS v FROM rescan_except EXCEPT SELECT 100) q
+                 JOIN rescan_except r ON q.v = r.last_value WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_except') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|1
+    3|1
+    1|1
+    2|2
+    3|3
+}
+
+test grouped-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_group;
+    CREATE TABLE rescan_group_t (a bigint);
+    INSERT INTO rescan_group_t VALUES (1), (2), (3), (4);
+    SELECT g.n, (SELECT sum(q.v) FROM rescan_group_t t LEFT JOIN
+                 (SELECT u.a AS k, max(s.last_value) AS v FROM rescan_group_t u, rescan_group s GROUP BY u.a) q
+                 ON q.k = t.a WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_group') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|4
+    2|8
+    3|12
+}
+
+test column-of-a-sequence-can-be-named-with-its-schema {
+    CREATE SEQUENCE main.named_seq START 9;
+    SELECT main.named_seq.last_value FROM main.named_seq WHERE main.named_seq.last_value = 9;
+    SELECT (SELECT main.named_seq.last_value) FROM named_seq;
+}
+expect {
+    9
+    9
+}
+
+test nested-sequence-is-read-again-for-each-row-of-a-correlated-subquery {
+    CREATE SEQUENCE rescan_nested;
+    SELECT g.n, (SELECT b.v FROM rescan_nested a CROSS JOIN
+                 (SELECT max(last_value) AS v FROM rescan_nested) b WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_nested') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# A CTE that is used twice in the statement reads the sequence once, also when each use is in a
+# different subquery, in the body of another CTE, or in another arm of a UNION ALL.
+test cte-with-two-uses-reads-a-sequence-once {
+    CREATE TABLE cte_uses (a int);
+    INSERT INTO cte_uses VALUES (1), (2), (3);
+    CREATE SEQUENCE cte_subqueries;
+    WITH c AS (SELECT last_value AS v FROM cte_subqueries)
+    SELECT nextval('cte_subqueries'), (SELECT v FROM c WHERE t.a > 0), (SELECT v FROM c WHERE t.a > 0)
+    FROM cte_uses t;
+    CREATE SEQUENCE cte_bodies;
+    WITH c AS (SELECT last_value AS v FROM cte_bodies), d AS (SELECT v + 10 AS v FROM c)
+    SELECT nextval('cte_bodies'), (SELECT v FROM c WHERE t.a > 0), (SELECT v FROM d WHERE t.a > 0)
+    FROM cte_uses t;
+    CREATE SEQUENCE cte_arms;
+    WITH c AS (SELECT last_value AS v FROM cte_arms)
+    SELECT nextval('cte_arms'), (SELECT v FROM c WHERE t.a > 0) FROM cte_uses t
+    UNION ALL SELECT 0, (SELECT v FROM c WHERE t.a > 0) FROM cte_uses t;
+}
+expect {
+    1|1|1
+    2|1|1
+    3|1|1
+    1|1|11
+    2|1|11
+    3|1|11
+    1|1
+    2|1
+    3|1
+    0|1
+    0|1
+    0|1
+}
+
+# A query reads the sequence when it starts, before its subqueries call nextval.
+test sequence-relation-with-nextval-in-a-scalar-subquery {
+    CREATE SEQUENCE scalar_call;
+    SELECT nextval('scalar_call');
+    SELECT last_value, (SELECT nextval('scalar_call')) FROM scalar_call;
+    SELECT last_value FROM scalar_call WHERE (SELECT nextval('scalar_call')) > 0;
+}
+expect {
+    1
+    1|2
+    2
+}
+
+# A MATERIALIZED CTE reads the sequence once.
+test materialized-cte-reads-a-sequence-once {
+    CREATE SEQUENCE rescan_cte;
+    SELECT g.n, (WITH c AS MATERIALIZED (SELECT last_value AS v FROM rescan_cte)
+                 SELECT a.v + b.v FROM c a JOIN c b ON a.v = b.v WHERE g.n > 0)
+    FROM (SELECT nextval('rescan_cte') AS n FROM (VALUES (1), (2), (3))) g;
+}
+expect {
+    1|2
+    2|2
+    3|2
+}
+
+# --- currval after a rollback ---
+
+test currval-after-a-rolled-back-create-of-the-same-name {
+    BEGIN;
+    CREATE SEQUENCE rb_create START 5;
+    SELECT nextval('rb_create');
+    ROLLBACK;
+    CREATE SEQUENCE rb_create;
+    SELECT currval('rb_create');
+}
+expect error {
+    not yet defined in this session
+}
+
+test currval-after-a-rolled-back-drop {
+    CREATE SEQUENCE rb_drop START 5;
+    SELECT nextval('rb_drop');
+    BEGIN;
+    DROP SEQUENCE rb_drop;
+    ROLLBACK;
+    SELECT currval('rb_drop');
+}
+expect {
+    5
+    5
+}
+
+# A subquery that reads a sequence gets an automatic index as any other subquery does.
+test join-with-a-subquery-on-a-sequence-uses-an-automatic-index {
+    CREATE SEQUENCE plan_seq;
+    CREATE TABLE plan_t (a INTEGER);
+    EXPLAIN QUERY PLAN SELECT count(q.v) FROM plan_t t LEFT JOIN
+        (SELECT u.a AS k, max(s.last_value) AS v FROM plan_t u, plan_seq s GROUP BY u.a) q ON q.k = t.a;
+}
+expect {
+    11|0|0|SCAN plan_t AS t
+    12|0|0|MATERIALIZE q
+    14|12|0|SCAN s
+    16|14|0|SCAN CONSTANT ROW
+    25|12|0|SCAN plan_t AS u
+    28|12|0|USE SORTER FOR GROUP BY
+    75|0|0|SEARCH q USING INDEX ephemeral_subquery_t4 (k=?) LEFT-JOIN
+}

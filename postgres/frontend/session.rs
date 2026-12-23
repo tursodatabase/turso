@@ -2057,13 +2057,19 @@ fn name_foreign_key_tables<'a>(
     Ok((Cow::Owned(sql), parse_result))
 }
 
-/// Fails when the FROM list of an UPDATE, or the USING list of a DELETE, names
-/// a sequence, because PostgreSQL cannot lock the rows of a sequence.
+/// Fails when an UPDATE or a DELETE joins its target with a sequence, because PostgreSQL cannot
+/// lock the rows of a sequence. PostgreSQL also refuses a sequence in a subquery that it merges
+/// into the statement. We do not know which subqueries it merges, so we refuse all of them.
 fn refuse_sequences_in_write_from(
     conn: &Arc<Connection>,
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<()> {
-    for (schema, name) in turso_pg_parser::write_from_relations(parse_result) {
+    for relation in turso_pg_parser::write_from_relations(parse_result) {
+        let turso_pg_parser::WriteFromRelation {
+            schema,
+            name,
+            in_subquery,
+        } = relation;
         let is_sequence = relation_lookup_namespaces(conn, schema.as_deref())
             .into_iter()
             .find_map(|namespace| {
@@ -2077,6 +2083,11 @@ fn refuse_sequences_in_write_from(
                 })
             })
             .unwrap_or(false);
+        if is_sequence && in_subquery {
+            return Err(LimboError::NotSupported(format!(
+                "an UPDATE or DELETE that reads sequence \"{name}\" in a subquery of FROM, IN or EXISTS is not supported"
+            )));
+        }
         if is_sequence {
             return Err(sqlstate_error(
                 ERRCODE_WRONG_OBJECT_TYPE,

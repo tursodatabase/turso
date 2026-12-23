@@ -1791,6 +1791,7 @@ fn add_join_group_table(
             parenthesized_join_columns: Some(join_columns),
             result_columns_start_reg: None,
             materialized_cursor_id: None,
+            auto_index_is_built: None,
             cte: None,
             rules: resolver.schema().ident_rules(),
         },
@@ -2121,11 +2122,6 @@ fn parse_sequence_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    resolver
-        .catalog
-        .dialect
-        .checks()
-        .check_reads_sequence_as_relation()?;
     roles::require_privilege(
         resolver,
         namespace,
@@ -2135,6 +2131,7 @@ fn parse_sequence_table(
     );
     // The casts supply the column types. Planning fills in the state read
     // in the program that executes this view.
+    let [value_type, counter_type, flag_type] = resolver.facts().queries.sequence_column_types;
     let column = |expr: ast::Expr, type_name: &str, alias: &str| {
         ast::ResultColumn::Expr(
             Box::new(ast::Expr::Cast {
@@ -2155,13 +2152,13 @@ fn parse_sequence_table(
             select: ast::OneSelect::Select {
                 distinctness: None,
                 columns: vec![
-                    column(Expr::Literal(ast::Literal::Null), "BIGINT", "last_value"),
+                    column(Expr::Literal(ast::Literal::Null), value_type, "last_value"),
                     column(
                         ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
-                        "BIGINT",
+                        counter_type,
                         "log_cnt",
                     ),
-                    column(Expr::Literal(ast::Literal::Null), "BOOLEAN", "is_called"),
+                    column(Expr::Literal(ast::Literal::Null), flag_type, "is_called"),
                 ],
                 from: None,
                 where_clause: None,
