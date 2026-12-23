@@ -611,6 +611,14 @@ impl StatementTypingState {
         self.finish_expr(expr, ExprClauseKind::Stored, tables)
     }
 
+    /// Runs `bind` with the lookups of the body of SQL function `function`.
+    pub(super) fn in_sql_body<T>(&self, function: ast::FunctionId, bind: impl FnOnce() -> T) -> T {
+        self.typer.borrow_mut().enter_sql_body(function);
+        let result = bind();
+        self.typer.borrow_mut().leave_sql_body();
+        result
+    }
+
     /// Calls [StatementTyper::coerce_sql_body_to_result] for the body of an inlined SQL function.
     pub(super) fn coerce_sql_body_to_result(
         &self,

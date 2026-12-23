@@ -114,6 +114,10 @@ fn domain_over(oid: Oid, name: &'static str, base: Oid) -> TypeRow {
 struct NoEnvironment;
 
 impl Environment for NoEnvironment {
+    fn searching(&self, _: &SearchPath) -> Arc<dyn Environment> {
+        unreachable!("a foreign key does not change the search path")
+    }
+
     fn input(&self, _: Oid, _: &str, _: Oid, _: i32) -> Result<turso_ast::Datum> {
         unreachable!("a foreign key reads no constant")
     }

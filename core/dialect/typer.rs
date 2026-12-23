@@ -269,6 +269,15 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
+    /// Starts the binding of the body of SQL function `function`, which core puts in place of
+    /// a call. The names in the body are looked up as the function's definition says.
+    /// Example: PostgreSQL looks up the names in the body of a built-in function in pg_catalog,
+    /// whatever the session's search_path is.
+    fn enter_sql_body(&mut self, function: ast::FunctionId);
+
+    /// Ends the binding that the last [StatementTyper::enter_sql_body] started.
+    fn leave_sql_body(&mut self);
+
     /// Casts the inlined body of an SQL function to the function's return type.
     /// Example: the body `SELECT 1` of a function with `RETURNS numeric` gets a cast to numeric.
     fn coerce_sql_body_to_result(

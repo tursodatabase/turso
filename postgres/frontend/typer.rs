@@ -648,6 +648,14 @@ impl StatementTyper for PgStatementTyper {
         self.0.resolve_call(call, context)
     }
 
+    fn enter_sql_body(&mut self, function: ast::FunctionId) {
+        self.0.enter_sql_body(function.0);
+    }
+
+    fn leave_sql_body(&mut self) {
+        self.0.leave_sql_body();
+    }
+
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
