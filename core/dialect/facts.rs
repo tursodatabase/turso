@@ -37,6 +37,16 @@ pub struct NameFacts {
     /// PostgreSQL fails, because JOIN binds tighter than a comma there.
     pub join_condition_reads_only_tables_since_comma: bool,
 
+    /// Whether the column that a JOIN USING or NATURAL JOIN merges is a new column of the join.
+    /// A dialect with a typer must say true, and a dialect without one must say false: the typer
+    /// makes the value of the new column, and a typed statement cannot read SQLite's
+    /// [crate::ast::Expr::MergedColumn].
+    ///
+    /// Example: `a (x, i) FULL JOIN b (y, i) USING (i)`. In PostgreSQL `i` is a new column, so
+    /// `*` gives `i, x, y`, and `a.*` gives the column `a.i`. In SQLite it is the column of `a`
+    /// with another value, so `*` gives `x, i, y`, and `i` in `a.*` is `COALESCE(a.i, b.i)`.
+    pub using_makes_new_column: bool,
+
     /// Whether RETURNING names the written row by the table name of the target, not by its
     /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
     /// PostgreSQL `x.a` works and `t.a` fails. If true, a name with a schema, such as
@@ -280,6 +290,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: false,
         join_condition_reads_only_tables_since_comma: false,
+        using_makes_new_column: false,
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,

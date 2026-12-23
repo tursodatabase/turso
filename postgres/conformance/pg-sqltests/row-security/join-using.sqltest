@@ -1,0 +1,246 @@
+# Row-level security of the tables of a JOIN USING or a NATURAL JOIN, through the PostgreSQL
+# frontend. A name in a policy is a column of the policy's own table, also when the join merges
+# that column.
+# PostgreSQL roles belong to the whole server, so every test uses its own role and table names.
+
+@database :memory:
+
+# The row 5 of ru_a does not show, in each kind of join.
+test policy-of-the-right-table-of-a-join-using {
+    CREATE ROLE ru_role_1;
+    CREATE TABLE ru_a_1 (i int, v text);
+    CREATE TABLE ru_b_1 (i int, w text);
+    INSERT INTO ru_a_1 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_1 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_1 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_1 USING (i < 3);
+    GRANT SELECT ON ru_a_1, ru_b_1 TO ru_role_1;
+    SET ROLE ru_role_1;
+    SELECT i, v, w FROM ru_b_1 INNER JOIN ru_a_1 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_1 LEFT JOIN ru_a_1 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_1 RIGHT JOIN ru_a_1 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_1 FULL JOIN ru_a_1 USING (i) ORDER BY i;
+}
+expect {
+    1|a1|b1
+    1|a1|b1
+    5||b5
+    7||b7
+    1|a1|b1
+    2|a2|
+    1|a1|b1
+    2|a2|
+    5||b5
+    7||b7
+}
+
+test policy-of-the-left-table-of-a-join-using {
+    CREATE ROLE ru_role_2;
+    CREATE TABLE ru_a_2 (i int, v text);
+    CREATE TABLE ru_b_2 (i int, w text);
+    INSERT INTO ru_a_2 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_2 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_2 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_2 USING (i < 3);
+    GRANT SELECT ON ru_a_2, ru_b_2 TO ru_role_2;
+    SET ROLE ru_role_2;
+    SELECT i, v, w FROM ru_a_2 INNER JOIN ru_b_2 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_a_2 LEFT JOIN ru_b_2 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_a_2 RIGHT JOIN ru_b_2 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_a_2 FULL JOIN ru_b_2 USING (i) ORDER BY i;
+}
+expect {
+    1|a1|b1
+    1|a1|b1
+    2|a2|
+    1|a1|b1
+    5||b5
+    7||b7
+    1|a1|b1
+    2|a2|
+    5||b5
+    7||b7
+}
+
+test policy-of-a-table-of-a-natural-join {
+    CREATE ROLE ru_role_3;
+    CREATE TABLE ru_a_3 (i int, v text);
+    CREATE TABLE ru_b_3 (i int, w text);
+    INSERT INTO ru_a_3 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_3 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_3 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_3 USING (i < 3);
+    GRANT SELECT ON ru_a_3, ru_b_3 TO ru_role_3;
+    SET ROLE ru_role_3;
+    SELECT * FROM ru_b_3 NATURAL JOIN ru_a_3;
+    SELECT * FROM ru_b_3 NATURAL FULL JOIN ru_a_3 ORDER BY i;
+}
+expect {
+    1|b1|a1
+    1|b1|a1
+    2||a2
+    5|b5|
+    7|b7|
+}
+
+test policy-of-both-tables-of-a-self-join-using {
+    CREATE ROLE ru_role_4;
+    CREATE TABLE ru_a_4 (i int, v text);
+    CREATE TABLE ru_b_4 (i int, w text);
+    INSERT INTO ru_a_4 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_4 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_4 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_4 USING (i < 3);
+    GRANT SELECT ON ru_a_4, ru_b_4 TO ru_role_4;
+    SET ROLE ru_role_4;
+    SELECT i, x.v, y.v FROM ru_a_4 x JOIN ru_a_4 y USING (i) ORDER BY i;
+    SELECT i, x.v, y.v FROM ru_a_4 x FULL JOIN ru_a_4 y USING (i) ORDER BY i;
+}
+expect {
+    1|a1|a1
+    2|a2|a2
+    1|a1|a1
+    2|a2|a2
+}
+
+test policy-with-a-subquery-in-a-join-using {
+    CREATE ROLE ru_role_5;
+    CREATE TABLE ru_a_5 (i int, v text);
+    CREATE TABLE ru_b_5 (i int, w text);
+    INSERT INTO ru_a_5 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_5 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_5 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_5 USING ((SELECT i) < 3);
+    GRANT SELECT ON ru_a_5, ru_b_5 TO ru_role_5;
+    SET ROLE ru_role_5;
+    SELECT i, v, w FROM ru_b_5 INNER JOIN ru_a_5 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_5 LEFT JOIN ru_a_5 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_5 RIGHT JOIN ru_a_5 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_5 FULL JOIN ru_a_5 USING (i) ORDER BY i;
+}
+expect {
+    1|a1|b1
+    1|a1|b1
+    5||b5
+    7||b7
+    1|a1|b1
+    2|a2|
+    1|a1|b1
+    2|a2|
+    5||b5
+    7||b7
+}
+
+test policies-of-both-tables-of-a-join-using-differ {
+    CREATE ROLE ru_role_6;
+    CREATE TABLE ru_a_6 (i int, v text);
+    CREATE TABLE ru_b_6 (i int, w text);
+    INSERT INTO ru_a_6 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_6 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_6 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_6 USING (i < 3);
+    GRANT SELECT ON ru_a_6, ru_b_6 TO ru_role_6;
+    ALTER TABLE ru_b_6 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_b_6 USING (i > 1);
+    SET ROLE ru_role_6;
+    SELECT i, v, w FROM ru_b_6 INNER JOIN ru_a_6 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_6 LEFT JOIN ru_a_6 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_6 RIGHT JOIN ru_a_6 USING (i) ORDER BY i;
+    SELECT i, v, w FROM ru_b_6 FULL JOIN ru_a_6 USING (i) ORDER BY i;
+}
+expect {
+    5||b5
+    7||b7
+    1|a1|
+    2|a2|
+    1|a1|
+    2|a2|
+    5||b5
+    7||b7
+}
+
+test policy-of-a-table-in-a-chain-of-using-joins {
+    CREATE ROLE ru_role_7;
+    CREATE TABLE ru_a_7 (i int, v text);
+    CREATE TABLE ru_b_7 (i int, w text);
+    INSERT INTO ru_a_7 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_7 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_7 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_7 USING (i < 3);
+    GRANT SELECT ON ru_a_7, ru_b_7 TO ru_role_7;
+    SET ROLE ru_role_7;
+    SELECT i, x.w, v, y.w FROM ru_b_7 x FULL JOIN ru_a_7 USING (i) FULL JOIN ru_b_7 y USING (i) ORDER BY i;
+    SELECT i, x.v, w FROM ru_b_7 JOIN (ru_a_7 x JOIN ru_a_7 USING (i)) USING (i);
+}
+expect {
+    1|b1|a1|b1
+    2||a2|
+    5|b5||b5
+    7|b7||b7
+    1|a1|b1
+}
+
+test policy-of-a-table-of-a-join-using-in-a-subquery {
+    CREATE ROLE ru_role_8;
+    CREATE TABLE ru_a_8 (i int, v text);
+    CREATE TABLE ru_b_8 (i int, w text);
+    INSERT INTO ru_a_8 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_8 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_8 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_8 USING (i < 3);
+    GRANT SELECT ON ru_a_8, ru_b_8 TO ru_role_8;
+    SET ROLE ru_role_8;
+    SELECT w, (SELECT v FROM ru_b_8 x JOIN ru_a_8 USING (i) WHERE x.i = o.i) FROM ru_b_8 o ORDER BY w;
+    SELECT i, (SELECT max(v) FROM ru_a_8 s WHERE s.i = i) FROM ru_b_8 LEFT JOIN ru_a_8 USING (i) ORDER BY i;
+}
+expect {
+    b1|a1
+    b5|
+    b7|
+    1|a2
+    5|a2
+    7|a2
+}
+
+test policy-of-a-table-of-a-join-using-in-update-from {
+    CREATE ROLE ru_role_9;
+    CREATE TABLE ru_a_9 (i int, v text);
+    CREATE TABLE ru_b_9 (i int, w text);
+    INSERT INTO ru_a_9 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_9 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_9 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_9 USING (i < 3);
+    GRANT SELECT ON ru_a_9, ru_b_9 TO ru_role_9;
+    CREATE TABLE ru_t_9 (k int, s text);
+    INSERT INTO ru_t_9 VALUES (1, '-'), (5, '-');
+    GRANT SELECT, UPDATE ON ru_t_9 TO ru_role_9;
+    SET ROLE ru_role_9;
+    UPDATE ru_t_9 SET s = v || w FROM ru_b_9 JOIN ru_a_9 USING (i) WHERE ru_t_9.k = i;
+    SELECT k, s FROM ru_t_9 ORDER BY k;
+}
+expect {
+    1|a1b1
+    5|-
+}
+
+test policy-of-a-table-of-a-join-using-in-insert-select {
+    CREATE ROLE ru_role_10;
+    CREATE TABLE ru_a_10 (i int, v text);
+    CREATE TABLE ru_b_10 (i int, w text);
+    INSERT INTO ru_a_10 VALUES (1, 'a1'), (2, 'a2'), (5, 'a5');
+    INSERT INTO ru_b_10 VALUES (1, 'b1'), (5, 'b5'), (7, 'b7');
+    ALTER TABLE ru_a_10 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON ru_a_10 USING (i < 3);
+    GRANT SELECT ON ru_a_10, ru_b_10 TO ru_role_10;
+    CREATE TABLE ru_t_10 (k int, s text);
+    GRANT SELECT, INSERT ON ru_t_10 TO ru_role_10;
+    SET ROLE ru_role_10;
+    INSERT INTO ru_t_10 SELECT i, v || w FROM ru_b_10 JOIN ru_a_10 USING (i);
+    INSERT INTO ru_t_10 SELECT * FROM (SELECT i, coalesce(v, w) FROM ru_b_10 LEFT JOIN ru_a_10 USING (i)) s WHERE i > 1;
+    SELECT k, s FROM ru_t_10 ORDER BY k, s;
+}
+expect {
+    1|a1b1
+    5|b5
+    7|b7
+}

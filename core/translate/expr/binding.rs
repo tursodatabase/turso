@@ -1467,12 +1467,8 @@ fn bind_name(
             ));
         }
         Expr::RowId { .. } => {}
-        // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-        // column of a FULL or RIGHT JOIN needs a typed COALESCE.
         Expr::MergedColumn(_) => {
-            return Err(crate::dialect::typer::typer_gap_error(
-                "a column that JOIN USING merges from several tables",
-            ));
+            unreachable!("a typed statement gives the typed value of a merged column")
         }
         // A result column alias, already replaced with a copy of the column's typed value:
         // `SELECT m IS NULL AS g FROM t ORDER BY g`.
@@ -3651,6 +3647,23 @@ fn bind_id(
             excluded,
             Some(&*resolver.catalog.dialect),
         )? {
+            // An expression that belongs to a table reads that table's own column. A row-level
+            // security policy of `a` has the table ID that `a` has in the join.
+            // Example: `i` in a policy of `a` is `a.i` in `SELECT i FROM b JOIN a USING (i)`,
+            // where `i` in the query is `b.i`.
+            let merged_column = if scope.self_reference.is_some() {
+                None
+            } else {
+                resolver.typing.merged_using_value(
+                    joined_tables
+                        .iter()
+                        .map(|table| table.internal_id)
+                        .filter(|table_id| !excluded.contains(table_id)),
+                    referenced_tables.ident_rules(),
+                    id.as_str(),
+                )
+            };
+            let resolved_column = merged_column.unwrap_or(resolved_column);
             *expr = resolved_column.expr;
             // FULL JOIN can make the merged value read several table columns.
             for (table_id, column_index) in resolved_column.source_columns {
@@ -5179,12 +5192,22 @@ fn resolve_unqualified_outer_name(
             ));
         }
         if !found.sources.is_empty() {
-            let column = merge_columns(found.sources.into_iter().map(
-                |(table_index, column_index)| {
-                    let outer_ref = tables[table_index];
-                    (outer_ref.internal_id, &outer_ref.table, column_index)
-                },
-            ));
+            let merged_column = resolver.typing.merged_using_value(
+                tables.iter().map(|outer_ref| outer_ref.internal_id),
+                table_references.ident_rules(),
+                column_name,
+            );
+            let column = merged_column.unwrap_or_else(|| {
+                merge_columns(
+                    found
+                        .sources
+                        .into_iter()
+                        .map(|(table_index, column_index)| {
+                            let outer_ref = tables[table_index];
+                            (outer_ref.internal_id, &outer_ref.table, column_index)
+                        }),
+                )
+            });
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {

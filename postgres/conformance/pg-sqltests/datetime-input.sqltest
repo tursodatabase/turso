@@ -882,7 +882,6 @@ expect {
     2024-01-05 11:00:00+00
 }
 
-@compat-gap "operator:timestamp JOIN USING timestamptz"
 @setup datetime-compare-ts-tz
 test datetime-result-join-using {
     CREATE TABLE u1 (k timestamp, v int);
@@ -893,10 +892,6 @@ test datetime-result-join-using {
 }
 expect {
     2024-01-05 10:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 # PostgreSQL has no operator that compares a timestamptz with a varchar.
