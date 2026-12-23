@@ -460,3 +460,11 @@ expect {
     positive_not_null|pg_type|positive|a
     0
 }
+
+test create-table-default-with-text-after-the-type-of-a-regtype-constant {
+    CREATE TABLE t (a regtype DEFAULT 'int4 garbage'::regtype);
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "garbage"
+}

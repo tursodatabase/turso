@@ -1941,3 +1941,15 @@ test has-schema-privilege-of-an-unknown-privilege-errors {
 expect error {
     unrecognized privilege type: "select"
 }
+
+@setup usage_objects
+test a-column-default-may-not-name-a-type-of-a-schema-without-usage {
+    CREATE ROLE su_regtype_default_maker;
+    GRANT CREATE ON SCHEMA public TO su_regtype_default_maker;
+    SET ROLE su_regtype_default_maker;
+    CREATE TABLE public.su_regtype_default (a regtype DEFAULT 'su.mood'::regtype);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}

@@ -17,6 +17,7 @@ use crate::roles::RoleCatalog;
 
 const OIDIN: Oid = 1798;
 const REGCLASSIN: Oid = 2218;
+const REGTYPEIN: Oid = 2220;
 
 /// Fails when another connection dropped the role.
 pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> {
@@ -118,47 +119,9 @@ pub(crate) fn regclass_oid_of_text(conn: &Connection, text: &str) -> Result<i64>
     Ok(oid.as_int().expect("regclassin gives an oid"))
 }
 
-/// Digits are an oid. Anything else is a type name, as in a cast.
+/// `regtypein` for a regtype constant, with the session's search_path and USAGE checks.
 pub(crate) fn regtype_oid_of_text(conn: &Connection, text: &str) -> Result<i64> {
-    let trimmed = text.trim();
-    if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-        let oid = input_function_call(&FixedSession::default(), OIDIN, trimmed, 0, -1)?;
-        return Ok(oid.as_int().expect("oidin gives an integer"));
-    }
-    // Like `parseTypeString`, parse the name as a cast's type.
-    let statement = format!("SELECT NULL::{text}");
-    let parsed = turso_pg_parser::parse(&statement).map_err(crate::error::sql_parse_error)?;
-    let statement = turso_pg_parser::translator::PostgreSQLTranslator::new()
-        .translate(&parsed)
-        .map_err(crate::error::sql_parse_error)?;
-    let written = match &statement {
-        turso_core::ast::Stmt::Select(select) => match &select.body.select {
-            turso_core::ast::OneSelect::Select { columns, .. } => match columns.as_slice() {
-                [turso_core::ast::ResultColumn::Expr(expr, _)] => match expr.as_ref() {
-                    turso_core::ast::Expr::Cast {
-                        type_name: Some(ty),
-                        ..
-                    } => Some(ty.clone()),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    };
-    let ty = written.ok_or_else(|| {
-        sqlstate_error(
-            ERRCODE_SYNTAX_ERROR,
-            format!("invalid type name \"{text}\""),
-            None,
-        )
-    })?;
-    // The name can be a user type, which only the schema state has.
-    let schema = conn.current_schema();
-    let ty = crate::sql_functions::schema_typer(&schema)
-        .typer()
-        .searching(crate::typer::session_search_path(conn))
-        .type_of_declaration(&ty, None)?;
-    Ok(i64::from(ty.ty.id.0))
+    let session = crate::runtime::ConnectionSession::of(conn)?;
+    let oid = input_function_call(&session, REGTYPEIN, text, 0, -1)?;
+    Ok(oid.as_int().expect("regtypein gives an oid"))
 }
