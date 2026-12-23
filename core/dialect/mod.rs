@@ -293,6 +293,10 @@ pub trait Dialect: Send + Sync + 'static {
     // FIXME(pg-stored-text): the SQLite fallback goes with [POSTGRES_TABLE_SQL_PREFIX].
     fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
 
+    /// Whether a new table keeps its definition only in the catalog rows of the dialect,
+    /// so that `sqlite_schema.sql` is NULL. `stored_name` is its name in `sqlite_schema`.
+    fn stores_table_as_rows(&self, stored_name: &str, body: &CreateTableBody) -> bool;
+
     /// Builds the B-tree table `stored` from the definition that the dialect keeps
     /// for it. The dialect decides where the definition is: SQLite reads the text of
     /// `stored` ([`table_from_text`]), and another dialect can read its own state of
@@ -802,14 +806,12 @@ pub struct WrittenCall {
 
 /// What the engine stores for a table apart from the state of the dialect, before
 /// the dialect builds the table ([`Dialect::build_table`]).
-#[derive(Debug, Clone, Copy, turso_macros::KeepVisibility)]
+#[derive(Debug, Clone, Copy)]
 pub struct StoredTable<'a> {
     /// The name of the table in the engine. It has the namespace in it.
     pub name: &'a str,
-    #[keep_visibility("a dialect outside core reads it to build the table")]
     pub root_page: i64,
     /// The text that the dialect stored for the table. None if the dialect stored none.
-    #[keep_visibility("a dialect outside core reads it to build the table")]
     pub definition: Option<&'a str>,
 }
 

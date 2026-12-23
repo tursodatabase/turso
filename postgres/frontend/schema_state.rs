@@ -20,7 +20,9 @@ use turso_core::{
     CatalogApply, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
+use turso_pg_catalog::{
+    CatalogTable, PgAttribute, PgClass, PgConstraint, PgEnum, PgNamespace, PgType,
+};
 
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::attributes::{self, StoredColumns};
@@ -49,6 +51,8 @@ pub(crate) struct SchemaState {
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
     pub(crate) types: Arc<TypeCatalog>,
     pub(crate) depends: Arc<DependCatalog>,
+    /// The rows of `pg_attribute`, for the tables that have no text.
+    pub(crate) relations: Arc<attributes::StoredRelations>,
     /// The schemas that the typer knows, with their pg_namespace oids.
     namespaces: Arc<[(Oid, String)]>,
     /// Rebuilt on every change of the state, so it never reads old rows.
@@ -246,10 +250,11 @@ impl LoadStep for SchemaStateLoad {
 impl SchemaStateLoad {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
         // The read of the state tables before the tables made the types.
-        let types = schema_state(load.schema())
-            .expect("the state tables are read before this step")
-            .types
-            .clone();
+        let before =
+            schema_state(load.schema()).expect("the state tables are read before this step");
+        let types = before.types.clone();
+        // The classes of this load have the names of the relations.
+        let relations = Arc::new(before.relations.without_names());
         let mut state = SchemaState {
             classes: Arc::new(ClassCatalog::default()),
             defaults: Arc::new(ColumnDefaults::default()),
@@ -259,6 +264,7 @@ impl SchemaStateLoad {
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
             types,
             depends: Arc::new(std::mem::take(&mut self.depends)),
+            relations,
             namespaces: Arc::default(),
             typer: Arc::new(PgTyper::new(PgCatalog::default())),
         };
@@ -286,6 +292,8 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgType::NAME,
     PgEnum::NAME,
     PgConstraint::NAME,
+    PgClass::NAME,
+    PgAttribute::NAME,
 ];
 
 /// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log
@@ -309,6 +317,7 @@ pub(crate) fn apply_recovered_rows(
                 namespace_acls: Arc::default(),
                 types: Arc::default(),
                 depends: Arc::default(),
+                relations: Arc::default(),
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
             };
@@ -352,6 +361,7 @@ pub(crate) fn apply_recovered_rows(
         }
     }
     state.types = Arc::new(state.types.with_changed_rows(rows)?);
+    Arc::make_mut(&mut state.relations).apply(&state.classes, rows)?;
     state.namespaces = namespaces.into();
     state.make_typer_of_namespaces();
     schema.dialect_schema = Some(Arc::new(state));

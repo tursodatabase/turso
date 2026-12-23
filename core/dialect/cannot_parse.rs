@@ -97,6 +97,10 @@ impl Dialect for DialectThatCannotParse {
         table_sql_for_replay(self, sql)
     }
 
+    fn stores_table_as_rows(&self, _stored_name: &str, _body: &CreateTableBody) -> bool {
+        false
+    }
+
     fn build_table(&self, schema: &Schema, stored: StoredTable<'_>) -> Result<BTreeTable> {
         super::table_from_text(self, schema, stored)
     }

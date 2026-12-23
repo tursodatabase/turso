@@ -180,3 +180,143 @@ fn passive_checkpoint_reads_a_domain_of_public_after_grant_on_public() {
         "2 ; 10",
     );
 }
+
+/// A table with NULL in `sqlite_schema.sql` survives checkpoints that run
+/// between changes of its columns, by a connection that never saw those changes.
+#[test]
+fn tables_of_catalog_rows_survive_checkpoints_and_reopens() {
+    use turso_core::CheckpointMode::{Passive, Truncate};
+    let upper_bound_inclusive = None;
+    for (first, second) in [
+        (
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+        ),
+        (
+            Some(Truncate {
+                upper_bound_inclusive,
+            }),
+            Some(Truncate {
+                upper_bound_inclusive,
+            }),
+        ),
+        (
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+            Some(Truncate {
+                upper_bound_inclusive,
+            }),
+        ),
+        (
+            Some(Truncate {
+                upper_bound_inclusive,
+            }),
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+        ),
+        (
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+            None,
+        ),
+        (
+            Some(Truncate {
+                upper_bound_inclusive,
+            }),
+            None,
+        ),
+        (
+            None,
+            Some(Passive {
+                upper_bound_inclusive,
+            }),
+        ),
+    ] {
+        let label = format!("{first:?} then {second:?}");
+        let mut db = TempDatabase::builder()
+            .with_opts(
+                turso_core::DatabaseOpts::new()
+                    .with_encryption(true)
+                    .with_experimental_mvcc_passive_checkpoint(true),
+            )
+            .build();
+        switch_to_mvcc_journal_mode(&db);
+        let ddl = [
+            vec![
+                "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+                "CREATE TABLE t (a int, b text NOT NULL, m mood)",
+                "CREATE INDEX t_m ON t (m)",
+                "INSERT INTO t VALUES (1, 'x', 'ok'), (2, 'y', 'sad')",
+                "CREATE TABLE gone (z int)",
+            ],
+            vec![
+                "ALTER TABLE t DROP COLUMN a",
+                "ALTER TABLE t ADD COLUMN c bigint",
+                "ALTER TABLE t RENAME COLUMN b TO bb",
+                "ALTER TABLE t RENAME TO u",
+                "DROP TABLE gone",
+                "CREATE TABLE gone (q mood, z text)",
+                "INSERT INTO u VALUES ('w', 'ok', 7)",
+                "INSERT INTO gone VALUES ('ok', 'new')",
+            ],
+        ];
+        for (statements, mode) in ddl.iter().zip([first, second]) {
+            {
+                let a = db.connect_postgres();
+                let b = db.connect_postgres();
+                a.inner().disable_mvcc_auto_checkpoint().unwrap();
+                b.inner().disable_mvcc_auto_checkpoint().unwrap();
+                assert_eq!(rows(&a, "SELECT 1"), "1");
+                for sql in statements {
+                    b.execute(sql)
+                        .unwrap_or_else(|e| panic!("{label}: {sql}: {e}"));
+                }
+                if let Some(mode) = mode {
+                    a.inner()
+                        .checkpoint(mode)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                }
+                assert_eq!(integrity_check(&b), ["ok"], "{label}");
+                a.close().unwrap();
+                b.close().unwrap();
+            }
+            db = db.reopen();
+        }
+        let conn = db.connect_postgres();
+        assert_eq!(
+            rows(&conn, "SELECT count(*) FROM u WHERE m = 'ok'"),
+            "2",
+            "{label}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT bb FROM u ORDER BY bb"),
+            "w ; x ; y",
+            "{label}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT c FROM u WHERE bb = 'w'"),
+            "7",
+            "{label}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT z FROM gone WHERE q = 'ok'"),
+            "new",
+            "{label}"
+        );
+        assert_eq!(integrity_check(&conn), ["ok"], "{label}");
+        for table in ["u", "gone"] {
+            let schema = conn.inner().current_schema();
+            let table = schema
+                .get_btree_table(turso_core::NamespaceId::new(2200), table)
+                .unwrap();
+            assert!(table.stored_as_rows, "{label}");
+        }
+    }
+}

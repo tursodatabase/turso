@@ -121,7 +121,7 @@ fn emit_create_table_rows(
         &stored_name,
         &stored_name,
         table.root_reg,
-        Some(sql),
+        sql,
     )?;
     emit_automatic_index_rows(
         program,
@@ -173,22 +173,30 @@ fn table_sql(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table: &CreateTable<'_>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let dialect = &resolver.catalog.dialect;
+    let stored_name = resolver.mangle_name(namespace, table.written_name.as_str());
+    if dialect.stores_table_as_rows(&stored_name, table.body) {
+        return Ok(None);
+    }
     let name_in_sql = ast::QualifiedName {
         namespace: None,
         name: resolver.name_in_sql(namespace, table.written_name),
         alias: None,
     };
     match table.text {
-        TableText::FromSelect(sql) => Ok(sql.to_string()),
-        TableText::Rewritten => dialect.format_rewritten_table_sql(&ast::Stmt::CreateTable {
-            temporary: table.temporary,
-            if_not_exists: table.if_not_exists,
-            tbl_name: name_in_sql,
-            body: table.body.clone(),
-        }),
-        TableText::Statement(input) => dialect.format_table_sql(input, &name_in_sql, table.body),
+        TableText::FromSelect(sql) => Ok(Some(sql.to_string())),
+        TableText::Rewritten => dialect
+            .format_rewritten_table_sql(&ast::Stmt::CreateTable {
+                temporary: table.temporary,
+                if_not_exists: table.if_not_exists,
+                tbl_name: name_in_sql,
+                body: table.body.clone(),
+            })
+            .map(Some),
+        TableText::Statement(input) => dialect
+            .format_table_sql(input, &name_in_sql, table.body)
+            .map(Some),
     }
 }
 
