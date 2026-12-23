@@ -809,6 +809,19 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    // FIXME(pg-snapshot): PostgreSQL accepts it. A subquery that reads the table as it was before
+    // the statement would replace this.
+    fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        if !reads_changed_rows()? {
+            return Ok(());
+        }
+        Err(turso_core::LimboError::NotSupported(
+            "SET of several columns to a subquery that reads a table that the statement changes \
+             is not supported"
+                .to_string(),
+        ))
+    }
+
     fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }

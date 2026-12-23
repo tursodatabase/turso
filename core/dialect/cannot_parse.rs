@@ -433,6 +433,10 @@ impl DialectChecks for DialectThatCannotParse {
         Err(missing_column.sqlite_error())
     }
 
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        Ok(())
+    }
+
     fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {
         Ok(())
     }

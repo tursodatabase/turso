@@ -5134,6 +5134,7 @@ fn typer_converts_the_values_of_update() {
         ],
         None,
     );
+    // Each column of the subquery's row is cast to its own target column.
     check(
         "UPDATE t SET (a, b) = (SELECT a, c FROM u)",
         &[
@@ -5143,8 +5144,26 @@ fn typer_converts_the_values_of_update() {
             "finish Result",
             "finish_result_list Query 2",
             "type_node SubqueryResult",
+            "assign a integer Update",
+            "finish Stored",
+            "assign b text Update",
+            "finish Stored",
+            "finish_statement",
         ],
-        Some("does not type a SET of several columns to one row value yet"),
+        None,
+    );
+    check(
+        "UPDATE t SET (a, b) = (SELECT c, a FROM u)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
+            "type_node SubqueryResult",
+            "assign a integer Update",
+        ],
+        Some("column \"a\" is of type integer but expression is of type text"),
     );
     check(
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.a WHERE t.a < 5",

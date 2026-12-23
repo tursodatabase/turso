@@ -73,6 +73,9 @@ pub enum Refusal<'a> {
     ///   its WHERE is written differently. With the index `(a) WHERE b > 0`, PostgreSQL accepts
     ///   `ON CONFLICT (a) WHERE b > 5`. Turso fails with 0A000.
     NoConflictTarget { partial_index_has_other_where: bool },
+    /// The number of values does not match the number of columns.
+    /// Example: `UPDATE t SET (a, b) = (1, 2, 3)`.
+    SetValueCount { columns: usize, values: usize },
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
@@ -103,6 +106,7 @@ impl Refusal<'_> {
             | Self::GroupedRecursiveTerm { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
+            | Self::SetValueCount { .. }
             | Self::ReservedObjectName { .. } => LimboError::ParseError,
         };
         variant(match self {
@@ -177,6 +181,9 @@ impl Refusal<'_> {
             } => format!("sub-select returns {columns} columns - expected 1"),
             Self::NoConflictTarget { .. } => {
                 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_string()
+            }
+            Self::SetValueCount { columns, values } => {
+                format!("{columns} columns assigned {values} values")
             }
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
