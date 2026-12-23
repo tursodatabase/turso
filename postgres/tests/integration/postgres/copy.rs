@@ -76,7 +76,7 @@ fn test_copy_from_null_values(db: TempDatabase) {
     let sql = format!("COPY t FROM '{}'", tsv.path().display());
     conn.execute(&sql).unwrap();
 
-    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY rowid");
+    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY a NULLS LAST");
     assert_eq!(rows.len(), 2);
 
     assert_int(&rows[0][0], 1);
@@ -267,7 +267,7 @@ fn test_copy_from_custom_null_string(db: TempDatabase) {
     let sql = format!("COPY t FROM '{}' WITH (NULL 'NULL')", tsv.path().display());
     conn.execute(&sql).unwrap();
 
-    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY rowid");
+    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY a NULLS LAST");
     assert_eq!(rows.len(), 2);
     assert_int(&rows[0][0], 1);
     assert_null(&rows[0][1]);
@@ -493,7 +493,7 @@ fn test_copy_from_single_column(db: TempDatabase) {
     let sql = format!("COPY t FROM '{}'", tsv.path().display());
     conn.execute(&sql).unwrap();
 
-    let rows = query_all(&conn, "SELECT val FROM t ORDER BY rowid");
+    let rows = query_all(&conn, "SELECT val FROM t ORDER BY val");
     assert_eq!(rows.len(), 2);
     assert_text(&rows[0][0], "hello");
     assert_text(&rows[1][0], "world");
@@ -607,7 +607,7 @@ fn test_copy_from_empty_null_marker(db: TempDatabase) {
     let sql = format!("COPY t FROM '{}' WITH (NULL '')", tsv.path().display());
     conn.execute(&sql).unwrap();
 
-    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY rowid");
+    let rows = query_all(&conn, "SELECT a, b FROM t ORDER BY a NULLS LAST");
     assert_eq!(rows.len(), 2);
     assert_text(&rows[0][0], "hello");
     assert_null(&rows[0][1]); // empty field → NULL when null marker is ''
@@ -818,4 +818,94 @@ fn copy_rejects_a_null_integer_primary_key(db: TempDatabase) {
     assert!(error.contains("null value in column \"id\""), "{error}");
 
     assert!(query_all(&conn, "SELECT id FROM t").is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn copy_from_runs_inside_a_transaction(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a integer)").unwrap();
+
+    let tsv = write_temp_file("1\n2\n");
+    conn.execute("BEGIN").unwrap();
+    conn.execute(format!("COPY t FROM '{}'", tsv.path().display()))
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let rows = query_all(&conn, "SELECT a FROM t ORDER BY a");
+    assert_eq!(rows.len(), 3);
+    for (row, a) in rows.iter().zip([1, 2, 3]) {
+        assert_int(&row[0], a);
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn copy_from_keeps_the_schema_public_of_the_table_name(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA s").unwrap();
+    conn.execute("CREATE TABLE s.t (a integer)").unwrap();
+    conn.execute("CREATE TABLE public.t (a integer)").unwrap();
+    conn.execute("SET search_path = s, public").unwrap();
+
+    let tsv = write_temp_file("1\n");
+    conn.execute(format!("COPY public.t FROM '{}'", tsv.path().display()))
+        .unwrap();
+
+    assert_eq!(query_all(&conn, "SELECT a FROM public.t").len(), 1);
+    assert!(query_all(&conn, "SELECT a FROM s.t").is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn copy_from_errors_have_the_message_and_sqlstate_of_postgres(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a integer, b text)").unwrap();
+    let tsv = write_temp_file("1\n");
+    let file = tsv.path().display().to_string();
+    let missing = format!("{file}.missing");
+    let wide = write_temp_file("1\t2\n");
+
+    for (sql, sqlstate, message) in [
+        (
+            format!("COPY nosuch FROM '{file}'"),
+            "42P01",
+            "relation \"nosuch\" does not exist".to_string(),
+        ),
+        (
+            format!("COPY nosch.t FROM '{file}'"),
+            "3F000",
+            "schema \"nosch\" does not exist".to_string(),
+        ),
+        (
+            format!("COPY t (zz) FROM '{file}'"),
+            "42703",
+            "column \"zz\" of relation \"t\" does not exist".to_string(),
+        ),
+        (
+            format!("COPY t (a, a) FROM '{file}'"),
+            "42701",
+            "column \"a\" specified more than once".to_string(),
+        ),
+        (
+            format!("COPY t FROM '{missing}'"),
+            "58P01",
+            format!("could not open file \"{missing}\" for reading: No such file or directory"),
+        ),
+        (
+            format!("COPY t FROM '{file}'"),
+            "22P04",
+            "missing data for column \"b\"".to_string(),
+        ),
+        (
+            format!("COPY t (a) FROM '{}'", wide.path().display()),
+            "22P04",
+            "extra data after last expected column".to_string(),
+        ),
+    ] {
+        let error = conn.execute(&sql).unwrap_err();
+        assert_eq!(
+            (error.sqlstate.to_string(), error.message.to_string()),
+            (sqlstate.to_string(), message),
+            "{sql}"
+        );
+    }
 }

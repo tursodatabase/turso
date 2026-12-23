@@ -178,7 +178,7 @@ fn run_statements(
     sql: &str,
     rows: &mut Vec<Vec<String>>,
 ) -> turso_pg::Result<()> {
-    for stmt in conn.query_runner(sql.as_bytes()) {
+    for stmt in conn.query_runner(sql) {
         let mut stmt = stmt?.expect("the query runner prepares every statement");
         match stmt.result_kind() {
             StatementResultKind::Command => stmt.run_ignore_rows()?,
@@ -192,9 +192,9 @@ fn run_statements(
                         row.get_values()
                             .zip(&text_types)
                             .map(|(value, text_type)| {
-                                value_text(turso_pg::value_text(value, text_type, &connection))
+                                turso_pg::value_text(value, text_type, &connection).map(value_text)
                             })
-                            .collect(),
+                            .collect::<turso_core::Result<_>>()?,
                     );
                 }
             }
@@ -205,7 +205,7 @@ fn run_statements(
                 let encoder = turso_pg::CopyTextEncoder::new(&stmt);
                 while has_row {
                     let mut line = Vec::new();
-                    encoder.encode_row(stmt.row().expect("COPY row is present"), &mut line);
+                    encoder.encode_row(stmt.row().expect("COPY row is present"), &mut line)?;
                     rows.push(
                         copy_text_columns(line)
                             .expect("turso_pg writes COPY rows as lines of text"),
@@ -219,6 +219,6 @@ fn run_statements(
 }
 
 /// The PostgreSQL text of a value, with NULL as an empty string.
-fn value_text(text: Option<std::borrow::Cow<'_, str>>) -> String {
-    text.map(std::borrow::Cow::into_owned).unwrap_or_default()
+fn value_text(text: Option<String>) -> String {
+    text.unwrap_or_default()
 }

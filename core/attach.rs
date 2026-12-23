@@ -479,7 +479,6 @@ impl Connection {
 
                     let db_opts = DatabaseOpts::new()
                         .with_views(self.db.experimental_views_enabled())
-                        .with_custom_types(self.db.experimental_custom_types_enabled())
                         .with_index_method(self.db.experimental_index_method_enabled())
                         .with_vacuum(self.db.experimental_vacuum_enabled())
                         .with_without_rowid(self.db.experimental_without_rowid_enabled());

@@ -380,7 +380,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    sum of an interval as a window function is not supported
+    the dialect's typer does not type a window function call yet
 }
 
 @compat-gap "function:avg"
@@ -395,7 +395,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    avg of an interval as a window function is not supported
+    the dialect's typer does not type a window function call yet
 }
 
 @setup tv

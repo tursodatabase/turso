@@ -12,14 +12,12 @@ use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::numutils::uint32in;
 use crate::functions::pqformat::pq_copymsgbytes;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     oidin, oidout, oidrecv, oidsend, oideq, oidne, oidlt, oidle, oidge, oidgt, oidlarger,
     oidsmaller,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 fn oidin(call: &Call<'_>) -> Result<Value> {
     Ok(datum::oid(uint32in(call.cstring(0), "oid")?))

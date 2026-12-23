@@ -49,11 +49,13 @@ fn validate_delete(
         s.get_table(namespace.id, tbl_name)
     }) {
         Some(table) => table,
-        None => crate::bail_error!(
-            UndefinedTable,
-            "no such table: {}",
-            crate::util::table_name_for_error(qualified_name)
-        ),
+        None => {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(qualified_name),
+                },
+            ))
+        }
     };
     if in_trigger && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name);
@@ -131,7 +133,7 @@ pub(super) fn bind_delete(
     )?;
 
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -239,7 +241,7 @@ pub(super) fn plan_delete(
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
 /// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
 /// foreign key actions on table removal gets no DELETE
-/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// ([crate::dialect::ForeignKeyFacts::table_removal_runs_actions]). The
 /// statement fails if an immediate violation remains, before DROP TABLE
 /// changes the schema.
 ///
@@ -256,7 +258,9 @@ pub(super) fn emit_delete_of_dropped_table(
     if !connection.foreign_keys_enabled()
         || !connection
             .dialect()
-            .table_removal_runs_foreign_key_actions()
+            .facts()
+            .foreign_keys
+            .table_removal_runs_actions
     {
         return Ok(());
     }
@@ -479,7 +483,7 @@ fn bind_delete_clauses(
     // As for UPDATE, SQLite resolves RETURNING through the table name, not
     // through the alias of the target, so `RETURNING alias.col` fails.
     // PostgreSQL keeps the alias.
-    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let uses_table_name = resolver.facts().names.returning_uses_table_name;
     let target = &mut table_references.joined_tables_mut()[0];
     let alias = target.identifier.clone();
     let has_alias = target.has_alias;
@@ -544,9 +548,13 @@ fn prepare_delete_plan(
     // A TRUNCATE of a dialect that runs no foreign key actions on table
     // removal does no foreign key work for the rows it deletes.
     let runs_fk_actions = match command {
-        Command::Truncate => connection
-            .dialect()
-            .table_removal_runs_foreign_key_actions(),
+        Command::Truncate => {
+            connection
+                .dialect()
+                .facts()
+                .foreign_keys
+                .table_removal_runs_actions
+        }
         Command::Select | Command::Insert | Command::Update | Command::Delete => true,
     };
     let checks_fks = runs_fk_actions
@@ -753,7 +761,6 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         }],

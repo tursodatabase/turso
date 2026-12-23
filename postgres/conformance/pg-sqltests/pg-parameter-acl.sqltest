@@ -1,0 +1,46 @@
+# pg_parameter_acl is a stored catalog. It has a row for each configuration
+# parameter on which a role has a privilege. A new database has no such
+# row, and no statement of tursopg writes one yet.
+
+@database :memory:
+
+test pg-parameter-acl-is-empty-in-a-new-database {
+    SELECT oid, parname, paracl FROM pg_parameter_acl;
+    SET search_path TO '';
+    SELECT oid, parname, paracl, tableoid FROM pg_catalog.pg_parameter_acl;
+    SELECT count(*) FROM pg_catalog.pg_parameter_acl WHERE parname = 'work_mem';
+    SELECT count(*) FROM pg_catalog.pg_parameter_acl WHERE oid = 1;
+}
+expect {
+    0
+    0
+}
+
+test pg-parameter-acl-is-a-shared-catalog-in-pg-class {
+    SELECT c.oid, c.relname, n.nspname, c.relkind, c.relisshared, c.relnatts
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = 'pg_parameter_acl'::regclass;
+}
+expect {
+    6243|pg_parameter_acl|pg_catalog|r|t|3
+}
+
+test pg-parameter-acl-has-the-columns-of-postgresql {
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_parameter_acl'::regclass AND attnum > 0 AND attname <> 'paracl'
+    ORDER BY attnum;
+}
+expect {
+    1|oid|oid|t
+    2|parname|text|t
+}
+
+test pg-parameter-acl-paracl-is-an-array-of-aclitem {
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_parameter_acl'::regclass AND attname = 'paracl';
+}
+expect {
+    3|paracl|aclitem[]|f
+}

@@ -4,12 +4,12 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    DeleteRowStateMachine, DialectStateRows, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
+    RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::sqlite_schema_row::{
-    types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
+    state_table_root_pages, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -2209,6 +2209,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
     /// Passive auto-checkpoint publish: clock-ordered apply (no RW lock). Caller must have
     /// already acquired the publish drain bit via `try_begin_passive_publish_window`.
+    #[spec(requires: self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire))]
     fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
         let mut publish_err = None;
         // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the
@@ -3892,26 +3893,35 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
 /// checkpoint: scans the on-disk `sqlite_schema` B-tree (root page 1) and overlays the
 /// MVCC delta visible at `snapshot_ts`, matching exactly the rows the checkpoint
 /// collects. The live schema would include post-snapshot objects and mis-map index ids.
-/// It then reads the types table the same way, because indexes take their columns'
-/// type orders from the CREATE TYPE statements stored there.
+/// It then reads the dialect's state tables ([crate::dialect::SchemaFacts::state_tables])
+/// the same way, because indexes take their columns' types, such as a domain or an enum,
+/// from the dialect state. The connection that runs the checkpoint can have older types.
 enum BuildLocalSchemaViewState {
     Rewind,
     ReadRowid,
     ReadRecord { rowid: i64 },
     Advance,
     MergeMvccDelta,
-    StartTypesScan,
+    StartNextScan,
     Done,
 }
 
-pub struct BuildLocalSchemaViewStateMachine<
+/// A state table that the checkpoint reads after `sqlite_schema`.
+struct StateTableScan {
+    table: &'static str,
+    table_id: MVTableId,
+    /// The root page of its B-tree. None when no checkpoint has written the table yet.
+    btree_root_page: Option<i64>,
+}
+
+struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
     pager: Arc<Pager>,
     /// Cursor over the B-tree of the table being scanned.
     cursor: BTreeCursor,
-    /// The table being scanned: sqlite_schema, then the types table.
+    /// The table being scanned: sqlite_schema, then each state table.
     table_id: MVTableId,
     mvstore: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
@@ -3921,6 +3931,12 @@ pub struct BuildLocalSchemaViewStateMachine<
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
     /// The sqlite_schema rows, once that scan is done.
     schema_rows: Option<HashMap<i64, ImmutableRecordRef<'static>>>,
+    /// The state tables still to scan, the next one last.
+    state_scans: std::vec::Vec<StateTableScan>,
+    /// The state table being scanned.
+    state_table: Option<&'static str>,
+    /// All rows of the state tables at `snapshot_ts`.
+    state_rows: std::vec::Vec<crate::dialect::SchemaStateRow>,
     finalized: bool,
 }
 
@@ -3946,8 +3962,43 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             state: BuildLocalSchemaViewState::Rewind,
             rows: HashMap::default(),
             schema_rows: None,
+            state_scans: std::vec::Vec::new(),
+            state_table: None,
+            state_rows: std::vec::Vec::new(),
             finalized: false,
         }
+    }
+
+    /// The state tables in the snapshot's `sqlite_schema` rows, in the order of
+    /// [crate::dialect::SchemaFacts::state_tables], the first one last.
+    fn state_table_scans(
+        &self,
+        schema_rows: &HashMap<i64, ImmutableRecordRef<'static>>,
+    ) -> Result<std::vec::Vec<StateTableScan>> {
+        let state_tables = self.connection.dialect().facts().schema.state_tables;
+        let mut scans = std::vec::Vec::new();
+        let records = schema_rows.values().map(|record| record.get_payload());
+        for (table, root_page) in state_table_root_pages(state_tables, records)? {
+            let table_id = self
+                .mvstore
+                .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
+                .expect("a state table in the snapshot's sqlite_schema must have a table id");
+            let btree_root_page = self.mvstore.resolve_root_page(root_page);
+            scans.push(StateTableScan {
+                table,
+                table_id,
+                btree_root_page: (btree_root_page > 0).then_some(btree_root_page),
+            });
+        }
+        scans.sort_by_key(|scan| {
+            std::cmp::Reverse(
+                state_tables
+                    .iter()
+                    .position(|table| *table == scan.table)
+                    .expect("the scan is of a state table"),
+            )
+        });
+        Ok(scans)
     }
 
     /// Overlay the in-memory MVCC versions of the scanned table onto the rows read
@@ -4057,38 +4108,45 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
             },
             BuildLocalSchemaViewState::MergeMvccDelta => {
                 self.merge_mvcc_delta();
-                self.state = if self.schema_rows.is_none() {
-                    BuildLocalSchemaViewState::StartTypesScan
-                } else {
-                    BuildLocalSchemaViewState::Done
-                };
+                let rows = std::mem::take(&mut self.rows);
+                match self.state_table {
+                    None => {
+                        self.state_scans = self.state_table_scans(&rows)?;
+                        self.schema_rows = Some(rows);
+                    }
+                    Some(table) => {
+                        let mut rows: std::vec::Vec<_> = rows.into_iter().collect();
+                        rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+                        for (rowid, record) in rows {
+                            self.state_rows.push(crate::dialect::SchemaStateRow {
+                                table,
+                                rowid,
+                                // The dialect API takes a std Vec and the record gives a Vec
+                                // of core's allocator. On stable they are the same type.
+                                values: Some(record.get_values_owned()?.into_iter().collect()),
+                            });
+                        }
+                    }
+                }
+                self.state = BuildLocalSchemaViewState::StartNextScan;
                 Ok(TransitionResult::Continue)
             }
-            BuildLocalSchemaViewState::StartTypesScan => {
-                let schema_rows = std::mem::take(&mut self.rows);
-                let types_table_root_page = if self.connection.experimental_custom_types_enabled() {
-                    types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                } else {
-                    None
-                };
-                self.schema_rows = Some(schema_rows);
-                let Some(root_page) = types_table_root_page else {
+            BuildLocalSchemaViewState::StartNextScan => {
+                let Some(scan) = self.state_scans.pop() else {
                     self.state = BuildLocalSchemaViewState::Done;
                     return Ok(TransitionResult::Continue);
                 };
-                self.table_id = self
-                    .mvstore
-                    .try_get_table_id_from_root_page_at(root_page, self.snapshot_ts)
-                    .expect("types table in the snapshot's sqlite_schema must have a table id");
-                // A types table that no checkpoint has written yet has no B-tree.
-                let btree_root_page = self.mvstore.resolve_root_page(root_page);
-                if btree_root_page > 0 {
-                    // The types table has two columns: name and sql.
-                    self.cursor = BTreeCursor::new_table(self.pager.clone(), btree_root_page, 2);
-                    self.state = BuildLocalSchemaViewState::Rewind;
-                } else {
-                    self.state = BuildLocalSchemaViewState::MergeMvccDelta;
-                }
+                self.state_table = Some(scan.table);
+                self.table_id = scan.table_id;
+                // A state table that no checkpoint has written yet has no B-tree.
+                self.state = match scan.btree_root_page {
+                    Some(root_page) => {
+                        // BTreeCursor does not use the column count.
+                        self.cursor = BTreeCursor::new_table(self.pager.clone(), root_page, 0);
+                        BuildLocalSchemaViewState::Rewind
+                    }
+                    None => BuildLocalSchemaViewState::MergeMvccDelta,
+                };
                 Ok(TransitionResult::Continue)
             }
             BuildLocalSchemaViewState::Done => {
@@ -4096,14 +4154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                 let schema_rows = self
                     .schema_rows
                     .as_ref()
-                    .expect("sqlite_schema is scanned before the types table");
-                // The scan after sqlite_schema, if any, was of the types table.
-                let mut type_rows: std::vec::Vec<_> = self.rows.iter().collect();
-                type_rows.sort_unstable_by_key(|(rowid, _)| **rowid);
-                let type_sqls = type_rows
-                    .into_iter()
-                    .map(|(_, record)| Schema::type_sql_from_record(record))
-                    .collect::<Result<std::vec::Vec<_>>>()?;
+                    .expect("sqlite_schema is scanned before the state tables");
                 let tvfs = MvStore::<Clock, A>::capture_table_valued_functions(
                     &self.connection.schema.read(),
                 );
@@ -4122,7 +4173,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     schema_rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    &type_sqls,
+                    DialectStateRows::All(&self.state_rows),
                     schema_cookie,
                     &tvfs,
                 )?;

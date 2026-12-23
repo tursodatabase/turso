@@ -1,0 +1,132 @@
+# A GROUP BY, ORDER BY or DISTINCT ON term that is the name of a result
+# column with a subquery in it. In PostgreSQL the term is that result column
+# (findTargetlistEntrySQL92), as a term that is the number of the column is.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (2, 'z');
+}
+
+@setup t
+test group-by-the-alias-of-a-scalar-subquery {
+    SELECT (SELECT 1) AS k, count(*) FROM t GROUP BY k;
+    SELECT (SELECT 'q') AS k, count(*) FROM t GROUP BY k;
+    SELECT (SELECT max(a) FROM t) AS k, count(*) FROM t GROUP BY k;
+    SELECT (SELECT 1) AS k, a FROM t GROUP BY k, a ORDER BY a;
+    SELECT (SELECT 1) AS k, count(*) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k;
+}
+expect {
+    1|3
+    q|3
+    2|3
+    1|1
+    1|2
+    1|3
+}
+
+@setup t
+test group-by-the-number-of-a-scalar-subquery {
+    SELECT (SELECT 1) AS k, count(*) FROM t GROUP BY 1;
+    SELECT (SELECT t2.a FROM t t2 WHERE t2.a = t.a LIMIT 1) AS k, count(*) FROM t GROUP BY 1 ORDER BY 1;
+}
+expect {
+    1|3
+    1|1
+    2|2
+}
+
+@setup t
+test group-by-the-same-scalar-subquery {
+    SELECT (SELECT 1), count(*) FROM t GROUP BY (SELECT 1);
+    SELECT (SELECT t2.a FROM t t2 WHERE t2.a = t.a LIMIT 1), count(*) FROM t GROUP BY (SELECT t2.a FROM t t2 WHERE t2.a = t.a LIMIT 1) ORDER BY 1;
+}
+expect {
+    1|3
+    1|1
+    2|2
+}
+
+@setup t
+test group-by-the-alias-of-a-correlated-subquery {
+    SELECT (SELECT t2.a FROM t t2 WHERE t2.a = t.a LIMIT 1) AS k, count(*) FROM t GROUP BY k ORDER BY k;
+    SELECT (SELECT max(t2.a) FROM t t2 WHERE t2.a <= t.a) AS k, count(*) AS c FROM t GROUP BY k ORDER BY c, k;
+    SELECT a + (SELECT 1) AS k, count(*) FROM t GROUP BY k ORDER BY k;
+}
+expect {
+    1|1
+    2|2
+    1|1
+    2|2
+    2|1
+    3|2
+}
+
+@setup t
+test group-by-the-alias-of-in-and-exists {
+    SELECT a IN (SELECT 2) AS k, count(*) FROM t GROUP BY k ORDER BY k DESC;
+    SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.a > t.a) AS k, count(*) FROM t GROUP BY k ORDER BY k;
+}
+expect {
+    t|2
+    f|1
+    f|2
+    t|1
+}
+
+# In GROUP BY a name is a column of FROM before it is the alias of a result
+# column.
+@setup t
+test group-by-a-name-that-is-a-column-and-the-alias-of-a-subquery {
+    SELECT (SELECT t.a + 10) AS a, count(*) FROM t GROUP BY a ORDER BY a;
+    SELECT a AS k, (SELECT 1) AS a FROM t GROUP BY k, a ORDER BY k;
+}
+expect {
+    11|1
+    12|2
+    1|1
+    2|1
+}
+
+@setup t
+test order-by-the-alias-of-a-scalar-subquery {
+    SELECT (SELECT 1) AS k FROM t ORDER BY k;
+    SELECT (SELECT max(t2.a) FROM t t2 WHERE t2.a <= t.a) AS k, b FROM t ORDER BY k DESC, b;
+    SELECT (SELECT t.a) AS a FROM t ORDER BY a;
+    SELECT (SELECT count(t.a)) AS k FROM t ORDER BY k;
+}
+expect {
+    1
+    1
+    1
+    2|y
+    2|z
+    1|x
+    1
+    2
+    2
+    3
+}
+
+# The ORDER BY term is the result column, so it is in the select list.
+@setup t
+test distinct-with-order-by-the-alias-of-a-scalar-subquery {
+    SELECT DISTINCT (SELECT 1) AS k FROM t ORDER BY k;
+    SELECT DISTINCT ON (k) (SELECT t2.a FROM t t2 WHERE t2.a = t.a LIMIT 1) AS k, b FROM t ORDER BY k, b DESC;
+}
+expect {
+    1
+    1|x
+    2|z
+}
+
+@setup t
+test order-by-an-alias-of-two-subqueries {
+    SELECT (SELECT 1) AS k, (SELECT 2) AS k FROM t ORDER BY k;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "k" is ambiguous
+}

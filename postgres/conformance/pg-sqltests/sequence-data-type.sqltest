@@ -554,3 +554,14 @@ test pg-sequence-rows-of-a-sequence-read-through-pg-sequences-agree {
 expect {
     smallint|5|1|50|3|t|1
 }
+
+# The second statement finds the table, and creates neither the table nor
+# its sequence.
+test create-table-if-not-exists-with-a-serial-column-twice {
+    CREATE TABLE IF NOT EXISTS ns1 (a serial);
+    CREATE TABLE IF NOT EXISTS ns1 (a serial);
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'ns1%';
+}
+expect {
+    2
+}

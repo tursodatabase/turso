@@ -16,8 +16,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
 use crate::Connection;
 
-use crate::schema::type_key::TypeKey;
-use crate::schema::{Column, Schema, ROWID_SENTINEL};
+use crate::schema::{Column, GeneratedType, Schema, Table, ROWID_SENTINEL};
 use crate::security::permission::{
     Action, ColumnSet, ColumnUse, Object, PermissionDenied, RecordedPermissions,
     RelationPermissions,
@@ -25,7 +24,10 @@ use crate::security::permission::{
 use crate::security::roles::RoleId;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{walk_expr, WalkControl};
+use crate::translate::expr::{
+    bind_column_default, bind_stored_generated_column, bind_stored_self_reference, walk_expr,
+    DefaultBind, SelfReference, WalkControl,
+};
 use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryState};
 use crate::translate::row_security::translate_access_statement;
 use crate::vdbe::builder::ProgramBuilder;
@@ -89,6 +91,8 @@ pub(super) fn check_statement_privileges(
         // Only the owner may drop a function. The dialect, which keeps the
         // functions and their owners, checks it when it finds the function.
         ast::Stmt::DropFunction { .. } => return Ok(()),
+        // The dialect knows these objects, so it checks the privileges itself.
+        ast::Stmt::DialectCatalog { .. } => return Ok(()),
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -100,12 +104,6 @@ pub(super) fn check_statement_privileges(
                 Action::Alter,
                 Object::Sequence(seq_name.name.as_str().to_string()),
             )
-        }
-        ast::Stmt::CreateType { type_name, .. } => {
-            return check_create_type_in_schema(resolver, type_name)
-        }
-        ast::Stmt::CreateDomain { domain_name, .. } => {
-            return check_create_type_in_schema(resolver, domain_name)
         }
         // The dialect decides who may grant or revoke on each relation, from
         // the privileges it stores, and who may grant or revoke role
@@ -229,15 +227,6 @@ pub(super) fn check_statement_privileges(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),
         ),
-        ast::Stmt::AlterType { type_name, .. } => {
-            PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
-        }
-        ast::Stmt::DropType { type_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
-        }
-        ast::Stmt::DropDomain { domain_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(domain_name.to_string()))
-        }
         ast::Stmt::DropSequence { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -504,6 +493,77 @@ pub(super) fn require_write_privileges(
         }
     }
     select_columns(&target, columns, read);
+}
+
+/// Binds the DEFAULT, CHECK, generated column and index expressions of `table` again, with the
+/// SQL function bodies bound as the statement's role, and refuses the write when one does not
+/// bind. Example: `DEFAULT f()`, where the body of f calls `app.g()` and the role has no USAGE
+/// on `app`.
+// FIXME(pg-fmgr-sql): workaround. The schema binds these expressions once, with no role
+// (Schema::bind_schema_expressions), and the statement runs that form. PostgreSQL binds an
+// SQL function body at each call, as the caller. Binding per statement replaces this.
+pub(super) fn bind_stored_expressions_as_caller(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &Table,
+) -> Result<()> {
+    // SQLite has no function with an SQL body, and a superuser binds as the schema did.
+    if !resolver.facts().schema.binds_names_at_create
+        || resolver.catalog.usage_role().statement_role().is_none()
+    {
+        return Ok(());
+    }
+    let Some(btree) = table.btree() else {
+        return Ok(());
+    };
+    let bind = |expr: &ast::Expr, kind: SelfReference| {
+        bind_stored_self_reference(&mut expr.clone(), table, namespace, kind, resolver)
+    };
+    let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, btree.name.as_str())
+            .filter(|index| index.has_expressions())
+            .cloned()
+            .collect()
+    });
+    // PostgreSQL stores the objects that the expression itself names, so only the function
+    // bodies need USAGE.
+    resolver
+        .in_stored_expression(|| -> Result<()> {
+            for check in &btree.check_constraints {
+                bind(&check.expr, SelfReference::Check)?;
+            }
+            for (position, column) in btree.columns().iter().enumerate() {
+                if let Some(default) = column.default.as_deref() {
+                    let bind = DefaultBind::Stored;
+                    bind_column_default(&mut default.clone(), bind, column, resolver)?;
+                }
+                if let GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } =
+                    column.generated_type()
+                {
+                    let mut expr = (**expr).clone();
+                    bind_stored_generated_column(&mut expr, table, position, namespace, resolver)?;
+                }
+            }
+            for index in &indexes {
+                if let Some(where_clause) = index.where_clause.as_deref() {
+                    bind(where_clause, SelfReference::PartialIndexWhere)?;
+                }
+                for key in index
+                    .columns
+                    .iter()
+                    .filter_map(|column| column.expression())
+                {
+                    bind(key, SelfReference::IndexExpression)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|cause| {
+            LimboError::NotSupported(format!(
+                "a write by a role that cannot bind an SQL function body of the table's DEFAULT, \
+                 CHECK, generated column or index expressions is not supported: {cause}"
+            ))
+        })
 }
 
 /// Records that the statement reads the values at `read` of table `name` of
@@ -964,28 +1024,6 @@ fn check_role_may_create_in_schema(
         return Ok(());
     };
     check_role_may_create_in(resolver, role, namespace)
-}
-
-/// [`check_create_in_schema`] for a type or a domain, whose name is the key
-/// of the type, with its namespace. A role with CREATE on the schema is
-/// still refused: a type keeps no owner, so only a superuser could alter or
-/// drop it, and PostgreSQL lets its owner do that.
-fn check_create_type_in_schema(resolver: &Resolver, type_name: &str) -> Result<()> {
-    if !resolver.role_is_not_superuser {
-        return Ok(());
-    }
-    let namespace = match TypeKey::parse(type_name).namespace() {
-        Some(id) => NamespaceRef {
-            database_id: MAIN_DB_ID,
-            id,
-        },
-        None => NamespaceRef::root_of(MAIN_DB_ID),
-    };
-    check_role_may_create_in(resolver, resolver.row_security_role, namespace)?;
-    Err(LimboError::NotSupported(
-        "creating a type or a domain as a role that is not a superuser is not supported"
-            .to_string(),
-    ))
 }
 
 /// Fails unless `role` has CREATE on `namespace`, from the privileges that

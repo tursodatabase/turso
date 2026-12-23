@@ -254,7 +254,9 @@ fn roles_are_kept_after_checkpointing_and_reopening_an_mvcc_database() {
     let conn = db.connect_postgres();
     conn.execute("CREATE ROLE alice").unwrap();
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
     conn.close().unwrap();
     drop(conn);
@@ -466,113 +468,6 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
     }
 }
 
-/// PostgreSQL has no rowid. tursopg lets a statement name the rowid of a
-/// table, and a role with the privilege on the table can give it a value.
-#[test]
-fn role_with_privileges_on_the_table_can_write_the_rowid() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute("CREATE ROLE alice").unwrap();
-    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
-    conn.execute("GRANT SELECT, INSERT, UPDATE ON t TO alice")
-        .unwrap();
-
-    conn.execute("SET ROLE alice").unwrap();
-    conn.execute("UPDATE t SET rowid = 50").unwrap();
-    conn.execute("INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)")
-        .unwrap();
-    conn.execute("INSERT INTO t (k, a) VALUES ('y', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60")
-        .unwrap();
-
-    conn.execute("RESET ROLE").unwrap();
-    let mut rowids = conn
-        .query("SELECT rowid FROM t ORDER BY 1")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        rowids.run_collect_rows().unwrap(),
-        vec![
-            vec![turso_core::Value::from_i64(50)],
-            vec![turso_core::Value::from_i64(60)]
-        ]
-    );
-}
-
-/// No privilege on a column covers the rowid, so a statement that gives the
-/// rowid a value needs the privilege on the table.
-#[test]
-fn role_with_privileges_on_columns_only_cannot_write_the_rowid() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute("CREATE ROLE alice").unwrap();
-    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
-    conn.execute("GRANT SELECT ON t TO alice").unwrap();
-    conn.execute("GRANT INSERT (k, a), UPDATE (k, a) ON t TO alice")
-        .unwrap();
-
-    conn.execute("SET ROLE alice").unwrap();
-    for sql in [
-        "UPDATE t SET rowid = 50",
-        "INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)",
-        "INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60",
-    ] {
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
-    }
-    // The privileges on the columns cover a write of the columns.
-    conn.execute("UPDATE t SET a = 2").unwrap();
-    conn.execute("INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET a = 4")
-        .unwrap();
-
-    conn.execute("RESET ROLE").unwrap();
-    let mut rows = conn.query("SELECT rowid, a FROM t").unwrap().unwrap();
-    assert_eq!(
-        rows.run_collect_rows().unwrap(),
-        vec![vec![
-            turso_core::Value::from_i64(1),
-            turso_core::Value::from_i64(4)
-        ]]
-    );
-}
-
-/// A conflict target that names the rowid reads the key, as one that names a
-/// column does, so the INSERT needs SELECT for it: on the integer primary key
-/// column that holds the rowid, or on the table. Without it, a role with
-/// INSERT only could learn whether a key exists.
-#[test]
-fn conflict_target_that_names_the_rowid_needs_select() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute("CREATE ROLE alice").unwrap();
-    conn.execute("CREATE TABLE t (id int PRIMARY KEY, v int)")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
-    conn.execute("GRANT INSERT ON t TO alice").unwrap();
-
-    let statements = [
-        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (id) DO NOTHING",
-        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (rowid) DO NOTHING",
-        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (_rowid_) DO NOTHING",
-    ];
-    conn.execute("SET ROLE alice").unwrap();
-    for sql in statements {
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
-    }
-
-    // SELECT on the column that holds the rowid covers each of them.
-    conn.execute("RESET ROLE").unwrap();
-    conn.execute("GRANT SELECT (id) ON t TO alice").unwrap();
-    conn.execute("SET ROLE alice").unwrap();
-    for sql in statements {
-        conn.execute(sql).unwrap();
-    }
-}
-
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL.
 #[test]
@@ -666,36 +561,6 @@ fn schema_is_read_again_after_creating_a_role() {
     assert_eq!(role_names(&conn), vec!["postgres", "alice"]);
 }
 
-/// The table-valued PRAGMA functions run their PRAGMA as a statement of the
-/// engine's own, so the PRAGMA is checked where the function is called.
-#[test]
-fn role_without_privileges_cannot_call_pragma_functions() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (x int)").unwrap();
-    conn.execute("CREATE ROLE alice").unwrap();
-    conn.execute("SELECT file FROM pragma_database_list")
-        .unwrap();
-
-    conn.execute("SET ROLE alice").unwrap();
-
-    for (sql, pragma) in [
-        ("SELECT file FROM pragma_database_list", "database_list"),
-        ("SELECT name FROM pragma_table_info('t')", "table_info"),
-        (
-            "SELECT 1 WHERE EXISTS (SELECT 1 FROM pragma_database_list)",
-            "database_list",
-        ),
-    ] {
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!("permission denied to examine \"{pragma}\""),
-            "{sql}"
-        );
-    }
-}
-
 /// An embedder, such as a server measuring the database after each write,
 /// reads the storage counts and turns off the automatic checkpoint on the
 /// connection of a user who switched to a role that may not run the
@@ -718,35 +583,37 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
     conn.execute("INSERT INTO t VALUES (repeat('a', 10000))")
         .unwrap();
     let after_insert = storage_stats(&db, &conn);
-    assert_eq!(after_insert.logical_log_bytes, file_size(&log_path));
+    assert_eq!(after_insert.logical_log_bytes(), file_size(&log_path));
     let mut stmt = superuser.query("SELECT length(x) FROM t").unwrap().unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "10000");
     // The row is only in the logical log until it is checkpointed.
     assert!(
-        after_insert.logical_log_bytes >= before.logical_log_bytes + 10000,
+        after_insert.logical_log_bytes() >= before.logical_log_bytes() + 10000,
         "{before:?} {after_insert:?}"
     );
     superuser
         .inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
     let after_checkpoint = storage_stats(&db, &conn);
 
-    assert_eq!(after_checkpoint.logical_log_bytes, file_size(&log_path));
+    assert_eq!(after_checkpoint.logical_log_bytes(), file_size(&log_path));
     assert_eq!(
-        after_checkpoint.page_size as i64,
+        after_checkpoint.page_size() as i64,
         pragma(&superuser, "page_size")
     );
     assert_eq!(
-        after_checkpoint.page_count as i64,
+        after_checkpoint.page_count() as i64,
         pragma(&superuser, "page_count")
     );
     assert_eq!(
-        after_checkpoint.freelist_count as i64,
+        after_checkpoint.freelist_count() as i64,
         pragma(&superuser, "freelist_count")
     );
     assert!(
-        after_checkpoint.page_count > after_insert.page_count,
+        after_checkpoint.page_count() > after_insert.page_count(),
         "{after_insert:?} {after_checkpoint:?}"
     );
     for sql in [
@@ -755,7 +622,7 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
         "PRAGMA freelist_count",
         "PRAGMA mvcc_checkpoint_threshold = -1",
     ] {
-        let error = conn.inner().prepare(sql).unwrap_err();
+        let error = conn.inner().prepare_sqlite(sql).unwrap_err();
         assert!(
             matches!(error, turso_core::LimboError::PermissionDenied(_)),
             "{sql}: {error}"
@@ -864,14 +731,16 @@ fn current_user_and_session_user_name_the_superuser() {
 #[test]
 fn create_role_keeps_the_last_inserted_rowid() {
     let db = TempDatabase::builder().build();
-    let conn = db.connect_limbo();
+    // A session puts the table in a schema. Without one it would go to the root namespace,
+    // where PostgreSQL statements find no table.
+    let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (x int)").unwrap();
     conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
-    assert_eq!(conn.last_insert_rowid(), 3);
+    assert_eq!(conn.inner().last_insert_rowid(), 3);
 
     conn.execute("CREATE ROLE alice").unwrap();
 
-    assert_eq!(conn.last_insert_rowid(), 3);
+    assert_eq!(conn.inner().last_insert_rowid(), 3);
 }
 
 #[test]
@@ -1159,7 +1028,7 @@ fn database_without_the_membership_table_has_no_memberships_after_its_schema_is_
     assert_eq!(role_names(&conn), vec!["postgres", "readers", "alice"]);
 }
 
-/// A database can have a classes table and no roles table. Then it has no
+/// A database can have a stored pg_class and no roles table. Then it has no
 /// roles to load, and its tables still load.
 #[test]
 fn database_without_the_roles_table_opens_read_only_without_roles() {

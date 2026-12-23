@@ -28,16 +28,11 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::Parameter(_)
-        | ast::Expr::FieldAccess { .. }
-        | ast::Expr::Array { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        | ast::Expr::Subscript { .. }
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::TypedCall { .. }
         // Name binding and the planner replace these before code generation.
         | ast::Expr::Id(_)
         | ast::Expr::Name(_)
@@ -795,6 +790,7 @@ fn translate_scalar_array_op(
 }
 
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
+/// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(
     program: &mut ProgramBuilder,
     count: &ast::Expr,
@@ -1035,16 +1031,98 @@ pub(crate) fn with_case_test<T>(
     result
 }
 
+/// Labels where the probe of [emit_in_subquery_scan] jumps.
+pub(super) struct InScanTargets {
+    pub(super) found: BranchOffset,
+    pub(super) null: BranchOffset,
+    pub(super) not_found: BranchOffset,
+}
+
+/// Emits the probe of a typed `lhs IN (subquery)` that calls the function of `test` on the
+/// value in `lhs_reg` and each value in the ephemeral index `cursor_id`. It jumps to `found` at
+/// the first true result, else to `null` after a NULL result, else to `not_found`. Example:
+/// `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
+// FIXME(pg-opfamily): SLOW. This reads the values of the subquery again for each left value, so
+// 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
+// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
+// See https://github.com/tursodatabase/turso/issues/14119
+pub(super) fn emit_in_subquery_scan(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    (lhs, lhs_reg): (&ast::Expr, usize),
+    (cursor_id, test): (CursorID, &ast::InSubqueryColumnTest),
+    targets: InScanTargets,
+) -> Result<()> {
+    let call = function_call(
+        test.function,
+        argument_types([lhs, &test.value].into_iter(), referenced_tables, resolver)?,
+        result_of(test.function, resolver),
+        test.input_collation,
+        resolver,
+    )?;
+    let args = program.alloc_registers(2);
+    program.emit_insn(Insn::Copy {
+        src_reg: lhs_reg,
+        dst_reg: args,
+        extra_amount: 0,
+    });
+    let [saw_null, result] = [program.alloc_register(), program.alloc_register()];
+    program.emit_int(0, saw_null);
+    let [next_value, done] = std::array::from_fn(|_| program.allocate_label());
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: done,
+    });
+    let loop_start = program.allocate_label();
+    program.preassign_label_to_next_insn(loop_start);
+    program.emit_insn(Insn::Column {
+        cursor_id,
+        column: 0,
+        dest: args + 1,
+        default: None,
+    });
+    emit_call(program, call, args, result);
+    program.emit_insn(Insn::If {
+        reg: result,
+        target_pc: targets.found,
+        jump_if_null: false,
+    });
+    program.emit_insn(Insn::IfNot {
+        reg: result,
+        target_pc: next_value,
+        jump_if_null: false,
+    });
+    program.emit_int(1, saw_null);
+    program.preassign_label_to_next_insn(next_value);
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(done);
+    program.emit_insn(Insn::If {
+        reg: saw_null,
+        target_pc: targets.null,
+        jump_if_null: false,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: targets.not_found,
+    });
+    Ok(())
+}
+
 /// Converts the values that a constraint error reports to text with each column's output
 /// function. Emit it right before the error, so only failing rows run the output functions.
-pub(super) fn emit_typed_constraint_values_output(
+pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,
     info: &mut ConstraintInfo,
     row_names: &[&str],
 ) -> Result<()> {
-    if !resolver.catalog.dialect.constraint_errors_show_values() {
+    if !resolver.facts().writes.constraint_errors_show_values {
         return Ok(());
     }
     let names = if info.row_values {
@@ -1066,7 +1144,7 @@ pub(super) fn emit_typed_constraint_values_output(
             collation: ast::CollationId::NONE,
         };
         let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
-        let value_reg = info.violation_regs[i];
+        let value_reg = info.violation_regs[i] as usize;
         let output_reg = program.alloc_register();
         let is_null = program.allocate_label();
         program.emit_null(output_reg, None);
@@ -1076,7 +1154,8 @@ pub(super) fn emit_typed_constraint_values_output(
         });
         emit_call(program, call, value_reg, output_reg);
         program.preassign_label_to_next_insn(is_null);
-        info.violation_regs[i] = output_reg;
+        info.violation_regs[i] =
+            u32::try_from(output_reg).expect("a register index fits in 32 bits");
     }
     Ok(())
 }

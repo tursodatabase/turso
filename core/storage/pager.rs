@@ -1805,8 +1805,9 @@ pub struct Pager {
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
     /// instead of issuing a duplicate disk read. Only a read that yields for a
-    /// spill adds an entry, so the map of most pagers never allocates.
-    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
+    /// spill adds an entry, so the map is None until the first entry, and
+    /// most pagers keep no room for it.
+    pending_reads: RwLock<Option<Box<rustc_hash::FxHashMap<i64, PendingRead>>>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
@@ -1840,8 +1841,9 @@ pub struct Pager {
     /// represent case where value is not set.
     schema_cookie: AtomicU64,
     free_page_state: RwLock<FreePageState>,
-    /// State machine for async cache spilling.
-    spill_state: RwLock<SpillState>,
+    /// State machine for async cache spilling. None while no spill runs, the
+    /// state [SpillState::Idle], so that most pagers keep no room for it.
+    spill_state: RwLock<Option<Box<SpillState>>>,
     /// State machine for async cacheflush operation.
     cacheflush_state: RwLock<CacheFlushState>,
     /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
@@ -2085,7 +2087,7 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
+            pending_reads: RwLock::new(None),
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
@@ -2111,7 +2113,7 @@ impl Pager {
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
-            spill_state: RwLock::new(SpillState::Idle),
+            spill_state: RwLock::new(None),
             cacheflush_state: RwLock::new(CacheFlushState::default()),
             allocate_page_state: RwLock::new(AllocatePageState::Start),
             max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
@@ -3831,7 +3833,10 @@ impl Pager {
             io_yield_one!(crate::Completion::new_yield());
         }
         let pending = if self.has_pending_reads.load(Ordering::Acquire) {
-            self.pending_reads.read().get(&page_idx).cloned()
+            self.pending_reads
+                .read()
+                .as_deref()
+                .and_then(|pending_reads| pending_reads.get(&page_idx).cloned())
         } else {
             None
         };
@@ -3906,11 +3911,16 @@ impl Pager {
     fn insert_pending_read(&self, page_idx: i64, pending: PendingRead) {
         let mut pending_reads = self.pending_reads.write();
         self.has_pending_reads.store(true, Ordering::Release);
-        pending_reads.insert(page_idx, pending);
+        pending_reads
+            .get_or_insert_with(Box::default)
+            .insert(page_idx, pending);
     }
 
     fn remove_pending_read(&self, page_idx: i64) {
         let mut pending_reads = self.pending_reads.write();
+        let Some(pending_reads) = pending_reads.as_deref_mut() else {
+            return;
+        };
         pending_reads.remove(&page_idx);
         if pending_reads.is_empty() {
             self.has_pending_reads.store(false, Ordering::Release);
@@ -4393,7 +4403,12 @@ impl Pager {
     #[instrument(skip_all, level = Level::DEBUG)]
     fn try_spill_dirty_pages(&self) -> IOResultOr<()> {
         loop {
-            let state = self.spill_state.read().clone();
+            let state = self
+                .spill_state
+                .read()
+                .as_deref()
+                .cloned()
+                .unwrap_or(SpillState::Idle);
             match state {
                 SpillState::Idle => {
                     // Check if spilling is needed
@@ -4427,10 +4442,11 @@ impl Pager {
                                 // carrying the pinned `pages` across each yield.
                                 match wal.prepare_wal_start(page_sz)? {
                                     Some(c) => {
-                                        *self.spill_state.write() = SpillState::PreparingWalStart {
-                                            pages,
-                                            completion: c,
-                                        };
+                                        *self.spill_state.write() =
+                                            Some(Box::new(SpillState::PreparingWalStart {
+                                                pages,
+                                                completion: c,
+                                            }));
                                         // Loop to handle the new state (which will
                                         // yield if the completion isn't finished).
                                         continue;
@@ -4452,7 +4468,10 @@ impl Pager {
                                     return Ok(IOResult::Done(()));
                                 }
                                 *self.spill_state.write() =
-                                    SpillState::WritingToDisk { pages, completions };
+                                    Some(Box::new(SpillState::WritingToDisk {
+                                        pages,
+                                        completions,
+                                    }));
                                 io_yield_one!(group.build());
                             }
                         }
@@ -4466,10 +4485,10 @@ impl Pager {
                     // marks the WAL initialized.
                     let wal = self.wal.as_ref().expect("PreparingWalStart requires a WAL");
                     let finish_c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    *self.spill_state.write() = SpillState::PreparingWalFinish {
+                    *self.spill_state.write() = Some(Box::new(SpillState::PreparingWalFinish {
                         pages,
                         completion: finish_c,
-                    };
+                    }));
                     continue;
                 }
                 SpillState::PreparingWalFinish { pages, completion } => {
@@ -4512,7 +4531,7 @@ impl Pager {
                         pages.len()
                     );
                     }
-                    *self.spill_state.write() = SpillState::Idle;
+                    *self.spill_state.write() = None;
                     trace!(
                         "try_spill_dirty_pages: successfully spilled {} / {} pages to WAL",
                         spilled_count,
@@ -4531,7 +4550,7 @@ impl Pager {
                     }
                     // All I/O complete, finish ephemeral spill
                     self.finish_ephemeral_spill(&pages);
-                    *self.spill_state.write() = SpillState::Idle;
+                    *self.spill_state.write() = None;
                     trace!(
                         "try_spill_dirty_pages: successfully spilled {} pages to disk",
                         pages.len()
@@ -4577,13 +4596,13 @@ impl Pager {
                     }
                 }
             }
-            *self.spill_state.write() = SpillState::Idle;
+            *self.spill_state.write() = None;
             return Ok(IOResult::Done(()));
         }
-        *self.spill_state.write() = SpillState::WritingToWal {
+        *self.spill_state.write() = Some(Box::new(SpillState::WritingToWal {
             pages,
             completions: vec![c.clone()],
-        };
+        }));
         io_yield_one!(c);
     }
 
@@ -4591,7 +4610,12 @@ impl Pager {
     /// This prevents publishing WAL metadata that references frames that are not yet durable.
     fn wait_for_spill_completions(&self) -> IOResultOr<()> {
         loop {
-            let state = self.spill_state.read().clone();
+            let state = self
+                .spill_state
+                .read()
+                .as_deref()
+                .cloned()
+                .unwrap_or(SpillState::Idle);
             if matches!(state, SpillState::Idle) {
                 return Ok(IOResult::Done(()));
             }
@@ -6416,7 +6440,7 @@ impl Pager {
     /// even when another thread finishes completions.
     #[cfg(anodized_panic)]
     fn no_wal_spill_write_in_flight(&self) -> bool {
-        !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+        !matches!(self.spill_state.read().as_deref(), Some(SpillState::WritingToWal { completions, .. })
             if completions.iter().any(|c| !c.finished()))
     }
 
@@ -6446,13 +6470,15 @@ impl Pager {
     }
 
     fn reset_internal_states(&self) {
-        self.pending_reads.write().clear();
+        if let Some(pending_reads) = self.pending_reads.write().as_deref_mut() {
+            pending_reads.clear();
+        }
         *self.checkpoint_state.write() = CheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
         *self.free_page_state.write() = FreePageState::Start;
-        *self.spill_state.write() = SpillState::Idle;
+        *self.spill_state.write() = None;
         #[cfg(feature = "autovacuum")]
         if let Some(vacuum_state) = self.vacuum_state.write().as_deref_mut() {
             vacuum_state.ptrmap_get_state = PtrMapGetState::Start;
@@ -7434,7 +7460,11 @@ mod ptrmap_tests {
             IOResult::IO(_) => panic!("cache hit should not yield"),
         }
         assert!(
-            pager.pending_reads.read().is_empty(),
+            pager
+                .pending_reads
+                .read()
+                .as_deref()
+                .is_none_or(|pending_reads| pending_reads.is_empty()),
             "pending_reads must stay empty on cache-hit path"
         );
     }
@@ -7498,7 +7528,11 @@ mod ptrmap_tests {
             "the disk-read completion from pending_reads should be returned"
         );
         assert!(
-            pager.pending_reads.read().get(&target_idx).is_none(),
+            pager
+                .pending_reads
+                .read()
+                .as_deref()
+                .is_none_or(|pending_reads| !pending_reads.contains_key(&target_idx)),
             "pending_reads entry must be cleared once read_page_nonblock returns Done"
         );
     }

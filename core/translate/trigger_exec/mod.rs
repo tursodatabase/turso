@@ -25,7 +25,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
+    expr::{translate_expr, walk_expr_mut, BindScope},
     planner::ROWID_STRS,
     ProgramBuilder,
 };
@@ -36,7 +36,6 @@ use crate::vdbe::{BranchOffset, PreparedProgram};
 use crate::{bail_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 mod builder;
 use builder::CompiledTriggerBody;
@@ -177,13 +176,7 @@ impl<'r> TriggerFactory<'r> {
         time: TriggerTime,
     ) -> Result<FiringTriggers> {
         let (event, set_columns) = statement.trigger_event();
-        let connection = self
-            .resolver
-            .fork_shared
-            .trigger_bodies
-            .settings()
-            .connection
-            .clone();
+        let connection = self.resolver.fork_shared.trigger_bodies.connection();
         let triggers = get_triggers_including_temp(
             self.resolver,
             statement.namespace,
@@ -279,7 +272,9 @@ pub(super) struct TriggerBodies(RefCell<TriggerBodiesState>);
 struct TriggerBodiesState {
     /// What a body takes from the program of the statement. None for a
     /// resolver that does not compile a statement, which fires no trigger.
-    settings: Option<Rc<BodySettings>>,
+    /// The settings are inline, so that a statement that fires no trigger,
+    /// as most statements, makes no allocation for them.
+    settings: Option<BodySettings>,
     /// The nesting level of the program whose statement the resolver
     /// compiles now: 0 for the program of the top-level statement.
     program_depth: usize,
@@ -295,6 +290,7 @@ struct TriggerBodiesState {
 
 /// What a trigger body takes from the program of the statement that fires
 /// it, as a nested program of the statement.
+#[derive(Clone)]
 struct BodySettings {
     connection: Arc<Connection>,
     ident_rules: &'static dyn IdentRules,
@@ -366,12 +362,12 @@ impl TriggerBodies {
     /// `program`, the program of the top-level statement, which runs on
     /// `connection`. Each nested program of the statement has these settings.
     pub(super) fn compile_for(&self, connection: &Arc<Connection>, program: &ProgramBuilder) {
-        self.0.borrow_mut().settings = Some(Rc::new(BodySettings {
+        self.0.borrow_mut().settings = Some(BodySettings {
             connection: connection.clone(),
             ident_rules: program.ident_rules(),
             capture_data_changes_info: program.capture_data_changes_info().clone(),
             mvcc_enabled: program.is_mvcc_enabled(),
-        }));
+        });
     }
 
     /// Runs `compile`, which compiles a statement of a program at the nesting
@@ -389,12 +385,24 @@ impl TriggerBodies {
         result
     }
 
-    fn settings(&self) -> Rc<BodySettings> {
+    /// A copy of the settings, for the compilation of a body.
+    fn settings(&self) -> BodySettings {
         self.0
             .borrow()
             .settings
             .clone()
             .expect("a statement that fires a trigger has the settings of its program")
+    }
+
+    /// The connection of the settings, on which the statement runs.
+    fn connection(&self) -> Arc<Connection> {
+        self.0
+            .borrow()
+            .settings
+            .as_ref()
+            .expect("a statement that fires a trigger has the settings of its program")
+            .connection
+            .clone()
     }
 
     /// The nesting level of a body that the program of the statement that the
@@ -797,7 +805,7 @@ fn get_triggers_including_temp(
         }
         triggers = list.into();
     }
-    if resolver.catalog.dialect.fires_triggers_in_name_order() {
+    if resolver.facts().writes.fires_triggers_in_name_order {
         triggers.sort_by(|a, b| a.name.cmp(&b.name));
     }
     triggers
@@ -1021,23 +1029,14 @@ fn emit_trigger_when_clause(
     crate::stack::trace_stack!("when_clause");
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
-    // NEW and OLD registers hold decoded values, so they say which
-    // custom type they hold.
-    let column_types =
-        column_custom_type_names(table.columns(), table.is_strict, resolver.schema());
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows, &column_types)?;
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
     let mut subqueries = Vec::new();
     // The statement that fires the trigger runs on the connection of the
     // bodies, which the factory also reads (see TriggerFactory::of).
-    let connection = resolver
-        .fork_shared
-        .trigger_bodies
-        .settings()
-        .connection
-        .clone();
+    let connection = resolver.fork_shared.trigger_bodies.connection();
     plan_subqueries_in_expr_without_from_clause(
         program,
         &mut subqueries,
@@ -1106,8 +1105,7 @@ fn populate_trigger_row_register_columns(
     );
     resolver.register_columns_mut().reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
-        let register_column =
-            RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());
+        let register_column = RegisterColumn::trigger_row_column(column);
         resolver.register_columns.insert(register, register_column);
     }
     let rowid_register = *registers
@@ -1124,10 +1122,9 @@ fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, false)?;
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, false)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -1138,10 +1135,9 @@ fn rewrite_expressions_in_select_for_when_clause(
     select: &mut ast::Select,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true)
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, true)
     })
 }
 
@@ -1149,13 +1145,8 @@ fn rewrite_trigger_expr_single_for_when_clause(
     expr: &mut ast::Expr,
     table: &BTreeTable,
     rows: &FiringRow,
-    column_types: &[Option<Box<ast::Type>>],
     allow_non_trigger_qualified: bool,
 ) -> Result<()> {
-    let decoded_column = |register: usize, column: usize| Expr::Register {
-        register,
-        custom_type: column_types[column].clone(),
-    };
     match expr {
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
@@ -1171,7 +1162,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_when_clause(select, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(select, table, rows)?;
             return Ok(());
         }
         Expr::InSelect {
@@ -1179,7 +1170,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             lhs: _lhs,
             not: _not,
         } => {
-            rewrite_expressions_in_select_for_when_clause(rhs, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(rhs, table, rows)?;
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
@@ -1193,11 +1184,23 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .last()
                     .expect("a trigger row has a rowid register");
                 *expr = match column {
-                    // NEW of a rowid alias column reads the rowid register.
-                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
-                        Expr::register(rowid_register)
+                    Some((idx, col_def)) => {
+                        // NEW of a rowid alias column reads the rowid register.
+                        let register = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                            rowid_register
+                        } else {
+                            registers[idx]
+                        };
+                        match col_def.value_type() {
+                            // The typer reads the column's type from the node.
+                            Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
+                                register,
+                                ty: value_type.ty,
+                                collation: value_type.collation,
+                            })),
+                            None => Expr::register(register),
+                        }
                     }
-                    Some((idx, _)) => decoded_column(registers[idx], idx),
                     None => Expr::register(rowid_register),
                 };
                 return Ok(());

@@ -640,14 +640,6 @@ fn database_of(schema: &str) -> Option<String> {
 
 /// The generator type of a column type as `format_type` prints it.
 fn data_type_of(type_name: &str) -> Result<DataType> {
-    if let Some(element) = type_name.strip_suffix("[]") {
-        return match data_type_of(element)? {
-            DataType::Integer => Ok(DataType::IntegerArray),
-            DataType::Real => Ok(DataType::RealArray),
-            DataType::Text => Ok(DataType::TextArray),
-            other => bail!("the generator has no array type of {other:?} for `{type_name}`"),
-        };
-    }
     // Drop a type modifier such as `(16)` or `(10,2)`.
     let base = type_name.split('(').next().unwrap_or(type_name).trim();
     Ok(match base {

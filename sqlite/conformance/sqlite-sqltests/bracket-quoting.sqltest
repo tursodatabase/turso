@@ -141,3 +141,52 @@ expect {
     1|2
     3|4|1
 }
+
+@cross-check-integrity
+test bracket-names-with-spaces-keep-their-text {
+    CREATE TABLE [t x] ([a b] INT);
+    INSERT INTO [t x] VALUES (3);
+    SELECT [a b] FROM [t x];
+    SELECT sql FROM sqlite_schema;
+}
+expect {
+    3
+    CREATE TABLE [t x] ([a b] INT)
+}
+
+# The name in brackets is empty.
+@cross-check-integrity
+test bracket-empty-name {
+    CREATE TABLE t([] INT);
+    INSERT INTO t VALUES (4);
+    SELECT [] FROM t;
+    SELECT name, type FROM pragma_table_info('t');
+}
+expect {
+    4
+    |INT
+}
+
+# A double quote in brackets is a plain character.
+@cross-check-integrity
+test bracket-name-with-a-double-quote {
+    CREATE TABLE t([a"b] INT);
+    INSERT INTO t VALUES (4);
+    SELECT [a"b], "a""b" FROM t;
+}
+expect {
+    4|4
+}
+
+test bracket-without-an-end-is-an-error {
+    SELECT [abc;
+}
+expect error {
+}
+
+test bracket-end-alone-is-an-error {
+    SELECT 1 AS [x]];
+}
+expect error {
+    unrecognized token
+}

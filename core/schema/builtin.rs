@@ -1,4 +1,4 @@
-//! The catalog tables and types that the schema of every database has,
+//! The catalog tables that the schema of every database has,
 //! whatever its dialect.
 
 use super::ident::{IdentRules, SqliteIdentRules};
@@ -8,17 +8,10 @@ use crate::sync::{Arc, OnceLock};
 use crate::vtab::{VirtualTable, VirtualTableType};
 use turso_ext::VTabKind;
 
-/// Starts the schema of a database: the built-in catalog tables and, if
-/// `enable_custom_types`, the catalog of types. A dialect adds its own tables
-/// and types to the builder.
-pub fn schema_builder(
-    rules: &'static dyn IdentRules,
-    enable_custom_types: bool,
-) -> crate::Result<SchemaBuilder> {
-    let builder = SchemaBuilder::new()?
-        .ident_rules(rules)
-        .custom_types(enable_custom_types);
-    builtin_catalog(builder, rules, enable_custom_types)
+/// Starts a database schema with the built-in catalog tables.
+pub(crate) fn schema_builder(rules: &'static dyn IdentRules) -> crate::Result<SchemaBuilder> {
+    let builder = SchemaBuilder::new()?.ident_rules(rules);
+    builtin_catalog(builder, rules)
 }
 
 /// Adds the standard SQLite-style catalog tables.
@@ -29,7 +22,6 @@ pub fn schema_builder(
 fn builtin_catalog(
     mut builder: SchemaBuilder,
     rules: &'static dyn IdentRules,
-    enable_custom_types: bool,
 ) -> crate::Result<SchemaBuilder> {
     let pragma_tables = pragma_tables()?;
     #[cfg(feature = "json")]
@@ -56,9 +48,6 @@ fn builtin_catalog(
         builder = builder
             .internal_vtab(crate::dbpage::DbPageTable::new())?
             .internal_vtab(crate::btree_dump::BtreeDumpTable::new())?;
-    }
-    if enable_custom_types {
-        builder = builder.internal_vtab(crate::turso_types_vtab::TursoTypesTable::new())?;
     }
     Ok(builder)
 }

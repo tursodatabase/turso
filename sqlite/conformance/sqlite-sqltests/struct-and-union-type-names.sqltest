@@ -1,0 +1,29 @@
+@database :memory:
+
+# STRUCT and UNION are not special in a column type. A type name takes only
+# numbers in its parentheses.
+
+test a-type-named-struct-takes-numbers-in-parentheses {
+    CREATE TABLE t(s STRUCT(5), b [UNION](1, 2));
+    INSERT INTO t VALUES('7', '8');
+    SELECT typeof(s), typeof(b) FROM t;
+    SELECT type FROM pragma_table_info('t') WHERE name = 's';
+}
+expect {
+    integer|integer
+    STRUCT(5)
+}
+
+test a-type-named-struct-with-a-field-list-is-a-syntax-error {
+    CREATE TABLE t(s STRUCT(x INT));
+}
+expect error {
+    near "x": syntax error
+}
+
+test a-bracket-quoted-type-named-union-with-a-field-list-is-a-syntax-error {
+    CREATE TABLE t(u [UNION](i INT, t TEXT));
+}
+expect error {
+    near "i": syntax error
+}
