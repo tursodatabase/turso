@@ -1869,7 +1869,7 @@ fn test_cdc_v2_commit_record_fields(db: TempDatabase) {
     assert_eq!(commit[8], Value::Null);
 }
 
-// Note: is_autocommit() and conn_txn_id() are internal functions and cannot be
+// Note: is_autocommit(), conn_txn_id() and take_conn_txn_id() are internal functions and cannot be
 // called from user SQL. They are tested indirectly through the CDC record tests.
 
 #[turso_macros::test]
@@ -2027,6 +2027,83 @@ fn test_cdc_failed_statement_then_commit_writes_no_record(db: TempDatabase) {
     conn.execute("COMMIT").unwrap();
 
     assert_eq!(cdc_row_count(&conn), 0);
+}
+
+/// In MVCC mode the commit of an autocommit write waits for an open reader. The
+/// write has its own COMMIT record already, so the next statement or transaction
+/// starts with no captured change.
+#[turso_macros::test(mvcc)]
+fn test_cdc_write_with_open_reader_is_its_own_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (50), (51)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    for sql in [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+        "BEGIN",
+        "COMMIT",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "SAVEPOINT s",
+        "INSERT INTO t VALUES (3)",
+        "ROLLBACK TO s",
+        "RELEASE s",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(reader);
+
+    let row = |values: [Option<i64>; 4]| -> Vec<Value> {
+        values
+            .map(|value| value.map_or(Value::Null, Value::Integer))
+            .to_vec()
+    };
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT change_id, change_txn_id, change_type, id FROM turso_cdc ORDER BY change_id"
+        ),
+        vec![
+            row([Some(1), Some(1), Some(1), Some(1)]),
+            row([Some(2), Some(1), Some(2), None]),
+            row([Some(3), Some(3), Some(1), Some(2)]),
+            row([Some(4), Some(3), Some(2), None]),
+        ]
+    );
+}
+
+/// An autocommit `INSERT ... RETURNING` writes its COMMIT record before it returns
+/// its rows. A transaction that starts while rows are left captured nothing.
+#[turso_macros::test(mvcc)]
+fn test_cdc_begin_before_last_returning_row_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut writer = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+        .unwrap();
+    assert!(matches!(writer.step().unwrap(), StepResult::Row));
+    conn.execute("BEGIN").unwrap();
+    writer.run_ignore_rows().unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+        vec![
+            v2_row(1, "t", 1, None, None, None),
+            v2_row(1, "t", 2, None, None, None),
+            v2_commit(),
+        ]
+    );
 }
 
 /// A COMMIT that fails on a deferred foreign key leaves the transaction open.
