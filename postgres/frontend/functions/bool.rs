@@ -182,7 +182,7 @@ fn bool_accum_inv(call: &Call<'_>) -> Result<Value> {
             state.aggtrue -= 1;
         }
     }
-    Ok(Value::Null)
+    Ok(datum::state_pointer())
 }
 
 fn bool_alltrue(call: &Call<'_>) -> Result<Value> {

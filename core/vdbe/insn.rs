@@ -1476,6 +1476,10 @@ pub enum Insn {
         col: usize,
         delimiter: usize,
         func: AccumulatorFunc,
+        /// Set to 1 when a dialect aggregate cannot take the row out
+        /// ([crate::dialect::AggregateState::remove]). None for the engine's own functions,
+        /// which always can.
+        restart_reg: Option<NonZeroUsize>,
     },
 
     AggFinal {

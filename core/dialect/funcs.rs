@@ -60,12 +60,20 @@ pub trait DialectCompareFunc: Debug + Send + Sync {
 pub trait DialectAggFunc: Debug + Send + Sync {
     /// Creates the state of a new group that has no rows yet.
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>>;
+
+    /// Can [AggregateState::remove] take a row out? Then `sum(x) OVER (ORDER BY y ROWS 100
+    /// PRECEDING)` subtracts the row that leaves the frame. Without it, core adds up the whole
+    /// frame again.
+    fn removes_rows(&self) -> bool;
 }
 
 /// The argument of [super::DialectTyper::agg_func].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateRequest {
     Function(ast::FunctionId),
+    /// An aggregate with OVER whose rows can leave the frame, as in `ROWS 1 PRECEDING`. The code
+    /// can remove rows when the dialect knows how ([DialectAggFunc::removes_rows]).
+    Moving(ast::FunctionId),
     /// Builds the array of `ARRAY(subquery)`. `column` is the subquery's column type.
     ArraySubLink {
         column: ast::ValueType,
@@ -81,6 +89,13 @@ pub trait AggregateState: Debug + Send + Sync {
     /// A call with WITHIN GROUP gets its rows in key order, and `args` are the sorted arguments.
     /// Example: `x` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
     fn step(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<()>;
+
+    /// Takes out the oldest row that is still in the state. `args` are the arguments that the row
+    /// was added with. Returns false when that does not work. Example: after 1 and 1.00, taking
+    /// out 1.00 does not say if the sum has 0 or 2 decimals. Core then throws the state away and
+    /// adds the rows that are left to a new one. Called only when [DialectAggFunc::removes_rows]
+    /// is true.
+    fn remove(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<bool>;
 
     /// The aggregate's value for the group. Called once, after the last row.
     /// `direct_args` are the direct arguments of a call with WITHIN GROUP, and empty for other

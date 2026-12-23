@@ -14,7 +14,7 @@
 //! say whether it removed the value, which a C function does by its result:
 //! NULL when it cannot, so that the aggregate computes the frame again, and
 //! the pointer to the state otherwise. An inverse transition function here
-//! returns NULL when it cannot remove the value, and [state_pointer]
+//! returns NULL when it cannot remove the value, and [datum::state_pointer]
 //! otherwise.
 
 use turso_core::{Result, Value};
@@ -124,7 +124,7 @@ pub(super) fn numeric_accum_inv(call: &Call<'_>) -> Result<Value> {
         // The aggregate must compute the frame again.
         return Ok(Value::Null);
     }
-    Ok(state_pointer())
+    Ok(datum::state_pointer())
 }
 
 pub(super) fn int2_accum(call: &Call<'_>) -> Result<Value> {
@@ -169,7 +169,7 @@ pub(super) fn int2_accum_inv(call: &Call<'_>) -> Result<Value> {
     if !call.is_null(1) {
         do_int128_discard(&mut state, i128::from(call.int16(1)));
     }
-    Ok(state_pointer())
+    Ok(datum::state_pointer())
 }
 
 pub(super) fn int4_accum_inv(call: &Call<'_>) -> Result<Value> {
@@ -179,7 +179,7 @@ pub(super) fn int4_accum_inv(call: &Call<'_>) -> Result<Value> {
     if !call.is_null(1) {
         do_int128_discard(&mut state, i128::from(call.int32(1)));
     }
-    Ok(state_pointer())
+    Ok(datum::state_pointer())
 }
 
 pub(super) fn int8_accum_inv(call: &Call<'_>) -> Result<Value> {
@@ -192,7 +192,7 @@ pub(super) fn int8_accum_inv(call: &Call<'_>) -> Result<Value> {
         let discarded = do_numeric_discard(&mut state, get_numeric(&newval));
         assert!(discarded, "do_numeric_discard failed unexpectedly");
     }
-    Ok(state_pointer())
+    Ok(datum::state_pointer())
 }
 
 pub(super) fn int8_avg_accum_inv(call: &Call<'_>) -> Result<Value> {
@@ -202,7 +202,7 @@ pub(super) fn int8_avg_accum_inv(call: &Call<'_>) -> Result<Value> {
     if !call.is_null(1) {
         do_int128_discard(&mut state, i128::from(call.int64(1)));
     }
-    Ok(state_pointer())
+    Ok(datum::state_pointer())
 }
 
 pub(super) fn numeric_poly_sum(call: &Call<'_>) -> Result<Value> {
@@ -417,12 +417,6 @@ impl Int8TransTypeData {
             elements.into_iter(),
         )
     }
-}
-
-/// What an inverse transition function returns when it removed the value:
-/// a value that is not NULL, in the place of C's pointer to the state.
-fn state_pointer() -> Value {
-    datum::bool(true)
 }
 
 /// `do_numeric_accum`: adds a value to the state.

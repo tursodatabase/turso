@@ -1102,7 +1102,7 @@ pub struct WindowRegisters {
     /// again.
     range_offsets_checked: Option<usize>,
     /// The first and last buffer rowid of the frame as it stands right now.
-    /// Only used when the window has an EXCLUDE clause. EXCLUDE means we
+    /// Used by [emit_moving_frame], and when the window has an EXCLUDE clause. EXCLUDE means we
     /// cannot keep a running total as rows come and go, because which rows
     /// count keeps changing; instead we re-add up the whole frame for every
     /// output row, and to do that we need to know exactly which rows the
@@ -1112,6 +1112,8 @@ pub struct WindowRegisters {
     /// past the last, the range covers no rows, so the frame starts empty.
     frame_start_rowid: Option<usize>,
     frame_end_rowid: Option<usize>,
+    /// What the aggregates have added up, when [emit_moving_frame] does the work.
+    moving_frame: Option<MovingFrame>,
     /// The register holding the return address for calls to the
     /// `row_output` subroutine (see `WindowLabels::row_output`): the
     /// subroutine jumps back to whatever address is stored here when it
@@ -1133,6 +1135,26 @@ pub struct WindowRegisters {
     /// nth_value. Mirrors SQLite's `regApp` pair (window.c:1457-1459,
     /// 1726, 2010-2013).
     frame_counters: Option<usize>,
+}
+
+/// The registers of [emit_moving_frame]. The names are the ones in PostgreSQL's WindowAggState.
+#[derive(Debug, Clone, Copy)]
+struct MovingFrame {
+    /// The rowid of the first row that the aggregates have added up.
+    aggregated_base: usize,
+    /// The rowid of the last row that the aggregates have added up.
+    aggregated_upto: usize,
+    /// One register per function, from here on. 1 means: forget everything and add up the frame
+    /// again.
+    restart: usize,
+}
+
+impl MovingFrame {
+    /// Says that nothing is added up yet, at the start of a partition.
+    fn emit_reset(self, program: &mut ProgramBuilder) {
+        program.emit_int(1, self.aggregated_base);
+        program.emit_int(0, self.aggregated_upto);
+    }
 }
 
 /// Cursors over the "buffer": a temporary B-tree table, created just for
@@ -1467,6 +1489,15 @@ impl EmitWindow {
         } else {
             (None, None)
         };
+        let moving_frame = uses_moving_frame(window).then(|| {
+            let moving = MovingFrame {
+                aggregated_base: program.alloc_register(),
+                aggregated_upto: program.alloc_register(),
+                restart: program.alloc_registers(window_function_count),
+            };
+            moving.emit_reset(program);
+            moving
+        });
         program.emit_insn(Insn::OpenEphemeral {
             cursor_id: cursor_csr_current,
             is_table: true,
@@ -1598,6 +1629,7 @@ impl EmitWindow {
                 range_offsets_checked,
                 frame_start_rowid,
                 frame_end_rowid,
+                moving_frame,
                 row_output_return: program.alloc_register(),
                 frame_counters,
             },
@@ -2903,7 +2935,7 @@ fn emit_window_full_scan(
     }
 
     program.preassign_label_to_next_insn(label_step);
-    emit_function_step(program, t_ctx, plan, scan_cursor)?;
+    emit_function_step(program, t_ctx, plan, scan_cursor, None)?;
     program.preassign_label_to_next_insn(label_next);
     program.emit_insn(Insn::Next {
         cursor_id: scan_cursor,
@@ -2914,6 +2946,240 @@ fn emit_window_full_scan(
     program.preassign_label_to_next_insn(label_break);
     emit_window_agg_final(program, window, &registers, &minmax, true);
     Ok(())
+}
+
+/// Can we use [emit_moving_frame]? Only for the aggregates of a dialect, and only without EXCLUDE.
+/// `NoOthers` is also what a dialect's window has when its frame start moves and the user wrote
+/// no EXCLUDE.
+fn uses_moving_frame(window: &Window) -> bool {
+    window.frame.exclude == Some(crate::ast::FrameExclude::NoOthers)
+        && window
+            .functions
+            .iter()
+            .any(|f| matches!(f.func, AccumulatorFunc::Agg(AggFunc::Dialect(_))))
+}
+
+/// Can we take a row out of the function, when the row leaves the frame?
+fn removes_rows(func: &AccumulatorFunc) -> bool {
+    matches!(func, AccumulatorFunc::Agg(AggFunc::Dialect(aggregate)) if aggregate.func.removes_rows())
+}
+
+/// The rows that a function has already, for [emit_function_step].
+#[derive(Clone, Copy)]
+struct AddedRows {
+    /// [MovingFrame::restart].
+    restart: usize,
+    /// The register with the rowid of the row to add.
+    rowid: usize,
+    /// The register with the rowid of the last row that is already added.
+    upto: usize,
+}
+
+impl AddedRows {
+    /// Jumps to the returned label when function `i` has the row already.
+    fn emit_skip(self, program: &mut ProgramBuilder, i: usize) -> BranchOffset {
+        let label_add = program.allocate_label();
+        let label_skip = program.allocate_label();
+        program.emit_insn(Insn::If {
+            reg: self.restart + i,
+            target_pc: label_add,
+            jump_if_null: false,
+        });
+        emit_compare_rowids(program, RangeCmp::Le, self.rowid, self.upto, label_skip);
+        program.preassign_label_to_next_insn(label_add);
+        label_skip
+    }
+}
+
+/// Moves the aggregates from the last row's frame to the current row's frame. Takes out the rows
+/// that left and adds the rows that came. So `sum(x) OVER (ORDER BY y ROWS 1000 PRECEDING)` does
+/// not add up 1001 rows for each row.
+///
+/// Port of PostgreSQL's eval_windowaggregates (nodeWindowAgg.c). A function starts again from
+/// zero when its frame shares no row with the last frame, or when a row leaves and we cannot take
+/// it out, as for `max(x)`.
+fn emit_moving_frame(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    plan: &SelectPlan,
+    moving: MovingFrame,
+) -> Result<()> {
+    let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
+    let window = plan.window.as_ref().expect("missing window");
+    let registers = meta.registers;
+    let minmax = meta.minmax.clone();
+    let MovingFrame {
+        aggregated_base: base,
+        aggregated_upto: upto,
+        restart,
+    } = moving;
+    let start = registers
+        .frame_start_rowid
+        .expect("a moving frame has a start-rowid tracker");
+    let end = registers
+        .frame_end_rowid
+        .expect("a moving frame has an end-rowid tracker");
+    let cursor = meta
+        .cursors
+        .csr_app
+        .expect("a moving frame has a scan cursor");
+    let deletes_rows = window_delete_op(window) == Some(WindowOp::AggInverse);
+    let function_count = window.functions.len();
+    let removes: Vec<bool> = window
+        .functions
+        .iter()
+        .map(|f| removes_rows(&f.func))
+        .collect();
+
+    // Which functions start again?
+    let label_restart_known = program.allocate_label();
+    for i in 0..function_count {
+        program.emit_int(1, restart + i);
+    }
+    // No row is in both frames.
+    emit_compare_rowids(program, RangeCmp::Lt, upto, start, label_restart_known);
+    for i in (0..function_count).filter(|i| removes[*i]) {
+        program.emit_int(0, restart + i);
+    }
+    // A row left the frame.
+    emit_compare_rowids(program, RangeCmp::Lt, base, start, label_restart_known);
+    for i in (0..function_count).filter(|i| !removes[*i]) {
+        program.emit_int(0, restart + i);
+    }
+    program.preassign_label_to_next_insn(label_restart_known);
+
+    // Take out the rows that left the frame. No later frame needs them, so delete them too.
+    if deletes_rows || removes.contains(&true) {
+        let label_loop = program.allocate_label();
+        let label_done = program.allocate_label();
+        emit_compare_rowids(program, RangeCmp::Ge, base, start, label_done);
+        emit_seek_rowid(program, cursor, base, label_done);
+        program.preassign_label_to_next_insn(label_loop);
+        emit_function_inverse(program, t_ctx, plan, cursor, Some(restart))?;
+        if deletes_rows {
+            program.emit_insn(Insn::Delete {
+                cursor_id: cursor,
+                table_name: CompactString::default(),
+                is_part_of_update: false,
+            });
+        }
+        program.emit_insn(Insn::AddImm {
+            register: base,
+            value: 1,
+        });
+        emit_compare_rowids(program, RangeCmp::Ge, base, start, label_done);
+        program.emit_insn(Insn::Next {
+            cursor_id: cursor,
+            pc_if_next: label_loop,
+            fullscan: false,
+            is_index: false,
+        });
+        program.preassign_label_to_next_insn(label_done);
+    }
+    program.emit_insn(Insn::Copy {
+        src_reg: start,
+        dst_reg: base,
+        extra_amount: 0,
+    });
+
+    // Add the rows that came. When a function starts again, go back to the start of the frame.
+    let scan_from = program.alloc_register();
+    let scan_rowid = program.alloc_register();
+    program.emit_insn(Insn::Copy {
+        src_reg: upto,
+        dst_reg: scan_from,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: scan_from,
+        value: 1,
+    });
+    for (i, _) in window.functions.iter().enumerate() {
+        let label_keep = program.allocate_label();
+        program.emit_insn(Insn::IfNot {
+            reg: restart + i,
+            target_pc: label_keep,
+            jump_if_null: false,
+        });
+        program.emit_insn(Insn::Null {
+            dest: registers.acc_start + i,
+            dest_end: None,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: start,
+            dst_reg: scan_from,
+            extra_amount: 0,
+        });
+        program.preassign_label_to_next_insn(label_keep);
+    }
+    let label_loop = program.allocate_label();
+    let label_done = program.allocate_label();
+    emit_compare_rowids(program, RangeCmp::Gt, scan_from, end, label_done);
+    emit_seek_rowid(program, cursor, scan_from, label_done);
+    program.preassign_label_to_next_insn(label_loop);
+    program.emit_insn(Insn::RowId {
+        cursor_id: cursor,
+        dest: scan_rowid,
+    });
+    emit_compare_rowids(program, RangeCmp::Gt, scan_rowid, end, label_done);
+    let added = AddedRows {
+        restart,
+        rowid: scan_rowid,
+        upto,
+    };
+    emit_function_step(program, t_ctx, plan, cursor, Some(added))?;
+    program.emit_insn(Insn::Next {
+        cursor_id: cursor,
+        pc_if_next: label_loop,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(label_done);
+    program.emit_insn(Insn::Copy {
+        src_reg: end,
+        dst_reg: upto,
+        extra_amount: 0,
+    });
+    emit_window_agg_final(program, window, &registers, &minmax, false);
+    Ok(())
+}
+
+/// Moves `cursor` to the first row whose rowid is at least the one in `rowid`. Jumps when there is
+/// none.
+fn emit_seek_rowid(
+    program: &mut ProgramBuilder,
+    cursor: CursorID,
+    rowid: usize,
+    target_pc: BranchOffset,
+) {
+    program.emit_insn(Insn::SeekGE {
+        is_index: false,
+        cursor_id: cursor,
+        start_reg: rowid,
+        num_regs: 1,
+        target_pc,
+        eq_only: false,
+        null_matching_mask: Default::default(),
+    });
+}
+
+/// Jumps to `target_pc` when the rowids in the two registers compare as `op` says.
+fn emit_compare_rowids(
+    program: &mut ProgramBuilder,
+    op: RangeCmp,
+    lhs: usize,
+    rhs: usize,
+    target_pc: BranchOffset,
+) {
+    emit_range_cmp(
+        program,
+        op,
+        lhs,
+        rhs,
+        target_pc,
+        crate::vdbe::insn::CmpInsFlags::default(),
+        CollationSeq::for_internal_values(),
+    );
 }
 
 /// A comparison operator held as plain data. The RANGE boundary test
@@ -3447,7 +3713,7 @@ fn emit_window_op(
                     value: 1,
                 });
             } else {
-                emit_function_step(program, t_ctx, plan, cursors.csr_end)?;
+                emit_function_step(program, t_ctx, plan, cursors.csr_end, None)?;
                 // Count the row just added to the frame. This runs once
                 // for every row stepped, so after AGGSTEP has stepped over
                 // a whole peer group the counter holds the frame end's
@@ -3476,7 +3742,10 @@ fn emit_window_op(
                     value: 1,
                 });
             } else {
-                emit_function_inverse(program, t_ctx, plan)?;
+                let csr_start = cursors
+                    .csr_start
+                    .expect("csr_start must be allocated when any AGGINVERSE is emitted");
+                emit_function_inverse(program, t_ctx, plan, csr_start, None)?;
                 // Count the row that just left the frame; the counter is the
                 // frame start's buffer index minus one. Mirrors SQLite's
                 // `OP_AddImm regApp+0` inside `windowAggStep`
@@ -3493,7 +3762,8 @@ fn emit_window_op(
 
     // Delete the row we are done with (SQLite window.c:2346,
     // `if( op==p->eDelete ) OP_Delete`), before advancing the cursor past it.
-    if window_delete_op(window) == Some(op) {
+    // [emit_moving_frame] still has to read the rows that leave the frame, so it deletes them.
+    if window_delete_op(window) == Some(op) && registers.moving_frame.is_none() {
         program.emit_insn(Insn::Delete {
             cursor_id: cursor_for_op,
             table_name: buffer_table_name.into(),
@@ -3665,11 +3935,15 @@ fn emit_window_arg_from_cursor(
 /// expression cache, so that when the aggregate-step translation looks up
 /// a column it finds the register we just loaded instead of
 /// `src_columns_start`. The cache is put back to how it was on the way out.
+///
+/// `skip_added` is for [emit_moving_frame]. A function that does not restart skips the rows that
+/// it has already.
 fn emit_function_step(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
     read_csr: CursorID,
+    skip_added: Option<AddedRows>,
 ) -> Result<()> {
     let (acc_start, minmax, csr_current) = {
         let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
@@ -3708,6 +3982,7 @@ fn emit_function_step(
         {
             continue;
         }
+        let label_added = skip_added.map(|added| added.emit_skip(program, i));
         let acc_reg = acc_start + i;
         let args = window_call_arguments(func.current_expr());
         let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
@@ -3820,6 +4095,9 @@ fn emit_function_step(
                 unreachable!("a window function of the dialect finds its rows by position")
             }
         }
+        if let Some(label) = label_added {
+            program.preassign_label_to_next_insn(label);
+        }
 
         // Restore expr-cache state so the per-function arg overrides don't
         // leak into later emit calls (e.g. emit_return_one_row's outer-query
@@ -3892,18 +4170,20 @@ fn window_call_arguments(call: &Expr) -> Vec<Expr> {
 /// load the leaving row's argument value from `csr_start`, so the runtime
 /// knows what to subtract back out — the same way `emit_function_step`
 /// loads from `csr_end` when adding a row.
+///
+/// `restart` is for [emit_moving_frame], and is [MovingFrame::restart]. Skips the functions that
+/// restart, and says which functions could not take the row out.
 fn emit_function_inverse(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
+    csr_start: CursorID,
+    restart: Option<usize>,
 ) -> Result<()> {
     let meta = t_ctx.meta_window.as_ref().expect("missing window metadata");
     let window = plan.window.as_ref().expect("missing window");
     let acc_start = meta.registers.acc_start;
     let minmax = meta.minmax.clone();
-    let csr_start = meta.cursors.csr_start.expect(
-        "emit_function_inverse: csr_start must be allocated when any AGGINVERSE is emitted",
-    );
     let initial_cache_len = t_ctx.resolver.expr_to_reg_cache.len();
     let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
 
@@ -3912,8 +4192,29 @@ fn emit_function_inverse(
             // It finds its rows by position, so it has nothing to subtract.
             continue;
         }
+        let restart_reg = restart.map(|first| first + i);
+        if restart_reg.is_some() && !removes_rows(&func.func) {
+            continue;
+        }
+        let label_restarts = restart_reg.map(|reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::If {
+                reg,
+                target_pc: label,
+                jump_if_null: false,
+            });
+            label
+        });
         let acc_reg = acc_start + i;
         let args = window_call_arguments(func.current_expr());
+
+        let filter = func.rewritten.as_ref().and_then(|r| r.filter_expr.as_ref());
+        // Same order as in [emit_function_step].
+        let tests_filter_first = matches!(&func.func, AccumulatorFunc::Agg(AggFunc::Dialect(_)));
+        let mut filter_skip_label = None;
+        if let (true, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, csr_start, filter)?);
+        }
 
         let arg_load_start = (!args.is_empty()).then(|| program.alloc_registers(args.len()));
         if let Some(base) = arg_load_start {
@@ -3926,12 +4227,9 @@ fn emit_function_inverse(
         // totals (AggStep), so it must not be subtracted (AggInverse)
         // either — otherwise the running totals go wrong and `count(*)`
         // would go negative.
-        let filter_skip_label = func
-            .rewritten
-            .as_ref()
-            .and_then(|r| r.filter_expr.as_ref())
-            .map(|f| emit_filter_skip(program, t_ctx, plan, csr_start, f))
-            .transpose()?;
+        if let (false, Some(filter)) = (tests_filter_first, filter) {
+            filter_skip_label = Some(emit_filter_skip(program, t_ctx, plan, csr_start, filter)?);
+        }
 
         if let Some(state) = minmax[i] {
             let label_skip = filter_skip_label.unwrap_or_else(|| program.allocate_label());
@@ -3966,14 +4264,21 @@ fn emit_function_inverse(
                 col: arg_load_start.unwrap_or(0),
                 delimiter: 0,
                 func: func.func.clone(),
+                restart_reg: restart_reg.map(|reg| {
+                    std::num::NonZeroUsize::new(reg).expect("register numbers start at 1")
+                }),
             });
 
             if let Some(label) = filter_skip_label {
                 program.preassign_label_to_next_insn(label);
             }
         }
+        if let Some(label) = label_restarts {
+            program.preassign_label_to_next_insn(label);
+        }
+        // The next function must not use registers that this function's jumps can skip.
+        t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
     }
-    t_ctx.resolver.expr_to_reg_cache.truncate(initial_cache_len);
     t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
     Ok(())
 }
@@ -4344,7 +4649,9 @@ fn emit_return_one_row(
     }
 
     let window = plan.window.as_ref().expect("missing window");
-    if window.frame.exclude.is_some() {
+    if let Some(moving) = registers.moving_frame {
+        emit_moving_frame(program, t_ctx, plan, moving)?;
+    } else if window.frame.exclude.is_some() {
         emit_window_full_scan(program, t_ctx, plan)?;
     } else {
         // Per-row lookups for functions whose value is computed at output
@@ -4825,6 +5132,9 @@ pub(super) fn emit_window_flush(
             value: 0,
             dest: frame_end_rowid,
         });
+    }
+    if let Some(moving) = registers.moving_frame {
+        moving.emit_reset(program);
     }
     program.emit_insn(Insn::Return {
         return_reg: registers.flush_buffer_return_offset,

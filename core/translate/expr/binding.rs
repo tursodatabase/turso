@@ -2380,7 +2380,13 @@ fn bind_typed_window(
         None => crate::function::AccumulatorFunc::Agg(crate::function::AggFunc::Dialect(Arc::new(
             crate::dialect::DialectAggregate {
                 site,
-                func: typer.agg_func(crate::dialect::AggregateRequest::Function(function))?,
+                func: typer.agg_func(
+                    if rows_can_leave_aggregate(expr, window, query, resolver)? {
+                        crate::dialect::AggregateRequest::Moving(function)
+                    } else {
+                        crate::dialect::AggregateRequest::Function(function)
+                    },
+                )?,
                 // The typer refuses WITHIN GROUP with OVER, so there are no direct arguments.
                 direct_count: 0,
             },
@@ -2414,17 +2420,37 @@ fn bind_typed_window(
     Ok(())
 }
 
-/// The window for an aggregate. In some frames the first row moves, as in `ROWS 1 PRECEDING`. We
-/// do not take rows out of a sum yet, so there we compute the whole frame again for each row.
+/// May core take rows out of the aggregate `call` when they leave the frame? Not when the frame
+/// always starts at the first row, because then no row leaves. Also not when the call has a
+/// volatile function or a subquery: the row could have other values the second time. Same rules as
+/// PostgreSQL's initialize_peragg (nodeWindowAgg.c).
+fn rows_can_leave_aggregate(
+    call: &Expr,
+    window: usize,
+    query: &QueryBindContext,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    let start = query.windows.borrow().0[window].frame.start.clone();
+    if matches!(start, ast::FrameBound::UnboundedPreceding) || expr_is_volatile(call, resolver)? {
+        return Ok(false);
+    }
+    let mut has_subquery = false;
+    walk_expr(call, &mut |node: &Expr| -> Result<WalkControl> {
+        has_subquery |= matches!(node, Expr::SubqueryResult { .. });
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(!has_subquery)
+}
+
+/// The window for an aggregate. In some frames the first row moves, as in `ROWS 1 PRECEDING`.
+/// NoOthers tells core to keep the rows of such a frame, so that it can take rows out of the
+/// aggregate or read the frame again.
 fn typed_window_of_aggregate(
     window: crate::translate::plan::Window,
 ) -> crate::translate::plan::Window {
     if matches!(window.frame.start, ast::FrameBound::UnboundedPreceding) {
         return window;
     }
-    // FIXME(pg-moving-aggregate): PostgreSQL takes a row out of `sum(int4)` with the aggregate's
-    // inverse transition function (aggminvtransfn). We have ports of these functions, but the
-    // window code does not call them yet.
     let exclude = window.frame.exclude.unwrap_or(ast::FrameExclude::NoOthers);
     crate::translate::plan::Window {
         frame: crate::translate::plan::Frame {
