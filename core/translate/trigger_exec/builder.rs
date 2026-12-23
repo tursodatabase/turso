@@ -28,7 +28,9 @@ use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
+use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::Insn;
+use crate::vdbe::CursorID;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
 use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
@@ -60,6 +62,9 @@ pub struct TriggerBodyBuilder<'a> {
     /// the flag of the program before its code, and adds the flag after its
     /// code to this one.
     may_abort: bool,
+    /// The cursors from here on can still be open: the next statement closes
+    /// them.
+    first_open_cursor: CursorID,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -147,6 +152,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             conflict_override: key.conflict_override,
             database,
             may_abort: false,
+            first_open_cursor: 0,
         }))
     }
 
@@ -158,6 +164,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// INSERT, UPDATE, DELETE and SELECT.
     pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
         let changes_rows = self.prepare_statement(&mut statement)?;
+        self.close_cursors();
         // The translation of an INSERT, UPDATE or DELETE sets the flag from
         // its own analysis, or keeps this conservative value. A SELECT does
         // not set it: it may abort only through the function calls and
@@ -177,6 +184,26 @@ impl<'a> TriggerBodyBuilder<'a> {
             self.program.emit_insn(Insn::ResetCount);
         }
         Ok(())
+    }
+
+    /// Closes the b-tree cursors that the body opened before. The next
+    /// statement does not use them, and each write to a table saves the
+    /// position of the other cursors that are open on this table. The cursors
+    /// of the last statement need no instruction, because the program closes
+    /// all its cursors when it ends.
+    #[inline(never)]
+    fn close_cursors(&mut self) {
+        let end = self.program.cursor_ref.len();
+        for cursor_id in self.first_open_cursor..end {
+            let (_, cursor_type) = &self.program.cursor_ref[cursor_id];
+            if matches!(
+                cursor_type,
+                CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+            ) {
+                self.program.emit_insn(Insn::Close { cursor_id });
+            }
+        }
+        self.first_open_cursor = end;
     }
 
     /// Refuses a statement that a trigger body cannot run, and rewrites NEW
