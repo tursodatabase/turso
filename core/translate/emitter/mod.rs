@@ -1824,15 +1824,7 @@ pub(super) fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx =
-        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
-    let autocommit_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: crate::vdbe::insn::to_u32(autocommit_reg),
-        func: is_autocommit_fn_ctx,
-    });
+    let autocommit_reg = emit_is_autocommit(program);
 
     // IfNot jumps when reg == 0 (not autocommit). Skip the COMMIT in that case.
     let skip_label = program.allocate_label();
@@ -1847,25 +1839,7 @@ pub(super) fn emit_cdc_autocommit_commit(
         None => {
             // A trigger or FK action fired during this statement may have captured a row
             // elsewhere. Only write the COMMIT record when something was actually captured.
-            let minus_one_reg = program.alloc_register();
-            program.emit_int(-1, minus_one_reg);
-            let txn_id_reg = program.alloc_register();
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-                dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx::new(
-                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    1,
-                ),
-            });
-            program.emit_insn(Insn::Eq {
-                lhs: txn_id_reg,
-                rhs: minus_one_reg,
-                target_pc: skip_label,
-                flags: crate::vdbe::insn::CmpInsFlags::default(),
-                collation: CollationSeq::BINARY,
-            });
+            emit_jump_if_nothing_captured(program, skip_label);
             let (cursor_id, _) =
                 prepare_cdc_if_necessary(program, resolver.schema(), crate::MAIN_DB_ID, None)?
                     .expect("CDC is active, so prepare_cdc_if_necessary must return a cursor");
@@ -1908,28 +1882,9 @@ pub(super) fn emit_cdc_explicit_commit_insns(
         return Ok(());
     }
 
-    let minus_one_reg = program.alloc_register();
-    program.emit_int(-1, minus_one_reg);
-    let txn_id_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-        dest: crate::vdbe::insn::to_u32(txn_id_reg),
-        func: crate::function::FuncCtx::new(
-            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            1,
-        ),
-    });
-
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
     let skip_label = program.allocate_label();
-    program.emit_insn(Insn::Eq {
-        lhs: txn_id_reg,
-        rhs: minus_one_reg,
-        target_pc: skip_label,
-        flags: crate::vdbe::insn::CmpInsFlags::default(),
-        collation: CollationSeq::BINARY,
-    });
+    emit_jump_if_nothing_captured(program, skip_label);
 
     // A COMMIT or RELEASE that fails can leave the transaction open, and then
     // the record would stay in it.
@@ -1963,6 +1918,44 @@ pub(super) fn emit_cdc_explicit_commit_insns(
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
+}
+
+/// Returns the register of a flag that is 1 outside an explicit transaction, and 0 inside one.
+fn emit_is_autocommit(program: &mut ProgramBuilder) -> usize {
+    let autocommit_reg = program.alloc_register();
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: 0,
+        dest: crate::vdbe::insn::to_u32(autocommit_reg),
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
+            0,
+        ),
+    });
+    autocommit_reg
+}
+
+/// Emits a jump to `target_pc` when the current transaction captured no change.
+fn emit_jump_if_nothing_captured(program: &mut ProgramBuilder, target_pc: BranchOffset) {
+    let minus_one_reg = program.alloc_register();
+    program.emit_int(-1, minus_one_reg);
+    let txn_id_reg = program.alloc_register();
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(txn_id_reg),
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            1,
+        ),
+    });
+    program.emit_insn(Insn::Eq {
+        lhs: txn_id_reg,
+        rhs: minus_one_reg,
+        target_pc,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::BINARY,
+    });
 }
 
 /// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.
