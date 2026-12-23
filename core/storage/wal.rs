@@ -4337,14 +4337,10 @@ impl Wal for WalFile {
         if frame_id <= self.max_frame.load(Ordering::Acquire) {
             // just validate if page content from the frame matches frame in the WAL
             let offset = self.frame_offset(frame_id);
-            let conflict = Arc::new(Mutex::new(false));
-
-            // HACK: *mut u8 can't be shared between threads safely, cast it to usize then
-            // for the time of writing this comment - this is *safe* as the function immediately call synchronous method wait_for_completion and hold necessary references
-            let (page_ptr, page_len) = (page.as_ptr() as usize, page.len());
+            let frame_page = Arc::new(Mutex::new(None));
 
             let complete = Box::new({
-                let conflict = conflict.clone();
+                let frame_page = frame_page.clone();
                 move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
                     let Ok((buf, bytes_read)) = res else {
                         return None; // IO error already captured in completion
@@ -4360,10 +4356,7 @@ impl Wal for WalFile {
                             actual: bytes_read as usize,
                         });
                     }
-                    let page = unsafe { std::slice::from_raw_parts(page_ptr as *mut u8, page_len) };
-                    if buf.as_slice() != page {
-                        *conflict.lock() = true;
-                    }
+                    *frame_page.lock() = Some(buf);
                     None
                 }
             });
@@ -4378,7 +4371,11 @@ impl Wal for WalFile {
                 None,
             )?;
             self.io.wait_for_completion(c)?;
-            return if *conflict.lock() {
+            let frame_page = frame_page.lock();
+            let frame_page = frame_page
+                .as_ref()
+                .expect("a WAL frame read that succeeds stores its buffer");
+            return if frame_page.as_slice() != page {
                 Err(LimboError::Conflict(format!(
                     "frame content differs from the WAL: frame_id={frame_id}"
                 )))
