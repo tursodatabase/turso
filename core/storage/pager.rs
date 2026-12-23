@@ -1,3 +1,4 @@
+use crate::alloc::{TryReserveError, TursoVecExt};
 use crate::assert::assert_send_sync;
 use crate::connection::DeferredFkViolations;
 use crate::database::AuthenticatedHeader;
@@ -20,7 +21,7 @@ use crate::storage::{
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
 use crate::sync::atomic::{
-    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -39,7 +40,6 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
-use std::cell::UnsafeCell;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -129,11 +129,11 @@ mod page_inner {
 
     pub struct PageInner {
         pub flags: AtomicUsize,
-        id: usize,
+        id: AtomicUsize,
         /// Where the b-tree page header starts: after the database header on
         /// page 1, at the start of every other page. Kept next to the id so a
         /// header read does not test the id every time.
-        header_offset: u8,
+        header_offset: AtomicU8,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -147,27 +147,24 @@ mod page_inner {
         /// This tracks which version of the page we have in memory
         pub(super) wal_tag: AtomicU64,
         /// The actual page data buffer. None if not loaded.
-        buffer: Option<Arc<Buffer>>,
+        buffer: Mutex<Option<Arc<Buffer>>>,
         /// Start and length of the bytes of `buffer`, kept next to it so a page
-        /// read does not go through the `Option`, the `Arc` and the `Buffer`
-        /// variant on every access.
-        data_ptr: std::ptr::NonNull<u8>,
-        data_len: usize,
+        /// read does not take the lock and does not go through the `Option`, the
+        /// `Arc` and the `Buffer` variant on every access.
+        data_ptr: AtomicPtr<u8>,
+        data_len: AtomicUsize,
         /// Overflow cells during btree operations
-        pub overflow_cells: crate::alloc::Vec<OverflowCell>,
+        overflow_cells: Mutex<crate::alloc::Vec<OverflowCell>>,
+        /// The length of `overflow_cells`. Each insert reads it, and most pages never
+        /// have an overflow cell, so it can be read without the lock.
+        overflow_cell_count: AtomicUsize,
     }
-
-    // SAFETY: data_ptr and data_len only cache the address and length of the
-    // bytes owned by `buffer`, an `Arc<Buffer>` that is itself Send and Sync, so
-    // PageInner can cross threads exactly as it could before the cache existed.
-    unsafe impl Send for PageInner {}
-    unsafe impl Sync for PageInner {}
 
     // Methods moved from PageContent - these provide btree page access
     impl PageInner {
         /// Creates a new PageInner from an `Arc<Buffer>`.
         pub fn new(buffer: Arc<Buffer>) -> Self {
-            let mut inner = Self::unloaded(0);
+            let inner = Self::unloaded(0);
             inner.set_buffer(buffer);
             inner
         }
@@ -181,36 +178,39 @@ mod page_inner {
         pub(super) fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
-                id,
-                header_offset: Self::header_offset_of(id),
+                id: AtomicUsize::new(id),
+                header_offset: AtomicU8::new(Self::header_offset_of(id)),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
-                buffer: None,
-                data_ptr: std::ptr::NonNull::dangling(),
-                data_len: 0,
-                overflow_cells: crate::alloc::vec![],
+                buffer: Mutex::new(None),
+                data_ptr: AtomicPtr::new(std::ptr::NonNull::dangling().as_ptr()),
+                data_len: AtomicUsize::new(0),
+                overflow_cells: Mutex::new(crate::alloc::vec![]),
+                overflow_cell_count: AtomicUsize::new(0),
             }
         }
 
         /// The page data buffer, if loaded.
         #[inline]
-        pub fn buffer(&self) -> Option<&Arc<Buffer>> {
-            self.buffer.as_ref()
+        pub fn buffer(&self) -> Option<Arc<Buffer>> {
+            self.buffer.lock().clone()
         }
 
         /// Installs the page data buffer.
-        pub(in crate::storage) fn set_buffer(&mut self, buffer: Arc<Buffer>) {
-            self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
-                .expect("a page buffer is never at address zero");
-            self.data_len = buffer.len();
-            self.buffer = Some(buffer);
+        pub(in crate::storage) fn set_buffer(&self, buffer: Arc<Buffer>) {
+            let mut slot = self.buffer.lock();
+            self.data_ptr.store(buffer.as_mut_ptr(), Ordering::Relaxed);
+            self.data_len.store(buffer.len(), Ordering::Relaxed);
+            *slot = Some(buffer);
         }
 
         /// Removes the page data buffer, leaving the page unloaded.
-        pub(in crate::storage) fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
-            self.data_ptr = std::ptr::NonNull::dangling();
-            self.data_len = 0;
-            self.buffer.take()
+        pub(in crate::storage) fn take_buffer(&self) -> Option<Arc<Buffer>> {
+            let mut slot = self.buffer.lock();
+            self.data_len.store(0, Ordering::Relaxed);
+            self.data_ptr
+                .store(std::ptr::NonNull::dangling().as_ptr(), Ordering::Relaxed);
+            slot.take()
         }
 
         /// Returns the page data as a mutable slice.
@@ -223,28 +223,33 @@ mod page_inner {
             // length zero, which is valid for an empty slice.
             //
             // The returned `&mut [u8]` must be exclusive: no other `&[u8]` or `&mut [u8]`
-            // into this buffer may be live while it exists. `Page::get` reaches
-            // `PageInner` through `UnsafeCell`. The locked flag marks I/O in flight, and
-            // the pin count prevents eviction; neither excludes another reader. Callers
-            // must enforce this exclusivity.
-            unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
+            // into this buffer may be live while it exists, and the buffer must stay on the
+            // page. The locked flag marks I/O in flight, and the pin count prevents
+            // eviction; neither excludes another reader. Callers must enforce this.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.data_ptr.load(Ordering::Relaxed),
+                    self.data_len.load(Ordering::Relaxed),
+                )
+            }
         }
 
         /// The position where page content starts. It's 100 for page 1 (database file header is 100 bytes),
         /// 0 for all other pages.
         #[inline(always)]
         pub fn offset(&self) -> usize {
-            self.header_offset as usize
+            self.header_offset.load(Ordering::Relaxed) as usize
         }
 
         #[inline]
         pub fn id(&self) -> usize {
-            self.id
+            self.id.load(Ordering::Relaxed)
         }
 
-        pub(in crate::storage) fn set_id(&mut self, id: usize) {
-            self.id = id;
-            self.header_offset = Self::header_offset_of(id);
+        pub(in crate::storage) fn set_id(&self, id: usize) {
+            self.id.store(id, Ordering::Relaxed);
+            self.header_offset
+                .store(Self::header_offset_of(id), Ordering::Relaxed);
         }
 
         const fn header_offset_of(id: usize) -> u8 {
@@ -254,17 +259,61 @@ mod page_inner {
                 0
             }
         }
+
+        /// The cells that did not fit on the page. The page is locked for other uses of its
+        /// overflow cells while the returned value lives.
+        pub(in crate::storage) fn overflow_cells(
+            &self,
+        ) -> impl std::ops::Deref<Target = crate::alloc::Vec<OverflowCell>> + '_ {
+            self.overflow_cells.lock()
+        }
+
+        #[inline]
+        pub(in crate::storage) fn overflow_cell_count(&self) -> usize {
+            self.overflow_cell_count.load(Ordering::Relaxed)
+        }
+
+        #[inline]
+        pub(in crate::storage) fn has_overflow_cells(&self) -> bool {
+            self.overflow_cell_count() > 0
+        }
+
+        pub(in crate::storage) fn push_overflow_cell(
+            &self,
+            cell: OverflowCell,
+        ) -> std::result::Result<(), TryReserveError> {
+            let mut cells = self.overflow_cells.lock();
+            cells.try_push(cell)?;
+            self.overflow_cell_count
+                .store(cells.len(), Ordering::Relaxed);
+            Ok(())
+        }
+
+        pub(in crate::storage) fn set_overflow_cells(
+            &self,
+            new_cells: crate::alloc::Vec<OverflowCell>,
+        ) -> crate::alloc::Vec<OverflowCell> {
+            let mut cells = self.overflow_cells.lock();
+            self.overflow_cell_count
+                .store(new_cells.len(), Ordering::Relaxed);
+            std::mem::replace(&mut *cells, new_cells)
+        }
+
+        /// Removes the overflow cells and returns them. The page keeps no capacity for them:
+        /// most pages never get an overflow cell again after a balance.
+        pub(in crate::storage) fn take_overflow_cells(&self) -> crate::alloc::Vec<OverflowCell> {
+            self.set_overflow_cells(crate::alloc::vec![])
+        }
+
+        pub(in crate::storage) fn clear_overflow_cells(&self) {
+            if self.has_overflow_cells() {
+                self.take_overflow_cells();
+            }
+        }
     }
 }
 
 impl PageInner {
-    /// Removes the overflow cells and frees their list. Without this, a page
-    /// in the cache keeps the capacity of the list after a balance, and most
-    /// pages never get an overflow cell again.
-    pub(super) fn clear_overflow_cells(&mut self) {
-        self.overflow_cells = crate::alloc::vec![];
-    }
-
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
@@ -993,15 +1042,18 @@ fn unpack_tag_pair(tag: u64) -> (u64, u32) {
     (frame, epoch)
 }
 
-#[derive(Debug)]
 pub struct Page {
-    pub inner: UnsafeCell<PageInner>,
+    inner: PageInner,
 }
 
-// SAFETY: Page is thread-safe because we use atomic page flags to serialize
-// concurrent modifications.
-unsafe impl Send for Page {}
-unsafe impl Sync for Page {}
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("id", &self.inner.id())
+            .finish_non_exhaustive()
+    }
+}
+
 crate::assert::assert_send_sync!(Page);
 
 // Concurrency control of pages will be handled by the pager, we won't wrap Page with RwLock
@@ -1021,18 +1073,18 @@ impl Page {
     pub fn new(id: i64) -> Self {
         turso_assert_greater_than_or_equal!(id, 0);
         Self {
-            inner: UnsafeCell::new(PageInner::unloaded(id as usize)),
+            inner: PageInner::unloaded(id as usize),
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut PageInner {
-        unsafe { &mut *self.inner.get() }
+    #[inline]
+    pub fn get(&self) -> &PageInner {
+        &self.inner
     }
 
-    /// Returns a mutable reference to PageInner for accessing page contents.
+    /// Returns the PageInner for accessing page contents.
     /// Panics if the page buffer is not loaded.
-    pub fn get_contents(&self) -> &mut PageInner {
+    pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
         turso_debug_assert!(
             inner.buffer().is_some(),
@@ -4892,7 +4944,7 @@ impl Pager {
                             .into());
                         }
                         turso_assert!(
-                            page.get().overflow_cells.is_empty(),
+                            !page.get().has_overflow_cells(),
                             "dirty page still has overflow cells at commit time",
                             { "page_id": page.get().id() }
                         );
@@ -6195,7 +6247,7 @@ impl Pager {
                     header.freelist_trunk_page = next_trunk_page_id.into();
                     header.freelist_pages = (header.freelist_pages.get() - 1).into();
                     self.add_dirty(trunk_page)?;
-                    if !trunk_page.get_contents().overflow_cells.is_empty() {
+                    if trunk_page.get_contents().has_overflow_cells() {
                         crate::bail_corrupt_error!(
                             "freelist trunk page {} is in use by a b-tree",
                             trunk_page.get().id()
@@ -6231,7 +6283,7 @@ impl Pager {
                     );
                     let page_contents = trunk_page.get_contents();
                     self.add_dirty(leaf_page)?;
-                    if !leaf_page.get_contents().overflow_cells.is_empty() {
+                    if leaf_page.get_contents().has_overflow_cells() {
                         crate::bail_corrupt_error!(
                             "freelist leaf page {} is in use by a b-tree",
                             leaf_page.get().id()
@@ -6935,7 +6987,7 @@ mod tests {
 
     #[test]
     fn page_id_changes_keep_header_access_at_the_correct_offset() {
-        let mut page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
+        let page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
         for id in [1, 2, 1, 0, usize::MAX] {
             page.set_id(id);
             assert_eq!(page.id(), id);

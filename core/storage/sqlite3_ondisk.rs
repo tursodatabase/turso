@@ -631,7 +631,7 @@ pub(crate) fn begin_write_btree_page(
     let page_id = page.get().id();
     tracing::trace!("begin_write_btree_page(page_id={})", page_id);
 
-    let buffer = page.get().buffer().cloned().expect("buffer not loaded");
+    let buffer = page.get().buffer().expect("buffer not loaded");
     let buf_len = buffer.len();
 
     let write_complete = {

@@ -5757,11 +5757,8 @@ impl WalFile {
                         if let Some(cached_page) =
                             pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
                         {
-                            let buffer = cached_page
-                                .get_contents()
-                                .buffer()
-                                .expect("buffer missing")
-                                .clone();
+                            let buffer =
+                                cached_page.get_contents().buffer().expect("buffer missing");
                             {
                                 ongoing_chkpt
                                     .pending_writes

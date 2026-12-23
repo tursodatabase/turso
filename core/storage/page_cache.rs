@@ -600,7 +600,7 @@ impl PageCache {
             && !page.is_pinned()
             && Arc::strong_count(page) == 1
             && page.get().id().ne(&DatabaseHeader::PAGE_ID)
-            && page.get().overflow_cells.is_empty()
+            && !page.get().has_overflow_cells()
     }
 
     #[inline]

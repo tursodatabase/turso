@@ -337,7 +337,7 @@ struct BalanceState {
     reusable_divider_buffers: [crate::alloc::Vec<u8>; MAX_SIBLING_PAGES_TO_BALANCE - 1],
     /// Reusable Vec for CellArray cell_payloads to avoid per-balance allocation.
     /// Cleared before each use; grows as needed and retains capacity across operations.
-    reusable_cell_payloads: crate::alloc::Vec<&'static mut [u8]>,
+    reusable_cell_payloads: crate::alloc::Vec<&'static [u8]>,
     /// Group for the sibling page reads issued by `NonRootPickSiblings`.
     /// It lives in `BalanceState` rather than on the stack so that when
     /// the loop yields for spill IO and is re-entered, reads from earlier
@@ -3402,7 +3402,7 @@ impl BTreeCursor {
                         )?;
                     };
                     self.stack.set_cell_index(*cell_idx as i32);
-                    let overflows = !page.get_contents().overflow_cells.is_empty();
+                    let overflows = page.get_contents().has_overflow_cells();
 
                     // Recover the reusable buffer before transitioning state
                     let recovered_payload = take_vec(new_payload);
@@ -3447,7 +3447,7 @@ impl BTreeCursor {
                         };
                         return Ok(IOResult::IO(io));
                     }
-                    let overflows = !page.get_contents().overflow_cells.is_empty();
+                    let overflows = page.get_contents().has_overflow_cells();
                     let underflows = !overflows && {
                         let free_space = compute_free_space(page.get_contents(), usable_space)?;
                         free_space * 3 > usable_space * 2
@@ -3622,7 +3622,7 @@ impl BTreeCursor {
                         // https://github.com/sqlite/sqlite/blob/0aa95099f5003dc99f599ab77ac0004950b281ef/src/btree.c#L9064-L9071
                         let page = current_page.get_contents();
                         let free_space = compute_free_space(page, usable_space)?;
-                        let this_level_is_already_balanced = page.overflow_cells.is_empty()
+                        let this_level_is_already_balanced = !page.has_overflow_cells()
                             && (!self.stack.has_parent() || free_space * 3 <= usable_space * 2);
                         if this_level_is_already_balanced {
                             if self.stack.current() > next_balance_depth {
@@ -3659,10 +3659,10 @@ impl BTreeCursor {
                     // Check if we can use the balance_quick() fast path.
                     let mut do_quick = false;
                     if cur_page_contents.page_type()? == PageType::TableLeaf
-                        && cur_page_contents.overflow_cells.len() == 1
+                        && cur_page_contents.overflow_cell_count() == 1
                     {
                         let overflow_cell_is_last =
-                            cur_page_contents.overflow_cells.first().unwrap().index
+                            cur_page_contents.overflow_cells().first().unwrap().index
                                 == cur_page_contents.cell_count();
                         if overflow_cell_is_last {
                             let parent = self
@@ -3738,9 +3738,9 @@ impl BTreeCursor {
         let old_rightmost_leaf = self.stack.top_ref();
         let old_rightmost_leaf_contents = old_rightmost_leaf.get_contents();
         turso_assert!(
-            old_rightmost_leaf_contents.overflow_cells.len() == 1,
+            old_rightmost_leaf_contents.overflow_cell_count() == 1,
             "expected 1 overflow cell",
-            { "overflow_cell_count": old_rightmost_leaf_contents.overflow_cells.len() }
+            { "overflow_cell_count": old_rightmost_leaf_contents.overflow_cell_count() }
         );
 
         let parent = self
@@ -3758,12 +3758,9 @@ impl BTreeCursor {
         );
 
         let overflow_cell = old_rightmost_leaf_contents
-            .overflow_cells
+            .take_overflow_cells()
             .pop()
             .expect("overflow cell should be present");
-        // The list is empty now. Free it, so that the old leaf does not keep
-        // its capacity while it stays in the page cache.
-        old_rightmost_leaf_contents.clear_overflow_cells();
         turso_assert!(
             overflow_cell.index == old_rightmost_leaf_contents.cell_count(),
             "overflow cell must be the last cell in the leaf"
@@ -3833,7 +3830,7 @@ impl BTreeCursor {
                             self.stack.current(),
                             parent_contents.page_type()?,
                             parent_contents.cell_count(),
-                            parent_contents.overflow_cells.len(),
+                            parent_contents.overflow_cell_count(),
                         )
                     };
 
@@ -3857,19 +3854,19 @@ impl BTreeCursor {
                         // The ONLY way we can have an overflow cell in the parent is if we replaced an interior cell from a cell in the child, and that replacement did not fit.
                         // This can only happen on index btrees.
                         if matches!(page_type, PageType::IndexInterior) {
-                            turso_assert!(parent_contents.overflow_cells.len() == 1, "index interior page must have no more than 1 overflow cell, as a result of InteriorNodeReplacement");
+                            turso_assert!(parent_contents.overflow_cell_count() == 1, "index interior page must have no more than 1 overflow cell, as a result of InteriorNodeReplacement");
                         } else {
                             turso_assert!(false, "page type must have no overflow cells", {
                                 "page_type": page_type
                             });
                         }
-                        let overflow_cell = parent_contents.overflow_cells.first().unwrap();
+                        let overflow_cell_index = parent_contents.overflow_cells()[0].index;
                         let parent_page_cell_idx = self.stack.current_cell_index() as usize;
                         // Parent page must be positioned at the divider cell that overflowed due to the replacement.
                         turso_assert!(
-                            overflow_cell.index == parent_page_cell_idx,
+                            overflow_cell_index == parent_page_cell_idx,
                             "overflow cell index must be the result of InteriorNodeReplacement that leaves both child and parent unbalanced, and hence parent page's position must equal overflow_cell.index",
-                            { "parent_page_id": parent_page.get().id(), "parent_page_cell_idx": parent_page_cell_idx, "overflow_cell_index": overflow_cell.index }
+                            { "parent_page_id": parent_page.get().id(), "parent_page_cell_idx": parent_page_cell_idx, "overflow_cell_index": overflow_cell_index }
                         );
                     }
                     self.pager.add_dirty(parent_page)?;
@@ -3914,7 +3911,7 @@ impl BTreeCursor {
                     let sibling_count = sibling_pointer + 1;
 
                     let last_sibling_is_right_pointer = sibling_pointer + first_cell_divider
-                        - parent_contents.overflow_cells.len()
+                        - parent_contents.overflow_cell_count()
                         == parent_contents.cell_count();
                     // Get the right page pointer that we will need to update later
                     let rightmost_pointer_offset = if last_sibling_is_right_pointer {
@@ -3926,7 +3923,7 @@ impl BTreeCursor {
                             0
                         };
                         turso_assert!(
-                            parent_contents.overflow_cells.len() <= max_overflow_cells,
+                            parent_contents.overflow_cell_count() <= max_overflow_cells,
                             "must have at most {max_overflow_cells} overflow cell in the parent"
                         );
                         // OVERFLOW CELL ADJUSTMENT:
@@ -3941,7 +3938,7 @@ impl BTreeCursor {
                         // This means '3' is actually physically located at index '2'.
                         // So IF the parent has an overflow cell, we need to subtract 1 to get the actual rightmost divider cell idx to physically read from.
                         // The formula for the actual cell idx is:
-                        // first_cell_divider + sibling_pointer - parent_contents.overflow_cells.len()
+                        // first_cell_divider + sibling_pointer - parent_contents.overflow_cell_count()
                         // so in the above case:
                         // actual_cell_idx = 1 + 2 - 1 = 2
                         //
@@ -3952,7 +3949,7 @@ impl BTreeCursor {
                         //
                         // Hence: when we enter this branch with overflow_cells.len() == 1, we know that left-shifting has happened and we need to subtract 1.
                         let actual_cell_idx = first_cell_divider + sibling_pointer
-                            - parent_contents.overflow_cells.len();
+                            - parent_contents.overflow_cell_count();
                         parent_contents.cell_get_raw_start_offset(actual_cell_idx)
                     };
 
@@ -3995,7 +3992,7 @@ impl BTreeCursor {
                         }
                         let next_cell_divider = i + first_cell_divider - 1;
                         let divider_is_overflow_cell = parent_contents
-                            .overflow_cells
+                            .overflow_cells()
                             .first()
                             .is_some_and(|overflow_cell| overflow_cell.index == next_cell_divider);
                         if divider_is_overflow_cell {
@@ -4008,18 +4005,16 @@ impl BTreeCursor {
                                 { "page_type": parent_contents.page_type().ok() }
                             );
                             turso_assert!(
-                                parent_contents.overflow_cells.len() == 1,
+                                parent_contents.overflow_cell_count() == 1,
                                 "must have a single overflow cell in the parent, as a result of InteriorNodeReplacement"
                             );
-                            let overflow_cell = parent_contents.overflow_cells.first().unwrap();
-                            pgno =
-                                u32::from_be_bytes(overflow_cell.payload[0..4].try_into().unwrap());
+                            pgno = read_u32(&parent_contents.overflow_cells()[0].payload, 0);
                         } else {
                             // grep for 'OVERFLOW CELL ADJUSTMENT' for explanation.
                             // here we only subtract 1 if the divider cell has been shifted left, i.e. the overflow cell was placed to the left
                             // this cell.
                             let actual_cell_idx = if let Some(overflow_cell) =
-                                parent_contents.overflow_cells.first()
+                                parent_contents.overflow_cells().first()
                             {
                                 if next_cell_divider < overflow_cell.index {
                                     next_cell_divider
@@ -4118,7 +4113,7 @@ impl BTreeCursor {
                         turso_assert!(sibling_page.is_loaded(), "sibling page is not loaded");
                         let sibling_contents = sibling_page.get_contents();
                         total_cells_to_redistribute += sibling_contents.cell_count();
-                        total_cells_to_redistribute += sibling_contents.overflow_cells.len();
+                        total_cells_to_redistribute += sibling_contents.overflow_cell_count();
 
                         // Right pointer is not dropped, we simply update it at the end. This could be a divider cell that points
                         // to the last page in the list of pages to balance or this could be the rightmost pointer that points to a page.
@@ -4129,10 +4124,14 @@ impl BTreeCursor {
                         // Since we know we have a left sibling, take the divider that points to left sibling of this page
                         let cell_idx = balance_info.first_divider_cell + i;
                         let divider_is_overflow_cell = parent_contents
-                            .overflow_cells
+                            .overflow_cells()
                             .first()
                             .is_some_and(|overflow_cell| overflow_cell.index == cell_idx);
-                        let cell_buf = if divider_is_overflow_cell {
+                        // Reuse the divider buffer to avoid allocation per balance operation.
+                        // The buffer is cleared and filled with the new cell data.
+                        let divider_buffer = &mut reusable_divider_buffers[i];
+                        divider_buffer.clear();
+                        if divider_is_overflow_cell {
                             turso_assert!(
                                 matches!(
                                     parent_contents.page_type().ok(),
@@ -4142,16 +4141,16 @@ impl BTreeCursor {
                                 { "page_type": parent_contents.page_type().ok() }
                             );
                             turso_assert!(
-                                parent_contents.overflow_cells.len() == 1,
+                                parent_contents.overflow_cell_count() == 1,
                                 "must have a single overflow cell in the parent, as a result of InteriorNodeReplacement"
                             );
-                            let overflow_cell = parent_contents.overflow_cells.first().unwrap();
-                            &overflow_cell.payload
+                            divider_buffer
+                                .extend_from_slice(&parent_contents.overflow_cells()[0].payload);
                         } else {
                             // grep for 'OVERFLOW CELL ADJUSTMENT' for explanation.
                             // here we can subtract overflow_cells.len() every time, because we are iterating right-to-left,
                             // so if we are to the left of the overflow cell, it has already been cleared from the parent and overflow_cells.len() is 0.
-                            let actual_cell_idx = cell_idx - parent_contents.overflow_cells.len();
+                            let actual_cell_idx = cell_idx - parent_contents.overflow_cell_count();
                             // Use pre-computed page parameters for faster lookup.
                             // Note: cell_count must be fresh as it changes during the loop.
                             let (cell_start, cell_len, _) = parent_contents
@@ -4164,8 +4163,9 @@ impl BTreeCursor {
                                     parent_page_type,
                                 )?;
                             let buf = parent_contents.as_ptr();
-                            &buf[cell_start..cell_start + cell_len]
-                        };
+                            divider_buffer
+                                .extend_from_slice(&buf[cell_start..cell_start + cell_len]);
+                        }
 
                         // Count the divider cell itself (which will be dropped from the parent)
                         total_cells_to_redistribute += 1;
@@ -4174,13 +4174,9 @@ impl BTreeCursor {
                             "balance_non_root(drop_divider_cell, first_divider_cell={}, divider_cell={}, left_pointer={})",
                             balance_info.first_divider_cell,
                             i,
-                            read_u32(cell_buf, 0)
+                            read_u32(divider_buffer, 0)
                         );
 
-                        // Reuse the divider buffer to avoid allocation per balance operation.
-                        // The buffer is cleared and filled with the new cell data.
-                        reusable_divider_buffers[i].clear();
-                        reusable_divider_buffers[i].extend_from_slice(cell_buf);
                         if divider_is_overflow_cell {
                             tracing::debug!(
                                 "clearing overflow cells from parent cell_idx={}",
@@ -4191,7 +4187,7 @@ impl BTreeCursor {
                             // grep for 'OVERFLOW CELL ADJUSTMENT' for explanation.
                             // here we can subtract overflow_cells.len() every time, because we are iterating right-to-left,
                             // so if we are to the left of the overflow cell, it has already been cleared from the parent and overflow_cells.len() is 0.
-                            let actual_cell_idx = cell_idx - parent_contents.overflow_cells.len();
+                            let actual_cell_idx = cell_idx - parent_contents.overflow_cell_count();
                             tracing::trace!(
                                 "dropping divider cell from parent cell_idx={} count={}",
                                 actual_cell_idx,
@@ -4257,24 +4253,23 @@ impl BTreeCursor {
                                     page_type,
                                 )?;
                             let buf = old_page_contents.as_ptr();
-                            let cell_buf = &mut buf[cell_start..cell_start + cell_len];
-                            // TODO(pere): make this reference and not copy
+                            let cell_buf = &buf[cell_start..cell_start + cell_len];
                             cell_array.cell_payloads.push(to_static_buf(cell_buf));
                         }
                         // Insert overflow cells into correct place
                         let offset = total_cells_inserted;
-                        for overflow_cell in old_page_contents.overflow_cells.iter_mut() {
+                        for overflow_cell in old_page_contents.overflow_cells().iter() {
                             cell_array.cell_payloads.insert(
                                 offset + overflow_cell.index,
-                                to_static_buf(&mut Pin::as_mut(&mut overflow_cell.payload)),
+                                to_static_buf(&overflow_cell.payload),
                             );
                         }
 
                         old_cell_count_per_page_cumulative[i] =
                             cell_array.cell_payloads.len() as u16;
 
-                        let mut cells_inserted =
-                            old_page_contents.cell_count() + old_page_contents.overflow_cells.len();
+                        let mut cells_inserted = old_page_contents.cell_count()
+                            + old_page_contents.overflow_cell_count();
 
                         let is_last_sibling = i == balance_info.sibling_count - 1;
                         if !is_last_sibling && !is_table_leaf {
@@ -4288,15 +4283,16 @@ impl BTreeCursor {
                                     LEFT_CHILD_PTR_SIZE_BYTES,
                                 );
                             }
-                            let mut divider_cell = reusable_divider_buffers[i].as_mut_slice();
+                            let divider_cell = reusable_divider_buffers[i].as_mut_slice();
                             // TODO(pere): in case of old pages are leaf pages, so index leaf page, we need to strip page pointers
                             // from divider cells in index interior pages (parent) because those should not be included.
                             cells_inserted += 1;
-                            if !is_leaf {
+                            let divider_cell = if !is_leaf {
                                 // This divider cell needs to be updated with new left pointer,
                                 let right_pointer = old_page_contents.rightmost_pointer()?.unwrap();
                                 divider_cell[..LEFT_CHILD_PTR_SIZE_BYTES]
                                     .copy_from_slice(&right_pointer.to_be_bytes());
+                                &divider_cell[..]
                             } else {
                                 // index leaf
                                 turso_assert!(
@@ -4304,8 +4300,8 @@ impl BTreeCursor {
                                     "divider cell is too short"
                                 );
                                 // let's strip the page pointer
-                                divider_cell = &mut divider_cell[LEFT_CHILD_PTR_SIZE_BYTES..];
-                            }
+                                &divider_cell[LEFT_CHILD_PTR_SIZE_BYTES..]
+                            };
                             cell_array.cell_payloads.push(to_static_buf(divider_cell));
                         }
                         total_cells_inserted += cells_inserted;
@@ -4379,7 +4375,7 @@ impl BTreeCursor {
                         let free_space = compute_free_space(page_contents, usable_space)?;
 
                         new_page_sizes[i] = usable_space_without_header as i64 - free_space as i64;
-                        for overflow in &page_contents.overflow_cells {
+                        for overflow in page_contents.overflow_cells().iter() {
                             // 2 to account of pointer
                             new_page_sizes[i] += 2 + overflow.payload.len() as i64;
                         }
@@ -4767,7 +4763,7 @@ impl BTreeCursor {
                             .write_rightmost_ptr(right_pointer);
                     }
                     turso_assert!(
-                        parent_contents.overflow_cells.is_empty(),
+                        !parent_contents.has_overflow_cells(),
                         "parent page overflow cells should be empty before divider cell reinsertion"
                     );
                     // TODO: pointer map update (vacuum support)
@@ -4784,7 +4780,7 @@ impl BTreeCursor {
                         // e.g. if we have 3 pages and the leftmost child page has 3 cells,
                         // then the divider cell idx is 3 in the flat cell array.
                         let divider_cell_idx = cell_array.cell_count_up_to_page(sibling_page_idx);
-                        let mut divider_cell = &mut cell_array.cell_payloads[divider_cell_idx];
+                        let mut divider_cell = cell_array.cell_payloads[divider_cell_idx];
                         // Reuse the buffer for constructing new divider cell to avoid allocation per iteration
                         balance_info.reusable_divider_cell.clear();
                         if !is_leaf_page {
@@ -4814,7 +4810,7 @@ impl BTreeCursor {
                             // FIXME: not needed conversion
                             // FIXME: need to update cell size in order to free correctly?
                             // insert into cell with correct range should be enough
-                            divider_cell = &mut cell_array.cell_payloads[divider_cell_idx - 1];
+                            divider_cell = cell_array.cell_payloads[divider_cell_idx - 1];
                             let (_, n_bytes_payload) = read_varint(divider_cell)?;
                             let (rowid, _) = read_varint(&divider_cell[n_bytes_payload..])?;
                             balance_info
@@ -4882,7 +4878,7 @@ impl BTreeCursor {
                         let divider_cell_insert_idx_in_parent =
                             first_divider_cell_cached + sibling_page_idx;
                         #[cfg(debug_assertions)]
-                        let overflow_cell_count_before = parent_contents.overflow_cells.len();
+                        let overflow_cell_count_before = parent_contents.overflow_cell_count();
                         insert_into_cell(
                             parent_contents,
                             &balance_info.reusable_divider_cell,
@@ -4891,7 +4887,7 @@ impl BTreeCursor {
                         )?;
                         #[cfg(debug_assertions)]
                         {
-                            let overflow_cell_count_after = parent_contents.overflow_cells.len();
+                            let overflow_cell_count_after = parent_contents.overflow_cell_count();
                             let divider_cell_is_overflow_cell =
                                 overflow_cell_count_after > overflow_cell_count_before;
 
@@ -4907,7 +4903,7 @@ impl BTreeCursor {
                     }
                     tracing::debug!(
                         "balance_non_root(parent_overflow={})",
-                        parent_contents.overflow_cells.len()
+                        parent_contents.overflow_cell_count()
                     );
 
                     #[cfg(debug_assertions)]
@@ -5143,14 +5139,14 @@ impl BTreeCursor {
     #[cfg(debug_assertions)]
     fn validate_balance_non_root_divider_cell_insertion(
         balance_info: &BalanceInfo,
-        parent_contents: &mut PageContent,
+        parent_contents: &PageContent,
         divider_cell_insert_idx_in_parent: usize,
         divider_cell_is_overflow_cell: bool,
         child_page: &PageRef,
         usable_space: usize,
     ) {
         let left_pointer = if divider_cell_is_overflow_cell {
-            parent_contents.overflow_cells
+            parent_contents.overflow_cells()
                 .iter()
                 .find(|cell| cell.index == divider_cell_insert_idx_in_parent)
                 .map(|cell| read_u32(&cell.payload, 0))
@@ -5159,7 +5155,7 @@ impl BTreeCursor {
                         "overflow cell with divider cell was not found (divider_cell_idx={}, balance_info.first_divider_cell={}, overflow_cells.len={})",
                         divider_cell_insert_idx_in_parent,
                         balance_info.first_divider_cell,
-                        parent_contents.overflow_cells.len(),
+                        parent_contents.overflow_cell_count(),
                     )
                 })
         } else if divider_cell_insert_idx_in_parent < parent_contents.cell_count() {
@@ -5175,7 +5171,7 @@ impl BTreeCursor {
                 "divider cell is not in the parent page (divider_cell_idx={}, balance_info.first_divider_cell={}, overflow_cells.len={})",
                 divider_cell_insert_idx_in_parent,
                 balance_info.first_divider_cell,
-                parent_contents.overflow_cells.len(),
+                parent_contents.overflow_cell_count(),
             )
         };
 
@@ -5193,7 +5189,7 @@ impl BTreeCursor {
     fn post_balance_non_root_validation(
         parent_page: &PageRef,
         balance_info: &BalanceInfo,
-        parent_contents: &mut PageContent,
+        parent_contents: &PageContent,
         pages_to_balance_new: &[Option<PinGuard>; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
         page_type: PageType,
         is_table_leaf: bool,
@@ -5245,7 +5241,7 @@ impl BTreeCursor {
                     .cell_get_raw_region(cell_idx, usable_space)
                     .unwrap();
                 let buf = contents.as_ptr();
-                let cell_buf = to_static_buf(&mut buf[cell_start..cell_start + cell_len]);
+                let cell_buf = to_static_buf(&buf[cell_start..cell_start + cell_len]);
                 let cell_buf_in_array = &cells_debug[current_index_cell];
                 if cell_buf != cell_buf_in_array {
                     tracing::error!("balance_non_root(cell_not_found_debug, page_id={}, cell_in_cell_array_idx={})",
@@ -5400,9 +5396,9 @@ impl BTreeCursor {
                         .unwrap();
 
                     let buf = contents.as_ptr();
-                    let cell_buf = to_static_buf(&mut buf[cell_start..cell_start + cell_len]);
+                    let cell_buf = to_static_buf(&buf[cell_start..cell_start + cell_len]);
                     let parent_cell_buf = to_static_buf(
-                        &mut parent_buf[parent_cell_start..parent_cell_start + parent_cell_len],
+                        &parent_buf[parent_cell_start..parent_cell_start + parent_cell_len],
                     );
 
                     if cell_buf != cell_buf_in_array || cell_buf != parent_cell_buf {
@@ -5429,7 +5425,7 @@ impl BTreeCursor {
             } else {
                 // divider cell might be an overflow cell
                 let mut was_overflow = false;
-                for overflow_cell in &parent_contents.overflow_cells {
+                for overflow_cell in parent_contents.overflow_cells().iter() {
                     if overflow_cell.index == cell_divider_idx {
                         let left_pointer = read_u32(&overflow_cell.payload, 0);
                         if left_pointer != page.get().id() as u32 {
@@ -5437,7 +5433,7 @@ impl BTreeCursor {
                         page.get().id(),
                         left_pointer,
                         page_idx,
-                        parent_contents.overflow_cells.len()
+                        parent_contents.overflow_cell_count()
                     );
                             valid = false;
                         }
@@ -5463,7 +5459,7 @@ impl BTreeCursor {
                         page.get().id(),
                         cell_left_pointer,
                         page_idx,
-                        parent_contents.overflow_cells.len()
+                        parent_contents.overflow_cell_count()
                     );
                     valid = false;
                 }
@@ -5475,8 +5471,8 @@ impl BTreeCursor {
                         // This means we are in the last page and we don't need to check anything
                         continue;
                     }
-                    let cell_buf: &'static mut [u8] =
-                        to_static_buf(&mut cells_debug[current_index_cell - 1]);
+                    let cell_buf: &'static [u8] =
+                        to_static_buf(&cells_debug[current_index_cell - 1]);
                     let cell = crate::storage::sqlite3_ondisk::read_btree_cell(
                         cell_buf,
                         contents,
@@ -5509,7 +5505,7 @@ impl BTreeCursor {
                 } else {
                     // In any other case, we need to check that this cell was moved to parent as divider cell
                     let mut was_overflow = false;
-                    for overflow_cell in &parent_contents.overflow_cells {
+                    for overflow_cell in parent_contents.overflow_cells().iter() {
                         if overflow_cell.index == cell_divider_idx {
                             let left_pointer = read_u32(&overflow_cell.payload, 0);
                             if left_pointer != page.get().id() as u32 {
@@ -5517,7 +5513,7 @@ impl BTreeCursor {
                                     page.get().id(),
                                     left_pointer,
                                     page_idx,
-                                    parent_contents.overflow_cells.len()
+                                    parent_contents.overflow_cell_count()
                                 );
                                 valid = false;
                             }
@@ -5545,7 +5541,7 @@ impl BTreeCursor {
                                     page.get().id(),
                                     left_pointer,
                                     page_idx,
-                                    parent_contents.overflow_cells.len()
+                                    parent_contents.overflow_cell_count()
                                 );
                         valid = false;
                     }
@@ -5661,11 +5657,7 @@ impl BTreeCursor {
         child_buf[0..root_contents.header_size()]
             .copy_from_slice(&root_buf[offset..offset + root_contents.header_size()]);
         // Copy overflow cells
-        std::mem::swap(
-            &mut child_contents.overflow_cells,
-            &mut root_contents.overflow_cells,
-        );
-        root_contents.clear_overflow_cells();
+        child_contents.set_overflow_cells(root_contents.take_overflow_cells());
 
         // 2. Modify root
         let new_root_page_type = match root_contents.page_type()? {
@@ -7632,7 +7624,7 @@ impl CursorTrait for BTreeCursor {
                             .get_page_at_level(*btree_depth)
                             .expect("ancestor page should be on the stack");
                         let interior_contents = interior_page.get_contents();
-                        let overflows = !interior_contents.overflow_cells.is_empty();
+                        let overflows = interior_contents.has_overflow_cells();
                         if overflows {
                             true
                         } else {
@@ -9541,7 +9533,7 @@ impl PageStack {
         }
     }
 
-    fn get_page_contents_at_level(&self, level: usize) -> Option<&mut PageContent> {
+    fn get_page_contents_at_level(&self, level: usize) -> Option<&PageContent> {
         self.get_page_at_level(level)
             .map(|page| page.get_contents())
     }
@@ -9612,7 +9604,7 @@ impl Drop for PageStack {
 struct CellArray {
     /// The actual cell data.
     /// For all other page types except table leaves, this will also contain the associated divider cell from the parent page.
-    cell_payloads: crate::alloc::Vec<&'static mut [u8]>,
+    cell_payloads: crate::alloc::Vec<&'static [u8]>,
 
     /// Prefix sum of cells in each page.
     /// For example, if three pages have 1, 2, and 3 cells, respectively,
@@ -9758,9 +9750,9 @@ pub(super) fn btree_init_page(
     // setup btree page
     let contents = page.get_contents();
     turso_assert!(
-        contents.overflow_cells.is_empty(),
+        !contents.has_overflow_cells(),
         "btree_init_page: page still has overflow cells from an earlier insert or balance",
-        { "page_id": page.get().id(), "overflow_count": contents.overflow_cells.len() }
+        { "page_id": page.get().id(), "overflow_count": contents.overflow_cell_count() }
     );
     tracing::debug!(
         "btree_init_page(id={}, offset={}, usable_space={})",
@@ -9801,8 +9793,8 @@ pub(super) fn btree_init_page(
     }
 }
 
-fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
-    unsafe { std::mem::transmute::<&mut [u8], &'static mut [u8]>(buf) }
+fn to_static_buf(buf: &[u8]) -> &'static [u8] {
+    unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) }
 }
 
 #[spec(
@@ -9819,7 +9811,7 @@ fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
     ],
 )]
 fn edit_page(
-    page: &mut PageContent,
+    page: &PageContent,
     start_old_cells: usize,
     start_new_cells: usize,
     number_new_cells: usize,
@@ -9833,7 +9825,7 @@ fn edit_page(
         number_new_cells,
         cell_array.cell_payloads.len()
     );
-    let end_old_cells = start_old_cells + page.cell_count() + page.overflow_cells.len();
+    let end_old_cells = start_old_cells + page.cell_count() + page.overflow_cell_count();
     let end_new_cells = start_new_cells + number_new_cells;
     let mut count_cells = page.cell_count();
     if start_old_cells < start_new_cells {
@@ -9864,12 +9856,12 @@ fn edit_page(
         debug_validate_cells!(page, usable_space);
     }
     // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
-    let mut defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
+    let defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
     // TODO: add to start
     if start_new_cells < start_old_cells {
         let count = number_new_cells.min(start_old_cells - start_new_cells);
         page_insert_array(
-            &mut defragmented_page,
+            &defragmented_page,
             start_new_cells,
             count,
             cell_array,
@@ -9880,15 +9872,15 @@ fn edit_page(
     }
     // TODO: overflow cells
     debug_validate_cells!(defragmented_page.0, usable_space);
-    for i in 0..defragmented_page.0.overflow_cells.len() {
-        let overflow_cell = &defragmented_page.0.overflow_cells[i];
+    for i in 0..defragmented_page.0.overflow_cell_count() {
+        let overflow_cell_index = defragmented_page.0.overflow_cells()[i].index;
         // cell index in context of new list of cells that should be in the page
-        if start_old_cells + overflow_cell.index >= start_new_cells {
-            let cell_idx = start_old_cells + overflow_cell.index - start_new_cells;
+        if start_old_cells + overflow_cell_index >= start_new_cells {
+            let cell_idx = start_old_cells + overflow_cell_index - start_new_cells;
             if cell_idx < number_new_cells {
                 count_cells += 1;
                 page_insert_array(
-                    &mut defragmented_page,
+                    &defragmented_page,
                     start_new_cells + cell_idx,
                     1,
                     cell_array,
@@ -9901,7 +9893,7 @@ fn edit_page(
     debug_validate_cells!(defragmented_page.0, usable_space);
     // TODO: append cells to end
     page_insert_array(
-        &mut defragmented_page,
+        &defragmented_page,
         start_new_cells + count_cells,
         number_new_cells - count_cells,
         cell_array,
@@ -9925,7 +9917,7 @@ fn edit_page(
 /// This function modifies the cell pointer array within the page by copying memory regions.
 /// It shifts the pointers starting from `number_to_shift` to the beginning of the array,
 /// effectively removing the first `number_to_shift` pointers.
-fn shift_cells_left(page: &mut PageContent, count_cells: usize, number_to_shift: usize) {
+fn shift_cells_left(page: &PageContent, count_cells: usize, number_to_shift: usize) {
     let buf = page.as_ptr();
     let (start, _) = page.cell_pointer_array_offset_and_size();
     buf.copy_within(
@@ -9938,7 +9930,7 @@ fn shift_cells_left(page: &mut PageContent, count_cells: usize, number_to_shift:
 // from the start of the page. They are the same only when page.offset() is 0.
 #[spec(requires: page.offset() == 0)]
 fn page_free_array(
-    page: &mut PageContent,
+    page: &PageContent,
     first: usize,
     count: usize,
     cell_array: &CellArray,
@@ -10024,20 +10016,13 @@ fn page_free_array(
 /// which ensures the page has been defragmented before any insert operations.
 /// Functions like [`page_insert_array`] require this type to enforce at compile-time
 /// that defragmentation has occurred.
-struct DefragmentedPage<'a>(&'a mut PageContent);
+struct DefragmentedPage<'a>(&'a PageContent);
 
 impl std::ops::Deref for DefragmentedPage<'_> {
     type Target = PageContent;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl std::ops::DerefMut for DefragmentedPage<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
         self.0
     }
 }
@@ -10064,7 +10049,7 @@ impl std::ops::DerefMut for DefragmentedPage<'_> {
     ],
 )]
 fn page_insert_array(
-    page: &mut DefragmentedPage,
+    page: &DefragmentedPage,
     first: usize,
     count: usize,
     cell_array: &CellArray,
@@ -10195,7 +10180,7 @@ fn page_insert_array(
 /// This function may merge the freed cell range into either the next freeblock,
 /// previous freeblock, or both.
 fn free_cell_range(
-    page: &mut PageContent,
+    page: &PageContent,
     mut offset: usize,
     len: usize,
     usable_space: usize,
@@ -10513,7 +10498,7 @@ fn defragment_page_full(page: &PageContent, usable_space: usize) -> Result<()> {
 /// use [`defragment_page`] directly.
 #[inline]
 fn defragment_page_for_insert(
-    page: &mut PageContent,
+    page: &PageContent,
     usable_space: usize,
     max_frag_bytes: isize,
 ) -> Result<DefragmentedPage<'_>> {
@@ -10762,17 +10747,17 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
     captures: [
         compute_free_space(page, usable_space).ok() as free0,
         page.cell_count() as count0,
-        page.overflow_cells.len() as overflow0,
+        page.overflow_cell_count() as overflow0,
         page_layout_consistent(page, usable_space, None) as ok0,
     ],
     ensures: [
         // Some tests insert bytes that do not parse as a cell. The layout check needs cells that
         // parse to their own length.
         |out| !ok0 || out.is_err()
-            || (page.overflow_cells.len() == overflow0
+            || (page.overflow_cell_count() == overflow0
                 && !page_cells_match(page, cell_idx, &[payload.to_vec()], usable_space))
             || page_layout_consistent(page, usable_space, None),
-        |out| !ok0 || out.is_err() || page.overflow_cells.len() != overflow0 || (
+        |out| !ok0 || out.is_err() || page.overflow_cell_count() != overflow0 || (
             page.cell_count() == count0 + 1
                 && page.as_ptr().get(page.cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
                 && compute_free_space(page, usable_space).ok()
@@ -10781,18 +10766,18 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
     ],
 )]
 fn _insert_into_cell(
-    page: &mut PageContent,
+    page: &PageContent,
     payload: &[u8],
     cell_idx: usize,
     usable_space: usize,
     allow_regular_insert_despite_overflow: bool, // used during balancing to allow regular insert despite overflow cells
 ) -> Result<()> {
     turso_assert_less_than_or_equal!(
-        cell_idx, page.cell_count() + page.overflow_cells.len(),
+        cell_idx, page.cell_count() + page.overflow_cell_count(),
         "attempting to add cell to incorrect place",
-        { "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cells.len(), "page_type": format!("{:?}", page.page_type()) }
+        { "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cell_count(), "page_type": format!("{:?}", page.page_type()) }
     );
-    let already_has_overflow = !page.overflow_cells.is_empty();
+    let already_has_overflow = page.has_overflow_cells();
     let free = compute_free_space(page, usable_space)?;
     let enough_space = if already_has_overflow && !allow_regular_insert_despite_overflow {
         false
@@ -10806,8 +10791,8 @@ fn _insert_into_cell(
     if !enough_space {
         #[cfg(debug_assertions)]
         {
-            if let Some(overflow_cell) = page.overflow_cells.last() {
-                turso_assert!(overflow_cell.index + 1 == cell_idx, "multiple overflow cells can only occur when a parent overflows during balancing as divider cells are inserted into it. those cells should always be in-order and sequential", { "page_id": page.id(), "last_overflow_index": overflow_cell.index, "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cells.len() });
+            if let Some(overflow_cell) = page.overflow_cells().last() {
+                turso_assert!(overflow_cell.index + 1 == cell_idx, "multiple overflow cells can only occur when a parent overflows during balancing as divider cells are inserted into it. those cells should always be in-order and sequential", { "page_id": page.id(), "last_overflow_index": overflow_cell.index, "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cell_count() });
             }
         }
         let mut payload = crate::with_btree_allocation_site!(OverflowCell, payload.try_to_vec())?;
@@ -10820,10 +10805,7 @@ fn _insert_into_cell(
             index: cell_idx,
             payload: Pin::new(payload),
         };
-        crate::with_btree_allocation_site!(
-            OverflowCell,
-            page.overflow_cells.try_push(overflow_cell)
-        )?;
+        crate::with_btree_allocation_site!(OverflowCell, page.push_overflow_cell(overflow_cell))?;
         return Ok(());
     }
     turso_assert_less_than_or_equal!(
@@ -10869,7 +10851,7 @@ fn _insert_into_cell(
 }
 
 fn insert_into_cell(
-    page: &mut PageContent,
+    page: &PageContent,
     payload: &[u8],
     cell_idx: usize,
     usable_space: usize,
@@ -11320,7 +11302,7 @@ fn delete_may_need_balancing(
     cell_idx: usize,
     usable_space: usize,
 ) -> Result<bool> {
-    if !page.is_leaf() || page.cell_count() == 1 || !page.overflow_cells.is_empty() {
+    if !page.is_leaf() || page.cell_count() == 1 || page.has_overflow_cells() {
         return Ok(true);
     }
     let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
@@ -11345,7 +11327,7 @@ fn delete_may_need_balancing(
             == free0.zip(region0).map(|(f, (_, len))| f + len + CELL_PTR_SIZE_BYTES),
     ],
 )]
-fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
+fn drop_cell(page: &PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
     let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
@@ -11357,7 +11339,7 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
     }
     page.write_cell_count(page.cell_count() as u16 - 1);
 
-    for overflow_cell in page.overflow_cells.iter() {
+    for overflow_cell in page.overflow_cells().iter() {
         turso_debug_assert!(
             overflow_cell.index <= cell_idx,
             "drop_cell: pending overflow cell positioned after dropped cell",
@@ -11497,7 +11479,7 @@ fn cmp_index_payloads(a: &[u8], b: &[u8], key_info: &[crate::types::KeyInfo]) ->
 /// This is useful when we remove a cell and we want to move left the cells from the right to fill
 /// the empty space that's not needed
 #[inline]
-fn shift_pointers_left(page: &mut PageContent, cell_idx: usize) {
+fn shift_pointers_left(page: &PageContent, cell_idx: usize) {
     turso_assert_greater_than!(page.cell_count(), 0);
     let buf = page.as_ptr();
     let (start, _) = page.cell_pointer_array_offset_and_size();
@@ -11533,7 +11515,7 @@ mod tests {
         BufferPool, CheckpointMode, Completion, IOContext, SyncMode, Wal, WalAutoActions, WalFile,
         WalFileShared,
     };
-    use std::{mem::transmute, ops::Deref, sync::Arc};
+    use std::{ops::Deref, sync::Arc};
 
     use crate::{
         storage::{
@@ -11699,7 +11681,7 @@ mod tests {
         ) {
             fn assert_alloc_payload(_: &Pin<crate::alloc::Vec<u8>>) {}
 
-            assert_alloc_vec(&page.overflow_cells);
+            assert_alloc_vec(&page.overflow_cells());
             assert_alloc_payload(&cell.payload);
         }
 
@@ -11725,7 +11707,7 @@ mod tests {
         let _ = assert_overflow_cell_buffers;
     }
 
-    fn ensure_cell(page: &mut PageContent, cell_idx: usize, payload: &[u8]) {
+    fn ensure_cell(page: &PageContent, cell_idx: usize, payload: &[u8]) {
         let cell = page.cell_get_raw_region(cell_idx, 4096).unwrap();
         tracing::trace!("cell idx={} start={} len={}", cell_idx, cell.0, cell.1);
         let buf = &page.as_ptr()[cell.0..cell.0 + cell.1];
@@ -11824,7 +11806,7 @@ mod tests {
         let payload = [1u8; 3000];
         insert_into_cell(page_contents, &payload, 0, 4096).unwrap();
         insert_into_cell(page_contents, &payload, 1, 4096).unwrap();
-        assert_eq!(page_contents.overflow_cells.len(), 1);
+        assert_eq!(page_contents.overflow_cell_count(), 1);
 
         btree_init_page(&page, PageType::TableLeaf, 0, 4096);
     }
@@ -14247,7 +14229,7 @@ mod tests {
                         continue;
                     }
                     insert_into_cell(page_contents, &payload, cell_idx, 4096).unwrap();
-                    assert!(page_contents.overflow_cells.is_empty());
+                    assert!(!page_contents.has_overflow_cells());
                     total_size += payload.len() + 2;
                     cells.insert(cell_idx, Cell { pos: i, payload });
                 }
@@ -14329,7 +14311,7 @@ mod tests {
                             continue;
                         }
                         insert_into_cell(page_contents, &payload, cell_idx, 4096).unwrap();
-                        assert!(page_contents.overflow_cells.is_empty());
+                        assert!(!page_contents.has_overflow_cells());
                         total_size += payload.len() + 2;
                     }
                     1 => {
@@ -14398,7 +14380,7 @@ mod tests {
         insert_into_cell(contents, &three_byte_cell, 680, usable_space).unwrap();
 
         assert_eq!(
-            contents.overflow_cells.len(),
+            contents.overflow_cell_count(),
             1,
             "a 3-byte cell needs MINIMUM_CELL_SIZE + 2 = 6 bytes, so it must overflow when only 5 are free"
         );
@@ -14435,11 +14417,11 @@ mod tests {
             insert_into_cell(contents, &three_byte_cell, 681, usable_space).unwrap();
 
             assert_eq!(
-                contents.overflow_cells.len(),
+                contents.overflow_cell_count(),
                 1,
                 "{page_type:?}: the cell overflows"
             );
-            let overflowed = &contents.overflow_cells[0].payload;
+            let overflowed = &contents.overflow_cells()[0].payload;
             assert_eq!(
                 overflowed.len(),
                 MINIMUM_CELL_SIZE,
@@ -15678,7 +15660,7 @@ mod tests {
                     .unwrap();
                 cell_array
                     .cell_payloads
-                    .push(to_static_buf(&mut buf[start..start + len]));
+                    .push(to_static_buf(&buf[start..start + len]));
                 cells_cloned.push(buf[start..start + len].to_vec());
             }
 
