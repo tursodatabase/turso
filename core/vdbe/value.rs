@@ -1953,6 +1953,7 @@ fn check_concat_length(lhs: &str, rhs: &str) -> Result<()> {
 /// The text of `value` as `cast_text_ref` gives it, but the text of an
 /// integer goes into `integer`, on the stack of the caller, and not into a
 /// new `String`.
+#[inline(always)]
 fn text_of_operand<'a>(
     value: &'a Value,
     integer: &'a mut Option<IntegerText>,
