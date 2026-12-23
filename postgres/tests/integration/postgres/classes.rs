@@ -1929,6 +1929,32 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
     }
 }
 
+/// The statement was prepared, and its connection last ran a statement, before the label.
+#[turso_macros::test(mvcc)]
+fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) {
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    first
+        .execute("CREATE TABLE t (m mood PRIMARY KEY)")
+        .unwrap();
+    let mut insert = second.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    first
+        .execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'")
+        .unwrap();
+
+    insert
+        .bind_at(1.try_into().unwrap(), Value::build_text("meh"))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(
+        super::cross_schema_foreign_keys::rows(&second, "SELECT m::text FROM t WHERE m < 'ok'"),
+        "meh"
+    );
+}
+
 fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     oids_of(
         conn,
