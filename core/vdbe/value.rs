@@ -17,67 +17,67 @@ use super::execute::extract_int_value;
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
 mod cmath {
-    pub fn exp(x: f64) -> f64 {
+    pub(super) fn exp(x: f64) -> f64 {
         x.exp()
     }
-    pub fn log(x: f64) -> f64 {
+    pub(super) fn log(x: f64) -> f64 {
         x.ln()
     }
     // Use log10/log2 directly rather than log(x, base): the latter computes
     // ln(x)/ln(base), which can be 1 ulp off from the dedicated functions
     // SQLite calls, and e.g. mod() amplifies that into visible divergence.
-    pub fn log10(x: f64) -> f64 {
+    pub(super) fn log10(x: f64) -> f64 {
         x.log10()
     }
-    pub fn log2(x: f64) -> f64 {
+    pub(super) fn log2(x: f64) -> f64 {
         x.log2()
     }
-    pub fn pow(x: f64, y: f64) -> f64 {
+    pub(super) fn pow(x: f64, y: f64) -> f64 {
         x.powf(y)
     }
-    pub fn sin(x: f64) -> f64 {
+    pub(super) fn sin(x: f64) -> f64 {
         x.sin()
     }
-    pub fn sinh(x: f64) -> f64 {
+    pub(super) fn sinh(x: f64) -> f64 {
         x.sinh()
     }
-    pub fn asin(x: f64) -> f64 {
+    pub(super) fn asin(x: f64) -> f64 {
         x.asin()
     }
-    pub fn asinh(x: f64) -> f64 {
+    pub(super) fn asinh(x: f64) -> f64 {
         x.asinh()
     }
-    pub fn cos(x: f64) -> f64 {
+    pub(super) fn cos(x: f64) -> f64 {
         x.cos()
     }
-    pub fn cosh(x: f64) -> f64 {
+    pub(super) fn cosh(x: f64) -> f64 {
         x.cosh()
     }
-    pub fn acos(x: f64) -> f64 {
+    pub(super) fn acos(x: f64) -> f64 {
         x.acos()
     }
-    pub fn acosh(x: f64) -> f64 {
+    pub(super) fn acosh(x: f64) -> f64 {
         x.acosh()
     }
-    pub fn tan(x: f64) -> f64 {
+    pub(super) fn tan(x: f64) -> f64 {
         x.tan()
     }
-    pub fn tanh(x: f64) -> f64 {
+    pub(super) fn tanh(x: f64) -> f64 {
         x.tanh()
     }
-    pub fn atan(x: f64) -> f64 {
+    pub(super) fn atan(x: f64) -> f64 {
         x.atan()
     }
-    pub fn atanh(x: f64) -> f64 {
+    pub(super) fn atanh(x: f64) -> f64 {
         x.atanh()
     }
-    pub fn atan2(x: f64, y: f64) -> f64 {
+    pub(super) fn atan2(x: f64, y: f64) -> f64 {
         x.atan2(y)
     }
-    pub fn degrees(x: f64) -> f64 {
+    pub(super) fn degrees(x: f64) -> f64 {
         x.to_degrees()
     }
-    pub fn radians(x: f64) -> f64 {
+    pub(super) fn radians(x: f64) -> f64 {
         x.to_radians()
     }
 }
@@ -86,37 +86,37 @@ mod cmath {
 #[cfg(test)]
 mod cmath {
     extern "C" {
-        pub fn exp(x: f64) -> f64;
-        pub fn log(x: f64) -> f64;
-        pub fn log10(x: f64) -> f64;
-        pub fn log2(x: f64) -> f64;
-        pub fn pow(x: f64, y: f64) -> f64;
+        pub(super) fn exp(x: f64) -> f64;
+        pub(super) fn log(x: f64) -> f64;
+        pub(super) fn log10(x: f64) -> f64;
+        pub(super) fn log2(x: f64) -> f64;
+        pub(super) fn pow(x: f64, y: f64) -> f64;
 
-        pub fn sin(x: f64) -> f64;
-        pub fn sinh(x: f64) -> f64;
-        pub fn asin(x: f64) -> f64;
-        pub fn asinh(x: f64) -> f64;
+        pub(super) fn sin(x: f64) -> f64;
+        pub(super) fn sinh(x: f64) -> f64;
+        pub(super) fn asin(x: f64) -> f64;
+        pub(super) fn asinh(x: f64) -> f64;
 
-        pub fn cos(x: f64) -> f64;
-        pub fn cosh(x: f64) -> f64;
-        pub fn acos(x: f64) -> f64;
-        pub fn acosh(x: f64) -> f64;
+        pub(super) fn cos(x: f64) -> f64;
+        pub(super) fn cosh(x: f64) -> f64;
+        pub(super) fn acos(x: f64) -> f64;
+        pub(super) fn acosh(x: f64) -> f64;
 
-        pub fn tan(x: f64) -> f64;
-        pub fn tanh(x: f64) -> f64;
-        pub fn atan(x: f64) -> f64;
-        pub fn atanh(x: f64) -> f64;
-        pub fn atan2(x: f64, y: f64) -> f64;
+        pub(super) fn tan(x: f64) -> f64;
+        pub(super) fn tanh(x: f64) -> f64;
+        pub(super) fn atan(x: f64) -> f64;
+        pub(super) fn atanh(x: f64) -> f64;
+        pub(super) fn atan2(x: f64, y: f64) -> f64;
     }
 
     // SQLite's M_PI constant (same value as SQLite's func.c)
     #[allow(clippy::excessive_precision)]
     const M_PI: f64 = 3.141592653589793238462643383279502884;
 
-    pub fn degrees(x: f64) -> f64 {
+    pub(super) fn degrees(x: f64) -> f64 {
         x * 180.0 / M_PI
     }
-    pub fn radians(x: f64) -> f64 {
+    pub(super) fn radians(x: f64) -> f64 {
         x * M_PI / 180.0
     }
 }
@@ -138,7 +138,7 @@ impl ComparisonOp {
         rhs: V2,
         collation: &CollationSeq,
     ) -> crate::Result<bool> {
-        let order = collation.compare_operands(lhs.as_value_ref(), rhs.as_value_ref())?;
+        let order = collation.try_compare(lhs.as_value_ref(), rhs.as_value_ref())?;
         Ok(match self {
             ComparisonOp::Eq => order.is_eq(),
             ComparisonOp::Ne => order.is_ne(),
@@ -386,9 +386,9 @@ impl Value {
     }
 
     /// SQLite default max blob/string size (1GB)
-    pub const MAX_BLOB_LENGTH: i64 = 1_000_000_000;
+    pub(crate) const MAX_BLOB_LENGTH: i64 = 1_000_000_000;
 
-    pub fn check_length_limit(&self) -> Result<()> {
+    pub(super) fn check_length_limit(&self) -> Result<()> {
         let len = match self {
             Value::Text(text) => text.as_str().len(),
             Value::Blob(blob) => blob.len(),
@@ -449,7 +449,7 @@ impl Value {
         }
     }
 
-    pub fn exec_unistr_quote(&self) -> Self {
+    pub(crate) fn exec_unistr_quote(&self) -> Self {
         const HEX: &[u8; 16] = b"0123456789abcdef";
 
         match self {
@@ -699,7 +699,7 @@ impl Value {
         }
     }
 
-    pub fn exec_subtype(&self) -> Value {
+    pub(crate) fn exec_subtype(&self) -> Value {
         match self {
             Value::Text(t) => Value::from_i64(i64::from(t.subtype)),
             _ => Value::from_i64(i64::from(TextSubtype::Text)),
@@ -807,7 +807,7 @@ impl Value {
     /// `offset` as an integer in the range 0..=255. Raises an error when the
     /// offset falls outside `0..length-1`, matching PostgreSQL exactly. A `NULL`
     /// input or offset yields `NULL`.
-    pub fn exec_get_byte(&self, offset: &Value) -> Result<Value> {
+    pub(crate) fn exec_get_byte(&self, offset: &Value) -> Result<Value> {
         let Value::Numeric(Numeric::Integer(offset)) = offset.exec_cast("INT")? else {
             return Ok(Value::Null);
         };
@@ -828,7 +828,7 @@ impl Value {
     /// byte at the 0-based `offset` replaced by the low 8 bits of `newvalue`.
     /// Raises an error when the offset falls outside `0..length-1`, matching
     /// PostgreSQL exactly. A `NULL` input, offset, or value yields `NULL`.
-    pub fn exec_set_byte(&self, offset: &Value, new_value: &Value) -> Result<Value> {
+    pub(crate) fn exec_set_byte(&self, offset: &Value, new_value: &Value) -> Result<Value> {
         let Value::Numeric(Numeric::Integer(offset)) = offset.exec_cast("INT")? else {
             return Ok(Value::Null);
         };
@@ -865,7 +865,7 @@ impl Value {
         }
     }
 
-    pub fn exec_unistr(&self) -> Result<Value> {
+    pub(crate) fn exec_unistr(&self) -> Result<Value> {
         let text = match self {
             Value::Text(t) => std::borrow::Cow::Borrowed(t.as_str()),
             Value::Numeric(_) | Value::Blob(_) => std::borrow::Cow::Owned(self.to_string()),
@@ -1195,35 +1195,13 @@ impl Value {
         Value::from_f64(result)
     }
 
-    pub fn exec_math_binary(
-        &self,
-        rhs: &Value,
-        function: &MathFunc,
-        errors_on_zero_divisor: bool,
-    ) -> Result<Value, LimboError> {
+    pub fn exec_math_binary(&self, rhs: &Value, function: &MathFunc) -> Value {
         let Some(lhs) = Numeric::from_value_strict(self).map(|v| v.to_f64()) else {
-            return Ok(Value::Null);
+            return Value::Null;
         };
 
-        if matches!(function, MathFunc::Mod) && errors_on_zero_divisor {
-            match rhs {
-                Value::Text(t) => match Numeric::from_value_strict(rhs) {
-                    None => {
-                        return Err(LimboError::InvalidTextRepresentation(t.as_str().to_owned()))
-                    }
-                    Some(n) if n.to_f64() == 0.0 => return Err(LimboError::DivisionByZero),
-                    _ => {}
-                },
-                _ => {
-                    if Numeric::from_value_strict(rhs).is_some_and(|n| n.to_f64() == 0.0) {
-                        return Err(LimboError::DivisionByZero);
-                    }
-                }
-            }
-        }
-
         let Some(rhs) = Numeric::from_value_strict(rhs).map(|v| v.to_f64()) else {
-            return Ok(Value::Null);
+            return Value::Null;
         };
 
         #[allow(unused_unsafe)]
@@ -1234,7 +1212,7 @@ impl Value {
             _ => unreachable!("Unexpected mathematical binary function {:?}", function),
         };
 
-        Ok(Value::from_f64(result))
+        Value::from_f64(result)
     }
 
     /// Mirrors SQLite's logFunc: log(X) calls log10 directly, and log(B,X)
@@ -1369,7 +1347,7 @@ impl Value {
     /// `dest` as it was, when the result is not TEXT: two BLOBs give a BLOB,
     /// and a NULL operand gives NULL.
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
-    pub fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
+    pub(super) fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         let mut lhs_integer = None;
         let mut rhs_integer = None;
         let Some((lhs, rhs)) = self.concat_text_operands(rhs, &mut lhs_integer, &mut rhs_integer)
@@ -1530,7 +1508,7 @@ impl Value {
     /// U+10FFFF, and `escape` is such a character. There are no fast paths
     /// that compare bytes, because different invalid byte sequences can be
     /// the same character.
-    pub fn exec_like_bytes(
+    pub(crate) fn exec_like_bytes(
         pattern: &[u8],
         text: &[u8],
         escape: Option<u32>,
@@ -1546,7 +1524,7 @@ impl Value {
 
     /// GLOB with a pattern or text that is not valid UTF-8, read as
     /// `exec_like_bytes` reads it.
-    pub fn exec_glob_bytes(pattern: &[u8], text: &[u8]) -> Result<bool, LimboError> {
+    pub(crate) fn exec_glob_bytes(pattern: &[u8], text: &[u8]) -> Result<bool, LimboError> {
         check_like_pattern_length(pattern)?;
         Ok(pattern_compare(
             SqliteUtf8Chars::new(sqlite_bytes_prefix(pattern)),
@@ -1668,7 +1646,7 @@ impl Value {
 
     /// Fallibly concatenate another value onto this Text value, converting it to a string.
     /// Panics if self is not a Text value.
-    pub fn exec_group_concat(
+    pub(super) fn exec_group_concat(
         &mut self,
         other: &Value,
     ) -> std::result::Result<(), crate::alloc::TryReserveError> {
@@ -1933,6 +1911,7 @@ fn replace_all(source: &str, pattern: &str, replacement: &str) -> String {
 /// byte, which costs less than the setup of the general search. A UTF-8
 /// needle can only match at the start of a character, so the offset is the
 /// same.
+#[turso_macros::spec(ensures: |out| *out == haystack.find(needle))]
 fn find_text(haystack: &str, needle: &str) -> Option<usize> {
     let needle_bytes = needle.as_bytes();
     match needle_bytes {
@@ -2084,6 +2063,12 @@ fn glob_ascii(pattern: &[u8], text: &[u8]) -> bool {
 /// without case, as LIKE compares them. Both case variants of the needle's
 /// first byte are searched at once; the bytes of a multi-byte UTF-8
 /// character are all at least 0x80, so a match cannot start inside one.
+#[turso_macros::spec(
+    requires: !needle.is_empty(),
+    ensures: |out| *out == haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle)),
+)]
 fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() == 1 {
         return memchr::memchr2(
@@ -4765,12 +4750,10 @@ mod tests {
         }
         assert!(nan().exec_math_log(None).is_nan());
         assert!(nan()
-            .exec_math_binary(&Value::from_f64(2.0), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&Value::from_f64(2.0), &MathFunc::Pow)
             .is_nan());
         assert!(Value::from_f64(2.0)
-            .exec_math_binary(&nan(), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&nan(), &MathFunc::Pow)
             .is_nan());
     }
 
@@ -4784,8 +4767,7 @@ mod tests {
             .exec_math_unary(&MathFunc::Acos)
             .is_nan());
         assert!(Value::from_f64(-1.0)
-            .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow, false)
-            .unwrap()
+            .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow)
             .is_nan());
     }
 }

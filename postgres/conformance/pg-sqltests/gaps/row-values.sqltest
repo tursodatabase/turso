@@ -1,0 +1,91 @@
+# A row in places where PostgreSQL computes it to one value of the type
+# record, or compares it with each column of a subquery. tursopg has no
+# record value, and refuses these with 0A000 (FIXME(pg-composite) and
+# FIXME(pg-row-compare) in postgres/frontend/typing). The expected rows are
+# PostgreSQL 18's.
+
+@database :memory:
+
+@compat-gap "syntax:row-in-subquery"
+test row-in-a-subquery {
+    SELECT (1, 2) IN (SELECT 1, 2), (1, 2) NOT IN (SELECT 1, 3);
+}
+expect {
+    t|t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test row-as-a-result-column {
+    SELECT ROW(1, 'a');
+}
+expect {
+    (1,a)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test scalar-subquery-of-a-row {
+    SELECT (SELECT ROW(1, 'a'));
+}
+expect {
+    (1,a)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test aggregate-of-a-row {
+    CREATE TABLE rv (a int, b int);
+    INSERT INTO rv VALUES (1, 2), (3, NULL);
+    SELECT count(ROW(a, b)) FROM rv;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test exists-of-a-row-and-a-row-comparison-still-run {
+    SELECT EXISTS (SELECT ROW(1, 2)), ROW(1, 2) = ROW(1, 2), (1, 2) IN ((1, 2), (3, 4));
+}
+expect {
+    t|t|t
+}
+
+# PostgreSQL sorts by the row as one value of the type record.
+@compat-gap "syntax:row-value"
+test order-by-a-row {
+    CREATE TABLE ro (a int, b int);
+    INSERT INTO ro VALUES (2, 1), (1, 2), (1, 1);
+    SELECT a, b FROM ro ORDER BY (a, b);
+}
+expect {
+    1|1
+    1|2
+    2|1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test row-inside-a-row-in-a-comparison {
+    SELECT ((1, 2), 1) = ((1, 3), 1);
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:row-value"
+test row-as-a-window-partition-key {
+    CREATE TABLE rw (a int, b int);
+    SELECT count(*) OVER (PARTITION BY (a, b)) FROM rw;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}

@@ -1,0 +1,48 @@
+@database :memory:
+
+# A DEFAULT is not checked when it is stored (see
+# default-call-is-checked-when-stored.sqltest). The union and struct functions
+# of the removed custom types are not functions any more, so a call of one in a
+# DEFAULT fails as a call of an unknown function when a statement uses the
+# DEFAULT. sqlite3 says "unknown function: union_tag()".
+
+test default-with-union-tag-is-refused-when-used {
+    CREATE TABLE t(x DEFAULT (union_tag(1)), y);
+    INSERT INTO t(y) VALUES (1);
+}
+expect error {
+    no such function: union_tag
+}
+
+test default-with-union-value-is-refused-when-used {
+    CREATE TABLE t(x DEFAULT (union_value('a', 1)), y);
+    INSERT INTO t(y) VALUES (1);
+}
+expect error {
+    no such function: union_value
+}
+
+test default-with-union-extract-is-refused-when-used {
+    CREATE TABLE t(x DEFAULT (union_extract(1, 'a')), y);
+    INSERT INTO t(y) VALUES (1);
+}
+expect error {
+    no such function: union_extract
+}
+
+test default-with-struct-extract-is-refused-when-used {
+    CREATE TABLE t(x DEFAULT (struct_extract(1, 'a')), y);
+    INSERT INTO t(y) VALUES (1);
+}
+expect error {
+    no such function: struct_extract
+}
+
+test default-with-removed-call-does-not-stop-other-statements {
+    CREATE TABLE t(x DEFAULT (union_tag(1)), y);
+    INSERT INTO t(x, y) VALUES (1, 2);
+    SELECT x, y FROM t;
+}
+expect {
+    1|2
+}

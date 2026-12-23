@@ -123,7 +123,7 @@ impl Engine for TursoEngine {
 /// simple query protocol does. The first error stops the run.
 fn run_turso_statements(conn: &PgConnection, sql: &str) -> turso_pg::Result<Outcome> {
     let mut outcome = Outcome::Command;
-    for stmt in conn.query_runner(sql.as_bytes()) {
+    for stmt in conn.query_runner(sql) {
         let Some(mut stmt) = stmt? else {
             continue;
         };
@@ -134,19 +134,18 @@ fn run_turso_statements(conn: &PgConnection, sql: &str) -> turso_pg::Result<Outc
                     .collect();
                 let connection = stmt.connection().clone();
                 let rows = stmt.run_collect_rows()?;
-                Outcome::Rows(
-                    rows.iter()
-                        .map(|row| {
-                            row.iter()
-                                .zip(&text_types)
-                                .map(|(value, text_type)| {
-                                    turso_pg::value_text(value, text_type, &connection)
-                                        .map(|text| text.into_owned())
-                                })
-                                .collect()
-                        })
-                        .collect(),
-                )
+                let rows: turso_core::Result<Vec<Row>> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&text_types)
+                            .map(|(value, text_type)| {
+                                turso_pg::value_text(value, text_type, &connection)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Outcome::Rows(rows?)
             }
             // The generator does not write COPY, so its rows do not matter.
             StatementResultKind::Command | StatementResultKind::CopyOut => {
@@ -171,7 +170,7 @@ impl PostgresEngine {
     /// it. A database with the same name that an earlier, killed run left
     /// behind is dropped first. With `bytewise_text`, the database compares
     /// text by bytes, as tursopg does.
-    pub fn create(dsn: &str, database: &str, bytewise_text: bool) -> Result<Self> {
+    pub(super) fn create(dsn: &str, database: &str, bytewise_text: bool) -> Result<Self> {
         let mut params =
             ConnParams::parse(dsn).with_context(|| format!("invalid PostgreSQL DSN {dsn}"))?;
         let mut admin = PgConn::connect(&params, &[])
@@ -201,7 +200,7 @@ impl PostgresEngine {
     }
 
     /// The name of the database that this engine owns.
-    pub fn database(&self) -> &str {
+    pub(super) fn database(&self) -> &str {
         &self.database
     }
 }

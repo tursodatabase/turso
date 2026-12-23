@@ -36,15 +36,15 @@ use turso_stress::ThreadId;
 
 /// Represents a column in a SQLite table
 #[derive(Debug, Clone)]
-pub struct Column {
-    pub name: String,
-    pub data_type: DataType,
-    pub constraints: Vec<Constraint>,
+struct Column {
+    name: String,
+    data_type: DataType,
+    constraints: Vec<Constraint>,
 }
 
 /// Represents SQLite data types
 #[derive(Debug, Clone, PartialEq)]
-pub enum DataType {
+enum DataType {
     Integer,
     Real,
     Text,
@@ -54,7 +54,7 @@ pub enum DataType {
 
 /// Represents column constraints
 #[derive(Debug, Clone, PartialEq)]
-pub enum Constraint {
+enum Constraint {
     PrimaryKey,
     NotNull,
     Unique,
@@ -62,16 +62,16 @@ pub enum Constraint {
 
 /// Represents a table in a SQLite schema
 #[derive(Debug, Clone)]
-pub struct Table {
-    pub name: String,
-    pub columns: Vec<Column>,
-    pub pk_values: Vec<String>,
+struct Table {
+    name: String,
+    columns: Vec<Column>,
+    pk_values: Vec<String>,
 }
 
 /// Represents a complete SQLite schema
 #[derive(Debug, Clone)]
-pub struct ArbitrarySchema {
-    pub tables: Vec<Table>,
+struct ArbitrarySchema {
+    tables: Vec<Table>,
 }
 
 // Word lists for generating readable identifiers
@@ -230,7 +230,7 @@ fn gen_schema(rng: &mut ThreadRng, table_count: Option<usize>) -> ArbitrarySchem
 
 impl ArbitrarySchema {
     /// Convert the schema to a vector of SQL DDL statements
-    pub fn to_sql(&self) -> Vec<String> {
+    fn to_sql(&self) -> Vec<String> {
         self.tables
             .iter()
             .map(|table| {
@@ -474,7 +474,7 @@ fn map_sqlite_type(type_str: &str) -> DataType {
 }
 
 /// Load full schema from SQLite database
-pub fn load_schema(
+fn load_schema(
     db_path: &Path,
 ) -> Result<ArbitrarySchema, Box<dyn std::error::Error + Send + Sync>> {
     let conn = rusqlite::Connection::open(db_path)?;

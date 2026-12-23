@@ -10,7 +10,7 @@ pub mod operations;
 pub mod vector_types;
 use vector_types::*;
 
-pub fn parse_vector<'a>(
+fn parse_vector<'a>(
     value: &'a (impl AsValueRef + 'a),
     type_hint: Option<VectorType>,
 ) -> Result<Vector<'a>> {
@@ -34,23 +34,23 @@ pub fn parse_vector<'a>(
     }
 }
 
-pub fn vector32(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector32(args: &[Register]) -> Result<Value> {
     vector_of_type(args, "vector32", VectorType::Float32Dense)
 }
 
-pub fn vector32_sparse(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector32_sparse(args: &[Register]) -> Result<Value> {
     vector_of_type(args, "vector32_sparse", VectorType::Float32Sparse)
 }
 
-pub fn vector64(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector64(args: &[Register]) -> Result<Value> {
     vector_of_type(args, "vector64", VectorType::Float64Dense)
 }
 
-pub fn vector8(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector8(args: &[Register]) -> Result<Value> {
     vector_of_type(args, "vector8", VectorType::Float8)
 }
 
-pub fn vector1bit(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector1bit(args: &[Register]) -> Result<Value> {
     vector_of_type(args, "vector1bit", VectorType::Float1Bit)
 }
 
@@ -68,7 +68,7 @@ fn vector_of_type(args: &[Register], name: &str, vector_type: VectorType) -> Res
     Ok(operations::serialize::vector_serialize(vector)?)
 }
 
-pub fn vector_extract(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_extract(args: &[Register]) -> Result<Value> {
     if args.len() != 1 {
         return Err(LimboError::ConversionError(
             "vector_extract requires exactly one argument".to_string(),
@@ -93,7 +93,7 @@ pub fn vector_extract(args: &[Register]) -> Result<Value> {
     Ok(Value::build_text(operations::text::vector_to_text(&vector)))
 }
 
-pub fn vector_distance_cos(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_distance_cos(args: &[Register]) -> Result<Value> {
     distance_of_args(
         args,
         "vector_distance_cos",
@@ -101,7 +101,7 @@ pub fn vector_distance_cos(args: &[Register]) -> Result<Value> {
     )
 }
 
-pub fn vector_distance_l2(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_distance_l2(args: &[Register]) -> Result<Value> {
     distance_of_args(
         args,
         "distance_l2",
@@ -109,7 +109,7 @@ pub fn vector_distance_l2(args: &[Register]) -> Result<Value> {
     )
 }
 
-pub fn vector_distance_jaccard(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_distance_jaccard(args: &[Register]) -> Result<Value> {
     distance_of_args(
         args,
         "distance_jaccard",
@@ -117,7 +117,7 @@ pub fn vector_distance_jaccard(args: &[Register]) -> Result<Value> {
     )
 }
 
-pub fn vector_distance_dot(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_distance_dot(args: &[Register]) -> Result<Value> {
     distance_of_args(
         args,
         "distance_dot",
@@ -146,7 +146,7 @@ fn distance_of_args(
     Ok(Value::from_f64(dist))
 }
 
-pub fn vector_concat(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_concat(args: &[Register]) -> Result<Value> {
     if args.len() != 2 {
         return Err(LimboError::InvalidArgument(
             "concat requires exactly two arguments".into(),
@@ -161,7 +161,7 @@ pub fn vector_concat(args: &[Register]) -> Result<Value> {
     Ok(operations::serialize::vector_serialize(vector)?)
 }
 
-pub fn vector_slice(args: &[Register]) -> Result<Value> {
+pub(crate) fn vector_slice(args: &[Register]) -> Result<Value> {
     if args.len() != 3 {
         return Err(LimboError::InvalidArgument(
             "vector_slice requires exactly three arguments".into(),

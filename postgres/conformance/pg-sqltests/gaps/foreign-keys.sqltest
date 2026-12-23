@@ -110,7 +110,6 @@ expect @tursopg error {
 
 # Constraint naming, system columns, and DDL validation precision.
 
-@compat-gap "syntax:foreign-key"
 test fk-rejects-duplicate-explicit-constraint-name {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (
@@ -124,10 +123,39 @@ test fk-rejects-duplicate-explicit-constraint-name {
 expect error {
     constraint "my_fk" for relation "c" already exists
 }
-expect @tursopg {
+
+# PostgreSQL adds the CHECK constraints of a new table first, then its keys,
+# then its foreign keys. Each step refuses a name that the table has.
+test check-constraints-with-the-same-name-are-refused {
+    CREATE TABLE c (a int CONSTRAINT x CHECK (a > 0), b int CONSTRAINT x CHECK (b > 0));
+}
+@sqlstate 42710
+expect error {
+    check constraint "x" already exists
 }
 
-@compat-gap "syntax:foreign-key"
+test fk-with-the-name-of-a-check-constraint-is-refused {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a int CONSTRAINT x REFERENCES p (id), b int CONSTRAINT x CHECK (b > 0));
+}
+@sqlstate 42710
+expect error {
+    constraint "x" for relation "c" already exists
+}
+
+test index-name-of-a-key-is-refused-before-a-repeated-fk-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (
+        a int CONSTRAINT p_pkey UNIQUE,
+        CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id),
+        CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id)
+    );
+}
+@sqlstate 42P07
+expect error {
+    relation "p_pkey" already exists
+}
+
 test fk-deduplicates-unnamed-constraint-names {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (
@@ -141,12 +169,7 @@ expect {
     c_a_fkey
     c_a_fkey1
 }
-expect @tursopg {
-    c_a_fkey
-    c_a_fkey
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-truncates-long-constraint-names {
     CREATE TABLE pktable1 (a int PRIMARY KEY);
     CREATE TABLE pktable2 (a int, b int, PRIMARY KEY (a, b));
@@ -163,11 +186,6 @@ expect {
     fktable2_a_very_very_long_column_name_to_exceed_63_charac_fkey1
     fktable2_a_very_very_long_column_name_to_exceed_63_charact_fkey
     fktable2_very_very_long_column_name_to_exceed_63_character_fkey
-}
-expect @tursopg {
-    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
-    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
-    fktable2_very_very_long_column_name_to_exceed_63_characters_fkey
 }
 
 @compat-gap "syntax:foreign-key"
@@ -198,7 +216,6 @@ expect @tursopg error {
     column "tableoid" referenced in foreign key constraint does not exist
 }
 
-@compat-gap "syntax:foreign-key"
 test fk-two-inline-references-on-one-column {
     CREATE TABLE p1 (id int PRIMARY KEY);
     CREATE TABLE p2 (id int PRIMARY KEY);
@@ -208,12 +225,21 @@ test fk-two-inline-references-on-one-column {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    multiple REFERENCES on one column is not supported
+
+# Each REFERENCES clause of a column is a foreign key of its own, and the
+# second one gets the name c_a_fkey1.
+test fk-two-inline-references-on-one-column-check-both-parents {
+    CREATE TABLE p1 (id int PRIMARY KEY);
+    CREATE TABLE p2 (id int PRIMARY KEY);
+    CREATE TABLE c (a int REFERENCES p1 (id) REFERENCES p2 (id));
+    INSERT INTO p1 VALUES (1);
+    INSERT INTO c VALUES (1);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_a_fkey1"
 }
 
-@compat-gap "syntax:foreign-key"
 test fk-domain-references-rejected {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE DOMAIN d AS int REFERENCES p (id);
@@ -221,27 +247,6 @@ test fk-domain-references-rejected {
 @sqlstate 42601
 expect error {
     foreign key constraints not possible for domains
-}
-@sqlstate 0A000
-expect @tursopg error {
-    domain constraint REFERENCES is not supported
-}
-
-# In tursopg, a primary key that names a column that the table does not
-# have fails with 42601 and a message that differs from PostgreSQL's.
-# PostgreSQL checks the key before the foreign key, so the foreign key that
-# references the key must not fail first with 42804 about its column types.
-@compat-gap "syntax:primary-key"
-test fk-self-reference-to-primary-key-with-missing-column {
-    CREATE TABLE t (a int, b text REFERENCES t, PRIMARY KEY (a, zz));
-}
-@sqlstate 42703
-expect error {
-    column "zz" named in key does not exist
-}
-@sqlstate 42601
-expect @tursopg error {
-    Column zz not found in table t
 }
 
 # Foreign key options and statements that tursopg refuses with 0A000. Each

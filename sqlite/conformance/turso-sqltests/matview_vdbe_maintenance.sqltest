@@ -1720,6 +1720,21 @@ expect error {
     materialized views with subqueries are not yet supported
 }
 
+# The planner can run this count comparison as a semi-join when the costs
+# favor it. View maintenance does not use that rewrite, and the affinities
+# of c.t_id and u.id block the other rewrites, so the view is refused. If the
+# cost choice decided, statistics from a later ANALYZE could make the view
+# impossible to maintain.
+test matview-vdbe-count-comparison-subquery-rejected {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, y);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, t_id);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, t_id);
+    CREATE MATERIALIZED VIEW mv AS SELECT t.id FROM t JOIN u ON u.t_id = t.id WHERE (SELECT count(*) FROM c WHERE c.t_id = u.id) > 0;
+}
+expect error {
+    materialized views with subqueries are not yet supported
+}
+
 test matview-vdbe-join-right-using {
     CREATE TABLE jl6u(x INTEGER);
     CREATE TABLE jr6u(x INTEGER);

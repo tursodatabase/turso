@@ -137,7 +137,7 @@ impl fmt::Display for BinaryOperator {
 
 impl BinaryOperator {
     /// Returns operators suitable for numeric types.
-    pub fn numeric_operators() -> Vec<BinaryOperator> {
+    fn numeric_operators() -> Vec<BinaryOperator> {
         vec![
             BinaryOperator::Add,
             BinaryOperator::Sub,
@@ -148,12 +148,12 @@ impl BinaryOperator {
     }
 
     /// Returns operators suitable for text types.
-    pub fn text_operators() -> Vec<BinaryOperator> {
+    fn text_operators() -> Vec<BinaryOperator> {
         vec![BinaryOperator::Concat]
     }
 
     /// Returns comparison operators.
-    pub fn comparison_operators() -> Vec<BinaryOperator> {
+    pub(crate) fn comparison_operators() -> Vec<BinaryOperator> {
         vec![
             BinaryOperator::Eq,
             BinaryOperator::Ne,
@@ -170,7 +170,7 @@ impl BinaryOperator {
     }
 
     /// Returns operators suitable for the given data type.
-    pub fn operators_for_type(data_type: &DataType) -> Vec<BinaryOperator> {
+    fn operators_for_type(data_type: &DataType) -> Vec<BinaryOperator> {
         match data_type {
             DataType::Integer | DataType::Real => Self::numeric_operators(),
             DataType::Text => Self::text_operators(),
@@ -179,7 +179,7 @@ impl BinaryOperator {
     }
 
     /// Returns true if this is a comparison operator.
-    pub fn is_comparison(&self) -> bool {
+    fn is_comparison(&self) -> bool {
         matches!(
             self,
             BinaryOperator::Eq
@@ -192,7 +192,7 @@ impl BinaryOperator {
     }
 
     /// Returns true if this is a logical operator (AND/OR).
-    pub fn is_logical(&self) -> bool {
+    fn is_logical(&self) -> bool {
         matches!(self, BinaryOperator::And | BinaryOperator::Or)
     }
 }
@@ -217,7 +217,7 @@ impl fmt::Display for UnaryOperator {
 
 impl UnaryOperator {
     /// Returns operators suitable for the given data type.
-    pub fn operators_for_type(data_type: &DataType) -> Vec<UnaryOperator> {
+    fn operators_for_type(data_type: &DataType) -> Vec<UnaryOperator> {
         match data_type {
             DataType::Integer => vec![UnaryOperator::Neg, UnaryOperator::BitNot],
             DataType::Real => vec![UnaryOperator::Neg],
@@ -298,7 +298,7 @@ impl Expression {
     }
 
     /// Create a function call expression.
-    pub fn function_call(name: impl Into<String>, args: Vec<Expression>) -> Self {
+    pub(crate) fn function_call(name: impl Into<String>, args: Vec<Expression>) -> Self {
         Expression::FunctionCall {
             name: name.into(),
             args,
@@ -307,7 +307,7 @@ impl Expression {
     }
 
     /// Create a binary operation expression.
-    pub fn binary(left: Expression, op: BinaryOperator, right: Expression) -> Self {
+    pub(crate) fn binary(left: Expression, op: BinaryOperator, right: Expression) -> Self {
         Expression::BinaryOp {
             left: Box::new(left),
             op,
@@ -316,7 +316,7 @@ impl Expression {
     }
 
     /// Create a unary operation expression.
-    pub fn unary(op: UnaryOperator, operand: Expression) -> Self {
+    fn unary(op: UnaryOperator, operand: Expression) -> Self {
         Expression::UnaryOp {
             op,
             operand: Box::new(operand),
@@ -329,7 +329,7 @@ impl Expression {
     }
 
     /// Create a CAST expression.
-    pub fn cast(expr: Expression, target_type: DataType) -> Self {
+    fn cast(expr: Expression, target_type: DataType) -> Self {
         Expression::Cast {
             expr: Box::new(expr),
             target_type,
@@ -341,14 +341,14 @@ impl Expression {
     // =========================================================================
 
     /// Create an IS NULL expression.
-    pub fn is_null(expr: Expression) -> Self {
+    pub(crate) fn is_null(expr: Expression) -> Self {
         Expression::IsNull {
             expr: Box::new(expr),
         }
     }
 
     /// Create an IS NOT NULL expression.
-    pub fn is_not_null(expr: Expression) -> Self {
+    pub(crate) fn is_not_null(expr: Expression) -> Self {
         Expression::IsNotNull {
             expr: Box::new(expr),
         }
@@ -390,7 +390,7 @@ impl Expression {
     }
 
     /// Create an AND expression.
-    pub fn and(left: Expression, right: Expression) -> Self {
+    pub(crate) fn and(left: Expression, right: Expression) -> Self {
         Expression::binary(left, BinaryOperator::And, right)
     }
 
@@ -407,7 +407,7 @@ impl Expression {
     /// - EXISTS / NOT EXISTS
     /// - IN / NOT IN subqueries
     /// - AND / OR combinations of the above
-    pub fn is_condition(&self) -> bool {
+    pub(crate) fn is_condition(&self) -> bool {
         match self {
             Expression::BinaryOp { op, .. } => op.is_comparison() || op.is_logical(),
             Expression::IsNull { .. }
@@ -422,7 +422,7 @@ impl Expression {
 
     /// Returns true if this expression references a column (at any depth,
     /// excluding independent subqueries).
-    pub fn contains_column_ref(&self) -> bool {
+    pub(crate) fn contains_column_ref(&self) -> bool {
         match self {
             Expression::Column(_) => true,
             Expression::FunctionCall { args, .. } => args.iter().any(|a| a.contains_column_ref()),
@@ -459,7 +459,7 @@ impl Expression {
     }
 
     /// Returns true if this expression contains any subquery with LIMIT but no ORDER BY.
-    pub fn has_unordered_limit(&self) -> bool {
+    pub(crate) fn has_unordered_limit(&self) -> bool {
         match self {
             Expression::Subquery(s) => s.has_unordered_limit(),
             Expression::Exists { subquery } | Expression::NotExists { subquery } => {
@@ -504,23 +504,23 @@ pub struct ExpressionProfile {
     // Primary expression weights
     // =========================================================================
     /// Weight for literal value expressions.
-    pub value_weight: u32,
+    value_weight: u32,
     /// Weight for column reference expressions.
-    pub column_weight: u32,
+    column_weight: u32,
     /// Weight for function call expressions.
-    pub function_call_weight: u32,
+    function_call_weight: u32,
     /// Weight for binary operation expressions.
-    pub binary_op_weight: u32,
+    binary_op_weight: u32,
     /// Weight for unary operation expressions.
-    pub unary_op_weight: u32,
+    unary_op_weight: u32,
     /// Weight for CASE expressions.
-    pub case_weight: u32,
+    case_weight: u32,
     /// Weight for CAST expressions.
-    pub cast_weight: u32,
+    cast_weight: u32,
     /// Weight for parenthesized expressions.
-    pub parenthesized_weight: u32,
+    parenthesized_weight: u32,
     /// Weight for scalar subquery expressions.
-    pub subquery_weight: u32,
+    subquery_weight: u32,
     /// Profile for controlling function category weights.
     pub function_profile: FunctionProfile,
 
@@ -528,35 +528,35 @@ pub struct ExpressionProfile {
     // Condition expression weights
     // =========================================================================
     /// Weight for IS NULL expressions.
-    pub is_null_weight: u32,
+    is_null_weight: u32,
     /// Weight for IS NOT NULL expressions.
-    pub is_not_null_weight: u32,
+    is_not_null_weight: u32,
     /// Weight for EXISTS subquery expressions.
-    pub exists_weight: u32,
+    exists_weight: u32,
     /// Weight for NOT EXISTS subquery expressions.
-    pub not_exists_weight: u32,
+    not_exists_weight: u32,
     /// Weight for IN subquery expressions.
-    pub in_subquery_weight: u32,
+    in_subquery_weight: u32,
     /// Weight for NOT IN subquery expressions.
-    pub not_in_subquery_weight: u32,
+    not_in_subquery_weight: u32,
 
     // =========================================================================
     // Generation settings
     // =========================================================================
     /// Maximum depth for condition trees (AND/OR nesting).
-    pub condition_max_depth: u32,
+    pub(crate) condition_max_depth: u32,
     /// Maximum number of ORDER BY items.
-    pub max_order_by_items: usize,
+    pub(crate) max_order_by_items: usize,
     /// Maximum depth for expressions within conditions.
-    pub condition_expression_max_depth: u32,
+    pub(crate) condition_expression_max_depth: u32,
     /// Weight for simple (non-subquery) conditions relative to subquery conditions.
-    pub simple_condition_weight: u32,
+    pub(crate) simple_condition_weight: u32,
     /// Whether to allow integer literals in ORDER BY expressions.
     pub order_by_allow_integer_positions: bool,
     /// Maximum LIMIT value for subqueries.
-    pub subquery_limit_max: u32,
+    subquery_limit_max: u32,
     /// Maximum depth for nested subqueries. 0 means no subqueries allowed.
-    pub subquery_max_depth: u32,
+    pub(crate) subquery_max_depth: u32,
 }
 
 impl Default for ExpressionProfile {
@@ -599,7 +599,7 @@ fn weight_or(value: u32, default: u32) -> u32 {
 
 impl ExpressionProfile {
     /// Builder method to create a profile that heavily favors function calls.
-    pub fn function_heavy(self) -> Self {
+    pub(crate) fn function_heavy(self) -> Self {
         Self {
             value_weight: 10,
             column_weight: 10,
@@ -614,7 +614,7 @@ impl ExpressionProfile {
     }
 
     /// Builder method to create a profile for simple expressions (values and columns only, no subqueries).
-    pub fn simple(self) -> Self {
+    pub(crate) fn simple(self) -> Self {
         Self {
             value_weight: 50,
             column_weight: 50,
@@ -656,7 +656,7 @@ impl ExpressionProfile {
     /// and `subquery_limit_max` are inherited from `self`.
     ///
     /// Subqueries are disabled if `subquery_max_depth` is 0.
-    pub fn for_where_clause(self) -> Self {
+    pub(crate) fn for_where_clause(self) -> Self {
         // Check if subqueries should be disabled (depth exhausted)
         let subqueries_disabled = self.subquery_max_depth == 0;
 
@@ -709,7 +709,7 @@ impl ExpressionProfile {
     }
 
     /// Returns the total weight for all enabled subquery condition types.
-    pub fn total_subquery_weight(&self) -> u32 {
+    pub(crate) fn total_subquery_weight(&self) -> u32 {
         self.exists_weight
             + self.not_exists_weight
             + self.in_subquery_weight
@@ -717,12 +717,12 @@ impl ExpressionProfile {
     }
 
     /// Returns true if any subquery conditions are enabled.
-    pub fn any_subquery_enabled(&self) -> bool {
+    pub(crate) fn any_subquery_enabled(&self) -> bool {
         self.total_subquery_weight() > 0
     }
 
     /// Builder method to set the weight for an expression kind.
-    pub fn with_weight(mut self, kind: ExpressionKind, weight: u32) -> Self {
+    pub(crate) fn with_weight(mut self, kind: ExpressionKind, weight: u32) -> Self {
         match kind {
             ExpressionKind::Value => self.value_weight = weight,
             ExpressionKind::Column => self.column_weight = weight,
@@ -750,7 +750,7 @@ impl ExpressionProfile {
     }
 
     /// Get the weight for an expression kind.
-    pub fn weight_for(&self, kind: ExpressionKind) -> u32 {
+    fn weight_for(&self, kind: ExpressionKind) -> u32 {
         match kind {
             ExpressionKind::Value => self.value_weight,
             ExpressionKind::Column => self.column_weight,
@@ -771,7 +771,7 @@ impl ExpressionProfile {
     }
 
     /// Returns an iterator over (kind, weight) pairs for all enabled expression kinds.
-    pub fn enabled_kinds(&self) -> impl Iterator<Item = (ExpressionKind, u32)> + '_ {
+    fn enabled_kinds(&self) -> impl Iterator<Item = (ExpressionKind, u32)> + '_ {
         ExpressionKind::iter()
             .map(|kind| (kind, self.weight_for(kind)))
             .filter(|(_, weight)| *weight > 0)
@@ -841,13 +841,13 @@ impl ExpressionProfile {
 
     /// Returns a new profile with the subquery depth decremented by 1.
     /// Used when generating nested subqueries to track recursion depth.
-    pub fn with_decremented_subquery_depth(mut self) -> Self {
+    fn with_decremented_subquery_depth(mut self) -> Self {
         self.subquery_max_depth = self.subquery_max_depth.saturating_sub(1);
         self
     }
 
     /// Builder method to disable all subqueries (both scalar and condition subqueries).
-    pub fn with_subqueries_disabled(mut self) -> Self {
+    pub(crate) fn with_subqueries_disabled(mut self) -> Self {
         // Set depth to 0 to disable subqueries
         self.subquery_max_depth = 0;
         // Disable scalar subqueries
@@ -897,7 +897,7 @@ impl ExtendedExpressionProfile {
     }
 
     /// Builder method to create a complex expression profile.
-    pub fn complex(self) -> Self {
+    pub(crate) fn complex(self) -> Self {
         Self {
             base: self.base.function_heavy(),
             case_when_clause_range: 1..=5,
@@ -930,21 +930,21 @@ impl ExtendedExpressionProfile {
 #[derive(Debug, Clone)]
 pub struct ExpressionContext {
     /// Available columns (if in a table context).
-    pub columns: Vec<ColumnDef>,
+    columns: Vec<ColumnDef>,
     /// The function registry to use for generating function calls.
-    pub functions: FunctionRegistry,
+    functions: FunctionRegistry,
     /// Maximum nesting depth for recursive expressions.
-    pub max_depth: u32,
+    max_depth: u32,
     /// Whether aggregate functions are allowed in this context.
-    pub allow_aggregates: bool,
+    allow_aggregates: bool,
     /// The target data type for expressions (if type-constrained).
-    pub target_type: Option<DataType>,
+    target_type: Option<DataType>,
     /// The expression generation profile.
     pub profile: ExpressionProfile,
     /// Range for number of CASE WHEN clauses.
-    pub case_when_clause_range: std::ops::RangeInclusive<usize>,
+    case_when_clause_range: std::ops::RangeInclusive<usize>,
     /// Schema for generating subqueries.
-    pub schema: crate::schema::Schema,
+    schema: crate::schema::Schema,
 }
 
 impl ExpressionContext {
@@ -963,31 +963,31 @@ impl ExpressionContext {
     }
 
     /// Set the available columns.
-    pub fn with_columns(mut self, columns: Vec<ColumnDef>) -> Self {
+    pub(crate) fn with_columns(mut self, columns: Vec<ColumnDef>) -> Self {
         self.columns = columns;
         self
     }
 
     /// Set the maximum nesting depth.
-    pub fn with_max_depth(mut self, depth: u32) -> Self {
+    pub(crate) fn with_max_depth(mut self, depth: u32) -> Self {
         self.max_depth = depth;
         self
     }
 
     /// Allow aggregate functions.
-    pub fn with_aggregates(mut self, allow: bool) -> Self {
+    pub(crate) fn with_aggregates(mut self, allow: bool) -> Self {
         self.allow_aggregates = allow;
         self
     }
 
     /// Set the target data type.
-    pub fn with_target_type(mut self, data_type: Option<DataType>) -> Self {
+    fn with_target_type(mut self, data_type: Option<DataType>) -> Self {
         self.target_type = data_type;
         self
     }
 
     /// Set the expression profile.
-    pub fn with_profile(mut self, profile: ExpressionProfile) -> Self {
+    pub(crate) fn with_profile(mut self, profile: ExpressionProfile) -> Self {
         self.profile = profile;
         self
     }

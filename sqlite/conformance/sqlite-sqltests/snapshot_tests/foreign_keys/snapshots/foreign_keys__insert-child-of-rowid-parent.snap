@@ -26,7 +26,7 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
    9  NewRowid        0   2   0                                  0  r[2]=rowid
   10  Affinity        3   2   0                                  0  r[3..5] = D, D
   11  NotExists       0  13   2                                  0
-  12  Halt         1555   0   0  c_rowid.id                      0
+  12  Halt         1555   0   0  c_rowid.id                      0  ABORT
   13  MakeRecord      3   2   5                                  0  r[5]=mkrec(r[3..4])
   14  IsNull          4  23   0                                  0  if (r[4]==NULL) goto 23
   15  OpenRead        1   2   0  k(2,B,B)                        0  =p_rowid, root=2, iDb=0
@@ -36,7 +36,7 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
   19  Close           1   0   0                                  0
   20  Goto            0  23   0                                  0
   21  Close           1   0   0                                  0
-  22  Halt          787   0   0  FOREIGN KEY constraint failed   0
+  22  Halt          787   0   0  FOREIGN KEY constraint failed   0  ABORT
   23  Insert          0   5   2  c_rowid                         8  intkey=r[2] data=r[5]
   24  Goto            0  25   0                                  0
   25  Goto            0  26   0                                  0

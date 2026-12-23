@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerCoordinationOpenMode {
+pub(crate) enum WorkerCoordinationOpenMode {
     Exclusive,
     MultiProcess,
 }
@@ -12,11 +12,11 @@ pub enum WorkerCoordinationOpenMode {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerStartupTelemetry {
     pub loaded_from_disk_scan: bool,
-    pub reopened_max_frame: u64,
+    pub(crate) reopened_max_frame: u64,
     pub reopened_nbackfills: u64,
     pub reopened_checkpoint_seq: u32,
-    pub coordination_open_mode: Option<WorkerCoordinationOpenMode>,
-    pub sanitized_backfill_proof_on_open: bool,
+    pub(crate) coordination_open_mode: Option<WorkerCoordinationOpenMode>,
+    pub(crate) sanitized_backfill_proof_on_open: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +24,12 @@ pub struct WorkerSharedWalSnapshot {
     pub max_frame: u64,
     pub nbackfills: u64,
     pub checkpoint_seq: u32,
-    pub frame_index_overflowed: bool,
+    pub(crate) frame_index_overflowed: bool,
 }
 
 /// Command sent from coordinator to worker over stdin.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum WorkerCommand {
+pub(crate) enum WorkerCommand {
     /// Execute a SQL statement and return the result.
     Execute { connection_idx: usize, sql: String },
     /// Disable connection-level automatic checkpointing.
@@ -56,7 +56,7 @@ pub enum WorkerCommand {
 
 /// Response sent from worker to coordinator over stdout.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum WorkerResponse {
+pub(crate) enum WorkerResponse {
     /// Worker has initialized and is ready to accept commands.
     Ready {
         telemetry: WorkerStartupTelemetry,
@@ -83,7 +83,7 @@ pub enum WorkerResponse {
 
 impl WorkerResponse {
     /// Convert this response into an `OpResult` for the property system.
-    pub fn into_op_result(self) -> Result<Vec<Vec<Value>>, LimboError> {
+    pub(crate) fn into_op_result(self) -> Result<Vec<Vec<Value>>, LimboError> {
         match self {
             WorkerResponse::Ok { rows } => Ok(rows),
             WorkerResponse::Error {
@@ -110,7 +110,7 @@ impl WorkerResponse {
 /// `SequenceExhausted` sends its sequence name and its limit, on two lines;
 /// the direction rides in the error kind. `DependentObjects` sends what was dropped and then each
 /// dependent object, one per line.
-pub fn limbo_error_to_message(err: &LimboError) -> String {
+pub(crate) fn limbo_error_to_message(err: &LimboError) -> String {
     match err {
         LimboError::SequenceExhausted(exhausted) => {
             format!("{}\n{}", exhausted.name, exhausted.limit)
@@ -133,7 +133,7 @@ pub fn limbo_error_to_message(err: &LimboError) -> String {
 }
 
 /// Classify a `LimboError` into an error_kind string for the protocol.
-pub fn limbo_error_to_kind(err: &LimboError) -> &'static str {
+pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
     match err {
         LimboError::Busy => "Busy",
         LimboError::BusySnapshot => "BusySnapshot",
@@ -142,7 +142,9 @@ pub fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::SchemaUpdated => "SchemaUpdated",
         LimboError::SchemaConflict => "SchemaConflict",
         LimboError::TableLocked => "TableLocked",
-        LimboError::InvalidArgument(_) => "InvalidArgument",
+        LimboError::InvalidArgument(_)
+        | LimboError::UndefinedIndex { .. }
+        | LimboError::UndefinedDatabase { .. } => "InvalidArgument",
         LimboError::Constraint(_) => "Constraint",
         LimboError::Corrupt(_) => "Corrupt",
         LimboError::ReadOnly => "ReadOnly",
@@ -150,9 +152,9 @@ pub fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::InternalError(_) => "InternalError",
         LimboError::Conflict(_) => "Conflict",
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
-        LimboError::ParseError(_) => "ParseError",
+        err if err.is_parse_error() => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
-        LimboError::TxError(_) => "TxError",
+        LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. } => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",
         LimboError::NoActiveTransaction { .. } => "NoActiveTransactionRollback",

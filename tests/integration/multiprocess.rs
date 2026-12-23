@@ -2,6 +2,7 @@ use std::process::Command;
 use std::time::Duration;
 use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
+use turso_core::storage::sqlite3_ondisk::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 use turso_core::sync::Arc;
 use turso_core::*;
 use turso_sqlite::SqliteDialect;
@@ -2198,6 +2199,242 @@ fn checkpoints_and_reads_stay_correct_while_a_reader_holds_a_late_wal_frame() {
         get_rows(&fresh, "PRAGMA integrity_check")[0][0].to_string(),
         "ok"
     );
+}
+
+const MULTIPROCESS_SPILLING_WRITER_CHILD_TEST: &str =
+    "multiprocess::multiprocess_spilling_writer_child_process";
+
+/// Child of `next_writer_after_killed_writer_whose_spills_overwrote_frames_commits`:
+/// starts a write transaction whose spills write over its own frames, reports
+/// readiness and waits until the parent kills it.
+#[test]
+fn multiprocess_spilling_writer_child_process() {
+    let Some(db_path) = std::env::var_os("TURSO_MULTIPROCESS_DB_PATH") else {
+        return;
+    };
+    let ready_file = std::env::var_os("TURSO_MULTIPROCESS_READY_FILE")
+        .map(std::path::PathBuf::from)
+        .expect("the parent sets TURSO_MULTIPROCESS_READY_FILE");
+    let db = open_multiprocess_db(multiprocess_test_io(), db_path.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA cache_size=200").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DELETE FROM t WHERE id % 2 = 0").unwrap();
+    std::fs::write(&ready_file, b"ready").unwrap();
+    // The parent kills this process. It must not end by itself: an unwind
+    // drops the connection, which rolls back the transaction.
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A writer process killed in a transaction whose spills wrote over frames
+/// leaves frames with stale (zero) checksums after the last committed frame.
+/// Recovery must ignore them. The next writer, in a process that stays alive,
+/// must commit over them, also with spills that write over frames, and WAL
+/// recovery by Turso and by SQLite must then give its committed state.
+#[test]
+fn next_writer_after_killed_writer_whose_spills_overwrote_frames_commits() {
+    const ROWS: i64 = 4_000;
+    const PAGE_SIZE: usize = 512;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("mp-killed-spilling-writer.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let wal_path = dir.path().join("mp-killed-spilling-writer.db-wal");
+    let ready_file = dir.path().join("spilled");
+
+    let db = open_multiprocess_db(multiprocess_test_io(), db_path_str).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // Small pages and a small cache make a large DELETE spill the same index
+    // pages many times. The UPDATE after the checkpoint is too small to spill.
+    // Its frames stay in the WAL, so that a spill that writes over one of
+    // them loses updated rows.
+    for sql in [
+        format!("PRAGMA page_size={PAGE_SIZE}"),
+        "PRAGMA cache_size=200".to_string(),
+        "PRAGMA wal_autocheckpoint=0".to_string(),
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+        "CREATE INDEX t_v ON t(v)".to_string(),
+        format!(
+            "INSERT INTO t SELECT value, printf('%08d', (value * 7919) % {ROWS})
+             FROM generate_series(1, {ROWS})"
+        ),
+        "PRAGMA wal_checkpoint(TRUNCATE)".to_string(),
+        "UPDATE t SET v = v || 'c' WHERE id % 100 = 1".to_string(),
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let committed_max_frame = wal_max_frame(&conn);
+    let updated_ids = |id: &i64| id % 100 == 1;
+    let before = RowCounts {
+        rows: ROWS,
+        updated: (1..=ROWS).filter(updated_ids).count() as i64,
+    };
+    assert_eq!(count_rows(&conn), before);
+    assert_eq!(recover_copies_and_count_rows(&db_path, &wal_path), before);
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg(MULTIPROCESS_SPILLING_WRITER_CHILD_TEST)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("TURSO_MULTIPROCESS_DB_PATH", &db_path)
+        .env("TURSO_MULTIPROCESS_READY_FILE", &ready_file)
+        .spawn()
+        .unwrap();
+    wait_for_ready_child(&mut child, &ready_file);
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGKILL: i32 = 9;
+        assert_eq!(
+            status.signal(),
+            Some(SIGKILL),
+            "the kill must end the child"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(!status.success(), "the kill must end the child: {status:?}");
+
+    let frame_size = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+    // The frame header ends with the two checksum words.
+    let has_zero_checksum =
+        |frame: &[u8]| frame[WAL_FRAME_HEADER_SIZE - 8..WAL_FRAME_HEADER_SIZE] == [0; 8];
+    let uncommitted_start = WAL_HEADER_SIZE + committed_max_frame as usize * frame_size;
+    let killed_writer_wal = std::fs::read(&wal_path).unwrap();
+    let killed_writer_frames = || killed_writer_wal[uncommitted_start..].chunks_exact(frame_size);
+    assert!(
+        killed_writer_frames().any(has_zero_checksum),
+        "precondition: the killed writer must leave frames with stale checksums, \
+         which only a spill that writes over a frame makes"
+    );
+
+    assert_eq!(recover_copies_and_count_rows(&db_path, &wal_path), before);
+    assert_eq!(count_rows(&conn), before);
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DELETE FROM t WHERE id % 3 = 0").unwrap();
+    let next_writer_wal = std::fs::read(&wal_path).unwrap();
+    assert!(
+        next_writer_wal[uncommitted_start..]
+            .chunks_exact(frame_size)
+            .enumerate()
+            .any(|(index, frame)| {
+                has_zero_checksum(frame) && killed_writer_frames().nth(index) != Some(frame)
+            }),
+        "precondition: the next writer must write frames with stale checksums, \
+         which only a spill that writes over its own frame makes"
+    );
+    conn.execute("COMMIT").unwrap();
+    let after = RowCounts {
+        rows: ROWS - ROWS / 3,
+        updated: (1..=ROWS)
+            .filter(|id| updated_ids(id) && id % 3 != 0)
+            .count() as i64,
+    };
+    assert_eq!(count_rows(&conn), after);
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(),
+        "ok"
+    );
+    assert_eq!(recover_copies_and_count_rows(&db_path, &wal_path), after);
+}
+
+/// Waits until `child` creates `ready_file`. Kills the child if it does not
+/// do so in time, and reports its exit status if it ends before.
+fn wait_for_ready_child(child: &mut std::process::Child, ready_file: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ready_file.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the child ended before it was ready: {status:?}");
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("timed out waiting for {}", ready_file.display());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The number of rows of `t`, and of the rows that the UPDATE in the setup of
+/// `next_writer_after_killed_writer_whose_spills_overwrote_frames_commits`
+/// changed.
+#[derive(Debug, PartialEq)]
+struct RowCounts {
+    rows: i64,
+    updated: i64,
+}
+
+const ROW_COUNTS_QUERY: &str = "SELECT count(*), sum(v LIKE '%c') FROM t";
+
+fn count_rows(conn: &Arc<Connection>) -> RowCounts {
+    let rows = get_rows(conn, ROW_COUNTS_QUERY);
+    let [Value::Numeric(Numeric::Integer(count)), Value::Numeric(Numeric::Integer(updated))] =
+        rows[0][..]
+    else {
+        panic!("expected two integers, got {rows:?}");
+    };
+    RowCounts {
+        rows: count,
+        updated,
+    }
+}
+
+/// Copies the database file and its WAL into a new directory, without the
+/// `-tshm` coordination file, as a crash of all processes leaves them: the OS
+/// keeps every write, but no process state survives. Opens the copy with
+/// Turso and with SQLite, which both recover the WAL from the file. Checks
+/// that both agree and that the database is intact.
+#[track_caller]
+fn recover_copies_and_count_rows(
+    db_path: &std::path::Path,
+    wal_path: &std::path::Path,
+) -> RowCounts {
+    let copy_dir = tempfile::tempdir().unwrap();
+    let turso_copy = copy_dir.path().join("turso.db");
+    let sqlite_copy = copy_dir.path().join("sqlite.db");
+    for copy in [&turso_copy, &sqlite_copy] {
+        std::fs::copy(db_path, copy).unwrap();
+        std::fs::copy(wal_path, copy.with_extension("db-wal")).unwrap();
+    }
+
+    let db = open_multiprocess_db(multiprocess_test_io(), turso_copy.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(),
+        "ok",
+        "Turso integrity_check of the recovered copy"
+    );
+    let turso_counts = count_rows(&conn);
+
+    let sqlite = rusqlite::Connection::open(&sqlite_copy).unwrap();
+    let integrity: String = sqlite
+        .query_row("PRAGMA integrity_check", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        integrity, "ok",
+        "SQLite integrity_check of the recovered copy"
+    );
+    let sqlite_counts = sqlite
+        .query_row(ROW_COUNTS_QUERY, (), |r| {
+            Ok(RowCounts {
+                rows: r.get(0)?,
+                updated: r.get(1)?,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        sqlite_counts, turso_counts,
+        "SQLite must recover the same state as Turso"
+    );
+    turso_counts
 }
 
 fn coordination_open_mode(db: &Database) -> Option<SharedWalCoordinationOpenTelemetryMode> {

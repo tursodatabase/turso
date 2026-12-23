@@ -1,0 +1,245 @@
+@database :memory:
+
+# `x IN (subquery)` compares with the `=` operator of the two types. Two
+# values that the comparison function of the operator family finds equal
+# match, also when their stored forms differ: 1.0 and 1.00, NaN and NaN,
+# 0 and -0, '1 day' and '24 hours'. NULL on the left side, or a NULL in the
+# subquery and no match, gives NULL. The expected rows are PostgreSQL 18.7's.
+
+setup numerics {
+    CREATE TABLE na (id int, n numeric);
+    CREATE TABLE nb (n numeric);
+    INSERT INTO na VALUES (1, 1.0), (2, 2.5), (3, NULL), (4, 'NaN'), (5, 0);
+    INSERT INTO nb VALUES (1.00), (9), (-0.000), ('NaN');
+}
+
+@setup numerics
+test numeric-in-a-subquery-matches-equal-values-of-other-scales {
+    SELECT id FROM na WHERE n IN (SELECT n FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE n NOT IN (SELECT n FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE n = ANY (SELECT n FROM nb) ORDER BY id;
+    SELECT 1.000 IN (SELECT n FROM nb), 2 IN (SELECT n FROM nb);
+}
+expect {
+    1
+    4
+    5
+    2
+    1
+    4
+    5
+    t|f
+}
+
+@setup numerics
+test numeric-in-a-subquery-with-nulls {
+    SELECT id, n IN (SELECT n FROM nb), n NOT IN (SELECT n FROM nb) FROM na ORDER BY id;
+    SELECT id, n IN (SELECT n FROM nb UNION ALL SELECT NULL), n NOT IN (SELECT n FROM nb UNION ALL SELECT NULL) FROM na ORDER BY id;
+    SELECT id, n IN (SELECT n FROM nb WHERE false), n NOT IN (SELECT n FROM nb WHERE false) FROM na ORDER BY id;
+}
+expect {
+    1|t|f
+    2|f|t
+    3||
+    4|t|f
+    5|t|f
+    1|t|f
+    2||
+    3||
+    4|t|f
+    5|t|f
+    1|f|t
+    2|f|t
+    3|f|t
+    4|f|t
+    5|f|t
+}
+
+@setup numerics
+test numeric-in-a-subquery-with-an-index-on-the-left-column {
+    CREATE INDEX na_n ON na (n);
+    SELECT id FROM na WHERE n IN (SELECT n FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE n NOT IN (SELECT n FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE n IN (SELECT n FROM nb WHERE n > 0) ORDER BY id;
+}
+expect {
+    1
+    4
+    5
+    2
+    1
+    4
+}
+
+@setup numerics
+test numeric-in-a-subquery-of-other-modifiers-and-types {
+    SELECT id FROM na WHERE n IN (SELECT n::numeric(10,3) FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE n::numeric(5,1) IN (SELECT n FROM nb) ORDER BY id;
+    SELECT id FROM na WHERE id IN (SELECT n FROM nb) ORDER BY id;
+}
+expect {
+    1
+    4
+    5
+    1
+    4
+    5
+    1
+}
+
+@setup numerics
+test numeric-in-a-subquery-in-delete-and-update {
+    DELETE FROM na WHERE n IN (SELECT n FROM nb WHERE n = 1);
+    UPDATE na SET id = id + 10 WHERE n IN (SELECT n FROM nb);
+    SELECT id FROM na ORDER BY id;
+}
+expect {
+    2
+    3
+    14
+    15
+}
+
+setup moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE ea (id int, m mood);
+    CREATE TABLE eb (m mood);
+    INSERT INTO ea VALUES (1, 'sad'), (2, 'ok'), (3, NULL), (4, 'happy');
+    INSERT INTO eb VALUES ('ok'), ('happy');
+}
+
+@setup moods
+test enum-in-a-subquery {
+    SELECT id FROM ea WHERE m IN (SELECT m FROM eb) ORDER BY id;
+    SELECT id FROM ea WHERE m = ANY (SELECT m FROM eb WHERE m > 'ok') ORDER BY id;
+    SELECT id, m IN (SELECT m FROM eb), m NOT IN (SELECT m FROM eb) FROM ea ORDER BY id;
+    SELECT id, m NOT IN (SELECT m FROM eb UNION ALL SELECT NULL) FROM ea ORDER BY id;
+}
+expect {
+    2
+    4
+    4
+    1|f|t
+    2|t|f
+    3||
+    4|t|f
+    1|
+    2|f
+    3|
+    4|f
+}
+
+setup floats {
+    CREATE TABLE fa (id int, f float8);
+    CREATE TABLE fb (f float8);
+    INSERT INTO fa VALUES (1, 0), (2, 'NaN'), (3, NULL), (4, 1.5), (5, '-0'), (6, 'Infinity');
+    INSERT INTO fb VALUES ('-0'), ('NaN'), (1.5);
+}
+
+@setup floats
+test float8-in-a-subquery-matches-nan-and-minus-zero {
+    SELECT id FROM fa WHERE f IN (SELECT f FROM fb) ORDER BY id;
+    SELECT id, f IN (SELECT f FROM fb), f NOT IN (SELECT f FROM fb) FROM fa ORDER BY id;
+    CREATE INDEX fa_f ON fa (f);
+    SELECT id FROM fa WHERE f IN (SELECT f FROM fb) ORDER BY id;
+    SELECT id FROM fa WHERE f NOT IN (SELECT f FROM fb) ORDER BY id;
+    SELECT id FROM fa WHERE f IN (SELECT 0::int4) ORDER BY id;
+}
+expect {
+    1
+    2
+    4
+    5
+    1|t|f
+    2|t|f
+    3||
+    4|t|f
+    5|t|f
+    6|f|t
+    1
+    2
+    4
+    5
+    6
+    1
+    5
+}
+
+# float8 = float4 is an operator between two types whose stored values the
+# engine does not order as their family does, so the probe calls float84eq on
+# each value of the subquery.
+@setup floats
+test float8-in-a-subquery-of-float4 {
+    SELECT id FROM fa WHERE f IN (SELECT f::float4 FROM fb) ORDER BY id;
+}
+expect {
+    1
+    2
+    4
+    5
+}
+
+setup intervals {
+    CREATE TABLE ia (id int, v interval);
+    CREATE TABLE ib (v interval);
+    INSERT INTO ia VALUES (1, '1 day'), (2, '24 hours'), (3, NULL), (4, '1 mon'), (5, '30 days'), (6, '2 days');
+    INSERT INTO ib VALUES ('86400 seconds'), ('720 hours');
+}
+
+@setup intervals
+test interval-in-a-subquery-matches-equal-spans {
+    SELECT id FROM ia WHERE v IN (SELECT v FROM ib) ORDER BY id;
+    SELECT id, v IN (SELECT v FROM ib), v NOT IN (SELECT v FROM ib) FROM ia ORDER BY id;
+    CREATE INDEX ia_v ON ia (v);
+    SELECT id FROM ia WHERE v IN (SELECT v FROM ib) ORDER BY id;
+    SELECT id FROM ia WHERE v NOT IN (SELECT v FROM ib UNION ALL SELECT NULL) ORDER BY id;
+}
+expect {
+    1
+    2
+    4
+    5
+    1|t|f
+    2|t|f
+    3||
+    4|t|f
+    5|t|f
+    6|f|t
+    1
+    2
+    4
+    5
+}
+
+setup texts {
+    CREATE TABLE ta (id int, t text COLLATE "pg_unicode_fast", c text COLLATE "C");
+    CREATE TABLE tb (t text COLLATE "pg_unicode_fast", c text COLLATE "C", d text);
+    INSERT INTO ta VALUES (1, 'a', 'a'), (2, 'B', 'B'), (3, NULL, NULL), (4, 'b', 'b');
+    INSERT INTO tb VALUES ('b', 'b', 'b'), ('A', 'A', 'A');
+}
+
+@setup texts
+test text-in-a-subquery-with-one-collation {
+    SELECT id FROM ta WHERE t IN (SELECT t FROM tb) ORDER BY id;
+    SELECT id FROM ta WHERE c IN (SELECT c FROM tb) ORDER BY id;
+    SELECT id, t NOT IN (SELECT t FROM tb) FROM ta ORDER BY id;
+}
+expect {
+    4
+    4
+    1|t
+    2|t
+    3|
+    4|f
+}
+
+# The comparison has the collation C, and the stored values of the subquery
+# have the default collation, so the probe calls texteq with the collation C on
+# each value of the subquery.
+@setup texts
+test text-in-a-subquery-of-another-collation {
+    SELECT id FROM ta WHERE c IN (SELECT d FROM tb) ORDER BY id;
+}
+expect {
+    4
+}
