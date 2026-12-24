@@ -756,15 +756,74 @@ pub(crate) fn extract_cte_columns(
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {
     let mut ctes = outer_ctes.clone();
-    for cte in with.iter().flat_map(|with| &with.ctes) {
-        let mut derived = extract_view_columns_inner(namespace, &cte.select, schemas, &ctes)?;
-        derived.rename_columns(&cte.columns);
-        ctes.insert(
-            normalize_ident(schemas.ident_rules(), cte.tbl_name.as_str()),
-            derived,
-        );
+    let Some(with) = with else {
+        return Ok(ctes);
+    };
+    let names: Vec<String> = with
+        .ctes
+        .iter()
+        .map(|cte| normalize_ident(schemas.ident_rules(), cte.tbl_name.as_str()))
+        .collect();
+    // As in SQLite, the SELECT of a CTE reads each CTE of its WITH clause,
+    // also a later one, as `t` in `WITH u AS (SELECT a FROM t), t AS
+    // (SELECT 5 AS a) SELECT a FROM u`. So the columns of a CTE are found
+    // after the columns of the CTEs that it reads.
+    let mut states = vec![CteState::Unread; with.ctes.len()];
+    for index in 0..with.ctes.len() {
+        add_cte_columns(
+            namespace,
+            with,
+            &names,
+            index,
+            schemas,
+            &mut states,
+            &mut ctes,
+        )?;
     }
     Ok(ctes)
+}
+
+/// How far [add_cte_columns] got with a CTE.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CteState {
+    Unread,
+    Reading,
+    Read,
+}
+
+/// Adds the columns of the CTE `index` of `with`, whose CTEs have the
+/// normalized names `names`, to `ctes`, after the columns of the CTEs of
+/// `with` that its SELECT reads. In a cycle of CTEs, which SQLite refuses,
+/// the SELECT of a CTE reads only the CTEs that are not in the cycle.
+fn add_cte_columns(
+    namespace: NamespaceId,
+    with: &ast::With,
+    names: &[String],
+    index: usize,
+    schemas: SourceSchemas,
+    states: &mut [CteState],
+    ctes: &mut HashMap<String, ViewColumnSchema>,
+) -> Result<()> {
+    if states[index] != CteState::Unread {
+        return Ok(());
+    }
+    states[index] = CteState::Reading;
+    let cte = &with.ctes[index];
+    let mut read: Vec<usize> = referenced_tables(schemas.ident_rules(), &cte.select)
+        .into_iter()
+        .filter(|(qualifier, _)| qualifier.is_none())
+        .filter_map(|(_, name)| names.iter().position(|cte_name| *cte_name == name))
+        .filter(|&read| read != index)
+        .collect();
+    read.sort_unstable();
+    for read in read {
+        add_cte_columns(namespace, with, names, read, schemas, states, ctes)?;
+    }
+    let mut derived = extract_view_columns_inner(namespace, &cte.select, schemas, ctes)?;
+    derived.rename_columns(&cte.columns);
+    ctes.insert(names[index].clone(), derived);
+    states[index] = CteState::Read;
+    Ok(())
 }
 
 /// The names of the columns of `select_table`, as the statements wrote them.

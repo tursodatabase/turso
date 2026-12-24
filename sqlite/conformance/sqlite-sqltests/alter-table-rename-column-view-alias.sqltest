@@ -1494,6 +1494,42 @@ expect {
     7
 }
 
+# As in SQLite, the SELECT of a CTE reads each CTE of its WITH clause, also
+# a later one. So `t` in the SELECT of `u` names the CTE `t`, and the rename
+# keeps the view and the TEMP view.
+test rename-column-keeps-views-whose-cte-reads-a-later-cte {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE VIEW v AS SELECT a FROM (WITH u AS (SELECT a FROM t), t AS (SELECT 5 AS a) SELECT a FROM u);
+    CREATE TEMP VIEW tv AS SELECT a FROM (WITH u AS (SELECT a FROM t), t AS (SELECT 5 AS a) SELECT a FROM u);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+    SELECT * FROM tv;
+}
+expect {
+    5
+    5
+}
+
+# A trigger reads the CTEs of a WITH clause in the same way, so the rename
+# keeps its names. The table `u` lets the rename read the trigger: as on
+# main, the rename refuses a trigger that reads a CTE whose name no table
+# has.
+test rename-column-keeps-trigger-names-of-a-cte-that-reads-a-later-cte {
+    CREATE TABLE t(a);
+    CREATE TABLE u(z);
+    CREATE TABLE w(d);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON w BEGIN INSERT INTO log SELECT a FROM (WITH u AS (SELECT a FROM t), t AS (SELECT 5 AS a) SELECT a FROM u); END;
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO w VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
 # The body of a TEMP view gives its columns. The schema of temp does not give
 # the columns of a table of main, so a TEMP view or trigger that reads such a
 # TEMP view takes the new name through it, as through a view of main.

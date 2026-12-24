@@ -470,6 +470,20 @@ expect {
     z
 }
 
+# As in SQLite, the SELECT of a CTE reads each CTE of its WITH clause, also a
+# later one. So `t` in the SELECT of `u` names the CTE `t`, and the view has
+# its column `b`.
+test view-columns-of-a-cte-that-reads-a-later-cte {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS WITH u AS (SELECT * FROM t), t AS (SELECT 1 AS b) SELECT * FROM u;
+    SELECT name FROM pragma_table_info('v');
+    SELECT * FROM v;
+}
+expect {
+    b
+    1
+}
+
 test drop-view-finds-temp-view-with-unqualified-name {
     CREATE TABLE t(x);
     CREATE TEMP VIEW tv AS SELECT x FROM t;
