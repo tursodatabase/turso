@@ -979,6 +979,7 @@ impl LimboError {
             | Self::SchemaUpdated
             | Self::SchemaConflict
             | Self::Page1NotAlloc
+            | Self::JournalModeUncertain
             | Self::TxTerminated
             | Self::WriteWriteConflict
             | Self::CommitDependencyAborted
