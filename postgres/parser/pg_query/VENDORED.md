@@ -58,6 +58,12 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   `REGENERATE_PROTOBUF` is set. In pg_query, it also does this each time
   `protoc` is installed. `protobuf.rs` is in git here, so a build must not
   change it.
+- When it regenerates `protobuf.rs`, `build.rs` passes the variants of the
+  SQL `node::Node` enum to `define_node!` in `postgres/parser/node.rs`. The
+  macro uses the tags and types from the schema. It gives each variant its
+  own stack frame for decoding and cloning. It checks the available stack
+  before renewing Prost's recursion budget. The other enums keep the
+  generated code.
 - In `libpg_query/src/`, `pg_query_internal.h` sets a separate limit of 640
   messages for SQL output. `pg_query_outfuncs_protobuf.c` applies it before
   Rust decodes the tree. Keep this change when copying `src/` again. The

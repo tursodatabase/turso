@@ -9,6 +9,7 @@ pub mod errcodes;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
+mod node;
 // A copy of the crate pg_query: see pg_query/VENDORED.md. The copy keeps the
 // upstream code. Thus rustfmt does not format it, and clippy allows the lints
 // that the upstream code breaks. The copy calls the C functions of

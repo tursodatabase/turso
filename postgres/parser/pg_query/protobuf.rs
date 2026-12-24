@@ -26,9 +26,7 @@ pub struct Node {
 }
 /// Nested message and enum types in `Node`.
 pub mod node {
-    #[derive(serde::Serialize)]
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Node {
+    crate::node::define_node! {
         #[prost(message, tag = "1")]
         Alias(super::Alias),
         #[prost(message, tag = "2")]
