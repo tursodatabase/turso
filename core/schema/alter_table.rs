@@ -3,8 +3,8 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
-    extract_view_columns_inner, takes_renamed_column_name, SourceSchemas, ViewColumnSchema,
-    ViewTable,
+    extract_cte_columns, extract_view_columns_inner, takes_renamed_column_name, SourceSchemas,
+    ViewColumnSchema, ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -151,6 +151,16 @@ mod rename_column_view {
         .rewrite_view_sql(view_sql)
     }
 
+    /// The CTEs that a SELECT of a view body reads.
+    #[derive(Clone, Default)]
+    struct ViewCtes {
+        /// The columns of each CTE from before the rename, as the view column
+        /// code finds them.
+        columns: HashMap<String, ViewColumnSchema>,
+        /// Each CTE as a FROM item.
+        items: HashMap<String, RenameFromItem>,
+    }
+
     /// Where a table or view that a view body reads is, see
     /// [ViewColumnRename::locate].
     struct ItemLocation<'a> {
@@ -212,13 +222,13 @@ mod rename_column_view {
 
             let rewrite_result = (|| -> Result<Option<RewrittenView>> {
                 let original_columns = self
-                    .output_columns(&select, &view_columns, false)?
+                    .output_columns(&select, &view_columns, false, &ViewCtes::default())?
                     .flat_columns()?;
 
-                let sql_changed = self.rewrite_select(&mut select, &[])?;
+                let sql_changed = self.rewrite_select(&mut select, &[], &ViewCtes::default())?;
 
                 let final_columns: crate::alloc::Vec<Column> = self
-                    .output_columns(&select, &view_columns, true)?
+                    .output_columns(&select, &view_columns, true, &ViewCtes::default())?
                     .columns
                     .into_iter()
                     .map(|vc| vc.column)
@@ -259,16 +269,31 @@ mod rename_column_view {
             &mut self,
             select: &mut ast::Select,
             outer_scopes: &[&[RenameFromItem]],
+            outer_ctes: &ViewCtes,
         ) -> Result<bool> {
             let mut changed = false;
 
-            let mut ctes: HashMap<String, RenameFromItem> = HashMap::default();
+            // The CTEs that the SELECT reads: those of its WITH clause, and
+            // those of the SELECTs around it, as in SQLite. So in
+            // `WITH t AS (SELECT a FROM u) SELECT * FROM (SELECT a FROM t)`,
+            // the subquery reads the CTE, not the table `t`.
+            let mut ctes = ViewCtes {
+                columns: extract_cte_columns(
+                    self.namespace,
+                    &select.with,
+                    self.schemas,
+                    &outer_ctes.columns,
+                )?,
+                items: outer_ctes.items.clone(),
+            };
             if let Some(ref mut with_clause) = select.with {
                 for cte in &mut with_clause.ctes {
-                    let before_cols = self.output_column_names(&cte.select, &cte.columns, false)?;
-                    changed |= self.rewrite_select(&mut cte.select, &[])?;
-                    let after_cols = self.output_column_names(&cte.select, &cte.columns, true)?;
-                    ctes.insert(
+                    let before_cols =
+                        self.output_column_names(&cte.select, &cte.columns, false, &ctes)?;
+                    changed |= self.rewrite_select(&mut cte.select, &[], &ctes)?;
+                    let after_cols =
+                        self.output_column_names(&cte.select, &cte.columns, true, &ctes)?;
+                    ctes.items.insert(
                         normalize_ident(self.rules(), cte.tbl_name.as_str()),
                         self.derived_item(&None, before_cols, &after_cols),
                     );
@@ -305,6 +330,7 @@ mod rename_column_view {
                     one_select,
                     sources.as_deref(),
                     outer_scopes,
+                    &ctes,
                     &mut changed,
                 )?;
             }
@@ -325,15 +351,21 @@ mod rename_column_view {
                     None => scope_sources,
                 };
                 if let Some(sources) = sources {
-                    self.rewrite_expr(&mut sorted_col.expr, sources, outer_scopes, &mut changed)?;
+                    self.rewrite_expr(
+                        &mut sorted_col.expr,
+                        sources,
+                        outer_scopes,
+                        &ctes,
+                        &mut changed,
+                    )?;
                 }
             }
 
             if let Some(sources) = scope_sources {
                 if let Some(ref mut limit) = select.limit {
-                    self.rewrite_expr(&mut limit.expr, sources, outer_scopes, &mut changed)?;
+                    self.rewrite_expr(&mut limit.expr, sources, outer_scopes, &ctes, &mut changed)?;
                     if let Some(ref mut offset) = limit.offset {
-                        self.rewrite_expr(offset, sources, outer_scopes, &mut changed)?;
+                        self.rewrite_expr(offset, sources, outer_scopes, &ctes, &mut changed)?;
                     }
                 }
             }
@@ -346,7 +378,7 @@ mod rename_column_view {
         fn rewrite_from_of(
             &mut self,
             one_select: &mut ast::OneSelect,
-            ctes: &HashMap<String, RenameFromItem>,
+            ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
             changed: &mut bool,
         ) -> Result<Option<Vec<RenameFromItem>>> {
@@ -368,6 +400,7 @@ mod rename_column_view {
             one_select: &mut ast::OneSelect,
             sources: Option<&[RenameFromItem]>,
             outer_scopes: &[&[RenameFromItem]],
+            ctes: &ViewCtes,
             changed: &mut bool,
         ) -> Result<()> {
             match one_select {
@@ -381,7 +414,7 @@ mod rename_column_view {
                 } => {
                     let sources = sources.expect("a SELECT has FROM items");
                     let mut rewrite = |expr: &mut ast::Expr| {
-                        self.rewrite_expr(expr, sources, outer_scopes, changed)
+                        self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)
                     };
                     for col in columns {
                         if let ast::ResultColumn::Expr(expr, _) = col {
@@ -417,7 +450,7 @@ mod rename_column_view {
                 ast::OneSelect::Values(values) => {
                     for row in values {
                         for expr in row {
-                            self.rewrite_expr(expr, &[], outer_scopes, changed)?;
+                            self.rewrite_expr(expr, &[], outer_scopes, ctes, changed)?;
                         }
                     }
                 }
@@ -428,7 +461,7 @@ mod rename_column_view {
         fn rewrite_from_clause(
             &mut self,
             from_clause: &mut ast::FromClause,
-            ctes: &HashMap<String, RenameFromItem>,
+            ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
             changed: &mut bool,
         ) -> Result<Vec<RenameFromItem>> {
@@ -453,14 +486,14 @@ mod rename_column_view {
             &mut self,
             join: &mut ast::JoinedSelectTable,
             sources: &mut Vec<RenameFromItem>,
-            ctes: &HashMap<String, RenameFromItem>,
+            ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
             changed: &mut bool,
         ) -> Result<()> {
             self.rewrite_from_item(&mut join.table, false, sources, ctes, outer_scopes, changed)?;
             match &mut join.constraint {
                 Some(ast::JoinConstraint::On(expr)) => {
-                    self.rewrite_expr(expr, sources, outer_scopes, changed)?;
+                    self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
                 }
                 Some(ast::JoinConstraint::Using(cols)) => {
                     let (right_source, left_sources) = sources
@@ -483,7 +516,7 @@ mod rename_column_view {
             select_table: &mut ast::SelectTable,
             starts_list: bool,
             sources: &mut Vec<RenameFromItem>,
-            ctes: &HashMap<String, RenameFromItem>,
+            ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
             changed: &mut bool,
         ) -> Result<()> {
@@ -548,7 +581,7 @@ mod rename_column_view {
             &mut self,
             select_table: &mut ast::SelectTable,
             visible_sources: &[RenameFromItem],
-            ctes: &HashMap<String, RenameFromItem>,
+            ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
             changed: &mut bool,
         ) -> Result<RenameFromItem> {
@@ -565,7 +598,7 @@ mod rename_column_view {
                     // column of another FROM item `t`.
                     let qualifier = item_qualifier(rules, alias, Some(&table_name_norm));
                     if written_db.is_none() {
-                        if let Some(cte) = ctes.get(&table_name_norm) {
+                        if let Some(cte) = ctes.items.get(&table_name_norm) {
                             return Ok(RenameFromItem {
                                 qualifier,
                                 ..cte.clone()
@@ -635,7 +668,7 @@ mod rename_column_view {
                     lateral,
                     ..
                 } => {
-                    let before_cols = self.output_column_names(select, &[], false)?;
+                    let before_cols = self.output_column_names(select, &[], false, ctes)?;
                     let lateral_scopes: Vec<&[RenameFromItem]> = if *lateral {
                         std::iter::once(visible_sources)
                             .chain(outer_scopes.iter().copied())
@@ -643,19 +676,19 @@ mod rename_column_view {
                     } else {
                         Vec::new()
                     };
-                    *changed |= self.rewrite_select(select, &lateral_scopes)?;
-                    let after_cols = self.output_column_names(select, &[], true)?;
+                    *changed |= self.rewrite_select(select, &lateral_scopes, ctes)?;
+                    let after_cols = self.output_column_names(select, &[], true, ctes)?;
                     Ok(self.derived_item(alias, before_cols, &after_cols))
                 }
                 ast::SelectTable::Sub(from_clause, alias) => {
-                    let before_cols = self.column_names_of_from_clause(from_clause, false)?;
+                    let before_cols = self.column_names_of_from_clause(from_clause, false, ctes)?;
                     self.rewrite_from_clause(from_clause, ctes, outer_scopes, changed)?;
-                    let after_cols = self.column_names_of_from_clause(from_clause, true)?;
+                    let after_cols = self.column_names_of_from_clause(from_clause, true, ctes)?;
                     Ok(self.derived_item(alias, before_cols, &after_cols))
                 }
                 ast::SelectTable::TableCall(name, args, alias, _) => {
                     for arg in args {
-                        self.rewrite_expr(arg, visible_sources, outer_scopes, changed)?;
+                        self.rewrite_expr(arg, visible_sources, outer_scopes, ctes, changed)?;
                     }
                     // A table-valued function has the columns of its table in
                     // the schema, as `value` of json_each, as the view column
@@ -731,6 +764,7 @@ mod rename_column_view {
             &self,
             from_clause: &ast::FromClause,
             apply_rename: bool,
+            ctes: &ViewCtes,
         ) -> Result<Vec<String>> {
             let dummy_select = ast::Select {
                 with: None,
@@ -748,7 +782,7 @@ mod rename_column_view {
                 order_by: Vec::new(),
                 limit: None,
             };
-            self.output_column_names(&dummy_select, &[], apply_rename)
+            self.output_column_names(&dummy_select, &[], apply_rename, ctes)
         }
 
         /// The names of the output columns of `select`; see [Self::output_columns].
@@ -757,30 +791,29 @@ mod rename_column_view {
             select: &ast::Select,
             explicit: &[ast::IndexedColumn],
             apply_rename: bool,
+            ctes: &ViewCtes,
         ) -> Result<Vec<String>> {
             Ok(self
-                .output_columns(select, explicit, apply_rename)?
+                .output_columns(select, explicit, apply_rename, ctes)?
                 .columns
                 .into_iter()
                 .map(|vc| vc.column.name)
                 .collect())
         }
 
-        /// The output columns of `select`, named by `explicit` where it has a
-        /// name. With `apply_rename`, a column that is the renamed column of
-        /// the target table has the new name.
+        /// The output columns of `select`, a SELECT that reads the CTEs
+        /// `ctes`, named by `explicit` where it has a name. With
+        /// `apply_rename`, a column that is the renamed column of the target
+        /// table has the new name.
         fn output_columns(
             &self,
             select: &ast::Select,
             explicit: &[ast::IndexedColumn],
             apply_rename: bool,
+            ctes: &ViewCtes,
         ) -> Result<ViewColumnSchema> {
-            let mut view_columns = extract_view_columns_inner(
-                self.namespace,
-                select,
-                self.schemas,
-                &HashMap::default(),
-            )?;
+            let mut view_columns =
+                extract_view_columns_inner(self.namespace, select, self.schemas, &ctes.columns)?;
             if apply_rename {
                 let is_target = |table: &ViewTable| {
                     self.is_target(
@@ -856,6 +889,7 @@ mod rename_column_view {
             expr: &mut ast::Expr,
             sources: &[RenameFromItem],
             outer_scopes: &[&[RenameFromItem]],
+            ctes: &ViewCtes,
             changed: &mut bool,
         ) -> Result<()> {
             let mut outer_scopes_for_subqueries: Vec<&[RenameFromItem]> =
@@ -870,7 +904,7 @@ mod rename_column_view {
                 | ast::Expr::Exists(select)
                 | ast::Expr::InSelect { rhs: select, .. } = e
                 {
-                    *changed |= self.rewrite_select(select, &outer_scopes_for_subqueries)?;
+                    *changed |= self.rewrite_select(select, &outer_scopes_for_subqueries, ctes)?;
                 }
                 Ok(WalkControl::Continue)
             })?;
