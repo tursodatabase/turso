@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11978
+# pg_get_indexdef and pg_index.indpred show partial index conditions as engine SQL
+
+@database :memory:
+
+test partial-index-indpred {
+    CREATE TABLE t6 (id int, owner text);
+    CREATE INDEX t6i ON t6 (id) WHERE owner LIKE 'a%';
+    SELECT pg_get_indexdef(indexrelid), pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = 't6i'::regclass;
+}
+expect {
+    CREATE INDEX t6i ON public.t6 USING btree (id) WHERE (owner ~~ 'a%'::text)|(owner ~~ 'a%'::text)
+}

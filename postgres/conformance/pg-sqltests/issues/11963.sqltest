@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11963
+# tursopg: pg_get_expr prints now () with a space
+
+@database :memory:
+
+test pg-get-expr-now {
+    CREATE TABLE d (a timestamptz DEFAULT now());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    now()
+}

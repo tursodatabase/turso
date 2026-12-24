@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10450
+# tursopg: CREATE TABLE AS / SELECT INTO create untyped columns
+
+@database :memory:
+
+test ctas-keeps-types {
+    CREATE TABLE s (b boolean, n numeric(5,2), ts timestamp);
+    CREATE TABLE n AS SELECT * FROM s;
+    INSERT INTO n VALUES ('garbage', 'x', 'y');
+}
+@sqlstate 22P02
+expect error {
+}
+
+test select-into-keeps-types {
+    CREATE TABLE s (b boolean, n numeric(5,2), ts timestamp);
+    SELECT * INTO n FROM s;
+    INSERT INTO n VALUES ('garbage', 'x', 'y');
+}
+@sqlstate 22P02
+expect error {
+}

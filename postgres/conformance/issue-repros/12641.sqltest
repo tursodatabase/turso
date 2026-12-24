@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12641
+# DROP TYPE or DROP TABLE succeeds while a view or default still uses the type
+
+@database :memory:
+
+@issue 12641
+test drop-table-used-by-regclass-view {
+    CREATE TABLE rc1(a int);
+    CREATE VIEW vr1 AS SELECT 'rc1'::regclass AS t;
+    DROP TABLE rc1;
+}
+@sqlstate 2BP01
+expect error {
+}

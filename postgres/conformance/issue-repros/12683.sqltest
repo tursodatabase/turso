@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12683
+# attnotnull of domain
+
+@database :memory:
+
+@issue 12683
+test attnotnull-domain {
+    CREATE DOMAIN d1 AS int NOT NULL; CREATE DOMAIN d2 AS d1; CREATE TABLE x(a d2);
+    SELECT attnotnull FROM pg_attribute WHERE attrelid='x'::regclass AND attnum=1;
+}
+expect {
+    f
+}

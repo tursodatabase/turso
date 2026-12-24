@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/12213
+# returning subquery snapshot
+
+@database :memory:
+
+@issue 12213
+test returning-subquery-snapshot {
+    CREATE TABLE u(a INTEGER PRIMARY KEY, b INT); INSERT INTO u VALUES(1,1);
+    INSERT INTO u VALUES(3,3),(4,4) RETURNING a,(SELECT count(*) FROM u) AS c;
+}
+expect {
+    3|1
+    4|1
+}
+
+@issue 12213
+test upsert-returning-subquery-snapshot {
+    CREATE TABLE u(a INTEGER PRIMARY KEY, b INT); INSERT INTO u VALUES(1,1);
+    INSERT INTO u VALUES(1,2) ON CONFLICT (a) DO UPDATE SET b=excluded.b RETURNING a,b,(SELECT x.b FROM u x WHERE x.a=u.a) AS d;
+}
+expect {
+    1|2|1
+}

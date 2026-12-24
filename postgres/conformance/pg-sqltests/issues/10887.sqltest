@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10887
+# postgres: text-to-bool cast and date + int operator give wrong values
+
+@database :memory:
+
+test text-to-bool {
+    SELECT 't'::bool, 'true'::bool;
+}
+expect {
+    t|t
+}
+
+test date-plus-int {
+    SELECT '2024-01-05'::date + 1;
+}
+expect {
+    2024-01-06
+}

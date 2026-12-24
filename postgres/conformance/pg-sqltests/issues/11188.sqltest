@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11188
+# A CHECK constraint that compares a boolean column with a function that returns boolean
+
+@database :memory:
+
+test check-boolean-vs-booleq {
+    CREATE TABLE c(b boolean CHECK (b = booleq(true,true)));
+    INSERT INTO c VALUES (true);
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+}

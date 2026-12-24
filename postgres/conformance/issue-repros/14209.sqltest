@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14209
+# duplicate from item name
+
+@database :memory:
+
+@issue 14209
+test duplicate-from-name {
+    CREATE TABLE f(a int); CREATE TABLE g(b int);
+    SELECT 1 FROM f x, g x;
+}
+@sqlstate 42712
+expect error {
+}

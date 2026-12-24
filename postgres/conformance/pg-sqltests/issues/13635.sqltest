@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13635
+# A cast of a function name to regproc returns 0 instead of the function
+
+@database :memory:
+
+test regproc-cast-of-schema-function {
+    CREATE SCHEMA su7;
+    CREATE FUNCTION su7.f() RETURNS int LANGUAGE sql AS 'select 7';
+    SELECT 'su7.f'::regproc::text;
+}
+expect {
+    su7.f
+}
+
+test regproc-cast-of-missing-function {
+    CREATE SCHEMA su7;
+    SELECT 'su7.nosuch'::regproc;
+}
+@sqlstate 42883
+expect error {
+}

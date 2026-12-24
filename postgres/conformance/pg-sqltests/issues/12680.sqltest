@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12680
+# psql \dD shows no Check for a domain, and pg_constraint lists no domain constraints
+
+@database :memory:
+
+test pg-constraint-domain-rows {
+    CREATE DOMAIN a AS int NOT NULL;
+    CREATE DOMAIN c AS text CONSTRAINT nn NOT NULL CHECK (VALUE <> '');
+    SELECT conname, contype FROM pg_constraint WHERE contypid IN (SELECT oid FROM pg_type WHERE typname IN ('a', 'c')) ORDER BY 1;
+}
+expect {
+    a_not_null|n
+    c_check|c
+    nn|n
+}

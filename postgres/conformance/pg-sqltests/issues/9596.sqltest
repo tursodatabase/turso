@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/9596
+# tursopg: CHECK on a boolean column rejects a comparison with a literal
+
+@database :memory:
+
+test check-boolean-eq-true {
+    CREATE TABLE t (b boolean CHECK (b = true));
+    INSERT INTO t VALUES (true);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
+test check-boolean-ne-false {
+    CREATE TABLE t (b boolean CHECK (b <> false));
+    INSERT INTO t VALUES (true);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}

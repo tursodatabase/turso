@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11648
+# Casting a string to an unknown type returns 0 instead of an error
+
+@database :memory:
+
+test cast-unknown-type {
+    SELECT 'q'::nosuch;
+}
+@sqlstate 42704
+expect error {
+}

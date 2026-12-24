@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12249
+# Every timestamptz expression loses its timestamptz type when it passes through a view, a FROM subquery, a CTE or CREATE TABLE AS
+
+@database :memory:
+
+test timestamptz-through-subquery {
+    CREATE TABLE t(id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2024-03-05 12:34:56.789+02');
+    SET TimeZone = 'UTC';
+    SELECT ts FROM (SELECT ts FROM t) s;
+}
+expect {
+    2024-03-05 10:34:56.789+00
+}
+
+test date-trunc-on-ctas-column {
+    CREATE TABLE t(id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2024-03-05 12:34:56.789+02');
+    SET TimeZone = 'UTC';
+    CREATE TABLE t5 AS SELECT ts FROM t;
+    SELECT date_trunc('day', ts) FROM t5;
+}
+expect {
+    2024-03-05 00:00:00+00
+}

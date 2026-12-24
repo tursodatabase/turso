@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11768
+# Casting the text 't' to boolean gives 0, and array literal to boolean[] fails
+
+@database :memory:
+
+test bool-t {
+    SELECT 't'::boolean;
+}
+expect {
+    t
+}
+
+test bool-array-cast {
+    SELECT '{t,f}'::boolean[]::text;
+}
+expect {
+    {t,f}
+}

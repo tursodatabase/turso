@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/12223
+# tursopg treats a bytea value as a nested array
+
+@database :memory:
+
+test bytea-unnest {
+    SELECT * FROM unnest(ARRAY['ab'::bytea, ''::bytea]);
+}
+expect {
+    \x6162
+    \x
+}
+
+test bytea-array-concat {
+    SELECT ARRAY['ab'::bytea] || 'x'::bytea;
+}
+expect {
+    {"\\\\x6162","\\\\x78"}
+}

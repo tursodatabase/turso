@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10428
+# tursopg: GREATEST/LEAST return NULL when any argument is NULL
+
+@database :memory:
+
+test greatest-least-skip-null {
+    SELECT greatest(1, NULL, 3), least(1, NULL, 3);
+}
+expect {
+    3|1
+}

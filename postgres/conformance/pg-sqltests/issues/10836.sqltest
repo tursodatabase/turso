@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10836
+# PG frontend has no assignment cast from double precision to integer columns
+
+@database :memory:
+
+test float8-to-int-column {
+    CREATE TABLE ti(a int);
+    INSERT INTO ti(a) VALUES (0.5::float8);
+    INSERT INTO ti(a) VALUES (2.6::float8);
+    SELECT a FROM ti ORDER BY a;
+}
+expect {
+    0
+    3
+}

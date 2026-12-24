@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11623
+# tursopg: ALTER TABLE RENAME changes a view that reads a column named user or localtime
+
+@database :memory:
+
+@issue 11623
+test rename-keeps-view-columns {
+    CREATE TABLE u ("user" text, "localtime" text, id int);
+    INSERT INTO u VALUES ('alice', 'noon', 1);
+    CREATE VIEW uv AS SELECT "user", "localtime", id FROM u;
+    ALTER TABLE u RENAME TO u2;
+    SELECT * FROM uv;
+}
+expect {
+    alice|noon|1
+}

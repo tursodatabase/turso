@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10275
+# arrays in json
+
+@database :memory:
+
+test json-agg-array {
+    CREATE TABLE a (arr text[]);
+    INSERT INTO a VALUES ('{x,y}');
+    SELECT json_agg(arr) FROM a;
+}
+expect {
+    [["x","y"]]
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11714
+# When a role that is not a superuser is set, nextval on missing sequence reports permission denied
+
+@database :memory:
+
+test nextval-missing-as-role {
+    CREATE ROLE r11714;
+    SET ROLE r11714;
+    SELECT nextval('nope');
+}
+@sqlstate 42P01
+expect error {
+}

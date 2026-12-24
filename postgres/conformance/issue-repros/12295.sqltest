@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12295
+# aggregate in HAVING of non-aggregate query
+
+@database :memory:
+
+@issue 12295
+test having-aggregate {
+    CREATE TABLE t(a int); INSERT INTO t VALUES (3);
+    SELECT a FROM t HAVING max(a) > 0;
+}
+@sqlstate 42803
+expect error {
+}

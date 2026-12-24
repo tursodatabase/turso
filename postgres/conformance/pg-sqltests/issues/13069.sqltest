@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13069
+# A cast of an array to another array type succeeds where PostgreSQL has no cast
+
+@database :memory:
+
+test int-array-to-jsonb-array {
+    SELECT ARRAY[1,2]::jsonb[];
+}
+@sqlstate 42846
+expect error {
+}
+
+test bool-array-to-bigint-array {
+    SELECT ARRAY[true]::bigint[];
+}
+@sqlstate 42846
+expect error {
+}

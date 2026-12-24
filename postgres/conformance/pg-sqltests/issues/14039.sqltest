@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14039
+# A whole-row or ctid reference in LIMIT reports an unknown column
+
+@database :memory:
+
+test limit-whole-row {
+    CREATE TABLE t (a int, b text);
+    SELECT a FROM t LIMIT t;
+}
+@sqlstate 42804
+expect error {
+}

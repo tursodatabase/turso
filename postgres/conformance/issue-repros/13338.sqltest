@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13338
+# SELECT * with JOIN ... USING gives the columns in SQLite order in tursopg
+
+@database :memory:
+
+@issue 13338
+test star-join-using-column-order {
+    CREATE TABLE t(a int, b int);
+    INSERT INTO t VALUES (1,2);
+    SELECT * FROM t t1 JOIN t t2 USING (b);
+}
+expect {
+    2|1|1
+}

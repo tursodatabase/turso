@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10095
+# PostgreSQL frontend: a STORED generated column returns NULL instead of the computed value
+
+@database :memory:
+
+test stored-generated-column {
+    CREATE TABLE u (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS ((a + 1) * 2) STORED);
+    INSERT INTO u (id,a) VALUES (1,1);
+    SELECT g FROM u;
+}
+expect {
+    4
+}

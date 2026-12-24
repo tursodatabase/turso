@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/12564
+# VALUES (1) ORDER BY 1 fails as a syntax error in tursopg but runs in PostgreSQL
+
+@database :memory:
+
+@issue 12564
+test values-order-by {
+    VALUES (1) ORDER BY 1;
+}
+expect {
+    1
+}
+
+@issue 12564
+test values-limit {
+    VALUES (1), (2) LIMIT 1;
+}
+expect {
+    1
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11033
+# chr(0) is accepted instead of failing with 54000
+
+@database :memory:
+
+test chr-zero {
+    SELECT length(chr(0));
+}
+@sqlstate 54000
+expect error {
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10493
+# tursopg: PostgresDialect::parse falls back to SQLite parsing when PG translation fails
+
+@database :memory:
+
+@issue 10493
+test alter-add-column-check {
+    CREATE TEMP TABLE t (a int);
+    ALTER TABLE t ADD COLUMN b int CHECK (b > 0);
+    INSERT INTO t(a, b) VALUES (1, -1);
+}
+@sqlstate 23514
+expect error {
+}

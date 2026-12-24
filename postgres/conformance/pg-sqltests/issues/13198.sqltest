@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13198
+# A type written as public.text is accepted although PostgreSQL has no such type
+
+@database :memory:
+
+test public-text-type {
+    CREATE TABLE t (a public.text);
+}
+@sqlstate 42704
+expect error {
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14208
+# INSERT INTO t AS x ... RETURNING x.a fails: missing FROM-clause entry
+
+@database :memory:
+
+@issue 14208
+test insert-alias-returning {
+    CREATE TABLE t(a int);
+    INSERT INTO t AS x VALUES (2) RETURNING x.a;
+}
+expect {
+    2
+}

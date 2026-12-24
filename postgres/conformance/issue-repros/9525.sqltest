@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/9525
+# WITH ORDINALITY is ignored, and ROWS FROM uses only its first function
+
+@database :memory:
+
+@issue 9525
+test rows-from-two-functions {
+    SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(5, 7)) AS r(p, q);
+}
+expect {
+    1|5
+    2|6
+    |7
+}

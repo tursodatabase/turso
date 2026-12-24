@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12517
+# a UNION of an integer arm and a numeric or float8 arm keeps integer values
+
+@database :memory:
+
+test union-numeric-division {
+    SELECT x / 2 FROM (SELECT 3 AS x UNION ALL SELECT 2.5) s ORDER BY 1 DESC LIMIT 1;
+}
+expect {
+    1.5000000000000000
+}
+
+test union-scalar-subquery-division {
+    SELECT (SELECT 3 UNION ALL SELECT 2.5 LIMIT 1) / 2;
+}
+expect {
+    1.5000000000000000
+}
+
+test union-float8-division {
+    SELECT (SELECT 5 UNION SELECT 2::float8 ORDER BY 1 DESC LIMIT 1) / 2;
+}
+expect {
+    2.5
+}

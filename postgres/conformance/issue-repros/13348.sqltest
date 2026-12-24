@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13348
+# drop column with table check
+
+@database :memory:
+
+@issue 13348
+test drop-column-check {
+    CREATE TABLE t (a int, b int, CHECK (b > 0));
+    ALTER TABLE t DROP COLUMN b;
+    SELECT conname FROM pg_constraint WHERE conrelid='t'::regclass AND contype='c';
+}
+expect {
+}

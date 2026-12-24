@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11943
+# tursopg: name values are not cut to 63 bytes
+
+@database :memory:
+
+test name-column {
+    CREATE TABLE tn (n name);
+    INSERT INTO tn VALUES (repeat('x', 70));
+    SELECT length(n) FROM tn;
+}
+expect {
+    63
+}
+
+test name-cast-multibyte {
+    SELECT length(repeat('é', 40)::name);
+}
+expect {
+    31
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11932
+# tursopg: pg_encoding_to_char returns UTF8 for every encoding ID except 0
+
+@database :memory:
+
+test encoding-names {
+    SELECT pg_encoding_to_char(0), pg_encoding_to_char(1), pg_encoding_to_char(999);
+}
+expect {
+    SQL_ASCII|EUC_JP|
+}

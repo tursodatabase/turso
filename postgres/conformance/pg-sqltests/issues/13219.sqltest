@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13219
+# generate_series timestamp
+
+@database :memory:
+
+test generate-series-timestamp {
+    CREATE TABLE t(s timestamp, e timestamp); INSERT INTO t VALUES ('2024-01-01','2024-01-03');
+    SELECT count(*) FROM (SELECT g FROM t, generate_series(t.s, t.e) g LIMIT 1000) x;
+}
+@sqlstate 42883
+expect error {
+}

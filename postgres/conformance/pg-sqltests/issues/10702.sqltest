@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10702
+# tursopg: float overflow returns inf instead of an error
+
+@database :memory:
+
+test float8-overflow {
+    SELECT 1e308::float8 * 10::float8;
+}
+@sqlstate 22003
+expect error {
+}
+
+test float4-overflow {
+    SELECT 3e38::float4 * 10::float4;
+}
+@sqlstate 22003
+expect error {
+}

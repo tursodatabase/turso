@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/10542
+# tursopg accepts CREATE VIEW that reads a missing column or table
+
+@database :memory:
+
+@issue 10542
+test view-missing-column {
+    CREATE TABLE t2 (a int);
+    CREATE VIEW vv AS SELECT nope FROM t2;
+}
+@sqlstate 42703
+expect error {
+}
+
+@issue 10542
+test schema-element-view-missing-table {
+    CREATE SCHEMA s5 CREATE TABLE t (a int) CREATE VIEW v AS SELECT a FROM nosuch;
+}
+@sqlstate 42P01
+expect error {
+}

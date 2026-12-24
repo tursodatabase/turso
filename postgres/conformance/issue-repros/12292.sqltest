@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12292
+# A recursive CTE whose recursive part is in parentheses with LIMIT or ORDER BY fails with circular reference
+
+@database :memory:
+
+@issue 12292
+test recursive-cte-parenthesized-limit {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM r WHERE n < 5 LIMIT 2)) SELECT n FROM r;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+}

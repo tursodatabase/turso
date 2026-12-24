@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11945
+# tursopg: coalesce of a date and a CASE of string literals returns the text unchecked
+
+@database :memory:
+
+test coalesce-date-case-literal {
+    SELECT coalesce(NULL::date, CASE WHEN true THEN 'garbage' END);
+}
+@sqlstate 42804
+expect error {
+}

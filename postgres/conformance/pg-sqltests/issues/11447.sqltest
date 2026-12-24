@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/11447
+# tursopg: smallint and bigint overflow gives no error, and bigint turns into a float
+
+@database :memory:
+
+test smallint-add-overflow {
+    CREATE TABLE s(x smallint);
+    INSERT INTO s VALUES (30000);
+    SELECT x + x FROM s;
+}
+@sqlstate 22003
+expect error {
+}
+
+test bigint-add-overflow {
+    SELECT 9223372036854775807::bigint + 1;
+}
+@sqlstate 22003
+expect error {
+}
+
+test smallint-cast-overflow {
+    SELECT 32768::smallint;
+}
+@sqlstate 22003
+expect error {
+}

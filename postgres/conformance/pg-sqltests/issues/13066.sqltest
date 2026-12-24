@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13066
+# Casting a two-dimensional array literal to text[] splits it into wrong elements
+
+@database :memory:
+
+test two-dim-text-array {
+    SELECT array_dims('{ {a,b},{c,d} }'::text[]), ('{ {a,b},{c,d} }'::text[])[2][1];
+}
+expect {
+    [1:2][1:2]|c
+}
+
+test two-dim-int-array {
+    SELECT array_dims('{ {1,2},{3,4} }'::int[]), ('{ {1,2},{3,4} }'::int[])[2][2];
+}
+expect {
+    [1:2][1:2]|4
+}

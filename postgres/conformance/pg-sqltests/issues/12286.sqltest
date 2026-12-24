@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/12286
+# In the PostgreSQL frontend, every cast of a text value to regclass returns 0
+
+@database :memory:
+
+test regclass-cast-oid {
+    CREATE TABLE t (a int);
+    COMMENT ON TABLE t IS 'c';
+    SELECT 't'::regclass::oid = (SELECT oid FROM pg_class WHERE relname='t'), obj_description('t'::regclass, 'pg_class');
+}
+expect {
+    t|c
+}
+
+test regclass-cast-missing {
+    SELECT 'nosuchrel'::regclass;
+}
+@sqlstate 42P01
+expect error {
+}

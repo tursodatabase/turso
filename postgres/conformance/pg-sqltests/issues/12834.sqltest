@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12834
+# PostgreSQL frontend: an unquoted decimal literal cast to float8 rounds to a different value
+
+@database :memory:
+
+test float8-literal-rounding {
+    SELECT 360181590830166131860e251::float8::text, 92199351819.093786579e-96::float8::text;
+}
+expect {
+    3.601815908301661e+271|9.219935181909378e-86
+}

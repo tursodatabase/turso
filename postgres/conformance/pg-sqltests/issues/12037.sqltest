@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/12037
+# ON CONFLICT DO UPDATE skips a row that PostgreSQL 18 refuses under an UPDATE policy
+
+@database :memory:
+
+test on-conflict-update-policy {
+    CREATE ROLE r12037;
+    CREATE TABLE rw_docs_27 (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_27 VALUES (1, 'someone else', 1);
+    ALTER TABLE rw_docs_27 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON rw_docs_27 FOR SELECT USING (true);
+    CREATE POLICY anything ON rw_docs_27 FOR INSERT WITH CHECK (true);
+    CREATE POLICY own ON rw_docs_27 FOR UPDATE USING (owner = current_user);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_27 TO r12037;
+    SET ROLE r12037;
+    INSERT INTO rw_docs_27 VALUES (1, 'r12037', 10)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27.n > 5;
+}
+@sqlstate 42501
+expect error {
+}

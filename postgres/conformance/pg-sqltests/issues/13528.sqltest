@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/13528
+# An index on a timestamptz expression that is not immutable is accepted
+
+@database :memory:
+
+test index-on-stable-interval-add {
+    CREATE TABLE ti(tz timestamptz);
+    CREATE INDEX i1 ON ti ((tz + interval '1 day'));
+}
+@sqlstate 42P17
+expect error {
+}
+
+test index-on-date-trunc-timestamptz {
+    CREATE TABLE ti(tz timestamptz);
+    CREATE INDEX i4 ON ti ((date_trunc('day', tz)));
+}
+@sqlstate 42P17
+expect error {
+}

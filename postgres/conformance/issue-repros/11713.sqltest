@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11713
+# drop column non-superuser
+
+@database :memory:
+
+@issue 11713
+test drop-column-as-owner {
+    CREATE ROLE r11713; CREATE TABLE t (a int, b int); CREATE TABLE other (x int); CREATE VIEW w AS SELECT x FROM other;
+    ALTER TABLE t OWNER TO r11713;
+    SET ROLE r11713;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}

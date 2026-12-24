@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/9962
+# tursopg: a LATERAL inside a parenthesized join on the right of LEFT JOIN is moved outside the LEFT JOIN
+
+@database :memory:
+
+@issue 9962
+test lateral-in-parenthesized-join {
+    CREATE TABLE a(x int);
+    CREATE TABLE b(y int);
+    INSERT INTO a VALUES (1), (2);
+    INSERT INTO b VALUES (1);
+    SELECT a.x, s.v
+    FROM a LEFT JOIN (b JOIN LATERAL (SELECT a.x AS v) s ON true) ON a.x = b.y
+    ORDER BY 1;
+}
+expect {
+    1|1
+    2|
+}

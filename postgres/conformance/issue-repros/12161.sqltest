@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12161
+# A value stored in a json column comes back without its whitespace
+
+@database :memory:
+
+@issue 12161
+test json-keeps-whitespace {
+    CREATE TABLE t2(j json);
+    INSERT INTO t2 VALUES ('{"b":[1, 2]}');
+    SELECT j FROM t2;
+    SELECT * FROM json_each((SELECT j FROM t2));
+}
+expect {
+    {"b":[1, 2]}
+    b|[1, 2]
+}

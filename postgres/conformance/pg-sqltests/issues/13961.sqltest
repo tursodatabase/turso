@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13961
+# pg_proc lists only 193 procedures, so joins from pg_type.typinput find nothing
+
+@database :memory:
+
+test typinput-join {
+    SELECT t.typinput, p.proname FROM pg_type t JOIN pg_proc p ON p.oid = t.typinput WHERE t.typname='int4';
+}
+expect {
+    int4in|int4in
+}

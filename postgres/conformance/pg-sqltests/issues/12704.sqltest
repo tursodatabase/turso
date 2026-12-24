@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12704
+# mode() over an int[] or text[] column in tursopg returns raw bytes
+
+@database :memory:
+
+test mode-over-arrays {
+    CREATE TABLE n (a int[], t text[]);
+    INSERT INTO n VALUES ('{1,2}','{a}'),('{1,2}','{a}'),('{3}','{b}');
+    SELECT mode() WITHIN GROUP (ORDER BY a), percentile_disc(0.5) WITHIN GROUP (ORDER BY t) FROM n;
+}
+expect {
+    {1,2}|{a}
+}

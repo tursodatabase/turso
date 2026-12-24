@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10998
+# Any VALUES list used as an operand of UNION/INTERSECT/EXCEPT in tursopg fails
+
+@database :memory:
+
+test values-union-all {
+    VALUES (1) UNION ALL SELECT 2 ORDER BY 1;
+}
+expect {
+    1
+    2
+}

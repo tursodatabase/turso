@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13299
+# to_json of the value column of json_each returns a JSON string instead of the value
+
+@database :memory:
+
+@issue 13299
+test to-json-json-each-value {
+    SELECT to_json(value) FROM json_each('{"a":1}');
+    SELECT row_to_json(e) FROM json_each('{"a":1}') AS e;
+}
+expect {
+    1
+    {"key":"a","value":1}
+}

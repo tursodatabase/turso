@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13548
+# A cast of an invalid string literal in a branch that does not run returns a value
+
+@database :memory:
+
+test cast-in-dead-branch {
+    SELECT CASE WHEN false THEN 'abc'::int ELSE 0 END;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test coalesce-invalid-literal {
+    SELECT coalesce(5, 'abc');
+}
+@sqlstate 22P02
+expect error {
+}

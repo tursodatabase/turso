@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13868
+# int primary key assignment cast
+
+@database :memory:
+
+test pk-numeric-fraction {
+    CREATE TABLE s (id int PRIMARY KEY);
+    INSERT INTO s VALUES (9.5);
+    SELECT id FROM s;
+}
+expect {
+    10
+}
+
+test pk-text-decimal {
+    CREATE TABLE s (id int PRIMARY KEY);
+    INSERT INTO s VALUES ('7.0');
+}
+@sqlstate 22P02
+expect error {
+}

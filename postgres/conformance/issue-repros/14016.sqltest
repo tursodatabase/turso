@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14016
+# Selecting a duplicated column name from a subquery returns rows instead of an error
+
+@database :memory:
+
+@issue 14016
+test duplicated-subquery-column {
+    CREATE TABLE t(a int, b int);
+    CREATE TABLE u(a int, c int);
+    INSERT INTO t VALUES (1,2);
+    INSERT INTO u VALUES (1,3);
+    SELECT a FROM (SELECT t.a, u.a FROM t, u) s;
+}
+@sqlstate 42702
+expect error {
+}

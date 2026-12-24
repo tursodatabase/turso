@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11428
+# tursopg turns ::inet, ::json, ::jsonb, ::cidr and ::macaddr into CAST AS TEXT
+
+@database :memory:
+
+test inet-equality-compares-values {
+    SELECT '::1'::inet = '0:0:0:0:0:0:0:1'::inet;
+}
+expect {
+    t
+}
+
+test inet-order-compares-values {
+    SELECT '10.0.0.2'::inet < '9.0.0.1'::inet;
+}
+expect {
+    f
+}
+
+test inet-rejects-invalid-input {
+    SELECT 'not an address'::inet;
+}
+@sqlstate 22P02
+expect error {
+}

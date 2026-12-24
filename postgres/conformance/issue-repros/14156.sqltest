@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14156
+# A wrong table name in a WITH query that is never read gives no error
+
+@database :memory:
+
+@issue 14156
+test unused-cte-missing-table {
+    WITH x AS (SELECT * FROM nosuch) SELECT 1;
+}
+@sqlstate 42P01
+expect error {
+}

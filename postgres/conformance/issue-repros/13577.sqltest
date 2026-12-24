@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13577
+# tursopg: pg_dump fails when the database has a function
+
+@database :memory:
+
+@issue 13577
+test function-identity-arguments {
+    CREATE FUNCTION f(a int, b text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT pg_get_function_identity_arguments(oid) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    a integer, b text
+}

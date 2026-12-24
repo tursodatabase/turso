@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14164
+# A column with DEFAULT NULL gets a pg_attrdef row and atthasdef = true
+
+@database :memory:
+
+@issue 14164
+test default-null {
+    CREATE TABLE t (a int DEFAULT NULL);
+    SELECT atthasdef FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum = 1;
+    SELECT count(*) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    f
+    0
+}

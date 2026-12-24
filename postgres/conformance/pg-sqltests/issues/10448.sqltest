@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10448
+# tursopg: `timestamp + interval` returns a number (year) instead of a timestamp
+
+@database :memory:
+
+test timestamp-plus-interval {
+    SELECT timestamp '2020-01-01' + interval '1 day' AS x;
+}
+expect {
+    2020-01-02 00:00:00
+}
+
+test timestamp-plus-hour {
+    SELECT timestamp '2020-01-01 10:00' + interval '1 hour';
+}
+expect {
+    2020-01-01 11:00:00
+}

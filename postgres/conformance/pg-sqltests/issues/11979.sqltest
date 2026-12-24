@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11979
+# A varchar column without a length is shown as text in format_type and pg_get_expr
+
+@database :memory:
+
+test varchar-without-length-format-type {
+    CREATE TABLE t4 (b1 varchar DEFAULT 'x');
+    SELECT format_type(a.atttypid, a.atttypmod), pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a JOIN pg_attrdef d ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE a.attrelid = 't4'::regclass;
+}
+expect {
+    character varying|'x'::character varying
+}

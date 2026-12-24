@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12437
+# CASE that mixes a boolean, a date or text with an integer returns a value instead of an error
+
+@database :memory:
+
+test case-boolean-integer {
+    SELECT CASE WHEN true THEN 1 < 2 ELSE 5 END;
+}
+@sqlstate 42804
+expect error {
+}
+
+test case-integer-text {
+    SELECT CASE WHEN true THEN 1 ELSE 'x'::text END;
+}
+@sqlstate 42804
+expect error {
+}

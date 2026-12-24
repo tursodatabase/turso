@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13785
+# Renaming a table changes the name of its unnamed foreign keys
+
+@database :memory:
+
+test fk-name-after-rename-table {
+    create table p(a int primary key);
+    create table b(x int references p);
+    alter table b rename to bb;
+    select conname from pg_constraint where contype='f';
+}
+expect {
+    b_x_fkey
+}

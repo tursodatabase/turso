@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11641
+# view column not read
+
+@database :memory:
+
+@issue 11641
+test view-unread-column {
+    CREATE TABLE t (a INT, b INT); INSERT INTO t VALUES (1, 30), (2, 10), (3, 20);
+    CREATE VIEW v2 AS SELECT a, 1/(b-10) x FROM t;
+    SELECT a FROM v2 ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}

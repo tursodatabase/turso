@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/9606
+# tursopg: date, time and timestamp columns parse values with SQLite rules
+
+@database :memory:
+
+test timestamp-microseconds {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-01 10:00:00.123456');
+    INSERT INTO t VALUES ('2024-01-01 10:00:00+02:00');
+    SELECT ts FROM t ORDER BY ts DESC;
+}
+expect {
+    2024-01-01 10:00:00.123456
+    2024-01-01 10:00:00
+}
+
+test timestamptz-short-offset {
+    CREATE TABLE t(tz timestamptz);
+    INSERT INTO t VALUES ('2024-01-01 10:00:00+02');
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
+test date-infinity {
+    CREATE TABLE t(d date);
+    INSERT INTO t VALUES ('infinity');
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}

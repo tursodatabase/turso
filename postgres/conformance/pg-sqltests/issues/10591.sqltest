@@ -1,0 +1,10 @@
+# https://github.com/tursodatabase/turso/issues/10591
+# In a set operation, an untyped string literal compared as text against integers
+
+@database :memory:
+
+test except-untyped-literal {
+    SELECT 1 EXCEPT SELECT '1';
+}
+expect {
+}

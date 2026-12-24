@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/10263
+# tursopg: text casts to boolean, integer and uuid do not parse the input, and unknown type names are accepted
+
+@database :memory:
+
+test text-to-boolean {
+    SELECT 'true'::boolean, 't'::boolean, 'yes'::boolean;
+}
+expect {
+    t|t|t
+}
+
+test text-to-integer {
+    SELECT 'abc'::integer;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test text-to-uuid {
+    SELECT 'not-a-uuid'::uuid;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test unknown-type {
+    SELECT 'x'::nosuchtype;
+}
+@sqlstate 42704
+expect error {
+}

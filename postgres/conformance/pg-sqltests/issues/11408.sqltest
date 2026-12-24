@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11408
+# tursopg: casts that PostgreSQL does not have are accepted, and an expression index with one makes every insert fail
+
+@database :memory:
+
+test cast-int-to-text-array {
+    SELECT 5::text[];
+}
+@sqlstate 42846
+expect error {
+}
+
+test cast-int-to-date {
+    SELECT 5::date;
+}
+@sqlstate 42846
+expect error {
+}
+
+test index-on-bad-cast {
+    CREATE TABLE t (a int);
+    CREATE INDEX ti ON t ((a::text[]));
+}
+@sqlstate 42846
+expect error {
+}

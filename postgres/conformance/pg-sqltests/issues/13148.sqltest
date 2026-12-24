@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13148
+# pg_indexes shows an expression index column without PostgreSQL's parentheses
+
+@database :memory:
+
+test indexdef-expression {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX t_e ON t ((a + 1));
+    SELECT indexdef FROM pg_indexes WHERE indexname = 't_e';
+}
+expect {
+    CREATE INDEX t_e ON public.t USING btree (((a + 1)))
+}

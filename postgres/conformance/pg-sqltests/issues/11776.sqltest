@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11776
+# tursopg accepts COMMENT ON and discards the comment
+
+@database :memory:
+
+test comment-on-table {
+    CREATE TABLE bt(a int);
+    COMMENT ON TABLE bt IS 'hello';
+    SELECT obj_description('bt'::regclass, 'pg_class');
+}
+expect {
+    hello
+}

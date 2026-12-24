@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11633
+# tursopg: json_object and jsonb_object do not read arrays of keys and values
+
+@database :memory:
+
+test json-object-two-arrays {
+    SELECT json_object('{a,b}', '{1,2}');
+}
+expect {
+    {"a" : "1", "b" : "2"}
+}
+
+test json-object-one-array {
+    SELECT json_object('{a,1,b,2}');
+}
+expect {
+    {"a" : "1", "b" : "2"}
+}
+
+test jsonb-object-two-arrays {
+    SELECT jsonb_object('{a,b}', '{1,2}');
+}
+expect {
+    {"a": "1", "b": "2"}
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12031
+# tursopg: a type name called as a function, such as timestamptz('...'), fails with 42883 instead of casting
+
+@database :memory:
+
+test type-name-called-as-function {
+    SELECT timestamptz('2024-01-05 08:00+00') = '2024-01-05 08:00+00'::timestamptz;
+}
+expect {
+    t
+}

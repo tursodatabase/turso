@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14138
+# tursopg: ADD COLUMN ... STORED fails when the table has rows
+
+@database :memory:
+
+@issue 14138
+test add-stored-column {
+    create table t(a int);
+    insert into t values(1);
+    alter table t add column e int generated always as (a*2) stored;
+    select * from t;
+}
+expect {
+    1|2
+}

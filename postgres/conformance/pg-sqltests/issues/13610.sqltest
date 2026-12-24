@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13610
+# percentile_cont of an interval column returns NULL instead of an interval
+
+@database :memory:
+
+test percentile-cont-interval {
+    CREATE TABLE t (i interval);
+    INSERT INTO t VALUES ('1 day'),('2 days'),('3 days');
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i) FROM t;
+}
+expect {
+    2 days
+}

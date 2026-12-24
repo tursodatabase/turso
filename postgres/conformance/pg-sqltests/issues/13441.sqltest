@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13441
+# pg_depend has no normal dependency rows on the columns a CHECK uses
+
+@database :memory:
+
+test check-depend-rows {
+    CREATE TABLE m (id int PRIMARY KEY, v int CHECK (v > 0));
+    SELECT d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_constraint c ON c.oid = d.objid WHERE c.conname = 'm_v_check' AND d.refclassid = 'pg_class'::regclass ORDER BY 1, 2;
+}
+expect {
+    2|a
+    2|n
+}

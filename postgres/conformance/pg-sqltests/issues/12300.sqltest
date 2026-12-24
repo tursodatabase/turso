@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12300
+# tursopg panics on INSERT ... VALUES with fewer values than target columns when a value is DEFAULT
+
+@database :memory:
+
+test insert-fewer-values-default {
+    CREATE TABLE t (a int, b int, c int);
+    INSERT INTO t (a, b, c) VALUES (DEFAULT, DEFAULT);
+}
+@sqlstate 42601
+expect error {
+}

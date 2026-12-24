@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11850
+# currval returns the wrong value after a rolled-back DROP SEQUENCE and recreate
+
+@database :memory:
+
+@issue 11850
+test currval-after-rollback {
+    CREATE SEQUENCE s START 42;
+    SELECT nextval('s');
+    BEGIN;
+    DROP SEQUENCE s;
+    CREATE SEQUENCE s;
+    SELECT nextval('s');
+    ROLLBACK;
+    SELECT currval('s');
+}
+expect {
+    42
+    1
+    42
+}

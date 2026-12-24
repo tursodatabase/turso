@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/10747
+# tursopg: casting a boolean or an array to text gives its stored form
+
+@database :memory:
+
+test boolean-cast-to-text {
+    SELECT true::text, true::varchar, ARRAY[true, false]::boolean[];
+}
+expect {
+    true|true|{t,f}
+}
+
+test array-cast-to-text {
+    CREATE TABLE ar (a int[], b boolean);
+    INSERT INTO ar VALUES (ARRAY[1,2], true);
+    SELECT a::text, b::text FROM ar;
+}
+expect {
+    {1,2}|true
+}

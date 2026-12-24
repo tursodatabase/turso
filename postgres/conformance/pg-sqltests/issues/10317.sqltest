@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10317
+# ->> on json returns the SQLite value instead of the JSON text for booleans and numbers
+
+@database :memory:
+
+test json-arrow-text {
+    SELECT '{"x":true}'::json ->> 'x', '{"y":1.10}'::json ->> 'y', '{"z":1e2}'::json ->> 'z';
+}
+expect {
+    true|1.10|1e2
+}

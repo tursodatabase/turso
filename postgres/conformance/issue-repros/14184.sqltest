@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14184
+# DROP SCHEMA succeeds while a regnamespace DEFAULT still names the schema
+
+@database :memory:
+
+@issue 14184
+test drop-schema-named-by-default {
+    CREATE SCHEMA zz;
+    CREATE TABLE t (k int, b regnamespace DEFAULT 'zz');
+    DROP SCHEMA zz;
+}
+@sqlstate 2BP01
+expect error {
+}

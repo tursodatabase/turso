@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11050
+# tursopg runs PostgreSQL regexes as Rust regexes and returns NULL on errors
+
+@database :memory:
+
+test escaped-char {
+    SELECT 'é' ~ '\é';
+}
+expect {
+    t
+}
+
+test bad-escape {
+    SELECT 'aq' ~ 'a\q';
+}
+@sqlstate 2201B
+expect error {
+}

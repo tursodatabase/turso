@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/9615
+# tursopg: an integer or serial PRIMARY KEY column ignores DEFAULT nextval() and NOT NULL
+
+@database :memory:
+
+test serial-pk-null-insert {
+    CREATE TABLE t(id serial PRIMARY KEY, v text);
+    INSERT INTO t(id, v) VALUES (10, 'a');
+    INSERT INTO t(v) VALUES ('b');
+    INSERT INTO t(id, v) VALUES (NULL, 'c');
+}
+@sqlstate 23502
+expect error {
+}
+
+test serial-pk-default-nextval {
+    CREATE TABLE t(id serial PRIMARY KEY, v text);
+    INSERT INTO t(id, v) VALUES (10, 'a');
+    INSERT INTO t(v) VALUES ('b');
+    SELECT id, v FROM t ORDER BY id;
+}
+expect {
+    1|b
+    10|a
+}
+
+test integer-pk-omitted-id {
+    CREATE TABLE t(id integer PRIMARY KEY, v text);
+    INSERT INTO t(v) VALUES ('a');
+}
+@sqlstate 23502
+expect error {
+}
