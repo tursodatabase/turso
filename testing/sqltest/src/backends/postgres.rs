@@ -1,8 +1,11 @@
 use super::pg_connection::PgConnection;
-use super::{BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend};
-use crate::parser::ast::{Backend, Capability, DatabaseConfig};
+use super::{
+    BackendError, DatabaseFileHandle, DatabaseInstance, MAIN_CONNECTION, QueryResult, SqlBackend,
+    wire,
+};
+use crate::parser::ast::{Backend, Capability, DatabaseConfig, WireStep, WireTest};
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -117,6 +120,10 @@ impl SqlBackend for PostgresBackend {
         true
     }
 
+    fn supports_wire_protocol(&self) -> bool {
+        true
+    }
+
     async fn create_database(
         &self,
         config: &DatabaseConfig,
@@ -136,7 +143,9 @@ impl SqlBackend for PostgresBackend {
         params.database = name.clone();
         match PgConnection::connect(&params, self.timeout).await {
             Ok(conn) => Ok(Box::new(PostgresDatabaseInstance {
-                conn,
+                connections: HashMap::from([(MAIN_CONNECTION.to_string(), conn)]),
+                params,
+                timeout: self.timeout,
                 server: Arc::clone(&self.server),
                 name,
             })),
@@ -150,7 +159,10 @@ impl SqlBackend for PostgresBackend {
 
 /// A database that the backend made for one test on the PostgreSQL server.
 struct PostgresDatabaseInstance {
-    conn: PgConnection,
+    /// The open connections by `@conn` name
+    connections: HashMap<String, PgConnection>,
+    params: ConnParams,
+    timeout: Duration,
     server: Arc<PostgresServer>,
     name: String,
 }
@@ -158,13 +170,60 @@ struct PostgresDatabaseInstance {
 #[async_trait]
 impl DatabaseInstance for PostgresDatabaseInstance {
     async fn execute(&mut self, sql: &str) -> Result<QueryResult, BackendError> {
+        self.execute_on(MAIN_CONNECTION, sql).await
+    }
+
+    async fn execute_on(
+        &mut self,
+        connection: &str,
+        sql: &str,
+    ) -> Result<QueryResult, BackendError> {
         self.server.remember_created_roles(sql);
-        self.conn.execute(sql).await
+        if !self.connections.contains_key(connection) {
+            let conn = PgConnection::connect(&self.params, self.timeout)
+                .await
+                .map_err(|e| BackendError::Execute(e.to_string()))?;
+            self.connections.insert(connection.to_string(), conn);
+        }
+        self.connections
+            .get_mut(connection)
+            .expect("connected above")
+            .execute(sql)
+            .await
+    }
+
+    /// The database lives on the server, so a reopen closes the connections
+    /// and the next statements open new ones.
+    async fn reopen(&mut self) -> Result<(), BackendError> {
+        self.connections.clear();
+        Ok(())
+    }
+
+    async fn execute_wire(&mut self, test: &WireTest) -> Result<QueryResult, BackendError> {
+        for step in &test.steps {
+            if let WireStep::Message {
+                tag: b'Q' | b'P',
+                body,
+            } = step
+            {
+                // The SQL of a Query or a Parse is one of the strings of the body.
+                for part in body.split(|&b| b == 0) {
+                    self.server
+                        .remember_created_roles(&String::from_utf8_lossy(part));
+                }
+            }
+        }
+        wire::run(&self.params, self.timeout, test).await
     }
 
     async fn close(self: Box<Self>) -> Result<DatabaseFileHandle, BackendError> {
-        let PostgresDatabaseInstance { conn, server, name } = *self;
-        drop(conn);
+        let PostgresDatabaseInstance {
+            connections,
+            server,
+            name,
+            ..
+        } = *self;
+        drop(connections);
         server
             .drop_database(&name)
             .await

@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod lexer;
 mod sql_complete;
+mod wire;
 
 use ast::*;
 use lexer::{SpannedToken, Token, tokenize};
@@ -188,6 +189,9 @@ impl Parser {
                     | Token::AtSqliteReference
                     | Token::AtGap
                     | Token::AtIssue
+                    | Token::AtWire(_)
+                    | Token::AtParams(_)
+                    | Token::AtStartup(_)
                     | Token::AtVar
                     | Token::Test
                     | Token::Snapshot
@@ -344,6 +348,9 @@ impl Parser {
         let mut matrix_vars: Vec<MatrixVar> = Vec::new();
         let mut gap: Option<String> = None;
         let mut issue: Option<u64> = None;
+        let mut wire: Option<String> = None;
+        let mut wire_params: Option<Vec<String>> = None;
+        let mut wire_startup: Option<Vec<(String, String)>> = None;
 
         // Parse decorators
         loop {
@@ -432,6 +439,36 @@ impl Parser {
                     issue = Some(self.expect_issue_number()?);
                     self.skip_newlines_and_comments();
                 }
+                Some(Token::AtWire(arg)) => {
+                    let arg = arg.clone();
+                    if wire.is_some() {
+                        return Err(self.error("a test takes one @wire".to_string()));
+                    }
+                    if !arg.is_empty() && arg != "messages" {
+                        return Err(self.error(format!(
+                            "@wire takes no argument or `messages`, got `{arg}`"
+                        )));
+                    }
+                    self.advance();
+                    wire = Some(arg);
+                    self.skip_newlines_and_comments();
+                }
+                Some(Token::AtParams(arg)) => {
+                    let parsed = wire::parse_params(arg).map_err(|e| self.error(e))?;
+                    if wire_params.replace(parsed).is_some() {
+                        return Err(self.error("a test takes one @params".to_string()));
+                    }
+                    self.advance();
+                    self.skip_newlines_and_comments();
+                }
+                Some(Token::AtStartup(arg)) => {
+                    let parsed = wire::parse_startup(arg).map_err(|e| self.error(e))?;
+                    if wire_startup.replace(parsed).is_some() {
+                        return Err(self.error("a test takes one @startup".to_string()));
+                    }
+                    self.advance();
+                    self.skip_newlines_and_comments();
+                }
                 _ => break,
             }
         }
@@ -441,6 +478,12 @@ impl Parser {
         }
         if issue.is_some() && !matches!(self.peek(), Some(Token::Test)) {
             return Err(self.error("@issue is only valid before a test".to_string()));
+        }
+        if wire.is_some() && !matches!(self.peek(), Some(Token::Test)) {
+            return Err(self.error("@wire is only valid before a test".to_string()));
+        }
+        if wire.is_none() && (wire_params.is_some() || wire_startup.is_some()) {
+            return Err(self.error("@params and @startup need @wire".to_string()));
         }
         if issue.is_some() && gap.is_some() {
             return Err(self.error(
@@ -534,6 +577,15 @@ impl Parser {
                 self.expect_token(Token::Test)?;
                 let (name, name_span) = self.expect_identifier_with_span()?;
                 let sql = self.expect_block_content()?.trim().to_string();
+                let wire = match wire {
+                    Some(arg) => Some(WireTest {
+                        steps: wire::parse_body(&sql).map_err(|e| self.error(e))?,
+                        show_messages: arg == "messages",
+                        params: wire_params.unwrap_or_default(),
+                        startup: wire_startup.unwrap_or_default(),
+                    }),
+                    None => None,
+                };
 
                 self.skip_newlines_and_comments();
 
@@ -597,6 +649,7 @@ impl Parser {
                     expectations: Expectations { default, overrides },
                     gap,
                     issue,
+                    wire,
                     modifiers: CaseModifiers {
                         setups: test_setups,
                         skip,
@@ -1588,6 +1641,48 @@ expect {
         assert!(parse(&format!("@database :temp:\n\n{reopen}")).is_ok());
         let file = parse(&format!("@database :temp:\n\n{test}")).unwrap();
         assert_eq!(file.tests.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_wire_test() {
+        let input = "@database :memory:\n\n\
+            @wire messages\n@params TimeZone\n@startup application_name=w\n\
+            test w {\n    P \"\" \"SELECT $1::int4 \\{\\}\" 23\n    B \"\" \"\" \"42\"\n    E \"\"\n    S\n}\n\
+            expect {\n    1\n}\n\
+            test plain {\n    SELECT 1;\n}\nexpect {\n    1\n}\n";
+        let file = parse(input).unwrap();
+        let wire = file.tests[0].wire.as_ref().unwrap();
+        assert!(wire.show_messages);
+        assert_eq!(wire.params, ["TimeZone"]);
+        assert_eq!(
+            wire.startup,
+            [("application_name".to_string(), "w".to_string())]
+        );
+        assert_eq!(wire.steps.len(), 4);
+        assert!(matches!(
+            &wire.steps[0],
+            WireStep::Message { tag: b'P', body } if body.starts_with(b"\0SELECT $1::int4 {}\0")
+        ));
+        assert_eq!(file.tests[1].wire, None);
+    }
+
+    #[test]
+    fn test_reject_bad_wire_tests() {
+        let body = "test w {\n    Q SELECT 1\n}\nexpect {\n    1\n}\n";
+        for decorators in [
+            "@wire verbose\n",
+            "@params TimeZone\n",
+            "@wire\n@wire\n",
+            "@wire\n@startup database=x\n",
+        ] {
+            let input = format!("@database :memory:\n\n{decorators}{body}");
+            assert!(parse(&input).is_err(), "{decorators}");
+        }
+        let input = "@database :memory:\n\n@wire\ntest w {\n    P \"\" \"SELECT 1\"\n}\nexpect {\n    1\n}\n";
+        let err = parse(input).unwrap_err();
+        assert!(err.to_string().contains("`Q` or `S`"), "{err}");
+        let input = "@database :memory:\n\n@wire\nsetup s {\n    SELECT 1;\n}\n";
+        assert!(parse(input).is_err());
     }
 
     #[test]

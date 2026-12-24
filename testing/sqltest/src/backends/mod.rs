@@ -3,8 +3,9 @@ pub(crate) mod js;
 pub mod pg_connection;
 pub(crate) mod postgres;
 pub mod tursopg;
+mod wire;
 
-use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
+use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation, WireTest};
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -154,6 +155,13 @@ pub trait SqlBackend: Send + Sync {
         false
     }
 
+    /// Whether this backend can run a `@wire` test with
+    /// [`DatabaseInstance::execute_wire`]. The runner skips a `@wire` test on
+    /// a backend that cannot.
+    fn supports_wire_protocol(&self) -> bool {
+        false
+    }
+
     /// Create a new isolated database instance
     async fn create_database(
         &self,
@@ -216,6 +224,14 @@ pub trait DatabaseInstance: Send + Sync {
     async fn reopen(&mut self) -> Result<(), BackendError> {
         Err(BackendError::NotAvailable(
             "this backend does not support @reopen".to_string(),
+        ))
+    }
+
+    /// Sends the frontend messages of a `@wire` test on new connections to
+    /// this database. Each row of the result is one line of output.
+    async fn execute_wire(&mut self, _test: &WireTest) -> Result<QueryResult, BackendError> {
+        Err(BackendError::NotAvailable(
+            "this backend does not speak the PostgreSQL wire protocol".to_string(),
         ))
     }
 

@@ -240,6 +240,9 @@ Decorators appear before the `test` keyword:
 | `@requires <capability> "reason"` | Only run if the backend supports the capability |
 | `@compat-gap "<kind>:<object>"` | Mark a known difference from PostgreSQL (see [Compatibility Gaps](#compatibility-gaps)) |
 | `@issue <N>` | Mark the reproducer of open GitHub issue N (see [Issue Tests](#issue-tests)) |
+| `@wire [messages]` | The test block holds PostgreSQL wire-protocol messages (see [Wire Tests](#wire-tests)) |
+| `@params <name>,...` | In a `@wire` test, show the ParameterStatus messages with these names |
+| `@startup <key>=<value> ...` | In a `@wire` test, send these parameters in the StartupMessage of each connection |
 
 #### Skip Conditions
 
@@ -619,8 +622,8 @@ Rules:
   must share a database file.
 - The rows of all statements form one result, as in any test. The first error ends the
   test; `expect error` matches it.
-- The `rust` and `sqlite` backends support `@conn`. On other backends a test with `@conn`
-  ends with an error.
+- The `rust`, `sqlite`, `postgres` and `tursopg` backends support `@conn`. On other
+  backends a test with `@conn` ends with an error.
 - `@verify-materialized-views` does not work with `@conn`.
 
 ## Reopening the Database
@@ -649,8 +652,83 @@ expect {
 ```
 
 `@reopen` has the same rules as `@conn`: the file declares only `@database :temp:`, and
-only the `rust` and `sqlite` backends support it. It is a clean close. It does not model
-a crash, which loses the writes that are not yet synced.
+only the `rust`, `sqlite`, `postgres` and `tursopg` backends support it. It is a clean
+close. It does not model a crash, which loses the writes that are not yet synced. On
+`tursopg`, a reopen stops the server with SIGINT and starts a new server on the same
+file. On `postgres`, the database stays on the server: a reopen only closes the
+connections.
+
+## Wire Tests
+
+A test with `@wire` sends PostgreSQL wire-protocol messages instead of SQL. Only the
+`postgres` and `tursopg` backends run it; other backends skip it. Each line of the test
+block is one frontend message. The runner adds the length of each message.
+
+| Line | Message |
+|------|---------|
+| `Q <sql>` | Query. The SQL is the rest of the line. `Q` alone is an empty query. |
+| `P <stmt> "<sql>" [oid ...]` | Parse, with the parameter type OIDs |
+| `B <portal> <stmt> [rfmt=0\|1] [param ...]` | Bind. A param is `"text"`, `NULL` or `x"hex"` (binary format). `rfmt` is the format of all result columns. |
+| `D S <name>`, `D P <name>` | Describe a statement or a portal |
+| `E <portal> [maxrows]` | Execute |
+| `C S <name>`, `C P <name>` | Close a statement or a portal |
+| `S` | Sync |
+| `d "<text>"`, `c`, `f "<message>"` | CopyData, CopyDone, CopyFail |
+| `X <tag> <hex>` | Any message: one tag character and the body in hex |
+| `@conn NAME` | Send the next messages on connection NAME |
+
+A name is a word or a string; `""` is the unnamed statement or portal. Strings use
+double quotes and the escapes `\\`, `\"`, `\n`, `\t`, `\r`, `\0` and `\xHH`.
+Write `\{` and `\}` for braces, as in any test block.
+
+After each `Q` and `S`, the runner reads messages up to ReadyForQuery. After a
+CopyInResponse, it stops reading and sends the next `d`, `c` and `f` lines; after `c` or
+`f` it reads up to ReadyForQuery. The last message of the test is `Q` or `S`, or a COPY
+message after them. The runner opens each connection when the test first sends a message
+on it. Each connection is a new session, also `main`, which ran the setups.
+
+Each backend message gives one output line:
+
+| Line | Message |
+|------|---------|
+| `T name:oid[/fmt] ...` | RowDescription. `/fmt` shows only a format that is not 0. |
+| `D v\|v` | DataRow. NULL is empty. A binary value is `\x<hex>`. |
+| `C <tag>` | CommandComplete |
+| `Z I`, `Z T`, `Z E` | ReadyForQuery with the transaction status |
+| `t oid ...` | ParameterDescription |
+| `n`, `1`, `2`, `3`, `s`, `I` | NoData, ParseComplete, BindComplete, CloseComplete, PortalSuspended, EmptyQueryResponse |
+| `E <sqlstate>`, `N <sqlstate>` | ErrorResponse, NoticeResponse |
+| `S name=value` | ParameterStatus, only for a name in `@params` |
+| `G`, `H` | CopyInResponse, CopyOutResponse |
+| `d <text>`, `c` | CopyData (with escapes), CopyDone |
+| `? <tag> <hex>` | Any other message |
+
+`@wire messages` adds the message text after the SQLSTATE of `E` and `N`. The output
+never shows BackendKeyData, because its key changes on each run. The output of a new
+connection starts with the ParameterStatus messages of its startup that `@params`
+names. When the server refuses the startup, its ErrorResponse is the last line.
+`@startup` cannot set `database`, because each test has its own database.
+
+```sql
+@database :memory:
+
+@wire
+test bind-a-parameter {
+    P "" "SELECT $1::int4 AS v" 23
+    B "" "" "42"
+    D P ""
+    E ""
+    S
+}
+expect {
+    1
+    2
+    T v:23
+    D 42
+    C SELECT 1
+    Z I
+}
+```
 
 ## Snapshot Cases
 

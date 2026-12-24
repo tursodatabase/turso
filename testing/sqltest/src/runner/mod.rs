@@ -4,7 +4,7 @@ use crate::matrix_oracle::{OracleOutcome, run_oracle};
 use crate::output::OutputFormat;
 use crate::parser::ast::{
     AbnormalEnd, Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation,
-    Requirement, Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
+    Requirement, Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile, WireTest,
 };
 use crate::snapshot::{SnapshotInfo, SnapshotManager, SnapshotResult, SnapshotUpdateMode};
 use async_trait::async_trait;
@@ -45,6 +45,8 @@ pub struct RunOptions {
     backend_is_sqlite: bool,
     /// Whether the errors of the backend have a SQLSTATE (used by tests)
     backend_reports_sqlstate: bool,
+    /// Whether the backend can run `@wire` tests
+    backend_speaks_wire: bool,
     /// Snapshot update mode (used by snapshots)
     snapshot_update_mode: SnapshotUpdateMode,
     /// Path to binary used for cross-checking integrity (None = disabled)
@@ -87,6 +89,11 @@ trait Runnable: Clone + Send + 'static {
 
     /// Get all SQL queries to execute.
     fn queries_to_execute(&self) -> Vec<String>;
+
+    /// The frontend messages that a `@wire` test sends instead of its SQL.
+    fn wire(&self) -> Option<&WireTest> {
+        None
+    }
 
     /// The issue that this item reproduces on the backend of `options`: the
     /// issue of an `@issue` test on a backend that runs Turso.
@@ -146,6 +153,13 @@ impl Runnable for TestCase {
                 return Some(format!("requires {}: {}", req.capability, req.reason));
             }
         }
+        if self.wire.is_some() && !options.backend_speaks_wire {
+            return Some(
+                "@wire tests need a backend that speaks the PostgreSQL wire protocol \
+                 (postgres or tursopg)"
+                    .to_string(),
+            );
+        }
         None
     }
 
@@ -180,6 +194,10 @@ impl Runnable for TestCase {
 
     fn queries_to_execute(&self) -> Vec<String> {
         vec![self.sql.clone()]
+    }
+
+    fn wire(&self) -> Option<&WireTest> {
+        self.wire.as_ref()
     }
 
     async fn evaluate_results(
@@ -798,8 +816,12 @@ async fn run_single<B: SqlBackend, R: Runnable>(
         let queries = test.queries_to_execute();
         let mut results = Vec::with_capacity(queries.len());
         for sql in queries {
-            let execution =
-                execute_test_sql(db.as_mut(), &sql, options.verify_materialized_views).await;
+            let execution = match test.wire() {
+                Some(wire) => db.execute_wire(wire).await,
+                None => {
+                    execute_test_sql(db.as_mut(), &sql, options.verify_materialized_views).await
+                }
+            };
             match execution {
                 Ok(r) => results.push(r),
                 Err(e) => {
@@ -1298,6 +1320,7 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     backend_type,
                     backend_is_sqlite: self.backend.is_sqlite(),
                     backend_reports_sqlstate: self.backend.reports_sqlstate(),
+                    backend_speaks_wire: self.backend.supports_wire_protocol(),
                     // Tests don't use snapshots, but we still need the field
                     snapshot_update_mode: SnapshotUpdateMode::No,
                     cross_check_binary: self.config.cross_check_binary.clone(),
@@ -1363,6 +1386,7 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     backend_type,
                     backend_is_sqlite: self.backend.is_sqlite(),
                     backend_reports_sqlstate: self.backend.reports_sqlstate(),
+                    backend_speaks_wire: self.backend.supports_wire_protocol(),
                     snapshot_update_mode: self.config.snapshot_update_mode,
                     cross_check_binary: self.config.cross_check_binary.clone(),
                     verify_materialized_views: false,
@@ -1413,6 +1437,7 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         backend_type,
                         backend_is_sqlite: self.backend.is_sqlite(),
                         backend_reports_sqlstate: self.backend.reports_sqlstate(),
+                        backend_speaks_wire: self.backend.supports_wire_protocol(),
                         snapshot_update_mode: self.config.snapshot_update_mode,
                         cross_check_binary: self.config.cross_check_binary.clone(),
                         verify_materialized_views: false,
@@ -1966,6 +1991,7 @@ expect {
                 backend_type,
                 backend_is_sqlite: false,
                 backend_reports_sqlstate: false,
+                backend_speaks_wire: false,
                 snapshot_update_mode: SnapshotUpdateMode::No,
                 cross_check_binary: None,
                 verify_materialized_views: false,
@@ -2024,6 +2050,7 @@ expect {
                 backend_type,
                 backend_is_sqlite: false,
                 backend_reports_sqlstate: false,
+                backend_speaks_wire: false,
                 snapshot_update_mode: SnapshotUpdateMode::No,
                 cross_check_binary: None,
                 verify_materialized_views: false,
@@ -2077,6 +2104,7 @@ expect error {
                 backend_type: backend.backend_type(),
                 backend_is_sqlite: false,
                 backend_reports_sqlstate: backend.reports_sqlstate(),
+                backend_speaks_wire: backend.supports_wire_protocol(),
                 snapshot_update_mode: SnapshotUpdateMode::No,
                 cross_check_binary: None,
                 verify_materialized_views: false,
@@ -2290,6 +2318,7 @@ expect @tursopg {
             backend_type,
             backend_is_sqlite: false,
             backend_reports_sqlstate: true,
+            backend_speaks_wire: false,
             snapshot_update_mode: SnapshotUpdateMode::No,
             cross_check_binary: None,
             verify_materialized_views: false,

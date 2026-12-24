@@ -332,8 +332,35 @@ pub struct TestCase {
     /// The number of the open GitHub issue that this test reproduces, from
     /// `@issue <N>`. The number is positive.
     pub(crate) issue: Option<u64>,
+    /// The frontend messages of a `@wire` test. A `@wire` test sends these
+    /// messages instead of `sql`.
+    pub(crate) wire: Option<WireTest>,
     /// Common modifiers (setups, skip, backend, requires)
     pub(crate) modifiers: CaseModifiers,
+}
+
+/// A `@wire` test: frontend messages of the PostgreSQL wire protocol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireTest {
+    /// The lines of the test body, in order
+    pub(crate) steps: Vec<WireStep>,
+    /// Show the message of an ErrorResponse or NoticeResponse after its
+    /// SQLSTATE, from `@wire messages`
+    pub(crate) show_messages: bool,
+    /// The names of the ParameterStatus messages to show, from `@params`
+    pub(crate) params: Vec<String>,
+    /// The parameters of the StartupMessage of each connection, from
+    /// `@startup`
+    pub(crate) startup: Vec<(String, String)>,
+}
+
+/// One line of a `@wire` test body.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WireStep {
+    /// `@conn NAME`: send the next messages on the connection NAME
+    Conn(String),
+    /// One frontend message. The runner adds the length.
+    Message { tag: u8, body: Vec<u8> },
 }
 
 /// Skip configuration for a test

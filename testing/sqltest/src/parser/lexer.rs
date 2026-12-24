@@ -62,6 +62,14 @@ fn extract_block_content(lexer: &mut Lexer<'_, Token>) -> Option<String> {
     None
 }
 
+/// The text after the directive word of the current token, without the
+/// whitespace at its ends
+fn rest_of_line(lexer: &mut Lexer<'_, Token>) -> String {
+    let slice = lexer.slice();
+    let word_end = slice.find([' ', '\t']).unwrap_or(slice.len());
+    slice[word_end..].trim().to_string()
+}
+
 /// Token types for the `.sqltest` DSL
 #[derive(Logos, Debug, Clone, PartialEq)]
 #[logos(skip r"[ \t\r]+")]
@@ -157,6 +165,21 @@ pub(super) enum Token {
     /// `@sqlstate` (the SQLSTATE that the next `expect error` block requires)
     #[token("@sqlstate")]
     AtSqlstate,
+
+    /// `@wire` (a test of PostgreSQL wire-protocol messages) and the rest of
+    /// its line
+    #[regex(r"@wire([ \t][^\n#]*)?", rest_of_line, allow_greedy = true)]
+    AtWire(String),
+
+    /// `@params` (the ParameterStatus messages that a `@wire` test shows) and
+    /// the rest of its line
+    #[regex(r"@params([ \t][^\n#]*)?", rest_of_line, allow_greedy = true)]
+    AtParams(String),
+
+    /// `@startup` (the StartupMessage parameters of a `@wire` test) and the
+    /// rest of its line
+    #[regex(r"@startup([ \t][^\n#]*)?", rest_of_line, allow_greedy = true)]
+    AtStartup(String),
 
     /// `@<identifier>` - for backend-specific expect blocks (e.g., @js, @cli, @rust)
     /// Uses priority 0 so specific @ tokens like @database take precedence
@@ -286,6 +309,9 @@ impl fmt::Display for Token {
             Token::AtSqlstate => write!(f, "@sqlstate"),
             Token::AtGap => write!(f, "@compat-gap"),
             Token::AtIssue => write!(f, "@issue"),
+            Token::AtWire(s) => write!(f, "@wire {s}"),
+            Token::AtParams(s) => write!(f, "@params {s}"),
+            Token::AtStartup(s) => write!(f, "@startup {s}"),
             Token::AtIdentifier(s) => write!(f, "@{s}"),
             Token::Setup => write!(f, "setup"),
             Token::Test => write!(f, "test"),
@@ -352,7 +378,7 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<SpannedToken>, LexerError> {
 /// Suggest a fix for an invalid token
 fn suggest_fix(slice: &str) -> Option<String> {
     if slice.starts_with('@') {
-        Some("Valid directives are: @database, @setup, @skip, @skip-if, @skip-file, @skip-file-if, @requires, @requires-file, @backend, @cross-check-integrity, @sqlite-reference, @var, @verify-materialized-views, @sqlstate. Did you mean one of these?".to_string())
+        Some("Valid directives are: @database, @setup, @skip, @skip-if, @skip-file, @skip-file-if, @requires, @requires-file, @backend, @cross-check-integrity, @sqlite-reference, @var, @verify-materialized-views, @sqlstate, @wire, @params, @startup. Did you mean one of these?".to_string())
     } else if slice.starts_with(':') {
         Some(
             "Database specifiers are :memory:, :temp:, :default:, or :default-no-rowidalias:"

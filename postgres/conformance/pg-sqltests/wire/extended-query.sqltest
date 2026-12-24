@@ -1,0 +1,67 @@
+# Messages of the extended query protocol: Parse, Bind, Describe, Execute
+# and Sync.
+
+@database :memory:
+
+@wire
+test bind-a-text-parameter-and-execute {
+    P "" "SELECT $1::int4 AS v" 23
+    B "" "" "42"
+    D P ""
+    E ""
+    S
+}
+expect {
+    1
+    2
+    T v:23
+    D 42
+    C SELECT 1
+    Z I
+}
+
+@wire
+test describe-a-named-statement {
+    P s1 "SELECT $1::int4 + 1 AS v"
+    D S s1
+    S
+}
+expect {
+    1
+    t 23
+    T v:23
+    Z I
+}
+
+@wire
+test binary-parameter-and-binary-result {
+    P "" "SELECT $1::int4 AS v" 23
+    B "" "" rfmt=1 x"0000002a"
+    D P ""
+    E ""
+    S
+}
+expect {
+    1
+    2
+    T v:23/1
+    D \x0000002a
+    C SELECT 1
+    Z I
+}
+
+@wire
+test execute-with-a-row-limit-suspends-the-portal {
+    P "" "SELECT * FROM generate_series(1, 3)"
+    B "" ""
+    E "" 2
+    S
+}
+expect {
+    1
+    2
+    D 1
+    D 2
+    s
+    Z I
+}

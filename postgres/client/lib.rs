@@ -136,6 +136,19 @@ impl PgConn {
     /// are sent as additional startup parameters after `user` and `database`
     /// (e.g. `application_name`, `datestyle`, or `options`).
     pub fn connect(params: &ConnParams, extra_startup: &[(&str, &str)]) -> Result<PgConn> {
+        Self::connect_with_log(params, extra_startup, &mut Vec::new())
+    }
+
+    /// Like [`PgConn::connect`], but appends each message that the server
+    /// sends after the authentication requests to `log` as a raw
+    /// `(tag, body)` frame: ParameterStatus, BackendKeyData, NoticeResponse
+    /// and ErrorResponse. When the server rejects the startup, the
+    /// ErrorResponse is the last frame in `log`.
+    pub fn connect_with_log(
+        params: &ConnParams,
+        extra_startup: &[(&str, &str)],
+        log: &mut Vec<(u8, Vec<u8>)>,
+    ) -> Result<PgConn> {
         let stream = TcpStream::connect((params.host.as_str(), params.port))?;
         let reader = BufReader::new(stream.try_clone()?);
         let writer = BufWriter::new(stream);
@@ -184,10 +197,11 @@ impl PgConn {
                         }
                     }
                 }
-                b'S' | b'K' | b'N' => {} // ParameterStatus, BackendKeyData, notices
+                b'S' | b'K' | b'N' => log.push((tag, body)), // ParameterStatus, BackendKeyData, notices
                 b'Z' => return Ok(conn),
                 b'E' => {
                     let fields = parse_error_fields(&body)?;
+                    log.push((tag, body));
                     let code = fields.get(&b'C').map(String::as_str).unwrap_or("?????");
                     return Err(Error::Rejected(format!(
                         "{code}: {}",
@@ -224,6 +238,14 @@ impl PgConn {
     pub fn read_message(&mut self) -> Result<(u8, Vec<u8>)> {
         let mut header = [0u8; 5];
         self.reader.read_exact(&mut header).map_err(|e| {
+            // Keep a read timeout an I/O error, so that callers can tell a
+            // server that does not answer from one that closed the connection.
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) {
+                return Error::Io(e);
+            }
             Error::Protocol(format!(
                 "reading message header (server closed the connection?): {e}"
             ))
