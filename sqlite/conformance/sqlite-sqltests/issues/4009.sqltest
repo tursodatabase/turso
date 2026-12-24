@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/4009
+# Alter rename shall update table name(entire sql?) inside views
+
+@database :memory:
+
+test issue-4009 {
+    CREATE TABLE t1(id INT);
+    CREATE VIEW v AS SELECT * FROM t1 WHERE id > 0;
+    INSERT INTO t1 VALUES (1);
+    ALTER TABLE t1 RENAME TO t1_new;
+    SELECT * FROM v;
+}
+expect {
+    1
+}

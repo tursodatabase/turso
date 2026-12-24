@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10626
+# An unknown function called with ORDER BY reports 'ORDER BY may not be used with non-aggregate f()'
+
+@database :memory:
+
+test unknown-function-with-order-by {
+    CREATE TABLE t(x, y);
+    SELECT unknownfn(x ORDER BY y) FROM t;
+}
+expect error {
+    no such function: unknownfn
+}

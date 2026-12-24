@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11272
+# Support STORED generated columns
+
+@database :memory:
+
+test issue-11272 {
+    CREATE TABLE t(a, b GENERATED ALWAYS AS (a*2) STORED);
+    INSERT INTO t(a) VALUES (3);
+    SELECT a, b FROM t;
+}
+expect {
+    3|6
+}

@@ -1,0 +1,31 @@
+# https://github.com/tursodatabase/turso/issues/11480
+# Code smell: Aggregates of outer columns in subqueries are computed in the wrong query
+
+@database :memory:
+
+test issue-11480-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (2, 4), (3, 5);
+    SELECT (SELECT sum(b) ORDER BY 1) FROM t;
+}
+expect {
+    11
+}
+
+test issue-11480-exists-where {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (2, 4), (3, 5);
+    SELECT count(*) FROM t WHERE EXISTS (SELECT sum(b));
+}
+expect {
+    3
+}
+
+test issue-11480-having {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (2, 4), (3, 5);
+    SELECT (SELECT sum(b) HAVING sum(b) > 5) FROM t;
+}
+expect error {
+    HAVING clause on a non-aggregate query
+}

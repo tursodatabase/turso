@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/8662
+# FTS: an fts_score/fts_match SELECT is classified as a write and refused on PRAGMA query_only connections
+
+@database :memory:
+
+@skip-if sqlite "Turso-only feature"
+test fts-select-in-query-only-mode {
+    CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT);
+    CREATE INDEX docs_fts ON docs USING fts (title);
+    INSERT INTO docs VALUES (1, 'village electrification');
+    PRAGMA query_only = 1;
+    SELECT COUNT(*) FROM docs;
+    SELECT id FROM docs WHERE fts_match(title, 'electrification');
+    SELECT id FROM docs ORDER BY fts_score(title, 'electrification') DESC LIMIT 5;
+}
+expect {
+    1
+    1
+    1
+}

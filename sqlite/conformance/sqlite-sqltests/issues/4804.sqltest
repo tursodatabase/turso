@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/4804
+# Support GENERATED columns
+@database :memory:
+test generated-columns-virtual-and-stored {
+    CREATE TABLE t(a INTEGER, b INTEGER AS (a * 2) VIRTUAL, c INTEGER GENERATED ALWAYS AS (a + 1) STORED);
+    INSERT INTO t(a) VALUES (1), (5);
+    UPDATE t SET a = 10 WHERE a = 5;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    1|2|2
+    10|20|11
+}

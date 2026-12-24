@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9807
+# FTS: ORDER BY fts_score is ignored when WHERE has an extra predicate, so LIMIT drops the best matches
+@database :memory:
+@skip-if sqlite "Turso-only feature"
+test fts-order-by-score-with-extra-predicate {
+    CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL, active INTEGER NOT NULL);
+    CREATE INDEX docs_fts ON docs USING fts (body) WITH (tokenizer = 'simple');
+    INSERT INTO docs VALUES (1, 'grace and faith', 1);
+    INSERT INTO docs VALUES (2, 'the law of moses', 1);
+    INSERT INTO docs VALUES (3, 'grace alone through faith grace', 1);
+    INSERT INTO docs VALUES (4, 'grace grace grace grace', 0);
+    INSERT INTO docs VALUES (5, 'grace x', 1);
+    SELECT id FROM docs WHERE fts_match(body, 'grace') AND active = 1 ORDER BY fts_score(body, 'grace') DESC LIMIT 2;
+}
+expect {
+    3
+    5
+}
