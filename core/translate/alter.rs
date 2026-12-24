@@ -4174,6 +4174,7 @@ impl TriggerColumnRename<'_> {
         // k.a < u.c`, `k.a` takes the new name with the column of `k`.
         let mut join_target_qualifiers = Vec::with_capacity(from_clause.joins.len());
         for (join_index, join) in from_clause.joins.iter().enumerate() {
+            self.check_using_columns(from_clause, join_index, visible_target_qualifiers)?;
             let table_target_qualifiers = match join.table.as_ref() {
                 ast::SelectTable::Select { lateral: true, .. }
                 | ast::SelectTable::TableCall(..) => Some(
@@ -4210,6 +4211,32 @@ impl TriggerColumnRename<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Refuses the rename when the USING clause of the join of `from_clause`
+    /// at `join_index` names the renamed column of a FROM item on one of its
+    /// sides. The rename keeps the names of a USING clause, so after it, that
+    /// side would not have the column. SQLite refuses such a rename too.
+    fn check_using_columns(
+        &self,
+        from_clause: &ast::FromClause,
+        join_index: usize,
+        visible_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        let rules = self.resolver.schema().ident_rules();
+        let Some(ast::JoinConstraint::Using(names)) = &from_clause.joins[join_index].constraint
+        else {
+            return Ok(());
+        };
+        if !names
+            .iter()
+            .any(|name| crate::schema::ident::same(rules, name.as_str(), self.old_col_norm))
+        {
+            return Ok(());
+        }
+        let items =
+            self.items_in_scope(from_clause, join_index + 1, &visible_target_qualifiers.ctes)?;
+        crate::schema::alter_table::check_using_columns(rules, names, &items, self.old_col_norm)
     }
 
     fn select_table(
