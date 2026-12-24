@@ -3350,7 +3350,7 @@ fn rewrite_trigger_sql_for_column_rename(
         &new_commands,
     );
 
-    // Validate the rewritten trigger against the dropped column.
+    // Validate the rewritten trigger against the renamed table.
     //
     // For temp-schema triggers the `UPDATE sqlite_schema` recompile
     // backstop never runs (temp rows are rewritten in-place), so we
@@ -3382,10 +3382,33 @@ fn rewrite_trigger_sql_for_column_rename(
             temporary,
             Some(target_database_id),
         );
+        // The rewritten trigger reads the table with the new name of the
+        // column, so a reference that the rename changed resolves. But when
+        // the renamed table is a TEMP table, SQLite rewrites the triggers of
+        // temp a second time, with the table from before the rename. So
+        // SQLite refuses the rename when such a trigger reads the column, and
+        // the check reads the table from before the rename too.
+        let renamed_table;
+        let checked_table = if target_database_id == crate::TEMP_DB_ID {
+            trigger_table.as_ref()
+        } else {
+            let mut table = trigger_table.as_ref().clone();
+            for column in table.columns_mut().iter_mut() {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &column.name,
+                    &old_col_norm,
+                ) {
+                    column.name = new_column_name.to_string();
+                }
+            }
+            renamed_table = table;
+            &renamed_table
+        };
         if let Some(bad_column) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
             &target_table_name,
-            trigger_table.as_ref(),
+            checked_table,
             resolver,
             trigger_database_id,
             target_database_id,

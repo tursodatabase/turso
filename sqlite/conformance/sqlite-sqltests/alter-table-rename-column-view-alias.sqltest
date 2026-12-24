@@ -1135,3 +1135,44 @@ expect {
     1|7
     1|3
 }
+
+# A TEMP trigger of the renamed table that reads the column in a SELECT gets
+# the new name, as in SQLite. The check of the rewritten TEMP trigger reads
+# the table with the new name of the column.
+test rename-column-changes-temp-trigger-of-the-table-that-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN
+        INSERT INTO log SELECT a FROM t;
+        INSERT INTO log SELECT t.a + 10 FROM t;
+        UPDATE log SET x = x + new.a WHERE x = (SELECT max(a) FROM t) + 10;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name FROM pragma_table_info('t');
+    INSERT INTO t VALUES (3, 4);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    q
+    b
+    3
+    16
+}
+
+# Such a TEMP trigger can also read the column through a subquery. SQLite
+# refuses this rename.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a subquery"
+test rename-column-changes-temp-trigger-of-the-table-that-reads-the-column-through-a-subquery {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN
+        INSERT INTO log SELECT s.a FROM (SELECT a FROM t WHERE b = 2) AS s;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO t VALUES (3, 4);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1
+}
