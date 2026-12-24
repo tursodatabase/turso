@@ -544,6 +544,7 @@ pub(crate) enum CompiledSetting {
     ForeignKeys,
     DeferForeignKeys,
     IgnoreCheckConstraints,
+    CaseSensitiveLike,
     AutomaticIndex,
     QueryOnly,
     TxReadOnly,
@@ -787,6 +788,8 @@ pub struct Connection {
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
+    /// Whether pragma case_sensitive_like=ON for this connection
+    case_sensitive_like: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
     /// None until the first virtual table transaction, because most
@@ -1006,6 +1009,7 @@ impl Connection {
                 crate::connection::StatementActivity::default(),
             )),
             check_constraints_pragma: CompiledFlag::new(false),
+            case_sensitive_like: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(None),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
@@ -2051,6 +2055,14 @@ impl Connection {
 
     pub(crate) fn check_constraints_ignored(&self) -> bool {
         self.check_constraints_pragma.get()
+    }
+
+    pub fn is_case_sensitive_like(&self) -> bool {
+        self.case_sensitive_like.get()
+    }
+
+    pub fn set_case_sensitive_like(&self, enable: bool) {
+        self.set_compiled_flag(CompiledSetting::CaseSensitiveLike, enable);
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
@@ -4142,6 +4154,7 @@ impl Connection {
             CompiledSetting::ForeignKeys => &self.fk_pragma,
             CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
             CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            CompiledSetting::CaseSensitiveLike => &self.case_sensitive_like,
             CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
             CompiledSetting::QueryOnly => &self.query_only,
             CompiledSetting::TxReadOnly => &self.tx_read_only,
