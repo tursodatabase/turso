@@ -8890,9 +8890,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Rule 1: aborted garbage (begin=None, end=None) — always remove.
     /// Rule 2: superseded (end=Timestamp(e)) — remove once no reader can see it,
-    ///         unless it's a tombstone (no committed current) whose delete isn't
-    ///         checkpointed yet, or a B-tree-resident version whose physical
-    ///         delete/overwrite hasn't been checkpointed.
+    ///         unless it's a tombstone with no begin (and no committed current)
+    ///         whose delete isn't checkpointed yet, or a B-tree-resident version
+    ///         (flagged, or begin <= ckpt_max) whose physical delete/overwrite
+    ///         hasn't been checkpointed. A version with begin > ckpt_max that is
+    ///         not flagged was never in the B-tree, so it is removed.
     /// Rule 3: last remaining current (end unpacks as None) — drop it when
     ///         the B-tree already has it
     ///         (stamped, and for Truncate inside `ckpt_max`), and
@@ -8936,13 +8938,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // Keep until this delete is in the B-tree and reachable by every reader.
                     !materialized_for_readers(rv)
                 } else {
-                    // Keep until the delete is checkpointed. Tombstones without a committed
-                    // current successor must survive, as must versions already in the B-tree
-                    // (btree_resident, or begin <= ckpt_max). Dropping the latter erases the
-                    // only evidence that a later delete must be written (#7638).
+                    // Keep until the delete is checkpointed. Versions already in the B-tree
+                    // (btree_resident, or begin <= ckpt_max) must survive. Dropping them
+                    // erases the only evidence that a later delete must be written (#7638).
+                    // A tombstone with no begin and no committed current successor must also
+                    // survive. A version with begin > ckpt_max that is not btree_resident
+                    // never went into the B-tree, so no stale row is under it: drop it also
+                    // when the chain has no current. If it stays, each delete and insert of
+                    // one key adds a dead entry that every uniqueness check reads.
                     let in_btree = rv.btree_resident
                         || matches!(&rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if *b <= ckpt_max);
-                    *e > ckpt_max && (in_btree || !has_current)
+                    let committed_begin =
+                        matches!(&rv.begin(), Some(TxTimestampOrID::Timestamp(_)));
+                    *e > ckpt_max && (in_btree || (!has_current && !committed_begin))
                 }
             }
             _ => true,

@@ -1684,6 +1684,38 @@ fn test_issue_7638_gc_after_abandoned_checkpoint_does_not_resurrect_row() {
     assert_eq!(integrity, vec![vec![turso_core::Value::build_text("ok")]]);
 }
 
+/// Each insert and delete of one UNIQUE key leaves a dead index entry (key, rowid).
+/// No checkpoint runs, so no entry is in the B-tree. GC must remove these entries.
+/// If it does not, the uniqueness probe of each INSERT reads all earlier entries,
+/// and the work of the churn is quadratic.
+#[cfg(debug_assertions)]
+#[test]
+fn test_mvcc_gc_removes_uncheckpointed_unique_churn_entries() {
+    const CYCLES: u64 = 2_000;
+    let db = test_db::MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("PRAGMA mvcc_gc_threshold = 1").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+        .unwrap();
+    let mut insert = conn.prepare("INSERT INTO t(k) VALUES ('key')").unwrap();
+    let mut examined_before = 0;
+    let mut last_examined = 0;
+    for _ in 0..CYCLES {
+        insert.reset().unwrap();
+        insert.run_with_row_callback(|_| Ok(())).unwrap();
+        conn.execute("DELETE FROM t WHERE k = 'key'").unwrap();
+        let examined = insert.metrics().cursor_work.mvcc_entries_examined;
+        last_examined = examined - examined_before;
+        examined_before = examined;
+    }
+    assert!(
+        last_examined < 10,
+        "the last INSERT examined {last_examined} MVCC entries after {CYCLES} cycles"
+    );
+}
+
 #[test]
 fn mvcc_passive_checkpoint_must_not_leak_commits_into_pinned_snapshot() {
     let tmp_db = TempDatabase::builder()
