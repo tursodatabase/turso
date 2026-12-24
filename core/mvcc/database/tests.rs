@@ -4250,7 +4250,7 @@ use count_checkpoint_hooks::CountCheckpointHooks;
 /// mark 0 fails with Busy before it calls `on_checkpoint_start`.
 /// Why this matters: a connection holds read mark 0 while it reads page 1 during open.
 /// A Busy after `on_checkpoint_start` tells durable storage that a started checkpoint
-/// failed, and a diskless server then marks the database inconsistent.
+/// failed, and a storage implementation can then mark the database inconsistent.
 #[test]
 fn truncate_checkpoint_busy_on_wal_reader_comes_before_on_checkpoint_start() {
     use crate::mvcc;
@@ -4316,7 +4316,7 @@ fn truncate_checkpoint_busy_on_wal_reader_comes_before_on_checkpoint_start() {
 /// The checkpointer either holds a read tx of its own (auto-checkpoint after commit)
 /// or does not.
 /// Why this matters: a Busy after `on_checkpoint_start` tells durable storage that a
-/// started checkpoint failed, and a diskless server then marks the database
+/// started checkpoint failed, and a storage implementation can then mark the database
 /// inconsistent. The new reader must get Busy instead, before it takes a read mark.
 #[test]
 fn truncate_checkpoint_blocks_wal_reader_that_comes_after_on_checkpoint_start() {
