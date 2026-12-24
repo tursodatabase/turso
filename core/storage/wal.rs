@@ -672,6 +672,12 @@ pub trait Wal: Debug + Send + Sync {
     /// Returns true if this WAL instance currently holds a read lock.
     fn holds_read_lock(&self) -> bool;
 
+    /// Returns true if a read transaction on this WAL instance returns Busy because
+    /// a blocking checkpoint of another connection holds the reader barrier.
+    fn blocked_by_reader_barrier(&self) -> bool {
+        false
+    }
+
     /// Returns true if this WAL instance currently holds the write lock.
     fn holds_write_lock(&self) -> bool;
 
@@ -3689,6 +3695,10 @@ impl WalFile {
             .is_some_and(|guard| guard.reader_barrier)
     }
 
+    fn reader_barrier_blocks_read_tx(&self) -> bool {
+        self.coordination.reader_barrier_active() && !self.owns_reader_barrier()
+    }
+
     fn release_vacuum_read_lock_guard(&self) {
         let guard = {
             let mut slot = self.vacuum_lock_guard.write();
@@ -3792,7 +3802,7 @@ impl WalFile {
         // Pairs with the fence in acquire_checkpoint_guard_before_write: either
         // this reader sees the barrier, or the checkpointer sees this read mark.
         fence(Ordering::SeqCst);
-        if self.coordination.reader_barrier_active() && !self.owns_reader_barrier() {
+        if self.reader_barrier_blocks_read_tx() {
             self.coordination.end_read_tx(read_guard);
             tracing::debug!(
                 "begin_read_tx: blocking checkpoint holds the reader barrier, returning Busy"
@@ -3986,6 +3996,10 @@ impl Wal for WalFile {
     /// Returns true if this WAL instance currently holds a read lock.
     fn holds_read_lock(&self) -> bool {
         self.max_frame_read_lock_index.load(Ordering::Acquire) != NO_LOCK_HELD
+    }
+
+    fn blocked_by_reader_barrier(&self) -> bool {
+        self.reader_barrier_blocks_read_tx()
     }
 
     /// Returns true if this WAL instance currently holds the write lock.

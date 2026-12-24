@@ -3025,8 +3025,8 @@ fn reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
-    // Open the reader first. A new connection gets Busy on its page 1 read while a
-    // blocking checkpoint holds the WAL reader barrier.
+    // Open the reader first. A blocking `connect()` waits while a blocking checkpoint
+    // holds the WAL reader barrier, and this thread drives the paused checkpoint.
     let reader = db.connect();
 
     let checkpoint_injector =
@@ -3095,8 +3095,8 @@ fn integrity_check_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
-    // Open the reader first. A new connection gets Busy on its page 1 read while a
-    // blocking checkpoint holds the WAL reader barrier.
+    // Open the reader first. A blocking `connect()` waits while a blocking checkpoint
+    // holds the WAL reader barrier, and this thread drives the paused checkpoint.
     let reader = db.connect();
 
     let checkpoint_injector =
@@ -3257,8 +3257,8 @@ fn savepoint_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 0")
         .unwrap();
 
-    // Open the reader first. A new connection gets Busy on its page 1 read while a
-    // blocking checkpoint holds the WAL reader barrier.
+    // Open the reader first. A blocking `connect()` waits while a blocking checkpoint
+    // holds the WAL reader barrier, and this thread drives the paused checkpoint.
     let reader = db.connect();
 
     let checkpoint_injector =
@@ -6182,8 +6182,8 @@ fn attached_reader_does_not_pin_read_mark_until_checkpoint_gate_is_available() {
         .unwrap()
         .io
         .clone();
-    // Open the reader first. A new connection gets Busy on its page 1 read while a
-    // blocking checkpoint holds the WAL reader barrier.
+    // Open the reader first. A blocking `connect()` waits while a blocking checkpoint
+    // holds the WAL reader barrier, and this thread drives the paused checkpoint.
     let reader = db.connect();
     reader
         .execute(format!("ATTACH '{aux_path_str}' AS aux"))

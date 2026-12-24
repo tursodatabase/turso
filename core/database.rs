@@ -470,6 +470,9 @@ pub(crate) enum DbHeaderReadState {
 pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
+    /// Pager built; no read-tx yet. Begins the read-tx for the page-1 read, and
+    /// waits while a blocking checkpoint holds the WAL reader barrier.
+    BeginReadTx { pager: Arc<Pager>, attempts: u32 },
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
     /// The pager is in the `Arc` that the callers keep, so that it is not
     /// moved to a new allocation when the initialization ends.
@@ -2008,9 +2011,30 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
     ) -> Result<Arc<Pager>> {
         let mut st = InitState::default();
-        let result = self
-            .io
-            .block(|| self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()));
+        let mut barrier_waits = 0u32;
+        let result = self.io.block(|| {
+            let result = self._init_nonblock(&mut st, encryption_key, page_codec.as_ref());
+            if let Ok(IOResult::IO(io)) = &result {
+                if io.is_explicit_yield() {
+                    // The wait is for a blocking checkpoint of another connection, not
+                    // for IO. Give its thread time with the backoff of
+                    // `Wal::begin_read_tx` (about 10 seconds in total), then return
+                    // Busy: a caller that drives the checkpoint on this thread cannot
+                    // advance it while this function blocks.
+                    barrier_waits += 1;
+                    if barrier_waits > 100 {
+                        return Err(LimboError::Busy.into());
+                    }
+                    if barrier_waits < 10 {
+                        self.io.yield_now();
+                    } else {
+                        let delay_us = ((barrier_waits - 9) * (barrier_waits - 9) * 39) as u64;
+                        self.io.sleep(std::time::Duration::from_micros(delay_us));
+                    }
+                }
+            }
+            result
+        });
         if result.is_err() {
             st.cancel();
         }
@@ -2037,30 +2061,38 @@ impl Database {
                         true
                     ));
                     let pager = self.init_pager(header)?;
-
-                    // Start a read transaction before reading page 1 to prevent a concurrent
-                    // checkpoint from truncating the WAL underneath bootstrap. Under heavy
-                    // same-process connection churn, the shared WAL bootstrap path can
-                    // briefly contend on short-lived in-process locks, so treat Busy here as
-                    // a transient and retry rather than failing `connect()`.
-                    let mut read_tx_attempts = 0u32;
-                    loop {
-                        match pager.begin_read_tx() {
-                            Ok(()) => break,
-                            Err(LimboError::Busy) => {
-                                read_tx_attempts += 1;
-                                if read_tx_attempts > 1 {
-                                    return Err(LimboError::Busy.into());
-                                }
-                                pager.io.yield_now();
-                            }
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
-
-                    *st = InitState::ReadPage1 {
+                    *st = InitState::BeginReadTx {
                         pager: Arc::new(pager),
+                        attempts: 0,
                     };
+                }
+                InitState::BeginReadTx { pager, attempts } => {
+                    // Start a read transaction before reading page 1 to prevent a concurrent
+                    // checkpoint from truncating the WAL underneath bootstrap.
+                    match pager.begin_read_tx() {
+                        Ok(()) => {
+                            let pager = pager.clone();
+                            *st = InitState::ReadPage1 { pager };
+                        }
+                        // A blocking checkpoint of another connection holds the WAL
+                        // reader barrier. Wait for it: yield so that the caller can run
+                        // the checkpoint, then begin the read transaction again.
+                        Err(LimboError::Busy) if pager.blocked_by_wal_reader_barrier() => {
+                            return Ok(IOResult::IO(IOCompletions(Completion::new_yield())));
+                        }
+                        // Under heavy same-process connection churn, the shared WAL
+                        // bootstrap path can briefly contend on short-lived in-process
+                        // locks, so treat Busy here as a transient and retry once rather
+                        // than failing `connect()`.
+                        Err(LimboError::Busy) => {
+                            *attempts += 1;
+                            if *attempts > 1 {
+                                return Err(LimboError::Busy.into());
+                            }
+                            pager.io.yield_now();
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                 }
                 InitState::ReadPage1 { pager } => {
                     // Read page 1 within the read transaction to determine the
