@@ -24,7 +24,7 @@ use crate::storage::btree::BTreeCursor;
 use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
-use crate::storage::pager::SavepointResult;
+use crate::storage::pager::{assert_sync_error_may_retry, SavepointResult};
 use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
@@ -1998,6 +1998,8 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     group_batch: Option<GroupBatch>,
     /// This state machine issued at least one `log_tx` (leader or exclusive).
     wrote_logical_log: bool,
+    /// The last logical-log fsync that this state machine submitted.
+    log_sync: Option<Completion>,
     /// The synchronous mode for fsync operations. When set to Off, fsync is skipped.
     sync_mode: SyncMode,
     _phantom: PhantomData<Clock>,
@@ -2131,6 +2133,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 pending_log_append_bytes: None,
                 group_batch: None,
                 wrote_logical_log: false,
+                log_sync: None,
                 sync_mode,
                 _phantom: PhantomData,
             },
@@ -2205,8 +2208,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
+    /// Returns the error of the last logical-log fsync, if it failed. With
+    /// `data_sync_retry` off, a failed fsync stops the process: the kernel can
+    /// drop the dirty pages of the log, and the log offset is already after
+    /// the lost frame. Later commits would append after it, and recovery
+    /// stops at the lost frame, so it would lose commits that returned Ok.
+    /// With `data_sync_retry` on, the kernel keeps the dirty pages, so the
+    /// next fsync of the log makes the frame durable.
+    fn check_log_sync(&self) -> Result<()> {
+        let Some(err) = self.log_sync.as_ref().and_then(Completion::get_error) else {
+            return Ok(());
+        };
+        let err = LimboError::CompletionError(err);
+        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), &err);
+        Err(err)
+    }
+
     fn cleanup_unfinished_commit(&mut self) {
         if !self.is_finalized {
+            // A failed fsync ends the statement before the commit steps
+            // again. The statement reset waits for the fsync, so this is
+            // the first code that sees the failure.
+            let _ = self.check_log_sync();
             self.release_group_claim();
             self.cleanup_mvcc_checkpoint_state();
             if self.pending_log_append_bytes.take().is_some() {
@@ -3903,7 +3926,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.state = CommitState::EndCommitLogicalLog { end_ts: *end_ts };
                     return Ok(TransitionResult::Continue);
                 }
-                let c = mvcc_store.storage.sync(self.pager.get_sync_type())?;
+                let c = mvcc_store
+                    .storage
+                    .sync(self.pager.get_sync_type())
+                    .inspect_err(|err| {
+                        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), err)
+                    })?;
+                self.log_sync = Some(c.clone());
                 self.state = CommitState::EndCommitLogicalLog { end_ts: *end_ts };
                 if c.succeeded() {
                     Ok(TransitionResult::Continue)
@@ -3917,7 +3946,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.state = CommitState::GroupPrefixSynced { end_ts, ticket };
                     return Ok(TransitionResult::Continue);
                 }
-                let c = mvcc_store.storage.sync(self.pager.get_sync_type())?;
+                let c = mvcc_store
+                    .storage
+                    .sync(self.pager.get_sync_type())
+                    .inspect_err(|err| {
+                        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), err)
+                    })?;
+                self.log_sync = Some(c.clone());
                 self.state = CommitState::GroupPrefixSynced { end_ts, ticket };
                 if c.succeeded() {
                     Ok(TransitionResult::Continue)
@@ -3926,6 +3961,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 }
             }
             CommitState::GroupPrefixSynced { end_ts, ticket } => {
+                self.check_log_sync()?;
                 self.commit_coordinator
                     .mark_durable(self.commit_coordinator.written_through());
                 if let Some(tx) = self.committing_tx(mvcc_store) {
@@ -3940,6 +3976,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 Ok(TransitionResult::Continue)
             }
             CommitState::EndCommitLogicalLog { end_ts } => {
+                self.check_log_sync()?;
                 let tx_unlocked = self
                     .committing_tx(mvcc_store)
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
