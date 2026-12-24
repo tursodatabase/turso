@@ -8,6 +8,7 @@ use crate::schema::view::{
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
+use crate::translate::plan::{unqualified_column_sources, ColumnLookup, JoinInfo, JoinType};
 use crate::util::normalize_ident;
 use crate::{
     schema::{Column, Schema},
@@ -491,6 +492,10 @@ mod rename_column_view {
             changed: &mut bool,
         ) -> Result<()> {
             self.rewrite_from_item(&mut join.table, false, sources, ctes, outer_scopes, changed)?;
+            let (right, left) = sources
+                .split_last_mut()
+                .expect("the item of the join is in sources");
+            right.set_join(self.rules(), join, left);
             match &mut join.constraint {
                 Some(ast::JoinConstraint::On(expr)) => {
                     self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
@@ -615,6 +620,7 @@ mod rename_column_view {
                             renames_column: self.is_target(&table_name_norm, &databases),
                             databases,
                             columns: None,
+                            join_info: None,
                         });
                     };
                     let schema = location.schemas.schema();
@@ -642,6 +648,7 @@ mod rename_column_view {
                             databases: location.databases,
                             columns: Some(normalized_names(rules, &names(&view.columns))),
                             renames_column,
+                            join_info: None,
                         });
                     }
                     let columns =
@@ -660,6 +667,7 @@ mod rename_column_view {
                         renames_column: self.is_target(&table_name_norm, &location.databases),
                         databases: location.databases,
                         columns,
+                        join_info: None,
                     })
                 }
                 ast::SelectTable::Select {
@@ -711,6 +719,7 @@ mod rename_column_view {
                         databases: Vec::new(),
                         columns,
                         renames_column: false,
+                        join_info: None,
                     })
                 }
             }
@@ -757,6 +766,7 @@ mod rename_column_view {
                 databases: Vec::new(),
                 renames_column: takes_new_name(rules, &before, after, &self.old_column_norm),
                 columns: Some(normalized_names(rules, &before)),
+                join_info: None,
             }
         }
 
@@ -923,6 +933,7 @@ mod rename_column_view {
             let scopes = std::iter::once(sources).chain(outer_scopes.iter().copied());
             let found = match &*expr {
                 ast::Expr::Qualified(ns, col) if self.is_old_column(col) => find_from_item(
+                    rules,
                     scopes,
                     None,
                     Some(&normalize_ident(rules, ns.as_str())),
@@ -930,6 +941,7 @@ mod rename_column_view {
                 ),
                 ast::Expr::DoublyQualified(db, ns, col) if self.is_old_column(col) => {
                     find_from_item(
+                        rules,
                         scopes,
                         Some(&normalize_ident(rules, db.as_str())),
                         Some(&normalize_ident(rules, ns.as_str())),
@@ -937,7 +949,7 @@ mod rename_column_view {
                     )
                 }
                 ast::Expr::Id(col) | ast::Expr::Name(col) if self.is_old_column(col) => {
-                    find_from_item(scopes, None, None, &self.old_column_norm)
+                    find_from_item(rules, scopes, None, None, &self.old_column_norm)
                 }
                 _ => return false,
             };
@@ -1311,9 +1323,51 @@ pub(crate) struct RenameFromItem {
     /// a view, subquery or CTE that reads it. A name of that column then
     /// takes the new name too.
     pub(crate) renames_column: bool,
+    /// The join that adds the item to its FROM list, see [Self::set_join].
+    /// None for the first item of a FROM list, and for an item that no FROM
+    /// list has, such as `excluded` of an upsert.
+    pub(crate) join_info: Option<JoinInfo>,
 }
 
 impl RenameFromItem {
+    /// Gives the item the join `join`, which adds it to a FROM list after the
+    /// items `left`: the type of the join, and the columns that its USING
+    /// clause names, or that its NATURAL join finds in the item and in an
+    /// item of `left`, as SQLite's sqlite3ProcessJoin finds them.
+    /// [find_from_item] reads these columns.
+    pub(crate) fn set_join(
+        &mut self,
+        rules: &dyn IdentRules,
+        join: &ast::JoinedSelectTable,
+        left: &[RenameFromItem],
+    ) {
+        let natural = matches!(
+            join.operator,
+            ast::JoinOperator::TypedJoin(Some(join_type))
+                if join_type.contains(ast::JoinType::NATURAL)
+        );
+        let using = match &join.constraint {
+            Some(ast::JoinConstraint::Using(names)) => names
+                .iter()
+                .map(|name| ast::Name::exact(normalize_ident(rules, name.as_str())))
+                .collect(),
+            _ if natural => self
+                .columns
+                .iter()
+                .flatten()
+                .filter(|column| left.iter().any(|item| item.has_column(column)))
+                .map(|column| ast::Name::exact(column.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.join_info = Some(JoinInfo {
+            join_type: JoinType::from_join_operator(&join.operator),
+            using,
+            no_reorder: false,
+            lateral: false,
+        });
+    }
+
     /// Whether a name of the column `column`, with the table qualifier
     /// `qualifier` and the database qualifier `database`, can name this item:
     /// the qualifiers name the item, and the item has the column. A
@@ -1369,8 +1423,10 @@ pub(crate) fn item_qualifier(
 pub(crate) enum FoundFromItem<'a> {
     /// The FROM item that the name names.
     Item(&'a RenameFromItem),
-    /// Two FROM items of one SELECT can have the column, so the name names
-    /// neither of them, and SQLite refuses it.
+    /// The name names no single FROM item: two items of one SELECT have the
+    /// column, and no USING clause or NATURAL join merges them, so SQLite
+    /// refuses the name. Or a FULL JOIN merges the columns of two items into
+    /// one value, which SQLite's rename does not change.
     Ambiguous,
     /// No FROM item in scope has the column.
     NotFound,
@@ -1381,22 +1437,41 @@ pub(crate) enum FoundFromItem<'a> {
 /// of the SELECT of the name, then those of each SELECT around it. As
 /// SQLite's lookupName finds a name, the first SELECT with an item that the
 /// name can name decides. So an item hides the same name of an outer SELECT
-/// only for the columns that the item has. Names are normalized.
+/// only for the columns that the item has. In one SELECT, the planner's rule
+/// for the column that a USING clause or a NATURAL join merges decides
+/// between the items that have the column ([unqualified_column_sources]):
+/// the name names the leftmost item, or the rightmost for a RIGHT JOIN.
+/// Names are normalized.
 pub(crate) fn find_from_item<'a>(
+    rules: &dyn IdentRules,
     scopes: impl IntoIterator<Item = &'a [RenameFromItem]>,
     database: Option<&str>,
     qualifier: Option<&str>,
     column: &str,
 ) -> FoundFromItem<'a> {
     for scope in scopes {
-        let mut found = scope
-            .iter()
-            .filter(|item| item.can_name(database, qualifier, column));
-        if let Some(item) = found.next() {
-            return match found.next() {
-                Some(_) => FoundFromItem::Ambiguous,
-                None => FoundFromItem::Item(item),
-            };
+        // The qualifiers choose the items first, as in lookupName, and the
+        // rule of the merged columns decides between them.
+        let found = unqualified_column_sources(
+            rules,
+            scope,
+            column,
+            |item| item.join_info.as_ref(),
+            |item| {
+                if item.can_name(database, qualifier, column) {
+                    ColumnLookup::Found(0)
+                } else {
+                    ColumnLookup::Missing
+                }
+            },
+        );
+        if found.ambiguous {
+            return FoundFromItem::Ambiguous;
+        }
+        match found.sources.as_slice() {
+            [] => {}
+            &[(index, _)] => return FoundFromItem::Item(&scope[index]),
+            _ => return FoundFromItem::Ambiguous,
         }
     }
     FoundFromItem::NotFound
@@ -1633,6 +1708,7 @@ fn order_by_column_source(
     let qualifier = qualifier.map(normalize);
     let column = normalize(column);
     let FoundFromItem::Item(item) = find_from_item(
+        rules,
         std::iter::once(scope),
         database.as_deref(),
         qualifier.as_deref(),

@@ -82,7 +82,9 @@ Renaming a column updates all references to the column in:
 
 A view or a trigger can also read the column through another view or a subquery. A column of that view or subquery that has the name of the renamed column takes the new name, and the references to it change too. A column that an alias or a column list names keeps its name, as in SQLite. SQLite does not change a view or a trigger that reads the column through another view, and refuses the rename.
 
-The rename finds the table of each name of a view or a trigger as SQLite does. A name with a database qualifier, such as `main.t.a`, names a column of a table of that database only. A TEMP view or trigger reads a table without a database qualifier from temp, else from main. A CTE hides a table with the same name in each SELECT inside the SELECT of its WITH clause.
+The rename finds the table of each name of a view or a trigger as SQLite does. A name with a database qualifier, such as `main.t.a`, names a column of a table of that database only. A TEMP view or trigger reads a table without a database qualifier from temp, else from main. A CTE hides a table with the same name in each SELECT inside the SELECT of its WITH clause. A name of a column that a NATURAL join or a USING clause shares names the column of the leftmost table that has it, or of the rightmost table after a RIGHT JOIN. A FULL JOIN merges these columns into one value, and the rename keeps a name of that value.
+
+In a TEMP view, a name of a column of a table of an attached database keeps its name when it has no table name, such as `a` in `SELECT a FROM aux1.t`, because the rename does not know the columns of that table. SQLite renames it.
 
 An ORDER BY term of a view or trigger that names an alias of the result keeps its name, as in SQLite. A term that names a column of a `*` takes the new name when that column takes it and no column has the old name after the rename, so that the term still sorts by the same column. SQLite keeps such a term and refuses the rename, because the term then names no column. When another column still has the old name, the term stays, as in SQLite, and then sorts by that column.
 

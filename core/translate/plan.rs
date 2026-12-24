@@ -1800,7 +1800,7 @@ pub(crate) struct UnqualifiedColumnSources {
     pub(crate) sources: SmallVec<[(usize, usize); 4]>,
     /// Whether the name is ambiguous. `sources` then holds the copies found
     /// before the ambiguity.
-    pub(super) ambiguous: bool,
+    pub(crate) ambiguous: bool,
 }
 
 /// The result of looking up an unqualified column name in one FROM source.

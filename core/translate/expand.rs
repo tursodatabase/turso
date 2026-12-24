@@ -1217,33 +1217,40 @@ fn parse_from_clause_table(
     }
 }
 
-/// The FROM items that `from_tables`, the items of one FROM list in order,
-/// put in scope, as the planner reads the groups in parentheses among them
+/// A FROM item that [from_scope_items] puts in scope, and the join that adds
+/// it to its FROM list: None for the first item of the list.
+type ScopeItem<'a> = (
+    std::borrow::Cow<'a, ast::SelectTable>,
+    Option<&'a ast::JoinedSelectTable>,
+);
+
+/// The FROM items that `from`, with only its first `joins` joins, puts in
+/// scope, as the planner reads the groups in parentheses among them
 /// ([from_group]). So in `FROM (u AS t)`, the name `t` names `u`, and in
 /// `FROM x, (u AS t)`, only `u` does. A group of more items stays one item.
-pub(super) fn from_scope_items<'a>(
-    from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
-) -> Vec<std::borrow::Cow<'a, ast::SelectTable>> {
+pub(super) fn from_scope_items(from: &ast::FromClause, joins: usize) -> Vec<ScopeItem<'_>> {
     let mut items = Vec::new();
-    for (index, select_table) in from_tables.into_iter().enumerate() {
-        push_scope_items(select_table, index == 0, &mut items);
+    push_scope_items(&from.select, None, true, &mut items);
+    for join in &from.joins[..joins] {
+        push_scope_items(&join.table, Some(join), false, &mut items);
     }
     items
 }
 
-/// Adds to `items` the FROM items that `select_table` puts in scope, as
-/// [from_scope_items] says. `starts_list` is true when it is the first item
-/// of its FROM list.
+/// Adds to `items` the FROM items that `select_table`, which `join` adds to
+/// its FROM list, puts in scope, as [from_scope_items] says. `starts_list` is
+/// true when it is the first item of its FROM list.
 fn push_scope_items<'a>(
     select_table: &'a ast::SelectTable,
+    join: Option<&'a ast::JoinedSelectTable>,
     starts_list: bool,
-    items: &mut Vec<std::borrow::Cow<'a, ast::SelectTable>>,
+    items: &mut Vec<ScopeItem<'a>>,
 ) {
     match (from_group(select_table, starts_list), select_table) {
         (Some(FromGroup::PartOfList), ast::SelectTable::Sub(from, _)) => {
-            push_scope_items(&from.select, true, items);
+            push_scope_items(&from.select, join, true, items);
             for join in &from.joins {
-                push_scope_items(&join.table, false, items);
+                push_scope_items(&join.table, Some(join), false, items);
             }
         }
         (Some(FromGroup::OneItem), ast::SelectTable::Sub(from, alias)) => {
@@ -1254,9 +1261,9 @@ fn push_scope_items<'a>(
                 };
                 item = replace_select_table_alias(from.select, alias);
             }
-            items.push(std::borrow::Cow::Owned(*item));
+            items.push((std::borrow::Cow::Owned(*item), join));
         }
-        _ => items.push(std::borrow::Cow::Borrowed(select_table)),
+        _ => items.push((std::borrow::Cow::Borrowed(select_table), join)),
     }
 }
 
