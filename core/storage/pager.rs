@@ -130,10 +130,6 @@ mod page_inner {
     pub struct PageInner {
         pub flags: AtomicUsize,
         id: usize,
-        /// Where the b-tree page header starts: after the database header on
-        /// page 1, at the start of every other page. Kept next to the id so a
-        /// header read does not test the id every time.
-        header_offset: u8,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -182,7 +178,6 @@ mod page_inner {
             Self {
                 flags: AtomicUsize::new(0),
                 id,
-                header_offset: Self::header_offset_of(id),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
                 buffer: None,
@@ -230,11 +225,19 @@ mod page_inner {
             unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
         }
 
-        /// The position where page content starts. It's 100 for page 1 (database file header is 100 bytes),
-        /// 0 for all other pages.
+        /// The position where page content starts. It's 100 for page 1 
+        /// (database file header is 100 bytes), 0 for all other pages.
+        /// Ruled out Ideas: Derived from `id` rather than stored cause keeping a separate 
+        /// field requires an `id`/`header_offset` pair that is updated atomically 
+        /// together, which is a correctness hazard under concurrent readers (a reader 
+        /// can observe `id = new` with `header_offset = old`). More often than not the 
+        /// page won't be page 1 and so the branch predictor won't have trouble predicting 
+        /// that outcome and so a "header_offset" field as a cached value isn't necessary
+        /// and risk staleness for no reason, plus the compiler usually elides such branches with
+        /// branchless instructions. 
         #[inline(always)]
         pub fn offset(&self) -> usize {
-            self.header_offset as usize
+            Self::header_offset_of(self.id()) 
         }
 
         #[inline]
@@ -244,12 +247,13 @@ mod page_inner {
 
         pub(in crate::storage) fn set_id(&mut self, id: usize) {
             self.id = id;
-            self.header_offset = Self::header_offset_of(id);
         }
-
-        const fn header_offset_of(id: usize) -> u8 {
+        /// this has been inlined to make sure that it gets optimized by the compiler into
+        /// branchless operations when called from offset
+        #[inline]
+        const fn header_offset_of(id: usize) -> usize {
             if id == 1 {
-                DatabaseHeader::SIZE as u8
+                DatabaseHeader::SIZE 
             } else {
                 0
             }
