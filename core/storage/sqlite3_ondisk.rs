@@ -1444,6 +1444,12 @@ pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
     Ok(Some((v, 9)))
 }
 
+#[inline(always)]
+const fn varint_len_raw(value: u64) -> usize {
+    let msb = 63 - (value | 1).leading_zeros();
+    ((msb * 9 + 72) >> 6) as usize
+}
+
 /// Compute the length of a varint encoding for a given u64 value.
 ///
 /// SQLite varint: bytes 1-8 each carry 7 payload bits (56 total).
@@ -1452,8 +1458,7 @@ pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
 #[inline(always)]
 #[turso_macros::spec(ensures: |out| *out == write_varint(&mut [0u8; 9], value))]
 pub(crate) fn varint_len(value: u64) -> usize {
-    let msb = 63 - (value | 1).leading_zeros();
-    ((msb * 9 + 72) >> 6) as usize
+    varint_len_raw(value)
 }
 
 #[inline]
@@ -1476,7 +1481,7 @@ pub fn write_varint(buf: &mut [u8], value: u64) -> usize {
         return 9;
     }
 
-    let n = varint_len(value);
+    let n = varint_len_raw(value);
     let packed = (scatter56(value) | 0x8080_8080_8080_8000).to_be_bytes();
     buf[..n].copy_from_slice(&packed[8 - n..]);
     n
@@ -1502,7 +1507,7 @@ fn write_varint9(buf: &mut [u8; 9], value: u64) -> usize {
         return 9;
     }
 
-    let n = varint_len(value);
+    let n = varint_len_raw(value);
     let packed = (scatter56(value) | 0x8080_8080_8080_8000) << ((8 - n) << 3);
     buf[..8].copy_from_slice(&packed.to_be_bytes());
     n
