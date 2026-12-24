@@ -1924,6 +1924,25 @@ fn native_insert_returning_writes_and_returns_every_row() {
         ]
     );
     assert_eq!(*rows.lock(), vec![(1, 13), (2, 27)]);
+    assert_eq!(insert.last_insert_rowid(), Some(2));
+    assert_eq!(conn.last_insert_rowid(), 2);
+}
+
+#[test]
+fn native_insert_without_rowid_reports_rowid_zero() {
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "text_store",
+        VTabKind::VirtualTable,
+        TextStoreModule { rows },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING text_store")
+        .unwrap();
+    let mut insert = conn.prepare("INSERT INTO store VALUES ('a')").unwrap();
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    assert!(collect(&mut insert, &queue).is_empty());
+    assert_eq!(insert.last_insert_rowid(), Some(0));
+    assert_eq!(conn.last_insert_rowid(), 0);
 }
 
 #[test]
@@ -2906,7 +2925,7 @@ impl TableUpdate for TextStoreUpdate {
         assert_eq!(self.args[0], Value::Null, "only INSERT is supported");
         let mut rows = self.rows.lock();
         rows.push(self.args[2].clone());
-        Ok(IOResult::Done(Some(rows.len() as i64)))
+        Ok(IOResult::Done(None))
     }
 }
 
