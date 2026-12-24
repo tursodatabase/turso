@@ -1560,3 +1560,28 @@ expect {
     1|4
     3|0
 }
+
+# As in SQLite, the rename keeps the names of a USING clause. So it refuses
+# to rename a column that a USING clause of a trigger or a view names, as a
+# side of the join would not have the column after the rename.
+test rename-column-refuses-a-column-that-a-using-clause-of-a-trigger-names {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN INSERT INTO log SELECT a FROM t JOIN t AS k USING(a); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    trigger tr after rename.*cannot join using column a - column not present in both tables
+}
+
+# A side of the join that reads the column from a subquery stops the rename
+# too, as in SQLite.
+test rename-column-refuses-a-column-that-a-using-clause-of-a-view-names {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM (SELECT a FROM t) x JOIN (SELECT a FROM t) y USING (a);
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}

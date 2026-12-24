@@ -515,10 +515,7 @@ mod rename_column_view {
                     self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
                 }
                 Some(ast::JoinConstraint::Using(cols)) => {
-                    let (right_source, left_sources) = sources
-                        .split_last()
-                        .expect("sources should include the right-hand side join source");
-                    *changed |= self.rewrite_using_columns(cols, left_sources, right_source);
+                    check_using_columns(self.rules(), cols, sources, &self.old_column_norm)?;
                 }
                 None => {}
             }
@@ -995,29 +992,6 @@ mod rename_column_view {
             same(self.rules(), col.as_str(), &self.old_column_norm)
         }
 
-        fn rewrite_using_columns(
-            &self,
-            cols: &mut [ast::Name],
-            left_sources: &[RenameFromItem],
-            right: &RenameFromItem,
-        ) -> bool {
-            if !left_sources
-                .iter()
-                .chain(std::iter::once(right))
-                .any(|source| source.renames_column)
-            {
-                return false;
-            }
-            let mut changed = false;
-            for col in cols {
-                if self.is_old_column(col) {
-                    *col = ast::Name::exact(self.new_column.to_string());
-                    changed = true;
-                }
-            }
-            changed
-        }
-
         fn rules(&self) -> &'static dyn IdentRules {
             self.schemas.ident_rules()
         }
@@ -1425,6 +1399,35 @@ impl RenameFromItem {
             .as_ref()
             .is_some_and(|columns| columns.contains(column))
     }
+}
+
+/// Refuses the rename of the column `old_column`, which is normalized, when
+/// a USING clause with the names `names` names that column, and an item of
+/// `items`, the FROM items on the sides of the join, gives the column the new
+/// name. As in SQLite, the rename does not change the names of a USING
+/// clause, so a side of the join would not have the column after the rename.
+pub(crate) fn check_using_columns(
+    rules: &dyn IdentRules,
+    names: &[ast::Name],
+    items: &[RenameFromItem],
+    old_column: &str,
+) -> Result<()> {
+    let Some(name) = names
+        .iter()
+        .find(|name| same(rules, name.as_str(), old_column))
+    else {
+        return Ok(());
+    };
+    if items
+        .iter()
+        .any(|item| item.renames_column && item.has_column(old_column))
+    {
+        return Err(LimboError::UndefinedColumn(format!(
+            "cannot join using column {} - column not present in both tables",
+            name.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// The name that qualifies the columns of a FROM item with the alias
