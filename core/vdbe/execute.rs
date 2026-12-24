@@ -19232,8 +19232,8 @@ fn op_journal_mode_inner(
                     .into());
                 }
 
-                // Check if database is readonly - cannot change journal mode on readonly databases
-                if connection.is_readonly(*db) {
+                // Check if database is readonly or query_only - cannot change journal mode
+                if connection.is_readonly(*db) || connection.is_query_only() {
                     return Err(LimboError::ReadOnly.into());
                 }
 
