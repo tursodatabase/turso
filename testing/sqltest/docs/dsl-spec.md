@@ -357,7 +357,7 @@ The gap lints run when `run` or `check` gets `--compat-gaps`; `postgres/conforma
 - an error block of a `@compat-gap` test has no `@sqlstate`;
 - the two blocks of a `@compat-gap` test can match the same output under the comparison rules: an `expect unordered` block compares row sets, so repeated rows count once, and two error blocks with the same SQLSTATE match the same error, whatever their messages;
 - a label has an unknown kind, or a `cast` label has no ` -> `;
-- an `expect @tursopg` block without `@compat-gap` does more than change the error message: both the PostgreSQL block and the `@tursopg` block must be errors with the same `@sqlstate`.
+- an `expect @tursopg` block without `@compat-gap` does more than change the error message: both the PostgreSQL block and the `@tursopg` block must be errors with the same `@sqlstate`. This rule does not apply to an `@issue` test, whose `expect @tursopg` block records the current wrong answer of an open issue (see [Issue Tests](#issue-tests)).
 
 #### Classes
 

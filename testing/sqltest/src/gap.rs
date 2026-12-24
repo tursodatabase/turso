@@ -448,10 +448,14 @@ fn markdown_cell(text: &str) -> String {
 }
 
 /// The gap lints for one test of a file: the rules of a `@compat-gap` test
-/// and of an `expect @tursopg` block without `@compat-gap`.
+/// and of an `expect @tursopg` block without `@compat-gap`. An `@issue` test
+/// is not a gap: its `expect @tursopg` block records the current wrong answer
+/// of an open issue, so any answer is allowed there. The parser already
+/// refuses `@issue` together with `@compat-gap`.
 fn lint_test(file: &TestFile, test: &TestCase) -> Result<(), String> {
     match &test.gap {
         Some(label) => check_gap_test(test, label, &file.global_skip, &file.global_requires),
+        None if test.issue.is_some() => Ok(()),
         None => check_tursopg_override(test),
     }
 }
@@ -642,6 +646,22 @@ expect @tursopg {
             &WRONG.replace("@compat-gap \"type:bool\"\n", ""),
             "@compat-gap",
         );
+    }
+
+    #[test]
+    fn issue_test_may_record_any_tursopg_answer() {
+        // An issue test records the current wrong answer of tursopg: rows, a
+        // crash or a hang. It is not a gap.
+        for answer in [
+            "expect @tursopg {\n    0\n}\n",
+            "expect @tursopg crash\n",
+            "expect @tursopg hang\n",
+        ] {
+            parse_tests(&format!(
+                "@issue 7\ntest t {{\n    SELECT true;\n}}\nexpect {{\n    t\n}}\n{answer}"
+            ))
+            .unwrap();
+        }
     }
 
     fn rows(lines: &[&str]) -> Expectation {
