@@ -441,28 +441,36 @@ fn trigger_chain_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
     assert_eq!(rows, 0);
 }
 
+/// The usual stack size of the main thread on Linux and macOS. The CLI runs
+/// statements on this thread.
+const MAIN_THREAD_STACK: usize = 8 << 20;
+
 #[test]
-fn cascade_at_the_trigger_depth_limit_completes() {
-    let (result, rows) = run_then_count(
-        WORKER_STACK,
-        cascade_chain(MAX_TRIGGER_DEPTH),
-        "DELETE FROM p WHERE id = 1",
-        "SELECT count(*) FROM p".to_string(),
-    );
-    result.unwrap();
-    assert_eq!(rows, 0);
+fn cascade_at_the_trigger_depth_limit_completes_on_the_main_thread_stack() {
+    for rows in [500, MAX_TRIGGER_DEPTH] {
+        let (result, rows_left) = run_then_count(
+            MAIN_THREAD_STACK,
+            cascade_chain(rows),
+            "DELETE FROM p WHERE id = 1",
+            "SELECT count(*) FROM p".to_string(),
+        );
+        result.unwrap();
+        assert_eq!(rows_left, 0, "{rows} rows");
+    }
 }
 
 #[test]
-fn cascade_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
-    let (result, rows) = run_then_count(
-        WORKER_STACK,
-        cascade_chain(MAX_TRIGGER_DEPTH + 1),
-        "DELETE FROM p WHERE id = 1",
-        "SELECT count(*) FROM p".to_string(),
-    );
-    assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
-    assert_eq!(rows, (MAX_TRIGGER_DEPTH + 1) as i64);
+fn cascade_over_the_trigger_depth_limit_is_an_error_and_rolls_back_on_the_main_thread_stack() {
+    for rows in [MAX_TRIGGER_DEPTH + 1, 1200] {
+        let (result, rows_left) = run_then_count(
+            MAIN_THREAD_STACK,
+            cascade_chain(rows),
+            "DELETE FROM p WHERE id = 1",
+            "SELECT count(*) FROM p".to_string(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
+        assert_eq!(rows_left, rows as i64);
+    }
 }
 
 /// A statement fails when core compiles a chain of triggers past the trigger
