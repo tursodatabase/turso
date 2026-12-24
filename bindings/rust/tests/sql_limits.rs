@@ -548,6 +548,7 @@ async fn lossy_conversions_apply_the_same_limit() -> turso::Result<()> {
     let expressions = [
         "length(CAST(? AS TEXT))",
         "length(upper(?))",
+        "length(lower(?))",
         "length(concat(?, ''))",
         "length(substr(upper(?), 1, 1))",
         "length(trim(?))",
@@ -563,7 +564,7 @@ async fn lossy_conversions_apply_the_same_limit() -> turso::Result<()> {
     }
 
     conn.set_sql_limits(limits(Some(120), None, None))?;
-    for (expression, expected) in expressions.iter().zip([40, 40, 40, 1, 40, 0]) {
+    for (expression, expected) in expressions.iter().zip([40, 40, 40, 40, 1, 40, 0]) {
         let sql = format!("SELECT {expression}");
         let value = conn
             .query(&sql, [blob.clone()])

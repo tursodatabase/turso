@@ -417,18 +417,17 @@ enum TrimType {
 
 impl Value {
     pub(crate) fn exec_lower_with_limit(&self, limit: usize) -> Result<Option<Self>> {
-        let Some(text) = self.try_text_ref(limit)? else {
-            return Ok(None);
-        };
-        let mut text = text.into_owned();
-        text.make_ascii_lowercase();
-        Ok(Some(Value::build_text(text)))
+        Ok(self.try_text_ref(limit)?.map(Self::lower_text))
     }
 
     pub fn exec_lower(&self) -> Option<Self> {
-        self.exec_lower_with_limit(SqlLimits::new().value_bytes())
-            .ok()
-            .flatten()
+        self.cast_text_ref().map(Self::lower_text)
+    }
+
+    fn lower_text(text: Cow<'_, str>) -> Self {
+        let mut text = text.into_owned();
+        text.make_ascii_lowercase();
+        Value::build_text(text)
     }
 
     pub fn exec_length(&self) -> Self {
@@ -463,18 +462,17 @@ impl Value {
     }
 
     pub(crate) fn exec_upper_with_limit(&self, limit: usize) -> Result<Option<Self>> {
-        let Some(text) = self.try_text_ref(limit)? else {
-            return Ok(None);
-        };
-        let mut text = text.into_owned();
-        text.make_ascii_uppercase();
-        Ok(Some(Value::build_text(text)))
+        Ok(self.try_text_ref(limit)?.map(Self::upper_text))
     }
 
     pub fn exec_upper(&self) -> Option<Self> {
-        self.exec_upper_with_limit(SqlLimits::new().value_bytes())
-            .ok()
-            .flatten()
+        self.cast_text_ref().map(Self::upper_text)
+    }
+
+    fn upper_text(text: Cow<'_, str>) -> Self {
+        let mut text = text.into_owned();
+        text.make_ascii_uppercase();
+        Value::build_text(text)
     }
 
     pub fn exec_sign(&self) -> Option<Value> {
