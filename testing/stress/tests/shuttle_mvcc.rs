@@ -362,6 +362,92 @@ fn shuttle_test_foreign_key_orphans_without_child_indexes() {
     runner.run(|| shuttle::future::block_on(foreign_key_orphans_scenario(4, 4, false)));
 }
 
+/// A BEGIN IMMEDIATE transaction starts while a concurrent transaction
+/// commits. One inserts a child row, and the other deletes its parent row.
+/// Only the concurrent transaction checks its foreign key reads, so the
+/// exclusive one must not start with a snapshot from before that COMMIT.
+async fn foreign_key_orphans_with_exclusive_writer_scenario(rounds: usize) {
+    const INSERT_CHILD: &str = "INSERT INTO child VALUES (1, 1)";
+    const DELETE_PARENT: &str = "DELETE FROM parent WHERE id = 1";
+
+    let (db, _dir) = setup_mvcc_db(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1);",
+    )
+    .await;
+
+    for round in 0..rounds {
+        let (concurrent_write, exclusive_write) = if round % 2 == 0 {
+            (INSERT_CHILD, DELETE_PARENT)
+        } else {
+            (DELETE_PARENT, INSERT_CHILD)
+        };
+        let committer = db.connect().unwrap();
+        let starter = db.connect().unwrap();
+
+        for conn in [&committer, &starter] {
+            conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+        }
+
+        committer.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        committer.execute(concurrent_write, ()).await.unwrap();
+
+        let commit = turso_stress::future::spawn(async move {
+            wait_random_steps();
+            let _ = committer.execute("COMMIT", ()).await;
+        });
+        let start = turso_stress::future::spawn(async move {
+            wait_random_steps();
+
+            for sql in ["BEGIN IMMEDIATE", exclusive_write, "COMMIT"] {
+                if starter.execute(sql, ()).await.is_err() {
+                    let _ = starter.execute("ROLLBACK", ()).await;
+                    break;
+                }
+            }
+        });
+        commit.await.unwrap();
+        start.await.unwrap();
+
+        let conn = db.connect().unwrap();
+        let orphans = query_i64(
+            &conn,
+            "SELECT count(*) FROM child WHERE parent_id NOT IN (SELECT id FROM parent)",
+        )
+        .await;
+        assert_eq!(
+            orphans, 0,
+            "round {round} left a child row without a parent"
+        );
+
+        for sql in [
+            "DELETE FROM child",
+            "INSERT OR IGNORE INTO parent VALUES (1)",
+        ] {
+            conn.execute(sql, ()).await.unwrap();
+        }
+    }
+}
+
+/// Lets the other threads run for a random number of steps, so that two
+/// statements that start together overlap at each of their steps.
+fn wait_random_steps() {
+    use shuttle::rand::Rng;
+
+    for _ in 0..shuttle::rand::thread_rng().gen_range(0..400) {
+        shuttle::thread::yield_now();
+    }
+}
+
+#[test]
+fn shuttle_test_foreign_key_orphans_with_exclusive_writer() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner
+        .run(|| shuttle::future::block_on(foreign_key_orphans_with_exclusive_writer_scenario(20)));
+}
+
 /// Workers insert child rows of one parent row while another worker updates a
 /// column of the parent that is not a key. Neither conflicts with the other, so
 /// every transaction commits.

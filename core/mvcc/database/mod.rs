@@ -8297,6 +8297,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             Ordering::Acquire,
         ) {
             Ok(_) => {
+                // A COMMIT looks for an exclusive transaction and becomes
+                // Preparing while it holds the clock lock. It can have looked
+                // before the CAS, and still be Active. Take the lock once: that
+                // COMMIT is then Preparing, so the check below sees it, and
+                // each later COMMIT sees this exclusive transaction.
+                self.clock.get_timestamp(|_| {});
+
                 if self.has_committing_tx_other_than(*tx_id) {
                     self.release_exclusive_tx(tx_id);
                     return Err(LimboError::Busy);
