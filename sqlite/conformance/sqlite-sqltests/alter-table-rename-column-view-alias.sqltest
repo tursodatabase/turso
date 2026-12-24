@@ -1372,3 +1372,29 @@ expect {
     3
     2
 }
+
+# A group in parentheses that starts a FROM list is a part of the list, so
+# the rename knows that `a` of v reads `t.a`, as SQLite's planner reads the
+# group. A trigger that reads `a` of v, or of such a subquery, then takes the
+# new name, as a view does.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a view or a subquery"
+test rename-column-changes-trigger-references-through-a-from-group-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (3);
+    CREATE VIEW v AS SELECT t.a FROM (t JOIN u);
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN
+        INSERT INTO log SELECT a FROM v;
+        INSERT INTO log SELECT a FROM (SELECT t.a FROM (t JOIN u));
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO ev VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+    1
+}

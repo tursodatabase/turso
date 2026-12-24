@@ -3,7 +3,9 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules, SqliteIdentRules};
 use crate::schema::ColDef;
-use crate::translate::expand::star_column_uses_merged_value;
+use crate::translate::expand::{
+    from_group, star_column_uses_merged_value, unwrap_leading_from_groups, FromGroup,
+};
 use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
 use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
@@ -400,6 +402,13 @@ fn view_sources_from_clause(
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<Vec<ViewSource>> {
+    // A group in parentheses without an alias that starts the list is a part
+    // of the list, as the planner reads it. So in `FROM (t JOIN u)`, `t.a`
+    // reads the column of `t`.
+    if from_group(&from.select, true) == Some(FromGroup::PartOfList) {
+        let from = unwrap_leading_from_groups(from.clone());
+        return view_sources_from_clause(namespace, &from, schemas, ctes, tables);
+    }
     let rules = schemas.ident_rules();
     let first = view_source_from_select_table(namespace, &from.select, schemas, ctes, tables)?;
     let mut sources = vec![first];
