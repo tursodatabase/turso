@@ -1,8 +1,6 @@
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::alter_table::{
-    rewrite_select_table_refs, rewrite_view_sql_for_column_rename,
-};
+use turso_core::schema::alter_table::rewrite_view_sql_for_column_rename;
 use turso_core::schema::view::ViewColumnSchema;
 use turso_core::schema::BTreeTable;
 use turso_core::schema::Schema;
@@ -239,94 +237,6 @@ fn test_rewrite_view_sql_cte_branch_with_explicit_columns() {
         "{}",
         rewritten.sql
     );
-}
-
-#[test]
-fn test_rewrite_trigger_cmd_table_refs_cte_branch() {
-    let sql = "CREATE TEMP TRIGGER trg AFTER INSERT ON temp.old BEGIN WITH cte AS (SELECT * FROM temp.old) SELECT * FROM cte; END";
-    let cmd = turso_core::dialect::parse_statement(&turso_sqlite::SqliteDialect, sql)
-        .expect("trigger SQL should parse")
-        .expect("trigger SQL should produce a statement");
-    let ast::Cmd::Stmt(ast::Stmt::CreateTrigger { commands, .. }) = cmd else {
-        panic!("expected CREATE TRIGGER statement");
-    };
-    let mut commands = commands;
-    let ast::TriggerCmd::Select(select) = &mut commands[0] else {
-        panic!("expected SELECT trigger command");
-    };
-
-    rewrite_select_table_refs(
-        turso_core::schema::ident::SqliteIdentRules::get(),
-        select,
-        "old",
-        "new",
-    );
-
-    let Some(with_clause) = &select.with else {
-        panic!("expected WITH clause");
-    };
-    let ast::OneSelect::Select {
-        from: Some(from), ..
-    } = &with_clause.ctes[0].select.body.select
-    else {
-        panic!("expected CTE SELECT core");
-    };
-    let ast::SelectTable::Table(tbl_name, _, _) = from.select.as_ref() else {
-        panic!("expected CTE SELECT FROM table");
-    };
-
-    assert_eq!(
-        tbl_name.namespace.as_ref().map(ast::Name::as_str),
-        Some("temp")
-    );
-    assert_eq!(tbl_name.name.as_str(), "new");
-}
-
-#[test]
-fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
-    let sql = "CREATE TEMP TRIGGER trg AFTER INSERT ON temp.old BEGIN SELECT EXISTS(SELECT 1 FROM temp.old); END";
-    let cmd = turso_core::dialect::parse_statement(&turso_sqlite::SqliteDialect, sql)
-        .expect("trigger SQL should parse")
-        .expect("trigger SQL should produce a statement");
-    let ast::Cmd::Stmt(ast::Stmt::CreateTrigger { commands, .. }) = cmd else {
-        panic!("expected CREATE TRIGGER statement");
-    };
-    let mut commands = commands;
-    let ast::TriggerCmd::Select(select) = &mut commands[0] else {
-        panic!("expected SELECT trigger command");
-    };
-
-    rewrite_select_table_refs(
-        turso_core::schema::ident::SqliteIdentRules::get(),
-        select,
-        "old",
-        "new",
-    );
-
-    let ast::OneSelect::Select { columns, .. } = &select.body.select else {
-        panic!("expected SELECT core");
-    };
-    let ast::ResultColumn::Expr(expr, _) = &columns[0] else {
-        panic!("expected expression result column");
-    };
-    let ast::Expr::Exists(subquery) = expr.as_ref() else {
-        panic!("expected EXISTS expression");
-    };
-    let ast::OneSelect::Select {
-        from: Some(from), ..
-    } = &subquery.body.select
-    else {
-        panic!("expected EXISTS subquery FROM clause");
-    };
-    let ast::SelectTable::Table(tbl_name, _, _) = from.select.as_ref() else {
-        panic!("expected EXISTS subquery FROM table");
-    };
-
-    assert_eq!(
-        tbl_name.namespace.as_ref().map(ast::Name::as_str),
-        Some("temp")
-    );
-    assert_eq!(tbl_name.name.as_str(), "new");
 }
 
 #[test]

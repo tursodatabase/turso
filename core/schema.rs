@@ -81,6 +81,19 @@ pub struct Trigger {
 }
 
 impl Trigger {
+    /// The table of the trigger's ON clause, with the database qualifier
+    /// that its SQL writes.
+    pub(crate) fn written_table(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+    ) -> ast::QualifiedName {
+        ast::QualifiedName {
+            namespace: self.written_table_qualifier(dialect),
+            name: ast::Name::exact_str(&self.table_name),
+            alias: None,
+        }
+    }
+
     /// The database qualifier of the trigger's `ON db.t` clause as its SQL
     /// writes it, or `None` when the table name is unqualified (or the SQL
     /// does not parse). SQLite resolves that qualifier by name.

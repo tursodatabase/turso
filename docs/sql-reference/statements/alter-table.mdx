@@ -45,6 +45,10 @@ Renaming a table updates all references to the table in:
 - CHECK constraints
 - Views that reference the table
 
+A view or trigger of main or of an attached database reads only its own database, so each name of the table in it changes, whatever its database qualifier is. In a TEMP view or trigger, a name of the table with a database qualifier changes only when the qualifier names the database of the table. As in SQLite, a column name such as `temp.t.a` keeps its name when `t` is the alias of a FROM item, as in `FROM temp.t AS t`. So a TEMP view or trigger keeps a name of a table of another database with the same name, such as `main.t`, when a table of temp gets a new name, as in SQLite. As in SQLite, a TEMP trigger finds a name without a database qualifier in temp, then in main, then in the attached databases, so such a name changes only when this search finds the renamed table. The table that an INSERT, UPDATE or DELETE of a TEMP trigger changes is an exception: as in SQLite, it changes when it has the old name.
+
+A TEMP trigger on a table of another database with the same name, such as `ON main.t`, keeps its table when a table of temp gets a new name. SQLite refuses this rename with `error in trigger ... after rename`.
+
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
 </Info>

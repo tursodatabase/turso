@@ -23,9 +23,9 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_name_of_new_column, check_renamed_name, find_from_item, item_qualifier,
-        order_by_term_looks_up_names, rename_identifiers, result_alias_item,
-        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
-        FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
+        on_clause_names_renamed_table, order_by_term_looks_up_names, rename_identifiers,
+        result_alias_item, rewrite_trigger_table_refs, rewrite_views_in_schemas, FoundFromItem,
+        NewNameChecks, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1262,6 +1262,9 @@ pub(super) fn translate_alter_table(
                 )));
             }
 
+            let unqualified_temp_names_table =
+                unqualified_temp_name_finds(resolver, &normalized_old_name, namespace);
+
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
                     &trigger_entry.trigger,
@@ -1276,19 +1279,6 @@ pub(super) fn translate_alter_table(
                     )));
                 }
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
-                    let temp_trigger_targets_renamed_table =
-                        crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            &trigger_entry.trigger.table_name,
-                            &normalized_old_name,
-                        ) && match trigger_entry.trigger.target_database_id {
-                            Some(target_db) => target_db == database_id,
-                            None => resolver.with_schema(crate::TEMP_DB_ID, |schema| {
-                                schema
-                                    .get_table(NamespaceId::ROOT, &normalized_old_name)
-                                    .is_none()
-                            }),
-                        };
                     // Pass the renamed database's NAME so the rewrite
                     // only touches triggers whose `tbl_name.namespace`
                     // actually points at the db we are renaming in
@@ -1298,18 +1288,19 @@ pub(super) fn translate_alter_table(
                     let renamed_db_name = resolver
                         .namespace_name(database_id)
                         .unwrap_or_else(|| "main".to_string());
-                    let new_sql = rewrite_trigger_sql_for_table_rename(
+                    let (new_sql, is_on_the_table) = rewrite_trigger_sql_for_table_rename(
                         connection.dialect().as_ref(),
                         &trigger_entry.trigger.sql,
                         table_name,
                         new_name,
                         &renamed_db_name,
+                        unqualified_temp_names_table,
                     )?;
                     if new_sql != trigger_entry.trigger.sql {
                         temp_triggers_to_rewrite.push(TempTriggerOfRenamedTable {
                             name: trigger_entry.trigger.name.clone(),
                             sql: new_sql,
-                            is_on_the_table: temp_trigger_targets_renamed_table,
+                            is_on_the_table,
                         });
                     }
                 }
@@ -1363,6 +1354,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     from: table_name.to_owned(),
                     to: new_name.to_owned(),
+                    unqualified_temp_names_table,
                 }),
             });
         }
@@ -3050,6 +3042,11 @@ fn translate_rename_virtual_table(
             namespace: namespace.id,
             from: old_name.to_owned(),
             to: new_name_norm,
+            unqualified_temp_names_table: unqualified_temp_name_finds(
+                resolver,
+                &old_name_norm,
+                namespace,
+            ),
         }),
     });
 
@@ -3063,26 +3060,39 @@ fn translate_rename_virtual_table(
     Ok(())
 }
 
+/// Whether a TEMP trigger that writes `table_name` without a database name
+/// names the table of `namespace`. As in SQLite, the search of such a name
+/// goes through temp, then main, then the attached databases, so it can
+/// find a table of another database first.
+fn unqualified_temp_name_finds(
+    resolver: &Resolver,
+    table_name: &str,
+    namespace: NamespaceRef,
+) -> bool {
+    trigger_table_namespace(resolver, crate::TEMP_DB_ID, table_name, None) == Some(namespace)
+}
+
 /* Triggers must be rewritten when a column is renamed, and DROP COLUMN on table T must be forbidden if any trigger on T references the column.
 Here are some helpers related to that: */
 
-/// Rewrite a trigger's SQL after the table it targets has been
-/// renamed.
-///
-/// `renamed_db_name` is the name of the database whose table is being
-/// renamed (e.g. `"main"` or an attached alias). It's used to make
-/// sure we only rewrite triggers that actually target *this*
-/// database's version of the table — previously we keyed only on the
-/// unqualified table name, which incorrectly rewrote e.g.
-/// `CREATE TEMP TRIGGER ... ON aux.t` during
-/// `ALTER TABLE main.t RENAME TO ...`.
+/// Rewrites the SQL of a TEMP trigger after RENAME TO of the table
+/// `old_table_name` of the database `renamed_db_name` (e.g. `"main"` or an
+/// attached alias). A name of the table with a database name changes only
+/// when that name is `renamed_db_name`, so `ON aux.t` keeps its name during
+/// `ALTER TABLE main.t RENAME TO ...`. A name without a database name
+/// changes only when `unqualified_names_table`: when the search of such a
+/// name, in temp, then in main, then in the attached databases, finds the
+/// renamed table. As in SQLite, the table that a command changes is an
+/// exception: it changes when it has the old name. Also returns whether the
+/// ON clause names the renamed table.
 fn rewrite_trigger_sql_for_table_rename(
     dialect: &dyn crate::dialect::Dialect,
     trigger_sql: &str,
     old_table_name: &str,
     new_table_name: &str,
     renamed_db_name: &str,
-) -> Result<String> {
+    unqualified_names_table: bool,
+) -> Result<(String, bool)> {
     let cmd = crate::dialect::parse_statement(dialect, trigger_sql)
         .map_err(|e| LimboError::ParseError(format!("failed to parse trigger SQL: {e}")))?;
     let Some(ast::Cmd::Stmt(ast::Stmt::CreateTrigger {
@@ -3102,25 +3112,16 @@ fn rewrite_trigger_sql_for_table_rename(
         )));
     };
 
-    // Only rewrite when this trigger's `tbl_name` actually targets the
-    // renamed database. An explicit qualifier that points elsewhere
-    // (e.g. `ON aux.t`) must be left alone. An absent qualifier is
-    // ambiguous — it may resolve to temp (if a shadow exists) or to
-    // the parent schema — but treating "no qualifier + name match" as
-    // targeting the renamed db matches what the previous
-    // implementation did, and the caller already narrowed the
-    // candidate set by iterating temp schema triggers for renames in
-    // main only.
-    let qualifier_matches = match tbl_name.namespace.as_ref() {
-        Some(db) => crate::schema::ident::same(dialect.ident_rules(), db.as_str(), renamed_db_name),
-        None => true,
-    };
-    let new_tbl_name = if qualifier_matches
-        && crate::schema::ident::same(
-            dialect.ident_rules(),
-            tbl_name.name.as_str(),
-            old_table_name,
-        ) {
+    let table_qualifiers = [normalize_ident(dialect.ident_rules(), renamed_db_name)];
+    // The change of the schema in memory decides with the same rule.
+    let on_the_table = on_clause_names_renamed_table(
+        dialect.ident_rules(),
+        &tbl_name,
+        old_table_name,
+        unqualified_names_table,
+        Some(&table_qualifiers),
+    );
+    let new_tbl_name = if on_the_table {
         ast::QualifiedName {
             namespace: tbl_name.namespace,
             name: ast::Name::exact(new_table_name.to_string()),
@@ -3130,15 +3131,21 @@ fn rewrite_trigger_sql_for_table_rename(
         tbl_name
     };
 
-    if let Some(ref mut when) = when_clause {
-        rewrite_check_expr_table_refs(dialect.ident_rules(), when, old_table_name, new_table_name);
-    }
+    // A TEMP trigger can read a table of another database with the same
+    // name, as `main.t`, or as `t` when temp has a table `t`. As in SQLite,
+    // the table that a command changes gets the new name by its name.
+    rewrite_trigger_table_refs(
+        dialect.ident_rules(),
+        when_clause.as_deref_mut(),
+        &mut commands,
+        old_table_name,
+        new_table_name,
+        unqualified_names_table,
+        true,
+        Some(&table_qualifiers),
+    );
 
-    for cmd in &mut commands {
-        rewrite_trigger_cmd_table_refs(dialect.ident_rules(), cmd, old_table_name, new_table_name);
-    }
-
-    Ok(ast::Stmt::CreateTrigger {
+    let new_sql = ast::Stmt::CreateTrigger {
         temporary,
         if_not_exists,
         trigger_name,
@@ -3149,7 +3156,8 @@ fn rewrite_trigger_sql_for_table_rename(
         when_clause,
         commands,
     }
-    .to_string())
+    .to_string();
+    Ok((new_sql, on_the_table))
 }
 
 /// Check if a trigger contains qualified references to a specific column in its owning table.

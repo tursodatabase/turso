@@ -51,11 +51,24 @@ pub(super) fn emit_rename_table_rows(
         },
         table.written_new_name,
     );
+    // A view or trigger names the table with the name of its database. A
+    // TEMP view or trigger can name a table of another database with the
+    // same name, as `main.t`, which keeps its name.
+    let database_name = resolver.namespace_name(ctx.database_id).ok_or_else(|| {
+        LimboError::InternalError(format!(
+            "unknown database id {} during ALTER TABLE",
+            ctx.database_id
+        ))
+    })?;
     emit_rewrite_of_every_row(
         program,
         ctx,
         AlterTableFunc::RenameTable,
-        &[old_name_argument.to_string(), new_name_argument.clone()],
+        &[
+            old_name_argument.to_string(),
+            new_name_argument.clone(),
+            database_name,
+        ],
         table.written_old_name,
     );
     if table.is_virtual {
