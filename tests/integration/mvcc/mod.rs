@@ -1716,6 +1716,87 @@ fn test_mvcc_gc_removes_uncheckpointed_unique_churn_entries() {
     );
 }
 
+/// The same churn as `test_mvcc_gc_removes_uncheckpointed_unique_churn_entries`, with the
+/// default GC settings. The incremental GC runs too seldom to keep the dead index entries
+/// few, so the index scans that meet them must remove them.
+#[cfg(debug_assertions)]
+#[test]
+fn test_mvcc_index_scan_prunes_unique_churn_entries_with_default_gc() {
+    const CYCLES: u64 = 2_000;
+    let db = test_db::MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+        .unwrap();
+    let mut insert = conn.prepare("INSERT INTO t(k) VALUES ('key')").unwrap();
+    let mut examined_before = 0;
+    let mut last_examined = 0;
+    for _ in 0..CYCLES {
+        insert.reset().unwrap();
+        insert.run_with_row_callback(|_| Ok(())).unwrap();
+        conn.execute("DELETE FROM t WHERE k = 'key'").unwrap();
+        let examined = insert.metrics().cursor_work.mvcc_entries_examined;
+        last_examined = examined - examined_before;
+        examined_before = examined;
+    }
+    assert!(
+        last_examined < 10,
+        "the last INSERT examined {last_examined} MVCC entries after {CYCLES} cycles"
+    );
+}
+
+/// A reader that began before a churn of one UNIQUE key must still see the row of its
+/// snapshot when index scans of the churn prune dead index entries.
+#[test]
+fn test_mvcc_index_scan_pruning_keeps_rows_of_open_snapshot() {
+    const CYCLES: usize = 200;
+    let db = test_db::MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    let reader = db.connect();
+    writer
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+        .unwrap();
+    let churn = |writer: &Arc<turso_core::Connection>| {
+        for _ in 0..CYCLES {
+            writer.execute("DELETE FROM t WHERE k = 'key'").unwrap();
+            writer.execute("INSERT INTO t(k) VALUES ('key')").unwrap();
+        }
+    };
+    // Dead entries that end before the reader begins, so that the scans of the second
+    // churn can prune them.
+    churn(&writer);
+    reader.execute("BEGIN").unwrap();
+    let snapshot_rows = collect(&reader, "SELECT id, k FROM t WHERE k = 'key'");
+    assert_eq!(snapshot_rows.len(), 1);
+    churn(&writer);
+
+    assert_eq!(
+        collect(&reader, "SELECT id, k FROM t WHERE k = 'key'"),
+        snapshot_rows
+    );
+    assert_eq!(collect(&reader, "SELECT id, k FROM t"), snapshot_rows);
+    let latest_rows = collect(&writer, "SELECT id, k FROM t WHERE k = 'key'");
+    assert_eq!(latest_rows.len(), 1);
+    assert_ne!(latest_rows, snapshot_rows);
+
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(
+        collect(&reader, "SELECT id, k FROM t WHERE k = 'key'"),
+        latest_rows
+    );
+    assert_eq!(collect(&reader, "SELECT id, k FROM t"), latest_rows);
+    assert_eq!(
+        collect(&reader, "SELECT count(*) FROM t")[0][0]
+            .as_int()
+            .unwrap(),
+        1
+    );
+}
+
 #[test]
 fn mvcc_passive_checkpoint_must_not_leak_commits_into_pinned_snapshot() {
     let tmp_db = TempDatabase::builder()

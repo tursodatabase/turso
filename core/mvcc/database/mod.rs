@@ -2509,15 +2509,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // Use range to efficiently find all entries that match the prefix.
         // Since entries are ordered by Ord, all entries with the same indexed columns
         // are contiguous. We start from the prefix_key and stop when prefix no longer matches.
+        let mut prune = IndexChainPrune::new(table_id);
         for entry in index_rows.range::<SortableIndexKey, _>(&prefix_key..) {
             let other_key = entry.key();
             // Check if prefix still matches - if not, we've passed all matching entries
             if !record.matches_prefix(other_key, num_indexed_cols)? {
                 break;
             }
-            let row_versions = entry.value();
-            let row_versions = row_versions.read();
+            let row_versions = entry.value().read();
             self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
+            // A chain whose versions were all deleted by committed transactions, or
+            // aborted, is dead. Each later commit of this key would read it again.
+            let dead = row_versions.iter().all(|rv| {
+                matches!(rv.end(), Some(TxTimestampOrID::Timestamp(_)))
+                    || (rv.begin().is_none() && rv.end().is_none())
+            });
+            drop(row_versions);
+            if dead {
+                mvcc_store.prune_dead_index_chain(&mut prune, &entry);
+            }
         }
 
         Ok(())
@@ -8554,12 +8564,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let _ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
             None
         } else if self.blocking_checkpoint_lock.read() {
-            struct CheckpointReadGuard<'a>(&'a TursoRwLock);
-            impl Drop for CheckpointReadGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.unlock();
-                }
-            }
             Some(CheckpointReadGuard(&self.blocking_checkpoint_lock))
         } else {
             return 0;
@@ -8736,6 +8740,82 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let wrapped = processed < max_chains;
         *self.gc_index_cursor.lock() = if wrapped { None } else { last };
         dropped
+    }
+
+    /// Reclaims the versions of one index chain that a scan of `prune.index_id` met with no
+    /// live version, with the rules of [`Self::gc_version_chain`], as
+    /// [`Self::gc_index_incremental`] does for each chain. The incremental GC runs only after
+    /// many new versions, so without this each delete and insert of one UNIQUE key adds a
+    /// dead chain that every later uniqueness check reads.
+    ///
+    /// The scan must not hold a lock of the chain. The first
+    /// [`INDEX_PRUNE_MIN_SKIPPED`] - 1 calls of a scan do nothing, so a scan that meets few
+    /// dead chains pays nothing.
+    pub(super) fn prune_dead_index_chain<'a>(
+        &'a self,
+        prune: &mut IndexChainPrune<'a>,
+        entry: &IndexRowEntry<'_, A>,
+    ) {
+        prune.skipped += 1;
+        if prune.skipped < INDEX_PRUNE_MIN_SKIPPED {
+            return;
+        }
+        if matches!(prune.bounds, IndexPruneBounds::NotSampled) {
+            prune.bounds = self.sample_index_prune_bounds(prune.index_id);
+        }
+        let IndexPruneBounds::Sampled {
+            lwm,
+            ckpt_max,
+            min_reader_mark,
+            ..
+        } = prune.bounds
+        else {
+            return;
+        };
+        // A scan must not wait for a writer of the chain.
+        let Some(mut versions) = entry.value().try_write() else {
+            return;
+        };
+        let dropped = self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
+        // Passive mode leaves empty slots for the Finalize of the checkpoint, as
+        // `gc_index_incremental` does. Remove the key only while the write lock is held:
+        // `insert_index_version` then sees the removal and inserts into a new chain.
+        if !self.experimental_mvcc_passive_checkpoint && versions.is_empty() {
+            self.bump_index_rows_epoch();
+            entry.remove();
+        }
+        drop(versions);
+        self.dec_live_version_count_approx(dropped);
+    }
+
+    /// Samples the GC bounds for the pruning of one scan of index `index_id`, as
+    /// [`Self::gc_incremental`] does. Returns [`IndexPruneBounds::Off`] when the scan must
+    /// not prune. In Truncate mode the bounds hold a read lock of the checkpoint until the
+    /// scan ends, so that no checkpoint changes `ckpt_max` or the B-tree during the scan.
+    fn sample_index_prune_bounds(&self, index_id: MVTableId) -> IndexPruneBounds<'_> {
+        let ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
+            None
+        } else if self.blocking_checkpoint_lock.read() {
+            Some(CheckpointReadGuard(&self.blocking_checkpoint_lock))
+        } else {
+            return IndexPruneBounds::Off;
+        };
+        let lwm = self.sample_gc_lwm();
+        let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
+        // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
+        // WAL frames, as `gc_incremental` does.
+        let min_reader_mark = self
+            .compute_min_reader_mark()
+            .min(*self.backfill_floor.read());
+        if self.rootpage_gc_protected(&index_id, min_reader_mark) {
+            return IndexPruneBounds::Off;
+        }
+        IndexPruneBounds::Sampled {
+            lwm,
+            ckpt_max,
+            min_reader_mark,
+            _ckpt_guard: ckpt_guard,
+        }
     }
 
     fn drop_unused_row_versions_inner(
@@ -10978,6 +11058,49 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             false
         }
     }
+}
+
+/// Releases a read lock of `blocking_checkpoint_lock` when it drops.
+struct CheckpointReadGuard<'a>(&'a TursoRwLock);
+
+impl Drop for CheckpointReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
+
+/// The number of dead index chains that a scan meets before it prunes them. The first
+/// prune of a scan samples the GC bounds, which costs more than the check of a chain.
+const INDEX_PRUNE_MIN_SKIPPED: usize = 4;
+
+/// The state of one index scan that prunes the dead chains it meets with
+/// [`MvStore::prune_dead_index_chain`].
+pub(super) struct IndexChainPrune<'a> {
+    index_id: MVTableId,
+    skipped: usize,
+    bounds: IndexPruneBounds<'a>,
+}
+
+impl IndexChainPrune<'_> {
+    pub(super) fn new(index_id: MVTableId) -> Self {
+        Self {
+            index_id,
+            skipped: 0,
+            bounds: IndexPruneBounds::NotSampled,
+        }
+    }
+}
+
+/// The GC bounds of one pruning scan. See [`MvStore::sample_index_prune_bounds`].
+enum IndexPruneBounds<'a> {
+    NotSampled,
+    Sampled {
+        lwm: u64,
+        ckpt_max: u64,
+        min_reader_mark: WalPos,
+        _ckpt_guard: Option<CheckpointReadGuard<'a>>,
+    },
+    Off,
 }
 
 fn rollback_restores_rowid(tx_id: u64, rv: &RowVersion) -> bool {
