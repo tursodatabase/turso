@@ -1,6 +1,10 @@
 package turso
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -412,4 +416,78 @@ func TestColumnMetadata(t *testing.T) {
 	assert.Equal(t, int64(1), turso_statement_row_value_int(stmt, 0))
 	assert.Equal(t, "alice", turso_statement_row_value_text(stmt, 1))
 	require.False(t, stepRow(t, stmt))
+}
+
+// Go moves a goroutine's stack to grow it, and frees the old one. This can happen on
+// the way into the library, so the library must never get an address on the stack.
+// With GODEBUG=efence=1, a read of a freed stack is a crash. Go reads this setting only
+// when a process starts, so the test runs itself in a child process.
+func TestLibraryDoesNotReadFreedStack(t *testing.T) {
+	if os.Getenv("GODEBUG") != "efence=1" {
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		child.Env = append(os.Environ(), "GODEBUG=efence=1")
+		output, err := child.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	// The first IO request of a sync database is a read of its metadata file.
+	config := TursoDatabaseConfig{Path: filepath.Join(t.TempDir(), "sync.db"), AsyncIO: true}
+	syncConfig := TursoSyncDatabaseConfig{Path: config.Path, ClientName: "client"}
+	syncDb, err := turso_sync_database_new(config, syncConfig)
+	require.NoError(t, err)
+	defer turso_sync_database_deinit(syncDb)
+	operation, err := turso_sync_database_create(syncDb)
+	require.NoError(t, err)
+	defer turso_sync_operation_deinit(operation)
+	_, err = turso_sync_operation_resume(operation)
+	require.NoError(t, err)
+	item, err := turso_sync_database_io_take_item(syncDb)
+	require.NoError(t, err)
+	require.Equal(t, TURSO_SYNC_IO_FULL_READ, turso_sync_database_io_request_kind(item))
+	defer turso_sync_database_io_item_deinit(item)
+
+	for name, call := range map[string]func() error{
+		"setup": func() error {
+			return turso_setup(TursoConfig{LogLevel: "error"})
+		},
+		"database_new": func() error {
+			db, err := turso_database_new(TursoDatabaseConfig{Path: ":memory:"})
+			turso_database_deinit(db)
+			return err
+		},
+		"sync_database_new": func() error {
+			db, err := turso_sync_database_new(config, syncConfig)
+			turso_sync_database_deinit(db)
+			return err
+		},
+		"sync_database_io_push_buffer": func() error {
+			return turso_sync_database_io_push_buffer(item, make([]byte, 64))
+		},
+		"sync_database_io_poison": func() error {
+			message := []byte("message")
+			return turso_sync_database_io_poison(item, string(message))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A new goroutine has a small stack. At each depth, the stack grows at a
+			// different place in the call.
+			for depth := range 128 {
+				result := make(chan error)
+				go func() { result <- callAtDepth(depth, call) }()
+				require.NoError(t, <-result)
+			}
+		})
+	}
+}
+
+// callAtDepth calls f with depth more frames of at least 256 bytes on the stack.
+func callAtDepth(depth int, f func() error) error {
+	if depth == 0 {
+		return f()
+	}
+	var frame [256]byte
+	err := callAtDepth(depth-1, f)
+	runtime.KeepAlive(&frame)
+	return err
 }
