@@ -62,9 +62,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t benchmarks < <(make codspeed-benchmarks-exclude-tpc-h)
+          mapfile -t benchmarks < <(make codspeed-benchmarks)
           if [ "${#benchmarks[@]}" -eq 0 ]; then
-            echo "No benchmarks found (excluding tpc_h_benchmark)." >&2
+            echo "No benchmarks found." >&2
             exit 1
           fi
 
@@ -174,7 +174,7 @@ jobs:
           cp perf/graph-queries/graph-queries.db perf/graph-queries/graph-queries-analyzed.db
           sqlite3 perf/graph-queries/graph-queries-analyzed.db "ANALYZE;"
 
-      - name: Build benchmarks (excluding TPC-H)
+      - name: Build benchmarks
         id: build_benchmarks
         env:
           RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
@@ -184,9 +184,9 @@ jobs:
 
           # The same list as in the discover job. This job does not wait for
           # that one, because all benchmark jobs wait for this one.
-          bench_args=$(make --no-print-directory codspeed-benchmarks-exclude-tpc-h | sed 's/^/--bench /' | tr '\n' ' ')
+          bench_args=$(make --no-print-directory codspeed-benchmarks | sed 's/^/--bench /' | tr '\n' ' ')
           if [ -z "$bench_args" ]; then
-            echo "No benchmarks found (excluding tpc_h_benchmark)." >&2
+            echo "No benchmarks found." >&2
             exit 1
           fi
           cargo +${{ env.TOOLCHAIN_VERSION }} codspeed build -m simulation $bench_args --features codspeed
@@ -274,7 +274,7 @@ jobs:
           cp perf/graph-queries/graph-queries.db perf/graph-queries/graph-queries-analyzed.db
           sqlite3 perf/graph-queries/graph-queries-analyzed.db "ANALYZE;"
 
-      - name: Build benchmarks (excluding TPC-H)
+      - name: Build benchmarks
         id: build_benchmarks
         env:
           BENCHMARKS_JSON: ${{ needs.discover.outputs.benchmarks }}
@@ -386,7 +386,7 @@ jobs:
       # to use a cached copy. When GitHub release downloads fail (HTTP 618
       # "jwt:expired" on 2026-11-30), the download fails the step, so a
       # failed run is tried once more below.
-      - name: Run benchmarks (excluding TPC-H)
+      - name: Run benchmarks
         id: run_benchmarks
         continue-on-error: true
         uses: CodSpeedHQ/action@v5.6.3
@@ -402,7 +402,7 @@ jobs:
         if: steps.run_benchmarks.outcome == 'failure'
         run: sleep 60
 
-      - name: Run benchmarks (excluding TPC-H, retry)
+      - name: Run benchmarks (retry)
         if: steps.run_benchmarks.outcome == 'failure'
         uses: CodSpeedHQ/action@v5.6.3
         env:
@@ -487,7 +487,7 @@ jobs:
       # to use a cached copy. When GitHub release downloads fail (HTTP 618
       # "jwt:expired" on 2026-11-30), the download fails the step, so a
       # failed run is tried once more below.
-      - name: Run benchmarks (excluding TPC-H)
+      - name: Run benchmarks
         id: run_benchmarks
         continue-on-error: true
         uses: CodSpeedHQ/action@v5.6.3
@@ -503,7 +503,7 @@ jobs:
         if: steps.run_benchmarks.outcome == 'failure'
         run: sleep 60
 
-      - name: Run benchmarks (excluding TPC-H, retry)
+      - name: Run benchmarks (retry)
         if: steps.run_benchmarks.outcome == 'failure'
         uses: CodSpeedHQ/action@v5.6.3
         env:
@@ -511,49 +511,3 @@ jobs:
         with:
           mode: simulation
           run: cargo +${{ env.TOOLCHAIN_VERSION }} codspeed run ${{ matrix.shard.filter != '' && format('''{0}''', matrix.shard.filter) || '' }} --bench ${{ matrix.shard.bench }}
-
-  # tpc-h:
-  #   runs-on: ubuntu-latest
-  #   timeout-minutes: 60
-  #   env:
-  #     DB_FILE: "perf/tpc-h/TPC-H.db"
-  #   steps:
-  #     - uses: actions/checkout@v4
-
-  #     - name: Setup Rust toolchain
-  #       uses: dtolnay/rust-toolchain@stable
-
-  #     - name: Setup mold linker
-  #       uses: rui314/setup-mold@v1
-
-  #     - uses: Swatinem/rust-cache@v2
-  #       with:
-  #         prefix-key: "v1-rust-codspeed"
-  #         cache-on-failure: true
-
-  #     - name: Install cargo-codspeed
-  #       uses: taiki-e/install-action@v2
-  #       with:
-  #         tool: cargo-codspeed
-
-  #     - name: Cache TPC-H
-  #       id: cache-tpch
-  #       uses: actions/cache@v4
-  #       with:
-  #         path: ${{ env.DB_FILE }}
-  #         key: tpc-h
-
-  #     - name: Download TPC-H
-  #       if: steps.cache-tpch.outputs.cache-hit != 'true'
-  #       env:
-  #         DB_URL: "https://github.com/lovasoa/TPCH-sqlite/releases/download/v1.0/TPC-H.db"
-  #       run: wget -O $DB_FILE --no-verbose $DB_URL
-
-  #     - name: Build TPC-H benchmark
-  #       run: cargo codspeed build --features codspeed --bench tpc_h_benchmark
-
-  #     - name: Run TPC-H benchmark
-  #       uses: CodSpeedHQ/action@v5.6.3
-  #       with:
-  #         mode: simulation
-  #         run: cargo codspeed run --bench tpc_h_benchmark
