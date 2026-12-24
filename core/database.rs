@@ -2047,6 +2047,14 @@ impl Database {
         }
     }
 
+    /// Returns the committed database header of an open MVCC database. Returns
+    /// `None` in WAL mode and before the MVCC bootstrap stores the header.
+    fn mvcc_committed_header(&self) -> Option<DatabaseHeader> {
+        self.get_mv_store()
+            .as_ref()
+            .and_then(|mv_store| mv_store.with_header(|header| *header, None).ok())
+    }
+
     /// Necessary Pager initialization, so that we are prepared to read from Page 1.
     /// For encrypted databases, the encryption key must be provided to properly decrypt page 1.
     /// Blocking shim over [`Database::_init_nonblock`], retained for the
@@ -2093,29 +2101,23 @@ impl Database {
                     };
                 }
                 InitState::BeginReadTx { pager, attempts } => {
+                    // An open MVCC database keeps its committed header in the MVCC store.
+                    // Take the header from there and open no WAL read transaction: a
+                    // read mark makes a blocking checkpoint of another connection fail.
+                    if let Some(header) = self.mvcc_committed_header() {
+                        let mode = self.auto_vacuum_mode_from_header(pager, &header)?;
+                        pager.set_auto_vacuum_mode(mode);
+                        let InitState::BeginReadTx { pager, .. } = std::mem::take(st) else {
+                            unreachable!("state is BeginReadTx");
+                        };
+                        return Ok(IOResult::Done(pager));
+                    }
                     // Start a read transaction before reading page 1 to prevent a concurrent
                     // checkpoint from truncating the WAL underneath bootstrap.
                     match pager.begin_read_tx() {
                         Ok(()) => {
                             let pager = pager.clone();
                             *st = InitState::ReadPage1 { pager };
-                        }
-                        // A blocking MVCC checkpoint of another connection holds the WAL
-                        // reader barrier. Do not wait for it and do not read page 1: the
-                        // MVCC store keeps the committed database header in memory.
-                        Err(LimboError::Busy) if pager.blocked_by_wal_reader_barrier() => {
-                            let header = self.get_mv_store().as_ref().and_then(|mv_store| {
-                                mv_store.with_header(|header| *header, None).ok()
-                            });
-                            let Some(header) = header else {
-                                return Err(LimboError::Busy.into());
-                            };
-                            let mode = self.auto_vacuum_mode_from_header(pager, &header)?;
-                            pager.set_auto_vacuum_mode(mode);
-                            let InitState::BeginReadTx { pager, .. } = std::mem::take(st) else {
-                                unreachable!("state is BeginReadTx");
-                            };
-                            return Ok(IOResult::Done(pager));
                         }
                         // Under heavy same-process connection churn, the shared WAL
                         // bootstrap path can briefly contend on short-lived in-process
@@ -2941,11 +2943,14 @@ impl Database {
             pager.is_authenticated(),
             "connection initialization must authenticate its pager"
         );
-        let default_cache_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.default_page_cache_size))
-            .unwrap_or_default()
-            .get();
+        let default_cache_size = match self.mvcc_committed_header() {
+            Some(header) => header.default_page_cache_size,
+            None => pager
+                .io
+                .block(|| pager.with_header(|header| header.default_page_cache_size))
+                .unwrap_or_default(),
+        }
+        .get();
         let role = self.resolve_session_role(&opts.role)?;
         let conn = self.new_connection(
             role,

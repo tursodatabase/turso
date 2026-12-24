@@ -14,7 +14,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use strum::EnumString;
 use tracing::{instrument, Level};
 
-use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::RwLock;
 use bitflags::bitflags;
 use std::fmt::{Debug, Formatter};
@@ -587,16 +587,6 @@ trait WalCoordination: Debug + Send + Sync {
     /// Lowest read-mark frame any reader is currently pinned at, or `None` if none. Read-only.
     fn min_pinned_read_frame(&self) -> Option<u64>;
 
-    /// Set or clear the reader barrier. While it is set, a read transaction of a
-    /// connection that does not own the checkpoint guard returns Busy. Only
-    /// in-process MVCC checkpoints set it.
-    fn set_reader_barrier(&self, _active: bool) {}
-
-    /// Whether the reader barrier is set.
-    fn reader_barrier_active(&self) -> bool {
-        false
-    }
-
     /// Begin a restart while the caller holds the required external checkpoint/write guards.
     fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot>;
 
@@ -671,12 +661,6 @@ pub trait Wal: Debug + Send + Sync {
 
     /// Returns true if this WAL instance currently holds a read lock.
     fn holds_read_lock(&self) -> bool;
-
-    /// Returns true if a read transaction on this WAL instance returns Busy because
-    /// a blocking checkpoint of another connection holds the reader barrier.
-    fn blocked_by_reader_barrier(&self) -> bool {
-        false
-    }
 
     /// Returns true if this WAL instance currently holds the write lock.
     fn holds_write_lock(&self) -> bool;
@@ -1260,22 +1244,6 @@ impl WalCoordination for InProcessWalCoordination {
 
     fn min_pinned_read_frame(&self) -> Option<u64> {
         self.min_pinned_read_frame_inner()
-    }
-
-    fn set_reader_barrier(&self, active: bool) {
-        self.shared
-            .read()
-            .runtime
-            .reader_barrier
-            .store(active, Ordering::SeqCst);
-    }
-
-    fn reader_barrier_active(&self) -> bool {
-        self.shared
-            .read()
-            .runtime
-            .reader_barrier
-            .load(Ordering::SeqCst)
     }
 
     fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
@@ -3253,11 +3221,6 @@ pub struct WalSharedRuntime {
 
     /// Serialises checkpointer threads, only one checkpoint can be in flight at any time. Blocking and exclusive only
     pub(super) checkpoint_lock: TursoRwLock,
-    /// Set by a blocking MVCC RESTART or TRUNCATE checkpoint from before
-    /// `on_checkpoint_start` until the WAL restart. New read transactions of
-    /// other connections return Busy while it is set, so no reader can pin a
-    /// read mark that makes the restart fail.
-    pub(super) reader_barrier: AtomicBool,
     /// Increments on each checkpoint, used to prevent stale cached pages being used for
     /// backfilling.
     pub(super) epoch: AtomicU32,
@@ -3426,8 +3389,6 @@ impl Drop for VacuumLockGuard {
 struct CheckpointLocks {
     coordination: Arc<dyn WalCoordination>,
     kind: CoordinationCheckpointGuardKind,
-    /// This guard set the reader barrier and must clear it.
-    reader_barrier: bool,
 }
 
 /// CheckpointLockSource says whether the checkpoint state machine should acquire checkpoint_lock
@@ -3450,23 +3411,7 @@ pub(super) enum CheckpointLockSource {
 impl CheckpointLocks {
     fn new(coordination: Arc<dyn WalCoordination>, mode: CheckpointMode) -> Result<Self> {
         let kind = coordination.acquire_checkpoint_guard(mode)?;
-        Ok(Self {
-            coordination,
-            kind,
-            reader_barrier: false,
-        })
-    }
-
-    fn set_reader_barrier(&mut self) {
-        self.coordination.set_reader_barrier(true);
-        self.reader_barrier = true;
-    }
-
-    fn release_reader_barrier(&mut self) {
-        if self.reader_barrier {
-            self.coordination.set_reader_barrier(false);
-            self.reader_barrier = false;
-        }
+        Ok(Self { coordination, kind })
     }
 
     fn is_writer(&self) -> bool {
@@ -3492,17 +3437,12 @@ impl CheckpointLocks {
     /// returning.
     fn from_held_vacuum_checkpoint_lock(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
         let kind = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
-        Ok(Self {
-            coordination,
-            kind,
-            reader_barrier: false,
-        })
+        Ok(Self { coordination, kind })
     }
 }
 
 impl Drop for CheckpointLocks {
     fn drop(&mut self) {
-        self.release_reader_barrier();
         self.coordination.release_checkpoint_guard(self.kind);
     }
 }
@@ -3688,17 +3628,6 @@ impl WalFile {
         *slot = Some(guard);
     }
 
-    fn owns_reader_barrier(&self) -> bool {
-        self.checkpoint_guard
-            .read()
-            .as_ref()
-            .is_some_and(|guard| guard.reader_barrier)
-    }
-
-    fn reader_barrier_blocks_read_tx(&self) -> bool {
-        self.coordination.reader_barrier_active() && !self.owns_reader_barrier()
-    }
-
     fn release_vacuum_read_lock_guard(&self) {
         let guard = {
             let mut slot = self.vacuum_lock_guard.write();
@@ -3799,16 +3728,6 @@ impl WalFile {
         let Some(read_guard) = self.coordination.try_begin_read_tx(shared_snapshot) else {
             return TryBeginReadResult::Retry;
         };
-        // Pairs with the fence in acquire_checkpoint_guard_before_write: either
-        // this reader sees the barrier, or the checkpointer sees this read mark.
-        fence(Ordering::SeqCst);
-        if self.reader_barrier_blocks_read_tx() {
-            self.coordination.end_read_tx(read_guard);
-            tracing::debug!(
-                "begin_read_tx: blocking checkpoint holds the reader barrier, returning Busy"
-            );
-            return TryBeginReadResult::Busy;
-        }
         self.install_vacuum_lock_guard(vacuum_lock_guard);
         self.install_connection_state(WalConnectionState::new(shared_snapshot, read_guard));
         tracing::debug!(
@@ -3996,10 +3915,6 @@ impl Wal for WalFile {
     /// Returns true if this WAL instance currently holds a read lock.
     fn holds_read_lock(&self) -> bool {
         self.max_frame_read_lock_index.load(Ordering::Acquire) != NO_LOCK_HELD
-    }
-
-    fn blocked_by_reader_barrier(&self) -> bool {
-        self.reader_barrier_blocks_read_tx()
     }
 
     /// Returns true if this WAL instance currently holds the write lock.
@@ -4735,16 +4650,12 @@ impl Wal for WalFile {
             self.checkpoint_guard.read().is_none(),
             "checkpoint guard already held"
         );
-        let mut guard = CheckpointLocks::new(
+        let guard = CheckpointLocks::new(
             self.coordination.clone(),
             CheckpointMode::Passive {
                 upper_bound_inclusive: None,
             },
         )?;
-        // New readers must not take a read mark until the WAL restart is done,
-        // otherwise the restart returns Busy after on_checkpoint_start.
-        guard.set_reader_barrier();
-        fence(Ordering::SeqCst);
         if self.coordination.min_pinned_read_frame().is_some() {
             tracing::trace!("CheckpointGuard: a reader holds a read mark, returning Busy");
             return Err(LimboError::Busy);
@@ -6004,10 +5915,6 @@ impl WalFile {
                     // during 'read_page', so the caller will use the result to determine if:
                     // a. the max frame == num wal frames (everything backfilled)
                     // b. the max frame > 0 (we have something to truncate)
-                    // The WAL restart is done: new readers can start again.
-                    if let Some(guard) = self.checkpoint_guard.write().as_mut() {
-                        guard.release_reader_barrier();
-                    }
                     if checkpoint_result.should_truncate()
                         || checkpoint_result.wal_checkpoint_backfilled > 0
                     {
@@ -6712,7 +6619,6 @@ impl WalFileShared {
                 vacuum_lock: TursoRwLock::new(),
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
-                reader_barrier: AtomicBool::new(false),
                 epoch: AtomicU32::new(snapshot.checkpoint_epoch),
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
@@ -6796,7 +6702,6 @@ impl WalFileShared {
                 vacuum_lock: TursoRwLock::new(),
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
-                reader_barrier: AtomicBool::new(false),
                 epoch: AtomicU32::new(0),
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
@@ -6841,7 +6746,6 @@ impl WalFileShared {
                 vacuum_lock: TursoRwLock::new(),
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
-                reader_barrier: AtomicBool::new(false),
                 epoch: AtomicU32::new(0),
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),

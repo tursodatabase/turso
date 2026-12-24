@@ -1430,6 +1430,10 @@ fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()>
     // connection, so the begin on the main database fails with Busy.
     let d = connect(&db)?;
     let mut ddl = d.prepare("CREATE INDEX ix ON t(v)")?;
+    // The first I/O wait of the DDL statement is the read of the database
+    // header page. Other connections can still begin at that point.
+    assert!(matches!(ddl.step()?, StepResult::IO));
+    io.step_one()?;
     assert!(matches!(ddl.step()?, StepResult::IO));
     let select = if pending_select {
         let mut select = y.prepare("SELECT id FROM aux.at")?;
