@@ -237,6 +237,12 @@ A trigger can also read the column through a view, as `SELECT b FROM v` when `v`
 
 As in SQLite, after the drop, a name of the column in a SELECT of a trigger can name a result alias of that SELECT when no table of the SELECT has the column. This is true in WHERE, GROUP BY, HAVING, ORDER BY, a WINDOW clause and an ON term. The drop then succeeds. As in SQLite, the drop fails when such a name names the alias of a window function outside ORDER BY, or when a GROUP BY term is the alias of an aggregate.
 
+As in SQLite, the triggers include each TEMP trigger on the table, with or without a database name in its ON clause, and their `NEW` and `OLD` references count.
+
+As in SQLite, ALTER TABLE finds the table of a TEMP trigger by the name in its ON clause when it runs. So a TEMP table that is made after the trigger hides a table of main with the same name.
+
+As in SQLite, the check reads a name in double quotes that names no column as the trigger reads it when it runs. When double-quoted strings are on (`.dbconfig dqs_dml on`, the default), such a name is a string and does not stop the drop. This is also true for a name of the dropped column, as `"b"` in `SELECT "b" FROM t`: after the drop, the trigger reads the string `'b'`. When double-quoted strings are off, such a name stops the drop.
+
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples

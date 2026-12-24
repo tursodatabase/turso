@@ -4741,20 +4741,40 @@ fn validate_trigger_columns_after_drop(
 ) -> Result<Option<String>> {
     let altered_table_norm =
         &normalize_ident(table_in_schema.name.rules(), table_in_schema.name.as_str());
-    let allow_bare_owning_columns = trigger_database_id == altered_database_id
+    // As in SQLite, the check finds the table of the trigger by the name in
+    // its ON clause, not in the database where the trigger found it when it
+    // was made. So a TEMP table made after a TEMP trigger hides the table of
+    // main with the same name here.
+    let written_qualifier = trigger.written_table_qualifier(resolver.catalog.dialect.as_ref());
+    let trigger_table = trigger_table_namespace(
+        resolver,
+        trigger_database_id,
+        &trigger.table_name,
+        written_qualifier.as_ref().map(|name| name.as_str()),
+    );
+    let fires_on_altered_table = trigger_table
+        .is_some_and(|namespace| namespace.database_id == altered_database_id)
         && crate::schema::ident::same(
             resolver.schema().ident_rules(),
             &trigger.table_name,
             altered_table_norm,
         );
+    // A TEMP trigger on a table of another database is outside the database
+    // of that table. As SQLite requires, it names the columns of the table
+    // only with NEW and OLD.
+    let is_temp_trigger_on_other_database = trigger_database_id == crate::TEMP_DB_ID
+        && trigger_table.is_some_and(|namespace| namespace.database_id != crate::TEMP_DB_ID);
+    let allow_bare_owning_columns = fires_on_altered_table && !is_temp_trigger_on_other_database;
 
     // Determine the trigger's owning table columns (post-drop if it's the altered table)
-    let owning_table_columns: Option<Vec<String>> = if allow_bare_owning_columns {
+    let owning_table_columns: Option<Vec<String>> = if fires_on_altered_table {
         Some(referenceable_column_names(post_drop_table))
     } else {
-        resolver.with_schema(trigger_database_id, |s| {
-            s.get_table(NamespaceId::ROOT, &trigger.table_name)
-                .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+        trigger_table.and_then(|namespace| {
+            resolver.with_schema(namespace.database_id, |s| {
+                s.get_table(namespace.id, &trigger.table_name)
+                    .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+            })
         })
     };
     let check = DropColumnCheck {
@@ -5783,7 +5803,13 @@ impl DropColumnCheck<'_> {
                         && owning_table_columns
                             .as_ref()
                             .is_some_and(|cols| cols.contains(&col_norm)));
-                if !is_visible {
+                // With double-quoted strings on, a name in double quotes that
+                // names no column is a string, as when the trigger runs. SQLite
+                // resolves the names of both checks with the setting of the
+                // connection: renameTestFunc turns the setting off only while
+                // it parses the schema after the change.
+                let is_string = col.quoted_with('"') && self.resolver.dqs_dml.is_enabled();
+                if !is_visible && !is_string {
                     return Some(col.to_string());
                 }
             }
