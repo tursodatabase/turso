@@ -5,7 +5,7 @@
 //! was taken through the other one. To close one of them does the same. Thus this module keeps one
 //! record for each locked inode, as SQLite does with `unixInodeInfo` in `os_unix.c`.
 
-use super::{FileId, OpenFlags};
+use super::{get_file_id, FileId, OpenFlags};
 use crate::error::io_error;
 use crate::sync::LazyLock;
 use crate::{LimboError, Result};
@@ -29,7 +29,12 @@ struct LockedInode {
     holders: HashSet<RawFd>,
     /// The descriptors of dropped files. They stay open until the last lock is released, because
     /// a close removes the locks of all holders.
-    unused: Vec<File>,
+    unused: Vec<UnusedDescriptor>,
+}
+
+struct UnusedDescriptor {
+    file: File,
+    read_only: bool,
 }
 
 /// An open file and its lock on the whole file. Files of the same process do not exclude each
@@ -39,24 +44,32 @@ pub(super) struct LockableFile {
     file: Option<File>,
     path: String,
     id: FileId,
+    read_only: bool,
 }
 
 impl LockableFile {
     pub(super) fn open(path: &str, flags: OpenFlags) -> Result<Self> {
-        let mut file = File::options();
-        file.read(true);
+        let read_only = flags.contains(OpenFlags::ReadOnly);
+        let file = match take_unused_descriptor(path, read_only) {
+            Some(file) => file,
+            None => {
+                let mut file = File::options();
+                file.read(true);
 
-        if !flags.contains(OpenFlags::ReadOnly) {
-            file.write(true);
-            file.create(flags.contains(OpenFlags::Create));
-        }
+                if !read_only {
+                    file.write(true);
+                    file.create(flags.contains(OpenFlags::Create));
+                }
 
-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
+                file.open(path).map_err(|e| io_error(e, "open"))?
+            }
+        };
         let id = FileId::from(&file.metadata().map_err(|e| io_error(e, "metadata"))?);
         Ok(Self {
             file: Some(file),
             path: path.to_string(),
             id,
+            read_only,
         })
     }
 
@@ -133,11 +146,25 @@ impl Drop for LockableFile {
         let released = self.release_lock(&mut inodes);
         let file = self.file.take().expect("file is dropped only once");
         match inodes.get_mut(&self.id) {
-            Some(inode) => inode.unused.push(file),
+            Some(inode) => inode.unused.push(UnusedDescriptor {
+                file,
+                read_only: self.read_only,
+            }),
             None => drop(file),
         }
         released.expect("Failed to unlock file");
     }
+}
+
+/// Takes a descriptor of a dropped file, if there is one for `path` with the same access mode.
+/// Without this, each open and drop of a locked file would leave one more descriptor open.
+fn take_unused_descriptor(path: &str, read_only: bool) -> Option<File> {
+    let mut inodes = LOCKED_INODES.lock();
+    let unused = &mut inodes.get_mut(&get_file_id(path).ok()?)?.unused;
+    let index = unused
+        .iter()
+        .position(|descriptor| descriptor.read_only == read_only)?;
+    Some(unused.swap_remove(index).file)
 }
 
 // An OFD lock conflicts with a POSIX lock of the same process. Thus these tests can see the lock
@@ -212,6 +239,29 @@ mod tests {
         assert!(!other_can_lock(&temp, true));
         drop(first);
         assert!(other_can_lock(&temp, true));
+    }
+
+    #[test]
+    fn an_open_reuses_the_descriptor_of_a_dropped_file() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let first = open(&temp, OpenFlags::None);
+        first.lock(true).unwrap();
+        let unused = || LOCKED_INODES.lock()[&first.id].unused.len();
+
+        for _ in 0..3 {
+            drop(open(&temp, OpenFlags::None));
+            assert_eq!(unused(), 1);
+        }
+        for _ in 0..3 {
+            let read_only = open(&temp, OpenFlags::ReadOnly);
+            assert!(read_only.set_len(1).is_err(), "the file is read-only");
+            drop(read_only);
+            assert_eq!(unused(), 2);
+        }
+
+        let id = first.id;
+        drop(first);
+        assert!(!LOCKED_INODES.lock().contains_key(&id));
     }
 
     fn open(temp: &tempfile::NamedTempFile, flags: OpenFlags) -> LockableFile {
