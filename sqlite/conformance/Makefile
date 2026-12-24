@@ -55,9 +55,10 @@ endif
 # Test corpora (relative to this directory)
 SQLITE_TESTS := sqlite-sqltests
 TURSO_TESTS := turso-sqltests
+ISSUE_REPROS := issue-repros
 SHARED_TESTS := ../../testing/shared-sqltests
 
-.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js build-js-bindings
+.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js build-js-bindings run-issue-repros
 
 # Build everything
 all: build
@@ -89,6 +90,7 @@ check: build-runner
 	$(TEST_RUNNER) check $(SQLITE_TESTS)
 	$(TEST_RUNNER) check $(TURSO_TESTS)
 	$(TEST_RUNNER) check $(SHARED_TESTS)
+	$(TEST_RUNNER) check $(ISSUE_REPROS)
 
 # MVCC mode flag (set MVCC=1 to enable)
 ifdef MVCC
@@ -126,6 +128,14 @@ run-rust: build-runner
 run-js: build-runner build-js-bindings
 	$(TEST_RUNNER) run $(SQLITE_TESTS) --backend js $(MVCC_FLAG)
 	$(TEST_RUNNER) run $(TURSO_TESTS) $(SHARED_TESTS) --backend js $(MVCC_FLAG)
+
+# Run the reproducers of open issues. SQLite must give the expected answers.
+# On Turso, a test passes while its issue reproduces, and fails when the issue
+# is fixed. Each file runs in its own process, because a reproducer can crash
+# or hang.
+run-issue-repros: build-runner
+	$(TEST_RUNNER) run $(ISSUE_REPROS) --backend sqlite $(ARGS)
+	$(TEST_RUNNER) run $(ISSUE_REPROS) --backend rust --isolate --timeout 60 $(MVCC_FLAG) $(ARGS)
 
 # Alias for run
 test: run

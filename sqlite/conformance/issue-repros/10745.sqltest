@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10745
+# STRICT TypeCheck checks virtual generated columns, which SQLite skips
+
+@database :memory:
+
+@issue 10745
+test issue-10745 {
+    CREATE TABLE t(a INT, b TEXT, c INT AS (b)) STRICT;
+    INSERT OR IGNORE INTO t(a,b) VALUES (1,'y');
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/6749
+# WITHOUT ROWID insert applies affinity in schema order
+
+@database :memory:
+
+@issue 6749
+test issue-6749 {
+    CREATE TABLE t(c TEXT, b INTEGER PRIMARY KEY, a REAL) WITHOUT ROWID;
+    INSERT INTO t VALUES ('x', '1', '2.5');
+    SELECT typeof(c), typeof(b), typeof(a) FROM t;
+}
+expect {
+    text|integer|real
+}

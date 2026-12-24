@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10710
+# JSONB edits always write minimal headers; SQLite keeps the old header width
+
+@database :memory:
+
+@issue 10710
+test issue-10710 {
+    SELECT hex(jsonb_patch('{"a":"xy"}','{"a":"x"}')), hex(jsonb_replace('{"a":"xy"}','$.a','x')), hex(jsonb_set('{"a":[1]}','$.a',1));
+}
+expect {
+    5C1761C70178|5C1761CA0178|5C1761C30131
+}

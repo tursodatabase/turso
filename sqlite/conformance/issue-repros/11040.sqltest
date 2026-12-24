@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11040
+# In the SQLite frontend, an inline column UNIQUE constraint name is dropped…
+
+@database :memory:
+
+@issue 11040
+test issue-11040 {
+    CREATE TABLE p(id INTEGER PRIMARY KEY, a CONSTRAINT "My U" UNIQUE);
+    ALTER TABLE p ADD COLUMN q;
+    SELECT sql FROM sqlite_schema WHERE name='p';
+}
+expect {
+    CREATE TABLE p(id INTEGER PRIMARY KEY, a CONSTRAINT "My U" UNIQUE, q)
+}

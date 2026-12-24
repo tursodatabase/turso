@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/9233
+# Support CREATE INDEX on WITHOUT ROWID tables
+
+@database :memory:
+
+@issue 9233
+test issue-9233 {
+    CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+    CREATE INDEX items_value ON items(value);
+}
+expect {
+}

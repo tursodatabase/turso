@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/6964
+# Quoted INTEGER type is mishandled
+
+@database :memory:
+
+@issue 6964
+test issue-6964 {
+    CREATE TABLE t(a "INTEGER" PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO t DEFAULT VALUES;
+    SELECT rowid, a FROM t;
+}
+expect {
+    1|1
+}

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9041
+# Row-value comparisons ignore column collation and list affinity
+
+@database :memory:
+
+@issue 9041
+test issue-9041 {
+    CREATE TABLE c(a TEXT COLLATE NOCASE);
+    INSERT INTO c VALUES('A');
+    SELECT (SELECT a, 1 FROM c) = ('a', 1);
+        -- SQLite: 1   turso: 0
+    SELECT ('a', 1) IN (('A', 1), ('x' COLLATE NOCASE, 2));
+        -- SQLite: 1   turso: 0
+    SELECT (1, 2) IN ((CAST('1' AS TEXT), 2), (CAST('x' AS BLOB), 3));
+}
+expect {
+    1
+    1
+    0
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10934
+# ALTER TABLE RENAME COLUMN does not rewrite temp views that read the renamed…
+
+@database :memory:
+
+@issue 10934
+test issue-10934 {
+    CREATE TABLE t(a,b);
+    CREATE TEMP VIEW tv AS SELECT b FROM main.t;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT sql FROM sqlite_temp_schema;
+    SELECT * FROM tv;
+}
+expect {
+    CREATE VIEW tv AS SELECT bb FROM main.t
+}

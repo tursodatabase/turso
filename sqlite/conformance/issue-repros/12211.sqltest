@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12211
+# jsonb of a single-quoted string containing a double quote writes JSONB that…
+
+@database :memory:
+
+@issue 12211
+test issue-12211 {
+    SELECT hex(jsonb('[''s"q'']'));
+}
+expect {
+    4B39732271
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10211
+# Comment between type name and size not part of declared type
+
+@database :memory:
+
+@issue 10211
+test issue-10211 {
+    CREATE TABLE t(a VARCHAR /*INT*/ (10));
+    INSERT INTO t VALUES('12');
+    SELECT type FROM pragma_table_info('t');
+    SELECT typeof(a) FROM t;
+}
+expect {
+    VARCHAR /*INT*/ (10)
+    integer
+}

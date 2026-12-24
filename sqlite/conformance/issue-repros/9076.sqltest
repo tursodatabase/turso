@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9076
+# INSERT ... DEFAULT VALUES stores the DEFAULT of an INTEGER PRIMARY KEY column, so the next insert fails
+
+@database :memory:
+
+@issue 9076
+test issue-9076 {
+    CREATE TABLE t (id INTEGER PRIMARY KEY DEFAULT 100, val TEXT DEFAULT 'x');
+    INSERT INTO t DEFAULT VALUES;
+    INSERT INTO t(val) VALUES ('y');
+    INSERT INTO t DEFAULT VALUES;
+    SELECT * FROM t;
+}
+expect {
+    1|x
+    2|y
+    3|x
+}

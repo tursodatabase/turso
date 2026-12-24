@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10423
+# pragma_table_info on a view reports an empty type for columns with no declared type, SQLite reports BLOB
+
+@database :memory:
+
+@issue 10423
+test issue-10423 {
+    CREATE TABLE x(a);
+    CREATE VIEW vv AS SELECT a FROM x;
+    SELECT name,type FROM pragma_table_info('vv');
+}
+expect {
+    a|BLOB
+}

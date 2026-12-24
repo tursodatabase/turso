@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/6098
+# add support for Table-level CHECK constraint with ON CONFLICT 
+
+@database :memory:
+
+@issue 6098
+test issue-6098 {
+    CREATE TABLE t(x INT, CHECK(x > 0) ON CONFLICT ROLLBACK);
+}
+expect {
+}
