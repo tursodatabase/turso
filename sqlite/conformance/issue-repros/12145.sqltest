@@ -2,6 +2,7 @@
 # WITHOUT ROWID table rejects rows that differ only in case when PRIMARY KEY…
 
 @database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
 
 @issue 12145
 test issue-12145 {

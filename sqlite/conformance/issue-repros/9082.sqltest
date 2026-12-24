@@ -2,6 +2,7 @@
 # A correlated column of a WITHOUT ROWID table inside a subquery reads as NULL
 
 @database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
 
 @issue 9082
 test issue-9082 {

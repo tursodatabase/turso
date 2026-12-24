@@ -2,6 +2,7 @@
 # DROP COLUMN on a WITHOUT ROWID table returns the values of the removed column
 
 @database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
 
 @issue 9071
 test issue-9071 {
