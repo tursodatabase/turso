@@ -533,6 +533,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::SchemaUpdated
         | LimboError::Conflict(_) => ERRCODE_T_R_SERIALIZATION_FAILURE,
         LimboError::DatabaseFull => ERRCODE_DISK_FULL,
+        LimboError::JournalModeUncertain => ERRCODE_IO_ERROR,
         LimboError::OutOfMemory => ERRCODE_OUT_OF_MEMORY,
         LimboError::TableLocked | LimboError::Busy => ERRCODE_LOCK_NOT_AVAILABLE,
         LimboError::Interrupt => ERRCODE_QUERY_CANCELED,
@@ -744,6 +745,7 @@ mod tests {
                 ERRCODE_T_R_SERIALIZATION_FAILURE,
             ),
             (LimboError::DatabaseFull, ERRCODE_DISK_FULL),
+            (LimboError::JournalModeUncertain, ERRCODE_IO_ERROR),
             (LimboError::OutOfMemory, ERRCODE_OUT_OF_MEMORY),
             (
                 LimboError::MalformedJson,

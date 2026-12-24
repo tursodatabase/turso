@@ -624,6 +624,62 @@ fn count_test_rows(conn: &Arc<Connection>) -> i64 {
     count
 }
 
+#[test]
+#[cfg(feature = "fs")]
+fn cancelled_async_open_waits_for_its_journal_header_write() -> turso_core::Result<()> {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+
+    for poll_aborted_open in [true, false] {
+        let path = "cancelled-async-open-journal.db";
+        let storage = Arc::new(turso_core::MemoryIO::new());
+        let io = Arc::new(QueuedIo::new_with_io(storage.clone()));
+        {
+            let db = Database::open_file(storage.clone(), path, Arc::new(SqliteDialect))?;
+            let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+            conn.execute("CREATE TABLE test(x)")?;
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+
+        let file = io.open_file(path, OpenFlags::default(), true)?;
+        let options = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_mvcc(true))
+            .storage(Arc::new(DatabaseFile::new(file)));
+        let mut state = OpenDbAsyncState::new();
+        loop {
+            let IOResult::IO(wait) = Database::open_async(&mut state, io.clone(), path, &options)?
+            else {
+                panic!("open finished before the journal header write");
+            };
+            if io.pending_events().iter().any(|event| {
+                event.path == path && event.kind == QueuedIoOpKind::Pwrite && event.offset == 0
+            }) {
+                wait.abort();
+                break;
+            }
+            wait.wait(io.as_ref())?;
+        }
+        if poll_aborted_open {
+            let error = Database::open_async(&mut state, io.clone(), path, &options).unwrap_err();
+            assert!(matches!(
+                *error,
+                LimboError::CompletionError(CompletionError::Aborted)
+            ));
+        }
+        drop((state, options));
+
+        // A different VFS queue can read the same file without driving the pending write.
+        let early = Database::open_file(storage.clone(), path, Arc::new(SqliteDialect));
+        assert!(matches!(early, Err(LimboError::JournalModeUncertain)));
+        io.drain_all()?;
+
+        let fresh = Database::open_file(storage, path, Arc::new(SqliteDialect))?;
+        let conn = fresh.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        assert_eq!(conn.pragma_query("journal_mode")?[0][0].to_string(), "mvcc");
+        conn.execute("INSERT INTO test VALUES (1)")?;
+    }
+    Ok(())
+}
+
 fn try_count_test_rows(conn: &Arc<Connection>) -> turso_core::Result<i64> {
     let mut stmt = conn.prepare("select count(*) from test")?;
     let mut count = 0;
