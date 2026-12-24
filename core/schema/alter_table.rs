@@ -1306,22 +1306,31 @@ pub(crate) fn output_column_aliases(
     };
     columns
         .iter()
-        .filter_map(|col| match col {
-            ast::ResultColumn::Expr(_, Some(alias)) => {
-                Some(normalize_ident(rules, alias.name().as_str()))
-            }
-            ast::ResultColumn::Expr(expr, None) => match expr.as_ref() {
-                ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                    Some(normalize_ident(rules, name.as_str()))
-                }
-                ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                    Some(normalize_ident(rules, col.as_str()))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
+        .filter_map(|col| output_column_name(rules, col))
         .collect()
+}
+
+/// The name of a result column, normalized: its alias, or the name of the
+/// column that it reads. A `*` and an expression without an alias have none.
+pub(crate) fn output_column_name(
+    rules: &dyn IdentRules,
+    column: &ast::ResultColumn,
+) -> Option<String> {
+    match column {
+        ast::ResultColumn::Expr(_, Some(alias)) => {
+            Some(normalize_ident(rules, alias.name().as_str()))
+        }
+        ast::ResultColumn::Expr(expr, None) => match expr.as_ref() {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => {
+                Some(normalize_ident(rules, name.as_str()))
+            }
+            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
+                Some(normalize_ident(rules, col.as_str()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// How SQLite decides an ORDER BY term that reads the renamed column, see

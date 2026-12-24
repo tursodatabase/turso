@@ -1512,12 +1512,9 @@ expect {
 }
 
 # A trigger reads the CTEs of a WITH clause in the same way, so the rename
-# keeps its names. The table `u` lets the rename read the trigger: as on
-# main, the rename refuses a trigger that reads a CTE whose name no table
-# has.
+# keeps its names.
 test rename-column-keeps-trigger-names-of-a-cte-that-reads-a-later-cte {
     CREATE TABLE t(a);
-    CREATE TABLE u(z);
     CREATE TABLE w(d);
     CREATE TABLE log(x);
     CREATE TRIGGER tr AFTER INSERT ON w BEGIN INSERT INTO log SELECT a FROM (WITH u AS (SELECT a FROM t), t AS (SELECT 5 AS a) SELECT a FROM u); END;
@@ -1528,6 +1525,131 @@ test rename-column-keeps-trigger-names-of-a-cte-that-reads-a-later-cte {
 }
 expect {
     5
+}
+
+# The name of a CTE in a trigger is not a table of the schema, so it does not
+# stop a rename or a drop of a column, as in SQLite.
+test alter-table-keeps-trigger-that-reads-a-cte-that-no-table-names {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT c FROM (WITH k AS (SELECT c FROM u) SELECT c FROM k); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# A `*` in a CTE or in a FROM subquery of a trigger gives the columns of the
+# FROM items, as in SQLite. A table with the name of the CTE does not change
+# the columns of the CTE.
+test drop-column-keeps-trigger-that-reads-a-star-of-a-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE k(d);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM u) SELECT c FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+test drop-column-keeps-trigger-that-reads-a-star-of-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE v(d);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    INSERT INTO v VALUES (8);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT c + d FROM (SELECT u.*, w.* FROM u, (SELECT * FROM (v)) AS w); END;
+    CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log WITH k1 AS (SELECT * FROM u), k2 AS (SELECT * FROM k1) SELECT c FROM k2; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    7
+    15
+}
+
+# The SELECT of a CTE reads each CTE of its WITH clause, also a later one. So
+# a `*` over a later CTE gives the columns of that CTE, as in SQLite. Tables
+# with the names of the CTEs do not change this.
+test drop-column-keeps-trigger-whose-cte-reads-a-star-of-a-later-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM m), m AS (SELECT * FROM u) SELECT c FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+test drop-column-keeps-trigger-whose-cte-reads-a-later-cte-named-like-a-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE k(c);
+    CREATE TABLE m(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM m), m AS (SELECT * FROM u) SELECT c FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+test drop-column-refuses-trigger-whose-cte-reads-the-column-through-a-later-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM m), m AS (SELECT * FROM t) SELECT b FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger tr after drop column: no such column: b
+}
+
+test drop-column-refuses-trigger-that-reads-the-column-through-a-star {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM t) SELECT b FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger tr after drop column: no such column: b
+}
+
+# The check does not know the columns of a `*` of a view or of a table-valued
+# function here, so it does not read such a CTE, as main did: the name of the
+# CTE then names the table with that name.
+test drop-column-keeps-trigger-that-reads-a-cte-of-a-star-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW vv AS SELECT c FROM u;
+    CREATE TABLE k(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (SELECT * FROM vv) SELECT c FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
 }
 
 # The body of a TEMP view gives its columns. The schema of temp does not give

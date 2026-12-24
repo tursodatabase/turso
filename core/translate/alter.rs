@@ -4574,6 +4574,7 @@ fn validate_trigger_columns_after_drop(
     };
     let check = DropColumnCheck {
         owning_table_columns,
+        ctes: std::cell::RefCell::new(Vec::new()),
         allow_bare_owning_columns,
         altered_table_norm,
         post_drop_table,
@@ -4671,6 +4672,7 @@ fn validate_trigger_table_refs_after_rename(
         resolver,
         trigger_database_id,
         altered_database_id,
+        ctes_in_scope: Vec::new(),
         missing: None,
     };
     crate::util::visit_trigger(trigger, &mut check)?;
@@ -4687,6 +4689,8 @@ struct RenameTableRefCheck<'a> {
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
     altered_database_id: usize,
+    /// The names of the CTEs of each WITH clause around the walk.
+    ctes_in_scope: Vec<Vec<String>>,
     missing: Option<String>,
 }
 
@@ -4697,6 +4701,18 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
 
     fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
         if self.missing.is_some() {
+            return Ok(());
+        }
+        // As in SQLite, a name without a database name can name a CTE of a
+        // WITH clause around it, which is not a table of the schema.
+        let rules = self.resolver.schema().ident_rules();
+        if name.namespace.is_none()
+            && self
+                .ctes_in_scope
+                .iter()
+                .flatten()
+                .any(|cte| crate::schema::ident::same(rules, cte, name.name.as_str()))
+        {
             return Ok(());
         }
         let exists = table_reference_exists_after_rename(
@@ -4711,6 +4727,19 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
             self.missing = Some(name.name.as_str().to_string());
         }
         Ok(())
+    }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        self.ctes_in_scope.push(
+            with.ctes
+                .iter()
+                .map(|cte| cte.tbl_name.as_str().to_string())
+                .collect(),
+        );
+    }
+
+    fn leave_with(&mut self) {
+        self.ctes_in_scope.pop();
     }
 
     fn resolve_from_before_columns(&self) -> bool {
@@ -4791,10 +4820,18 @@ fn table_reference_exists_after_rename(
     })
 }
 
+/// The CTEs of each WITH clause around a check of a trigger, from the outer
+/// clause in: the name and the columns of each CTE, normalized. The columns
+/// are None when the check does not know them.
+type CteScopes = Vec<Vec<(String, Option<Vec<String>>)>>;
+
 /// The trigger and the altered table that a check of a trigger's column
 /// references after DROP COLUMN reads.
 struct DropColumnCheck<'a> {
     owning_table_columns: Option<Vec<String>>,
+    /// The names and the columns of the CTEs of each WITH clause around the
+    /// check. All names are normalized.
+    ctes: std::cell::RefCell<CteScopes>,
     allow_bare_owning_columns: bool,
     altered_table_norm: &'a str,
     post_drop_table: &'a BTreeTable,
@@ -4844,14 +4881,192 @@ impl DropColumnCheck<'_> {
         select: &ast::Select,
         outer_visible_columns: &[String],
     ) -> Result<Option<String>> {
+        let Some(with_clause) = &select.with else {
+            return self.select_body(select, outer_visible_columns);
+        };
+        // As in SQLite, a name in the SELECT or in its CTEs can name a CTE of
+        // the WITH clause.
+        self.push_ctes(with_clause);
+        let bad = with_clause
+            .ctes
+            .iter()
+            .try_fold(None, |bad, cte| match bad {
+                Some(bad) => Ok(Some(bad)),
+                None => self.select(&cte.select, &[]),
+            })
+            .and_then(|bad| match bad {
+                Some(bad) => Ok(Some(bad)),
+                None => self.select_body(select, outer_visible_columns),
+            });
+        self.ctes.borrow_mut().pop();
+        bad
+    }
+
+    /// Makes the CTEs of `with_clause` the innermost scope of CTEs. The
+    /// columns of a CTE are its column list, or the result columns of its
+    /// SELECT. As in SQLite and in [crate::schema::view::extract_cte_columns],
+    /// the SELECT of a CTE reads each CTE of the clause, also a later one, so
+    /// the check finds the columns of a CTE after the columns of the CTEs
+    /// that its SELECT reads. A CTE whose columns the check does not know has
+    /// None, see [Self::cte_columns].
+    fn push_ctes(&self, with_clause: &ast::With) {
+        let rules = self.resolver.schema().ident_rules();
+        let ctes: Vec<(String, Option<Vec<String>>)> = with_clause
+            .ctes
+            .iter()
+            .map(|cte| {
+                let columns = if cte.columns.is_empty() {
+                    crate::schema::alter_table::output_column_aliases(
+                        rules,
+                        &cte.select.body.select,
+                    )
+                } else {
+                    cte.columns
+                        .iter()
+                        .map(|column| normalize_ident(rules, column.col_name.as_str()))
+                        .collect()
+                };
+                (normalize_ident(rules, cte.tbl_name.as_str()), Some(columns))
+            })
+            .collect();
+        let names: Vec<String> = ctes.iter().map(|(name, _)| name.clone()).collect();
+        self.ctes.borrow_mut().push(ctes);
+        let scope = self.ctes.borrow().len() - 1;
+        let mut read = vec![false; with_clause.ctes.len()];
+        for index in 0..with_clause.ctes.len() {
+            self.find_cte_columns(with_clause, &names, scope, index, &mut read);
+        }
+    }
+
+    /// Finds the columns of the CTE `index` of `with_clause`, in the scope
+    /// `scope`, after the columns of the CTEs of the clause that its SELECT
+    /// reads. In a cycle of CTEs, which SQLite refuses, a CTE that is read
+    /// again keeps the names of its result columns, without a `*`.
+    fn find_cte_columns(
+        &self,
+        with_clause: &ast::With,
+        names: &[String],
+        scope: usize,
+        index: usize,
+        read: &mut [bool],
+    ) {
+        if read[index] {
+            return;
+        }
+        read[index] = true;
+        let cte = &with_clause.ctes[index];
+        if !cte.columns.is_empty() {
+            return;
+        }
+        let rules = self.resolver.schema().ident_rules();
+        let mut earlier: Vec<usize> = crate::schema::view::referenced_tables(rules, &cte.select)
+            .into_iter()
+            .filter(|(qualifier, _)| qualifier.is_none())
+            .filter_map(|(_, name)| names.iter().position(|cte_name| *cte_name == name))
+            .collect();
+        earlier.sort_unstable();
+        for earlier in earlier {
+            self.find_cte_columns(with_clause, names, scope, earlier, read);
+        }
+        let columns = self.select_output_columns(&cte.select);
+        self.ctes.borrow_mut()[scope][index].1 = columns;
+    }
+
+    /// The names of the result columns of `select`, normalized. As in
+    /// SQLite, `*` and `t.*` give the columns of the FROM items. None when
+    /// the check does not know them: for VALUES, and for a `*` of a FROM
+    /// item whose columns it does not know.
+    fn select_output_columns(&self, select: &ast::Select) -> Option<Vec<String>> {
+        let ast::OneSelect::Select { columns, from, .. } = &select.body.select else {
+            return None;
+        };
         if let Some(with_clause) = &select.with {
-            for cte in &with_clause.ctes {
-                if let Some(bad) = self.select(&cte.select, &[])? {
-                    return Ok(Some(bad));
+            self.push_ctes(with_clause);
+        }
+        let rules = self.resolver.schema().ident_rules();
+        let items: Vec<&ast::SelectTable> = from.iter().flat_map(from_items).collect();
+        let mut output = Some(Vec::new());
+        for column in columns {
+            let column_names = match column {
+                ast::ResultColumn::Star => items
+                    .iter()
+                    .map(|item| self.select_table_columns(item))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|columns| columns.concat()),
+                ast::ResultColumn::TableStar(qualifier) => {
+                    let qualifier = normalize_ident(rules, qualifier.as_str());
+                    items
+                        .iter()
+                        .filter(|item| {
+                            self.select_table_qualifier(item).as_ref() == Some(&qualifier)
+                        })
+                        .map(|item| self.select_table_columns(item))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|columns| columns.concat())
                 }
+                ast::ResultColumn::Expr(..) => Some(
+                    crate::schema::alter_table::output_column_name(rules, column)
+                        .into_iter()
+                        .collect(),
+                ),
+            };
+            output = output.zip(column_names).map(|(mut output, column_names)| {
+                output.extend(column_names);
+                output
+            });
+        }
+        if select.with.is_some() {
+            self.ctes.borrow_mut().pop();
+        }
+        output
+    }
+
+    /// The columns of a FROM item, normalized and without a qualifier. None
+    /// when the check does not know them.
+    fn select_table_columns(&self, select_table: &ast::SelectTable) -> Option<Vec<String>> {
+        match select_table {
+            ast::SelectTable::Table(qualified_name, ..) => {
+                self.cte_columns(qualified_name).or_else(|| {
+                    self.table_columns(
+                        qualified_name.name.as_str(),
+                        qualified_name.namespace.as_ref().map(|name| name.as_str()),
+                    )
+                })
+            }
+            ast::SelectTable::TableCall(qualified_name, ..) => self.table_columns(
+                qualified_name.name.as_str(),
+                qualified_name.namespace.as_ref().map(|name| name.as_str()),
+            ),
+            ast::SelectTable::Select { select, .. } => self.select_output_columns(select),
+            ast::SelectTable::Sub(from_clause, _) => from_items(from_clause)
+                .map(|item| self.select_table_columns(item))
+                .collect::<Option<Vec<_>>>()
+                .map(|columns| columns.concat()),
+        }
+    }
+
+    /// The name that qualifies the columns of a FROM item, normalized.
+    fn select_table_qualifier(&self, select_table: &ast::SelectTable) -> Option<String> {
+        let rules = self.resolver.schema().ident_rules();
+        match select_table {
+            ast::SelectTable::Table(qualified_name, alias, _)
+            | ast::SelectTable::TableCall(qualified_name, _, alias, _) => item_qualifier(
+                rules,
+                alias,
+                Some(&normalize_ident(rules, qualified_name.name.as_str())),
+            ),
+            ast::SelectTable::Select { alias, .. } | ast::SelectTable::Sub(_, alias) => {
+                item_qualifier(rules, alias, None)
             }
         }
+    }
 
+    /// [Self::select] without the CTEs of the WITH clause of `select`.
+    fn select_body(
+        &self,
+        select: &ast::Select,
+        outer_visible_columns: &[String],
+    ) -> Result<Option<String>> {
         if let Some(bad) = self.one_select(&select.body.select, outer_visible_columns)? {
             return Ok(Some(bad));
         }
@@ -5046,18 +5261,28 @@ impl DropColumnCheck<'_> {
     fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<String> {
         match select_table {
             ast::SelectTable::Table(qualified_name, alias, _) => {
-                self.qualified_table_visible_columns(qualified_name, alias.as_ref())
+                match self.cte_columns(qualified_name) {
+                    Some(columns) => {
+                        let rules = self.resolver.schema().ident_rules();
+                        let qualifier = alias.as_ref().map_or_else(
+                            || normalize_ident(rules, qualified_name.name.as_str()),
+                            |alias| normalize_ident(rules, alias.name().as_str()),
+                        );
+                        let mut visible = columns.clone();
+                        visible
+                            .extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+                        visible
+                    }
+                    None => self.qualified_table_visible_columns(qualified_name, alias.as_ref()),
+                }
             }
             ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
             ast::SelectTable::Select { select, .. } => {
-                collect_select_output_columns(self.resolver.schema().ident_rules(), select)
+                self.select_output_columns(select).unwrap_or_default()
             }
-            ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(
-                self.resolver.schema().ident_rules(),
-                from_clause,
-            ),
+            ast::SelectTable::Sub(from_clause, _) => self.columns_visible_in_from(from_clause),
         }
     }
 
@@ -5096,6 +5321,25 @@ impl DropColumnCheck<'_> {
             }
         }
         visible
+    }
+
+    /// The columns of the CTE that `name` names, when a WITH clause around
+    /// the check has a CTE with that name and `name` has no database name.
+    /// None for a CTE whose columns the check does not know, as for a `*`
+    /// of a view or a table-valued function. The check then reads the name
+    /// as the name of a table, as main did for each CTE.
+    fn cte_columns(&self, name: &ast::QualifiedName) -> Option<Vec<String>> {
+        if name.namespace.is_some() {
+            return None;
+        }
+        let rules = self.resolver.schema().ident_rules();
+        self.ctes
+            .borrow()
+            .iter()
+            .rev()
+            .flatten()
+            .find(|(cte, _)| crate::schema::ident::same(rules, cte, name.name.as_str()))
+            .and_then(|(_, columns)| columns.clone())
     }
 
     /// Checks one expression node for a column reference that does not resolve
@@ -5216,35 +5460,9 @@ impl DropColumnCheck<'_> {
     }
 }
 
-fn collect_select_output_columns(rules: &dyn IdentRules, select: &ast::Select) -> Vec<String> {
-    collect_one_select_output_columns(rules, &select.body.select)
-}
-
-fn collect_from_clause_output_columns(
-    rules: &dyn IdentRules,
-    from_clause: &ast::FromClause,
-) -> Vec<String> {
-    collect_select_table_visible_columns_from_output(rules, &from_clause.select)
-}
-
-fn collect_select_table_visible_columns_from_output(
-    rules: &dyn IdentRules,
-    select_table: &ast::SelectTable,
-) -> Vec<String> {
-    match select_table {
-        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(rules, select),
-        ast::SelectTable::Sub(from_clause, _) => {
-            collect_from_clause_output_columns(rules, from_clause)
-        }
-    }
-}
-
-fn collect_one_select_output_columns(
-    rules: &dyn IdentRules,
-    one_select: &ast::OneSelect,
-) -> Vec<String> {
-    crate::schema::alter_table::output_column_aliases(rules, one_select)
+/// The FROM items of `from`, in their order.
+fn from_items(from: &ast::FromClause) -> impl Iterator<Item = &ast::SelectTable> {
+    std::iter::once(from.select.as_ref()).chain(from.joins.iter().map(|join| join.table.as_ref()))
 }
 
 fn trigger_table_namespace(
