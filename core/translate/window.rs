@@ -2250,7 +2250,8 @@ fn emit_insert_row_into_buffer(
         cursor: cursors.csr_write,
         key_reg: registers.rowid,
         record_reg: reg_record,
-        flag: InsertFlags::new().require_seek(),
+        // NewRowid put the cursor after the last row, so the insert needs no seek.
+        flag: InsertFlags::new(),
         table_name: table_name.into(),
     });
 }
@@ -2411,6 +2412,7 @@ fn emit_window_agg_final(
                 register: acc_reg,
                 func: func.func.clone(),
                 collation: None,
+                direct_args_reg: None,
             });
             program.emit_insn(Insn::Copy {
                 src_reg: acc_reg,

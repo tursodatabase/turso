@@ -10,18 +10,20 @@ use std::sync::{Arc, Mutex};
 use crate::functions::arrayfuncs::{
     accum_array_result_any, array_get_element, array_get_slice, construct_empty_array,
     construct_md_array, deconstruct_array, init_array_result_any, make_array_result_any,
-    ArrayBuildStateAny, ArrayType,
+    ArrayBuildStateAny, ArrayElement, ArrayType,
 };
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
-    ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+    ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
-    format_type_be, get_type_input_info, get_type_io_param, TypeLookup, NAMEOID, OIDOID,
+    format_type_be, get_type_input_info, get_type_io_param, lookup_rowtype_tupdesc, TypeLookup,
+    NAMEOID, OIDOID, RECORDOID,
 };
-use crate::functions::session::{CatalogLookup, Session, SessionState};
+use crate::functions::rowtypes::{heap_form_tuple, HeapTupleHeader};
+use crate::functions::session::{Attribute, CatalogLookup, Session, SessionState};
 use crate::functions::{
     datum, Call, Internal, PgFunction, PgRowFunction, PgSetFunction, PortFn, ResultColumn, Site,
 };
@@ -131,7 +133,38 @@ impl SessionState for ConnectionSession<'_> {
 }
 
 #[turso_macros::delegate(to = *self.lookups())]
-impl CatalogLookup for ConnectionSession<'_> {}
+impl CatalogLookup for ConnectionSession<'_> {
+    // The columns of a table are in the schema of the engine, which the catalog of the lookups
+    // does not have.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>> {
+        self.connection
+            .with_schema(turso_core::MAIN_DB_ID, |schema| {
+                let table = crate::classes::class_catalog(schema)
+                    .and_then(|classes| classes.get_by_oid(i64::from(relid)))
+                    .and_then(|class| {
+                        let name = class.engine_name.as_deref()?;
+                        schema.get_btree_table(class.relnamespace, name)
+                    });
+                let Some(table) = table else {
+                    // FIXME(pg-composite): relation_open opens a view and a composite type too.
+                    // The schema of the engine has the typed columns of a table only. A catalog
+                    // that holds the pg_attribute rows of each relation replaces this refusal.
+                    return Err(ereport(
+                        ERRCODE_INTERNAL_ERROR,
+                        format!("could not open relation with OID {relid}"),
+                    ));
+                };
+                Ok(crate::attributes::table_attributes(&table)?
+                    .into_iter()
+                    .map(|attribute| Attribute {
+                        attname: attribute.name,
+                        atttypid: attribute.ty.ty.id.0,
+                        attisdropped: false,
+                    })
+                    .collect())
+            })
+    }
+}
 
 /// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
 pub(crate) fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
@@ -144,8 +177,8 @@ pub(crate) enum Code {
     /// A user SQL function, or a built-in function whose body is SQL. Name binding inlines the
     /// body ([crate::function_body::sql_body]).
     Sql,
-    /// A normal aggregate whose transition function, final function and initial value have
-    /// ports. The generic aggregate executor runs it.
+    /// A normal or ordered-set aggregate whose transition function, final function and initial
+    /// value have ports. The generic aggregate executor runs it.
     Aggregate {
         row: &'static PgProc,
         aggregate: &'static PgAggregate,
@@ -193,10 +226,12 @@ fn aggregate_code_of(row: &'static PgProc) -> Result<Code> {
     let Some(aggregate) = PgAggregate::by_aggfnoid(row.oid) else {
         return Err(not_supported_function(row));
     };
-    // FIXME(pg-ordered-set): an ordered-set aggregate such as `percentile_disc(0.5) WITHIN GROUP
-    // (ORDER BY x)` needs its direct argument 0.5 and sorted input. Core passes only each row's
-    // arguments.
-    if aggregate.aggkind != 'n' {
+    // FIXME(pg-ordered-set): a hypothetical-set aggregate such as `rank(3) WITHIN GROUP (ORDER BY
+    // x)` returns the place that its direct arguments would have among the sorted rows. To find
+    // that place, the final function must compare the arguments with each row in the order of the
+    // sort keys, and core does not pass it DESC and NULLS FIRST. A call site that holds the sort
+    // clause, and ports of the final functions, would replace this.
+    if aggregate.aggkind == 'h' {
         return Err(not_supported_function(row));
     }
     let port = |function: Oid| -> Result<(&'static PgProc, PgFunction)> {
@@ -640,11 +675,18 @@ impl DialectAggFunc for PgAggregateCode {
                 input_function_call(&session, typinput, text, ioparam, -1)?
             }
         };
+        // An ordered-set aggregate's direct arguments come first. The transition function gets
+        // the sorted arguments. The final function gets the direct arguments, or all arguments
+        // when aggfinalextra is true. Example: `percentile_disc(0.5) WITHIN GROUP (ORDER BY x)`.
+        let direct = usize::try_from(self.aggregate.aggnumdirectargs)
+            .expect("aggnumdirectargs is not negative");
         let mut transition_arguments = vec![transition_type];
-        transition_arguments.extend(&argument_types);
+        transition_arguments.extend(&argument_types[direct..]);
         let mut final_arguments = vec![transition_type];
         if self.aggregate.aggfinalextra {
             final_arguments.extend(&argument_types);
+        } else {
+            final_arguments.extend(&argument_types[..direct]);
         }
         let collation = context.site.input_collation.0;
         Ok(Box::new(PgAggregateState {
@@ -755,21 +797,26 @@ impl AggregateState for PgAggregateState {
     }
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
-    fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
         let Some((row, port)) = self.finish else {
             return Ok(std::mem::replace(&mut self.value, Value::Null));
         };
-        if row.proisstrict && self.value_is_null() {
-            return Ok(Value::Null);
-        }
-        // The extra arguments are NULL. They only carry the aggregate's argument types.
-        let extra = self.final_site.arg_types.len() - 1;
-        if row.proisstrict && extra > 0 {
+        // The final function gets the direct arguments after the transition value, then NULL for
+        // each other argument, which only passes its type.
+        let extra = self.final_site.arg_types.len() - 1 - direct_args.len();
+        let any_null = self.value_is_null()
+            || extra > 0
+            || direct_args
+                .iter()
+                .any(|arg| matches!(arg.get_value(), Value::Null));
+        if row.proisstrict && any_null {
             return Ok(Value::Null);
         }
         self.arguments.clear();
         self.arguments
             .push(std::mem::replace(&mut self.value, Value::Null));
+        self.arguments
+            .extend(direct_args.iter().map(|arg| arg.get_value().clone()));
         self.arguments.extend((0..extra).map(|_| Value::Null));
         let session = ConnectionSession::of_call(context)?;
         self.call(port, &self.final_site, &session)
@@ -792,10 +839,15 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
-        // FIXME(pg-rowtypes): PostgreSQL accepts `SELECT ROW(1, 'a')`. This frontend fails with
-        // 0A000, because `crate::functions` has no row type, so a row has no stored form.
-        NodeOp::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
-        NodeOp::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
+        // FIXME(pg-composite): ExecInitExprRec gives a row of the type `record` a type modifier
+        // of the registry of the backend (BlessTupleDesc), by which a function finds the types of
+        // its fields. A registry of the anonymous row types of a session replaces this refusal.
+        // Example: `SELECT ROW(1, 'a')`.
+        NodeOp::Row { ty } if ty.0 == RECORDOID => {
+            Err(unsupported("a ROW constructor is not supported"))
+        }
+        NodeOp::Row { ty } => Ok(Arc::new(RowConstructor { ty: ty.0 })),
+        NodeOp::RowNullTest { is_null } => Ok(Arc::new(RowNullTest { is_null })),
         NodeOp::SqlValue { function, ty } => {
             use ast::SqlValueFunction::*;
             match function {
@@ -1044,7 +1096,7 @@ impl AggregateState for ArraySublinkState {
         Ok(())
     }
 
-    fn finish(&mut self, _context: &CallContext<'_>) -> Result<Value> {
+    fn finish(&mut self, _context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
         make_array_result_any(
             self.state
                 .as_ref()
@@ -1130,6 +1182,58 @@ impl DialectScalarFunc for SqlDateTime {
                 unreachable!("node_code gives the names of the session SessionName")
             }
         })
+    }
+}
+
+/// The implementation of a row of the composite type `ty`: ExecEvalRow of execExprInterp.c.
+#[derive(Debug)]
+struct RowConstructor {
+    /// The type of the row (RowExpr.row_typeid), which is not `record`.
+    ty: Oid,
+}
+
+impl DialectScalarFunc for RowConstructor {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        Ok(heap_form_tuple(
+            self.ty,
+            -1,
+            args.iter().map(Register::get_value),
+        ))
+    }
+}
+
+/// The implementation of `IS NULL` and `IS NOT NULL` of a row value: ExecEvalRowNullInt of
+/// execExprInterp.c.
+#[derive(Debug)]
+struct RowNullTest {
+    /// The test is `IS NULL`.
+    is_null: bool,
+}
+
+impl DialectScalarFunc for RowNullTest {
+    fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let value = args[0].get_value();
+        // NULL row variables are treated just as NULL scalar columns.
+        if matches!(value, Value::Null) {
+            return Ok(datum::bool(self.is_null));
+        }
+        let tuple = HeapTupleHeader::from_bytes(datum::get_bytea(value));
+        let session = ConnectionSession::of_call(context)?;
+        let tupdesc = lookup_rowtype_tupdesc(&session, tuple.type_id(), tuple.typmod())?;
+        let fields = tuple.fields();
+        for (att, attribute) in tupdesc.iter().enumerate() {
+            // Ignore dropped columns.
+            if attribute.attisdropped {
+                continue;
+            }
+            // heap_attisnull: an attribute after the last field is NULL.
+            let field_is_null = matches!(fields.get(att), None | Some(ArrayElement::Null));
+            // A null field disproves IS NOT NULL, and a non-null field disproves IS NULL.
+            if field_is_null != self.is_null {
+                return Ok(datum::bool(false));
+            }
+        }
+        Ok(datum::bool(true))
     }
 }
 

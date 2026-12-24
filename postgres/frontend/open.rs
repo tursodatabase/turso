@@ -108,6 +108,11 @@ pub fn open_database_async(
                     IOResult::IO(completions) => return Ok(IOResult::IO(completions)),
                 };
                 state.statement = None;
+                // A caller can keep the state after the open completes. Drop
+                // the connection that wrote the catalog now, so that the
+                // close of the last user connection is the last close and
+                // checkpoints the WAL.
+                state.conn = None;
                 state.phase = OpenPhase::Done;
                 return Ok(IOResult::Done(state.db.take().unwrap()));
             }

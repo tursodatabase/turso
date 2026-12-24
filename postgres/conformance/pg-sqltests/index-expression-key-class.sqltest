@@ -80,7 +80,6 @@ expect {
     z6|0|100|3126
 }
 
-@compat-gap "syntax:create-index"
 test index-expression-key-with-collate {
     CREATE TABLE t(m int, n text);
     CREATE INDEX k ON t((lower(n)) COLLATE "C");
@@ -88,10 +87,6 @@ test index-expression-key-with-collate {
 }
 expect {
     0|950|3126
-}
-@sqlstate 0A000
-expect @tursopg error {
-    COLLATE in an index key
 }
 
 @compat-gap "syntax:create-index"

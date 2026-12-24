@@ -1516,7 +1516,7 @@ impl Limbo {
     /// Get column names for a view to generate the SQLite-compatible comment
     fn get_view_columns(&mut self, view_name: &str) -> anyhow::Result<String> {
         // Get column information using PRAGMA table_info
-        let pragma_sql = format!("PRAGMA table_info({view_name})");
+        let pragma_sql = format!("PRAGMA table_info({})", quote_ident(view_name));
 
         let mut columns = Vec::new();
         let handler = |row: &turso_core::Row| {

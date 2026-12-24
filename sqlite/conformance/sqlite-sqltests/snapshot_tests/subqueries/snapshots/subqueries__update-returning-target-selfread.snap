@@ -61,7 +61,7 @@ addr  opcode          p1  p2  p3  p4                 p5  comment
   38    Copy          14   1   0                      0  r[1]=r[14]
   39    DecrJumpZero  16  40   0                      0  if (--r[16]==0) goto 40
   40    Return        13   0   1                      0
-  41    RowId          2  21   0                      0  r[21]=t.rowid
+  41    Copy           6  21   0                      0  r[21]=r[6]
   42    Copy           1  22   0                      0  r[22]=r[1]
   43    MakeRecord    21   2  23                      0  r[23]=mkrec(r[21..22])
   44    NewRowid       1  24   0                      0  r[24]=rowid

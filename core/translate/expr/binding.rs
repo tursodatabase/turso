@@ -1180,6 +1180,9 @@ fn bind_and_type(
             // A result column alias, already replaced with a copy of the column's typed value:
             // `SELECT m IS NULL AS g FROM t ORDER BY g`.
             other if is_typed_node(other) => return Ok(()),
+            // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
+            // columns, and the typer types the row below.
+            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow { .. }) => {}
             other => {
                 let node: &'static str = (&*other).into();
                 return Err(crate::dialect::typer::typer_gap_error(&format!(
@@ -1381,7 +1384,9 @@ fn wrap_as_inlinable_call(
         ..*scope
     };
     let bound = resolver.catalog.as_caller_of_function_body(|| {
-        bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        typing.in_sql_body(function, || {
+            bind_and_type(binding, &mut body, &body_scope, resolver, typing)
+        })
     });
     binding.inlined_depth = depth;
     binding.inlined_functions.pop();
@@ -1740,18 +1745,19 @@ fn bind_typed_call(
             *schema_expr = ast::SchemaExprCall(Some(kind));
         }
     }
-    let (star, over, name, arg_count) = match &*expr {
+    let (star, over, within_group, name, arg_count) = match &*expr {
         Expr::FunctionCall {
             name,
             distinctness: _distinctness,
             args,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over,
             schema_expr: _schema_expr,
         } => (
             false,
             filter_over.over_clause.is_some(),
+            !within_group.is_empty(),
             name.as_str().to_string(),
             args.len(),
         ),
@@ -1762,6 +1768,7 @@ fn bind_typed_call(
         } => (
             true,
             filter_over.over_clause.is_some(),
+            false,
             name.as_str().to_string(),
             0,
         ),
@@ -1773,6 +1780,12 @@ fn bind_typed_call(
         outer_reads: Some(&reads),
         allows_set_returning: false,
         ..*scope
+    };
+    // The direct arguments of a WITHIN GROUP call do not decide which query computes it.
+    let direct_reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    let arguments_scope = BindScope {
+        outer_reads: Some(if within_group { &direct_reads } else { &reads }),
+        ..parts_scope
     };
     let subqueries_before = scope
         .query
@@ -1786,15 +1799,19 @@ fn bind_typed_call(
         _,
     ) = function_call_parts(expr);
     for argument in arguments {
-        bind_and_type(binding, argument, &parts_scope, resolver, typing)?;
+        bind_and_type(binding, argument, &arguments_scope, resolver, typing)?;
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish_expr(
-            term,
-            crate::dialect::ExprClauseKind::SortOrGroup,
-            binding.tables.as_deref(),
-        )?;
+        // A WITHIN GROUP key is a function argument, so the typer picks the function from the key
+        // as written. Example: `mode() WITHIN GROUP (ORDER BY 'a')` fails with 42804.
+        if !within_group {
+            typing.finish_expr(
+                term,
+                crate::dialect::ExprClauseKind::SortOrGroup,
+                binding.tables.as_deref(),
+            )?;
+        }
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
@@ -1869,6 +1886,14 @@ fn bind_typed_call(
                 !over,
                 "the typer gives CallKind::Window for a call with OVER"
             );
+            let owner = reads.column_depth.unwrap_or(0);
+            let direct_depth = direct_reads.into_inner().column_depth;
+            if direct_depth.is_some_and(|depth| depth < owner) {
+                crate::bail_error!(
+                    MisusedAggregate,
+                    "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
+                );
+            }
             bind_typed_aggregate(
                 binding,
                 expr,
@@ -1984,6 +2009,7 @@ fn bind_set_returning_call(
 /// Writes the [ast::Typed::Aggregate] node of an aggregate call and lists it in the query that
 /// computes it: the nearest query whose columns its parts read, or its own query.
 /// Example: `count(t.x)` in `SELECT (SELECT count(t.x)) FROM t` belongs to the outer query.
+/// `reads` does not include the reads of the direct arguments of a WITHIN GROUP call.
 fn bind_typed_aggregate(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2038,7 +2064,7 @@ fn bind_typed_aggregate(
         walk_expr(part, &mut |node: &Expr| -> Result<WalkControl> {
             if let Expr::Typed(typed) = node {
                 if let ast::Typed::Aggregate { levels_up, .. } = &**typed {
-                    nested |= *levels_up == owner;
+                    nested |= *levels_up <= owner;
                 }
             }
             Ok(WalkControl::Continue)
@@ -2103,7 +2129,7 @@ fn bind_typed_aggregate(
 }
 
 /// Looks up the dialect aggregate of `call` and stores it for the planner. Fails with 0A000 when
-/// core cannot run the call, as for `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+/// core cannot run the call, as for `string_agg(DISTINCT x, ',')`.
 fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
@@ -2118,6 +2144,7 @@ fn resolve_agg_func(
         function,
         distinct,
         args,
+        order_by,
         within_group,
         input_collation,
         ..
@@ -2125,15 +2152,13 @@ fn resolve_agg_func(
     else {
         unreachable!("the caller wrote the Aggregate node");
     };
+    // `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` has the arguments `0.5, x`.
+    let sorted_arguments = order_by.iter().filter(|_| *within_group);
     let arguments: Vec<ast::ValueType> = args
         .iter()
+        .chain(sorted_arguments.map(|term| &*term.expr))
         .map(|arg| typing.value_type(arg, binding.tables.as_deref()))
         .collect();
-    if *within_group {
-        return Err(LimboError::NotSupported(
-            "an ordered-set aggregate".to_string(),
-        ));
-    }
     // Core removes duplicates of one argument only, not in `string_agg(DISTINCT x, ',')`.
     if *distinct && arguments.len() != 1 {
         return Err(LimboError::NotSupported(
@@ -2147,6 +2172,7 @@ fn resolve_agg_func(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
+        direct_count: if *within_group { args.len() } else { 0 },
         func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));
@@ -2687,7 +2713,6 @@ fn bind_id(
             crate::dialect::Refusal::MissingColumn {
                 table: None,
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2844,28 +2869,26 @@ fn bind_id(
         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
         Ok(WalkControl::Continue)
     } else {
-        Err(resolver
-            .catalog
-            .dialect
-            .refusal_error(crate::dialect::Refusal::MissingColumn {
-                table: None,
-                column: id.as_str(),
-                row_of_table: names_a_table(referenced_tables, &normalized_id, excluded)
-                    .then_some(id.as_str()),
-            }))
+        let missing_column = crate::dialect::Refusal::MissingColumn {
+            table: None,
+            column: id.as_str(),
+        };
+        let dialect = &resolver.catalog.dialect;
+        if names_a_table(referenced_tables, &normalized_id, excluded) {
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            if let Some(row) = whole_row(&normalized_id, referenced_tables, excluded, resolver)? {
+                *expr = row;
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
+        Err(dialect.refusal_error(missing_column))
     }
 }
 
 /// Whether `name` names a table of the query or of an enclosing query, except `excluded`.
 fn names_a_table(tables: &TableReferences, name: &str, excluded: &[TableInternalId]) -> bool {
-    tables
-        .joined_tables()
-        .iter()
-        .any(|table| table.identifier == name && !excluded.contains(&table.internal_id))
-        || tables
-            .outer_query_refs()
-            .iter()
-            .any(|table| table.identifier == name)
+    joined_tables_named(tables, name, excluded).next().is_some()
+        || outer_tables_named(tables, name).next().is_some()
 }
 
 /// Binds a name qualified by a table for [bind_node].
@@ -2888,7 +2911,6 @@ fn bind_qualified(
             crate::dialect::Refusal::MissingColumn {
                 table: Some(tbl.as_str()),
                 column: id.as_str(),
-                row_of_table: None,
             },
         ));
     };
@@ -2931,17 +2953,162 @@ fn bind_qualified(
             ))
         }
         QualifiedNameMatch::NoColumn => {
-            return Err(resolver.catalog.dialect.refusal_error(
-                crate::dialect::Refusal::MissingColumn {
-                    table: Some(tbl.as_str()),
-                    column: id.as_str(),
-                    row_of_table: (id.as_str() == "*").then_some(tbl.as_str()),
-                },
-            ))
+            let missing_column = crate::dialect::Refusal::MissingColumn {
+                table: Some(tbl.as_str()),
+                column: id.as_str(),
+            };
+            let dialect = &resolver.catalog.dialect;
+            if id.as_str() != "*" {
+                return Err(dialect.refusal_error(missing_column));
+            }
+            dialect.checks().check_whole_row_reference(missing_column)?;
+            let row = whole_row(
+                &normalized_table_name,
+                referenced_tables,
+                scope.hidden_tables,
+                resolver,
+            )?;
+            let Some(row) = row else {
+                return Err(dialect.refusal_error(missing_column));
+            };
+            *expr = row;
+            return Ok(WalkControl::SkipChildren);
         }
         QualifiedNameMatch::NoTable => unreachable!("handled above"),
     }
     Ok(WalkControl::Continue)
+}
+
+/// The row of the table `name` of the query as one value ([ast::Unresolved::WholeRow]). The
+/// tables of the enclosing queries come after those of the query, and the nearest query comes
+/// first. None when no table has the name.
+fn whole_row(
+    name: &str,
+    tables: &mut TableReferences,
+    excluded: &[TableInternalId],
+    resolver: &Resolver<'_>,
+) -> Result<Option<Expr>> {
+    let (found, second) = {
+        let mut of_query = joined_tables_named(tables, name, excluded);
+        let mut of_enclosing_query = outer_tables_named(tables, name);
+        match of_query.next() {
+            Some(table) => (Some(table), of_query.next()),
+            None => (of_enclosing_query.next(), of_enclosing_query.next()),
+        }
+    };
+    if second.is_some() {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::AmbiguousTable { table: name }));
+    }
+    let Some((table_id, table, namespace)) = found else {
+        return Ok(None);
+    };
+    if table.parenthesized_join_columns().is_some() {
+        // FIXME(pg-composite): the engine reads a join in parentheses as one subquery, which has
+        // no row of `u` in `SELECT u FROM t LEFT JOIN (u JOIN v ON ..) ON ..`. PostgreSQL
+        // returns the row. The row of a subquery, and one row for each table of the join,
+        // replace this refusal.
+        return Err(LimboError::NotSupported(
+            "the row of a join in parentheses, or of a table in it, is not supported".to_string(),
+        ));
+    }
+    // Each field is the column of this table, also when JOIN USING merges the column with one of
+    // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
+    let mut fields = Vec::new();
+    let mut read_columns = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        check_column_has_type(table_id, index, Some(tables))?;
+        fields.push(Expr::Column {
+            database: None,
+            table: table_id,
+            column: index,
+            is_rowid_alias: column.is_rowid_alias(),
+        });
+        read_columns.push(index);
+    }
+    let stored = stored_table(table, namespace);
+    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
+    for index in read_columns {
+        tables.mark_column_used(table_id, index);
+    }
+    // The code of the row reads the row id to see a row that an outer join left out. The read
+    // is a child of the node, so that each walk of the expression sees it.
+    let row_id = has_rowid.then(|| {
+        tables.mark_rowid_referenced(table_id);
+        Expr::RowId {
+            database: None,
+            table: table_id,
+        }
+    });
+    Ok(Some(Expr::Unresolved(Box::new(
+        ast::Unresolved::WholeRow {
+            table: table_id,
+            stored,
+            row_id,
+            fields,
+        },
+    ))))
+}
+
+/// The FROM items of the query, except `excluded`, that `name` names. A join in parentheses is
+/// one item, which the name of each of its tables names too.
+fn joined_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+    excluded: &'t [TableInternalId],
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    tables
+        .joined_tables()
+        .iter()
+        .filter(move |table| {
+            !excluded.contains(&table.internal_id)
+                && has_name_in_query(&table.identifier, &table.table, name)
+        })
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// The FROM items that `name` names in the nearest enclosing query that has one, as
+/// [joined_tables_named] finds those of the query.
+fn outer_tables_named<'t>(
+    tables: &'t TableReferences,
+    name: &'t str,
+) -> impl Iterator<Item = (TableInternalId, &'t Table, NamespaceRef)> {
+    let named = tables
+        .outer_query_refs()
+        .iter()
+        .filter(move |table| has_name_in_query(&table.identifier, &table.table, name));
+    let nearest = named.clone().map(|table| table.scope_depth).min();
+    named
+        .filter(move |table| Some(table.scope_depth) == nearest)
+        .map(|table| (table.internal_id, &table.table, table.namespace))
+}
+
+/// Whether `name` names the FROM item `table` with the name `identifier`, or a table of a join
+/// in parentheses.
+fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
+    identifier == name
+        || table.parenthesized_join_columns().is_some_and(|columns| {
+            columns
+                .iter()
+                .any(|column| column.source.matches_table(table.ident_rules(), None, name))
+        })
+}
+
+/// `table` of `namespace` as a table that a database stores, or None.
+fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+    match table {
+        Table::BTree(btree) => Some(ast::StoredTable {
+            database: namespace.database_id,
+            namespace: namespace.id.as_u32(),
+            name: btree.name.as_str().to_string(),
+        }),
+        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+    }
 }
 
 /// Binds a name with two qualifiers for [bind_node].

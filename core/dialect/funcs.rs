@@ -76,10 +76,15 @@ pub enum AggregateRequest {
 pub trait AggregateState: Debug + Send + Sync {
     /// Adds one row. Also called when an argument is NULL, because the aggregate decides what
     /// NULL does. Example: `count(x)` skips a NULL and `array_agg(x)` keeps it.
+    ///
+    /// A call with WITHIN GROUP gets its rows in key order, and `args` are the sorted arguments.
+    /// Example: `x` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
     fn step(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<()>;
 
     /// The aggregate's value for the group. Called once, after the last row.
-    fn finish(&mut self, context: &CallContext<'_>) -> Result<Value>;
+    /// `direct_args` are the direct arguments of a call with WITHIN GROUP, and empty for other
+    /// calls. Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+    fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value>;
 }
 
 /// The rows of one call of a function in FROM.
@@ -146,7 +151,7 @@ pub enum NodeOp {
         upper: Vec<bool>,
         lower: Vec<bool>,
     },
-    /// [ast::Typed::Row]: builds a row from its fields.
+    /// [ast::Typed::Row] and [ast::Typed::WholeRow]: builds a row from its fields.
     Row { ty: ast::TypeId },
     /// [ast::Typed::RowNullTest]: IS NULL or IS NOT NULL on a row.
     RowNullTest { is_null: bool },
@@ -288,8 +293,18 @@ impl Ord for DialectOrdering {
 /// One dialect aggregate call, as its instructions store it.
 #[derive(Debug)]
 pub struct DialectAggregate {
+    /// Its `arguments` are the direct arguments, then the arguments of each row.
     pub site: CallSite,
+    /// The number of direct arguments of a call with WITHIN GROUP. 0 for other calls.
+    pub(crate) direct_count: usize,
     pub func: Arc<dyn DialectAggFunc>,
+}
+
+impl DialectAggregate {
+    /// The number of arguments that [AggregateState::step] gets.
+    pub(crate) fn row_arguments(&self) -> usize {
+        self.site.arguments.len() - self.direct_count
+    }
 }
 
 /// The state of one aggregate call for one group, as a register stores it.

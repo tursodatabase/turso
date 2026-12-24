@@ -600,8 +600,12 @@ pub(crate) fn sequence_attributes() -> Vec<Attribute> {
 
 /// A key of an index on a table.
 pub(crate) enum AttributeKey<'a> {
-    /// The column at this position in the table.
-    Column(usize),
+    /// The column at `position` in the table, and the collation that the
+    /// COLLATE of the key names.
+    Column {
+        position: usize,
+        collation: Option<&'a ast::Name>,
+    },
     /// An expression, as the schema bound it.
     Expression(&'a ast::Expr),
 }
@@ -609,7 +613,7 @@ pub(crate) enum AttributeKey<'a> {
 /// The attributes of the keys of an index on `table`, each with its name
 /// in `names`. As ConstructTupleDescriptor of PostgreSQL does, the
 /// attribute of a column key has the type and the dimensions of the
-/// column, and an expression key has the type, the type modifier and the
+/// column, and the collation of the key. An expression key has the type, the type modifier and the
 /// collation of the expression, and no dimensions.
 pub(crate) fn index_attributes<'a>(
     schema: &Schema,
@@ -621,7 +625,16 @@ pub(crate) fn index_attributes<'a>(
         .zip(names)
         .map(|(key, name)| {
             let attribute = match key {
-                AttributeKey::Column(position) => Attribute::of_column(&table.columns()[position])?,
+                AttributeKey::Column {
+                    position,
+                    collation,
+                } => {
+                    let column = Attribute::of_column(&table.columns()[position])?;
+                    Attribute {
+                        ty: index_column_type(schema, column.ty, collation)?,
+                        ..column
+                    }
+                }
                 AttributeKey::Expression(expression) => Attribute {
                     name: String::new(),
                     ty: index_expression_type(schema, table, expression),
@@ -644,8 +657,27 @@ pub(crate) fn index_attributes<'a>(
         .collect()
 }
 
+/// The type of an index key on a column of type `ty`. `collation` is the
+/// name in the COLLATE of the key.
+/// Example: `CREATE INDEX ON t (s COLLATE "C")` sorts by "C", whatever the
+/// collation of `s` is.
+pub(crate) fn index_column_type(
+    schema: &Schema,
+    ty: ast::ValueType,
+    collation: Option<&ast::Name>,
+) -> Result<ast::ValueType> {
+    let Some(collation) = collation else {
+        return Ok(ty);
+    };
+    schema_state(schema)
+        .expect("a loaded schema has the dialect's state")
+        .typer()
+        .typer()
+        .type_with_collation(ty, collation)
+}
+
 /// exprType, exprTypmod and exprCollation of a bound index key.
-fn index_expression_type(
+pub(crate) fn index_expression_type(
     schema: &Schema,
     table: &BTreeTable,
     expression: &ast::Expr,

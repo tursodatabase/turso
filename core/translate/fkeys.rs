@@ -28,6 +28,7 @@ use crate::{
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
+        affinity::Affinity,
         builder::{CursorType, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
@@ -238,15 +239,18 @@ pub(super) fn open_read_table(
     tcur
 }
 
-/// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
-/// Returns the destination start register.
+/// Copy the first `len` registers of the key starting at `src_start` to a
+/// fresh block and apply the affinities of the comparison that `search`
+/// selects for those key columns. As in SQLite, a comparison without
+/// affinity does not convert the key. Returns the destination start
+/// register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
     len: usize,
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
 ) -> usize {
     let dst = program.alloc_registers(len);
     for i in 0..len {
@@ -260,7 +264,12 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
+            affinities: fk_ref
+                .columns
+                .iter()
+                .take(len)
+                .map(|column| search.affinity(column).aff_mask())
+                .collect(),
         });
     }
     dst
@@ -309,27 +318,36 @@ where
     Ok(())
 }
 
-/// Iterate the index entries whose leading columns equal `probe_start`.
+/// Iterate the entries of the child index open on `icur` whose key is equal
+/// to the parent key in the registers starting at `parent_key_start`. The
+/// seek uses the first `seek_columns` key columns (see [child_index_for_fk]).
+/// Each later key column is compared in the loop, as a table scan compares
+/// it, as SQLite does when an index column cannot take part in the seek.
 ///
-/// Used when an FK parent-side probe needs the matching child rowid, for
-/// example to ignore the row currently being updated in a self-referential FK.
+/// `self_exclude_rowid` leaves out the child row whose rowid is in that
+/// register, for example the row that is updated in a self-referential FK.
+#[expect(clippy::too_many_arguments)]
 fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
     icur: usize,
-    probe_start: usize,
-    num_regs: usize,
+    fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
+    parent_key_start: usize,
+    seek_columns: NonZeroUsize,
     self_exclude_rowid: Option<usize>,
     mut on_match: F,
 ) -> Result<()>
 where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
+    let seek_columns = seek_columns.get();
+    let probe_start = copy_with_affinity(program, parent_key_start, seek_columns, fk_ref, search);
     let done = program.allocate_label();
     program.emit_insn(Insn::SeekGE {
         is_index: true,
         cursor_id: icur,
         start_reg: probe_start,
-        num_regs,
+        num_regs: seek_columns,
         target_pc: done,
         eq_only: true,
         null_matching_mask: Default::default(),
@@ -340,11 +358,36 @@ where
     program.emit_insn(Insn::IdxGT {
         cursor_id: icur,
         start_reg: probe_start,
-        num_regs,
+        num_regs: seek_columns,
         target_pc: done,
     });
 
     let next_row = program.allocate_label();
+    for (i, column) in fk_ref.columns.iter().enumerate().skip(seek_columns) {
+        let value = program.alloc_register();
+        turso_macros::funnel_bypass!(
+            id = "table-column-read",
+            reason = "reads a key column of the child index entry, which holds the indexed value, not a table column",
+            program.emit_insn(Insn::Column {
+                cursor_id: icur,
+                column: i,
+                dest: value,
+                default: None,
+            })
+        );
+        let cont = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: value,
+            rhs: parent_key_start + i,
+            target_pc: cont,
+            flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
+            collation: column.parent.collation.clone(),
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: next_row,
+        });
+        program.preassign_label_to_next_insn(cont);
+    }
     if let Some(parent_rowid) = self_exclude_rowid {
         let child_rowid = program.alloc_register();
         program.emit_insn(Insn::IdxRowId {
@@ -391,16 +434,19 @@ fn emit_skip_if_any_null(
 
 /// Iterate a table and call `on_match` when all child columns equal the
 /// non-NULL key at `parent_key_start`, under the collation of the parent
-/// column. The value of a child column whose comparison casts it is cast first.
+/// column and the affinity that `search` selects. The value of a child column
+/// whose comparison casts it is cast first.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
 /// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
 /// this register: the row that the statement deletes or updates. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
+#[expect(clippy::too_many_arguments)]
 fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
     parent_key_start: usize,
     self_exclude_rowid: Option<usize>,
     database_id: usize,
@@ -469,7 +515,7 @@ where
             lhs: value,
             rhs: parent_key_start + i,
             target_pc: cont,
-            flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
+            flags: CmpInsFlags::default().with_affinity(search.affinity(column)),
             collation: column.parent.collation.clone(),
         });
         program.emit_insn(Insn::Goto {
@@ -1117,8 +1163,9 @@ enum ParentProbePass {
 }
 
 /// Probe the child side for a given parent key
-/// On OLD pass: increments the FK violation counter, or emits an immediate
-/// HALT for a RESTRICT key that the dialect checks before the actions
+/// On OLD pass: increments the FK violation counter, or, for a RESTRICT key
+/// that the dialect checks before the actions, emits `Insn::FkRestrict`,
+/// whose violation the end of the statement reports
 /// On NEW pass: decrements the FK violation counter
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
@@ -1145,6 +1192,7 @@ fn emit_fk_parent_key_probe(
     emit_scan_fk_children(
         program,
         fk_ref,
+        ChildRowsSearch::ScanChildren,
         parent_key_start,
         self_exclude_rowid,
         database_id,
@@ -1152,8 +1200,8 @@ fn emit_fk_parent_key_probe(
         |p| match pass {
             // OLD key referenced by a child: removing/changing this parent key
             // creates a violation unless a later row or statement repairs it.
-            // A RESTRICT key that does not fail at once is also checked at its
-            // turn, in `fire_fk_update_actions`.
+            // A RESTRICT key that is not checked before the actions is also
+            // checked at its turn, in `fire_fk_update_actions`.
             ParentProbePass::Old => emit_fk_referenced_parent_violation(
                 p,
                 resolver,
@@ -1182,51 +1230,82 @@ fn emit_fk_parent_key_probe(
     Ok(())
 }
 
+/// A child index that a search of child rows can seek (see
+/// [child_index_for_fk]).
+struct ChildIndex {
+    index: Arc<Index>,
+    /// The number of leading key columns that the seek uses. The search
+    /// compares each later key column in its loop.
+    seek_columns: NonZeroUsize,
+}
+
 /// An index on exactly the child key columns that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (the collation of the parent column),
-/// otherwise a seek would miss or wrongly find child rows. A column whose comparison casts the value of each
-/// child row has no index of the cast values. A partial index cannot find
-/// the rows, because it has no entries for the child rows that fail its WHERE
-/// clause. An index method, such as an FTS index, has no B-tree to seek.
+/// otherwise a seek would miss or wrongly find child rows. For the same
+/// reason, a seek can use only a key column whose affinity suits the affinity
+/// that `search` selects, as SQLite's `sqlite3IndexAffinityOk` requires. As in
+/// SQLite, the seek uses the leading key columns that suit, and there is no
+/// index search when the first key column does not suit. A column whose
+/// comparison casts the value of each child row has no index of the cast
+/// values. A partial index cannot find the rows, because it has no entries for
+/// the child rows that fail its WHERE clause. An index method, such as an FTS
+/// index, has no B-tree to seek.
 fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
-) -> Option<Arc<Index>> {
+    search: ChildRowsSearch,
+) -> Option<ChildIndex> {
     let casts_child_values = fk_ref.columns.iter().any(|column| {
         matches!(
             column.comparison,
             ForeignKeyComparison::CastChildToType { .. }
         )
     });
-
     if casts_child_values {
         return None;
     }
+    let child_tbl = &fk_ref.child_table;
+    let seek_columns = NonZeroUsize::new(
+        fk_ref
+            .columns
+            .iter()
+            .take_while(|column| {
+                child_tbl.columns()[column.child_pos]
+                    .affinity()
+                    .index_affinity_ok(search.affinity(column))
+            })
+            .count(),
+    )?;
 
     let child_cols = &fk_ref.fk.child_columns;
-    resolver.with_schema(database_id, |s| {
-        s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
-            .find(|ix| {
-                ix.where_clause.is_none()
-                    && ix.index_method.is_none()
-                    && ix.columns.len() == child_cols.len()
-                    && ix
-                        .columns
-                        .iter()
-                        .zip(child_cols.iter())
-                        .zip(fk_ref.columns.iter())
-                        .all(|((ic, cc), column)| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                &ic.name,
-                                cc,
-                            ) && ic.collation == column.parent.collation
-                        })
-            })
-            .cloned()
-    })
+    resolver
+        .with_schema(database_id, |s| {
+            s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
+                .find(|ix| {
+                    ix.where_clause.is_none()
+                        && ix.index_method.is_none()
+                        && ix.columns.len() == child_cols.len()
+                        && ix
+                            .columns
+                            .iter()
+                            .zip(child_cols.iter())
+                            .zip(fk_ref.columns.iter())
+                            .all(|((ic, cc), column)| {
+                                crate::schema::ident::same(
+                                    resolver.schema().ident_rules(),
+                                    &ic.name,
+                                    cc,
+                                ) && ic.collation == column.parent.collation
+                            })
+                })
+                .cloned()
+        })
+        .map(|index| ChildIndex {
+            index,
+            seek_columns,
+        })
 }
 
 /// Build a parent key vector (in FK parent-column order) into `dest_start`.
@@ -2233,7 +2312,8 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 
             // Count the child rows that reference the old parent key, for
             // every action, like SQLite's fkScanChildren. A RESTRICT that the
-            // dialect checks before the actions fails at once. A CASCADE, SET
+            // dialect checks before the actions keeps its violation for the
+            // end of the statement instead. A CASCADE, SET
             // NULL or SET DEFAULT action subtracts one for each child row that
             // it deletes or updates. A child row that the action does not
             // change (for example due to an affinity mismatch or
@@ -2304,6 +2384,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                     emit_scan_fk_children(
                         program,
                         fk_ref,
+                        ChildRowsSearch::RestrictTrigger,
                         *old_key_start,
                         None,
                         database_id,
@@ -2324,7 +2405,8 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 /// unless a later step of the statement removes it.
 ///
 /// For an `ON DELETE RESTRICT` key of a dialect that checks such keys before
-/// the actions of the other keys, a child row fails the statement at once.
+/// the actions of the other keys, a child row is a RESTRICT violation that
+/// the end of the statement reports.
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
@@ -2336,6 +2418,7 @@ fn emit_fk_delete_parent_existence_check_single(
     emit_scan_fk_children(
         program,
         fk_ref,
+        ChildRowsSearch::ScanChildren,
         parent_key_start,
         // The row does not count as a child of itself, because it goes away.
         fk_ref.is_self_referencing().then_some(parent_rowid_reg),
@@ -2356,8 +2439,8 @@ fn emit_fk_delete_parent_existence_check_single(
 /// Reports that a DELETE or UPDATE removes the parent key in
 /// `parent_key_regs`, in the order of `fk_ref.parent_cols`, while a row of
 /// `fk_ref`'s child table still references it. `action` is the action of the
-/// key for that statement. A key that [restrict_fails_at_once] emits
-/// `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
+/// key for that statement. A key for which [restrict_is_checked_before_actions]
+/// holds emits `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
 /// the statement, or a later statement for a deferred key, can take the count
 /// back.
 ///
@@ -2371,9 +2454,9 @@ fn emit_fk_referenced_parent_violation(
     parent_key_regs: Vec<usize>,
     action: RefAct,
 ) -> Result<()> {
-    let fails_at_once = restrict_fails_at_once(resolver, action);
+    let checked_before_actions = restrict_is_checked_before_actions(resolver, action);
 
-    if !fails_at_once {
+    if !checked_before_actions {
         let counter = resolver.fk_counter(&fk_ref.fk);
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
@@ -2398,7 +2481,7 @@ fn emit_fk_referenced_parent_violation(
     let mut info = ConstraintInfo {
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
-        index_name: None,
+        index: None,
         table_name: Name::exact_str(fk_ref.parent_table.name.as_str()),
         column_names: fk_ref
             .parent_cols
@@ -2410,12 +2493,12 @@ fn emit_fk_referenced_parent_violation(
         foreign_key: Some(Box::new(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
-            restrict: fails_at_once,
+            restrict: checked_before_actions,
         })),
     };
     emit_typed_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
-    if fails_at_once {
+    if checked_before_actions {
         program.emit_insn(Insn::FkRestrict {
             constraint_info: Some(Box::new(info)),
         });
@@ -2425,12 +2508,13 @@ fn emit_fk_referenced_parent_violation(
     }
 }
 
-/// Whether a foreign key with `action` fails a statement at once when the
-/// statement removes a parent key that a child row references. This holds for
-/// a RESTRICT key of a dialect that checks RESTRICT before the actions of the
-/// other keys. For another dialect the child row is counted, and the RESTRICT
-/// key is checked at its turn (see [restrict_is_checked_at_its_turn]).
-fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
+/// Whether a foreign key with `action` is a RESTRICT key that is checked
+/// before the actions of the other keys when a statement removes a parent key
+/// that a child row references. This holds for a RESTRICT key of a dialect
+/// that checks RESTRICT before the actions. For another dialect the child row
+/// is counted, and the RESTRICT key is checked at its turn (see
+/// [restrict_is_checked_at_its_turn]).
+fn restrict_is_checked_before_actions(resolver: &Resolver, action: RefAct) -> bool {
     resolver.fk_action_is_restrict(action)
         && resolver.facts().foreign_keys.checks_restrict_before_actions
 }
@@ -2548,6 +2632,7 @@ pub(super) fn fire_fk_update_actions(
             emit_scan_fk_children(
                 program,
                 fk_ref,
+                ChildRowsSearch::RestrictTrigger,
                 old_key_start,
                 None,
                 database_id,
@@ -2590,13 +2675,41 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
         && !resolver.facts().foreign_keys.checks_restrict_before_actions
 }
 
+/// Which comparison of SQLite a search of child rows copies. The two can
+/// find different rows when the parent and child key columns have different
+/// affinities.
+#[derive(Clone, Copy)]
+pub(super) enum ChildRowsSearch {
+    /// `parent_col = child_col` with the affinities of the two columns, as in
+    /// SQLite's `fkScanChildren`. The count of violations uses it. The
+    /// RESTRICT check of a dialect that checks RESTRICT before the actions
+    /// uses it too, because PostgreSQL compares the key values with the
+    /// equality of their type, and the RESTRICT trigger is a SQLite rule.
+    ScanChildren,
+    /// `OLD.parent_col = child_col`, as in SQLite's RESTRICT trigger. The
+    /// RESTRICT check at its turn uses it.
+    RestrictTrigger,
+}
+
+impl ChildRowsSearch {
+    fn affinity(self, column: &ForeignKeyColumn) -> Affinity {
+        match self {
+            Self::ScanChildren => column.comparison_affinity,
+            Self::RestrictTrigger => column.restrict_trigger_affinity,
+        }
+    }
+}
+
 /// Scans child rows referencing, through `fk_ref`, the parent key in the
 /// registers starting at `parent_key_start`, emitting `on_match` for each
-/// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
-/// the child row whose rowid is in that register.
+/// match. `search` selects how a child key and the parent key compare. A key
+/// that has a NULL matches no row. `skip_child_rowid` leaves out the child
+/// row whose rowid is in that register.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    search: ChildRowsSearch,
     parent_key_start: usize,
     skip_child_rowid: Option<usize>,
     database_id: usize,
@@ -2610,14 +2723,27 @@ where
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
-        let icur = open_read_index(program, &idx, database_id);
-        let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
-        index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
+    if let Some(ChildIndex {
+        index,
+        seek_columns,
+    }) = child_index_for_fk(resolver, database_id, fk_ref, search)
+    {
+        let icur = open_read_index(program, &index, database_id);
+        index_scan_match_any(
+            program,
+            icur,
+            fk_ref,
+            search,
+            parent_key_start,
+            seek_columns,
+            skip_child_rowid,
+            on_match,
+        )?;
     } else {
         table_scan_match_any(
             program,
             fk_ref,
+            search,
             parent_key_start,
             skip_child_rowid,
             database_id,

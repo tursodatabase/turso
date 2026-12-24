@@ -122,10 +122,13 @@ pub struct ForeignKeyFacts {
     /// the DELETE removes the child row and works.
     pub order: ForeignKeyOrder,
 
-    /// Whether RESTRICT fails a statement before the row changes and before the action of any
-    /// other key runs. If not, RESTRICT is one step in [Self::order], and fails only if a child
-    /// row still references the old key at its turn. In the example of [Self::order], the DELETE
-    /// fails in PostgreSQL.
+    /// Whether RESTRICT looks for a child row that references the old key
+    /// before the row changes and before the action of any other key runs. The
+    /// end of the statement reports the violation, so a unique or NOT NULL
+    /// violation of a later row comes first. If not, RESTRICT is one step in
+    /// [Self::order], and fails only if a child row still references the old
+    /// key at its turn. In the example of [Self::order], the DELETE fails in
+    /// PostgreSQL.
     pub checks_restrict_before_actions: bool,
 
     /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
@@ -163,6 +166,15 @@ pub struct WriteFacts {
     /// again.
     pub upsert_rejects_row_written_by_same_statement: bool,
 
+    /// Whether an ON CONFLICT target names a unique index when the targets and
+    /// the index keys are the same set. PostgreSQL compares the sets, as
+    /// `infer_arbiter_indexes` does, so a key that repeats a column counts
+    /// once: `UNIQUE (b, b)` is named by the target `(b)` and not by `(a, b)`.
+    /// SQLite's `sqlite3UpsertAnalyzeTarget` names an index that has as many
+    /// keys as there are targets, each key a target, so `UNIQUE (b, b)` is
+    /// named by `(a, b)` and not by `(b)`.
+    pub upsert_target_matches_key_set: bool,
+
     /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is NULL or not given.
     /// Example: `INSERT INTO t (id) VALUES (NULL)` writes a new id in SQLite. PostgreSQL refuses
     /// the NULL, and gives a key that is not given the column DEFAULT.
@@ -193,6 +205,13 @@ pub struct SchemaFacts {
     /// such as `__turso_ns16384_users`, and no user object can have such a name. PostgreSQL
     /// stores its schemas this way. In SQLite such a name is an ordinary name.
     pub supports_namespaces: bool,
+
+    /// The name that a search path gives the namespace of the dialect's own catalog, whose
+    /// objects are in the root namespace of the main database. A search path that does not
+    /// name it searches it first. None when the dialect has no such namespace.
+    /// Example: in PostgreSQL, with `SET search_path = s, pg_catalog`, the name `pg_class`
+    /// finds `s.pg_class` before `pg_catalog.pg_class`.
+    pub catalog_namespace_name: Option<&'static str>,
 
     /// The namespaces that a new database has. PostgreSQL has the schema `public`. The catalog
     /// stores no row for them. When DROP SCHEMA drops one, the catalog records that, and gives
@@ -259,6 +278,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         ],
         update_from_set_computes_aggregates: true,
         upsert_rejects_row_written_by_same_statement: false,
+        upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
@@ -266,6 +286,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         supports_namespaces: false,
+        catalog_namespace_name: None,
         default_namespaces: &[],
         state_tables: &[],
         registers_engine_table_modules: true,

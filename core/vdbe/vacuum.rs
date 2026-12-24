@@ -1789,7 +1789,8 @@ fn vacuum_in_place_step(
                     .into());
                 }
                 // 3. Reject readonly database, well you cannot edit a readonly db ^_^
-                if connection.is_readonly(db) {
+                // PRAGMA query_only refuses VACUUM with the same error, as in SQLite.
+                if connection.is_readonly(db) || connection.is_query_only() {
                     return Err(LimboError::ReadOnly.into());
                 }
                 // 4. Resolve source database mode.

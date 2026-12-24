@@ -487,8 +487,9 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Whether `action` makes a foreign key violation fail at once. Like
-    /// SQLite, `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
+    /// Whether `action` makes a foreign key violation a RESTRICT violation,
+    /// which a later step of the statement cannot repair. Like SQLite,
+    /// `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
     pub(super) fn fk_action_is_restrict(&self, action: RefAct) -> bool {
         action == RefAct::Restrict && !self.defer_foreign_keys
     }

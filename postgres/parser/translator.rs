@@ -4,6 +4,7 @@
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
 use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
 use crate::policy_condition::written_condition;
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -96,11 +97,22 @@ pub struct PostgreSQLTranslator {
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
     parameter_types: Vec<ast::Type>,
+    /// Whether a table that is written without a schema is a table of pg_catalog.
+    tables_are_catalogs: bool,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For the body of a built-in SQL function, which names a table of pg_catalog without the
+    /// schema and each other table with it.
+    pub fn for_built_in_function() -> Self {
+        Self {
+            tables_are_catalogs: true,
+            ..Self::default()
+        }
     }
 
     /// Sets the types that PREPARE declares for `$1`, `$2` and so on. Later ones have no type.
@@ -167,7 +179,7 @@ impl PostgreSQLTranslator {
             .filter(|a| !a.aliasname.is_empty())
             .map(|a| exact_name(&a.aliasname));
         let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
+            self.tables_are_catalogs.then_some("main")
         } else {
             Some(schema_qualifier(&range_var.schemaname)?)
         };
@@ -2010,16 +2022,6 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_index_elem_clauses(elem, "CREATE INDEX")?;
-            // FIXME(pg-collation): PostgreSQL accepts `CREATE INDEX ON t (a COLLATE "C")`
-            // (pg_index.indcollation). Here a key has only its column's collation.
-            if !elem.collation.is_empty()
-                || matches!(
-                    elem.expr.as_deref().and_then(|expr| expr.node.as_ref()),
-                    Some(Node::CollateClause(_))
-                )
-            {
-                return Err(ParseError::not_supported("COLLATE in an index key"));
-            }
             let expr = if !elem.name.is_empty() {
                 ast::Expr::Id(exact_name(&elem.name))
             } else if let Some(ref expr_node) = elem.expr {
@@ -2030,7 +2032,11 @@ impl PostgreSQLTranslator {
                     "CREATE INDEX: index element has no name or expression",
                 ));
             };
-            let expr = Box::new(expr);
+            // `s COLLATE "C"` is the key `s` in the order of "C".
+            let expr = match elem.collation.as_slice() {
+                [] => Box::new(expr),
+                names => Box::new(ast::Expr::Collate(Box::new(expr), collation_name(names)?)),
+            };
 
             let order = match pg_query::protobuf::SortByDir::try_from(elem.ordering) {
                 Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
@@ -4206,7 +4212,9 @@ impl PostgreSQLTranslator {
                 .map(|window| self.translate_window_def(window).map(Box::new))
                 .transpose()?,
         };
-        if func_call.agg_star {
+        // With WITHIN GROUP, `f(*)` is `f()`: `mode(*) WITHIN GROUP (ORDER BY x)` runs, and
+        // `count(*) WITHIN GROUP (ORDER BY x)` fails with 42809.
+        if func_call.agg_star && !func_call.agg_within_group {
             return Ok(ast::Expr::FunctionCallStar {
                 name,
                 filter_over,
@@ -12458,10 +12466,7 @@ mod tests {
             "an operator class in CREATE INDEX",
         );
         assert_translates("CREATE INDEX i ON t (a DESC NULLS LAST, (lower(b)))");
-        assert_not_supported(
-            "CREATE INDEX i ON t (a COLLATE \"en_US\")",
-            "COLLATE in an index key",
-        );
+        assert_translates("CREATE INDEX i ON t (a COLLATE \"en_US\")");
     }
 
     #[test]
@@ -13248,7 +13253,7 @@ mod tests {
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
             vec![
-                "main.pg_class",
+                "pg_class",
                 "main.pg_roles",
                 "main.pg_information_schema_schemata"
             ]

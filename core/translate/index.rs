@@ -238,13 +238,17 @@ pub(super) fn translate_create_index(
         .transpose()?;
     let mut bound_terms = Vec::new();
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
-        let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
+        let (_, base_expr) = extract_collation(&term.expr)?;
         // SQLite's sqlite3StringToId: a string alone names a column.
         let mut expr = match base_expr {
             Expr::Literal(ast::Literal::String(name)) => {
                 Expr::Id(ast::Name::exact(crate::util::dequote(name)))
             }
-            _ => term.expr.as_ref().clone(),
+            // The key's own COLLATE is no part of the expression, as in PostgreSQL's IndexElem.
+            _ => match term.expr.as_ref() {
+                Expr::Collate(key, _) => key.as_ref().clone(),
+                key => key.clone(),
+            },
         };
         bind_self_reference(
             &mut expr,
@@ -282,10 +286,9 @@ pub(super) fn translate_create_index(
         check_typed_index_key(col, bound_terms.get(position), &tbl, resolver)?;
         // A table column, including a virtual generated column. `col.expr` also
         // holds a virtual generated column's expression, so it cannot tell.
+        // `col.collation` is the order of the key, with its COLLATE.
         if col.expression().is_none() {
-            if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                check_index_key_column_type(column, resolver, program.is_mvcc_enabled())?;
-            }
+            check_index_key_order(&col.collation, program.is_mvcc_enabled())?;
         }
     }
 
@@ -424,7 +427,7 @@ pub(super) fn translate_create_index(
 }
 
 /// Fails when the expression key `key` of an index on `table` does not sort by its stored value
-/// in the typed dialect. `bound` is the bound key expression.
+/// in the typed dialect. `bound` is the bound key expression, without the key's COLLATE.
 // FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
 // its type's default btree comparison function. The index would need to keep the type.
 pub(crate) fn check_typed_index_key(
@@ -443,11 +446,15 @@ pub(crate) fn check_typed_index_key(
     };
     let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
     // An untyped key sorts by its stored value.
-    let Some(ty) = context.dialect_type(bound)? else {
+    let Some(mut ty) = context.dialect_type(bound)? else {
         return Ok(());
     };
+    let typer = resolver.catalog.typer();
+    if let Some(collation) = key.explicit_collation() {
+        ty = typer.type_with_collation(ty, collation)?;
+    }
     crate::translate::collate::engine_order_collation(
-        resolver.catalog.typer(),
+        typer,
         ty,
         crate::dialect::KeyRequirement::Order,
     )?;
@@ -468,10 +475,16 @@ pub(super) fn check_index_key_column_type(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyRequirement::Order,
     )?;
+    check_index_key_order(&order, mvcc)
+}
+
+/// Fails when the index cannot keep keys in the order `order`.
+/// - `mvcc`: the database is in MVCC journal mode.
+fn check_index_key_order(order: &CollationSeq, mvcc: bool) -> crate::Result<()> {
     // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
     // refuse a typed key unless [crate::dialect::DialectCompareFunc::infallible] is true.
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
-    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
+    if mvcc && matches!(order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
         return Err(crate::translate::collate::no_native_comparison_error());
     }
     Ok(())
@@ -871,9 +884,6 @@ pub(super) fn translate_reindex(
     if targets.is_empty() {
         return Ok(());
     }
-    if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode");
-    }
 
     let mut write_databases = Vec::new();
     for (namespace, _, _) in &targets {
@@ -1154,8 +1164,8 @@ pub(super) fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> 
 
 /// The index columns of `cols`. A column, or an expression, whose type has an
 /// order is kept in that order, so the index is in the order comparisons on
-/// it use; an explicit COLLATE on it is an error.
-///
+/// it use. A COLLATE on a typed column gives the key the type's order under
+/// that collation.
 fn resolve_sorted_columns_with_catalog(
     table: &BTreeTable,
     cols: &[SortedColumn],
@@ -1170,20 +1180,13 @@ fn resolve_sorted_columns_with_catalog(
     for sc in cols {
         let order = sc.order.unwrap_or(SortOrder::Asc);
         let nulls = sc.nulls;
-        let (explicit_collation, base_expr) = extract_collation(sc.expr.as_ref(), resolver)?;
+        let (collation_name, base_expr) = extract_collation(sc.expr.as_ref())?;
+        let typer = dialect.typer(Some(schema));
         // Unwrap parentheses for column resolution (SQLite treats (('col')) same as 'col')
         let unwrapped_expr = unwrap_parens(base_expr)?;
         let table_column = resolve_index_column(unwrapped_expr, table);
         let index_column = if let Some((pos, column_name, column)) = table_column {
-            let collation = match column.value_type() {
-                Some(_) => column.key_collation(
-                    dialect.typer(Some(schema)),
-                    crate::dialect::KeyRequirement::Order,
-                )?,
-                None => explicit_collation
-                    .map(CollationSeq::Text)
-                    .unwrap_or_else(|| column.collation()),
-            };
+            let collation = column_key_collation(column, collation_name, typer, resolver)?;
             let expr = match column.generated_type() {
                 GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
@@ -1194,17 +1197,18 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: pos,
                 collation,
-                explicit_collation,
+                explicit_collation: collation_name.cloned(),
                 default: column.default.clone(),
                 expr,
             }
         } else {
-            let collation = if dialect.typer(Some(schema)).is_some() {
+            let collation = match collation_name {
+                Some(name) if typer.is_none() => {
+                    CollationSeq::Text(resolve_text_collation(name, resolver)?)
+                }
                 // Only the typer knows an expression's type. [check_typed_index_key] accepts only
                 // keys that sort by their stored values, so BINARY is correct.
-                CollationSeq::BINARY
-            } else {
-                explicit_collation.map_or(CollationSeq::BINARY, CollationSeq::Text)
+                Some(_) | None => CollationSeq::BINARY,
             };
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
@@ -1213,7 +1217,7 @@ fn resolve_sorted_columns_with_catalog(
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
                 collation,
-                explicit_collation,
+                explicit_collation: collation_name.cloned(),
                 default: None,
                 expr: Some(expr),
             }
@@ -1223,6 +1227,26 @@ fn resolve_sorted_columns_with_catalog(
             .expect("resolved index columns vector was preallocated to cols.len()");
     }
     Ok(resolved)
+}
+
+/// The order of the index key `column COLLATE collation`, or of `column` alone.
+/// Example: the key `s COLLATE "C"` of a PostgreSQL text column sorts by its bytes.
+pub(super) fn column_key_collation(
+    column: &Column,
+    collation: Option<&ast::Name>,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+    resolver: Option<&CatalogContext>,
+) -> crate::Result<CollationSeq> {
+    let need = crate::dialect::KeyRequirement::Order;
+    match (column.value_type(), collation) {
+        (Some(ty), Some(name)) => {
+            let typer = typer.expect("a typed column has a typer");
+            let ty = typer.type_with_collation(ty, name)?;
+            crate::translate::collate::dialect_key_collation(typer, ty, need)
+        }
+        (None, Some(name)) => Ok(CollationSeq::Text(resolve_text_collation(name, resolver)?)),
+        (_, None) => column.key_collation(typer, need),
+    }
 }
 
 /// `expr` with each qualified column name written as the bare column name.
@@ -1244,34 +1268,36 @@ fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
     Ok(expr)
 }
 
-/// Extracts collation sequence from an expression if it is a Collate expression.
-/// Given the example: `col1 COLLATE NOCASE` / Expr::Collation(Expr::Id(col1), CollationSeq)
-/// returns (Some(CollationSeq), Expr::Id(col1))
-fn extract_collation<'a>(
-    expr: &'a Expr,
-    resolver: Option<&CatalogContext>,
-) -> crate::Result<(Option<TextCollation>, &'a Expr)> {
+/// Splits the outermost COLLATE from an index key.
+/// Example: `col1 COLLATE NOCASE` gives `NOCASE` and `col1`.
+fn extract_collation(expr: &Expr) -> crate::Result<(Option<&ast::Name>, &Expr)> {
     let mut current = expr;
-    let mut coll = None;
+    let mut collation = None;
     loop {
         current = unwrap_parens(current)?;
         match current {
-            Expr::Collate(inner, seq) => {
-                if coll.is_none() {
-                    let collation = match resolver {
-                        Some(resolver) => resolver.resolve_collation(seq.as_str())?,
-                        None => TextCollation::new(seq.as_str())?,
-                    };
-                    if collation.is_custom() {
-                        crate::bail_parse_error!("custom collations are not supported in indexes");
-                    }
-                    coll = Some(collation);
-                }
+            Expr::Collate(inner, name) => {
+                collation = collation.or(Some(name));
                 current = inner.as_ref();
             }
-            _ => return Ok((coll, current)),
+            _ => return Ok((collation, current)),
         }
     }
+}
+
+/// The text collation that the COLLATE of an untyped index key names.
+fn resolve_text_collation(
+    name: &ast::Name,
+    resolver: Option<&CatalogContext>,
+) -> crate::Result<TextCollation> {
+    let collation = match resolver {
+        Some(resolver) => resolver.resolve_collation(name.as_str())?,
+        None => TextCollation::new(name.as_str())?,
+    };
+    if collation.is_custom() {
+        crate::bail_parse_error!("custom collations are not supported in indexes");
+    }
+    Ok(collation)
 }
 
 /// For a given Index Expression, attempts to resolve it to a column position in the table.

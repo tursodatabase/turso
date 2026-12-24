@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
 use pg_query::NodeRef;

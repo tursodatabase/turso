@@ -452,7 +452,6 @@ expect {
     {eb}
 }
 
-@compat-gap "syntax:search-path"
 test pg-type-qualifies-hidden-catalog-names {
     CREATE SCHEMA s;
     CREATE TYPE s.xml AS ENUM ('only');
@@ -465,10 +464,6 @@ expect {
     pg_catalog.xml|pg_catalog.xml
     pg_catalog.xml[]|pg_catalog.xml[]
     pg_catalog.xml|xml|information_schema.cardinal_number
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a search_path that names pg_catalog after another schema is not supported
 }
 
 # The constant of a regtype DEFAULT is read when the table is created, and
