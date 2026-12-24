@@ -15,6 +15,10 @@ use std::{num::NonZeroU32, sync::Arc};
 use crate::keyword::is_quotable_keyword;
 use strum_macros::{EnumIter, EnumString};
 
+/// The engine walks expressions recursively. The SQLite default of 1000
+/// levels can exhaust a worker stack in a debug build.
+pub const MAX_EXPR_DEPTH: usize = 100;
+
 /// Maximum nesting depth of queries: subqueries in a FROM clause or in an
 /// expression, CTE bodies, and parenthesized FROM terms. SQLite has no such
 /// limit. The parser, the planner and the code generator recurse one time for
