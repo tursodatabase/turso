@@ -493,6 +493,45 @@ fn test_pragma_journal_mode_mvcc_to_wal() {
     assert_that!(read_header_versions(&db_path)).is_equal_to((2, 2));
 }
 
+/// A switch to MVCC that cannot open the logical log leaves the database in WAL mode.
+#[test]
+fn test_failed_open_of_logical_log_keeps_wal_mode() {
+    let tmp_dir = TempDir::new().unwrap();
+    let db_path = tmp_dir.path().join("test.db");
+    create_wal_db(&db_path);
+
+    let db = Database::open_file(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        db_path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    // A directory cannot be opened as the log file. It must not exist when the database opens,
+    // because a log next to a WAL database is refused there.
+    let log_path = tmp_dir.path().join("test.db-log");
+    std::fs::create_dir(&log_path).unwrap();
+    conn.pragma_update("journal_mode", "'mvcc'").unwrap_err();
+
+    let mode: Vec<(String,)> = conn.exec_rows("PRAGMA journal_mode");
+    assert_eq!(mode, vec![("wal".to_string(),)]);
+    conn.execute("INSERT INTO t (val) VALUES ('after')")
+        .unwrap();
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT val FROM t ORDER BY id");
+    assert_eq!(rows, vec![("test".to_string(),), ("after".to_string(),)]);
+
+    std::fs::remove_dir(&log_path).unwrap();
+    drop(conn);
+    drop(db);
+    assert_that!(read_header_versions(&db_path)).is_equal_to((2, 2));
+
+    // The switch works when the log can be opened.
+    assert_that!(open_with_limbo_and_check(&db_path, true)).is_equal_to((255, 255));
+}
+
 /// Test switching modes multiple times: WAL -> MVCC -> WAL -> MVCC
 /// This ensures mode switching is robust and doesn't corrupt data
 #[test]
