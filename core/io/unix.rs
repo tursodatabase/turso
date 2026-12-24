@@ -549,6 +549,12 @@ mod tests {
         common::tests::test_multiple_processes_cannot_open_file(UnixIO::new);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_of_a_second_handle_keeps_the_file_lock() {
+        common::tests::test_drop_of_a_second_handle_keeps_the_file_lock(UnixIO::new);
+    }
+
     #[test]
     fn hole_operations_return_an_error_on_a_file_without_hole_support() {
         let temp = tempfile::NamedTempFile::new().unwrap();

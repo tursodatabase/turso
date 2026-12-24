@@ -883,6 +883,11 @@ mod tests {
     }
 
     #[test]
+    fn drop_of_a_second_handle_keeps_the_file_lock() {
+        common::tests::test_drop_of_a_second_handle_keeps_the_file_lock(UringIO::new);
+    }
+
+    #[test]
     fn permission_denied_names_the_kernel_setting() {
         assert_eq!(
             permission_denied_message(Some("2")),

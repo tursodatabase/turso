@@ -4127,6 +4127,36 @@ mod tests {
         Database, DatabaseOpts, MemoryIO, OpenFlags, OpenOptions, SessionRole, Value,
     };
 
+    /// An OFD lock conflicts with a POSIX lock as a lock of another process does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_open_of_a_path_keeps_the_file_lock() {
+        use turso_core::{io::SharedWalLockKind, UnixIO, IO};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("lock.db");
+        let path = path.to_str().unwrap();
+        let io: Arc<dyn IO> = Arc::new(UnixIO::new().unwrap());
+        let open = || {
+            open_database_with_io(io.clone(), path, OpenFlags::default(), DatabaseOpts::new())
+                .unwrap()
+        };
+        let first = open();
+        let probe = io.open_file(path, OpenFlags::NoLock, false).unwrap();
+        let is_locked = || {
+            !probe
+                .shared_wal_probe_exclusive_byte(0, SharedWalLockKind::LinuxOfd)
+                .unwrap()
+        };
+        assert!(is_locked());
+
+        drop(open());
+        assert!(is_locked());
+
+        drop(first);
+        assert!(!is_locked());
+    }
+
     /// A connection to a database in memory without MVCC, which
     /// `open_database_with_io` turns on, and under which materialized
     /// views do not work.
