@@ -7,6 +7,7 @@ use sqltest_sqlite::generator::{
     generate_integrity_fixture,
 };
 use sqltest_sqlite::rust_backend::RustBackend;
+use sqltest_sqlite::sqlite_backend::SqliteBackend;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ impl Flavor for SqliteFlavor {
     }
 
     fn extra_backends(&self) -> &'static [&'static str] {
-        &["rust"]
+        &["rust", "sqlite"]
     }
 
     fn default_backend(&self) -> &'static str {
@@ -79,14 +80,28 @@ impl Flavor for SqliteFlavor {
         name: &str,
         run: BackendRun<'_>,
     ) -> Option<Result<Vec<FileResult>, BackendError>> {
-        if name != "rust" {
-            return None;
+        match name {
+            "rust" => {
+                let mut backend = RustBackend::new().with_mvcc(run.mvcc);
+                if let Some(resolver) = run.resolver.clone() {
+                    backend = backend.with_default_db_resolver(resolver);
+                }
+                Some(run.run(backend).await)
+            }
+            "sqlite" => {
+                if run.mvcc {
+                    return Some(Err(BackendError::NotAvailable(
+                        "--mvcc does not work with --backend sqlite".to_string(),
+                    )));
+                }
+                let mut backend = SqliteBackend::new();
+                if let Some(resolver) = run.resolver.clone() {
+                    backend = backend.with_default_db_resolver(resolver);
+                }
+                Some(run.run(backend).await)
+            }
+            _ => None,
         }
-        let mut backend = RustBackend::new().with_mvcc(run.mvcc);
-        if let Some(resolver) = run.resolver.clone() {
-            backend = backend.with_default_db_resolver(resolver);
-        }
-        Some(run.run(backend).await)
     }
 
     async fn generate_debug_databases(

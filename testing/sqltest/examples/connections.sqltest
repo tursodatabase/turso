@@ -1,4 +1,4 @@
-# Tests with several connections and with @reopen. Run on the rust backend.
+# Tests with several connections and with @reopen. Run on the rust and sqlite backends.
 @database :temp:
 
 setup t {

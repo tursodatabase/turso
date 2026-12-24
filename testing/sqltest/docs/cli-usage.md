@@ -16,7 +16,8 @@ cargo build --release -p sqltest-sqlite -p sqltest-pg
 A runner binary links one SQL dialect. The two binaries take the same commands
 and options, and both accept the `cli`, `js`, `tursopg` and `postgres` backends.
 Each one adds the backend that runs its dialect in the runner process, and that
-backend is its default:
+backend is its default. `sqltest` also has the `sqlite` backend, which runs the
+bundled SQLite library in the runner process:
 
 | Binary | Own backend (default) |
 |--------|-----------------------|
@@ -43,7 +44,7 @@ sqltest run <PATHS>... [OPTIONS]
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
-| `--backend <NAME>` | | `rust` for `sqltest`, `tursopg-embedded` for `sqltest-pg` | Where the tests run: `rust` (only `sqltest`), `tursopg-embedded` (only `sqltest-pg`), `cli`, `js`, `tursopg`, or `postgres` (see [Backends](#backends)) |
+| `--backend <NAME>` | | `rust` for `sqltest`, `tursopg-embedded` for `sqltest-pg` | Where the tests run: `rust` and `sqlite` (only `sqltest`), `tursopg-embedded` (only `sqltest-pg`), `cli`, `js`, `tursopg`, or `postgres` (see [Backends](#backends)) |
 | `--binary <PATH>` | | `tursodb` | Path to the tursodb CLI binary |
 | `--fail-fast` | | | Stop at the first failed test or error |
 | `--filter <PATTERN>` | `-f` | | Filter tests by name (glob pattern) |
@@ -59,6 +60,7 @@ sqltest run <PATHS>... [OPTIONS]
 | `rust` | The Turso Rust bindings, in the runner process |
 | `cli` | A `tursodb` (or `sqlite3`) process that `--binary` names |
 | `js` | The Turso JavaScript bindings, in a Node.js process |
+| `sqlite` | The bundled SQLite library, in the runner process. It prints values like the `rust` backend, so it checks that a file's expectations are SQLite's answers. Only `sqltest` has it. |
 | `tursopg` | A `tursopg` server that `--binary` names. The runner starts one server for each test database. |
 | `tursopg-embedded` | The PostgreSQL frontend, in the runner process. Only `sqltest-pg` has it. |
 | `postgres` | The real PostgreSQL server at `--postgres-dsn` |

@@ -6186,6 +6186,7 @@ dependencies = [
  "query-result-oracle",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
+ "rusqlite",
  "sqltest",
  "tempfile",
  "tokio",

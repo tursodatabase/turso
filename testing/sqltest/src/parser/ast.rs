@@ -17,6 +17,8 @@ pub enum Backend {
     Tursopg,
     /// A real PostgreSQL server, driven over the PostgreSQL wire protocol
     Postgres,
+    /// The bundled SQLite library, in the runner process
+    Sqlite,
 }
 
 impl Backend {
@@ -27,6 +29,7 @@ impl Backend {
         Backend::Js,
         Backend::Tursopg,
         Backend::Postgres,
+        Backend::Sqlite,
     ];
 }
 
@@ -38,6 +41,7 @@ impl Display for Backend {
             Backend::Js => write!(f, "js"),
             Backend::Tursopg => write!(f, "tursopg"),
             Backend::Postgres => write!(f, "postgres"),
+            Backend::Sqlite => write!(f, "sqlite"),
         }
     }
 }
@@ -52,8 +56,9 @@ impl FromStr for Backend {
             "js" => Ok(Backend::Js),
             "tursopg" => Ok(Backend::Tursopg),
             "postgres" => Ok(Backend::Postgres),
+            "sqlite" => Ok(Backend::Sqlite),
             _ => Err(format!(
-                "unknown backend '{s}', valid backends are: rust, cli, js, tursopg, postgres"
+                "unknown backend '{s}', valid backends are: rust, cli, js, tursopg, postgres, sqlite"
             )),
         }
     }

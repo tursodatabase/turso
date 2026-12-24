@@ -236,7 +236,7 @@ Decorators appear before the `test` keyword:
 | `@setup <name>` | Apply a named setup before the test (can be repeated) |
 | `@skip "reason"` | Skip this test unconditionally with the given reason |
 | `@skip-if <condition> "reason"` | Skip this test conditionally based on runtime configuration |
-| `@backend <name>` | Only run this test on the specified backend (`rust`, `cli`, `js`, `tursopg`, `postgres`) |
+| `@backend <name>` | Only run this test on the specified backend (`rust`, `cli`, `js`, `sqlite`, `tursopg`, `postgres`) |
 | `@requires <capability> "reason"` | Only run if the backend supports the capability |
 | `@compat-gap "<kind>:<object>"` | Mark a known difference from PostgreSQL (see [Compatibility Gaps](#compatibility-gaps)) |
 
@@ -247,7 +247,7 @@ The `@skip-if` decorator supports the following conditions:
 | Condition | Description |
 |-----------|-------------|
 | `mvcc` | Skip when MVCC mode is enabled (`--mvcc` flag) |
-| `sqlite` | Skip when running with the sqlite CLI backend |
+| `sqlite` | Skip when running with the sqlite CLI backend or the `sqlite` backend |
 | `postgres` | Skip when running against a real PostgreSQL server (`--backend postgres`). |
 | `debug` | Skip when the test runner is a debug build. The Makefile builds `tursodb` with the same profile as the runner, so this also skips a debug build of `tursodb`. |
 
@@ -548,7 +548,7 @@ Rules:
   must share a database file.
 - The rows of all statements form one result, as in any test. The first error ends the
   test; `expect error` matches it.
-- The `rust` backend supports `@conn`. On other backends a test with `@conn`
+- The `rust` and `sqlite` backends support `@conn`. On other backends a test with `@conn`
   ends with an error.
 - `@verify-materialized-views` does not work with `@conn`.
 
@@ -578,7 +578,7 @@ expect {
 ```
 
 `@reopen` has the same rules as `@conn`: the file declares only `@database :temp:`, and
-only the `rust` backend supports it. It is a clean close. It does not model
+only the `rust` and `sqlite` backends support it. It is a clean close. It does not model
 a crash, which loses the writes that are not yet synced.
 
 ## Snapshot Cases
