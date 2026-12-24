@@ -3448,8 +3448,6 @@ impl Pager {
         self.wal.as_ref().map(|wal| wal.get_max_frame_in_wal())
     }
 
-    #[inline(always)]
-    #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     /// Returns true if `begin_read_tx` returns Busy because a blocking checkpoint
     /// of another connection holds the WAL reader barrier.
     pub(crate) fn blocked_by_wal_reader_barrier(&self) -> bool {
@@ -3458,6 +3456,8 @@ impl Pager {
             .is_some_and(|wal| wal.blocked_by_reader_barrier())
     }
 
+    #[inline(always)]
+    #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     pub fn begin_read_tx(&self) -> Result<()> {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
