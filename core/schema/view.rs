@@ -106,6 +106,67 @@ struct ViewSource {
     rules: &'static dyn IdentRules,
 }
 
+/// The schemas where a SELECT finds the tables and views that it reads.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceSchemas<'a> {
+    /// The schema of the database of the SELECT.
+    schema: &'a Schema,
+    /// The schema of main, for a SELECT of a TEMP trigger. As in SQLite,
+    /// such a SELECT finds a table or view without a database name in temp,
+    /// else in main, and one named `main.t` in main.
+    main: Option<&'a Schema>,
+}
+
+impl<'a> SourceSchemas<'a> {
+    /// The schemas of a SELECT that reads only its own database.
+    pub(crate) fn of(schema: &'a Schema) -> Self {
+        Self { schema, main: None }
+    }
+
+    /// The schemas of a SELECT of a TEMP trigger.
+    pub(crate) fn temp_then_main(temp: &'a Schema, main: &'a Schema) -> Self {
+        Self {
+            schema: temp,
+            main: Some(main),
+        }
+    }
+
+    fn ident_rules(&self) -> &'static dyn IdentRules {
+        self.schema.ident_rules()
+    }
+
+    /// Where the table or view `qualifier.name` of a SELECT in `namespace`
+    /// is, with `qualifier` None when no database name is written: the
+    /// schemas that the body of such a view reads, and the namespace of the
+    /// table or view. A table or view of main reads only main.
+    fn locate(
+        &self,
+        namespace: NamespaceId,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> (Self, NamespaceId) {
+        if let Some(main) = self.main {
+            let in_main = match qualifier {
+                Some(qualifier) => same(self.ident_rules(), qualifier, "main"),
+                None => {
+                    let has = |schema: &Schema, namespace| {
+                        schema.get_table(namespace, name).is_some()
+                            || schema.get_view(namespace, name).is_some()
+                    };
+                    !has(self.schema, namespace) && has(main, NamespaceId::ROOT)
+                }
+            };
+            if in_main {
+                return (Self::of(main), NamespaceId::ROOT);
+            }
+        }
+        (
+            *self,
+            view_source_namespace(self.schema, namespace, qualifier),
+        )
+    }
+}
+
 fn append_view_column_schema(
     schema: ViewColumnSchema,
     tables: &mut Vec<ViewTable>,
@@ -127,16 +188,17 @@ fn append_view_column_schema(
 fn view_source_from_select_table(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
-    schema: &Schema,
+    schemas: SourceSchemas,
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<ViewSource> {
+    let rules = schemas.ident_rules();
     match select_table {
         ast::SelectTable::Table(name, alias, _) => {
-            let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
+            let table_name = normalize_ident(rules, name.name.as_str());
             let table_alias = alias
                 .as_ref()
-                .map(|a| normalize_ident(schema.ident_rules(), a.name().as_str()));
+                .map(|a| normalize_ident(rules, a.name().as_str()));
             let qualifiers = table_alias
                 .clone()
                 .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
@@ -144,7 +206,7 @@ fn view_source_from_select_table(
             if name.namespace.is_none() {
                 if let Some(cte) = ctes.get(&table_name) {
                     return Ok(ViewSource {
-                        rules: schema.ident_rules(),
+                        rules,
                         qualifiers,
                         columns: append_view_column_schema(cte.clone(), tables),
                         join_info: None,
@@ -158,14 +220,15 @@ fn view_source_from_select_table(
                 db_name: name
                     .namespace
                     .as_ref()
-                    .map(|db| normalize_ident(schema.ident_rules(), db.as_str())),
+                    .map(|db| normalize_ident(rules, db.as_str())),
                 alias: table_alias,
             });
-            let table_namespace = view_source_namespace(
-                schema,
+            let (table_schemas, table_namespace) = schemas.locate(
                 namespace,
                 name.namespace.as_ref().map(|q| q.as_str()),
+                &table_name,
             );
+            let schema = table_schemas.schema;
             let mut table = schema.get_table(table_namespace, &table_name);
             let mut view = table
                 .is_none()
@@ -197,19 +260,19 @@ fn view_source_from_select_table(
                 })
                 .collect();
             Ok(ViewSource {
-                rules: schema.ident_rules(),
+                rules,
                 qualifiers,
                 columns,
                 join_info: None,
             })
         }
         ast::SelectTable::Select { select, alias, .. } => {
-            let derived = extract_view_columns_inner(namespace, select, schema, ctes)?;
+            let derived = extract_view_columns_inner(namespace, select, schemas, ctes)?;
             Ok(ViewSource {
-                rules: schema.ident_rules(),
+                rules,
                 qualifiers: alias
                     .as_ref()
-                    .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
+                    .map(|a| vec![normalize_ident(rules, a.name().as_str())])
                     .unwrap_or_default(),
                 columns: append_view_column_schema(derived, tables),
                 join_info: None,
@@ -226,25 +289,25 @@ fn view_source_from_select_table(
                 }
                 | ast::SelectTable::Sub(_, source_alias) => source_alias.clone_from(alias),
             }
-            view_source_from_select_table(namespace, &source_table, schema, ctes, tables)
+            view_source_from_select_table(namespace, &source_table, schemas, ctes, tables)
         }
         ast::SelectTable::Sub(from, alias) => {
-            let sources = view_sources_from_clause(namespace, from, schema, ctes, tables)?;
+            let sources = view_sources_from_clause(namespace, from, schemas, ctes, tables)?;
             Ok(ViewSource {
-                rules: schema.ident_rules(),
+                rules,
                 qualifiers: alias
                     .as_ref()
-                    .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
+                    .map(|a| vec![normalize_ident(rules, a.name().as_str())])
                     .unwrap_or_default(),
                 columns: expand_view_star(&sources),
                 join_info: None,
             })
         }
         ast::SelectTable::TableCall(name, _, alias, _) => {
-            let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
+            let table_name = normalize_ident(rules, name.name.as_str());
             let table_alias = alias
                 .as_ref()
-                .map(|a| normalize_ident(schema.ident_rules(), a.name().as_str()));
+                .map(|a| normalize_ident(rules, a.name().as_str()));
             let qualifiers = table_alias
                 .clone()
                 .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
@@ -254,10 +317,11 @@ fn view_source_from_select_table(
                 db_name: name
                     .namespace
                     .as_ref()
-                    .map(|db| normalize_ident(schema.ident_rules(), db.as_str())),
+                    .map(|db| normalize_ident(rules, db.as_str())),
                 alias: table_alias,
             });
-            let columns = schema
+            let columns = schemas
+                .schema
                 .get_table(namespace, &table_name)
                 .map(|table| {
                     table
@@ -273,7 +337,7 @@ fn view_source_from_select_table(
                 })
                 .unwrap_or_default();
             Ok(ViewSource {
-                rules: schema.ident_rules(),
+                rules,
                 qualifiers,
                 columns,
                 join_info: None,
@@ -321,11 +385,12 @@ fn view_output_column(source: &ViewColumn) -> ViewColumn {
 fn view_sources_from_clause(
     namespace: NamespaceId,
     from: &ast::FromClause,
-    schema: &Schema,
+    schemas: SourceSchemas,
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<Vec<ViewSource>> {
-    let first = view_source_from_select_table(namespace, &from.select, schema, ctes, tables)?;
+    let rules = schemas.ident_rules();
+    let first = view_source_from_select_table(namespace, &from.select, schemas, ctes, tables)?;
     let mut sources = vec![first];
     // SQLite enables strict USING checks for the full list when any join keeps right rows.
     let has_right_or_full_join = from
@@ -334,7 +399,7 @@ fn view_sources_from_clause(
         .any(|join| JoinType::from_join_operator(&join.operator).keeps_right_rows());
 
     for join in &from.joins {
-        let right = view_source_from_select_table(namespace, &join.table, schema, ctes, tables)?;
+        let right = view_source_from_select_table(namespace, &join.table, schemas, ctes, tables)?;
         let natural = matches!(
             join.operator,
             ast::JoinOperator::TypedJoin(Some(join_type))
@@ -354,21 +419,17 @@ fn view_sources_from_clause(
                 .map(|column| column.column.name.as_str())
             {
                 if has_left_view_using_column(&sources, right_name, true, has_right_or_full_join)? {
-                    merged.push(normalize_ident(schema.ident_rules(), right_name));
+                    merged.push(normalize_ident(rules, right_name));
                 }
             }
             merged
         } else if let Some(ast::JoinConstraint::Using(names)) = &join.constraint {
             let mut merged = Vec::with_capacity(names.len());
             for name in names {
-                let normalized = normalize_ident(schema.ident_rules(), name.as_str());
+                let normalized = normalize_ident(rules, name.as_str());
                 // SQLite checks the new right source first. This order controls the error text.
                 let in_right = right.columns.iter().any(|column| {
-                    crate::schema::ident::same(
-                        schema.ident_rules(),
-                        &column.column.name,
-                        &normalized,
-                    )
+                    crate::schema::ident::same(rules, &column.column.name, &normalized)
                 });
                 if !in_right
                     || !has_left_view_using_column(
@@ -391,7 +452,7 @@ fn view_sources_from_clause(
         };
 
         sources.push(ViewSource {
-            rules: schema.ident_rules(),
+            rules,
             join_info: Some(JoinInfo {
                 join_type: JoinType::from_join_operator(&join.operator),
                 using: merged.into_iter().map(ast::Name::exact).collect(),
@@ -532,10 +593,11 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
 fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
-    schema: &Schema,
+    schemas: SourceSchemas,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<ViewColumnSchema> {
-    let ctes = extract_cte_columns(namespace, &select_stmt.with, schema, outer_ctes)?;
+    let rules = schemas.ident_rules();
+    let ctes = extract_cte_columns(namespace, &select_stmt.with, schemas, outer_ctes)?;
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
@@ -551,7 +613,7 @@ fn extract_view_columns_inner(
 
     let sources = from
         .as_ref()
-        .map(|from| view_sources_from_clause(namespace, from, schema, &ctes, &mut tables))
+        .map(|from| view_sources_from_clause(namespace, from, schemas, &ctes, &mut tables))
         .transpose()?
         .unwrap_or_default();
 
@@ -564,7 +626,7 @@ fn extract_view_columns_inner(
                     .map(|alias| alias.name().as_str().to_string());
                 let named_by_alias = alias.is_some();
                 let name = alias
-                    .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
+                    .or_else(|| view_column_reference_name(rules, expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources, name);
                 if named_by_alias {
@@ -582,11 +644,7 @@ fn extract_view_columns_inner(
             ast::ResultColumn::TableStar(table_ref) => {
                 if let Some(source_index) = sources.iter().position(|source| {
                     source.qualifiers.iter().any(|candidate| {
-                        crate::schema::ident::same(
-                            schema.ident_rules(),
-                            candidate,
-                            table_ref.as_str(),
-                        )
+                        crate::schema::ident::same(rules, candidate, table_ref.as_str())
                     })
                 }) {
                     for source_column in sources[source_index]
@@ -603,7 +661,7 @@ fn extract_view_columns_inner(
 
     // The names are made unique as a FROM subquery makes them unique.
     crate::translate::plan::make_column_names_unique(
-        schema.ident_rules(),
+        rules,
         columns.iter_mut().map(|column| &mut column.column.name),
     );
 
@@ -613,15 +671,15 @@ fn extract_view_columns_inner(
 pub(crate) fn extract_cte_columns(
     namespace: NamespaceId,
     with: &Option<ast::With>,
-    schema: &Schema,
+    schemas: SourceSchemas,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {
     let mut ctes = outer_ctes.clone();
     for cte in with.iter().flat_map(|with| &with.ctes) {
-        let mut derived = extract_view_columns_inner(namespace, &cte.select, schema, &ctes)?;
+        let mut derived = extract_view_columns_inner(namespace, &cte.select, schemas, &ctes)?;
         derived.rename_columns(&cte.columns);
         ctes.insert(
-            normalize_ident(schema.ident_rules(), cte.tbl_name.as_str()),
+            normalize_ident(schemas.ident_rules(), cte.tbl_name.as_str()),
             derived,
         );
     }
@@ -632,11 +690,11 @@ pub(crate) fn extract_cte_columns(
 pub(crate) fn select_table_column_names(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
-    schema: &Schema,
+    schemas: SourceSchemas,
     ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<Vec<String>> {
     let source =
-        view_source_from_select_table(namespace, select_table, schema, ctes, &mut Vec::new())?;
+        view_source_from_select_table(namespace, select_table, schemas, ctes, &mut Vec::new())?;
     Ok(source
         .columns
         .iter()
@@ -650,21 +708,22 @@ pub(crate) fn select_table_column_names(
 pub(crate) fn select_table_takes_renamed_column(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
-    schema: &Schema,
+    schemas: SourceSchemas,
     ctes: &HashMap<String, ViewColumnSchema>,
     old_column: &str,
     is_target: &dyn Fn(&ViewTable) -> bool,
 ) -> Result<bool> {
     let mut tables = Vec::new();
-    let source = view_source_from_select_table(namespace, select_table, schema, ctes, &mut tables)?;
-    let rules = schema.ident_rules();
+    let source =
+        view_source_from_select_table(namespace, select_table, schemas, ctes, &mut tables)?;
+    let rules = schemas.ident_rules();
     match source
         .columns
         .iter()
         .find(|column| same(rules, &column.column.name, old_column))
     {
         Some(column) => Ok(takes_renamed_column_name(
-            schema, namespace, &tables, column, old_column, is_target,
+            schemas, namespace, &tables, column, old_column, is_target,
         )),
         None => Ok(false),
     }
@@ -673,18 +732,19 @@ pub(crate) fn select_table_takes_renamed_column(
 /// Whether RENAME COLUMN of the column `old_column` of a table for which
 /// `is_target` is true gives `column` a new name. `column` is a column of a
 /// [ViewColumnSchema] with the tables `tables`, whose names are looked up in
-/// `namespace`. A column takes the new name when it has the name of the
-/// column that it reads (see [ViewColumn::named_by_source]), and that column
-/// is the renamed column, or a column of a view that takes the new name.
+/// `namespace` of `schemas`. A column takes the new name when it has the
+/// name of the column that it reads (see [ViewColumn::named_by_source]), and
+/// that column is the renamed column, or a column of a view that takes the
+/// new name.
 pub(super) fn takes_renamed_column_name(
-    schema: &Schema,
+    schemas: SourceSchemas,
     namespace: NamespaceId,
     tables: &[ViewTable],
     column: &ViewColumn,
     old_column: &str,
     is_target: &dyn Fn(&ViewTable) -> bool,
 ) -> bool {
-    let rules = schema.ident_rules();
+    let rules = schemas.ident_rules();
     // The table that `column` reads, when the column has the old name and
     // has it from that table.
     let read_table = |tables: &[ViewTable], column: &ViewColumn| {
@@ -696,24 +756,38 @@ pub(super) fn takes_renamed_column_name(
     let Some(mut table) = read_table(tables, column) else {
         return false;
     };
+    let mut schemas = schemas;
     let mut namespace = namespace;
     let mut views_seen = HashSet::default();
     loop {
         if is_target(&table) {
             return true;
         }
-        namespace = view_source_namespace(schema, namespace, table.db_name.as_deref());
-        let Some(view) = schema.get_view(namespace, &table.name) else {
+        let (view_schemas, view_namespace) =
+            schemas.locate(namespace, table.db_name.as_deref(), &table.name);
+        let Some(view) = view_schemas.schema.get_view(view_namespace, &table.name) else {
             return false;
         };
         // A column list names each column of the view. A view that is
-        // defined through itself has no column to follow.
-        if !view.explicit_columns.is_empty() || !views_seen.insert((namespace, table.name.clone()))
+        // defined through itself has no column to follow. Only a view of
+        // temp has the schema of main in `main`, so the key tells a view of
+        // temp from a view of main with the same name.
+        if !view.explicit_columns.is_empty()
+            || !views_seen.insert((
+                view_schemas.main.is_some(),
+                view_namespace,
+                table.name.clone(),
+            ))
         {
             return false;
         }
         // A view whose columns cannot be found has no column to follow.
-        let Ok(view_columns) = extract_view_columns(namespace, &view.select_stmt, schema) else {
+        let Ok(view_columns) = extract_view_columns_inner(
+            view_namespace,
+            &view.select_stmt,
+            view_schemas,
+            &HashMap::default(),
+        ) else {
             return false;
         };
         let next = view_columns
@@ -721,10 +795,18 @@ pub(super) fn takes_renamed_column_name(
             .iter()
             .find(|column| same(rules, &column.column.name, old_column))
             .and_then(|column| read_table(&view_columns.tables, column));
-        match next {
-            Some(next) => table = next,
-            None => return false,
+        let Some(mut next) = next else {
+            return false;
+        };
+        // A table that a view of main reads is in main, also for a TEMP
+        // trigger that has a table with the same name, so `is_target` gets
+        // the name of main.
+        if schemas.main.is_some() && view_schemas.main.is_none() {
+            next.db_name.get_or_insert_with(|| "main".to_string());
         }
+        table = next;
+        schemas = view_schemas;
+        namespace = view_namespace;
     }
 }
 
@@ -851,7 +933,12 @@ pub fn extract_view_columns(
     select_stmt: &ast::Select,
     schema: &Schema,
 ) -> Result<ViewColumnSchema> {
-    extract_view_columns_inner(namespace, select_stmt, schema, &HashMap::default())
+    extract_view_columns_inner(
+        namespace,
+        select_stmt,
+        SourceSchemas::of(schema),
+        &HashMap::default(),
+    )
 }
 
 /// The tables `select` reads, each with the namespace it is written
