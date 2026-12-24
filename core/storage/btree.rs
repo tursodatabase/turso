@@ -4505,7 +4505,7 @@ impl BTreeCursor {
                         {
                             let page = page.as_ref().unwrap();
                             if *new_id != page.get().id() {
-                                unsafe { page.get_unchecked().set_id(*new_id) };
+                                page.get().set_id(*new_id) ;
                                 self.pager
                                     .upsert_page_in_cache(*new_id, page.0.clone(), true)?;
                             }

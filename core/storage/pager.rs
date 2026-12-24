@@ -129,7 +129,7 @@ mod page_inner {
 
     pub struct PageInner {
         pub flags: AtomicUsize,
-        id: usize,
+        id: AtomicUsize,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -177,7 +177,7 @@ mod page_inner {
         pub(super) fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
-                id,
+                id: AtomicUsize::new(id),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
                 buffer: None,
@@ -242,11 +242,11 @@ mod page_inner {
 
         #[inline]
         pub fn id(&self) -> usize {
-            self.id
+            self.id.load(Ordering::Relaxed)
         }
 
-        pub(in crate::storage) fn set_id(&mut self, id: usize) {
-            self.id = id;
+        pub(in crate::storage) fn set_id(&self, id: usize) {
+            self.id.store(id, Ordering::Relaxed);
         }
         /// this has been inlined to make sure that it gets optimized by the compiler into
         /// branchless operations when called from offset
@@ -3345,6 +3345,7 @@ impl Pager {
 
         (page_size.get() as usize) - (reserved_space as usize)
     }
+
 
     pub(crate) fn db_initialized(&self) -> bool {
         self.shared.initialized()
