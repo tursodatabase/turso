@@ -29,13 +29,105 @@ use turso_core::state_machine::{StateTransition, TransitionResult};
 use turso_core::sync::Mutex;
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
-    CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, StatementStatusCounter, StepResult, Value,
+    CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, IOResult, LimboError,
+    OpenFlags, SessionRole, StatementStatusCounter, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
 /// More rows than a checkpoint visits before it yields.
 const MANY_ROWS: usize = COLLECT_PREEMPTION_THRESHOLD + 10;
+
+/// A checkpoint counts its pages in the header before it empties the log. A
+/// read of the storage counts between these steps would count the same rows two
+/// times, so it is busy.
+#[test]
+fn storage_counts_are_busy_until_the_checkpoint_empties_the_log() {
+    let db = TempDatabase::new_with_mvcc("storage_counts_during_checkpoint.db");
+    let conn = connect_without_auto_checkpoint(&db);
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let reader = db.connect_limbo();
+    let in_log = reader.mvcc_storage_stats().unwrap().unwrap();
+    assert!(in_log.logical_log_bytes() > 100_000, "{in_log:?}");
+
+    let mut checkpoint = SteppedCheckpoint::start(&db, &conn, TRUNCATE);
+    checkpoint.step_until(CheckpointState::TruncateLogicalLog);
+    let during = reader.mvcc_storage_stats();
+    assert!(matches!(during, Err(LimboError::Busy)), "{during:?}");
+    checkpoint.finish();
+
+    let in_pages = reader.mvcc_storage_stats().unwrap().unwrap();
+    assert_eq!(in_pages.logical_log_bytes(), 0);
+    assert!(in_pages.used_bytes() > in_log.used_bytes() + 90_000);
+    // The reads released the lock that keeps checkpoints away.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+}
+
+/// A passive checkpoint does not wait for transactions. A transaction that is
+/// open while it copies rows from the log into pages still counts these rows.
+#[test]
+fn storage_counts_in_a_transaction_include_a_passive_checkpoint() {
+    let db = passive_checkpoint_database("storage_counts_passive_checkpoint");
+    let conn = connect_without_auto_checkpoint(&db);
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let reader = db.connect_limbo();
+    reader.execute("BEGIN").unwrap();
+    reader.execute("SELECT count(*) FROM t").unwrap();
+
+    conn.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    let in_transaction = reader.mvcc_storage_stats().unwrap().unwrap();
+    assert_eq!(in_transaction.logical_log_bytes(), 0);
+    assert!(in_transaction.used_bytes() > 100_000, "{in_transaction:?}");
+
+    let IOResult::Done(with_statement) = reader.storage_stats().read().unwrap() else {
+        panic!("the header is in memory");
+    };
+
+    assert_eq!(with_statement, in_transaction);
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(conn.mvcc_storage_stats().unwrap(), Some(in_transaction));
+}
+
+/// A caller of `Connection::storage_stats` with a busy handler waits for a
+/// checkpoint, as its statements do. Without a busy handler the read is busy.
+#[test]
+fn storage_stats_wait_for_a_checkpoint_with_the_busy_handler() {
+    let db = TempDatabase::new_with_mvcc("storage_stats_busy_handler.db");
+    let conn = connect_without_auto_checkpoint(&db);
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let reader = db.connect_limbo();
+
+    let mut checkpoint = SteppedCheckpoint::start(&db, &conn, TRUNCATE);
+    checkpoint.step_until(CheckpointState::TruncateLogicalLog);
+    let without_handler = reader.storage_stats().read();
+    assert!(matches!(without_handler, Err(LimboError::Busy)));
+
+    reader.set_busy_handler(Some(Box::new(|_| 1)));
+    let mut read = reader.storage_stats();
+
+    let IOResult::IO(wait) = read.read().unwrap() else {
+        panic!("the read did not wait for the checkpoint");
+    };
+
+    checkpoint.finish();
+    wait.wait(&*db.io).unwrap();
+    let stats = loop {
+        match read.read().unwrap() {
+            IOResult::Done(stats) => break stats,
+            IOResult::IO(wait) => wait.wait(&*db.io).unwrap(),
+        }
+    };
+    assert_eq!(stats.logical_log_bytes(), 0);
+    assert!(stats.used_bytes() > 100_000, "{stats:?}");
+}
 
 #[test]
 fn collection_yields_while_walking_many_table_rows() {

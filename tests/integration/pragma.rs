@@ -621,6 +621,58 @@ fn test_storage_stats_count_mvcc_rows_as_used_after_a_checkpoint() {
     assert_eq!(checkpointed.logical_log_bytes(), 0);
 }
 
+/// Under MVCC the read without I/O gives the counts of the read with a
+/// statement, before and after a checkpoint. In WAL mode it gives no
+/// counts.
+#[test]
+fn test_mvcc_storage_stats_match_storage_stats() {
+    let db = TempDatabase::new_with_mvcc("mvcc-storage-stats.db");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (randomblob(100000))")
+        .unwrap();
+    let in_log = conn.mvcc_storage_stats().unwrap();
+    assert_eq!(in_log, Some(read_storage_stats(&db, &conn).unwrap()));
+
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let checkpointed = conn.mvcc_storage_stats().unwrap();
+    assert_eq!(checkpointed, Some(read_storage_stats(&db, &conn).unwrap()));
+    assert_ne!(in_log, checkpointed);
+
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let emptied = conn.mvcc_storage_stats().unwrap().unwrap();
+    assert!(emptied.freelist_count() > 0, "{emptied:?}");
+    assert_eq!(emptied, read_storage_stats(&db, &conn).unwrap());
+
+    let wal = TempDatabase::new_empty();
+    assert_eq!(wal.connect_limbo().mvcc_storage_stats().unwrap(), None);
+}
+
+/// The read without I/O refuses the damaged header that
+/// `test_storage_stats_refuses_as_many_free_pages_as_pages` describes.
+#[test]
+fn test_mvcc_storage_stats_refuses_as_many_free_pages_as_pages() {
+    let db = TempDatabase::new_with_mvcc("mvcc-storage-stats-damaged.db");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    let page_count = conn.mvcc_storage_stats().unwrap().unwrap().page_count();
+    let store = conn.mv_store_for_db(turso_core::MAIN_DB_ID).unwrap();
+
+    for free_pages in [page_count, page_count + 1] {
+        store
+            .with_global_header_mut_for_testing(|header| {
+                header.freelist_pages = free_pages.into();
+            })
+            .unwrap();
+        let error = conn.mvcc_storage_stats().unwrap_err();
+        assert!(
+            matches!(error, LimboError::Corrupt(_)),
+            "{free_pages} free pages in {page_count} pages: {error}"
+        );
+    }
+}
+
 /// Page 1 is never free. So a header that counts as many free pages as
 /// pages, or more, is damaged. The read reports the damage, and gives no
 /// size.
