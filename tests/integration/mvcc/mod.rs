@@ -115,30 +115,9 @@ fn test_mvcc_create_table_on_attached_db(tmp_db: TempDatabase) -> anyhow::Result
 /// Note: this uses the real on-disk DurableStorage under the hood and simply wraps it.
 #[turso_macros::test]
 fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Result<()> {
-    // We need an on-disk DB here, because the built-in durable storage opens a logical-log file.
-    let db_path = tmp_db.path.with_extension("custom_durable_storage.db");
-    let log_path = db_path.with_extension("db-log");
-
-    // Build the default durable storage, then wrap it with a recording implementation.
-    let file = tmp_db
-        .io
-        .open_file(log_path.to_str().unwrap(), OpenFlags::default(), false)?;
-    let default_storage: Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage> = Arc::new(
-        turso_core::mvcc::persistent_storage::Storage::new(file, tmp_db.io.clone(), None),
-    );
-    let recording = Arc::new(RecordingDurableStorage::new(default_storage));
-
-    // Open the replication source with injected durable storage.
-    let db = Database::open(
-        tmp_db.io.clone(),
-        db_path.to_str().unwrap(),
-        turso_core::OpenOptions::new(Arc::new(SqliteDialect))
-            .db_opts(turso_core::DatabaseOpts::new().with_mvcc_replication(true))
-            .durable_storage(
-                recording.clone() as Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage>
-            ),
-    )?;
+    let (db, recording) = open_with_recording_storage(&tmp_db, DatabaseOpts::new())?;
     let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.pragma_update("journal_mode", "'mvcc'")?;
 
     // Cause a commit that should append to the MVCC logical log.
     conn.execute("CREATE TABLE t(x INTEGER)")?;
@@ -152,6 +131,19 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
     // The MVCC commit must call the injected DurableStorage::log_tx().
     assert_that!(recording.saw_log_tx()).is_true();
 
+    conn.close()?;
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_mvcc_custom_durable_storage_rejects_native_replication(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let (db, recording) =
+        open_with_recording_storage(&tmp_db, DatabaseOpts::new().with_mvcc_replication(true))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t(x INTEGER)")?;
+    assert_that!(recording.saw_log_tx()).is_true();
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
     // `RecordingDurableStorage` delegates every method to the native storage it
     // wraps. Replication must still refuse it, because the wrapper does not
@@ -164,6 +156,35 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
 
     conn.close()?;
     Ok(())
+}
+
+fn open_with_recording_storage(
+    tmp_db: &TempDatabase,
+    opts: DatabaseOpts,
+) -> anyhow::Result<(Arc<Database>, Arc<RecordingDurableStorage>)> {
+    // We need an on-disk DB here, because the built-in durable storage opens a logical-log file.
+    let db_path = tmp_db.path.with_extension("custom_durable_storage.db");
+    let log_path = db_path.with_extension("db-log");
+
+    // Build the default durable storage, then wrap it with a recording implementation.
+    let file = tmp_db
+        .io
+        .open_file(log_path.to_str().unwrap(), OpenFlags::default(), false)?;
+    let default_storage: Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage> = Arc::new(
+        turso_core::mvcc::persistent_storage::Storage::new(file, tmp_db.io.clone(), None),
+    );
+    let recording = Arc::new(RecordingDurableStorage::new(default_storage));
+
+    let db = Database::open(
+        tmp_db.io.clone(),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(opts)
+            .durable_storage(
+                recording.clone() as Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage>
+            ),
+    )?;
+    Ok((db, recording))
 }
 
 #[turso_macros::test(mvcc)]

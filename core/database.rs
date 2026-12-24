@@ -354,9 +354,8 @@ impl OpenOptions {
         self
     }
 
-    /// Checks that the options agree with each other. The open functions of
-    /// [`Database`] call it before they open or create the database file.
-    fn validate(&self) -> Result<()> {
+    /// Checks the options and path before opening or creating the database file.
+    fn validate(&self, path: &str) -> Result<()> {
         if self.page_codec.is_some() && self.db_opts.enable_mvcc_replication {
             return Err(LimboError::InvalidArgument(
                 "external page codecs are not supported with MVCC replication".into(),
@@ -375,6 +374,9 @@ impl OpenOptions {
         }
         if let Some(encryption) = &self.encryption {
             Database::validate_encryption_opts(&self.db_opts, encryption)?;
+        }
+        if self.db_opts.enable_mvcc_replication {
+            Database::validate_replication_options(path, self)?;
         }
         Ok(())
     }
@@ -1525,10 +1527,7 @@ impl Database {
         // otherwise return the cached default-WAL instance and silently ignore
         // the custom wal_path before open_async runs its own check.
         Self::reject_wal_path_for_registry_open(&options)?;
-        options.validate()?;
-        if options.db_opts.enable_mvcc_replication {
-            Self::validate_replication_options(path, &options)?;
-        }
+        options.validate(path)?;
         if options.storage.is_none() {
             if let Some(db) = Self::resolve_default_storage(&io, path, &mut options, true)? {
                 return Ok(db);
@@ -1567,10 +1566,7 @@ impl Database {
         options: &OpenOptions,
     ) -> IOResultOr<Arc<Database>> {
         Self::reject_wal_path_for_registry_open(options)?;
-        options.validate()?;
-        if options.db_opts.enable_mvcc_replication {
-            Self::validate_replication_options(path, options)?;
-        }
+        options.validate(path)?;
         let Some(storage) = options.storage.clone() else {
             return Err(LimboError::InvalidArgument(
                 "OpenOptions::storage is required for Database::open_async".to_string(),
@@ -1663,10 +1659,7 @@ impl Database {
     /// production code uses the registry-aware [`Database::open`].
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn do_open(io: Arc<dyn IO>, path: &str, mut options: OpenOptions) -> Result<Arc<Database>> {
-        options.validate()?;
-        if options.db_opts.enable_mvcc_replication {
-            Self::validate_replication_options(path, &options)?;
-        }
+        options.validate(path)?;
         if options.storage.is_none() {
             // `use_registry = false`: the raw path never consults the registry,
             // so this only opens the file and never returns a cached Database.
@@ -1694,10 +1687,7 @@ impl Database {
         path: &str,
         options: &OpenOptions,
     ) -> IOResultOr<Arc<Database>> {
-        options.validate()?;
-        if options.db_opts.enable_mvcc_replication {
-            Self::validate_replication_options(path, options)?;
-        }
+        options.validate(path)?;
         let Some(storage) = options.storage.clone() else {
             return Err(LimboError::InvalidArgument(
                 "OpenOptions::storage is required for Database::do_open_async".to_string(),
@@ -1711,7 +1701,7 @@ impl Database {
     /// Run the open state machine and release the schema guard if it fails.
     /// Never touches the registry; both the registry-aware and raw entry
     /// points funnel through here, after they validate `options`.
-    #[turso_macros::spec(requires: options.validate().is_ok())]
+    #[turso_macros::spec(requires: options.validate(path).is_ok())]
     fn do_open_async_guarded(
         state: &mut OpenDbAsyncState,
         io: Arc<dyn IO>,
