@@ -3432,10 +3432,10 @@ impl<'a> ColumnRenameMode<'a> {
 #[derive(Clone, Default)]
 struct TargetQualifiers {
     /// The FROM items in scope: those of each SELECT around the expressions,
-    /// the outer SELECT first. The table of an UPDATE or DELETE of the
-    /// renamed table, and `excluded` of an upsert into it, come before the
-    /// SELECTs inside the statement, as SQLite finds them after the FROM
-    /// items of those SELECTs.
+    /// the outer SELECT first. The table of an UPDATE or DELETE, and
+    /// `excluded` of an upsert, come before the SELECTs inside the
+    /// statement, as SQLite finds them after the FROM items of those
+    /// SELECTs.
     scopes: Vec<Vec<RenameFromItem>>,
     ctes: rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
 }
@@ -3779,18 +3779,16 @@ impl TriggerColumnRename<'_> {
     /// The qualifiers that the expressions of an UPDATE or DELETE of the
     /// table `tbl_name`, or of the DO UPDATE of an upsert into it, start
     /// with. A subquery in them can name a column of that table as an outer
-    /// column, so when it is the renamed table, such a reference takes the
-    /// new name.
+    /// column. Such a reference takes the new name when it is the renamed
+    /// table, and else keeps its name, also when the table of the trigger
+    /// has a column with that name.
     fn changed_table_qualifiers(&self, tbl_name: &str) -> TargetQualifiers {
-        if !self.names_renamed_table(self.database_id, tbl_name, None) {
-            return TargetQualifiers::default();
-        }
         let found = trigger_from_table(self.resolver, self.database_id, tbl_name, None);
         let table = RenameFromItem {
             qualifier: Some(self.normalize(tbl_name)),
             databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
             columns: found.map(|(_, columns)| self.normalized_names(&columns)),
-            renames_column: true,
+            renames_column: self.names_renamed_table(self.database_id, tbl_name, None),
             join_info: None,
         };
         TargetQualifiers {

@@ -1533,3 +1533,30 @@ test rename-column-stops-at-a-temp-view-defined-through-itself {
 expect error {
     view v is circularly defined
 }
+
+# A subquery in an UPDATE, a DELETE or a DO UPDATE of a trigger reads the
+# table of the statement as an outer FROM item, as in SQLite. A name of a
+# column of that table keeps its name, also when the table of the trigger has
+# a column with that name.
+test rename-column-keeps-subquery-references-to-the-table-of-a-trigger-statement {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a UNIQUE, c);
+    CREATE TABLE w(d);
+    INSERT INTO u VALUES (5, 0), (3, 0), (1, 0);
+    INSERT INTO w VALUES (4), (9);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        UPDATE u SET c = (SELECT max(d) FROM w WHERE d < a) WHERE a = 5;
+        DELETE FROM u WHERE c = (SELECT max(d) FROM w WHERE d < a);
+        INSERT INTO u(a, c) VALUES (new.a, 1) ON CONFLICT(a) DO UPDATE SET c = (SELECT min(d) FROM w WHERE d > a);
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name FROM pragma_table_info('t');
+    INSERT INTO t VALUES (1, 2);
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    q
+    b
+    1|4
+    3|0
+}
