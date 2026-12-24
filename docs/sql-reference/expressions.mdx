@@ -247,6 +247,8 @@ SELECT name FROM users
 WHERE id IN (SELECT user_id FROM orders WHERE total > 100);
 ```
 
+As in SQLite, an empty list makes the IN expression a constant: `x IN ()` is FALSE and `x NOT IN ()` is TRUE. So `ORDER BY x NOT IN ()` does not sort by the first column, as `ORDER BY 1` does. Unlike SQLite, the constant also replaces an `x` that calls a function. SQLite keeps such an `x`, because the call can be an aggregate. So `SELECT count(*) IN () FROM t` gives one row in SQLite, and a row for each row of `t` in Turso.
+
 A name after IN is a short form of `(SELECT * FROM name)`. The name can be a table, a view, a common table expression (CTE) or a table-valued function. The table must have one column.
 
 ```sql

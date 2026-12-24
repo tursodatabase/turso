@@ -2283,17 +2283,26 @@ impl<'a> Parser<'a> {
                     _ => {
                         let exprs = self.parse_expr_list()?;
                         eat_expect!(self, TK_RP);
-                        // Expressions in the form:
-                        // lhs IN ()
-                        // lhs NOT IN ()
-                        // can be simplified to constants 0 (false) and 1 (true), respectively.
+                        // As in SQLite's parser, `lhs IN ()` is FALSE and
+                        // `lhs NOT IN ()` is TRUE (sqlite3ExprIdToTrueFalse in
+                        // parse.y). They are not the numbers 0 and 1, so such
+                        // an ORDER BY or GROUP BY term is no column position.
                         //
-                        // todo: should check if lhs has a function. If so, this optimization cannot
-                        // be done.
+                        // FIXME: SQLite keeps an lhs that calls a function,
+                        // because the call can be an aggregate: `count(*) IN
+                        // ()` is `FALSE AND count(*)`, and the query gives one
+                        // row. This parser drops the lhs, as main did. A
+                        // database file from main can have a CHECK constraint
+                        // whose dropped lhs names no column, so the schema of
+                        // such a file must still load when this changes.
                         if exprs.is_empty() {
-                            let name = if not { "1" } else { "0" };
+                            let literal = Box::new(Expr::Literal(if not {
+                                Literal::True
+                            } else {
+                                Literal::False
+                            }));
                             // Simplified to a constant leaf.
-                            Ok((Box::new(Expr::Literal(Literal::Numeric(name.into()))), true))
+                            Ok((literal, true))
                         } else if exprs.len() == 1 && is_bare_subquery(&exprs[0]) {
                             // `x IN ((SELECT ...))` is subquery membership,
                             // the same as `x IN (SELECT ...)`: an empty
@@ -3417,7 +3426,7 @@ impl<'a> Parser<'a> {
         eat_assert!(self, TK_PRIMARY);
         eat_expect!(self, TK_KEY);
         eat_expect!(self, TK_LP);
-        let columns = self.parse_sort_list()?;
+        let columns = self.parse_key_columns()?;
         let auto_increment = self.parse_auto_increment()?;
         eat_expect!(self, TK_RP);
         let conflict_clause = self.parse_on_conflict()?;
@@ -3431,13 +3440,73 @@ impl<'a> Parser<'a> {
     fn parse_unique_table_constraint(&mut self) -> Result<TableConstraint> {
         eat_assert!(self, TK_UNIQUE);
         eat_expect!(self, TK_LP);
-        let columns = self.parse_sort_list()?;
+        let columns = self.parse_key_columns()?;
         eat_expect!(self, TK_RP);
         let conflict_clause = self.parse_on_conflict()?;
         Ok(TableConstraint::Unique {
             columns,
             conflict_clause,
         })
+    }
+
+    /// Parses the columns of a PRIMARY KEY or UNIQUE table constraint. SQLite
+    /// accepts only the names of columns there. The names `true` and `false`
+    /// become literals, which the schema reads as the names of columns. An
+    /// empty IN list, as in `a IN ()`, also becomes such a literal, but it is
+    /// an expression, which SQLite refuses here.
+    fn parse_key_columns(&mut self) -> Result<Vec<SortedColumn>> {
+        let mut columns = Vec::new();
+        loop {
+            let name_follower = self.true_or_false_name_follower()?;
+            let column = self.parse_sorted_column()?;
+            // A name with a collation is a COLLATE node. Without that node,
+            // the collation is part of the left side of an IN list.
+            let written_as_name = match name_follower {
+                Some(TK_COLLATE) => matches!(column.expr.as_ref(), Expr::Collate(..)),
+                Some(_) => true,
+                None => false,
+            };
+            let mut expr = column.expr.as_ref();
+            while let Expr::Collate(inner, _) = expr {
+                expr = inner.as_ref();
+            }
+            if !written_as_name && matches!(expr, Expr::Literal(Literal::True | Literal::False)) {
+                return Err(Error::Custom(
+                    "expressions prohibited in PRIMARY KEY and UNIQUE constraints".to_owned(),
+                ));
+            }
+            columns.push(column);
+            match self.peek()? {
+                Some(tok) if tok.token_type == TK_COMMA => {
+                    eat_assert!(self, TK_COMMA);
+                }
+                _ => return Ok(columns),
+            }
+        }
+    }
+
+    /// The token after the peeked token, when the peeked token is the name
+    /// `true` or `false` and the next token ends the name of a column of a
+    /// key: a comma, the closing parenthesis, a collation, an order, or
+    /// AUTOINCREMENT, which SQLite's grammar puts after the last column of a
+    /// PRIMARY KEY. None otherwise, as in `false IN ()`, which is an
+    /// expression.
+    fn true_or_false_name_follower(&mut self) -> Result<Option<TokenType>> {
+        let is_true_or_false = matches!(
+            self.peek()?,
+            Some(tok) if tok.token_type == TK_ID
+                && (tok.value.eq_ignore_ascii_case(b"true")
+                    || tok.value.eq_ignore_ascii_case(b"false"))
+        );
+        if !is_true_or_false {
+            return Ok(None);
+        }
+        for token_type in [TK_COMMA, TK_RP, TK_COLLATE, TK_ASC, TK_DESC, TK_AUTOINCR] {
+            if self.peeked_token_is_followed_by(&[token_type])? {
+                return Ok(Some(token_type));
+            }
+        }
+        Ok(None)
     }
 
     fn parse_check_table_constraint(&mut self) -> Result<TableConstraint> {
