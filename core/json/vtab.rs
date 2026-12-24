@@ -922,6 +922,17 @@ impl InPlaceJsonPath {
         // A key with no escape is its own name, so it needs no JSON text.
         if let Some(payload) = jsonb::plain_string_payload(key) {
             let name = jsonb::utf8_lossy(payload);
+            if name.as_bytes().contains(&0) {
+                // SQLite builds the path from a C string, so a NUL cuts the
+                // path component short. The key column still has the whole
+                // name.
+                self.last_name.clear();
+                self.last_name.push_str(&name);
+                self.last_element = LastElement::Name;
+                let prefix = name.split('\0').next().unwrap_or_default();
+                self.push_object_name_parts(&name, prefix);
+                return Ok(());
+            }
             // The key column reads the name from the path, so that the name
             // is copied once for each member.
             let name_in_path = self.push_object_name(&name);
@@ -932,31 +943,17 @@ impl InPlaceJsonPath {
             return Ok(());
         }
         let key = Jsonb::from_raw_data(key)?;
-        let key_text = key.to_string()?;
-        // Keys must be properly quoted strings
-        let inner = key_text
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .ok_or(crate::LimboError::MalformedJson)?;
-        if key.element_type()? != jsonb::ElementType::TEXT5 {
-            self.last_name = jsonb::unescape_string(inner);
-            self.last_element = LastElement::Name;
-            self.push_object_name(inner);
-            return Ok(());
-        }
-        // The JSON text rendering of a key with JSON5 escapes rewrites them (\v becomes \u0009),
-        // so read the key from its stored bytes, as the value column does. SQLite copies them.
+        // Copy the stored bytes into the path as they are, for every key
+        // type, as SQLite does. The JSON text rendering would rewrite them
+        // (a JSON5 `\v` becomes \u0009, a raw quote or control character
+        // becomes an escape). A constructed key holds its escapes in the
+        // payload already, so copying the stored bytes gives the same path
+        // either way.
         let stored = key.scalar_payload_text()?;
         self.last_name = jsonb::unescape_string(&stored);
         self.last_element = LastElement::Name;
-        // A raw control character (jsonb_object() stores one where SQLite stores an escape) or a
-        // raw quote keeps the rendering: SQLite's path for a raw quote cannot be read back.
-        let name = if Self::needs_json_text_rendering(&stored) {
-            inner
-        } else {
-            &stored
-        };
-        self.push_object_name(name);
+        let prefix = stored.split('\0').next().unwrap_or_default();
+        self.push_object_name_parts(&stored, prefix);
         Ok(())
     }
 
@@ -972,9 +969,17 @@ impl InPlaceJsonPath {
     /// Appends the element of the object member `name`, and returns the range
     /// of `name` in the path string.
     fn push_object_name(&mut self, name: &str) -> Range<usize> {
+        self.push_object_name_parts(name, name)
+    }
+
+    /// Appends the object member whose full name is `full_name` and whose path
+    /// bytes are `path_name`. The two differ only when `full_name` has a NUL:
+    /// the path stops before it, as SQLite's C string path does, while the
+    /// quoting choice still uses the whole name.
+    fn push_object_name_parts(&mut self, full_name: &str, path_name: &str) -> Range<usize> {
         // This follows SQLite's current quoting scheme, but it is not part of the stable API.
         // See https://sqlite.org/forum/forumpost?udc=1&name=be212a295ed8df4c
-        let mut chars = name.chars();
+        let mut chars = full_name.chars();
         let needs_quotes = match chars.next() {
             None => true,
             Some(first) => {
@@ -986,32 +991,13 @@ impl InPlaceJsonPath {
         self.string.push('.');
         if needs_quotes {
             self.string.push('"');
-            self.string.push_str(name);
+            self.string.push_str(path_name);
             self.string.push('"');
         } else {
-            self.string.push_str(name);
+            self.string.push_str(path_name);
         }
         self.element_lengths.push(self.string.len() - start);
-        name_start..name_start + name.len()
-    }
-
-    /// True when a stored name holds a control character or a double quote that is not part of
-    /// a backslash escape.
-    fn needs_json_text_rendering(name: &str) -> bool {
-        let mut bytes = name.bytes().peekable();
-        while let Some(byte) = bytes.next() {
-            match byte {
-                // The byte after a backslash belongs to the escape, even a line break.
-                b'\\' => {
-                    if bytes.next() == Some(b'\r') {
-                        bytes.next_if_eq(&b'\n');
-                    }
-                }
-                b'"' | 0..=0x1F => return true,
-                _ => {}
-            }
-        }
-        false
+        name_start..name_start + path_name.len()
     }
 
     fn cursor(&self) -> InPlaceJsonPathCursor {

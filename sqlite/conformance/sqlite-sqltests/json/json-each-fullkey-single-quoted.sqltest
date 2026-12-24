@@ -1,0 +1,106 @@
+@database :memory:
+
+# The fullkey of a single-quoted key copies the stored bytes as they are,
+# as SQLite does, a raw double quote or control character included. A key
+# built by jsonb_object() holds its escapes in the stored bytes already,
+# so its fullkey is the escaped form either way.
+test json_each_fullkey_single_quoted_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a"b'':1}');
+}
+expect {
+    242E2261226222
+}
+
+test json_tree_fullkey_single_quoted_raw_double_quote_nested {
+    SELECT hex(fullkey) FROM json_tree('{''a"'':{''b'':1}}');
+}
+expect {
+    24
+    242E22612222
+    242E226122222E62
+}
+
+test json_each_fullkey_single_quoted_escape_and_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a\n"b'':1}');
+}
+expect {
+    242E22615C6E226222
+}
+
+test json_each_fullkey_single_quoted_only_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a"'':1}');
+}
+expect {
+    242E22612222
+}
+
+test json_each_fullkey_jsonb_object_control_character {
+    SELECT hex(fullkey) FROM json_each(jsonb_object('a'||char(9)||'b',1));
+}
+expect {
+    242E22615C746222
+}
+
+test json_each_fullkey_single_quoted_raw_tab {
+    SELECT hex(fullkey) FROM json_each('{'||char(39)||'a'||char(9)||'b'||char(39)||':1}');
+}
+expect {
+    242E2261096222
+}
+
+test json_each_fullkey_single_quoted_raw_tab_and_double_quote {
+    SELECT hex(fullkey) FROM json_each('{'||char(39)||'a'||char(9)||'"b'||char(39)||':1}');
+}
+expect {
+    242E226109226222
+}
+
+# A key that jsonb_set adds from a quoted path label is stored as TEXTRAW,
+# and its fullkey copies those bytes too.
+test json_each_fullkey_set_key_raw_tab {
+    SELECT hex(fullkey) FROM json_each(jsonb_set('{}','$."a'||char(9)||'"',1));
+}
+expect {
+    242E22610922
+}
+
+test json_each_fullkey_set_key_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each(jsonb_set('{}','$.a"b',1));
+}
+expect {
+    242E2261226222
+}
+
+# An old blob with a raw quote in a TEXT key reads the same bytes as SQLite.
+test json_each_fullkey_legacy_text_raw_quote {
+    SELECT hex(fullkey), key, value FROM json_each(x'6C376122621331');
+}
+expect {
+    242E2261226222|a"b|1
+}
+
+# A NUL in a key cuts the path component short, as SQLite's C string path
+# does, while the key column keeps the whole name.
+test json_each_fullkey_key_with_nul {
+    SELECT hex(key), hex(fullkey), value FROM json_each(x'6C3A6100621331');
+}
+expect {
+    610062|242E226122|1
+}
+
+# A literal backslash in a TEXTRAW key stays literal in the key column and
+# fullkey. A TEXTJ escape keeps its backslash bytes in fullkey and the key
+# column decodes it.
+test json_each_fullkey_key_with_literal_backslash {
+    SELECT hex(key), hex(fullkey) FROM json_each(x'6C3A615C6E1331');
+}
+expect {
+    615C6E|242E22615C6E22
+}
+
+test json_each_fullkey_key_with_stored_escape {
+    SELECT hex(key), hex(fullkey) FROM json_each(x'6C38615C6E1331');
+}
+expect {
+    610A|242E22615C6E22
+}
