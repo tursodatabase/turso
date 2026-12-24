@@ -3256,11 +3256,27 @@ impl Pager {
                 // respected when computing usable space for first writes.
                 self.io_ctx.read().get_reserved_space_bytes()
             };
-            self.set_reserved_space(space);
-            space
+            self.set_reserved_space_if_not_set(space)
         });
 
         (page_size.get() as usize) - (reserved_space as usize)
+    }
+
+    /// Sets the reserved space to `space` if it is not set yet, and returns
+    /// the reserved space.
+    fn set_reserved_space_if_not_set(&self, space: u8) -> u8 {
+        // PRAGMA hexkey can set the reserved space of the cipher on another
+        // thread of the connection after this thread computed the plaintext
+        // value. Then the value of the cipher must stay.
+        match self.reserved_space.compare_exchange(
+            RESERVED_SPACE_NOT_SET,
+            space as u16,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => space,
+            Err(current) => current as u8,
+        }
     }
 
     pub(crate) fn db_initialized(&self) -> bool {
@@ -7124,6 +7140,41 @@ mod tests {
     fn unloaded_page_exposes_an_empty_data_slice() {
         let page = super::PageInner::unloaded(1);
         assert!(page.as_ptr().is_empty());
+    }
+
+    /// `usable_space` sets the reserved space lazily. On another thread of the
+    /// connection, `PRAGMA hexkey` can set the reserved space of the cipher
+    /// after `usable_space` computed the plaintext value and before it stores
+    /// the value. The test runs these steps in that order on one thread.
+    #[test]
+    fn lazy_reserved_space_keeps_the_space_of_the_cipher() {
+        use crate::storage::encryption::{CipherMode, EncryptionKey};
+        let db = crate::Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            crate::OpenOptions::new(Arc::new(
+                crate::dialect::cannot_parse::DialectThatCannotParse,
+            ))
+            .db_opts(crate::DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new(crate::SessionRole::Superuser))
+            .unwrap();
+        let pager = conn.get_pager();
+        assert_eq!(pager.get_reserved_space(), None);
+        let plaintext = pager.io_ctx.read().get_reserved_space_bytes();
+
+        pager
+            .encrypt_new_database(CipherMode::Aegis256, &EncryptionKey::new_256([1; 32]))
+            .unwrap();
+        let cipher = CipherMode::Aegis256.metadata_size() as u8;
+        assert_eq!(pager.set_reserved_space_if_not_set(plaintext), cipher);
+        assert_eq!(pager.get_reserved_space(), Some(cipher));
+        assert_eq!(
+            pager.usable_space(),
+            pager.get_page_size_unchecked().get() as usize - cipher as usize
+        );
     }
 
     fn pager_with_cache_capacity(cache_capacity: usize, database_pages: u32) -> Arc<Pager> {
