@@ -1428,3 +1428,68 @@ expect {
     7
     7
 }
+
+# As in SQLite, a CTE is in scope in its own SELECT, so the recursive
+# SELECT of a CTE with the name of the table reads the CTE, and its names
+# keep their names.
+test rename-column-keeps-views-with-a-recursive-cte-named-like-the-table {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH RECURSIVE t(a) AS (SELECT 1 UNION SELECT a+1 FROM t WHERE a<3) SELECT a FROM t;
+    CREATE TEMP VIEW tv AS WITH RECURSIVE t(a) AS (SELECT 1 UNION SELECT a+1 FROM t WHERE a<3) SELECT a FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name FROM pragma_table_info('t');
+    SELECT * FROM v;
+    SELECT * FROM tv;
+}
+expect {
+    q
+    b
+    1
+    2
+    3
+    1
+    2
+    3
+}
+
+# The recursive SELECT of a CTE reads the columns of the CTE. When the first
+# SELECT of the CTE reads the renamed column, the column of the CTE takes the
+# new name, and so do its names in the recursive SELECT.
+@skip-if sqlite "sqlite does not rewrite a view that reads the column through a CTE"
+test rename-column-renames-a-recursive-cte-that-reads-the-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT a+1 FROM r WHERE a<3) SELECT a FROM r;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+}
+expect {
+    1
+    2
+    3
+}
+
+# As a subquery in a FROM clause, the SELECT of a CTE reads the FROM items of
+# the SELECTs around the SELECT of its WITH clause. So `t.a` in such a CTE of
+# a view takes the new name with the table of the outer SELECT, and `a` that
+# names a column of the FROM items of the CTE keeps its name.
+@skip-if sqlite "sqlite does not rewrite a view whose CTE reads the column of an outer SELECT"
+test rename-column-renames-view-references-to-an-outer-select-in-a-cte {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (7);
+    CREATE VIEW v1 AS SELECT (WITH c(z) AS (SELECT t.a) SELECT z FROM c) FROM t;
+    CREATE VIEW v2 AS SELECT (WITH c(z) AS (SELECT a FROM u) SELECT z FROM c) FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v1', 'v2') ORDER BY name;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+}
+expect {
+    CREATE VIEW v1 AS SELECT (WITH c (z) AS (SELECT t.q) SELECT z FROM c) FROM t
+    CREATE VIEW v2 AS SELECT (WITH c (z) AS (SELECT a FROM u) SELECT z FROM c) FROM t
+    1
+    7
+}
