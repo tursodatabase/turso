@@ -1,4 +1,4 @@
-use crate::backends::{BackendError, QueryResult, SqlBackend};
+use crate::backends::{BackendError, QueryResult, SqlBackend, execute_test_sql};
 use crate::comparison::{ComparisonResult, compare};
 use crate::matrix_oracle::{OracleOutcome, run_oracle};
 use crate::parser::ast::{
@@ -654,11 +654,8 @@ async fn run_single<B: SqlBackend, R: Runnable>(
         let queries = test.queries_to_execute();
         let mut results = Vec::with_capacity(queries.len());
         for sql in queries {
-            let execution = if options.verify_materialized_views {
-                db.execute_with_materialized_view_verification(&sql).await
-            } else {
-                db.execute(&sql).await
-            };
+            let execution =
+                execute_test_sql(db.as_mut(), &sql, options.verify_materialized_views).await;
             match execution {
                 Ok(r) => results.push(r),
                 Err(e) => {

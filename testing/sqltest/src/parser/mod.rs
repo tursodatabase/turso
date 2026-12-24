@@ -871,6 +871,27 @@ impl Parser {
             });
         }
 
+        // Rule 3b: Connections of one test, and a reopened database, share a database file
+        let all_temp = file
+            .databases
+            .iter()
+            .all(|db| matches!(db.location, DatabaseLocation::TempFile));
+        if !all_temp
+            && let Some(test) = file
+                .tests
+                .iter()
+                .find(|t| crate::backends::needs_shared_file(&t.sql))
+        {
+            return Err(ParseError::ValidationError {
+                message: format!(
+                    "test '{}' uses @conn or @reopen, which need a database file",
+                    test.name
+                ),
+                span: None,
+                help: Some("Declare only `@database :temp:` in this file".to_string()),
+            });
+        }
+
         // Rule 4: All referenced setup names must exist (for tests and snapshots)
         for test in &file.tests {
             for setup_ref in &test.modifiers.setups {
@@ -1455,6 +1476,19 @@ expect {
             file.tests[0].expectations.for_backend(ast::Backend::Postgres),
             Expectation::Exact(rows) if rows == &vec!["1".to_string()]
         ));
+    }
+
+    #[test]
+    fn test_conn_needs_temp_database() {
+        let test = "test t {\n    SELECT 1;\n    @conn other\n    SELECT 2;\n}\nexpect {\n    1\n    2\n}\n";
+        let err = parse(&format!("@database :memory:\n\n{test}")).unwrap_err();
+        assert!(err.to_string().contains("@conn"), "{err}");
+        let reopen =
+            "test r {\n    SELECT 1;\n    @reopen\n    SELECT 2;\n}\nexpect {\n    1\n    2\n}\n";
+        assert!(parse(&format!("@database :memory:\n\n{reopen}")).is_err());
+        assert!(parse(&format!("@database :temp:\n\n{reopen}")).is_ok());
+        let file = parse(&format!("@database :temp:\n\n{test}")).unwrap();
+        assert_eq!(file.tests.len(), 1);
     }
 
     #[test]

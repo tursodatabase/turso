@@ -509,6 +509,78 @@ expect {
 }
 ```
 
+## Several Connections
+
+A line `@conn NAME` in a test block runs the following statements on the connection
+`NAME`. The runner opens that connection on the test's database when the test first names
+it. The setups and the statements before the first `@conn` line run on the connection
+`main`. Use `@conn main` to switch back to it.
+
+```sql
+@database :temp:
+
+setup t {
+    CREATE TABLE t(a INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES (1), (2);
+}
+
+@setup t
+test reader-keeps-its-snapshot {
+    BEGIN;
+    SELECT count(*) FROM t;
+    @conn writer
+    INSERT INTO t VALUES (3);
+    @conn main
+    SELECT count(*) FROM t;
+    COMMIT;
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+    2
+    3
+}
+```
+
+Rules:
+
+- A file with a `@conn` test declares only `@database :temp:`, because the connections
+  must share a database file.
+- The rows of all statements form one result, as in any test. The first error ends the
+  test; `expect error` matches it.
+- The `rust` backend supports `@conn`. On other backends a test with `@conn`
+  ends with an error.
+- `@verify-materialized-views` does not work with `@conn`.
+
+## Reopening the Database
+
+A line `@reopen` in a test block closes every connection and the database, then opens
+the same database file again, as a process does when it stops and starts. Statements
+after it run on new connections: uncommitted changes and TEMP tables are gone, and the
+database rereads what it stored. A connection name continues after `@reopen`.
+
+```sql
+@database :temp:
+
+test delete-after-restart {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1), (2), (3);
+    PRAGMA wal_checkpoint(truncate);
+    @reopen
+    DELETE FROM t WHERE x = 2;
+    SELECT x FROM t;
+}
+expect {
+    0|0|0
+    1
+    3
+}
+```
+
+`@reopen` has the same rules as `@conn`: the file declares only `@database :temp:`, and
+only the `rust` backend supports it. It is a clean close. It does not model
+a crash, which loses the writes that are not yet synced.
+
 ## Snapshot Cases
 
 Snapshot tests capture the `EXPLAIN QUERY PLAN` and `EXPLAIN` (bytecode) output of a SQL query. They are used to detect changes in query execution plans over time.
