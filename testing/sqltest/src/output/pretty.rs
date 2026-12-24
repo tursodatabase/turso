@@ -1,6 +1,6 @@
 use super::{OutputFormat, outcome_symbol};
 use crate::parser::ast::DatabaseConfig;
-use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
+use crate::runner::{FileResult, IssueEnds, RunSummary, TestOutcome, TestResult};
 use owo_colors::{OwoColorize, Style, Styled};
 use std::io::{self, Write};
 use std::path::Path;
@@ -48,7 +48,7 @@ impl OutputFormat for PrettyOutput {
         _file: &Path,
         _name: &str,
         _database: &DatabaseConfig,
-        _crash_issue: Option<u64>,
+        _issue_ends: Option<&IssueEnds>,
     ) {
     }
 

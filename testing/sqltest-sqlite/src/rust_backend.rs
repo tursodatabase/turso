@@ -405,14 +405,20 @@ impl RustDatabaseInstance {
 
 /// Test-only faults for the tests of `sqltest run --isolate`: when the
 /// `SQLTEST_DEBUG_FAULTS` environment variable is set, SQL that contains
-/// `'sqltest-debug-abort'` aborts the process, and SQL that contains
-/// `'sqltest-debug-hang'` blocks forever.
+/// `'sqltest-debug-abort'` aborts the process, SQL that contains
+/// `'sqltest-debug-abort-in-child'` aborts the child process of an isolated
+/// run, and SQL that contains `'sqltest-debug-hang'` blocks forever.
 #[cfg(debug_assertions)]
 fn inject_debug_fault(sql: &str) {
     if std::env::var_os("SQLTEST_DEBUG_FAULTS").is_none() {
         return;
     }
     if sql.contains("'sqltest-debug-abort'") {
+        std::process::abort();
+    }
+    if sql.contains("'sqltest-debug-abort-in-child'")
+        && std::env::args().any(|arg| arg == "--isolate-child")
+    {
         std::process::abort();
     }
     if sql.contains("'sqltest-debug-hang'") {

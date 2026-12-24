@@ -3,8 +3,8 @@ use crate::comparison::{ComparisonResult, compare};
 use crate::matrix_oracle::{OracleOutcome, run_oracle};
 use crate::output::OutputFormat;
 use crate::parser::ast::{
-    Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation, Requirement,
-    Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
+    AbnormalEnd, Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation,
+    Requirement, Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
 };
 use crate::snapshot::{SnapshotInfo, SnapshotManager, SnapshotResult, SnapshotUpdateMode};
 use async_trait::async_trait;
@@ -88,9 +88,21 @@ trait Runnable: Clone + Send + 'static {
     /// Get all SQL queries to execute.
     fn queries_to_execute(&self) -> Vec<String>;
 
-    /// The outcome of an item whose run ended abnormally: it panicked, or the
-    /// backend failed to execute its SQL. `message` tells what occurred.
-    fn abnormal_end_outcome(&self, message: &str, _options: &RunOptions) -> TestOutcome {
+    /// The issue that this item reproduces on the backend of `options`: the
+    /// issue of an `@issue` test on a backend that runs Turso.
+    fn issue(&self, _options: &RunOptions) -> Option<u64> {
+        None
+    }
+
+    /// The outcome of an item whose run ended abnormally: it panicked, the
+    /// backend failed to execute its SQL, or the backend timed out. `message`
+    /// tells what occurred.
+    fn abnormal_end_outcome(
+        &self,
+        _end: AbnormalEnd,
+        message: &str,
+        _options: &RunOptions,
+    ) -> TestOutcome {
         TestOutcome::Error {
             message: message.to_string(),
         }
@@ -181,9 +193,7 @@ impl Runnable for TestCase {
         if self.gap.is_some() && options.backend_type == Backend::Tursopg {
             return evaluate_gap_test(self, result);
         }
-        if let Some(issue) = self.issue
-            && !runs_reference_engine(options)
-        {
+        if let Some(issue) = self.issue(options) {
             return evaluate_issue_test(self, issue, result, options.backend_type);
         }
         // The overrides of an `@issue` test are Turso answers, also the one for
@@ -199,21 +209,39 @@ impl Runnable for TestCase {
         }
     }
 
-    /// On a Turso backend, a panic, a crash or a timeout is a wrong answer of
-    /// an `@issue` test.
-    fn abnormal_end_outcome(&self, message: &str, options: &RunOptions) -> TestOutcome {
-        let message = message.to_string();
-        match self.issue {
-            Some(issue) if !runs_reference_engine(options) => {
-                let result = QueryResult {
-                    rows: Vec::new(),
-                    error: Some(message),
-                    sqlstate: None,
-                };
-                evaluate_issue_test(self, issue, &result, options.backend_type)
-            }
-            _ => TestOutcome::Error { message },
+    fn issue(&self, options: &RunOptions) -> Option<u64> {
+        self.issue.filter(|_| !runs_reference_engine(options))
+    }
+
+    /// On a Turso backend, a panic, a crash or a timeout is the end that an
+    /// `expect @<backend> crash` or `hang` block records, or else a wrong
+    /// answer of an `@issue` test.
+    fn abnormal_end_outcome(
+        &self,
+        end: AbnormalEnd,
+        message: &str,
+        options: &RunOptions,
+    ) -> TestOutcome {
+        let Some(issue) = self.issue(options) else {
+            return TestOutcome::Error {
+                message: message.to_string(),
+            };
+        };
+        if let Some(Expectation::AbnormalEnd(expected)) =
+            self.expectations.overrides.get(&options.backend_type)
+        {
+            return if *expected == end {
+                TestOutcome::KnownIssue { issue }
+            } else {
+                abnormal_end_mismatch(issue, *expected, end, message)
+            };
         }
+        let result = QueryResult {
+            rows: Vec::new(),
+            error: Some(message.to_string()),
+            sqlstate: None,
+        };
+        evaluate_issue_test(self, issue, &result, options.backend_type)
     }
 }
 
@@ -253,6 +281,14 @@ fn evaluate_issue_test(
     let Some(recorded) = test.expectations.overrides.get(&backend) else {
         return TestOutcome::KnownIssue { issue };
     };
+    if let Expectation::AbnormalEnd(expected) = recorded {
+        return TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue}: expected {expected}, {backend} returns {}",
+                crate::gap::describe_result(result)
+            ),
+        };
+    }
     match compare(result, recorded) {
         ComparisonResult::Match => TestOutcome::KnownIssue { issue },
         ComparisonResult::Mismatch { reason } => TestOutcome::Failed {
@@ -265,6 +301,20 @@ fn evaluate_issue_test(
                 recorded = crate::gap::describe_expectation(recorded),
             ),
         },
+    }
+}
+
+/// The failure of an `@issue` test whose engine ends abnormally, but not in
+/// the `expected` way that its `expect @<backend> crash` or `hang` block
+/// records.
+fn abnormal_end_mismatch(
+    issue: u64,
+    expected: AbnormalEnd,
+    actual: AbnormalEnd,
+    message: &str,
+) -> TestOutcome {
+    TestOutcome::Failed {
+        reason: format!("issue #{issue}: expected {expected}, got {actual}: {message}"),
     }
 }
 
@@ -752,8 +802,11 @@ async fn run_single<B: SqlBackend, R: Runnable>(
                     let message = format!("execution failed: {e}");
                     // A crash or a timeout of the engine process.
                     let outcome = match e {
-                        BackendError::Execute(_) | BackendError::Timeout(_) => {
-                            test.abnormal_end_outcome(&message, &options)
+                        BackendError::Execute(_) => {
+                            test.abnormal_end_outcome(AbnormalEnd::Crash, &message, &options)
+                        }
+                        BackendError::Timeout(_) => {
+                            test.abnormal_end_outcome(AbnormalEnd::Hang, &message, &options)
                         }
                         _ => TestOutcome::Error { message },
                     };
@@ -841,8 +894,11 @@ async fn run_single<B: SqlBackend, R: Runnable>(
                 name: item_name,
                 file: file_path_for_panic,
                 database: db_config_for_panic,
-                outcome: test_for_panic
-                    .abnormal_end_outcome(&format!("panic: {panic_message}"), &options_for_panic),
+                outcome: test_for_panic.abnormal_end_outcome(
+                    AbnormalEnd::Crash,
+                    &format!("panic: {panic_message}"),
+                    &options_for_panic,
+                ),
                 duration: start.elapsed(),
             }
         }
@@ -1497,8 +1553,13 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         .iter()
                         .map(|(test, options)| planned_test(test, options)),
                 );
-            for (name, options, crash_issue) in planned {
-                output.write_planned(&options.file_path, name, &options.db_config, crash_issue);
+            for (name, options, issue_ends) in planned {
+                output.write_planned(
+                    &options.file_path,
+                    name,
+                    &options.db_config,
+                    issue_ends.as_ref(),
+                );
             }
         }
         output.flush();
@@ -1687,17 +1748,49 @@ pub fn summarize(start: Instant, results: &[FileResult]) -> RunSummary {
     summary
 }
 
-/// The name of a selected test and the issue that a crash or a timeout of
-/// the test reproduces, if any.
+/// The name of a selected test and how a crash or a timeout of the test
+/// counts, if it reproduces an issue.
 fn planned_test<'a, T: Runnable>(
     test: &'a T,
     options: &'a RunOptions,
-) -> (&'a str, &'a RunOptions, Option<u64>) {
-    let crash_issue = match test.abnormal_end_outcome("the process ended", options) {
-        TestOutcome::KnownIssue { issue } => Some(issue),
-        _ => None,
-    };
-    (test.name(), options, crash_issue)
+) -> (&'a str, &'a RunOptions, Option<IssueEnds>) {
+    let issue_ends = test.issue(options).map(|issue| IssueEnds {
+        issue,
+        reproduced_by: [AbnormalEnd::Crash, AbnormalEnd::Hang]
+            .into_iter()
+            .filter(|end| {
+                matches!(
+                    test.abnormal_end_outcome(*end, "the process ended", options),
+                    TestOutcome::KnownIssue { .. }
+                )
+            })
+            .collect(),
+    });
+    (test.name(), options, issue_ends)
+}
+
+/// How a crash or a timeout of the process that runs an `@issue` test counts,
+/// for the parent of an isolated run, which does not have the test.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IssueEnds {
+    issue: u64,
+    /// The ends that reproduce the issue. A test with an
+    /// `expect @<backend> crash` or `hang` block has only that end here.
+    reproduced_by: Vec<AbnormalEnd>,
+}
+
+impl IssueEnds {
+    /// The outcome of the test when the process ended with `end`. `reason`
+    /// tells what occurred.
+    pub(crate) fn outcome(&self, end: AbnormalEnd, reason: String) -> TestOutcome {
+        if self.reproduced_by.contains(&end) {
+            return TestOutcome::KnownIssue { issue: self.issue };
+        }
+        match self.reproduced_by.as_slice() {
+            [expected] => abnormal_end_mismatch(self.issue, *expected, end, &reason),
+            _ => TestOutcome::Failed { reason },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2457,16 +2550,18 @@ mod issue_tests {
     fn a_panic_reproduces_without_a_rust_block() {
         let options = options(Backend::Rust);
         assert!(matches!(
-            issue_test(false).abnormal_end_outcome("panic: boom", &options),
+            issue_test(false).abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
             TestOutcome::KnownIssue { issue: 42 }
         ));
         assert_failure(
-            issue_test(true).abnormal_end_outcome("panic: boom", &options),
+            issue_test(true).abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
             "rust returns error \"panic: boom\"",
         );
     }
 
-    struct CrashingBackend;
+    /// A backend whose engine process crashes, or times out when the field is
+    /// true.
+    struct CrashingBackend(bool);
 
     #[async_trait]
     impl SqlBackend for CrashingBackend {
@@ -2486,15 +2581,18 @@ mod issue_tests {
             &self,
             _config: &DatabaseConfig,
         ) -> Result<Box<dyn crate::backends::DatabaseInstance>, BackendError> {
-            Ok(Box::new(CrashingDatabase))
+            Ok(Box::new(CrashingDatabase(self.0)))
         }
     }
 
-    struct CrashingDatabase;
+    struct CrashingDatabase(bool);
 
     #[async_trait]
     impl crate::backends::DatabaseInstance for CrashingDatabase {
         async fn execute(&mut self, _sql: &str) -> Result<QueryResult, BackendError> {
+            if self.0 {
+                return Err(BackendError::Timeout(Duration::from_secs(1)));
+            }
             Err(BackendError::Execute(
                 "process crashed (signal: 6): boom".to_string(),
             ))
@@ -2509,8 +2607,13 @@ mod issue_tests {
 
     #[tokio::test]
     async fn a_crash_of_the_engine_process_reproduces_an_issue() {
-        let run =
-            |test: TestCase| run_single(Arc::new(CrashingBackend), test, options(Backend::Cli));
+        let run = |test: TestCase| {
+            run_single(
+                Arc::new(CrashingBackend(false)),
+                test,
+                options(Backend::Cli),
+            )
+        };
         assert!(matches!(
             run(issue_test(false)).await.outcome,
             TestOutcome::KnownIssue { issue: 42 }
@@ -2530,6 +2633,177 @@ mod issue_tests {
             run(normal).await.outcome,
             TestOutcome::Error { message } if message.starts_with("execution failed: ")
         ));
+    }
+
+    /// The issue test with an `expect @<backend> <end>` block instead of the
+    /// `expect @rust` block.
+    fn abnormal_end_test(backend: Backend, end: &str) -> TestCase {
+        let input = ISSUE_TEST.replace(
+            "expect @rust {\n    2\n}\n",
+            &format!("expect @{backend} {end}\n"),
+        );
+        crate::parser::parse(&input).unwrap().tests.remove(0)
+    }
+
+    #[test]
+    fn the_recorded_abnormal_end_reproduces() {
+        let options = options(Backend::Rust);
+        for (end, kind) in [("crash", AbnormalEnd::Crash), ("hang", AbnormalEnd::Hang)] {
+            assert!(matches!(
+                abnormal_end_test(Backend::Rust, end).abnormal_end_outcome(kind, "boom", &options),
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+    }
+
+    #[test]
+    fn the_other_abnormal_end_fails() {
+        let options = options(Backend::Rust);
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "crash").abnormal_end_outcome(
+                AbnormalEnd::Hang,
+                "execution failed: timeout after 1s",
+                &options,
+            ),
+            "issue #42: expected a crash, got a hang: execution failed: timeout after 1s",
+        );
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "hang").abnormal_end_outcome(
+                AbnormalEnd::Crash,
+                "panic: boom",
+                &options,
+            ),
+            "issue #42: expected a hang, got a crash: panic: boom",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_with_the_correct_answer_fails_as_fixed() {
+        for end in ["crash", "hang"] {
+            assert_failure(
+                abnormal_end_test(Backend::Rust, end)
+                    .evaluate_results(vec![rows("1")], &options(Backend::Rust))
+                    .await,
+                "issue #42 fixed: remove @issue and move the test to sqlite-sqltests/",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_with_a_wrong_answer_fails() {
+        let options = options(Backend::Rust);
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "crash")
+                .evaluate_results(vec![rows("3")], &options)
+                .await,
+            "issue #42: expected a crash, rust returns 3",
+        );
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "hang")
+                .evaluate_results(vec![error("no such table: t")], &options)
+                .await,
+            "issue #42: expected a hang, rust returns error \"no such table: t\"",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_of_another_backend_does_not_apply() {
+        let test = abnormal_end_test(Backend::Cli, "crash");
+        let options = options(Backend::Rust);
+        assert!(matches!(
+            test.evaluate_results(vec![rows("3")], &options).await,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert!(matches!(
+            test.abnormal_end_outcome(AbnormalEnd::Hang, "boom", &options),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_crash_or_timeout_of_the_engine_process_is_a_crash_or_hang() {
+        let run = |test: TestCase, backend: Arc<CrashingBackend>| {
+            run_single(backend, test, options(Backend::Cli))
+        };
+        let crash = || Arc::new(CrashingBackend(false));
+        let hang = || Arc::new(CrashingBackend(true));
+        for (end, backend) in [("crash", crash()), ("hang", hang())] {
+            assert!(matches!(
+                run(abnormal_end_test(Backend::Cli, end), backend)
+                    .await
+                    .outcome,
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+        assert_failure(
+            run(abnormal_end_test(Backend::Cli, "crash"), hang())
+                .await
+                .outcome,
+            "issue #42: expected a crash, got a hang: execution failed: timeout after",
+        );
+        assert_failure(
+            run(abnormal_end_test(Backend::Cli, "hang"), crash())
+                .await
+                .outcome,
+            "issue #42: expected a hang, got a crash: execution failed: failed to execute SQL: process crashed",
+        );
+    }
+
+    #[test]
+    fn planned_tests_carry_the_ends_that_reproduce_the_issue() {
+        let rust = options(Backend::Rust);
+        let reproduced_by =
+            |test: &TestCase| planned_test(test, &rust).2.map(|ends| ends.reproduced_by);
+        assert_eq!(
+            reproduced_by(&issue_test(false)),
+            Some(vec![AbnormalEnd::Crash, AbnormalEnd::Hang])
+        );
+        assert_eq!(reproduced_by(&issue_test(true)), Some(vec![]));
+        assert_eq!(
+            reproduced_by(&abnormal_end_test(Backend::Rust, "crash")),
+            Some(vec![AbnormalEnd::Crash])
+        );
+        assert_eq!(
+            reproduced_by(&abnormal_end_test(Backend::Rust, "hang")),
+            Some(vec![AbnormalEnd::Hang])
+        );
+        let mut normal = issue_test(false);
+        normal.issue = None;
+        assert_eq!(reproduced_by(&normal), None);
+        assert_eq!(
+            planned_test(
+                &abnormal_end_test(Backend::Rust, "crash"),
+                &options(Backend::Sqlite)
+            )
+            .2
+            .map(|ends| ends.issue),
+            None
+        );
+    }
+
+    #[test]
+    fn the_parent_judges_an_unfinished_test_by_the_end_of_the_process() {
+        let ends = |reproduced_by: Vec<AbnormalEnd>| IssueEnds {
+            issue: 42,
+            reproduced_by,
+        };
+        let reason = || "process killed by signal 6".to_string();
+        assert!(matches!(
+            ends(vec![AbnormalEnd::Crash]).outcome(AbnormalEnd::Crash, reason()),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert_failure(
+            ends(vec![AbnormalEnd::Hang]).outcome(AbnormalEnd::Crash, reason()),
+            "issue #42: expected a hang, got a crash: process killed by signal 6",
+        );
+        assert!(matches!(
+            ends(vec![AbnormalEnd::Crash, AbnormalEnd::Hang]).outcome(AbnormalEnd::Hang, reason()),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        match ends(vec![]).outcome(AbnormalEnd::Crash, reason()) {
+            TestOutcome::Failed { reason } => assert_eq!(reason, "process killed by signal 6"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2554,7 +2828,7 @@ mod issue_tests {
                 TestOutcome::Failed { .. }
             ));
             assert!(matches!(
-                test.abnormal_end_outcome("panic: boom", &options),
+                test.abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
                 TestOutcome::Error { .. }
             ));
         }

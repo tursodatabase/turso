@@ -375,6 +375,30 @@ pub enum Expectation {
         /// Regex that the error message must match
         pattern: Option<String>,
     },
+    /// The engine ends abnormally, from `expect @<backend> crash` or
+    /// `expect @<backend> hang`. Only an override of an `@issue` test for a
+    /// backend that runs Turso has it.
+    AbnormalEnd(AbnormalEnd),
+}
+
+/// How the run of a test ends when it ends abnormally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbnormalEnd {
+    /// A panic, a crash of a process that runs the engine, or another failure
+    /// to run the SQL
+    Crash,
+    /// A timeout
+    Hang,
+}
+
+impl Display for AbnormalEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AbnormalEnd::Crash => write!(f, "a crash"),
+            AbnormalEnd::Hang => write!(f, "a hang"),
+        }
+    }
 }
 
 impl Expectation {

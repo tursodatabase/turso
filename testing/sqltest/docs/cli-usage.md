@@ -51,7 +51,7 @@ sqltest run <PATHS>... [OPTIONS]
 | `--isolate` | | | Run each test file in its own process (see [Isolated runs](#isolated-runs)) |
 | `--jobs <N>` | `-j` | CPU count | Maximum concurrent test jobs. With `--isolate`, the maximum number of concurrent processes; each process runs one test at a time |
 | `--output <FORMAT>` | `-o` | `pretty` | Output format: `pretty` or `json` |
-| `--timeout <SECS>` | | `90` | Timeout in seconds: per query with the `cli`, `js`, `tursopg` and `postgres` backends, and per test file with `--isolate`. Without `--isolate`, the `rust` backend does not use it |
+| `--timeout <SECS>` | | `90` | Timeout in seconds: per query with the `cli`, `js`, `tursopg` and `postgres` backends, and per test file with `--isolate`. Without `--isolate`, the `rust` backend does not use it, except for a file with a crash or hang block, where the default is `30` (see [Isolated runs](#isolated-runs)) |
 | `--postgres-dsn <URL>` | | | With `--backend postgres`: the URL of the PostgreSQL server, for example `postgres://sqltest@127.0.0.1:5432/postgres` |
 
 #### Backends
@@ -84,6 +84,15 @@ issue instead (see Issue Tests in [dsl-spec.md](dsl-spec.md)). Each test of the
 file that did not start fails with `did not run: the process ended during test
 <name>: <cause>`. Each child makes the default databases and fixtures that its
 file needs.
+
+Without `--isolate`, a file that has an `expect @<backend> crash` or
+`expect @<backend> hang` block for the selected backend also runs in a child
+process (see Issue Tests in [dsl-spec.md](dsl-spec.md)). The other files run in
+the runner process. These children start after the other files complete. When
+the run has no `--timeout`, the runner kills such a child after 30 seconds.
+For these blocks, a timeout of the child is a hang. Each other abnormal stop of
+the child is a crash: a signal, an exit before the file is complete, or a
+panic.
 
 #### Examples
 

@@ -272,6 +272,8 @@ The `expect` block can have modifiers:
 | `error` | Expect an error (optional pattern match) |
 | `pattern` | Match output against regex pattern |
 | `unordered` | Compare as sets (order doesn't matter) |
+| `crash` | Expect Turso to crash (only in `expect @<backend>` of an issue test, see [Issue Tests](#issue-tests)) |
+| `hang` | Expect Turso to hang (only in `expect @<backend>` of an issue test, see [Issue Tests](#issue-tests)) |
 
 ### Expected SQLSTATE
 
@@ -412,8 +414,37 @@ On a backend that runs Turso (`rust`, `cli` with a tursodb binary, `js` and `tur
 | matches the `expect @<backend>` block | pass: the issue reproduces |
 | no `expect @<backend>` block, and any other output, an error, a panic, or a crash or a timeout of the engine process | pass: the issue reproduces |
 | has an `expect @<backend>` block and matches neither block | fail: the message names the output, the correct answer and the recorded answer |
+| has an `expect @<backend> crash` or `expect @<backend> hang` block, and the SQL runs to the end with output that is not the default block | fail: `issue #N: expected a crash, rust returns ...` |
+| has an `expect @<backend> crash` block, and Turso crashes | pass: the issue reproduces |
+| has an `expect @<backend> hang` block, and Turso hangs | pass: the issue reproduces |
+| has an `expect @<backend> crash` block and Turso hangs, or the opposite | fail: `issue #N: expected a crash, got a hang: ...` |
 
 With `--isolate`, a crash or a timeout of the child process while the test runs counts the same way (see Isolated runs in [cli-usage.md](cli-usage.md)).
+
+#### Crash and hang blocks
+
+When the issue is that Turso crashes or hangs, write `expect @<backend> crash` or `expect @<backend> hang`. The block has no output, and it can have no braces:
+
+```sql
+@issue 14000
+test crash-on-select {
+    SELECT 'sqltest-debug-abort';
+}
+expect {
+    sqltest-debug-abort
+}
+expect @rust crash
+```
+
+A crash is a panic, an abort, a process that a signal kills, a process that stops before the file is complete, or a crash of the engine process of the `cli` and `js` backends. A hang is a timeout only. A timeout is not a crash.
+
+A file that has a crash or hang block for the selected backend runs in its own child process, also without `--isolate`, so that the crash or the hang does not stop the run. The other files run in the runner process. When the run has no `--timeout`, the runner kills such a child after 30 seconds. A crash or a hang stops the child, so the tests that come after it in the same file fail with `did not run`. Put each crash or hang test in a file of its own.
+
+The parser rejects a crash or hang block:
+
+- in the default block (`expect crash`): the default block is the correct answer;
+- for a reference engine (`expect @sqlite crash`, `expect @postgres crash`);
+- in a test without `@issue`.
 
 The pretty output shows `issue #N reproduces` after a pass. In the JSON output the outcome is `known_issue`, not `passed`. The summary counts it as passed.
 

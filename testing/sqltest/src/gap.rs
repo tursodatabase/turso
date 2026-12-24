@@ -69,6 +69,7 @@ pub(crate) fn describe_expectation(expectation: &Expectation) -> String {
             Some(sqlstate) => format!("error {sqlstate}"),
             None => "an error".to_string(),
         },
+        Expectation::AbnormalEnd(end) => end.to_string(),
     };
     shorten(text)
 }
@@ -272,6 +273,9 @@ fn check_gap_test(
                 }
             }
             Expectation::Exact(_) | Expectation::Unordered(_) => {}
+            Expectation::AbnormalEnd(_) => {
+                unreachable!("the parser accepts crash and hang blocks only in @issue tests")
+            }
         }
     }
     if crate::comparison::may_match_same_output(postgres, tursopg) {

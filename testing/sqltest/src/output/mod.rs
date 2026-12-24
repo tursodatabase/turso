@@ -2,7 +2,7 @@ mod json;
 mod pretty;
 
 use crate::parser::ast::DatabaseConfig;
-use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
+use crate::runner::{FileResult, IssueEnds, RunSummary, TestOutcome, TestResult};
 use std::path::Path;
 
 /// Output format trait
@@ -13,7 +13,7 @@ pub trait OutputFormat {
         file: &Path,
         name: &str,
         database: &DatabaseConfig,
-        crash_issue: Option<u64>,
+        issue_ends: Option<&IssueEnds>,
     );
 
     /// Write results for a single test (for streaming output)

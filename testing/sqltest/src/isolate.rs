@@ -1,5 +1,7 @@
 //! `sqltest run --isolate`: each test file runs in a child process, so that a
-//! crash or a hang of one file does not stop the other files.
+//! crash or a hang of one file does not stop the other files. Without
+//! `--isolate`, only the files with an `expect @<backend> crash` or
+//! `expect @<backend> hang` block run this way.
 //!
 //! The child is the same binary with `--isolate-child` and `--jobs 1`. It
 //! writes one JSON line for each test that it selected before any test runs,
@@ -10,8 +12,9 @@
 
 use crate::backends::BackendError;
 use crate::output::OutputFormat;
+use crate::parser::ast::AbnormalEnd;
 use crate::parser::ast::{DatabaseConfig, DatabaseLocation};
-use crate::runner::{FileResult, LoadedTests, TestOutcome, TestResult};
+use crate::runner::{FileResult, IssueEnds, LoadedTests, TestOutcome, TestResult};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -33,9 +36,9 @@ pub(crate) enum ChildLine {
     Planned {
         name: String,
         database: DatabaseConfig,
-        /// The issue that a crash or a timeout of this test reproduces: the
-        /// test has `@issue` and no recorded wrong answer
-        crash_issue: Option<u64>,
+        /// How a crash or a timeout of this test counts, for an `@issue`
+        /// test on a backend that runs Turso
+        issue_ends: Option<IssueEnds>,
     },
     /// A test that starts now
     Started {
@@ -177,8 +180,8 @@ async fn run_child(exe: &Path, run: &IsolatedRun, path: &Path) -> Result<FileRes
             Ok(ChildLine::Planned {
                 name,
                 database,
-                crash_issue,
-            }) => planned.push((name, database, crash_issue)),
+                issue_ends,
+            }) => planned.push((name, database, issue_ends)),
             Ok(ChildLine::Started { name, database }) => started.push((name, database)),
             Ok(ChildLine::Result(result)) => results.push(result),
             Ok(ChildLine::Done) => done = true,
@@ -255,15 +258,18 @@ fn read_all(
 /// start fails and names the test that ran.
 fn unfinished_results(
     file: &Path,
-    missing: Vec<(String, DatabaseConfig, Option<u64>)>,
+    missing: Vec<(String, DatabaseConfig, Option<IssueEnds>)>,
     started: &[(String, DatabaseConfig)],
     end: &ChildEnd,
     stderr: &[u8],
     duration: Duration,
 ) -> Vec<TestResult> {
-    let cause = match end {
-        ChildEnd::Timeout(timeout) => format!("timeout after {}s", timeout.as_secs()),
-        ChildEnd::Exited(status) => describe_exit(status),
+    let (cause, abnormal_end) = match end {
+        ChildEnd::Timeout(timeout) => (
+            format!("timeout after {}s", timeout.as_secs()),
+            AbnormalEnd::Hang,
+        ),
+        ChildEnd::Exited(status) => (describe_exit(status), AbnormalEnd::Crash),
     };
     let stderr = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = stderr.lines().collect();
@@ -292,10 +298,10 @@ fn unfinished_results(
     missing
         .into_iter()
         .enumerate()
-        .map(|(index, (name, database, crash_issue))| {
+        .map(|(index, (name, database, issue_ends))| {
             let ran = running == Some(index);
-            let outcome = match crash_issue {
-                Some(issue) if ran => TestOutcome::KnownIssue { issue },
+            let outcome = match issue_ends {
+                Some(issue_ends) if ran => issue_ends.outcome(abnormal_end, reason.clone()),
                 _ if ran => TestOutcome::Failed {
                     reason: reason.clone(),
                 },

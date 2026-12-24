@@ -1,7 +1,7 @@
 use super::OutputFormat;
 use crate::isolate::{ChildLine, write_child_line};
 use crate::parser::ast::DatabaseConfig;
-use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
+use crate::runner::{FileResult, IssueEnds, RunSummary, TestOutcome, TestResult};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -63,7 +63,7 @@ impl OutputFormat for JsonOutput {
         _file: &Path,
         _name: &str,
         _database: &DatabaseConfig,
-        _crash_issue: Option<u64>,
+        _issue_ends: Option<&IssueEnds>,
     ) {
     }
 
@@ -153,12 +153,12 @@ impl OutputFormat for JsonLinesOutput {
         _file: &Path,
         name: &str,
         database: &DatabaseConfig,
-        crash_issue: Option<u64>,
+        issue_ends: Option<&IssueEnds>,
     ) {
         write_child_line(&ChildLine::Planned {
             name: name.to_string(),
             database: database.clone(),
-            crash_issue,
+            issue_ends: issue_ends.cloned(),
         });
     }
 

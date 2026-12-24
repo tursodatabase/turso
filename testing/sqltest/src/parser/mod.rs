@@ -559,6 +559,9 @@ impl Parser {
                         };
 
                     let expectation = self.parse_expectation(sqlstate)?;
+                    if let Expectation::AbnormalEnd(end) = expectation {
+                        self.check_abnormal_end_block(end, backend_qualifier, issue)?;
+                    }
 
                     if let Some(b) = backend_qualifier {
                         if overrides.contains_key(&b) {
@@ -719,11 +722,62 @@ impl Parser {
                 let rows = content.split('\n').map(|s| s.trim().to_string()).collect();
                 Ok(Expectation::Exact(rows))
             }
+            Some(Token::Identifier(word)) if word == "crash" || word == "hang" => {
+                let end = if word == "crash" {
+                    ast::AbnormalEnd::Crash
+                } else {
+                    ast::AbnormalEnd::Hang
+                };
+                let word = word.clone();
+                self.advance();
+                if matches!(self.peek(), Some(Token::BlockContent(_)))
+                    && !self.expect_block_content()?.trim().is_empty()
+                {
+                    return Err(self.error(format!(
+                        "an `expect {word}` block must be empty: it records no output"
+                    )));
+                }
+                Ok(Expectation::AbnormalEnd(end))
+            }
             Some(token) => {
                 Err(self.error(format!("expected expect modifier or block, got {token}")))
             }
             None => Err(self.error("expected expect block, got EOF".to_string())),
         }
+    }
+
+    /// Rejects an `expect crash` or `expect hang` block where it has no
+    /// meaning. Such a block records how Turso ends today, so only an override
+    /// of an `@issue` test for a backend that runs Turso can have it.
+    fn check_abnormal_end_block(
+        &self,
+        end: ast::AbnormalEnd,
+        backend: Option<ast::Backend>,
+        issue: Option<u64>,
+    ) -> Result<(), ParseError> {
+        let word = match end {
+            ast::AbnormalEnd::Crash => "crash",
+            ast::AbnormalEnd::Hang => "hang",
+        };
+        let Some(backend) = backend else {
+            return Err(self.error(format!(
+                "`expect {word}` needs a backend, for example `expect @rust {word}`: the default \
+                 block of an @issue test is the correct answer"
+            )));
+        };
+        if matches!(backend, ast::Backend::Sqlite | ast::Backend::Postgres) {
+            return Err(self.error(format!(
+                "`expect @{backend} {word}` is not valid: the {backend} backend runs a reference \
+                 engine, and a {word} block records how Turso ends"
+            )));
+        }
+        if issue.is_none() {
+            return Err(self.error(format!(
+                "`expect @{backend} {word}` needs @issue: only an issue test records that Turso \
+                 crashes or hangs"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_skip_condition(&mut self) -> Result<ast::SkipCondition, ParseError> {
@@ -2595,5 +2649,95 @@ snapshot trigger-plan {
             format!("{err}").contains("only valid before a test"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn crash_and_hang_blocks_parse_in_issue_tests() {
+        let cases = [
+            (
+                "expect @rust crash\n",
+                Backend::Rust,
+                ast::AbnormalEnd::Crash,
+            ),
+            (
+                "expect @cli hang {}\n",
+                Backend::Cli,
+                ast::AbnormalEnd::Hang,
+            ),
+            (
+                "expect @js crash {\n}\n",
+                Backend::Js,
+                ast::AbnormalEnd::Crash,
+            ),
+            (
+                "expect @tursopg hang\n# comment\n",
+                Backend::Tursopg,
+                ast::AbnormalEnd::Hang,
+            ),
+        ];
+        for (block, backend, end) in cases {
+            let input = format!(
+                "@database :memory:\n\n@issue 1\ntest t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n{block}"
+            );
+            let file = parse(&input).unwrap_or_else(|err| panic!("{block}: {err}"));
+            assert_eq!(
+                file.tests[0].expectations.overrides.get(&backend),
+                Some(&Expectation::AbnormalEnd(end)),
+                "{block}"
+            );
+        }
+        let input = "@database :memory:\n\n@issue 1\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust crash\n\ntest u {\n    SELECT 2;\n}\nexpect {\n    2\n}\n";
+        let file = parse(input).unwrap();
+        assert_eq!(file.tests.len(), 2);
+        assert_eq!(file.tests[1].issue, None);
+    }
+
+    #[test]
+    fn crash_and_hang_blocks_are_rejected_outside_turso_overrides_of_issue_tests() {
+        let cases = [
+            (
+                "@issue 1\n",
+                "expect crash\n",
+                "`expect crash` needs a backend",
+            ),
+            (
+                "@issue 1\n",
+                "expect hang {}\n",
+                "`expect hang` needs a backend",
+            ),
+            (
+                "",
+                "expect @rust crash\n",
+                "`expect @rust crash` needs @issue",
+            ),
+            ("", "expect @cli hang\n", "`expect @cli hang` needs @issue"),
+            (
+                "@issue 1\n",
+                "expect @sqlite crash\n",
+                "the sqlite backend runs a reference engine",
+            ),
+            (
+                "@issue 1\n",
+                "expect @postgres hang\n",
+                "the postgres backend runs a reference engine",
+            ),
+            (
+                "@issue 1\n",
+                "expect @rust crash {\n    boom\n}\n",
+                "an `expect crash` block must be empty",
+            ),
+            (
+                "@issue 1\n",
+                "@sqlstate 42P01\nexpect @rust crash\n",
+                "@sqlstate",
+            ),
+        ];
+        for (decorators, block, expected) in cases {
+            let input = format!(
+                "@database :memory:\n\n{decorators}test t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n{block}"
+            );
+            let err = parse(&input).expect_err(&format!("{decorators}{block} must not parse"));
+            assert!(format!("{err}").contains(expected), "{block}: {err}");
+        }
     }
 }
