@@ -1176,3 +1176,45 @@ test rename-column-changes-temp-trigger-of-the-table-that-reads-the-column-throu
 expect {
     1
 }
+
+# In a TEMP trigger too, `main.t.a` names the table of main, also inside a
+# subquery that reads the TEMP table `t`.
+test rename-column-renames-temp-trigger-reference-with-the-database-of-the-outer-table {
+    CREATE TABLE t(a);
+    CREATE TEMP TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    INSERT INTO main.t VALUES (1);
+    INSERT INTO temp.t VALUES (2);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.u BEGIN
+        INSERT INTO log SELECT (SELECT main.t.a FROM temp.t) FROM main.t;
+    END;
+    ALTER TABLE main.t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+}
+
+# A table-valued function has the columns of its table, so `value` names
+# the column of json_each in the subquery, in a view and in a trigger.
+test rename-column-keeps-references-to-a-column-of-a-table-valued-function {
+    CREATE TABLE j(value);
+    CREATE TABLE log(x);
+    INSERT INTO j VALUES (1);
+    CREATE VIEW v AS SELECT (SELECT value FROM json_each('[5]')) AS x FROM j;
+    CREATE TRIGGER tr AFTER INSERT ON j BEGIN
+        INSERT INTO log SELECT (SELECT value FROM json_each('[6]')) FROM j;
+    END;
+    ALTER TABLE j RENAME COLUMN value TO q;
+    INSERT INTO j VALUES (2);
+    SELECT * FROM v;
+    SELECT * FROM log;
+}
+expect {
+    5
+    5
+    6
+    6
+}

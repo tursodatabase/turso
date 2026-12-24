@@ -22,8 +22,9 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
-        rewrite_view_sql_for_column_rename,
+        find_from_item, item_qualifier, rename_identifiers, rewrite_check_expr_table_refs,
+        rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename, FoundFromItem,
+        RenameFromItem,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -3441,17 +3442,12 @@ impl<'a> ColumnRenameMode<'a> {
 
 #[derive(Clone, Default)]
 struct TargetQualifiers {
-    names: Vec<String>,
-    unqualified_column_is_from_other_table: bool,
-    /// Whether a FROM item in scope has a column of the old name that takes
-    /// the new name: the renamed table, or a view, subquery or CTE that reads
-    /// its column.
-    renamed_column_in_scope: bool,
-    /// The names of the FROM items in scope that have a column of the old
-    /// name, in this SELECT and in the SELECTs around it, normalized. As in
-    /// SQLite, such a name hides the table of the trigger and the table of an
-    /// UPDATE or DELETE: with `FROM u AS t`, `t.a` names a column of `u`.
-    item_names: Vec<String>,
+    /// The FROM items in scope: those of each SELECT around the expressions,
+    /// the outer SELECT first. The table of an UPDATE or DELETE of the
+    /// renamed table, and `excluded` of an upsert into it, come before the
+    /// SELECTs inside the statement, as SQLite finds them after the FROM
+    /// items of those SELECTs.
+    scopes: Vec<Vec<RenameFromItem>>,
     ctes: rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
 }
 
@@ -3464,128 +3460,67 @@ impl TargetQualifiers {
         rename: &TriggerColumnRename,
     ) -> Result<Self> {
         let items = rename.items_in_scope(from_tables, &self.ctes)?;
-        Ok(self.with_from_items(&items, rename))
+        Ok(self.with_from_items(&items))
     }
 
     /// The qualifiers of a SELECT with the FROM items `items`, inside the
     /// SELECTs that these qualifiers are of.
-    fn with_from_items(&self, items: &[TriggerFromItem], rename: &TriggerColumnRename) -> Self {
-        let rules = rename.resolver.schema().ident_rules();
-        let mut names = self.names.clone();
-        let mut item_names = self.item_names.clone();
-        let mut from_has_target_table = false;
-        let mut other_table_has_column = false;
-        for item in items {
-            let has_column = item.renames_column
-                || item
-                    .columns
-                    .iter()
-                    .any(|column| crate::schema::ident::same(rules, column, rename.old_col_norm));
-            // As SQLite's lookupName finds a name, the name of the item hides
-            // the same name of an outer SELECT only for the columns that the
-            // item has. So with `FROM w AS x`, where w has no column of the
-            // old name, `x.a` names the column of an outer item `x`.
-            if let (true, Some(qualifier)) = (has_column, &item.qualifier) {
-                names.retain(|name| name != qualifier);
-                item_names.push(qualifier.clone());
-            }
-            if item.renames_column {
-                from_has_target_table = true;
-                names.extend(item.qualifier.clone());
-            } else {
-                other_table_has_column |= has_column;
-            }
-        }
+    fn with_from_items(&self, items: &[RenameFromItem]) -> Self {
+        let mut scopes = self.scopes.clone();
+        scopes.push(items.to_vec());
         Self {
-            names,
-            unqualified_column_is_from_other_table: !from_has_target_table
-                && (other_table_has_column || self.unqualified_column_is_from_other_table),
-            renamed_column_in_scope: from_has_target_table || self.renamed_column_in_scope,
-            item_names,
+            scopes,
             ctes: self.ctes.clone(),
         }
     }
+
+    /// What a name of the column `column`, with the table qualifier
+    /// `qualifier` and the database qualifier `database`, names among the
+    /// FROM items in scope, see [find_from_item].
+    fn find(
+        &self,
+        database: Option<&str>,
+        qualifier: Option<&str>,
+        column: &str,
+    ) -> FoundFromItem<'_> {
+        find_from_item(
+            self.scopes.iter().rev().map(Vec::as_slice),
+            database,
+            qualifier,
+            column,
+        )
+    }
 }
 
-/// The names of the columns of the table or view `table_name` that a FROM
-/// clause of a trigger of the database `trigger_database_id` reads. Empty
-/// when there is no such table or view.
-fn trigger_from_table_column_names(
+/// The table or view `table_name`, with the database qualifier
+/// `written_db`, that a statement of a trigger of the database
+/// `trigger_database_id` reads: its namespace and the names of its columns.
+/// None when there is no such table or view.
+fn trigger_from_table(
     resolver: &Resolver,
     trigger_database_id: usize,
-    table_name: &ast::QualifiedName,
-) -> Vec<String> {
-    let Some(namespace) = trigger_table_namespace(
-        resolver,
-        trigger_database_id,
-        table_name.name.as_str(),
-        table_name.namespace.as_ref().map(|db| db.as_str()),
-    ) else {
-        return Vec::new();
-    };
-    resolver.with_schema(namespace.database_id, |schema| {
-        if let Some(table) = schema.get_table(namespace.id, table_name.name.as_str()) {
-            return table
-                .columns()
-                .iter()
-                .map(|column| column.name.clone())
-                .collect();
-        }
-        schema
-            .get_view(namespace.id, table_name.name.as_str())
-            .map(|view| {
-                view.columns
+    table_name: &str,
+    written_db: Option<&str>,
+) -> Option<(NamespaceRef, Vec<String>)> {
+    let namespace = trigger_table_namespace(resolver, trigger_database_id, table_name, written_db)?;
+    let columns = resolver.with_schema(namespace.database_id, |schema| {
+        if let Some(table) = schema.get_table(namespace.id, table_name) {
+            return Some(
+                table
+                    .columns()
                     .iter()
                     .map(|column| column.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
-
-/// A FROM item of a SELECT of a trigger, as the rename sees it. Names are
-/// normalized.
-struct TriggerFromItem {
-    /// The alias of the item, else its name. None for a subquery without an
-    /// alias.
-    qualifier: Option<String>,
-    /// The database qualifier written before the name of the item, if any.
-    database: Option<String>,
-    columns: Vec<String>,
-    /// Whether the column of the item that has the name of the renamed
-    /// column takes the new name: the renamed column itself, or a column of
-    /// a view, subquery or CTE that reads it. A reference to that column
-    /// then takes the new name too.
-    renames_column: bool,
-}
-
-/// The FROM items of one SELECT of a trigger, for
-/// [crate::schema::alter_table::resolve_order_by_term].
-struct TriggerOrderByScope<'a>(&'a [TriggerFromItem]);
-
-impl crate::schema::alter_table::OrderByScope for TriggerOrderByScope<'_> {
-    fn source_count(&self) -> usize {
-        self.0.len()
-    }
-
-    fn has_column(&self, source: usize, column: &str) -> bool {
-        self.0[source].columns.iter().any(|name| name == column)
-    }
-
-    fn is_named(&self, source: usize, database: Option<&str>, qualifier: &str) -> bool {
-        let source = &self.0[source];
-        source.qualifier.as_deref() == Some(qualifier)
-            && database.is_none_or(|database| {
-                source
-                    .database
-                    .as_deref()
-                    .is_none_or(|written| written == database)
-            })
-    }
-
-    fn renames_column(&self, source: usize) -> bool {
-        self.0[source].renames_column
-    }
+                    .collect(),
+            );
+        }
+        schema.get_view(namespace.id, table_name).map(|view| {
+            view.columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect()
+        })
+    })?;
+    Some((namespace, columns))
 }
 
 #[derive(Clone, Copy)]
@@ -3778,8 +3713,19 @@ impl TriggerColumnRename<'_> {
         // subquery in it can name a column of that table as an outer column,
         // and `excluded` names a row of that table too.
         let mut update_qualifiers = self.changed_table_qualifiers(insert_table_name);
-        if insert_targets_renamed_table {
-            update_qualifiers.names.push("excluded".to_string());
+        // SQLite finds `excluded` only by its name and after the table, so it
+        // is a FROM item around the table.
+        if let Some(table) = update_qualifiers
+            .scopes
+            .first()
+            .map(|scope| scope[0].clone())
+        {
+            let excluded = RenameFromItem {
+                qualifier: Some("excluded".to_string()),
+                databases: Vec::new(),
+                ..table
+            };
+            update_qualifiers.scopes.insert(0, vec![excluded]);
         }
 
         if let Some(index) = &mut upsert.index {
@@ -3871,12 +3817,15 @@ impl TriggerColumnRename<'_> {
         if !self.names_renamed_table(self.database_id, tbl_name, None) {
             return TargetQualifiers::default();
         }
+        let found = trigger_from_table(self.resolver, self.database_id, tbl_name, None);
+        let table = RenameFromItem {
+            qualifier: Some(self.normalize(tbl_name)),
+            databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
+            columns: found.map(|(_, columns)| self.normalized_names(&columns)),
+            renames_column: true,
+        };
         TargetQualifiers {
-            names: vec![normalize_ident(
-                self.resolver.schema().ident_rules(),
-                tbl_name,
-            )],
-            renamed_column_in_scope: true,
+            scopes: vec![vec![table]],
             ..TargetQualifiers::default()
         }
     }
@@ -3887,7 +3836,7 @@ impl TriggerColumnRename<'_> {
         outer_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         let outer_target_qualifiers = &TargetQualifiers {
-            ctes: self.with_source_schemas(self.database_id, |schemas| {
+            ctes: with_source_schemas(self.resolver, self.database_id, |schemas| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
                     &select.with,
@@ -3913,10 +3862,6 @@ impl TriggerColumnRename<'_> {
             if select.order_by.iter().any(|sorted_col| {
                 crate::util::check_expr_references_column(&sorted_col.expr, self.old_col_norm)
             }) {
-                let scopes: Vec<Option<TriggerOrderByScope>> = select_items
-                    .iter()
-                    .map(|items| items.as_deref().map(TriggerOrderByScope))
-                    .collect();
                 select
                     .order_by
                     .iter()
@@ -3924,7 +3869,7 @@ impl TriggerColumnRename<'_> {
                         crate::schema::alter_table::resolve_order_by_term(
                             self.trigger_table.name.rules(),
                             &select.body,
-                            &scopes,
+                            &select_items,
                             &sorted_col.expr,
                             self.old_col_norm,
                         )
@@ -3938,7 +3883,7 @@ impl TriggerColumnRename<'_> {
         let select_target_qualifiers: Vec<TargetQualifiers> = select_items
             .iter()
             .map(|items| match items {
-                Some(items) => outer_target_qualifiers.with_from_items(items, self),
+                Some(items) => outer_target_qualifiers.with_from_items(items),
                 None => outer_target_qualifiers.clone(),
             })
             .collect();
@@ -4021,42 +3966,101 @@ impl TriggerColumnRename<'_> {
         &self,
         from_tables: impl IntoIterator<Item = &'a ast::SelectTable>,
         ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
-    ) -> Result<Vec<TriggerFromItem>> {
+    ) -> Result<Vec<RenameFromItem>> {
         let rules = self.resolver.schema().ident_rules();
-        let normalize = |name: &ast::Name| normalize_ident(rules, name.as_str());
         super::expand::from_scope_items(from_tables)
             .iter()
             .map(|select_table| {
                 let select_table: &ast::SelectTable = select_table;
-                let name = match select_table {
-                    ast::SelectTable::Table(name, _, _)
-                    | ast::SelectTable::TableCall(name, _, _, _) => Some(name),
-                    ast::SelectTable::Select { .. } | ast::SelectTable::Sub(..) => None,
-                };
-                let columns = match (select_table, schema_table_of(select_table, ctes, rules)) {
-                    (_, Some(name)) | (ast::SelectTable::TableCall(name, _, _, _), None) => {
-                        trigger_from_table_column_names(self.resolver, self.database_id, name)
+                let (databases, columns) =
+                    match (select_table, schema_table_of(select_table, ctes, rules)) {
+                        (_, Some(name)) => {
+                            let written_db = name.namespace.as_ref().map(|db| db.as_str());
+                            match trigger_from_table(
+                                self.resolver,
+                                self.database_id,
+                                name.name.as_str(),
+                                written_db,
+                            ) {
+                                Some((namespace, columns)) => {
+                                    (self.database_names(Some(namespace)), Some(columns))
+                                }
+                                None => (
+                                    written_db
+                                        .map(|db| self.normalize(db))
+                                        .into_iter()
+                                        .collect(),
+                                    None,
+                                ),
+                            }
+                        }
+                        // A table-valued function has the columns of its table
+                        // in the schema, as `value` of json_each.
+                        (ast::SelectTable::TableCall(name, _, _, _), None) => (
+                            Vec::new(),
+                            trigger_from_table(
+                                self.resolver,
+                                self.database_id,
+                                name.name.as_str(),
+                                name.namespace.as_ref().map(|db| db.as_str()),
+                            )
+                            .map(|(_, columns)| columns),
+                        ),
+                        _ => (
+                            Vec::new(),
+                            Some(with_source_schemas(
+                                self.resolver,
+                                self.database_id,
+                                |schemas| {
+                                    crate::schema::view::select_table_column_names(
+                                        NamespaceId::ROOT,
+                                        select_table,
+                                        schemas,
+                                        ctes,
+                                    )
+                                },
+                            )?),
+                        ),
+                    };
+                let (name, alias) = match select_table {
+                    ast::SelectTable::Table(name, alias, _)
+                    | ast::SelectTable::TableCall(name, _, alias, _) => (Some(name), alias),
+                    ast::SelectTable::Select { alias, .. } | ast::SelectTable::Sub(_, alias) => {
+                        (None, alias)
                     }
-                    _ => self.with_source_schemas(self.database_id, |schemas| {
-                        crate::schema::view::select_table_column_names(
-                            NamespaceId::ROOT,
-                            select_table,
-                            schemas,
-                            ctes,
-                        )
-                    })?,
                 };
-                Ok(TriggerFromItem {
-                    qualifier: from_item_qualifier(select_table, rules),
-                    database: name.and_then(|name| name.namespace.as_ref()).map(normalize),
-                    columns: columns
-                        .iter()
-                        .map(|column| normalize_ident(rules, column))
-                        .collect(),
+                Ok(RenameFromItem {
+                    qualifier: item_qualifier(
+                        rules,
+                        alias,
+                        name.map(|name| self.normalize(name.name.as_str()))
+                            .as_deref(),
+                    ),
+                    databases,
+                    columns: columns.map(|columns| self.normalized_names(&columns)),
                     renames_column: self.renames_column_of(select_table, ctes)?,
                 })
             })
             .collect()
+    }
+
+    /// The names that a database qualifier gives to the database of
+    /// `namespace`, as [RenameFromItem::databases] has them. None has no
+    /// name.
+    fn database_names(&self, namespace: Option<NamespaceRef>) -> Vec<String> {
+        namespace
+            .and_then(|namespace| self.resolver.name_of_namespace(namespace))
+            .map(|name| self.normalize(&name))
+            .into_iter()
+            .collect()
+    }
+
+    fn normalized_names(&self, names: &[String]) -> rustc_hash::FxHashSet<String> {
+        names.iter().map(|name| self.normalize(name)).collect()
+    }
+
+    fn normalize(&self, name: &str) -> String {
+        normalize_ident(self.resolver.schema().ident_rules(), name)
     }
 
     /// Whether the column of `select_table`, a FROM item of a SELECT where
@@ -4087,7 +4091,7 @@ impl TriggerColumnRename<'_> {
         let Some(namespace) = namespace else {
             return Ok(false);
         };
-        self.with_source_schemas(namespace.database_id, |schemas| {
+        with_source_schemas(self.resolver, namespace.database_id, |schemas| {
             crate::schema::view::select_table_takes_renamed_column(
                 namespace.id,
                 select_table,
@@ -4102,27 +4106,6 @@ impl TriggerColumnRename<'_> {
                     )
                 },
             )
-        })
-    }
-
-    /// Calls `f` with the schemas where a SELECT of a trigger of the
-    /// database `database_id` finds the tables and views that it reads. As
-    /// in SQLite, a TEMP trigger finds them in temp, then in main.
-    fn with_source_schemas<T>(
-        &self,
-        database_id: usize,
-        f: impl FnOnce(crate::schema::view::SourceSchemas) -> T,
-    ) -> T {
-        self.resolver.with_schema(database_id, |schema| {
-            if database_id == crate::TEMP_DB_ID {
-                self.resolver.with_schema(crate::MAIN_DB_ID, |main| {
-                    f(crate::schema::view::SourceSchemas::temp_then_main(
-                        schema, main,
-                    ))
-                })
-            } else {
-                f(crate::schema::view::SourceSchemas::of(schema))
-            }
         })
     }
 
@@ -4444,6 +4427,7 @@ impl TriggerColumnRename<'_> {
             old_col_norm,
             ..
         } = *self;
+        let rules = self.resolver.schema().ident_rules();
         match e {
             ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
                 let (db, ns, col) = match e {
@@ -4451,7 +4435,6 @@ impl TriggerColumnRename<'_> {
                     ast::Expr::DoublyQualified(db, ns, col) => (Some(&*db), &*ns, col),
                     _ => unreachable!("outer match arm only admits (Doubly)Qualified"),
                 };
-                let rules = self.resolver.schema().ident_rules();
                 let ns_norm = normalize_ident(rules, ns.as_str());
 
                 if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
@@ -4466,15 +4449,6 @@ impl TriggerColumnRename<'_> {
                     None => format!("{}.{}", ns.as_str(), col.as_str()),
                 };
 
-                // These branches are mutually exclusive — a qualifier can
-                // match at most one of: NEW/OLD (the trigger table), the
-                // rewrite context table, the bare trigger table name, or
-                // a target qualifier from the FROM clause. Using an
-                // `else if` chain makes the mutual exclusion explicit;
-                // the previous sequence of independent `if`s could
-                // double-rewrite if the context table and the trigger
-                // table shared a name, because two branches both issued
-                // a rewrite on the same `col` node.
                 if crate::schema::ident::same(rules, &ns_norm, "new")
                     || crate::schema::ident::same(rules, &ns_norm, "old")
                 {
@@ -4487,15 +4461,38 @@ impl TriggerColumnRename<'_> {
                         }
                     }
                     return Ok(());
-                } else if let Some((_, ctx_name_norm, is_renaming_ctx)) = context_table
-                    .as_ref()
-                    .filter(|(_, ctx_name_norm, is_renaming_ctx)| {
-                        *is_renaming_ctx
-                            && ns_norm == **ctx_name_norm
-                            && !from_target_qualifiers.item_names.contains(&ns_norm)
-                    })
+                }
+
+                // A FROM item that the name can name decides, as SQLite's
+                // lookupName finds a name. So with `FROM u AS t`, `t.a` names
+                // a column of `u`, and not of the table of the trigger or of
+                // an UPDATE or DELETE.
+                let database = db.map(|db| normalize_ident(rules, db.as_str()));
+                match from_target_qualifiers.find(database.as_deref(), Some(&ns_norm), old_col_norm)
                 {
-                    let _ = (ctx_name_norm, is_renaming_ctx);
+                    FoundFromItem::Item(item) => {
+                        if item.renames_column {
+                            if let Some(new_col_norm) = mode.rewritten_name() {
+                                *col = ast::Name::from_string(new_col_norm);
+                            } else {
+                                return Err(no_such_column_error(&error_column_ref));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    FoundFromItem::Ambiguous => return Ok(()),
+                    FoundFromItem::NotFound => {}
+                }
+
+                // These branches are mutually exclusive: a qualifier that no
+                // FROM item has can name the rewrite context table or the
+                // bare trigger table name. An `else if` chain makes the
+                // mutual exclusion explicit, so that a context table and a
+                // trigger table with the same name do not rewrite `col`
+                // twice.
+                if context_table.is_some_and(|(_, ctx_name_norm, is_renaming_ctx)| {
+                    is_renaming_ctx && ns_norm == ctx_name_norm
+                }) {
                     if let Some(new_col_norm) = mode.rewritten_name() {
                         *col = ast::Name::from_string(new_col_norm);
                     } else {
@@ -4503,7 +4500,6 @@ impl TriggerColumnRename<'_> {
                     }
                 } else if is_renaming_trigger_table
                     && crate::schema::ident::same(rules, &ns_norm, trigger_table_name)
-                    && !from_target_qualifiers.item_names.contains(&ns_norm)
                     && trigger_table.get_column(col.as_str()).is_some()
                 {
                     if let Some(new_col_norm) = mode.rewritten_name() {
@@ -4518,20 +4514,10 @@ impl TriggerColumnRename<'_> {
                     } else {
                         return Err(no_such_column_error(&error_column_ref));
                     }
-                } else if from_target_qualifiers.names.contains(&ns_norm) {
-                    if let Some(new_col_norm) = mode.rewritten_name() {
-                        *col = ast::Name::from_string(new_col_norm);
-                    } else {
-                        return Err(no_such_column_error(&error_column_ref));
-                    }
                 }
             }
             ast::Expr::Id(col) => {
-                if !crate::schema::ident::same(
-                    self.resolver.schema().ident_rules(),
-                    col.as_str(),
-                    old_col_norm,
-                ) {
+                if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
                     return Ok(());
                 }
 
@@ -4548,21 +4534,20 @@ impl TriggerColumnRename<'_> {
                     }
                 }
 
-                // TODO: ambiguous-join correctness. A bare `old_col`
-                // reference inside a trigger body that contains e.g.
-                // `JOIN other USING (old_col)` can legitimately bind
-                // to `other.old_col` rather than the trigger table's
-                // column. SQLite rewrites the post-resolution bound AST,
-                // so it never has to guess. We walk the unresolved AST,
-                // so "in a FROM that mentions a rename target" is the
-                // best proxy we have — which mis-rewrites a USING-joined
-                // reference when both sides happen to use the same
-                // pre-rename column name.
-                if !from_target_qualifiers.unqualified_column_is_from_other_table
-                    && ((is_renaming_trigger_table
-                        && trigger_table.get_column(col.as_str()).is_some())
-                        || from_target_qualifiers.renamed_column_in_scope)
-                {
+                // A FROM item that has the column decides, as SQLite's
+                // lookupName finds a name. A name that two FROM items of one
+                // SELECT have, such as a column of a USING join, names
+                // neither, so it keeps its name. A name that no FROM item
+                // has names a column of the table of the trigger.
+                let renames = match from_target_qualifiers.find(None, None, old_col_norm) {
+                    FoundFromItem::Item(item) => item.renames_column,
+                    FoundFromItem::Ambiguous => false,
+                    FoundFromItem::NotFound => {
+                        is_renaming_trigger_table
+                            && trigger_table.get_column(col.as_str()).is_some()
+                    }
+                };
+                if renames {
                     if let Some(new_col_norm) = mode.rewritten_name() {
                         *e = ast::Expr::Id(ast::Name::from_string(new_col_norm));
                     } else {
@@ -4575,6 +4560,27 @@ impl TriggerColumnRename<'_> {
 
         Ok(())
     }
+}
+
+/// Calls `f` with the schemas where a SELECT of a view or trigger of the
+/// database `database_id` finds the tables and views that it reads. As in
+/// SQLite, a TEMP view or trigger finds them in temp, then in main.
+fn with_source_schemas<T>(
+    resolver: &Resolver,
+    database_id: usize,
+    f: impl FnOnce(crate::schema::view::SourceSchemas) -> T,
+) -> T {
+    resolver.with_schema(database_id, |schema| {
+        if database_id == crate::TEMP_DB_ID {
+            resolver.with_schema(crate::MAIN_DB_ID, |main| {
+                f(crate::schema::view::SourceSchemas::temp_then_main(
+                    schema, main,
+                ))
+            })
+        } else {
+            f(crate::schema::view::SourceSchemas::of(schema))
+        }
+    })
 }
 
 fn from_clause_tables(from: &Option<ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
@@ -4601,25 +4607,6 @@ fn schema_table_of<'a>(
         }
         _ => None,
     }
-}
-
-/// The name that `select_table`, a FROM item, has in its SELECT: its alias,
-/// else the name of its table or view, normalized. None for a subquery
-/// without an alias. As in SQLite, an alias hides the name of the table: with
-/// `t AS k`, `t.a` does not name a column of this item.
-fn from_item_qualifier(
-    select_table: &ast::SelectTable,
-    rules: &dyn crate::schema::ident::IdentRules,
-) -> Option<String> {
-    let (name, alias) = match select_table {
-        ast::SelectTable::Table(name, alias, _)
-        | ast::SelectTable::TableCall(name, _, alias, _) => (Some(name), alias),
-        ast::SelectTable::Select { alias, .. } | ast::SelectTable::Sub(_, alias) => (None, alias),
-    };
-    alias
-        .as_ref()
-        .map(|alias| normalize_ident(rules, alias.name().as_str()))
-        .or_else(|| name.map(|name| normalize_ident(rules, name.name.as_str())))
 }
 
 fn rename_excluded_column_refs(
