@@ -5,11 +5,11 @@ use crate::ast::{self, ForeignKeyClause, Name};
 use crate::function::AlterTableFunc;
 use crate::numeric::Numeric;
 use crate::schema::alter_table::{
-    rename_identifiers, rewrite_check_expr_table_refs,
-    rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
-    rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
-    rewrite_inline_col_fk_target_if_needed, rewrite_trigger_table_refs,
-    rewrite_view_for_table_rename, table_qualifiers,
+    on_clause_names_renamed_table, on_clause_qualifiers, rename_identifiers,
+    rewrite_check_expr_table_refs, rewrite_column_level_fk_parent_columns_if_needed,
+    rewrite_column_references_if_needed, rewrite_fk_parent_cols_if_self_ref,
+    rewrite_fk_parent_table_if_needed, rewrite_inline_col_fk_target_if_needed,
+    rewrite_trigger_table_refs, rewrite_view_for_table_rename, table_qualifiers,
 };
 use crate::sync::Arc;
 use crate::types::Text;
@@ -67,6 +67,17 @@ pub(crate) fn exec_alter_table_function(
                 }
             };
             let rename_to = normalize_ident(connection.ident_rules(), original_rename_to.as_str());
+            let Value::Text(database_name) = &registers[start_reg + 7].get_value() else {
+                panic!("database name parameter should be TEXT")
+            };
+            let database_name = database_name.as_str().to_string();
+            // The rows are rows of temp when the table is a table of
+            // temp.
+            let rows_of_temp = connection
+                .namespace_name(crate::TEMP_DB_ID)
+                .is_some_and(|temp| {
+                    crate::schema::ident::same(connection.ident_rules(), &temp, &database_name)
+                });
             let supports_namespaces = connection.dialect().facts().schema.supports_namespaces;
             let row_namespace = crate::namespace::demangle_name(supports_namespaces, &name).0;
 
@@ -100,12 +111,10 @@ pub(crate) fn exec_alter_table_function(
                 name
             };
 
-            let new_tbl_name =
-                if crate::schema::ident::same(connection.ident_rules(), &tbl_name, &rename_from) {
-                    original_rename_to.to_string()
-                } else {
-                    tbl_name
-                };
+            // A TEMP trigger can be on a table of another database
+            // with the name of the renamed table, as `ON main.t`.
+            // Its row keeps its `tbl_name`.
+            let mut trigger_on_other_table = false;
 
             let new_sql = 'sql: {
                 let Value::Text(sql) = sql else {
@@ -351,21 +360,6 @@ pub(crate) fn exec_alter_table_function(
                         mut when_clause,
                         mut commands,
                     } => {
-                        // Rewrite ON table name if it matches the renamed table
-                        let new_trigger_tbl_name = if crate::schema::ident::same(
-                            connection.ident_rules(),
-                            trigger_tbl_name.name.as_str(),
-                            &rename_from,
-                        ) {
-                            ast::QualifiedName {
-                                namespace: trigger_tbl_name.namespace,
-                                name: ast::Name::exact(original_rename_to.to_string()),
-                                alias: None,
-                            }
-                        } else {
-                            trigger_tbl_name
-                        };
-
                         // The trigger's SQL names the table by its bare
                         // name or with a qualifier, not by its stored
                         // name. A bare name is the table only in a
@@ -377,14 +371,32 @@ pub(crate) fn exec_alter_table_function(
                             original_rename_to.as_str(),
                         );
                         let qualifiers = connection.with_schema(crate::MAIN_DB_ID, |schema| {
-                            table_qualifiers(schema, table_namespace)
+                            table_qualifiers(schema, table_namespace, &database_name, rows_of_temp)
                         });
+                        let on_renamed_table = on_clause_names_renamed_table(
+                            connection.ident_rules(),
+                            &trigger_tbl_name,
+                            &rename_from,
+                            true,
+                            on_clause_qualifiers(rows_of_temp, qualifiers.as_deref()),
+                        );
+                        trigger_on_other_table = !on_renamed_table;
+                        let new_trigger_tbl_name = if on_renamed_table {
+                            ast::QualifiedName {
+                                namespace: trigger_tbl_name.namespace,
+                                name: ast::Name::exact(original_rename_to.to_string()),
+                                alias: None,
+                            }
+                        } else {
+                            trigger_tbl_name
+                        };
                         rewrite_trigger_table_refs(
                             connection.ident_rules(),
                             when_clause.as_deref_mut(),
                             &mut commands,
                             from,
                             to,
+                            row_namespace == table_namespace,
                             row_namespace == table_namespace,
                             qualifiers.as_deref(),
                         );
@@ -417,7 +429,7 @@ pub(crate) fn exec_alter_table_function(
                             original_rename_to.as_str(),
                         );
                         let qualifiers = connection.with_schema(crate::MAIN_DB_ID, |schema| {
-                            table_qualifiers(schema, table_namespace)
+                            table_qualifiers(schema, table_namespace, &database_name, rows_of_temp)
                         });
                         rewrite_view_for_table_rename(
                             connection.ident_rules(),
@@ -433,6 +445,13 @@ pub(crate) fn exec_alter_table_function(
                 }
             };
 
+            let new_tbl_name = if !trigger_on_other_table
+                && crate::schema::ident::same(connection.ident_rules(), &tbl_name, &rename_from)
+            {
+                original_rename_to.to_string()
+            } else {
+                tbl_name
+            };
             (new_name, new_tbl_name, new_sql)
         }
         AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {

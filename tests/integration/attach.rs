@@ -1507,3 +1507,39 @@ fn attached_view_that_names_its_database_gets_the_columns_of_the_view_that_it_re
     );
     Ok(())
 }
+
+/// A view of a file can name a table of the file as `main.t`. When the file
+/// is attached as `aux`, the view still reads only its own database, so
+/// RENAME TO of `aux.t` renames `main.t` in the view, and the view works
+/// again when the file is the main database.
+#[test]
+fn rename_of_an_attached_table_renames_main_t_in_a_view_of_the_file() -> anyhow::Result<()> {
+    use rusqlite::types::Value;
+    let dir = TempDir::new()?;
+    let aux_path = dir.path().join("aux.db");
+    RusqliteConnection::open(&aux_path)?.execute_batch(
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE VIEW v AS SELECT b FROM main.t;",
+    )?;
+
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("ALTER TABLE aux.t RENAME TO u")?;
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT sql FROM aux.sqlite_schema WHERE name = 'v'"),
+        vec![vec![Value::Text(
+            "CREATE VIEW v AS SELECT b FROM main.u".into()
+        )]]
+    );
+    checkpoint_attached_database(&conn, &db, "aux")?;
+    conn.execute("DETACH aux")?;
+
+    let sqlite = RusqliteConnection::open(&aux_path)?;
+    assert_eq!(
+        sqlite_exec_rows(&sqlite, "SELECT * FROM v"),
+        vec![vec![Value::Integer(2)]]
+    );
+    Ok(())
+}

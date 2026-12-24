@@ -1231,7 +1231,7 @@ type ScopeItem<'a> = (
 /// scope, as the planner reads the groups in parentheses among them
 /// ([from_group]). So in `FROM (u AS t)`, the name `t` names `u`, and in
 /// `FROM x, (u AS t)`, only `u` does. A group of more items stays one item.
-pub(super) fn from_scope_items(from: &ast::FromClause, joins: usize) -> Vec<ScopeItem<'_>> {
+pub(crate) fn from_scope_items(from: &ast::FromClause, joins: usize) -> Vec<ScopeItem<'_>> {
     let mut items = Vec::new();
     push_scope_items(&from.select, None, true, &mut items);
     for join in &from.joins[..joins] {
