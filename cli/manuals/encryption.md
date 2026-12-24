@@ -89,10 +89,10 @@ This error occurs when:
 
 ## Attached Databases and Maintenance
 
-The main and attached databases select encryption independently. A plaintext main database can attach encrypted targets, and an encrypted main database can attach plaintext targets. Provide each encrypted target's own credentials in its URI:
+The main and attached databases select encryption independently. A plaintext main database can attach encrypted targets, and an encrypted main database can attach plaintext targets. ATTACH is experimental, so start the shell with `--experimental-attach`. Provide each encrypted target's own credentials in its URI:
 
 ```sql
-ATTACH 'file:aux.db?cipher=aegis256&hexkey=YOUR_HEX_KEY' AS aux;
+ATTACH 'file:other.db?cipher=aegis256&hexkey=YOUR_HEX_KEY' AS other;
 ```
 
 `ATTACH ... KEY` rejects non-NULL values before opening a target. Use URI credentials for encryption; `KEY NULL` is accepted. Serialize other opens of a new target until ATTACH completes.
