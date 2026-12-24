@@ -438,6 +438,18 @@ impl VfsFile for TestFile {
 }
 ```
 
+#### File locking
+
+The example above does not lock its files, so only one process at a time can use a database through it.
+If two processes write the same database without a lock, committed rows are lost. To prevent this,
+implement `VfsFile::lock` and `VfsFile::unlock`:
+
+- Turso calls `lock` each time it opens a file for writing through the VFS: the database, the WAL, the MVCC log, and the temporary files of sorts, hash joins and `VACUUM`.
+- Do not wait for the lock. If another process holds it, return `ResultCode::Busy`, and the open fails with a busy error.
+- Turso can open the same file more than once in one process, and all of these opens must get the lock. Locks that belong to one handle, such as `flock` and `LockFileEx`, need a count of the open handles of the process.
+- Turso calls `unlock` before `close`, and only if `lock` returned `Ok`.
+- On Windows, a lock on a range of the file also stops other handles from reading that range.
+
 ## Cargo.toml Config
 
 Edit the workspace `Cargo.toml` to include your extension as a workspace dependency, e.g:
