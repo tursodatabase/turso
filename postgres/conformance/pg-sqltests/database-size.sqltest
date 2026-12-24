@@ -1,0 +1,113 @@
+# pg_database_size(name) and pg_database_size(oid) give the disk space of a
+# database as a bigint. psql calls pg_database_size(datname) for each row of
+# pg_database in \l+.
+#
+# Both functions are strict. A name or an oid that no database has is an
+# error, for a superuser too. Before version 18, PostgreSQL gave a superuser
+# NULL for such an oid.
+
+@database :memory:
+
+test database-size-of-the-current-database-by-name-and-by-oid {
+    SELECT pg_database_size(current_database()) > 0,
+           pg_database_size((SELECT oid FROM pg_database WHERE datname = current_database())) > 0,
+           pg_typeof(pg_database_size(current_database()));
+}
+expect {
+    t|t|bigint
+}
+
+test database-size-grows-with-inserted-rows {
+    CREATE TABLE dbs_t (id int, v text);
+    CREATE TABLE dbs_before AS SELECT pg_database_size(current_database()) AS size;
+    INSERT INTO dbs_t SELECT g, repeat('x', 1000) FROM generate_series(1, 2000) g;
+    SELECT pg_database_size(current_database()) > (SELECT size FROM dbs_before);
+}
+expect {
+    t
+}
+
+test database-size-of-a-null-argument-is-null {
+    SELECT pg_database_size(NULL::name) IS NULL, pg_database_size(NULL::oid) IS NULL;
+}
+expect {
+    t|t
+}
+
+test database-size-of-a-missing-name {
+    SELECT pg_database_size('dbs_nosuch');
+}
+@sqlstate 3D000
+expect error {
+    database "dbs_nosuch" does not exist
+}
+
+test database-size-of-a-missing-oid {
+    SELECT pg_database_size(123456789::oid);
+}
+@sqlstate 42704
+expect error {
+    database with OID 123456789 does not exist
+}
+
+test database-size-of-a-missing-oid-for-a-role-that-is-not-a-superuser {
+    CREATE ROLE dbs_missing_oid_role;
+    SET ROLE dbs_missing_oid_role;
+    SELECT pg_database_size(123456789::oid);
+}
+@sqlstate 42704
+expect error {
+    database with OID 123456789 does not exist
+}
+
+test database-size-for-a-role-that-is-not-a-superuser {
+    CREATE ROLE dbs_size_role;
+    SET ROLE dbs_size_role;
+    SELECT pg_database_size(current_database()) > 0;
+}
+expect {
+    t
+}
+
+# template0 and template1 are only rows of pg_database here. They have no
+# storage, and PostgreSQL gives NULL for a database without files.
+@skip-if postgres "the template databases of PostgreSQL have files"
+test database-size-of-a-template-database-is-null {
+    SELECT pg_database_size('template1') IS NULL,
+           pg_database_size('template0') IS NULL,
+           pg_database_size(1::oid) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+# The current database has the name of its file, so no database has the
+# built-in name.
+@skip-if postgres "a PostgreSQL server has a database named postgres"
+test database-size-of-the-built-in-name-of-the-current-database {
+    SELECT pg_database_size('postgres');
+}
+@sqlstate 3D000
+expect error {
+    database "postgres" does not exist
+}
+
+# Each row of pg_database has a size or NULL, by its name and by its oid.
+@skip-if postgres "the number of databases of a PostgreSQL server is not fixed"
+test database-size-of-each-row-of-pg-database {
+    SELECT count(*), count(pg_database_size(datname)), count(pg_database_size(oid))
+    FROM pg_database;
+}
+expect {
+    3|1|1
+}
+
+# A query that adds the sizes of all databases gets the size of the current one.
+@skip-if postgres "the template databases of PostgreSQL have files"
+test database-size-summed-over-pg-database {
+    SELECT sum(pg_database_size(datname)) = pg_database_size(current_database())
+    FROM pg_database;
+}
+expect {
+    t
+}

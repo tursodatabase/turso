@@ -1,4 +1,5 @@
 use super::descriptions::integrity_check;
+use super::role::storage_stats;
 use crate::common::{output_texts, TempDatabase};
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
@@ -503,6 +504,131 @@ fn test_pg_current_database_matches_pg_database(db: TempDatabase) {
     let oid = query_text(&conn, row);
     assert_eq!(oid.len(), 1);
     assert_eq!(query_text(&db.connect_postgres(), row), oid);
+}
+
+/// pg_database_size counts a committed row before a checkpoint copies it into
+/// pages, and after it, but not the pages that are free after a DELETE.
+/// `turso_pg::database_size` gives the same size for the storage counts of the
+/// connection.
+#[turso_macros::test(mvcc)]
+fn test_pg_database_size_counts_a_row_before_and_after_its_checkpoint(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.inner().disable_mvcc_auto_checkpoint().unwrap();
+    conn.execute("CREATE TABLE t (x text)").unwrap();
+    let size = || query_integer(&conn, "SELECT pg_database_size(current_database())")[0];
+    let size_of_counts =
+        || i64::try_from(turso_pg::database_size(&storage_stats(&db, &conn))).unwrap();
+    let checkpoint = || {
+        conn.inner()
+            .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap()
+    };
+    let before = size();
+
+    conn.execute("INSERT INTO t VALUES (repeat('a', 100000))")
+        .unwrap();
+    let in_log = size();
+    assert!(in_log >= before + 100_000, "{before} {in_log}");
+    assert_eq!(in_log, size_of_counts());
+
+    checkpoint();
+    let stats = storage_stats(&db, &conn);
+    assert_eq!(stats.logical_log_bytes(), 0, "{stats:?}");
+    let in_pages = size();
+    assert!(in_pages >= 100_000, "{in_pages}");
+    assert_eq!(in_pages, size_of_counts());
+
+    conn.execute("DELETE FROM t").unwrap();
+    checkpoint();
+    let after_delete = size();
+    assert!(
+        after_delete <= in_pages - 90_000,
+        "{in_pages} {after_delete}"
+    );
+}
+
+/// pg_database_size counts a row when its transaction commits, not before.
+#[turso_macros::test(mvcc)]
+fn test_pg_database_size_does_not_count_uncommitted_rows(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.inner().disable_mvcc_auto_checkpoint().unwrap();
+    conn.execute("CREATE TABLE t (x text)").unwrap();
+    let size = || query_integer(&conn, "SELECT pg_database_size(current_database())")[0];
+    let before = size();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (repeat('a', 100000))")
+        .unwrap();
+    assert_eq!(size(), before);
+    conn.execute("COMMIT").unwrap();
+    let committed = size();
+    assert!(committed >= before + 100_000, "{before} {committed}");
+}
+
+/// A `name` has at most 63 bytes, and whole characters. The name of a database
+/// whose file name is longer is cut, so the size function finds the name that
+/// pg_database lists, and the full name, which the cast to `name` cuts too.
+#[test]
+fn test_pg_database_size_of_a_file_with_a_long_name() {
+    let two_byte_letters = format!("{}{}", "n".repeat(62), "é".repeat(4));
+
+    for (file_stem, name) in [
+        ("n".repeat(70), "n".repeat(63)),
+        (two_byte_letters, "n".repeat(62)),
+    ] {
+        assert_eq!(file_stem.len(), 70);
+        let db = TempDatabase::builder()
+            .with_db_name(format!("{file_stem}.db"))
+            .build();
+        let conn = db.connect_postgres();
+        assert_eq!(
+            query_text(&conn, "SELECT current_database()::text"),
+            [name.as_str()]
+        );
+        assert_eq!(
+            query_text(
+                &conn,
+                "SELECT datname::text FROM pg_database WHERE pg_database_size(datname) > 0"
+            ),
+            [name.as_str()]
+        );
+        assert_eq!(
+            query_text(
+                &conn,
+                &format!("SELECT (pg_database_size('{file_stem}') > 0)::text")
+            ),
+            ["true"]
+        );
+    }
+}
+
+/// A file named like a template database takes the name of that template, so
+/// the size functions find the databases that pg_database lists.
+#[test]
+fn test_pg_database_size_of_a_file_named_like_a_template_database() {
+    let db = TempDatabase::builder().with_db_name("template1.db").build();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_text(&conn, "SELECT datname::text FROM pg_database ORDER BY 1"),
+        ["template0", "template1"]
+    );
+    assert_eq!(
+        query_text(
+            &conn,
+            "SELECT (pg_database_size('template1') = pg_database_size(oid))::text
+             FROM pg_database WHERE datname = 'template1'"
+        ),
+        ["true"]
+    );
+    assert_eq!(
+        query_text(&conn, "SELECT pg_database_size('template0')::text"),
+        ["NULL"]
+    );
+    // The oid of the template database that lost its name.
+    let error = conn.execute("SELECT pg_database_size(1::oid)").unwrap_err();
+    assert_eq!(error.sqlstate, "42704", "{error}");
 }
 
 #[turso_macros::test(mvcc)]

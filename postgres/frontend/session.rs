@@ -4990,6 +4990,18 @@ mod tests {
             .unwrap();
     }
 
+    /// pg_database_size reads the header that MVCC keeps in memory. A database
+    /// of the frontend is in MVCC mode. This connection is not, and the
+    /// function refuses it.
+    #[test]
+    fn pg_database_size_refuses_a_database_without_mvcc() {
+        let conn = connect_without_mvcc();
+        let error = conn
+            .execute("SELECT pg_database_size(current_database())")
+            .unwrap_err();
+        assert_eq!(error.sqlstate, "0A000", "{error}");
+    }
+
     /// PostgreSQL creates a serial's sequence before the table, so the statement can name it.
     /// The name finds the new sequence, not another schema's sequence of that name.
     #[test]

@@ -50,6 +50,7 @@ mod typing;
 mod user_types;
 mod values;
 
+pub use backend_functions::database_size;
 pub use catalog::PostgresDialect;
 pub use copy::CopyTextEncoder;
 pub use error::{sql_parse_error, sqlstate_error, Error, ErrorReport, Result};
