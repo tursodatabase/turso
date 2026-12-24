@@ -767,7 +767,11 @@ impl OpenDbAsyncState {
     }
 
     fn clear_open_resources(&mut self) {
-        self.abandon_registry_open();
+        // A completed open clears its resources before open_async registers
+        // the database; abandoning here would take the registry key first.
+        if self.phase != OpenDbAsyncPhase::Done {
+            self.abandon_registry_open();
+        }
         // Name every field, with no `..`, so that a new field does not compile
         // until its author decides whether a completed or failed open drops it.
         let Self {
