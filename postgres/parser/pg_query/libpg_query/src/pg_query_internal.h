@@ -6,8 +6,8 @@
 #include "nodes/pg_list.h"
 
 /*
- * Maximum protobuf message nesting depth, used for both encoding
- * (pg_query_nodes_to_protobuf) and decoding (pg_query_protobuf_to_nodes).
+ * Maximum protobuf message nesting depth for PL/pgSQL output and for
+ * reading a tree back in the deparser.
  *
  * Every expression level costs two message levels (the Node wrapper plus the
  * node message itself), so this allows roughly 5,000 levels of nested
@@ -21,6 +21,13 @@
  * and the stack used per level, that limit may be reached first.
  */
 #define PG_QUERY_PROTOBUF_MAX_DEPTH 10000
+
+/*
+ * Turso copies parts of the SQL tree before checking expression height.
+ * Stop oversized trees before Rust allocates those copies. Allow six
+ * messages per scalar subquery at height 100, plus 40 for the statement.
+ */
+#define PG_QUERY_SQL_ENCODE_MAX_DEPTH 640
 
 typedef struct
 {

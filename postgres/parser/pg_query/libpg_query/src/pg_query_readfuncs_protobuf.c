@@ -205,8 +205,8 @@ List * pg_query_protobuf_to_nodes(PgQueryProtobuf protobuf)
 	size_t		i;
 
 	/*
-	 * upb's default depth limit (100) is far too low for real queries, use the
-	 * same limit as the encoder so we accept any tree we produce ourselves.
+	 * Use a limit at least as high as the encoder's so we accept any tree
+	 * we produce ourselves. The default upb limit is 100 messages.
 	 * Decoding also fails once the stack depth limit is reached (see
 	 * vendor/upb/patches/0003-stack-depth-check.patch).
 	 */

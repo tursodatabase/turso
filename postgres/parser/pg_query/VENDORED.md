@@ -58,6 +58,10 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   `REGENERATE_PROTOBUF` is set. In pg_query, it also does this each time
   `protoc` is installed. `protobuf.rs` is in git here, so a build must not
   change it.
+- In `libpg_query/src/`, `pg_query_internal.h` sets a separate limit of 640
+  messages for SQL output. `pg_query_outfuncs_protobuf.c` applies it before
+  Rust decodes the tree. Keep this change when copying `src/` again. The
+  PL/pgSQL encoder and the deparser keep the upstream limit.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:
