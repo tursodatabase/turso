@@ -8,6 +8,7 @@ mod cursor_yield_sweep;
 mod database;
 mod group_commit;
 mod hermitage;
+mod log_fsync_failure;
 mod logical_log;
 mod persistence;
 mod store;
