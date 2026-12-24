@@ -473,6 +473,7 @@ impl IO for UringIO {
             state: self.state.clone(),
             caps: self.caps.clone(),
             file,
+            path: path.to_string(),
         });
         if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
             && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
@@ -692,6 +693,7 @@ struct UringFile {
     state: Arc<Mutex<RingState>>,
     caps: Arc<UringCapabilities>,
     file: std::fs::File,
+    path: String,
 }
 
 impl Deref for UringFile {
@@ -721,10 +723,11 @@ impl File for UringFile {
         .map_err(|e| {
             let io_error = std::io::Error::from(e);
             let message = match io_error.kind() {
-                ErrorKind::WouldBlock => {
-                    "Failed locking file. File is locked by another process".to_string()
-                }
-                _ => format!("Failed locking file, {io_error}"),
+                ErrorKind::WouldBlock => format!(
+                    "Failed locking file '{}'. File is locked by another process",
+                    self.path
+                ),
+                _ => format!("Failed locking file '{}', {io_error}", self.path),
             };
             LimboError::LockingError(message)
         })?;
