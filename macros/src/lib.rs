@@ -284,13 +284,13 @@ fn generate_get_description(
 
 /// Register your extension with 'core' by providing the relevant functions
 ///```ignore
-///use turso_ext::{register_extension, scalar, Value, AggregateDerive, AggFunc};
+///use turso_ext::{register_extension, scalar, AggFunc, AggregateDerive, Value};
 ///
 /// register_extension!{ scalars: { return_one }, aggregates: { SumPlusOne } }
 ///
 ///#[scalar(name = "one")]
-///fn return_one(args: &[Value]) -> Value {
-///  return Value::from_integer(1);
+///fn return_one(_args: &[Value]) -> Value {
+///  Value::from_integer(1)
 ///}
 ///
 ///#[derive(AggregateDerive)]
@@ -298,6 +298,7 @@ fn generate_get_description(
 ///
 ///impl AggFunc for SumPlusOne {
 ///   type State = i64;
+///   type Error = &'static str;
 ///   const NAME: &'static str = "sum_plus_one";
 ///   const ARGS: i32 = 1;
 ///
@@ -308,8 +309,8 @@ fn generate_get_description(
 ///      *state += val;
 ///     }
 ///
-///     fn finalize(state: Self::State) -> Value {
-///        Value::from_integer(state + 1)
+///     fn finalize(state: Self::State) -> Result<Value, Self::Error> {
+///        Ok(Value::from_integer(state + 1))
 ///     }
 ///}
 ///
@@ -321,8 +322,8 @@ pub fn register_extension(input: TokenStream) -> TokenStream {
 
 /// Declare a scalar function for your extension. This requires the name:
 /// #[scalar(name = "example")] of what you wish to call your function with.
-/// ```ignore
-/// use turso_ext::{scalar, Value};
+/// ```
+/// use turso_ext::{scalar, Value, ValueType};
 /// #[scalar(name = "double", alias = "twice")] // you can provide an <optional> alias
 /// fn double(args: &[Value]) -> Value {
 ///     let arg = args.get(0).unwrap();
@@ -351,8 +352,8 @@ pub fn scalar(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// reference across every call, and dropped when the function is unregistered or
 /// the owning connection is dropped. The derived `register_<Struct>` entry point
 /// can be listed directly in the `scalars: { .. }` section of `register_extension!`.
-/// ```ignore
-/// use turso_ext::{register_extension, ScalarDerive, ScalarFunc, Value};
+/// ```
+/// use turso_ext::{ScalarDerive, ScalarFunc, Value};
 ///
 /// #[derive(ScalarDerive)]
 /// struct Multiply;
@@ -375,8 +376,8 @@ pub fn derive_scalar(input: TokenStream) -> TokenStream {
 
 /// Define an aggregate function for your extension by deriving
 /// AggregateDerive on a struct that implements the AggFunc trait.
-/// ```ignore
-/// use turso_ext::{register_extension, Value, AggregateDerive, AggFunc};
+/// ```
+/// use turso_ext::{AggFunc, AggregateDerive, Value};
 ///
 ///#[derive(AggregateDerive)]
 ///struct SumPlusOne;
@@ -405,215 +406,205 @@ pub fn derive_agg_func(input: TokenStream) -> TokenStream {
 /// Macro to derive a VTabModule for your extension. This macro will generate
 /// the necessary functions to register your module with core. You must implement
 /// the VTabModule, VTable, and VTabCursor traits.
-/// ```ignore
+/// ```
+/// use std::sync::Arc;
+/// use turso_ext::{
+///     Connection, ResultCode, VTabCursor, VTabKind, VTabModule, VTabModuleDerive, VTable, Value,
+/// };
+///
 /// #[derive(Debug, VTabModuleDerive)]
 /// struct CsvVTabModule;
 ///
 /// impl VTabModule for CsvVTabModule {
-///  type Table = CsvTable;
-///  const NAME: &'static str = "csv_data";
-///  const VTAB_KIND: VTabKind = VTabKind::VirtualTable;
+///     type Table = CsvTable;
+///     const NAME: &'static str = "csv_data";
+///     const VTAB_KIND: VTabKind = VTabKind::VirtualTable;
 ///
-///   /// Declare your virtual table and its schema
-///  fn create(args: &[Value]) -> Result<(String, Self::Table), ResultCode> {
-///     let schema = "CREATE TABLE csv_data (
-///             name TEXT,
-///             age TEXT,
-///             city TEXT
-///         )".into();
-///     Ok((schema, CsvTable {}))
-///  }
+///     /// Declare your virtual table and its schema
+///     fn create(_args: &[Value]) -> Result<(String, Self::Table), ResultCode> {
+///         let schema = "CREATE TABLE csv_data (name TEXT, age TEXT, city TEXT)".into();
+///         Ok((schema, CsvTable {}))
+///     }
 /// }
 ///
 /// struct CsvTable {}
 ///
 /// // Implement the VTable trait for your virtual table
 /// impl VTable for CsvTable {
-///  type Cursor = CsvCursor;
-///  type Error = &'static str;
+///     type Cursor = CsvCursor;
+///     type Error = &'static str;
 ///
-///  /// Open the virtual table and return a cursor
-///  fn open(&self) -> Result<Self::Cursor, Self::Error> {
-///     let csv_content = fs::read_to_string("data.csv").unwrap_or_default();
-///     let rows: Vec<Vec<String>> = csv_content
-///         .lines()
-///         .skip(1)
-///         .map(|line| {
-///             line.split(',')
-///                 .map(|s| s.trim().to_string())
-///                 .collect()
-///         })
-///         .collect();
-///     Ok(CsvCursor { rows, index: 0 })
-///  }
+///     /// Open the virtual table and return a cursor
+///     fn open(&self, _conn: Option<Arc<Connection>>) -> Result<Self::Cursor, Self::Error> {
+///         let csv_content = std::fs::read_to_string("data.csv").unwrap_or_default();
+///         let rows = csv_content
+///             .lines()
+///             .skip(1)
+///             .map(|line| line.split(',').map(|s| s.trim().to_string()).collect())
+///             .collect();
+///         Ok(CsvCursor { rows, index: 0 })
+///     }
 ///
-/// /// **Optional** methods for non-readonly tables:
+///     // **Optional** methods for tables that are not read-only. Turso calls them only if the
+///     // `VTabModule` sets `const READONLY: bool = false;`
 ///
-///  /// Update the row with the provided values, return the new rowid
-///  fn update(&mut self, rowid: i64, args: &[Value]) -> Result<Option<i64>, Self::Error> {
-///      Ok(None)// return Ok(None) for read-only
-///  }
+///     /// Update the row at `rowid` with the provided values
+///     fn update(&mut self, _rowid: i64, _args: &[Value]) -> Result<(), Self::Error> {
+///         Ok(())
+///     }
 ///
-///  /// Insert a new row with the provided values, return the new rowid
-///  fn insert(&mut self, args: &[Value]) -> Result<(), Self::Error> {
-///      Ok(()) //
-///  }
+///     /// Insert a new row with the provided values, return the new rowid
+///     fn insert(&mut self, _args: &[Value]) -> Result<i64, Self::Error> {
+///         Ok(0)
+///     }
 ///
-///  /// Delete the row with the provided rowid
-///  fn delete(&mut self, rowid: i64) -> Result<(), Self::Error> {
-///    Ok(())
-///  }
+///     /// Delete the row with the provided rowid
+///     fn delete(&mut self, _rowid: i64) -> Result<(), Self::Error> {
+///         Ok(())
+///     }
 ///
-///  /// Destroy the virtual table. Any cleanup logic for when the table is deleted comes heres
-///  fn destroy(&mut self) -> Result<(), Self::Error> {
-///     Ok(())
-///  }
+///     /// Clean up when the table is dropped
+///     fn destroy(&mut self) -> Result<(), Self::Error> {
+///         Ok(())
+///     }
 /// }
 ///
-///  #[derive(Debug)]
+/// #[derive(Debug)]
 /// struct CsvCursor {
-///   rows: Vec<Vec<String>>,
-///   index: usize,
-/// }
-///
-/// impl CsvCursor {
-///   /// Returns the value for a given column index.
-///   fn column(&self, idx: u32) -> Result<Value, Self::Error> {
-///       let row = &self.rows[self.index];
-///       if (idx as usize) < row.len() {
-///           Value::from_text(&row[idx as usize])
-///       } else {
-///           Value::null()
-///       }
-///   }
+///     rows: Vec<Vec<String>>,
+///     index: usize,
 /// }
 ///
 /// // Implement the VTabCursor trait for your virtual cursor
 /// impl VTabCursor for CsvCursor {
-///  type Error = &'static str;
+///     type Error = &'static str;
 ///
-///  /// Filter the virtual table based on arguments (omitted here for simplicity)
-///  fn filter(&mut self, _args: &[Value], _idx_info: Option<(&str, i32)>) -> ResultCode {
-///      ResultCode::OK
-///  }
-///
-///  /// Move the cursor to the next row
-///  fn next(&mut self) -> ResultCode {
-///     if self.index < self.rows.len() - 1 {
-///         self.index += 1;
-///         ResultCode::OK
-///     } else {
-///         ResultCode::EOF
+///     /// Filter the virtual table based on arguments (omitted here for simplicity)
+///     fn filter(&mut self, _args: &[Value], _idx_info: Option<(&str, i32)>) -> ResultCode {
+///         self.index = 0;
+///         if self.eof() {
+///             ResultCode::EOF
+///         } else {
+///             ResultCode::OK
+///         }
 ///     }
-///  }
 ///
-///  fn eof(&self) -> bool {
-///      self.index >= self.rows.len()
-///  }
+///     /// Move the cursor to the next row
+///     fn next(&mut self) -> ResultCode {
+///         self.index += 1;
+///         if self.eof() {
+///             ResultCode::EOF
+///         } else {
+///             ResultCode::OK
+///         }
+///     }
 ///
-///  /// Return the value for a given column index
-///  fn column(&self, idx: u32) -> Result<Value, Self::Error> {
-///      self.column(idx)
-///  }
+///     fn eof(&self) -> bool {
+///         self.index >= self.rows.len()
+///     }
 ///
-///  fn rowid(&self) -> i64 {
-///      self.index as i64
-///  }
+///     /// Return the value for a given column index
+///     fn column(&self, idx: u32) -> Result<Value, Self::Error> {
+///         Ok(match self.rows[self.index].get(idx as usize) {
+///             Some(value) => Value::from_text(value.clone()),
+///             None => Value::null(),
+///         })
+///     }
+///
+///     fn rowid(&self) -> i64 {
+///         self.index as i64
+///     }
 /// }
-///
+/// ```
 #[proc_macro_derive(VTabModuleDerive)]
 pub fn derive_vtab_module(input: TokenStream) -> TokenStream {
     ext::derive_vtab_module(input)
 }
 
-/// ```ignore
-/// use turso_ext::{ExtResult as Result, VfsDerive, VfsExtension, VfsFile};
+/// Registers a VFS. Derive it on a type that implements `Default` and `VfsExtension`.
+/// ```
+/// use std::collections::HashMap;
+/// use std::sync::{Arc, Mutex};
+/// use turso_ext::{BufferRef, Callback, ExtResult, ResultCode, VfsDerive, VfsExtension, VfsFile};
 ///
-/// // Your struct must also impl Default
+/// /// Keeps its files in memory. The struct must implement `Default`.
 /// #[derive(VfsDerive, Default)]
-/// struct ExampleFS;
-///
-///
-/// struct ExampleFile {
-///    file: std::fs::File,
+/// struct ExampleVfs {
+///     files: Mutex<HashMap<String, ExampleFile>>,
 /// }
 ///
+/// #[derive(Clone, Default)]
+/// struct ExampleFile(Arc<Mutex<Vec<u8>>>);
 ///
-/// impl VfsExtension for ExampleFS {
-///    /// The name of your vfs module
-///    const NAME: &'static str = "example";
+/// impl VfsExtension for ExampleVfs {
+///     const NAME: &'static str = "example";
+///     type File = ExampleFile;
 ///
-///    type File = ExampleFile;
+///     fn open_file(&self, path: &str, flags: i32, _direct: bool) -> ExtResult<ExampleFile> {
+///         let mut files = self.files.lock().map_err(|_| ResultCode::Error)?;
+///         let create = flags & 1 != 0;
+///         if !create && !files.contains_key(path) {
+///             return Err(ResultCode::NotFound);
+///         }
+///         Ok(files.entry(path.to_string()).or_default().clone())
+///     }
 ///
-///    fn open(&self, path: &str, flags: i32, _direct: bool) -> Result<Self::File> {
-///        let file = OpenOptions::new()
-///            .read(true)
-///            .write(true)
-///            .create(flags & 1 != 0)
-///            .open(path)
-///            .map_err(|_| ResultCode::Error)?;
-///        Ok(TestFile { file })
-///    }
-///
-///    fn run_once(&self) -> Result<()> {
-///    // (optional) method to cycle/advance IO, if your extension is asynchronous
-///        Ok(())
-///    }
-///
-///    fn close(&self, file: Self::File) -> Result<()> {
-///    // (optional) method to close or drop the file
-///        Ok(())
-///    }
-///
-///    fn generate_random_number(&self) -> i64 {
-///    // (optional) method to generate random number. Used for testing
-///        let mut buf = [0u8; 8];
-///        getrandom::fill(&mut buf).unwrap();
-///        i64::from_ne_bytes(buf)
-///    }
-///
-///   fn get_current_time(&self) -> String {
-///    // (optional) method to generate random number. Used for testing
-///        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
-///    }
+///     fn remove_file(&self, path: &str) -> ExtResult<()> {
+///         let mut files = self.files.lock().map_err(|_| ResultCode::Error)?;
+///         files.remove(path).map(|_| ()).ok_or(ResultCode::NotFound)
+///     }
 /// }
-///
 ///
 /// impl VfsFile for ExampleFile {
-///    fn read(
-///        &mut self,
-///        buf: &mut [u8],
-///        count: usize,
-///        offset: i64,
-///    ) -> Result<i32> {
-///        if file.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-///            return Err(ResultCode::Error);
-///        }
-///        file.file
-///            .read(&mut buf[..count])
-///            .map_err(|_| ResultCode::Error)
-///            .map(|n| n as i32)
-///    }
+///     // No other process can open these files, so there is nothing to lock. A VFS that
+///     // stores files on disk must lock them here.
+///     fn lock(&mut self, _exclusive: bool) -> ExtResult<()> {
+///         Ok(())
+///     }
 ///
-///    fn write(&mut self, buf: &[u8], count: usize, offset: i64) -> Result<i32> {
-///        if self.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-///            return Err(ResultCode::Error);
-///        }
-///        self.file
-///            .write(&buf[..count])
-///            .map_err(|_| ResultCode::Error)
-///            .map(|n| n as i32)
-///    }
+///     fn unlock(&self) -> ExtResult<()> {
+///         Ok(())
+///     }
 ///
-///    fn sync(&self) -> Result<()> {
-///        self.file.sync_all().map_err(|_| ResultCode::Error)
-///    }
+///     fn read(&mut self, mut buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
+///         let data = self.0.lock().map_err(|_| ResultCode::Error)?;
+///         let start = data.len().min(offset as usize);
+///         let len = buf.len().min(data.len() - start);
+///         buf[..len].copy_from_slice(&data[start..start + len]);
+///         drop(data);
+///         cb(len as i32);
+///         Ok(())
+///     }
 ///
-///    fn size(&self) -> i64 {
-///      self.file.metadata().map(|m| m.len() as i64).unwrap_or(-1)
-///   }
+///     fn write(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
+///         let mut data = self.0.lock().map_err(|_| ResultCode::Error)?;
+///         let start = offset as usize;
+///         let end = start + buf.len();
+///         if data.len() < end {
+///             data.resize(end, 0);
+///         }
+///         data[start..end].copy_from_slice(&buf);
+///         drop(data);
+///         cb(buf.len() as i32);
+///         Ok(())
+///     }
+///
+///     fn sync(&self, cb: Callback) -> ExtResult<()> {
+///         cb(0);
+///         Ok(())
+///     }
+///
+///     fn truncate(&self, len: i64, cb: Callback) -> ExtResult<()> {
+///         self.0.lock().map_err(|_| ResultCode::Error)?.resize(len as usize, 0);
+///         cb(0);
+///         Ok(())
+///     }
+///
+///     fn size(&self) -> i64 {
+///         self.0.lock().map_or(-1, |data| data.len() as i64)
+///     }
 /// }
-///```
+/// ```
 #[proc_macro_derive(VfsDerive)]
 pub fn derive_vfs_module(input: TokenStream) -> TokenStream {
     ext::derive_vfs_module(input)
