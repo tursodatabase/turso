@@ -720,13 +720,10 @@ impl File for UringFile {
         )
         .map_err(|e| {
             let io_error = std::io::Error::from(e);
-            let message = match io_error.kind() {
-                ErrorKind::WouldBlock => {
-                    "Failed locking file. File is locked by another process".to_string()
-                }
-                _ => format!("Failed locking file, {io_error}"),
-            };
-            LimboError::LockingError(message)
+            match io_error.kind() {
+                ErrorKind::WouldBlock => LimboError::Busy,
+                _ => LimboError::LockingError(format!("Failed locking file, {io_error}")),
+            }
         })?;
 
         Ok(())

@@ -289,14 +289,13 @@ impl File for UnixFile {
         )
         .map_err(|e| {
             let io_error = std::io::Error::from(e);
-            let message = match io_error.kind() {
-                ErrorKind::WouldBlock => format!(
-                    "Failed locking file '{}'. File is locked by another process",
+            match io_error.kind() {
+                ErrorKind::WouldBlock => LimboError::Busy,
+                _ => LimboError::LockingError(format!(
+                    "Failed locking file '{}', {io_error}",
                     self.path
-                ),
-                _ => format!("Failed locking file '{}', {io_error}", self.path),
-            };
-            LimboError::LockingError(message)
+                )),
+            }
         })?;
 
         Ok(())

@@ -302,9 +302,7 @@ pub(crate) fn acquire_process_file_lock(path: &str) -> Result<ProcessFileLockGua
             unsafe {
                 CloseHandle(handle);
             }
-            Err(LimboError::LockingError(
-                "Failed locking file. File is locked by another process".into(),
-            ))
+            Err(LimboError::Busy)
         }
     }
 }

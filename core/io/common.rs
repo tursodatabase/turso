@@ -2,7 +2,7 @@ pub const ENV_DISABLE_FILE_LOCK: &str = "LIMBO_DISABLE_FILE_LOCK";
 
 #[cfg(test)]
 pub mod tests {
-    use crate::{Result, IO};
+    use crate::{LimboError, Result, IO};
     use std::process::{Command, Stdio};
     use tempfile::NamedTempFile;
 
@@ -26,7 +26,7 @@ pub mod tests {
 
         // Spawn a child process and try to open the same file
         let child = Command::new(current_exe)
-            .env("RUST_TEST_CHILD_PROCESS", "1")
+            .env("RUST_TEST_CHILD_PROCESS", std::any::type_name::<T>())
             .env("RUST_TEST_FILE_PATH", &path)
             .env("TMPDIR", child_temp_dir.path())
             .env("TMP", child_temp_dir.path())
@@ -37,26 +37,31 @@ pub mod tests {
             .expect("Failed to spawn child process");
 
         let output = child.wait_with_output().expect("Failed to wait on child");
-        assert!(
-            !output.status.success(),
-            "Child process should have failed to open the file"
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "Child process should have failed to open the file with Busy"
         );
     }
 
     fn run_test_child_process<T: IO>(create_io: fn() -> Result<T>) -> Result<()> {
-        if std::env::var("RUST_TEST_CHILD_PROCESS").is_ok() {
-            let path = std::env::var("RUST_TEST_FILE_PATH")?;
-            let io = create_io()?;
-            match io.open_file(&path, crate::io::OpenFlags::None, false) {
-                Ok(_) => std::process::exit(0),
-                Err(_) => std::process::exit(1),
-            }
+        let path = std::env::var("RUST_TEST_FILE_PATH")?;
+        let io = create_io()?;
+        match io.open_file(&path, crate::io::OpenFlags::None, false) {
+            Ok(_) => std::process::exit(0),
+            Err(LimboError::Busy) => std::process::exit(1),
+            Err(_) => std::process::exit(2),
         }
-        Ok(())
     }
 
     pub fn test_multiple_processes_cannot_open_file<T: IO>(create_io: fn() -> Result<T>) {
-        run_test_child_process(create_io).unwrap();
-        run_test_parent_process(create_io);
+        let Ok(child_backend) = std::env::var("RUST_TEST_CHILD_PROCESS") else {
+            return run_test_parent_process(create_io);
+        };
+        // The child runs this test once per backend. Only the backend of the
+        // parent may set the exit code.
+        if child_backend == std::any::type_name::<T>() {
+            run_test_child_process(create_io).unwrap();
+        }
     }
 }
