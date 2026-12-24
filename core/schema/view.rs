@@ -131,15 +131,20 @@ impl<'a> SourceSchemas<'a> {
         }
     }
 
-    fn ident_rules(&self) -> &'static dyn IdentRules {
+    pub(super) fn ident_rules(&self) -> &'static dyn IdentRules {
         self.schema.ident_rules()
+    }
+
+    /// The schema of the database of the SELECT.
+    pub(super) fn schema(&self) -> &'a Schema {
+        self.schema
     }
 
     /// Where the table or view `qualifier.name` of a SELECT in `namespace`
     /// is, with `qualifier` None when no database name is written: the
     /// schemas that the body of such a view reads, and the namespace of the
     /// table or view. A table or view of main reads only main.
-    fn locate(
+    pub(super) fn locate(
         &self,
         namespace: NamespaceId,
         qualifier: Option<&str>,
@@ -590,7 +595,7 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
-fn extract_view_columns_inner(
+pub(super) fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
     schemas: SourceSchemas,

@@ -82,6 +82,8 @@ Renaming a column updates all references to the column in:
 
 A view or a trigger can also read the column through another view or a subquery. A column of that view or subquery that has the name of the renamed column takes the new name, and the references to it change too. A column that an alias or a column list names keeps its name, as in SQLite. SQLite does not change a view or a trigger that reads the column through another view, and refuses the rename.
 
+The rename finds the table of each name of a view or a trigger as SQLite does. A name with a database qualifier, such as `main.t.a`, names a column of a table of that database only.
+
 An ORDER BY term of a view or trigger that names an alias of the result keeps its name, as in SQLite. A term that names a column of a `*` takes the new name when that column takes it and no column has the old name after the rename, so that the term still sorts by the same column. SQLite keeps such a term and refuses the rename, because the term then names no column. When another column still has the old name, the term stays, as in SQLite, and then sorts by that column.
 
 ### Restrictions
