@@ -974,6 +974,10 @@ fn notnull_conflict_resolution(
 /// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
 /// then the generated columns, once they are computed again from those values.
 /// `include_column` picks the columns of the pass.
+///
+/// Returns whether a check of the pass can put a DEFAULT in place of a NULL.
+/// The row was converted to the types of its columns before these checks, so
+/// the caller must then convert it again before a later step reads the DEFAULT.
 fn emit_deferred_notnull_checks<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -982,7 +986,9 @@ fn emit_deferred_notnull_checks<'a>(
     skip_row_label: BranchOffset,
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
+    let mut replaces_null = false;
+
     for (idx, table_column) in target_table.table.columns().iter().enumerate() {
         if !table_column.notnull() || table_column.is_rowid_alias() {
             continue;
@@ -991,18 +997,23 @@ fn emit_deferred_notnull_checks<'a>(
             continue;
         }
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
+        let or_conflict =
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column);
+        replaces_null |=
+            matches!(or_conflict, ResolveType::Replace) && table_column.bound_default().is_some();
         emit_notnull_constraint_check(
             program,
             table_references,
             target_reg,
             table_column,
             column_ctx.table_name,
-            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
+            or_conflict,
             skip_row_label,
             &t_ctx.resolver,
         )?;
     }
-    Ok(())
+
+    Ok(replaces_null)
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
@@ -1445,6 +1456,8 @@ fn emit_update_insns<'a>(
         None
     };
 
+    let mut default_after_triggers = false;
+
     // If BEFORE UPDATE triggers fired, they may have modified the row being updated.
     // According to the SQLite documentation, the behavior in these cases is undefined:
     // https://sqlite.org/lang_createtrigger.html
@@ -1477,7 +1490,7 @@ fn emit_update_insns<'a>(
         // from the first emit_update_column_values call. In SQLite, NOT NULL
         // constraint checks happen after BEFORE triggers fire. The generated
         // columns are checked below, after they are computed again.
-        emit_deferred_notnull_checks(
+        default_after_triggers = emit_deferred_notnull_checks(
             program,
             table_references,
             &target_table,
@@ -1486,17 +1499,6 @@ fn emit_update_insns<'a>(
             t_ctx,
             |column| !column.is_generated(),
         )?;
-        // OR REPLACE can put a DEFAULT in place of a NULL.
-        if let Some(btree_table) = target_table.table.btree().filter(|btree| !btree.is_strict) {
-            emit_input_conversion(
-                program,
-                &t_ctx.resolver,
-                &btree_table,
-                start,
-                &layout,
-                StatementValues::Part,
-            )?;
-        }
     }
 
     // Populate register-to-affinity map for expression index evaluation.
@@ -1538,10 +1540,12 @@ fn emit_update_insns<'a>(
         )
     });
     if let Table::BTree(ref btree) = target_table.table {
-        // With BEFORE triggers the row was converted before them. The types of a STRICT row
-        // are checked again here, because a trigger of the dialect can assign NEW.
+        // With BEFORE triggers the row was converted before them. It is
+        // converted again here when a NOT NULL check after them can put a
+        // DEFAULT in it. The types of a STRICT row are always checked again,
+        // because a trigger of the dialect can assign NEW.
         if values_conversion != Some(RowConversionPoint::UniqueChecks)
-            && (btree.is_strict || !has_before_triggers)
+            && (btree.is_strict || !has_before_triggers || default_after_triggers)
         {
             emit_input_conversion(
                 program,
@@ -1555,7 +1559,7 @@ fn emit_update_insns<'a>(
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
             // they read the DEFAULT that OR REPLACE put in place of a NULL.
-            emit_deferred_notnull_checks(
+            let replaces_null = emit_deferred_notnull_checks(
                 program,
                 table_references,
                 &target_table,
@@ -1564,6 +1568,20 @@ fn emit_update_insns<'a>(
                 t_ctx,
                 |column| !column.is_generated(),
             )?;
+
+            // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), the row
+            // is converted again after all the NOT NULL checks, so a NOT NULL
+            // error comes before the type error of a DEFAULT.
+            if replaces_null {
+                emit_input_conversion(
+                    program,
+                    &t_ctx.resolver,
+                    btree,
+                    start,
+                    &layout,
+                    StatementValues::Part,
+                )?;
+            }
         }
         let has_check_constraints = !btree.check_constraints.is_empty();
         let cols = btree.columns();

@@ -2211,3 +2211,16 @@ test strict-type-check-runs-after-rowid-conflict-when-no-check-runs {
 expect error {
     ^UNIQUE constraint failed: t_ck_key_gen2.id
 }
+
+# OR REPLACE puts the DEFAULT in place of the NULL after the BEFORE trigger
+# fires. The DEFAULT gets the affinity of its column before the CHECK reads it.
+test check-reads-converted-default-after-before-trigger {
+    CREATE TABLE t(a INT NOT NULL DEFAULT '5', b CHECK (typeof(a) = 'integer'));
+    CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN SELECT 1; END;
+    INSERT INTO t VALUES (1, 1);
+    UPDATE OR REPLACE t SET a = NULL;
+    SELECT typeof(a), a FROM t;
+}
+expect {
+    integer|5
+}
