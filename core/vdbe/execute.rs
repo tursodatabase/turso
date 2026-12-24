@@ -19,8 +19,7 @@ use crate::schema::alter_table::{
     rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
     rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
     rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_view_sql_in_schemas,
-    RewrittenView,
+    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_views_in_schemas, RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
 use crate::schema::view::{SourceSchemas, TempViewColumns};
@@ -17157,23 +17156,19 @@ pub(super) fn op_alter_column(
                 view_namespace.database_id,
                 |schema| -> crate::Result<Vec<(NamespaceRef, String, RewrittenView)>> {
                     let rewrite = |schemas: SourceSchemas| {
-                        let mut rewrites = Vec::new();
-                        for (view_name, view) in schema.views(view_namespace.id) {
-                            if let Some(rewritten) = rewrite_view_sql_in_schemas(
-                                conn.dialect().as_ref(),
-                                &view.sql,
-                                schemas,
-                                view_namespace.id,
-                                view_database,
-                                table_name.as_str(),
-                                &target_db_name,
-                                &old_column_name,
-                                &new_name,
-                            )? {
-                                rewrites.push((view_namespace, view_name.to_string(), rewritten));
-                            }
-                        }
-                        Ok(rewrites)
+                        Ok(rewrite_views_in_schemas(
+                            conn.dialect().as_ref(),
+                            schemas,
+                            view_namespace.id,
+                            view_database,
+                            table_name.as_str(),
+                            &target_db_name,
+                            &old_column_name,
+                            &new_name,
+                        )?
+                        .into_iter()
+                        .map(|(view_name, rewritten)| (view_namespace, view_name, rewritten))
+                        .collect())
                     };
                     if view_namespace.database_id == crate::TEMP_DB_ID {
                         conn.with_schema(crate::MAIN_DB_ID, |main| {

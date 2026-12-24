@@ -109,6 +109,42 @@ mod rename_column_view {
         )
     }
 
+    /// The views of `view_namespace` of the schema of `schemas`, a namespace
+    /// of the database `view_database`, that the rename of the column
+    /// `old_column` of the table `target_table` of the database
+    /// `target_db_name` to `new_column` changes, each with its name. The
+    /// ALTER TABLE statement and the schema in memory rewrite the views with
+    /// this function, so that they agree.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_views_in_schemas(
+        dialect: &dyn crate::dialect::Dialect,
+        schemas: SourceSchemas,
+        view_namespace: NamespaceId,
+        view_database: &str,
+        target_table: &str,
+        target_db_name: &str,
+        old_column: &str,
+        new_column: &str,
+    ) -> Result<Vec<(String, RewrittenView)>> {
+        let mut rewrites = Vec::new();
+        for (view_name, view) in schemas.schema().views(view_namespace) {
+            if let Some(rewritten) = rewrite_view_sql_in_schemas(
+                dialect,
+                &view.sql,
+                schemas,
+                view_namespace,
+                view_database,
+                target_table,
+                target_db_name,
+                old_column,
+                new_column,
+            )? {
+                rewrites.push((view_name.to_string(), rewritten));
+            }
+        }
+        Ok(rewrites)
+    }
+
     /// [rewrite_view_sql_for_column_rename] of a view of any database, such
     /// as a TEMP view, which can read the renamed table of another database.
     /// `schemas` has the schemas where the body of the view finds its tables
@@ -117,7 +153,7 @@ mod rename_column_view {
     /// view, and `target_db_name` the name of the database of the renamed
     /// table.
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn rewrite_view_sql_in_schemas(
+    fn rewrite_view_sql_in_schemas(
         dialect: &dyn crate::dialect::Dialect,
         view_sql: &str,
         schemas: SourceSchemas,
@@ -1030,7 +1066,7 @@ mod rename_column_view {
     }
 }
 
-pub(crate) use rename_column_view::rewrite_view_sql_in_schemas;
+pub(crate) use rename_column_view::rewrite_views_in_schemas;
 pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
 
 /// Rewrite table-qualified column references in a CHECK constraint expression,

@@ -23,7 +23,7 @@ use super::{
 use crate::{
     schema::alter_table::{
         find_from_item, item_qualifier, rename_identifiers, rewrite_check_expr_table_refs,
-        rewrite_trigger_cmd_table_refs, rewrite_view_sql_in_schemas, FoundFromItem, RenameFromItem,
+        rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas, FoundFromItem, RenameFromItem,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1730,27 +1730,23 @@ pub(super) fn translate_alter_table(
                         resolver,
                         view_namespace.database_id,
                         |schemas| -> Result<Vec<RewrittenView>> {
-                            let mut rewrites = Vec::new();
-                            for (view_name, view) in schemas.schema().views(view_namespace.id) {
-                                if let Some(rewritten) = rewrite_view_sql_in_schemas(
-                                    connection.dialect().as_ref(),
-                                    &view.sql,
-                                    schemas,
-                                    view_namespace.id,
-                                    view_database,
-                                    table_name,
-                                    &target_db_name,
-                                    from,
-                                    col_name,
-                                )? {
-                                    rewrites.push(RewrittenView {
-                                        namespace: view_namespace,
-                                        name: view_name.to_string(),
-                                        sql: rewritten.sql,
-                                    });
-                                }
-                            }
-                            Ok(rewrites)
+                            Ok(rewrite_views_in_schemas(
+                                connection.dialect().as_ref(),
+                                schemas,
+                                view_namespace.id,
+                                view_database,
+                                table_name,
+                                &target_db_name,
+                                from,
+                                col_name,
+                            )?
+                            .into_iter()
+                            .map(|(name, rewritten)| RewrittenView {
+                                namespace: view_namespace,
+                                name,
+                                sql: rewritten.sql,
+                            })
+                            .collect())
                         },
                     )
                 };
