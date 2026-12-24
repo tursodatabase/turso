@@ -49,6 +49,11 @@ pub trait Property: Send + Sync {
         Ok(())
     }
 
+    /// Called at a power loss, before `abort_fiber`, for a fiber whose `op`
+    /// has started and has not finished. The writes of `op` can be durable
+    /// or lost. Default implementation does nothing.
+    fn stop_op(&mut self, _txn_id: Option<u64>, _op: &Operation) {}
+
     /// Called when the database is restarted (all connections closed and reopened).
     /// `persisted_sequences` contains user sequence state read from backing tables
     /// after the restart, representing what the engine should use as starting points.
@@ -212,6 +217,18 @@ impl Property for SimpleKeysDoNotDisappear {
             }
         }
         Ok(())
+    }
+
+    fn stop_op(&mut self, _txn_id: Option<u64>, op: &Operation) {
+        // The op can be durable, so forget the committed keys that it can
+        // remove, as `finish_op` does.
+        if let Operation::Delete { sql } | Operation::Update { sql } | Operation::Insert { sql } =
+            op
+        {
+            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
+                global.retain(|(table_name, _), _| !sql.contains(table_name.as_str()));
+            }
+        }
     }
 
     fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {
@@ -2529,6 +2546,57 @@ mod tests {
     }
 
     #[test]
+    fn delete_in_flight_at_power_loss_can_remove_committed_keys() {
+        let mut property = SimpleKeysDoNotDisappear::new();
+        let insert = Operation::SimpleInsert {
+            table_name: "simple_kv_0".to_string(),
+            key: "k".to_string(),
+            value_length: 1,
+        };
+        property
+            .finish_op(1, 0, None, 1, 1, &insert, &Ok(vec![]))
+            .unwrap();
+        // An autocommit DELETE is in flight at the power loss, and it is
+        // durable, so k is gone after the reopen.
+        let delete = Operation::Delete {
+            sql: "DELETE FROM simple_kv_0".to_string(),
+        };
+        property.stop_op(None, &delete);
+        property.abort_fiber(0, None).unwrap();
+        property
+            .check_after_power_loss(&mut |_| Ok(vec![]))
+            .unwrap();
+    }
+
+    #[test]
+    fn insert_in_flight_at_power_loss_can_commit_a_rolled_back_key() {
+        let mut property = RolledBackInsertsNotVisible::new();
+        let insert = Operation::SimpleInsert {
+            table_name: "t".to_string(),
+            key: "k".to_string(),
+            value_length: 1,
+        };
+        let select = Operation::SimpleSelect {
+            table_name: "t".to_string(),
+            key: "k".to_string(),
+        };
+        let done = Ok(vec![]);
+        property
+            .finish_op(1, 0, Some(1), 1, 1, &insert, &done)
+            .unwrap();
+        property
+            .finish_op(2, 0, Some(1), 2, 2, &Operation::Rollback, &done)
+            .unwrap();
+        // An autocommit insert of k is in flight at the power loss, and it
+        // is durable, so k is visible after the reopen.
+        property.stop_op(None, &insert);
+        property.abort_fiber(1, None).unwrap();
+        property.on_restart(&HashMap::new()).unwrap();
+        let row = Ok(vec![vec![Value::build_text("k"), Value::from_i64(1)]]);
+        property.finish_op(3, 0, None, 3, 3, &select, &row).unwrap();
+    }
+
+    #[test]
     fn rolled_back_key_is_visible_only_to_the_transaction_that_inserts_it_again() {
         let mut property = RolledBackInsertsNotVisible::new();
         let insert = Operation::SimpleInsert {
@@ -3306,6 +3374,24 @@ impl Property for RolledBackInsertsNotVisible {
         }
 
         Ok(())
+    }
+
+    fn stop_op(&mut self, txn_id: Option<u64>, op: &Operation) {
+        // The op can be durable. An autocommit insert can commit its key, and
+        // unstructured SQL can remove any key, as in `finish_op`.
+        match op {
+            Operation::SimpleInsert {
+                table_name, key, ..
+            } if txn_id.is_none() => {
+                let pair = (table_name.clone(), key.clone());
+                self.rolled_back.remove(&pair);
+                self.committed.insert(pair);
+            }
+            Operation::Delete { .. } | Operation::Update { .. } | Operation::Insert { .. } => {
+                self.rolled_back.clear();
+            }
+            _ => {}
+        }
     }
 
     fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {

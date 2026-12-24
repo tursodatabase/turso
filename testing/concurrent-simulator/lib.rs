@@ -1700,7 +1700,11 @@ impl Whopper {
         let fibers = self.context.fibers.drain(..).collect::<Vec<_>>();
         for (fiber_id, fiber) in fibers.iter().enumerate() {
             for prop in &self.properties {
-                prop.lock().unwrap().abort_fiber(fiber_id, fiber.txn_id)?;
+                let mut prop = prop.lock().unwrap();
+                if let Some(op) = &fiber.current_op {
+                    prop.stop_op(fiber.txn_id, op);
+                }
+                prop.abort_fiber(fiber_id, fiber.txn_id)?;
             }
         }
         for fiber in fibers {
