@@ -388,7 +388,7 @@ CI runs `make -C postgres/conformance check-gap-removals` on pull requests, with
 
 ### Issue Tests
 
-An issue test is the reproducer of an open GitHub issue. It is a normal test with an `@issue <N>` decorator, where N is the issue number. The default `expect` block is the correct answer (the SQLite answer). An optional `expect @<backend>` block is the current wrong answer of Turso on that backend:
+An issue test is the reproducer of an open GitHub issue. It is a normal test with an `@issue <N>` decorator, where N is the issue number. The default `expect` block is the correct answer: the SQLite answer, or the PostgreSQL 18 answer in a PostgreSQL frontend suite. An optional `expect @<backend>` block is the current wrong answer of Turso on that backend:
 
 ```sql
 @issue 13235
@@ -410,7 +410,7 @@ On a backend that runs Turso (`rust`, `cli` with a tursodb binary, `js` and `tur
 
 | Turso output | Result |
 |--------------|--------|
-| matches the default block | fail: `issue #N fixed: remove @issue and move the test to sqlite-sqltests/` |
+| matches the default block | fail: `issue #N fixed: remove @issue and move the test to <suite>`, where the suite is `postgres/conformance/pg-sqltests/issues/` on `tursopg` and `sqlite/conformance/sqlite-sqltests/issues/` on the other backends |
 | matches the `expect @<backend>` block | pass: the issue reproduces |
 | no `expect @<backend>` block, and any other output, an error, a panic, or a crash or a timeout of the engine process | pass: the issue reproduces |
 | has an `expect @<backend>` block and matches neither block | fail: the message names the output, the correct answer and the recorded answer |
@@ -450,7 +450,7 @@ The pretty output shows `issue #N reproduces` after a pass. In the JSON output t
 
 On a reference engine (the `postgres` and `sqlite` backends, and the `cli` backend with a `sqlite3` binary) the test checks the default block like a normal test. It ignores each `expect @<backend>` block, also the block for its own backend, because these blocks hold Turso answers.
 
-When a change fixes the issue, the test fails. The change then removes `@issue` and the override and moves the test to `sqlite/conformance/sqlite-sqltests/`, where it is a regression test.
+When a change fixes the issue, the test fails. The change then removes `@issue` and the override and moves the test to `sqlite/conformance/sqlite-sqltests/issues/` (or `postgres/conformance/pg-sqltests/issues/` for the PostgreSQL frontend), where it is a regression test.
 
 The parser rejects `@issue` together with `@compat-gap`, a second `@issue`, `@issue` before a snapshot or a matrix, and an issue number that is not a positive integer. An issue test needs no command-line flag.
 

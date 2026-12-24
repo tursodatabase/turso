@@ -56,6 +56,7 @@ endif
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
+ISSUE_REPROS := issue-repros
 SHARED_TESTS := ../../testing/shared-sqltests
 
 # Every target that reads pg-sqltests passes --compat-gaps, which turns on the
@@ -64,7 +65,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres run-issue-repros gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -95,7 +96,7 @@ endif
 
 # Check syntax of all test files
 check: build-runner
-	$(SQLTEST) check $(PG_TESTS) $(SHARED_TESTS) --compat-gaps
+	$(SQLTEST) check $(PG_TESTS) $(SHARED_TESTS) $(ISSUE_REPROS) --compat-gaps
 
 # Run all tests against a spawned tursopg server
 run: build
@@ -127,6 +128,14 @@ run-postgres: build-runner
 # make run-one-postgres FILE=pg-sqltests/select.sqltest
 run-one-postgres: build-runner
 	./with-postgres.sh sh -c '$(SQLTEST) run $(FILE) --jobs $(POSTGRES_JOBS) --backend postgres --postgres-dsn "$$PG_DSN" --compat-gaps'
+
+# Run the reproducers of open issues. PostgreSQL must give the expected
+# answers. On tursopg, a test passes while its issue reproduces, and fails when
+# the issue is fixed. Each file runs in its own process, because a reproducer
+# can crash or hang.
+run-issue-repros: build
+	./with-postgres.sh sh -c '$(SQLTEST) run $(ISSUE_REPROS) --jobs $(POSTGRES_JOBS) --backend postgres --postgres-dsn "$$PG_DSN" --compat-gaps $(ARGS)'
+	$(SQLTEST) run $(ISSUE_REPROS) --backend tursopg --binary $(TURSOPG) --isolate --timeout 60 --compat-gaps $(ARGS)
 
 # Print the counts of gap tests (known differences from PostgreSQL) as
 # Markdown tables, without running the tests.

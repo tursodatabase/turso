@@ -270,9 +270,14 @@ fn evaluate_issue_test(
 ) -> TestOutcome {
     let correct = &test.expectations.default;
     if compare(result, correct).is_match() {
+        // The regression suite of the frontend that the backend runs.
+        let suite = match backend {
+            Backend::Tursopg => "postgres/conformance/pg-sqltests/issues/",
+            _ => "sqlite/conformance/sqlite-sqltests/issues/",
+        };
         return TestOutcome::Failed {
             reason: format!(
-                "issue #{issue} fixed: remove @issue and move the test to sqlite-sqltests/\n\
+                "issue #{issue} fixed: remove @issue and move the test to {suite}\n\
                  {backend} returns {}, the correct answer",
                 crate::gap::describe_result(result)
             ),
@@ -2529,11 +2534,19 @@ mod issue_tests {
     }
 
     #[tokio::test]
+    async fn a_fixed_postgresql_issue_names_the_pg_suite() {
+        assert_failure(
+            outcome(false, Backend::Tursopg, rows("1")).await,
+            "issue #42 fixed: remove @issue and move the test to postgres/conformance/pg-sqltests/issues/",
+        );
+    }
+
+    #[tokio::test]
     async fn the_correct_answer_fails_as_fixed() {
         for with_rust_block in [true, false] {
             assert_failure(
                 outcome(with_rust_block, Backend::Rust, rows("1")).await,
-                "issue #42 fixed: remove @issue and move the test to sqlite-sqltests/",
+                "issue #42 fixed: remove @issue and move the test to sqlite/conformance/sqlite-sqltests/issues/",
             );
         }
     }
@@ -2684,7 +2697,7 @@ mod issue_tests {
                 abnormal_end_test(Backend::Rust, end)
                     .evaluate_results(vec![rows("1")], &options(Backend::Rust))
                     .await,
-                "issue #42 fixed: remove @issue and move the test to sqlite-sqltests/",
+                "issue #42 fixed: remove @issue and move the test to sqlite/conformance/sqlite-sqltests/issues/",
             );
         }
     }
