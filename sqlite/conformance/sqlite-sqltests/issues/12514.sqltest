@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12514
+# date functions with utc modifier outside Julian day range return NULL
+
+@database :memory:
+
+test issue-12514 {
+    SELECT quote(datetime('5373484.5','utc')), quote(datetime(5373484.5,'utc')), quote(strftime('%J','1e400','utc'));
+}
+expect {
+    '-4713-11-24 12:00:00'|'-4713-11-24 12:00:00'|'0'
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12972
+# HAVING and ORDER BY use a result alias where SQLite uses the table column
+
+@database :memory:
+
+test issue-12972 {
+    CREATE TABLE t(a,b); INSERT INTO t VALUES(1,2),(3,4),(3,5); SELECT a, sum(b) AS b FROM t GROUP BY a HAVING b > 5; SELECT a, sum(b) AS b FROM t GROUP BY a ORDER BY max(b);
+}
+expect {
+    1|2
+    3|9
+}

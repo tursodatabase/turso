@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13025
+# Code smell: A subquery in LIMIT, OFFSET or a join ON clause cannot read the statement's CTEs
+
+@database :memory:
+
+test issue-13025-limit {
+    WITH c AS (SELECT 5 AS z) SELECT 1 LIMIT (SELECT z FROM c);
+}
+expect {
+    1
+}
+
+test issue-13025-on {
+    WITH c AS (SELECT 1 AS z) SELECT 1 FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS b) y ON x.a = (SELECT z FROM c);
+}
+expect {
+    1
+}

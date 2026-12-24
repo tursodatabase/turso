@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12740
+# CHECK refuses schema-qualified column
+
+@database :memory:
+
+test issue-12740 {
+    CREATE TABLE t (a, b, CHECK (main.t.a > 0));
+    INSERT INTO t VALUES (1, 2);
+    SELECT a, b FROM t;
+}
+expect {
+    1|2
+}
