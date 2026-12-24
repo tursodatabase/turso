@@ -156,6 +156,32 @@ pub struct ColumnOrigin {
     pub declared_type: Option<String>,
 }
 
+/// Options that apply to one execution of a statement. A reprepare keeps
+/// them. `reset` clears them.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExecutionOptions {
+    /// Do not count the time between a returned row and the next step.
+    pause_between_rows: bool,
+    /// Per-execution timeout override:
+    /// - `None`: use connection default
+    /// - `Some(Some(duration))`: use a query-specific timeout
+    /// - `Some(None)`: disable the timeout for this execution
+    timeout_override: Option<Option<Duration>>,
+}
+
+/// Runtime state of the query timeout for the current execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum QueryTimeoutState {
+    /// There is no active deadline: the timeout is disabled or not started.
+    #[default]
+    Unarmed,
+    /// The VM runs against this deadline.
+    Armed(crate::MonotonicInstant),
+    /// A row was returned. The time until the next step does not count, and
+    /// this is the time left on the deadline.
+    Paused(Duration),
+}
+
 pub struct Statement {
     pub(crate) program: vdbe::Program,
     state: DynBox<vdbe::ProgramState>,
@@ -168,11 +194,13 @@ pub struct Statement {
     /// Busy handler state for tracking invocations and timeouts. Boxed,
     /// because few steps are busy and the state is 48 bytes.
     busy_handler_state: Option<Box<BusyHandlerState>>,
-    /// Per-execution timeout override for this statement.
-    /// - `None`: use connection default
-    /// - `Some(Some(duration))`: override with a query-specific timeout
-    /// - `Some(None)`: disable timeout for this execution
-    query_timeout_override: Option<Option<Duration>>,
+    /// Options for the current execution.
+    options: ExecutionOptions,
+    /// Query timeout state for the current execution.
+    query_timeout: QueryTimeoutState,
+    /// True once [`Self::_step`] ran for the current execution. A reprepare
+    /// keeps it. `reset` clears it.
+    execution_started: bool,
     /// True once [Self::step] has returned a [Row].
     has_returned_row: bool,
     /// Byte offset in the original SQL string where this statement ends.
@@ -308,7 +336,9 @@ impl Statement {
             query_mode,
             busy: false,
             busy_handler_state: None,
-            query_timeout_override: None,
+            options: ExecutionOptions::default(),
+            query_timeout: QueryTimeoutState::Unarmed,
+            execution_started: false,
             has_returned_row: false,
             tail_offset,
             stepped: false,
@@ -454,7 +484,21 @@ impl Statement {
     /// - `Some(Some(duration))`: use query-specific timeout
     /// - `Some(None)`: disable timeout for this execution
     pub fn set_query_timeout_override(&mut self, timeout: Option<Option<Duration>>) {
-        self.query_timeout_override = timeout;
+        self.options.timeout_override = timeout;
+    }
+
+    /// Exclude the time between returned rows from this execution's timeout.
+    ///
+    /// Call this before the first step. A reprepare keeps the option.
+    /// [`Self::reset`] clears it.
+    pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
+        if self.execution_started {
+            return Err(LimboError::InvalidArgument(
+                "pause_timeout_between_rows must be called before the first step".to_string(),
+            ));
+        }
+        self.options.pause_between_rows = true;
+        Ok(())
     }
 
     pub fn execution_state(&self) -> ProgramExecutionState {
@@ -515,25 +559,6 @@ impl Statement {
             .map(|io| crate::types::IOCompletions(io.0.clone()))
     }
 
-    fn arm_query_timeout_if_needed(&mut self) {
-        if !matches!(self.state.execution_state, ProgramExecutionState::Init)
-            || self.state.query_deadline.is_some()
-        {
-            return;
-        }
-        let timeout = match self.query_timeout_override {
-            Some(timeout_override) => timeout_override,
-            None => match self.connection.get_query_timeout_ms() {
-                0 => None,
-                millis => Some(Duration::from_millis(millis)),
-            },
-        };
-        let Some(timeout) = timeout else {
-            return;
-        };
-        self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
-    }
-
     fn release_active_root_if_counted(&mut self, statement_failed: bool) {
         if self.counted_as_active_root {
             let conn = &self.connection;
@@ -588,6 +613,9 @@ impl Statement {
         if self.analyze_refresh.is_some() {
             return self.drive_analyze_refresh(waker);
         }
+        // Restore or arm the deadline before `prepare_step` can reprepare or
+        // wait for a busy handler.
+        self.begin_step_timeout();
         if matches!(self.state.execution_state, ProgramExecutionState::Init)
             || !self.counted_as_active_root
             || self.busy_handler_state.is_some()
@@ -607,7 +635,7 @@ impl Statement {
                     ProgramStep::Row => {
                         self.state.pending_fresh_tx = None;
                         self.busy = true;
-                        self.has_returned_row = true;
+                        self.record_returned_row();
                         return Ok(StepResult::Row);
                     }
                     step => step.into(),
@@ -622,6 +650,34 @@ impl Statement {
             ),
         };
         self.finish_step(res, waker)
+    }
+
+    /// Starts or resumes the query timeout for this step. Runs before
+    /// `prepare_step`, so a reprepare keeps the restored deadline.
+    fn begin_step_timeout(&mut self) {
+        if !self.execution_started {
+            self.execution_started = true;
+            let timeout = match self.options.timeout_override {
+                Some(timeout_override) => timeout_override,
+                None => match self.connection.get_query_timeout_ms() {
+                    0 => None,
+                    millis => Some(Duration::from_millis(millis)),
+                },
+            };
+            if let Some(timeout) = timeout {
+                self.query_timeout =
+                    QueryTimeoutState::Armed(self.pager.io.current_time_monotonic() + timeout);
+            }
+        }
+        self.state.query_deadline = match self.query_timeout {
+            QueryTimeoutState::Unarmed => None,
+            QueryTimeoutState::Armed(deadline) => Some(deadline),
+            QueryTimeoutState::Paused(remaining) => {
+                let deadline = self.pager.io.current_time_monotonic() + remaining;
+                self.query_timeout = QueryTimeoutState::Armed(deadline);
+                Some(deadline)
+            }
+        };
     }
 
     /// Advance the post-ANALYZE stats refresh. Returns `IO`/`Yield` while the
@@ -700,8 +756,6 @@ impl Statement {
                 self.program.cursor_ref.len(),
             );
         }
-
-        self.arm_query_timeout_if_needed();
 
         // If we're waiting for a busy handler timeout, check if we can proceed
         if let Some(busy_state) = self.busy_handler_state.as_ref() {
@@ -787,6 +841,7 @@ impl Statement {
                 .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
             self.busy = false;
             self.busy_handler_state = None; // Reset busy state on completion
+            self.query_timeout = QueryTimeoutState::Unarmed;
             self.state.query_deadline = None;
 
             // After ANALYZE completes, refresh in-memory stats so planners can use them.
@@ -834,7 +889,7 @@ impl Statement {
         }
 
         if matches!(res, Ok(StepResult::Row)) {
-            self.has_returned_row = true;
+            self.record_returned_row();
         }
 
         if self.counted_as_active_root
@@ -898,6 +953,19 @@ impl Statement {
         // The interpreter chain carries a boxed error to keep per-row returns
         // register-sized; unbox once at the public boundary.
         res.map_err(|err| (*err).into_structured_constraint())
+    }
+
+    #[inline]
+    fn record_returned_row(&mut self) {
+        self.has_returned_row = true;
+        if !self.options.pause_between_rows {
+            return;
+        }
+        if let QueryTimeoutState::Armed(deadline) = self.query_timeout {
+            let now = self.pager.io.current_time_monotonic();
+            self.query_timeout = QueryTimeoutState::Paused(deadline.duration_since(now));
+            self.state.query_deadline = None;
+        }
     }
 
     #[inline]
@@ -1010,7 +1078,7 @@ impl Statement {
                 }
                 vdbe::StepResult::Row => continue,
                 vdbe::StepResult::Interrupt | vdbe::StepResult::Busy => {
-                    return Err(LimboError::Busy)
+                    return Err(LimboError::Busy);
                 }
             }
         }
@@ -1029,7 +1097,7 @@ impl Statement {
                     continue;
                 }
                 vdbe::StepResult::Interrupt | vdbe::StepResult::Busy => {
-                    return Err(LimboError::Busy)
+                    return Err(LimboError::Busy);
                 }
             }
         }
@@ -1288,10 +1356,12 @@ impl Statement {
         };
         // Repreparing a root statement must not make it disappear from
         // `n_active_root_statements` while it is still logically in progress.
+        // It also keeps the execution options and timeout of that execution.
         self.reset_internal(
             Some(max_registers),
             Some(cursor_count),
             self.counted_as_active_root,
+            true,
         )?;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
@@ -1639,7 +1709,7 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.reset_internal(None, None, false)
+        self.reset_internal(None, None, false, false)
             .map_err(|error| self.format_error(error))
     }
 
@@ -1724,6 +1794,9 @@ impl Statement {
             .n_change
             .store(0, std::sync::atomic::Ordering::Release);
         self.busy = false;
+        self.options = ExecutionOptions::default();
+        self.query_timeout = QueryTimeoutState::Unarmed;
+        self.execution_started = false;
         self.has_returned_row = false;
     }
 
@@ -1732,6 +1805,7 @@ impl Statement {
         max_registers: Option<usize>,
         max_cursors: Option<usize>,
         preserve_active_root_count: bool,
+        preserve_execution: bool,
     ) -> Result<()> {
         fn capture_reset_error(
             reset_error: &mut Option<LimboError>,
@@ -1902,7 +1976,19 @@ impl Statement {
         self.state.reset(max_registers, max_cursors);
         self.busy = false;
         self.busy_handler_state = None;
-        self.query_timeout_override = None;
+        if preserve_execution {
+            // `state.reset` cleared the VM deadline. Put back the deadline of
+            // the execution that continues after the reprepare.
+            self.state.query_deadline = match self.query_timeout {
+                QueryTimeoutState::Armed(deadline) => Some(deadline),
+                QueryTimeoutState::Unarmed | QueryTimeoutState::Paused(_) => None,
+            };
+        } else {
+            self.options = ExecutionOptions::default();
+            self.query_timeout = QueryTimeoutState::Unarmed;
+            self.execution_started = false;
+            self.state.query_deadline = None;
+        }
         self.has_returned_row = false;
 
         if let Some(err) = reset_error {

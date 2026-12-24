@@ -759,6 +759,7 @@ impl From<LimboError> for TursoError {
             }
             LimboError::ReadOnly => TursoError::Readonly("database is readonly".to_string()),
             LimboError::Busy => TursoError::Busy("database is locked".to_string()),
+            LimboError::Interrupt => TursoError::Interrupt("interrupted".to_string()),
             // Same-connection rejections carry SQLITE_BUSY semantics, but the
             // caller must finish/reset its own statement rather than wait.
             err @ LimboError::StatementsInProgress(_) => TursoError::Busy(err.to_string()),
@@ -1587,6 +1588,20 @@ pub struct TursoExecutionResult {
 }
 
 impl TursoStatement {
+    /// Exclude the time the caller holds each result row from this execution's timeout.
+    ///
+    /// Call this before the first step. Returns a misuse error after execution started.
+    pub fn pause_timeout_between_rows(&mut self) -> Result<(), TursoError> {
+        let _guard = self.shared.concurrent_guard.try_use()?;
+        let mut handle = self.handle.lock().unwrap();
+        let stmt = handle
+            .as_mut()
+            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
+        stmt.pause_timeout_between_rows()
+            .map_err(|error| TursoError::Misuse(error.to_string()))?;
+        Ok(())
+    }
+
     /// return amount of row modifications (insert/delete operations) made by the most recent executed statement
     pub fn n_change(&self) -> i64 {
         let handle = self.handle.lock().unwrap();
@@ -1897,6 +1912,16 @@ mod tests {
                 c::turso_status_code_t::TURSO_CONSTRAINT
             ));
         }
+    }
+
+    #[test]
+    fn interrupt_has_interrupt_status_code() {
+        let error = TursoError::from(LimboError::Interrupt);
+        assert!(matches!(&error, TursoError::Interrupt(_)), "{error:?}");
+        assert_eq!(
+            error.to_capi_code(),
+            c::turso_status_code_t::TURSO_INTERRUPT
+        );
     }
 
     #[test]
