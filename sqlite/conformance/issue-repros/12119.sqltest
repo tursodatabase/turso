@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12119
+# A missing table in a subquery is reported as a missing column of the outer query
+
+@database :memory:
+
+@issue 12119
+test issue-12119 {
+    SELECT x WHERE EXISTS (SELECT 1 FROM nosuch);
+}
+expect error {
+    no such table: nosuch
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10413
+# percentile_cont/percentile_disc return NULL instead of an error when P is out of range
+
+@database :memory:
+
+@issue 10413
+@skip-if sqlite "Turso-only feature: bundled SQLite 3.50 has no percentile functions"
+test issue-10413 {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1), (2);
+    SELECT percentile_cont(x, 1.5) FROM t;
+}
+expect error {
+    not between 0.0 and 1.0
+}

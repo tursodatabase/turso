@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12146
+# Code smell: WITHOUT ROWID tables ignore COLLATE in PRIMARY KEY(...) when comparing keys
+
+@database :memory:
+@skip-if mvcc "WITHOUT ROWID"
+@issue 12146
+test issue-12146 {
+    CREATE TABLE c(a TEXT, w, PRIMARY KEY(a COLLATE NOCASE)) WITHOUT ROWID;
+    INSERT INTO c VALUES ('A', 1);
+    INSERT INTO c VALUES ('b', 2);
+    INSERT INTO c VALUES ('a', 3);
+}
+expect error {
+    UNIQUE constraint failed
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11167
+# Code smell: ON CONFLICT DO UPDATE skips or misorders checks that plain UPDATE gets right
+
+@database :memory:
+@issue 11167
+test issue-11167-typecheck-order {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER NOT NULL, c INTEGER AS (a + 1)) STRICT;
+    INSERT INTO t(id, a, b) VALUES (1, 1, 1);
+    INSERT INTO t(id, a, b) VALUES (1, 2, 2) ON CONFLICT(id) DO UPDATE SET a = 'x', b = NULL;
+}
+expect error {
+    cannot store TEXT value in INTEGER column t.a
+}

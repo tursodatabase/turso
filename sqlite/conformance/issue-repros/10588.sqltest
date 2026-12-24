@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10588
+# JSON5 keyword (null/true/false) accepted as unquoted object key; SQLite rejects
+
+@database :memory:
+
+@issue 10588
+test issue-10588-null-key {
+    SELECT json('{null:1}');
+}
+expect error {
+}
+
+@issue 10588
+test issue-10588-true-key {
+    SELECT json('{true:1}');
+}
+expect error {
+}

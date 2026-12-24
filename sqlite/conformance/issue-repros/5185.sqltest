@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/5185
+# Validate utf8 in TEXT values
+
+@database :memory:
+
+@issue 5185
+test issue-5185 {
+    CREATE TABLE t(x TEXT);
+    INSERT INTO t VALUES (CAST(x'ff80' AS TEXT));
+    SELECT typeof(x), hex(x) FROM t;
+}
+expect {
+    text|FF80
+}
