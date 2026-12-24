@@ -1437,6 +1437,22 @@ impl RenameFromItem {
         }
     }
 
+    /// Whether `qualifier`, with the database qualifier `database` or none,
+    /// names the item, and the rename knows that the item has no column
+    /// `column`.
+    pub(crate) fn is_named_without_column(
+        &self,
+        database: Option<&str>,
+        qualifier: &str,
+        column: &str,
+    ) -> bool {
+        self.is_named(database, qualifier)
+            && self
+                .columns
+                .as_ref()
+                .is_some_and(|columns| !columns.contains(column))
+    }
+
     /// Whether `qualifier` names the item, when the database qualifier
     /// `database` is written before it or None is.
     fn is_named(&self, database: Option<&str>, qualifier: &str) -> bool {
