@@ -412,7 +412,7 @@ impl Expectations {
 }
 
 /// Database configuration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DatabaseConfig {
     /// Where the database is located
     pub location: DatabaseLocation,
@@ -421,7 +421,7 @@ pub struct DatabaseConfig {
 }
 
 /// Database location type
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DatabaseLocation {
     /// In-memory database (`:memory:`)
     Memory,

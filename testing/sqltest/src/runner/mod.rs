@@ -1,6 +1,7 @@
 use crate::backends::{BackendError, QueryResult, SqlBackend, execute_test_sql};
 use crate::comparison::{ComparisonResult, compare};
 use crate::matrix_oracle::{OracleOutcome, run_oracle};
+use crate::output::OutputFormat;
 use crate::parser::ast::{
     Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation, Requirement,
     Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
@@ -953,7 +954,7 @@ async fn load_single_file(
 }
 
 /// Result of running a single test
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TestResult {
     /// Test name
     pub(crate) name: String,
@@ -968,7 +969,7 @@ pub struct TestResult {
 }
 
 /// Outcome of a test
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TestOutcome {
     /// Test passed
     Passed,
@@ -998,7 +999,7 @@ impl TestOutcome {
         matches!(self, TestOutcome::Passed | TestOutcome::KnownIssue { .. })
     }
 
-    fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         matches!(
             self,
             TestOutcome::Failed { .. } | TestOutcome::SnapshotMismatch { .. }
@@ -1009,7 +1010,7 @@ impl TestOutcome {
         matches!(self, TestOutcome::Skipped { .. })
     }
 
-    fn is_error(&self) -> bool {
+    pub(crate) fn is_error(&self) -> bool {
         matches!(self, TestOutcome::Error { .. })
     }
 
@@ -1183,13 +1184,9 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         self
     }
 
-    /// Spawn all test tasks for a parsed file, returning futures
-    fn spawn_file_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    /// The tests of a parsed file that this run selects, with their options
+    fn file_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(TestCase, RunOptions)> {
+        let mut jobs = Vec::new();
         let backend_type = self.backend.backend_type();
         let backend_capabilities = self.backend.capabilities();
 
@@ -1211,8 +1208,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     }
                 }
 
-                let backend = Arc::clone(&self.backend);
-                let semaphore = Arc::clone(&self.semaphore);
                 let test = test.clone();
 
                 // Upgrade :memory: to :temp: when cross-check is enabled for this test
@@ -1240,27 +1235,20 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         && self.backend.supports_materialized_view_verification(),
                 };
 
-                futures.push(tokio::spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.unwrap();
-                    run_single(backend, test, options).await
-                }));
+                jobs.push((test, options));
             }
         }
 
-        futures
+        jobs
     }
 
-    /// Spawn all snapshot test tasks for a parsed file, returning futures
-    fn spawn_snapshot_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    /// The snapshot tests of a parsed file that this run selects, with their options
+    fn snapshot_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(SnapshotCase, RunOptions)> {
+        let mut jobs = Vec::new();
 
         // Skip all snapshots if backend doesn't support them (e.g., sqlite3 CLI)
         if !self.backend.supports_snapshots() {
-            return futures;
+            return jobs;
         }
 
         let backend_type = self.backend.backend_type();
@@ -1292,8 +1280,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     }
                 }
 
-                let backend = Arc::clone(&self.backend);
-                let semaphore = Arc::clone(&self.semaphore);
                 let snapshot = snapshot.clone();
 
                 let options = RunOptions {
@@ -1312,28 +1298,21 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     verify_materialized_views: false,
                 };
 
-                futures.push(tokio::spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.unwrap();
-                    run_single(backend, snapshot, options).await
-                }));
+                jobs.push((snapshot, options));
             }
         }
 
-        futures
+        jobs
     }
 
-    /// Spawn all matrix expansions for a parsed file, returning futures.
+    /// The matrix expansions of a parsed file that this run selects, with their options.
     /// Matrix cases run only on the Rust backend: the oracle comparison
     /// renders both engines' values through that backend's formatting.
-    fn spawn_matrix_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    fn matrix_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(MatrixRunCase, RunOptions)> {
+        let mut jobs = Vec::new();
         let backend_type = self.backend.backend_type();
         if backend_type != Backend::Rust {
-            return futures;
+            return jobs;
         }
         let backend_capabilities = self.backend.capabilities();
 
@@ -1347,8 +1326,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         }
                     }
 
-                    let backend = Arc::clone(&self.backend);
-                    let semaphore = Arc::clone(&self.semaphore);
                     let case = MatrixRunCase {
                         name: expansion.name,
                         sql: expansion.sql,
@@ -1371,15 +1348,28 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         verify_materialized_views: false,
                     };
 
-                    futures.push(tokio::spawn(async move {
-                        let _permit = semaphore.acquire_owned().await.unwrap();
-                        run_single(backend, case, options).await
-                    }));
+                    jobs.push((case, options));
                 }
             }
         }
 
-        futures
+        jobs
+    }
+
+    /// Spawn one task for each job. A task waits for a permit of the semaphore before it runs.
+    fn spawn_jobs<R: Runnable>(
+        &self,
+        jobs: Vec<(R, RunOptions)>,
+        futures: &FuturesUnordered<tokio::task::JoinHandle<TestResult>>,
+    ) {
+        for (test, options) in jobs {
+            let backend = Arc::clone(&self.backend);
+            let semaphore = Arc::clone(&self.semaphore);
+            futures.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await.unwrap();
+                run_single(backend, test, options).await
+            }));
+        }
     }
 
     /// Run all tests in a file
@@ -1389,11 +1379,9 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         test_file: &TestFile,
     ) -> Result<FileResult, BackendError> {
         let start = Instant::now();
-        let futures = self.spawn_file_tests(path, test_file);
-        for future in self.spawn_matrix_tests(path, test_file) {
-            futures.push(future);
-        }
-        let mut futures = futures;
+        let mut futures = FuturesUnordered::new();
+        self.spawn_jobs(self.file_tests(path, test_file), &futures);
+        self.spawn_jobs(self.matrix_tests(path, test_file), &futures);
 
         let mut results = Vec::new();
         while let Some(result) = futures.next().await {
@@ -1425,69 +1413,87 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
     }
 
     /// Run tests from multiple paths (files or directories) - all in parallel
-    /// The callback is called for each test result as it completes
+    /// `output` gets each test result as it completes
     ///
     /// This is a convenience method that loads and runs tests in one call.
     /// For more control (e.g., to inspect files before running), use
     /// `load_test_files` followed by `run_loaded_tests`.
-    pub async fn run_paths<F>(
+    #[cfg(test)]
+    async fn run_paths(
         &self,
         paths: &[PathBuf],
-        on_result: F,
-    ) -> Result<Vec<FileResult>, BackendError>
-    where
-        F: FnMut(&TestResult),
-    {
+        output: &mut dyn OutputFormat,
+    ) -> Result<Vec<FileResult>, BackendError> {
         let loaded = load_test_files(paths, &crate::parser::reject_compat_gap).await?;
-        self.run_loaded_tests(loaded, on_result).await
+        self.run_loaded_tests(loaded, output).await
     }
 
     /// Run pre-loaded test files
     ///
     /// Use this when you need to inspect the test files before running
     /// (e.g., to check for default database needs).
-    pub(crate) async fn run_loaded_tests<F>(
+    ///
+    /// `output` gets the selected tests before any of them runs, and then each
+    /// test result as it completes.
+    pub(crate) async fn run_loaded_tests(
         &self,
         loaded: LoadedTests,
-        mut on_result: F,
-    ) -> Result<Vec<FileResult>, BackendError>
-    where
-        F: FnMut(&TestResult),
-    {
+        output: &mut dyn OutputFormat,
+    ) -> Result<Vec<FileResult>, BackendError> {
         let start = Instant::now();
 
         // Report any parse/read errors
         for error_result in &loaded.errors {
             for result in &error_result.results {
-                on_result(result);
+                output.write_test(result);
+                output.flush();
             }
         }
         if self.config.fail_fast && !loaded.errors.is_empty() {
             return Ok(loaded.errors);
         }
 
+        let jobs: Vec<_> = loaded
+            .files
+            .iter()
+            .map(|(path, test_file)| {
+                (
+                    self.file_tests(path, test_file),
+                    self.snapshot_tests(path, test_file),
+                    self.matrix_tests(path, test_file),
+                )
+            })
+            .collect();
+        // Report all selected tests before the first one starts: a test can end
+        // the process, and the parent of an isolated run must know which tests
+        // did not report a result.
+        for (tests, snapshots, matrices) in &jobs {
+            let names = tests
+                .iter()
+                .map(|(test, options)| (test.name(), options))
+                .chain(
+                    snapshots
+                        .iter()
+                        .map(|(test, options)| (test.name(), options)),
+                )
+                .chain(
+                    matrices
+                        .iter()
+                        .map(|(test, options)| (test.name(), options)),
+                );
+            for (name, options) in names {
+                output.write_planned(&options.file_path, name, &options.db_config);
+            }
+        }
+        output.flush();
+
         // Spawn ALL test tasks from ALL files at once into a single FuturesUnordered
         let mut all_futures: FuturesUnordered<tokio::task::JoinHandle<TestResult>> =
             FuturesUnordered::new();
-
-        for (path, test_file) in &loaded.files {
-            // Spawn regular tests
-            let file_futures = self.spawn_file_tests(path, test_file);
-            for future in file_futures {
-                all_futures.push(future);
-            }
-
-            // Spawn snapshot tests
-            let snapshot_futures = self.spawn_snapshot_tests(path, test_file);
-            for future in snapshot_futures {
-                all_futures.push(future);
-            }
-
-            // Spawn matrix expansions
-            let matrix_futures = self.spawn_matrix_tests(path, test_file);
-            for future in matrix_futures {
-                all_futures.push(future);
-            }
+        for (tests, snapshots, matrices) in jobs {
+            self.spawn_jobs(tests, &all_futures);
+            self.spawn_jobs(snapshots, &all_futures);
+            self.spawn_jobs(matrices, &all_futures);
         }
 
         // Collect results, grouped by file
@@ -1512,13 +1518,15 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         },
                         duration: Duration::ZERO,
                     };
-                    on_result(&result);
+                    output.write_test(&result);
+                    output.flush();
                     continue;
                 }
             };
 
             // Call the callback with each result as it completes
-            on_result(&test_result);
+            output.write_test(&test_result);
+            output.flush();
 
             let stop = self.config.fail_fast
                 && (test_result.outcome.is_failed() || test_result.outcome.is_error());
@@ -1739,7 +1747,10 @@ expect {
         .with_config(config);
 
         let results = runner
-            .run_paths(&[dir.path().to_path_buf()], |_| {})
+            .run_paths(
+                &[dir.path().to_path_buf()],
+                crate::create_output(crate::Format::Json).as_mut(),
+            )
             .await
             .unwrap();
 
@@ -1789,7 +1800,10 @@ expect {
         })
         .with_config(config);
 
-        let results = runner.run_loaded_tests(loaded, |_| {}).await.unwrap();
+        let results = runner
+            .run_loaded_tests(loaded, crate::create_output(crate::Format::Json).as_mut())
+            .await
+            .unwrap();
 
         let summary = summarize(Instant::now(), &results);
         assert_eq!(summary.failed, 1);

@@ -214,6 +214,8 @@ impl RustDatabaseInstance {
         sql: &str,
         verify_materialized_views: bool,
     ) -> Result<QueryResult, turso::Error> {
+        #[cfg(debug_assertions)]
+        inject_debug_fault(sql);
         let mut all_rows = Vec::new();
         let mut remaining = sql;
 
@@ -397,6 +399,25 @@ impl RustDatabaseInstance {
                 "materialized-view invariant failed after statement:\n  {checkpoint_sql}\n\n{}",
                 failures.join("\n\n")
             )))
+        }
+    }
+}
+
+/// Test-only faults for the tests of `sqltest run --isolate`: when the
+/// `SQLTEST_DEBUG_FAULTS` environment variable is set, SQL that contains
+/// `'sqltest-debug-abort'` aborts the process, and SQL that contains
+/// `'sqltest-debug-hang'` blocks forever.
+#[cfg(debug_assertions)]
+fn inject_debug_fault(sql: &str) {
+    if std::env::var_os("SQLTEST_DEBUG_FAULTS").is_none() {
+        return;
+    }
+    if sql.contains("'sqltest-debug-abort'") {
+        std::process::abort();
+    }
+    if sql.contains("'sqltest-debug-hang'") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
         }
     }
 }

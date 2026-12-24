@@ -1,7 +1,9 @@
 use super::{OutputFormat, outcome_symbol};
+use crate::parser::ast::DatabaseConfig;
 use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
 use owo_colors::{OwoColorize, Style, Styled};
 use std::io::{self, Write};
+use std::path::Path;
 
 /// Pretty human-readable output
 pub(super) struct PrettyOutput {
@@ -41,6 +43,8 @@ impl Default for PrettyOutput {
 }
 
 impl OutputFormat for PrettyOutput {
+    fn write_planned(&mut self, _file: &Path, _name: &str, _database: &DatabaseConfig) {}
+
     fn write_test(&mut self, result: &TestResult) {
         let file_str = result.file.display().to_string();
 

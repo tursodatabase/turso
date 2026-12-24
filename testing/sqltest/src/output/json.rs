@@ -1,8 +1,11 @@
 use super::OutputFormat;
+use crate::isolate::ChildLine;
+use crate::parser::ast::DatabaseConfig;
 use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// JSON output for machine consumption
 pub(super) struct JsonOutput {
@@ -56,6 +59,8 @@ struct JsonReport {
 }
 
 impl OutputFormat for JsonOutput {
+    fn write_planned(&mut self, _file: &Path, _name: &str, _database: &DatabaseConfig) {}
+
     fn write_test(&mut self, result: &TestResult) {
         let (outcome, reason) = match &result.outcome {
             TestOutcome::Passed => ("passed".to_string(), None),
@@ -129,4 +134,44 @@ impl OutputFormat for JsonOutput {
     fn flush(&mut self) {
         // JSON output is done all at once in write_summary
     }
+}
+
+/// The output of the child of an isolated run: one JSON line for each selected
+/// test and each result, written at once, so that the parent gets the lines
+/// that the child wrote before a crash.
+pub(super) struct JsonLinesOutput;
+
+impl JsonLinesOutput {
+    fn write_line(&self, line: &ChildLine) {
+        let json = serde_json::to_string(line).expect("a child line serializes to JSON");
+        let mut stdout = std::io::stdout().lock();
+        // The parent sees a missing line as a missing result.
+        let _ = writeln!(stdout, "{json}");
+        let _ = stdout.flush();
+    }
+}
+
+impl OutputFormat for JsonLinesOutput {
+    fn write_planned(&mut self, _file: &Path, name: &str, database: &DatabaseConfig) {
+        self.write_line(&ChildLine::Planned {
+            name: name.to_string(),
+            database: database.clone(),
+        });
+    }
+
+    fn write_test(&mut self, result: &TestResult) {
+        self.write_line(&ChildLine::Result(result.clone()));
+    }
+
+    fn write_file(&mut self, result: &FileResult) {
+        for test_result in &result.results {
+            self.write_test(test_result);
+        }
+    }
+
+    fn write_summary(&mut self, _summary: &RunSummary) {
+        self.write_line(&ChildLine::Done);
+    }
+
+    fn flush(&mut self) {}
 }

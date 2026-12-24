@@ -1,4 +1,5 @@
 use crate::gap::GapReport;
+use crate::isolate::{IsolatedRun, run_isolated};
 use crate::{
     BackendError, DefaultDatabaseResolver, FileResult, Format, LoadedTests, OutputFormat,
     ParseError, RunnerConfig, SnapshotUpdateMode, SqlBackend, TestRunner,
@@ -10,6 +11,7 @@ use async_trait::async_trait;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use miette::{NamedSource, Report};
 use owo_colors::OwoColorize;
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,7 +66,9 @@ enum Commands {
         #[arg(short, long, default_value = "pretty")]
         output: String,
 
-        /// Timeout per query in seconds (not used with --backend rust)
+        /// Timeout in seconds: per query with --backend cli, js, tursopg and
+        /// postgres, and per test file with --isolate. Without --isolate,
+        /// --backend rust does not use it.
         #[arg(long, default_value_t = 90)]
         timeout: u64,
 
@@ -105,6 +109,18 @@ enum Commands {
         /// them a `@compat-gap` test does not parse.
         #[arg(long)]
         compat_gaps: bool,
+
+        /// Run each test file in its own process. A crash or a hang then
+        /// fails only the tests of that file: the runner kills a process
+        /// after --timeout seconds, and each test of the file without a
+        /// result fails with the cause and the last lines of stderr.
+        #[arg(long)]
+        isolate: bool,
+
+        /// Run as the child process of --isolate: write JSON lines that the
+        /// parent reads
+        #[arg(long, hide = true)]
+        isolate_child: bool,
     },
 
     /// Print the gap-test counts of test files as Markdown tables, without
@@ -248,13 +264,9 @@ impl BackendRun<'_> {
         self,
         backend: B,
     ) -> Result<Vec<FileResult>, BackendError> {
-        let output = self.output;
         TestRunner::new(backend)
             .with_config(self.config)
-            .run_loaded_tests(self.loaded, |result| {
-                output.write_test(result);
-                output.flush();
-            })
+            .run_loaded_tests(self.loaded, self.output.as_mut())
             .await
     }
 }
@@ -305,6 +317,8 @@ pub async fn run(flavor: &dyn Flavor) -> ExitCode {
             postgres_dsn,
             fail_fast,
             compat_gaps,
+            isolate,
+            isolate_child,
         } => {
             let backend = backend.unwrap_or_else(|| flavor.default_backend().to_string());
             run_tests(
@@ -325,6 +339,8 @@ pub async fn run(flavor: &dyn Flavor) -> ExitCode {
                 postgres_dsn,
                 fail_fast,
                 compat_gaps,
+                isolate,
+                isolate_child,
             )
             .await
         }
@@ -369,6 +385,8 @@ async fn run_tests(
     postgres_dsn: Option<String>,
     fail_fast: bool,
     compat_gaps: bool,
+    isolate: bool,
+    isolate_child: bool,
 ) -> ExitCode {
     match (&postgres_dsn, backend_type.as_str()) {
         (None, "postgres") => {
@@ -417,6 +435,7 @@ async fn run_tests(
 
     // Parse output format
     let format: Format = match output_format.parse() {
+        Ok(_) if isolate_child => Format::JsonLines,
         Ok(f) => f,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -444,10 +463,66 @@ async fn run_tests(
         GapReport::default()
     };
 
+    // The children of an isolated run make the databases that they need.
     let resolver = match flavor.prepare_databases(&loaded, mvcc).await {
+        _ if isolate => None,
         Ok(resolver) => resolver,
         Err(code) => return code,
     };
+
+    let isolated = isolate.then(|| {
+        let mut args: Vec<OsString> = vec![
+            "--isolate-child".into(),
+            "--output".into(),
+            "json".into(),
+            "--backend".into(),
+            backend_type.clone().into(),
+            "--binary".into(),
+            binary.clone().into(),
+            "--node".into(),
+            node.clone().into(),
+            "--jobs".into(),
+            jobs.to_string().into(),
+            "--timeout".into(),
+            timeout.to_string().into(),
+            "--snapshot-mode".into(),
+            snapshot_mode.to_string().into(),
+        ];
+        let options = [
+            ("--js-script", js_script.clone().map(OsString::from)),
+            ("--filter", filter.clone().map(OsString::from)),
+            (
+                "--snapshot-filter",
+                snapshot_filter.clone().map(OsString::from),
+            ),
+            (
+                "--cross-check-binary",
+                cross_check_binary.clone().map(OsString::from),
+            ),
+            ("--postgres-dsn", postgres_dsn.clone().map(OsString::from)),
+        ];
+        for (flag, value) in options {
+            if let Some(value) = value {
+                args.push(flag.into());
+                args.push(value);
+            }
+        }
+        for (flag, on) in [
+            ("--mvcc", mvcc),
+            ("--fail-fast", fail_fast),
+            ("--compat-gaps", compat_gaps),
+        ] {
+            if on {
+                args.push(flag.into());
+            }
+        }
+        IsolatedRun {
+            child_args: args,
+            jobs,
+            timeout: Duration::from_secs(timeout),
+            fail_fast,
+        }
+    });
 
     // Create runner config
     let mut config = RunnerConfig::default()
@@ -471,6 +546,10 @@ async fn run_tests(
 
     // Run tests based on backend selection
     let results = match backend_type.as_str() {
+        _ if isolated.is_some() => {
+            let isolated = isolated.expect("the guard checks it");
+            run_isolated(loaded, isolated, output.as_mut()).await
+        }
         "cli" => {
             let mut backend = CliBackend::new(&binary)
                 .with_timeout(Duration::from_secs(timeout))
@@ -479,12 +558,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "js" => {
             // Default: script is in the bindings/javascript directory
@@ -536,12 +610,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "tursopg" => {
             // --binary defaults to tursodb for the cli backend; for tursopg the
@@ -557,12 +626,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "postgres" => {
             let dsn = postgres_dsn.expect("--postgres-dsn is checked above");
@@ -575,12 +639,7 @@ async fn run_tests(
             };
             let role_cleanup = backend.role_cleanup();
             let runner = TestRunner::new(backend).with_config(config);
-            let results = runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await;
+            let results = runner.run_loaded_tests(loaded, output.as_mut()).await;
             if let Err(e) = role_cleanup.drop_roles_created_by_the_run().await {
                 eprintln!("Error: cannot drop the roles that the tests created: {e}");
                 return ExitCode::from(2);

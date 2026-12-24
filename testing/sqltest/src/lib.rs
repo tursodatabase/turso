@@ -4,6 +4,7 @@ mod comparison;
 pub mod format_real;
 mod gap;
 mod gap_removals;
+mod isolate;
 mod matrix_oracle;
 pub mod output;
 pub mod parser;

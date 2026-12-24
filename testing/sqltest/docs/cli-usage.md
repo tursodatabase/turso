@@ -48,9 +48,10 @@ sqltest run <PATHS>... [OPTIONS]
 | `--binary <PATH>` | | `tursodb` | Path to the tursodb CLI binary |
 | `--fail-fast` | | | Stop at the first failed test or error |
 | `--filter <PATTERN>` | `-f` | | Filter tests by name (glob pattern) |
-| `--jobs <N>` | `-j` | CPU count | Maximum concurrent test jobs |
+| `--isolate` | | | Run each test file in its own process (see [Isolated runs](#isolated-runs)) |
+| `--jobs <N>` | `-j` | CPU count | Maximum concurrent test jobs. With `--isolate`, also the maximum number of concurrent processes |
 | `--output <FORMAT>` | `-o` | `pretty` | Output format: `pretty` or `json` |
-| `--timeout <SECS>` | | `30` | Timeout per query in seconds |
+| `--timeout <SECS>` | | `90` | Timeout in seconds: per query with the `cli`, `js`, `tursopg` and `postgres` backends, and per test file with `--isolate`. Without `--isolate`, the `rust` backend does not use it |
 | `--postgres-dsn <URL>` | | | With `--backend postgres`: the URL of the PostgreSQL server, for example `postgres://sqltest@127.0.0.1:5432/postgres` |
 
 #### Backends
@@ -64,6 +65,18 @@ sqltest run <PATHS>... [OPTIONS]
 | `tursopg` | A `tursopg` server that `--binary` names. The runner starts one server for each test database. |
 | `tursopg-embedded` | The PostgreSQL frontend, in the runner process. Only `sqltest-pg` has it. |
 | `postgres` | The real PostgreSQL server at `--postgres-dsn` |
+
+#### Isolated runs
+
+The `rust` and `tursopg-embedded` backends run the tests in the runner process.
+The runner catches a panic, but a stack overflow, an abort or a segfault stops
+the run, and a hang blocks it. With `--isolate`, each test file runs in a child
+process: the same binary with the same options, for that one file. The runner
+kills a child after `--timeout` seconds. When a child stops before it completes
+the file, each test of the file that has no result fails. The reason tells what
+occurred, for example `timeout after 90s` or `process killed by signal 11`, and
+shows the last lines of the stderr of the child. Each child makes the default
+databases and fixtures that its file needs.
 
 #### Examples
 
@@ -89,6 +102,9 @@ sqltest run sqlite/conformance/sqlite-sqltests/ -j 4
 
 # JSON output for CI
 sqltest run sqlite/conformance/sqlite-sqltests/ -o json
+
+# Run each file in its own process, and kill a file after 60 seconds
+sqltest run sqlite/conformance/sqlite-sqltests/ --isolate --timeout 60
 
 # Run the PostgreSQL corpus against a real PostgreSQL server
 sqltest run postgres/conformance/pg-sqltests/ --backend postgres \
