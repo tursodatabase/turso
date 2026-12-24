@@ -187,6 +187,7 @@ impl Parser {
                     | Token::AtCrossCheckIntegrity
                     | Token::AtSqliteReference
                     | Token::AtGap
+                    | Token::AtIssue
                     | Token::AtVar
                     | Token::Test
                     | Token::Snapshot
@@ -342,6 +343,7 @@ impl Parser {
         let mut sqlite_reference = false;
         let mut matrix_vars: Vec<MatrixVar> = Vec::new();
         let mut gap: Option<String> = None;
+        let mut issue: Option<u64> = None;
 
         // Parse decorators
         loop {
@@ -422,12 +424,30 @@ impl Parser {
                     gap = Some(self.expect_string()?);
                     self.skip_newlines_and_comments();
                 }
+                Some(Token::AtIssue) => {
+                    self.advance();
+                    if issue.is_some() {
+                        return Err(self.error("a test takes one @issue number".to_string()));
+                    }
+                    issue = Some(self.expect_issue_number()?);
+                    self.skip_newlines_and_comments();
+                }
                 _ => break,
             }
         }
 
         if gap.is_some() && !matches!(self.peek(), Some(Token::Test)) {
             return Err(self.error("@compat-gap is only valid before a test".to_string()));
+        }
+        if issue.is_some() && !matches!(self.peek(), Some(Token::Test)) {
+            return Err(self.error("@issue is only valid before a test".to_string()));
+        }
+        if issue.is_some() && gap.is_some() {
+            return Err(self.error(
+                "a test cannot have both @issue and @compat-gap: a gap records a difference \
+                 from PostgreSQL, an issue records a bug that a fix removes"
+                    .to_string(),
+            ));
         }
         // Now check if it's a test, snapshot or matrix
         if !matrix_vars.is_empty() && !matches!(self.peek(), Some(Token::Matrix)) {
@@ -573,6 +593,7 @@ impl Parser {
                     sql,
                     expectations: Expectations { default, overrides },
                     gap,
+                    issue,
                     modifiers: CaseModifiers {
                         setups: test_setups,
                         skip,
@@ -604,6 +625,30 @@ impl Parser {
             return Err(self.error(SQLSTATE_PLACEMENT_ERROR.to_string()));
         }
         Ok(Some(code))
+    }
+
+    fn expect_issue_number(&mut self) -> Result<u64, ParseError> {
+        let word = match self.peek() {
+            Some(Token::DigitWord(word)) => word.clone(),
+            Some(token) => {
+                return Err(self.error(format!(
+                    "expected a positive issue number after @issue, got {token}"
+                )));
+            }
+            None => {
+                return Err(self
+                    .error("expected a positive issue number after @issue, got EOF".to_string()));
+            }
+        };
+        match word.parse::<u64>() {
+            Ok(number) if number > 0 => {
+                self.advance();
+                Ok(number)
+            }
+            _ => Err(self.error(format!(
+                "invalid issue number '{word}': an issue number is a positive integer"
+            ))),
+        }
     }
 
     fn expect_sqlstate_code(&mut self) -> Result<String, ParseError> {
@@ -2497,5 +2542,58 @@ snapshot trigger-plan {
         if let Err(ParseError::ValidationError { message, .. }) = result {
             assert!(message.contains("2 SQL statements"));
         }
+    }
+
+    #[test]
+    fn issue_decorator_records_the_issue_number() {
+        let file = parse(
+            "@database :memory:\n\n@issue 1234\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust {\n    2\n}\n",
+        )
+        .unwrap();
+        assert_eq!(file.tests[0].issue, Some(1234));
+        let file = parse("@database :memory:\n\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\n")
+            .unwrap();
+        assert_eq!(file.tests[0].issue, None);
+    }
+
+    #[test]
+    fn issue_decorator_rejects_invalid_uses() {
+        let cases = [
+            ("@issue 0", "positive integer"),
+            ("@issue 12a", "positive integer"),
+            ("@issue 1.5", "positive issue number"),
+            ("@issue abc", "positive issue number"),
+            ("@issue \"12\"", "positive issue number"),
+            ("@issue 99999999999999999999", "positive integer"),
+            ("@issue 1\n@issue 2", "one @issue"),
+            (
+                "@issue 1\n@compat-gap \"type:bool\"",
+                "both @issue and @compat-gap",
+            ),
+            (
+                "@compat-gap \"type:bool\"\n@issue 1",
+                "both @issue and @compat-gap",
+            ),
+        ];
+        for (decorators, expected) in cases {
+            let input = format!(
+                "@database :memory:\n\n{decorators}\ntest t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n"
+            );
+            let err = crate::gap::parse_with_gap_lints(&input)
+                .expect_err(&format!("{decorators} must not parse"));
+            assert!(format!("{err}").contains(expected), "{decorators}: {err}");
+        }
+        assert!(
+            parse(
+                "@database :memory:\n\n@issue -1\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\n"
+            )
+            .is_err()
+        );
+        let err = parse("@database :memory:\n\n@issue 1\nsnapshot s {\n    SELECT 1;\n}\n")
+            .expect_err("@issue on a snapshot must not parse");
+        assert!(
+            format!("{err}").contains("only valid before a test"),
+            "{err}"
+        );
     }
 }

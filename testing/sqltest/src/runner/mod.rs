@@ -87,6 +87,14 @@ trait Runnable: Clone + Send + 'static {
     /// Get all SQL queries to execute.
     fn queries_to_execute(&self) -> Vec<String>;
 
+    /// The outcome of an item whose run ended abnormally: it panicked, or the
+    /// backend failed to execute its SQL. `message` tells what occurred.
+    fn abnormal_end_outcome(&self, message: &str, _options: &RunOptions) -> TestOutcome {
+        TestOutcome::Error {
+            message: message.to_string(),
+        }
+    }
+
     /// Evaluate the execution results and return the outcome.
     /// The results correspond to the queries returned by `queries_to_execute()`.
     async fn evaluate_results(
@@ -172,12 +180,90 @@ impl Runnable for TestCase {
         if self.gap.is_some() && options.backend_type == Backend::Tursopg {
             return evaluate_gap_test(self, result);
         }
-        let expectation = self.expectations.for_backend(options.backend_type);
+        if let Some(issue) = self.issue
+            && !runs_reference_engine(options)
+        {
+            return evaluate_issue_test(self, issue, result, options.backend_type);
+        }
+        // The overrides of an `@issue` test are Turso answers, also the one for
+        // the backend of a reference engine.
+        let expectation = match self.issue {
+            Some(_) => &self.expectations.default,
+            None => self.expectations.for_backend(options.backend_type),
+        };
         let comparison = compare(result, expectation);
         match comparison {
             ComparisonResult::Match => TestOutcome::Passed,
             ComparisonResult::Mismatch { reason } => TestOutcome::Failed { reason },
         }
+    }
+
+    /// On a Turso backend, a panic, a crash or a timeout is a wrong answer of
+    /// an `@issue` test.
+    fn abnormal_end_outcome(&self, message: &str, options: &RunOptions) -> TestOutcome {
+        let message = message.to_string();
+        match self.issue {
+            Some(issue) if !runs_reference_engine(options) => {
+                let result = QueryResult {
+                    rows: Vec::new(),
+                    error: Some(message),
+                    sqlstate: None,
+                };
+                evaluate_issue_test(self, issue, &result, options.backend_type)
+            }
+            _ => TestOutcome::Error { message },
+        }
+    }
+}
+
+/// Whether the backend of a run is a reference engine. The default `expect`
+/// block of an `@issue` test is the answer of the reference engine, so a
+/// reference engine checks that block like a normal test. A backend that is
+/// not a reference engine runs Turso.
+fn runs_reference_engine(options: &RunOptions) -> bool {
+    match options.backend_type {
+        Backend::Postgres | Backend::Sqlite => true,
+        Backend::Cli => options.backend_is_sqlite,
+        Backend::Rust | Backend::Js | Backend::Tursopg => false,
+    }
+}
+
+/// Evaluates an `@issue` test on a Turso backend. The default block is the
+/// correct answer and is checked first, so that a fixed issue fails the run.
+/// The `expect @<backend>` block, if there is one, is the current wrong answer.
+/// Without that block, any answer other than the correct one reproduces the
+/// issue.
+fn evaluate_issue_test(
+    test: &TestCase,
+    issue: u64,
+    result: &QueryResult,
+    backend: Backend,
+) -> TestOutcome {
+    let correct = &test.expectations.default;
+    if compare(result, correct).is_match() {
+        return TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue} fixed: remove @issue and move the test to sqlite-sqltests/\n\
+                 {backend} returns {}, the correct answer",
+                crate::gap::describe_result(result)
+            ),
+        };
+    }
+    let Some(recorded) = test.expectations.overrides.get(&backend) else {
+        return TestOutcome::KnownIssue { issue };
+    };
+    match compare(result, recorded) {
+        ComparisonResult::Match => TestOutcome::KnownIssue { issue },
+        ComparisonResult::Mismatch { reason } => TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue}: {backend} returns {actual}, correct answer {correct}, recorded \
+                 {backend} answer {recorded}; {backend} gives neither answer (the comparison \
+                 below is against the `expect @{backend}` block)\n{reason}",
+                actual = crate::gap::describe_result(result),
+                correct = crate::gap::describe_expectation(correct),
+                recorded = crate::gap::describe_expectation(recorded),
+            ),
+        },
     }
 }
 
@@ -557,6 +643,8 @@ async fn run_single<B: SqlBackend, R: Runnable>(
     let item_name = test.name().to_string();
     let file_path_for_panic = options.file_path.clone();
     let db_config_for_panic = options.db_config.clone();
+    let test_for_panic = test.clone();
+    let options_for_panic = options.clone();
 
     let test_future = async move {
         // Check if skipped (per-item skip overrides global skip)
@@ -660,13 +748,19 @@ async fn run_single<B: SqlBackend, R: Runnable>(
                 Ok(r) => results.push(r),
                 Err(e) => {
                     let _ = db.close().await;
+                    let message = format!("execution failed: {e}");
+                    // A crash or a timeout of the engine process.
+                    let outcome = match e {
+                        BackendError::Execute(_) | BackendError::Timeout(_) => {
+                            test.abnormal_end_outcome(&message, &options)
+                        }
+                        _ => TestOutcome::Error { message },
+                    };
                     return TestResult {
                         name: test.name().to_string(),
                         file: options.file_path,
                         database: options.db_config,
-                        outcome: TestOutcome::Error {
-                            message: format!("execution failed: {e}"),
-                        },
+                        outcome,
                         duration: start.elapsed(),
                     };
                 }
@@ -746,9 +840,8 @@ async fn run_single<B: SqlBackend, R: Runnable>(
                 name: item_name,
                 file: file_path_for_panic,
                 database: db_config_for_panic,
-                outcome: TestOutcome::Error {
-                    message: format!("panic: {panic_message}"),
-                },
+                outcome: test_for_panic
+                    .abnormal_end_outcome(&format!("panic: {panic_message}"), &options_for_panic),
                 duration: start.elapsed(),
             }
         }
@@ -879,6 +972,9 @@ pub struct TestResult {
 pub enum TestOutcome {
     /// Test passed
     Passed,
+    /// An `@issue` test passed: Turso still gives a wrong answer, so the
+    /// issue still reproduces.
+    KnownIssue { issue: u64 },
     /// Test failed (assertion)
     Failed { reason: String },
     /// Test was skipped
@@ -899,7 +995,7 @@ pub enum TestOutcome {
 
 impl TestOutcome {
     pub fn is_passed(&self) -> bool {
-        matches!(self, TestOutcome::Passed)
+        matches!(self, TestOutcome::Passed | TestOutcome::KnownIssue { .. })
     }
 
     fn is_failed(&self) -> bool {
@@ -968,7 +1064,7 @@ impl RunSummary {
     fn add(&mut self, outcome: &TestOutcome) {
         self.total += 1;
         match outcome {
-            TestOutcome::Passed => self.passed += 1,
+            TestOutcome::Passed | TestOutcome::KnownIssue { .. } => self.passed += 1,
             TestOutcome::Failed { .. } => self.failed += 1,
             TestOutcome::Skipped { .. } => self.skipped += 1,
             TestOutcome::Error { .. } => self.errors += 1,
@@ -2038,7 +2134,7 @@ expect @tursopg {
             .remove(0)
     }
 
-    fn options(backend_type: Backend) -> RunOptions {
+    pub(super) fn options(backend_type: Backend) -> RunOptions {
         RunOptions {
             file_path: PathBuf::from("g.sqltest"),
             db_config: DatabaseConfig {
@@ -2227,6 +2323,197 @@ expect @tursopg {
                 .check_backend_support(&options(backend))
                 .expect("a @compat-gap test must not run on a SQLite backend");
             assert!(error.contains("@compat-gap"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod issue_tests {
+    use super::gap_tests::options;
+    use super::*;
+
+    /// An `@issue` test with an `expect @rust` block, and the same test
+    /// without it.
+    const ISSUE_TEST: &str = "@database :memory:\n\n@issue 42\ntest i {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust {\n    2\n}\n";
+
+    fn issue_test(with_rust_block: bool) -> TestCase {
+        let input = if with_rust_block {
+            ISSUE_TEST.to_string()
+        } else {
+            ISSUE_TEST.replace("expect @rust {\n    2\n}\n", "")
+        };
+        crate::parser::parse(&input).unwrap().tests.remove(0)
+    }
+
+    fn rows(value: &str) -> QueryResult {
+        QueryResult {
+            rows: vec![vec![value.to_string()]],
+            error: None,
+            sqlstate: None,
+        }
+    }
+
+    fn error(message: &str) -> QueryResult {
+        QueryResult {
+            rows: Vec::new(),
+            error: Some(message.to_string()),
+            sqlstate: None,
+        }
+    }
+
+    async fn outcome(with_rust_block: bool, backend: Backend, result: QueryResult) -> TestOutcome {
+        issue_test(with_rust_block)
+            .evaluate_results(vec![result], &options(backend))
+            .await
+    }
+
+    fn assert_failure(outcome: TestOutcome, expected: &str) {
+        match outcome {
+            TestOutcome::Failed { reason } => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rust_with_the_recorded_answer_reproduces() {
+        assert!(matches!(
+            outcome(true, Backend::Rust, rows("2")).await,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_a_rust_block_any_other_answer_reproduces() {
+        for result in [rows("2"), error("no such table: t")] {
+            assert!(matches!(
+                outcome(false, Backend::Rust, result).await,
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_correct_answer_fails_as_fixed() {
+        for with_rust_block in [true, false] {
+            assert_failure(
+                outcome(with_rust_block, Backend::Rust, rows("1")).await,
+                "issue #42 fixed: remove @issue and move the test to sqlite-sqltests/",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_matches_neither_block_fails() {
+        assert_failure(
+            outcome(true, Backend::Rust, rows("3")).await,
+            "issue #42: rust returns 3, correct answer 1, recorded rust answer 2",
+        );
+    }
+
+    #[test]
+    fn a_panic_reproduces_without_a_rust_block() {
+        let options = options(Backend::Rust);
+        assert!(matches!(
+            issue_test(false).abnormal_end_outcome("panic: boom", &options),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert_failure(
+            issue_test(true).abnormal_end_outcome("panic: boom", &options),
+            "rust returns error \"panic: boom\"",
+        );
+    }
+
+    struct CrashingBackend;
+
+    #[async_trait]
+    impl SqlBackend for CrashingBackend {
+        fn name(&self) -> &str {
+            "crashing"
+        }
+
+        fn backend_type(&self) -> Backend {
+            Backend::Cli
+        }
+
+        fn capabilities(&self) -> HashSet<Capability> {
+            HashSet::new()
+        }
+
+        async fn create_database(
+            &self,
+            _config: &DatabaseConfig,
+        ) -> Result<Box<dyn crate::backends::DatabaseInstance>, BackendError> {
+            Ok(Box::new(CrashingDatabase))
+        }
+    }
+
+    struct CrashingDatabase;
+
+    #[async_trait]
+    impl crate::backends::DatabaseInstance for CrashingDatabase {
+        async fn execute(&mut self, _sql: &str) -> Result<QueryResult, BackendError> {
+            Err(BackendError::Execute(
+                "process crashed (signal: 6): boom".to_string(),
+            ))
+        }
+
+        async fn close(
+            self: Box<Self>,
+        ) -> Result<crate::backends::DatabaseFileHandle, BackendError> {
+            Ok(crate::backends::DatabaseFileHandle::none())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_the_engine_process_reproduces_an_issue() {
+        let run =
+            |test: TestCase| run_single(Arc::new(CrashingBackend), test, options(Backend::Cli));
+        assert!(matches!(
+            run(issue_test(false)).await.outcome,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        let with_cli_block = ISSUE_TEST.replace("expect @rust", "expect @cli");
+        let test = crate::parser::parse(&with_cli_block)
+            .unwrap()
+            .tests
+            .remove(0);
+        assert_failure(
+            run(test).await.outcome,
+            "cli returns error \"execution failed: failed to execute SQL: process crashed",
+        );
+        let mut normal = issue_test(false);
+        normal.issue = None;
+        assert!(matches!(
+            run(normal).await.outcome,
+            TestOutcome::Error { message } if message.starts_with("execution failed: ")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reference_engine_checks_the_default_block() {
+        let mut sqlite = options(Backend::Cli);
+        sqlite.backend_is_sqlite = true;
+        for options in [options(Backend::Postgres), options(Backend::Sqlite), sqlite] {
+            assert!(runs_reference_engine(&options));
+            // An override for the reference backend itself is a recorded
+            // Turso answer too, so the reference engine ignores it.
+            let input = format!(
+                "{ISSUE_TEST}expect @{} {{\n    2\n}}\n",
+                options.backend_type
+            );
+            let test = crate::parser::parse(&input).unwrap().tests.remove(0);
+            assert!(matches!(
+                test.evaluate_results(vec![rows("1")], &options).await,
+                TestOutcome::Passed
+            ));
+            assert!(matches!(
+                test.evaluate_results(vec![rows("2")], &options).await,
+                TestOutcome::Failed { .. }
+            ));
+            assert!(matches!(
+                test.abnormal_end_outcome("panic: boom", &options),
+                TestOutcome::Error { .. }
+            ));
         }
     }
 }

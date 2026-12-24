@@ -22,7 +22,7 @@ impl PrettyOutput {
         let symbol = outcome_symbol(outcome);
         let style = Style::new();
         let style = match outcome {
-            TestOutcome::Passed => style.green(),
+            TestOutcome::Passed | TestOutcome::KnownIssue { .. } => style.green(),
             TestOutcome::Failed { .. } => style.red(),
             TestOutcome::Skipped { .. } => style.yellow(),
             TestOutcome::Error { .. } => style.red().bold(),
@@ -64,6 +64,15 @@ impl OutputFormat for PrettyOutput {
                     self.outcome_colored(&result.outcome),
                     result.name,
                     duration_str.dimmed()
+                );
+            }
+            TestOutcome::KnownIssue { issue } => {
+                println!(
+                    "  [{}] {:<40} {} {}",
+                    self.outcome_colored(&result.outcome),
+                    result.name,
+                    duration_str.dimmed(),
+                    format!("(issue #{issue} reproduces)").yellow()
                 );
             }
             TestOutcome::Failed { .. } | TestOutcome::Error { .. } => {

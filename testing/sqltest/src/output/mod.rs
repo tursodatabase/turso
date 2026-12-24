@@ -48,7 +48,7 @@ pub fn create_output(format: Format) -> Box<dyn OutputFormat> {
 /// Helper to get outcome symbol for display
 fn outcome_symbol(outcome: &TestOutcome) -> &'static str {
     match outcome {
-        TestOutcome::Passed => "PASS",
+        TestOutcome::Passed | TestOutcome::KnownIssue { .. } => "PASS",
         TestOutcome::Failed { .. } => "FAIL",
         TestOutcome::Skipped { .. } => "SKIP",
         TestOutcome::Error { .. } => "ERROR",

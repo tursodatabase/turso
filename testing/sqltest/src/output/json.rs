@@ -59,6 +59,10 @@ impl OutputFormat for JsonOutput {
     fn write_test(&mut self, result: &TestResult) {
         let (outcome, reason) = match &result.outcome {
             TestOutcome::Passed => ("passed".to_string(), None),
+            TestOutcome::KnownIssue { issue } => (
+                "known_issue".to_string(),
+                Some(format!("issue #{issue} reproduces")),
+            ),
             TestOutcome::Failed { reason } => ("failed".to_string(), Some(reason.clone())),
             TestOutcome::Skipped { reason } => ("skipped".to_string(), Some(reason.clone())),
             TestOutcome::Error { message } => ("error".to_string(), Some(message.clone())),

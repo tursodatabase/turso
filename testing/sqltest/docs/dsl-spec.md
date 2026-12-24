@@ -239,6 +239,7 @@ Decorators appear before the `test` keyword:
 | `@backend <name>` | Only run this test on the specified backend (`rust`, `cli`, `js`, `sqlite`, `tursopg`, `postgres`) |
 | `@requires <capability> "reason"` | Only run if the backend supports the capability |
 | `@compat-gap "<kind>:<object>"` | Mark a known difference from PostgreSQL (see [Compatibility Gaps](#compatibility-gaps)) |
+| `@issue <N>` | Mark the reproducer of open GitHub issue N (see [Issue Tests](#issue-tests)) |
 
 #### Skip Conditions
 
@@ -382,6 +383,43 @@ When tursopg gets a gap right, the test stays: the change removes only `@compat-
 A test may move to another file when it keeps its name. A deleted test and a renamed test count as removed. The command fails when `--base` or `--head` is not a directory, or when the base directory has no `.sqltest` files.
 
 CI runs `make -C postgres/conformance check-gap-removals` on pull requests, with the target branch as the base tree. A change that must delete a gap test fails this check, and a reviewer decides whether it merges.
+
+### Issue Tests
+
+An issue test is the reproducer of an open GitHub issue. It is a normal test with an `@issue <N>` decorator, where N is the issue number. The default `expect` block is the correct answer (the SQLite answer). An optional `expect @<backend>` block is the current wrong answer of Turso on that backend:
+
+```sql
+@issue 13235
+test qualified-view-column {
+    CREATE VIEW v1 AS SELECT 1 AS a;
+    SELECT main.v1.a FROM main.v1;
+}
+# SQLite's answer
+expect {
+    1
+}
+# Turso's current answer (wrong)
+expect @rust error {
+    no such column: main.v1.a
+}
+```
+
+On a backend that runs Turso (`rust`, `cli` with a tursodb binary, `js` and `tursopg`):
+
+| Turso output | Result |
+|--------------|--------|
+| matches the default block | fail: `issue #N fixed: remove @issue and move the test to sqlite-sqltests/` |
+| matches the `expect @<backend>` block | pass: the issue reproduces |
+| no `expect @<backend>` block, and any other output, an error, a panic, or a crash or a timeout of the engine process | pass: the issue reproduces |
+| has an `expect @<backend>` block and matches neither block | fail: the message names the output, the correct answer and the recorded answer |
+
+The pretty output shows `issue #N reproduces` after a pass. In the JSON output the outcome is `known_issue`, not `passed`. The summary counts it as passed.
+
+On a reference engine (the `postgres` and `sqlite` backends, and the `cli` backend with a `sqlite3` binary) the test checks the default block like a normal test. It ignores each `expect @<backend>` block, also the block for its own backend, because these blocks hold Turso answers.
+
+When a change fixes the issue, the test fails. The change then removes `@issue` and the override and moves the test to `sqlite/conformance/sqlite-sqltests/`, where it is a regression test.
+
+The parser rejects `@issue` together with `@compat-gap`, a second `@issue`, `@issue` before a snapshot or a matrix, and an issue number that is not a positive integer. An issue test needs no command-line flag.
 
 ### Output Format
 
@@ -747,6 +785,7 @@ decorator       = "@setup" IDENTIFIER NEWLINE
                 | "@backend" IDENTIFIER NEWLINE
                 | "@requires" capability STRING NEWLINE
                 | "@compat-gap" STRING NEWLINE
+                | "@issue" INTEGER NEWLINE
 
 skip_condition  = "mvcc"
                 | "sqlite"
@@ -785,6 +824,7 @@ NEWLINE         = '\n'
 2. Setup names in `@setup` decorators must reference defined setups
 3. SQL must end with semicolon
 4. A test takes at most one `@compat-gap` decorator; see [Compatibility Gaps](#compatibility-gaps) for its rules
+5. A test takes at most one `@issue` decorator, and not together with `@compat-gap`; see [Issue Tests](#issue-tests)
 
 ### Snapshot-Level Validation
 

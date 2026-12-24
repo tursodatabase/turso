@@ -329,6 +329,9 @@ pub struct TestCase {
     /// The label of a gap test, from `@compat-gap "<kind>:<object>"`. A gap test
     /// records a known difference between tursopg and PostgreSQL.
     pub(crate) gap: Option<String>,
+    /// The number of the open GitHub issue that this test reproduces, from
+    /// `@issue <N>`. The number is positive.
+    pub(crate) issue: Option<u64>,
     /// Common modifiers (setups, skip, backend, requires)
     pub(crate) modifiers: CaseModifiers,
 }

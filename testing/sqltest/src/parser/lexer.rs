@@ -150,6 +150,10 @@ pub(super) enum Token {
     #[token("@compat-gap")]
     AtGap,
 
+    /// `@issue` (a reproducer of an open GitHub issue)
+    #[token("@issue")]
+    AtIssue,
+
     /// `@sqlstate` (the SQLSTATE that the next `expect error` block requires)
     #[token("@sqlstate")]
     AtSqlstate,
@@ -281,6 +285,7 @@ impl fmt::Display for Token {
             Token::AtVerifyMaterializedViews => write!(f, "@verify-materialized-views"),
             Token::AtSqlstate => write!(f, "@sqlstate"),
             Token::AtGap => write!(f, "@compat-gap"),
+            Token::AtIssue => write!(f, "@issue"),
             Token::AtIdentifier(s) => write!(f, "@{s}"),
             Token::Setup => write!(f, "setup"),
             Token::Test => write!(f, "test"),
