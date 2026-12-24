@@ -24,6 +24,7 @@ cfg_block! {
 
     #[cfg(all(target_family = "unix", not(miri)))] {
         mod unix;
+        mod unix_lock;
         #[cfg(feature = "fs")]
         pub use unix::UnixIO;
         pub use unix::UnixIO as PlatformIO;

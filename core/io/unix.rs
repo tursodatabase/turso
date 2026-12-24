@@ -2,13 +2,10 @@ use super::{Completion, File, OpenFlags, SharedWalLockKind, SharedWalMappedRegio
 use crate::error::{io_error, CompletionError, LimboError};
 use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::common;
+use crate::io::unix_lock::LockableFile;
 use crate::io::FileSyncType;
 use crate::Result;
-use rustix::{
-    fd::{AsFd, AsRawFd},
-    fs::{self, FlockOperation},
-};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::ptr::NonNull;
 
 use std::{io::ErrorKind, sync::Arc};
@@ -49,21 +46,10 @@ impl IO for UnixIO {
 
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
         trace!("open_file(path = {})", path);
-        let mut file = std::fs::File::options();
-        file.read(true);
-
-        if !flags.contains(OpenFlags::ReadOnly) {
-            file.write(true);
-            file.create(flags.contains(OpenFlags::Create));
-        }
-
-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
+        let file = LockableFile::open(path, flags)?;
 
         #[allow(clippy::arc_with_non_send_sync)]
-        let unix_file = Arc::new(UnixFile {
-            file,
-            path: path.to_string(),
-        });
+        let unix_file = Arc::new(UnixFile { file });
         if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
             && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
         {
@@ -84,8 +70,7 @@ impl IO for UnixIO {
 }
 
 struct UnixFile {
-    file: std::fs::File,
-    path: String,
+    file: LockableFile,
 }
 
 struct UnixSharedWalMapping {
@@ -276,41 +261,11 @@ pub(super) fn unix_shared_wal_map(
 
 impl File for UnixFile {
     fn lock_file(&self, exclusive: bool) -> Result<()> {
-        let fd = self.file.as_fd();
-        // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
-        // or the process exits or after an explicit unlock.
-        fs::fcntl_lock(
-            fd,
-            if exclusive {
-                FlockOperation::NonBlockingLockExclusive
-            } else {
-                FlockOperation::NonBlockingLockShared
-            },
-        )
-        .map_err(|e| {
-            let io_error = std::io::Error::from(e);
-            let message = match io_error.kind() {
-                ErrorKind::WouldBlock => format!(
-                    "Failed locking file '{}'. File is locked by another process",
-                    self.path
-                ),
-                _ => format!("Failed locking file '{}', {io_error}", self.path),
-            };
-            LimboError::LockingError(message)
-        })?;
-
-        Ok(())
+        self.file.lock(exclusive)
     }
 
     fn unlock_file(&self) -> Result<()> {
-        let fd = self.file.as_fd();
-        fs::fcntl_lock(fd, FlockOperation::NonBlockingUnlock).map_err(|e| {
-            LimboError::LockingError(format!(
-                "Failed to release file lock: {}",
-                std::io::Error::from(e)
-            ))
-        })?;
-        Ok(())
+        self.file.unlock()
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]
@@ -581,12 +536,6 @@ fn trim_iovecs(iov: &mut Vec<libc::iovec>, mut n: usize) {
         let front = &mut iov[0];
         front.iov_base = unsafe { (front.iov_base as *mut u8).add(n) as *mut libc::c_void };
         front.iov_len -= n;
-    }
-}
-
-impl Drop for UnixFile {
-    fn drop(&mut self) {
-        self.unlock_file().expect("Failed to unlock file");
     }
 }
 
