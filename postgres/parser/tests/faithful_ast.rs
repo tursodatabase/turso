@@ -1409,3 +1409,31 @@ fn prepare_gives_the_types_next_to_the_query() {
         .collect::<Vec<_>>();
     assert_eq!(unknown, [false, true, true, false]);
 }
+
+#[test]
+fn flat_boolean_lists_keep_the_order_of_their_terms_in_a_shallow_tree() {
+    let names = (0..101).map(|i| format!("a{i}")).collect::<Vec<_>>();
+    for (separator, op) in [(" AND ", ast::Operator::And), (" OR ", ast::Operator::Or)] {
+        let tree = expr(&names.join(separator));
+        let mut args = names.iter();
+        assert_eq!(height(&tree, op, &mut args), 8);
+        assert!(args.next().is_none());
+    }
+
+    fn height(expr: &Expr, op: ast::Operator, args: &mut std::slice::Iter<String>) -> usize {
+        if let Expr::Binary(left, actual, right) = expr {
+            assert_eq!(*actual, op);
+            1 + height(left, op, args).max(height(right, op, args))
+        } else {
+            assert_eq!(*expr, id(args.next().unwrap()));
+            1
+        }
+    }
+}
+
+#[test]
+fn expression_height_counts_inserted_parentheses() {
+    let sum = format!("{}1{}", "1+(".repeat(50), ")".repeat(50));
+    translate(&format!("SELECT {sum}, {sum}")).unwrap();
+    assert_eq!(error(&format!("SELECT 1+({sum})")).0, "54001");
+}

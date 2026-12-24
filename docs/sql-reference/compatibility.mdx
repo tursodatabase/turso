@@ -77,6 +77,22 @@ overflow the stack of Turso. Thus Turso does not load such a view: a statement
 that reads it gets an error, `ALTER TABLE` gets the error of the limit, and
 `DROP VIEW` removes the view. A database with such a trigger does not open.
 
+## PostgreSQL expression depth
+
+The PostgreSQL frontend accepts up to 100 levels in a translated expression.
+For example, `SELECT (SELECT 1)` has two levels. Each binary operator adds
+one level along a path in the tree. A flat list of 101 `OR` terms forms a
+balanced tree with eight levels. Parentheses that the translator inserts
+to preserve the order of operations also add a level.
+
+The parser and planner can stop earlier if the worker has too little stack
+space. When the parser cannot measure the stack, it keeps the Protobuf
+limit of 100 nested messages. One scalar subquery uses six messages, so on
+these platforms 15 nested scalar subqueries fit and 16 exceed the limit.
+
+For these limits the frontend returns SQLSTATE `54001` with the message
+`stack depth limit exceeded`.
+
 ## PostgreSQL schema metadata
 
 The PostgreSQL opening functions initialize the relation catalog before returning
