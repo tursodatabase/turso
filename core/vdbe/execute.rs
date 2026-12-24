@@ -19339,7 +19339,8 @@ fn op_journal_mode_inner(
             }
 
             OpJournalModeSubState::UpdateHeader => {
-                if pager.encryption_cipher() != CipherMode::None {
+                if connection.db.is_in_memory_db() && pager.encryption_cipher() != CipherMode::None
+                {
                     return_if_io!(state, pager.maybe_allocate_page1());
                 }
                 let new_mode = state
@@ -19366,8 +19367,12 @@ fn op_journal_mode_inner(
                     header.write_version = raw_version;
                 }
 
-                // Save the page reference for writing
-                state.active_op_state.journal_mode().page_ref = Some(header_ref.page().clone());
+                let page = if pager.db_initialized() || connection.db.is_in_memory_db() {
+                    header_ref.page().clone()
+                } else {
+                    pager.prepare_initial_page1(*header_ref.borrow_mut())?
+                };
+                state.active_op_state.journal_mode().page_ref = Some(page);
                 // Skip ReadPage and go directly to WritePage
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::WritePage;
             }
@@ -19391,6 +19396,16 @@ fn op_journal_mode_inner(
                     .journal_mode()
                     .new_mode
                     .expect("new_mode should be set");
+
+                if !pager.db_initialized() && !connection.db.is_in_memory_db() {
+                    let page = state
+                        .active_op_state
+                        .journal_mode()
+                        .page_ref
+                        .as_ref()
+                        .expect("mode change wrote page 1");
+                    return_if_io!(state, pager.finish_initial_page_write(page.clone()));
+                }
 
                 // Clear page cache
                 pager.clear_page_cache(true);
