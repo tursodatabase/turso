@@ -150,14 +150,7 @@ pub(crate) fn refresh_analyze_stats(conn: &Arc<Connection>) {
                 return;
             }
         };
-        // An explicit yield carries nothing to wait for; give the IO one turn,
-        // as the blocking runner always did, and step the scan again.
-        let advanced = if pending.is_explicit_yield() {
-            io.step()
-        } else {
-            pending.wait(io.as_ref())
-        };
-        if let Err(e) = advanced {
+        if let Err(e) = pending.wait(io.as_ref()) {
             tracing::warn!("Failed to refresh analyze stats: {e}");
             return;
         }
