@@ -3,6 +3,7 @@
 //! keeps a single `Database` per file, and the per-connection catalog of
 //! attached databases.
 
+use crate::alloc::TryClone;
 use crate::ast;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
@@ -881,6 +882,7 @@ pub struct Database<
     /// address, this can never repeat within a process, so detach/reattach
     /// and close/reopen produce distinguishable values.
     pub(crate) incarnation: u64,
+    pub(crate) subscriptions: Arc<crate::subscription::ChangeRegistry>,
 
     pager_state: Arc<SharedPagerState>,
     /// Key of this database's entry in `DATABASE_MANAGER`, set once the
@@ -1023,6 +1025,7 @@ impl Database {
             None
         };
 
+        let subscription_rules = dialect.ident_rules();
         let db = Database {
             mv_store,
             allocators: options.allocators.clone(),
@@ -1045,6 +1048,7 @@ impl Database {
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
+            subscriptions: Arc::new(crate::subscription::ChangeRegistry::new(subscription_rules)),
             incarnation: {
                 // Deliberately std, not crate::sync: this static outlives a
                 // shuttle test execution, and a shuttle-tracked atomic that
@@ -3904,8 +3908,13 @@ impl Database {
     #[inline]
     pub(crate) fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> Result<T>) -> Result<T> {
         let mut schema_ref = self.schema.lock();
-        let schema = Schema::try_make_mut(&mut schema_ref)?;
-        f(schema)
+        // Work on a private copy so a failed mutation leaves the shared schema
+        // unchanged.
+        let mut schema = schema_ref.as_ref().try_clone()?;
+        let value = f(&mut schema)?;
+        *schema_ref = Arc::new(schema);
+        self.subscriptions.schema_changed();
+        Ok(value)
     }
 
     pub(crate) fn new_schema(&self) -> Result<Schema> {
@@ -3915,7 +3924,9 @@ impl Database {
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
-        *self.schema.lock() = schema;
+        let mut current = self.schema.lock();
+        *current = schema;
+        self.subscriptions.schema_changed();
     }
 
     /// Replaces the shared schema with `schema` if it is still `expected`, the schema that was
@@ -3931,6 +3942,7 @@ impl Database {
             return false;
         }
         *current = schema;
+        self.subscriptions.schema_changed();
         true
     }
 
@@ -3988,6 +4000,7 @@ impl Database {
                 another.schema_version
             );
             *schema = another;
+            self.subscriptions.schema_changed();
         } else {
             tracing::debug!(
                 "DB schema is up to date: {} >= {}",
@@ -3995,6 +4008,11 @@ impl Database {
                 another.schema_version
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn schema_lock_is_free_for_test(&self) -> bool {
+        self.schema.try_lock().is_some()
     }
 
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {

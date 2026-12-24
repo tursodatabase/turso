@@ -3576,7 +3576,12 @@ impl Pager {
         }
         let Some(wal) = self.wal.as_ref() else {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
-            self.clear_savepoints()?;
+            let clear_result = self.clear_savepoints();
+            if update_transaction_state {
+                let wrote = matches!(connection.get_tx_state(), TransactionState::Write { .. });
+                connection.publish_wal_commit(wrote);
+            }
+            clear_result?;
             return Ok(IOResult::Done(()));
         };
 
@@ -3587,6 +3592,7 @@ impl Pager {
             self.commit_wal_end();
         };
 
+        let mut notification = None;
         loop {
             let commit_state = self.commit_info.read().state;
             tracing::debug!("commit_state: {:?}", commit_state);
@@ -3615,7 +3621,7 @@ impl Pager {
                     return Ok(IOResult::Done(()));
                 }
                 _ => {
-                    return_if_io!(self.commit_wal(
+                    let wrote_pages = return_if_io!(self.commit_wal_pages(
                         connection.wal_auto_actions(),
                         connection.get_wal_autocheckpoint(),
                         sync_mode,
@@ -3636,9 +3642,16 @@ impl Pager {
                         connection.db.update_schema_if_newer(schema);
                     }
 
+                    if update_transaction_state {
+                        notification = connection.take_wal_commit(wrote_pages);
+                    }
                     if self.commit_info.read().state != CommitState::AutoCheckpoint {
                         complete_commit();
-                        self.clear_savepoints()?;
+                        let clear_result = self.clear_savepoints();
+                        if let Some(notification) = notification.take() {
+                            notification.publish();
+                        }
+                        clear_result?;
                         return Ok(IOResult::Done(()));
                     }
 
@@ -3651,6 +3664,9 @@ impl Pager {
                     if update_transaction_state {
                         connection.set_tx_state(TransactionState::None);
                     }
+                    if let Some(notification) = notification.take() {
+                        notification.publish();
+                    }
                 }
             }
         }
@@ -3662,6 +3678,9 @@ impl Pager {
             // Parent statement will handle the transaction rollback.
             return;
         }
+        connection
+            .pending_changes
+            .discard(crate::subscription::TransactionId::Wal);
         let Some(wal) = self.wal.as_ref() else {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
             return;
@@ -4697,7 +4716,6 @@ impl Pager {
     /// commit time. Only `WalAutoActions::Checkpoint` is consulted here — it
     /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
     /// true.
-    #[instrument(skip_all, level = Level::DEBUG)]
     pub(crate) fn commit_wal(
         &self,
         allowed_auto_actions: WalAutoActions,
@@ -4705,6 +4723,26 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
+        Ok(self
+            .commit_wal_pages(
+                allowed_auto_actions,
+                checkpoint_threshold,
+                sync_mode,
+                data_sync_retry,
+            )?
+            .map(|_| ()))
+    }
+
+    /// Returns true if this commit published new frames. Syncing an existing WAL can
+    /// succeed without publishing any pages.
+    #[instrument(name = "commit_wal", skip_all, level = Level::DEBUG)]
+    pub(crate) fn commit_wal_pages(
+        &self,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+        sync_mode: SyncMode,
+        data_sync_retry: bool,
+    ) -> IOResultOr<bool> {
         {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
@@ -4754,7 +4792,7 @@ impl Pager {
         checkpoint_threshold: u32,
         sync_mode: SyncMode,
         data_sync_retry: bool,
-    ) -> IOResultOr<()> {
+    ) -> IOResultOr<bool> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("commit_wal() called without WAL");
             return Err(LimboError::InternalError("commit_wal() called without WAL".into()).into());
@@ -4916,7 +4954,7 @@ impl Pager {
                             self.dirty_pages.read().is_empty(),
                             "dirty pages must be empty if no frames prepared"
                         );
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     // Submit all WAL writes
                     let wal_file = wal.wal_file()?;
@@ -5013,7 +5051,7 @@ impl Pager {
                         // Nothing to publish: the frames this fsync covered
                         // published themselves via finish_append_frames_commit()
                         // when they were appended.
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     commit_info.state = CommitState::WalCommitDone;
                 }
@@ -5031,7 +5069,7 @@ impl Pager {
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
-                    return Ok(IOResult::Done(()));
+                    return Ok(IOResult::Done(true));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
@@ -5108,7 +5146,12 @@ impl Pager {
         verify = "full",
         id = "wal_insert_frame_marks_cached_page_with_frame_number"
     )]
-    pub(crate) fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+    pub(crate) fn wal_insert_frame_with_hook(
+        &self,
+        frame_no: u64,
+        frame: &[u8],
+        on_append: impl FnOnce(&WalFrameInfo),
+    ) -> Result<WalFrameInfo> {
         turso_assert!(
             self.is_authenticated(),
             "WAL frame insertion requires an authenticated pager"
@@ -5171,6 +5214,33 @@ impl Pager {
             raw_page,
             self.get_sync_type(),
         )?;
+        let result = self.update_cache_from_wal_frame(
+            frame_no,
+            frame_is_new,
+            wal.checkpoint_epoch(),
+            &header,
+            raw_page,
+        );
+        let info = WalFrameInfo {
+            page_no: header.page_number,
+            db_size: header.db_size,
+        };
+        // The append succeeded even if updating the local cache failed.
+        if frame_is_new {
+            on_append(&info);
+        }
+        result?;
+        Ok(info)
+    }
+
+    fn update_cache_from_wal_frame(
+        &self,
+        frame_no: u64,
+        frame_is_new: bool,
+        checkpoint_epoch: u32,
+        header: &crate::storage::sqlite3_ondisk::WalFrameHeader,
+        raw_page: &[u8],
+    ) -> Result<()> {
         let cached_page = if frame_is_new {
             self.cache_get(header.page_number as usize)?
         } else {
@@ -5183,7 +5253,7 @@ impl Pager {
                 page.get().id() == header.page_number as usize,
                 "page has unexpected id"
             );
-            page.set_wal_tag(frame_no, wal.checkpoint_epoch());
+            page.set_wal_tag(frame_no, checkpoint_epoch);
         }
         if header.page_number == 1 {
             let db_size = self.io.block(|| {
@@ -5214,10 +5284,7 @@ impl Pager {
             }
             dirty_pages.clear();
         }
-        Ok(WalFrameInfo {
-            page_no: header.page_number,
-            db_size: header.db_size,
-        })
+        Ok(())
     }
 
     pub fn is_checkpointing(&self) -> bool {
@@ -6664,36 +6731,36 @@ impl CreateBTreeFlags {
 }
 
 /*
-** The pointer map is a lookup table that identifies the parent page for
-** each child page in the database file.  The parent page is the page that
-** contains a pointer to the child.  Every page in the database contains
-** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
-** and a 4 byte parent page number.
-**
-** The PTRMAP_XXX identifiers below are the valid types.
-**
-** The purpose of the pointer map is to facilitate moving pages from one
-** position in the file to another as part of autovacuum.  When a page
-** is moved, the pointer in its parent must be updated to point to the
-** new location.  The pointer map is used to locate the parent page quickly.
-**
-** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
-**                  used in this case.
-**
-** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
-**                  is not used in this case.
-**
-** PTRMAP_OVERFLOW1: The database page is the first page in a list of
-**                   overflow pages. The page number identifies the page that
-**                   contains the cell with a pointer to this overflow page.
-**
-** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
-**                   overflow pages. The page-number identifies the previous
-**                   page in the overflow page list.
-**
-** PTRMAP_BTREE: The database page is a non-root btree page. The page number
-**               identifies the parent page in the btree.
-*/
+ ** The pointer map is a lookup table that identifies the parent page for
+ ** each child page in the database file.  The parent page is the page that
+ ** contains a pointer to the child.  Every page in the database contains
+ ** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
+ ** and a 4 byte parent page number.
+ **
+ ** The PTRMAP_XXX identifiers below are the valid types.
+ **
+ ** The purpose of the pointer map is to facilitate moving pages from one
+ ** position in the file to another as part of autovacuum.  When a page
+ ** is moved, the pointer in its parent must be updated to point to the
+ ** new location.  The pointer map is used to locate the parent page quickly.
+ **
+ ** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
+ **                  used in this case.
+ **
+ ** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
+ **                  is not used in this case.
+ **
+ ** PTRMAP_OVERFLOW1: The database page is the first page in a list of
+ **                   overflow pages. The page number identifies the page that
+ **                   contains the cell with a pointer to this overflow page.
+ **
+ ** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
+ **                   overflow pages. The page-number identifies the previous
+ **                   page in the overflow page list.
+ **
+ ** PTRMAP_BTREE: The database page is a non-root btree page. The page number
+ **               identifies the parent page in the btree.
+ */
 #[cfg(feature = "autovacuum")]
 pub(crate) mod ptrmap {
     #[allow(unused_imports)]

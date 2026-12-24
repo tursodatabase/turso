@@ -72,9 +72,11 @@ impl VirtualTable {
         )?))
     }
 
-    /// Build a virtual table of kind `kind` around an [`InternalVirtualTable`]
-    /// implementation.
-    fn new_internal(
+    /// Build a virtual table around an [`InternalVirtualTable`]
+    /// implementation. Schema dialects use this to construct catalog tables
+    /// (e.g. a `pg_catalog` surface) with a non-table-valued-function kind
+    /// and install them through [`crate::dialect::Dialect::schema_builder`].
+    pub(crate) fn new_internal(
         name: String,
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,
