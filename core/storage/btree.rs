@@ -4078,12 +4078,15 @@ impl BTreeCursor {
                 BalanceSubState::NonRootDoBalancing => {
                     // Ensure all involved pages are in memory.
                     let balance_info = balance_info.as_mut().unwrap();
-                    for page in balance_info
+                    for (i, page) in balance_info
                         .pages_to_balance
                         .iter()
                         .take(balance_info.sibling_count)
+                        .enumerate()
                     {
                         let page = page.as_ref().unwrap();
+                        self.stack
+                            .check_not_in_use(&balance_info.pages_to_balance[..i], page)?;
                         self.pager.add_dirty(page)?;
 
                         #[cfg(debug_assertions)]
@@ -4654,6 +4657,8 @@ impl BTreeCursor {
                             0,
                             BtreePageAllocMode::Any
                         ));
+                        self.stack
+                            .check_not_in_use(&pages_to_balance_new[..*i], &page)?;
                         pages_to_balance_new[*i].replace(PinGuard::new(page));
                         // Since this page didn't exist before, we can set it to cells length as it
                         // marks them as empty since it is a prefix sum of cells.
@@ -9377,11 +9382,7 @@ impl PageStack {
         // from the root makes the tree a loop. That only happens in a
         // corrupt file, so report it instead of descending forever.
         let page_id = page.get().id();
-        let on_path = self.stack[..(self.current_page + 1) as usize]
-            .iter()
-            .flatten()
-            .any(|ancestor| ancestor.get().id() == page_id);
-        if on_path {
+        if self.contains(page_id) {
             crate::bail_corrupt_error!("page {page_id} is its own ancestor in the b-tree");
         }
         self.populate_parent_cell_count();
@@ -9539,6 +9540,30 @@ impl PageStack {
 
     fn has_parent(&self) -> bool {
         self.current_page > 0
+    }
+
+    /// Whether the page `page_id` is on the path from the root to the current page.
+    fn contains(&self, page_id: usize) -> bool {
+        self.stack[..(self.current_page + 1) as usize]
+            .iter()
+            .flatten()
+            .any(|page| page.get().id() == page_id)
+    }
+
+    /// Returns an error if a balance uses `page` already, as one of `siblings` or as a page above
+    /// them. Page 1 is always in use as the root of the schema table. In a corrupt file, a child
+    /// pointer or the freelist can lead to such a page. A balance that uses a page two times loses
+    /// rows, so SQLite also refuses the page in balance_nonroot and btreeGetUnusedPage.
+    fn check_not_in_use(&self, siblings: &[Option<PinGuard>], page: &PageRef) -> Result<()> {
+        let id = page.get().id();
+        let is_sibling = siblings
+            .iter()
+            .flatten()
+            .any(|sibling| sibling.get().id() == id);
+        if is_sibling || self.contains(id) || id == DatabaseHeader::PAGE_ID {
+            crate::bail_corrupt_error!("page {id} is in use by a b-tree already");
+        }
+        Ok(())
     }
 
     /// Get a page at a specific level in the stack (0 = root, 1 = first child, etc.)
@@ -15726,6 +15751,65 @@ mod tests {
                 cell_idx_cloned += 1;
             }
         }
+    }
+
+    #[test]
+    fn balance_of_page_in_use_is_an_error() {
+        // The last child of the root is also the child before it, the root, or page 1.
+        assert_corrupt(insert_after_corruption(|_, root, children| {
+            root.write_rightmost_ptr(children[1].get().id() as u32)
+        }));
+        assert_corrupt(insert_after_corruption(|_, root, _| {
+            root.write_rightmost_ptr(root.id() as u32)
+        }));
+        assert_corrupt(insert_after_corruption(|_, root, _| {
+            root.write_rightmost_ptr(DatabaseHeader::PAGE_ID as u32)
+        }));
+        // The freelist has the first child of the root.
+        assert_corrupt(insert_after_corruption(|pager, _, children| {
+            let trunk_page = run_until_done(|| pager.allocate_page(), pager).unwrap();
+            for page in [&trunk_page, &children[0]] {
+                let id = page.get().id();
+                run_until_done(|| pager.free_page(Some(page.clone()), id), pager).unwrap();
+            }
+        }));
+    }
+
+    /// Changes the pages of a table: the root and its three children. Then inserts a row that the
+    /// second child has no space for.
+    fn insert_after_corruption(
+        corrupt: impl FnOnce(&Arc<Pager>, &PageContent, &[PageRef]),
+    ) -> Result<()> {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        let value = |size| Value::Text(Text::new("x".repeat(size)));
+        for rowid in 1..=20 {
+            insert_record(&mut cursor, &pager, rowid, value(500)).unwrap();
+        }
+        let root = cursor.stack.stack[0].clone().unwrap();
+        let root = root.get_contents();
+        assert_eq!(root.cell_count(), 2);
+        let children = [
+            root.cell_interior_read_left_child_page(0).unwrap(),
+            root.cell_interior_read_left_child_page(1).unwrap(),
+            root.rightmost_pointer().unwrap().unwrap(),
+        ]
+        .map(|id| {
+            run_until_done(|| pager.read_page(id as i64), &pager)
+                .unwrap()
+                .0
+        });
+        // This is the last row of the second child. A larger last row only needs a new page.
+        let last_rowid = root.cell_table_interior_read_rowid(1).unwrap();
+        corrupt(&pager, root, &children);
+        insert_record(&mut cursor, &pager, last_rowid - 1, value(2000))
+    }
+
+    fn assert_corrupt<T: std::fmt::Debug>(result: Result<T>) {
+        assert!(
+            matches!(result, Err(LimboError::Corrupt(_))),
+            "expected Corrupt error, got {result:?}"
+        );
     }
 
     fn insert_cell(cell_idx: u64, size: u16, page: PageRef, pager: Arc<Pager>) {
