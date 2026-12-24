@@ -2238,11 +2238,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
             }
             if !matches!(self.state, CommitState::Checkpoint { .. }) {
-                self.mvcc_store.cleanup_dropped_commit(
+                // Read the global header before the cleanup publishes the
+                // header of this transaction.
+                let schema_did_change = self
+                    .committing_tx(&self.mvcc_store)
+                    .is_some_and(|tx| self.schema_did_change(&tx.header.read()));
+                let committed = self.mvcc_store.cleanup_dropped_commit(
                     self.tx_id,
                     self.connection.as_ref(),
                     self.db_id,
                 );
+                // A commit that wrote its log record is durable, so the
+                // cleanup commits it. Its schema change must become visible
+                // as well, because a checkpoint expects the schema to have
+                // each table and index that the log has.
+                if committed && schema_did_change {
+                    self.publish_schema();
+                }
             }
         }
 
@@ -2264,6 +2276,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             "Connection should not still reference an MVCC tx after a successful commit",
             { "tx_id": tx_id, "db_id": db_id }
         );
+    }
+
+    /// True if the transaction with header `tx_header` changes the schema.
+    fn schema_did_change(&self, tx_header: &DatabaseHeader) -> bool {
+        self.did_commit_schema_change
+            || self
+                .header
+                .read()
+                .as_ref()
+                .map(|header| header.schema_cookie.get())
+                != Some(tx_header.schema_cookie.get())
+    }
+
+    /// Makes the schema of the connection the schema of the database.
+    fn publish_schema(&self) {
+        if self.db_id == crate::MAIN_DB_ID {
+            let schema = self.connection.schema.read().clone();
+            self.connection.db.update_schema_if_newer(schema);
+        } else {
+            self.connection.publish_database_schema(self.db_id);
+        }
     }
 
     fn take_next_group_record(&mut self) -> bool {
@@ -3985,21 +4018,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         .mark_durable(self.commit_coordinator.written_through());
                 }
                 let tx_header = *tx_unlocked.header.read();
-                let schema_did_change = self.did_commit_schema_change
-                    || self
-                        .header
-                        .read()
-                        .as_ref()
-                        .map(|header| header.schema_cookie.get())
-                        != Some(tx_header.schema_cookie.get());
+                let schema_did_change = self.schema_did_change(&tx_header);
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
-                    if self.db_id == crate::MAIN_DB_ID {
-                        let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
-                    } else {
-                        self.connection.publish_database_schema(self.db_id);
-                    }
+                    self.publish_schema();
                 }
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
@@ -7611,7 +7633,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )
     }
 
-    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
+    /// Ends the transaction of a commit that a statement dropped. Returns true
+    /// if the transaction is committed.
+    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) -> bool {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
             match tx.state.load() {
@@ -7628,9 +7652,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
                         connection.set_mv_tx_for_db(db_id, None);
                     }
-                    return;
+                    return false;
                 }
                 self.rollback_tx_inner(tx_id, Some(connection), db_id);
+                false
             }
             Some(TransactionState::Committed(end_ts)) => {
                 // The dropped statement may have been interrupted mid
@@ -7651,6 +7676,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 crate::without_allocation_faults!(
                     self.finish_committed_tx(tx_id, connection, db_id)
                 );
+                true
             }
             Some(TransactionState::Aborted | TransactionState::Terminated) | None => {
                 if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
@@ -7659,6 +7685,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 if self.is_exclusive_tx(&tx_id) {
                     self.release_exclusive_tx(&tx_id);
                 }
+                false
             }
         }
     }
