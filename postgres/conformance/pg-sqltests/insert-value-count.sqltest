@@ -1,0 +1,16 @@
+# The count of values of an INSERT.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int DEFAULT 7, c int);
+}
+
+@setup tables
+test rows-of-values-of-different-lengths {
+    INSERT INTO t VALUES (2, 3), (4);
+}
+@sqlstate 42601
+expect error {
+    VALUES lists must all be the same length
+}

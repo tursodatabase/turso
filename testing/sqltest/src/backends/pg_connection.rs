@@ -1,9 +1,10 @@
 use super::{BackendError, QueryResult};
 use std::time::Duration;
 use turso_pg_client::{BackendEvent, ConnParams, PgConn, error_message};
+use turso_pg_parser::pg_query;
 
 /// One connection to a server that speaks the PostgreSQL wire protocol.
-pub struct PgConnection {
+pub(super) struct PgConnection {
     /// Taken while a query runs on the blocking pool and put back afterwards;
     /// left empty after a timeout
     conn: Option<PgConn>,
@@ -11,7 +12,7 @@ pub struct PgConnection {
 }
 
 impl PgConnection {
-    pub async fn connect(
+    pub(super) async fn connect(
         params: &ConnParams,
         timeout: Duration,
     ) -> Result<Self, turso_pg_client::Error> {
@@ -28,7 +29,7 @@ impl PgConnection {
         })
     }
 
-    pub async fn execute(&mut self, sql: &str) -> Result<QueryResult, BackendError> {
+    pub(super) async fn execute(&mut self, sql: &str) -> Result<QueryResult, BackendError> {
         // If we don't split statements, Postgres runs all statements in one big implicit transaction.
         //
         //     When a simple Query message contains more than one SQL statement

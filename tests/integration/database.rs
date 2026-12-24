@@ -853,6 +853,51 @@ fn test_sdk_close_finalizes_leaked_statements() {
     );
 }
 
+/// Checks that the last close of a database checkpoints and truncates the
+/// WAL while the caller still keeps the state of its `Database::open_async`,
+/// as after a blocking `Database::open`. If the kept state held the
+/// connection of the open, the close of the last user connection would not
+/// be the last close.
+#[test]
+fn test_last_close_checkpoints_the_wal_while_open_state_is_kept() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("kept-state.db");
+    let path = path.to_str().unwrap();
+    let wal_size = || {
+        std::fs::metadata(tmp_dir.path().join("kept-state.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let file = io.open_file(path, OpenFlags::Create, false).unwrap();
+    let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+        .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+            file,
+        )))
+        .flags(OpenFlags::Create);
+    let mut state = turso_core::OpenDbAsyncState::new();
+    let db = loop {
+        match Database::open_async(&mut state, io.clone(), path, &options).unwrap() {
+            turso_core::IOResult::Done(db) => break db,
+            turso_core::IOResult::IO(completion) => completion.wait(&*io).unwrap(),
+        }
+    };
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(v)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    assert!(wal_size() > 0);
+    conn.close().unwrap();
+    assert_eq!(
+        wal_size(),
+        0,
+        "the last close did not checkpoint the WAL while the open state was kept"
+    );
+    // The state stays alive until here, as for a caller that keeps it.
+    drop(state);
+}
+
 /// Database::open with OpenOptions: works with pre-opened storage, and — when
 /// no storage is supplied — resolves the default file storage at `path`.
 #[test]
@@ -1019,152 +1064,6 @@ fn test_do_open_skips_registry() {
         Arc::ptr_eq(&registered, &registered_again),
         "open() must still return the registered instance; do_open must not replace it"
     );
-}
-
-/// Division by zero is a dialect property: a dialect that overrides
-/// `errors_on_zero_divisor()` to return `true` raises `LimboError::DivisionByZero`;
-/// the default SQLite dialect returns NULL. A NULL dividend returns NULL in
-/// both cases.
-#[test]
-fn test_errors_on_zero_divisor_dialect() {
-    use crate::common::TempDatabase;
-    use std::sync::Arc;
-    use turso_core::{Dialect, LimboError};
-    use turso_sqlite::SqliteDialect;
-
-    struct DivisionRaisesErrorDialect;
-    impl Dialect for DivisionRaisesErrorDialect {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
-        }
-
-        fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-            turso_core::schema::ident::SqliteIdentRules::get()
-        }
-
-        fn is_value_keyword(&self, _word: &str) -> bool {
-            false
-        }
-
-        fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-            false
-        }
-
-        fn resolve_sql_function(
-            &self,
-            _scope: &turso_core::FunctionScope<'_>,
-            _name: &str,
-            _argument_count: usize,
-        ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-            Ok(None)
-        }
-
-        fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-            false
-        }
-
-        fn type_of(
-            &self,
-            expr: &turso_core::ast::Expr,
-            typer: &turso_core::dialect::ExprTyper,
-        ) -> turso_core::dialect::ExprType {
-            turso_sqlite::sqlite_type_of(expr, typer)
-        }
-
-        fn name(&self) -> &'static str {
-            SqliteDialect.name()
-        }
-
-        fn parse_internal(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-            turso_sqlite::SqliteDialect.parse_internal(sql)
-        }
-
-        fn parse_internal_column_definition(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-            turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-            Arc::new(SqliteDialect)
-        }
-        fn checks(&self) -> &dyn turso_core::DialectChecks {
-            &SqliteDialect
-        }
-
-        fn typing(&self) -> &dyn turso_core::DialectTyping {
-            &SqliteDialect
-        }
-        fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-            SqliteDialect.parse(sql)
-        }
-        fn parse_table_sql(
-            &self,
-            sql: &str,
-            root_page: i64,
-        ) -> turso_core::Result<turso_core::schema::BTreeTable> {
-            SqliteDialect.parse_table_sql(sql, root_page)
-        }
-        fn parse_table_sql_ast(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
-            SqliteDialect.parse_table_sql_ast(sql)
-        }
-        fn table_sql_for_replay(&self, sql: &str) -> turso_core::Result<String> {
-            SqliteDialect.table_sql_for_replay(sql)
-        }
-        fn format_table_sql(
-            &self,
-            input: &str,
-            tbl_name: &turso_core::ast::QualifiedName,
-            body: &turso_core::ast::CreateTableBody,
-        ) -> turso_core::Result<String> {
-            SqliteDialect.format_table_sql(input, tbl_name, body)
-        }
-        fn resolve_function(
-            &self,
-            name: &str,
-            arg_count: usize,
-        ) -> turso_core::Result<Option<turso_core::Func>> {
-            SqliteDialect.resolve_function(name, arg_count)
-        }
-        fn errors_on_zero_divisor(&self) -> bool {
-            true
-        }
-    }
-
-    let raising = TempDatabase::builder()
-        .with_dialect(Arc::new(DivisionRaisesErrorDialect))
-        .build();
-    let conn = raising.connect_limbo();
-    for sql in ["SELECT 1/0", "SELECT 1 % 0", "SELECT 1/0.0"] {
-        let err = conn.execute(sql).expect_err(sql);
-        assert!(
-            matches!(err, LimboError::DivisionByZero),
-            "{sql}: expected DivisionByZero, got {err:?}"
-        );
-    }
-    let mut stmt = conn.prepare("SELECT NULL/0").unwrap();
-    let rows = stmt.run_collect_rows().unwrap();
-    assert!(matches!(rows[0][0], turso_core::Value::Null));
-
-    let defaulted = TempDatabase::builder().build();
-    let conn = defaulted.connect_limbo();
-    for sql in ["SELECT 1/0", "SELECT 1 % 0", "SELECT 1/0.0"] {
-        let mut stmt = conn.prepare(sql).unwrap();
-        let rows = stmt.run_collect_rows().unwrap();
-        assert!(
-            matches!(rows[0][0], turso_core::Value::Null),
-            "{sql}: default must return NULL, got {:?}",
-            rows[0][0]
-        );
-    }
 }
 
 #[test]

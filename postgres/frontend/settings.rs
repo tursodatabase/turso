@@ -2,7 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
+use turso_pg_tz::FoundZone;
+
+use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
+
+use crate::functions::bool::parse_bool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -13,7 +18,17 @@ pub(crate) enum SettingScope {
 #[derive(Default)]
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
-    prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
+    /// Each statement of `PREPARE`, with the start of the transaction of the `PREPARE`.
+    prepared: Mutex<
+        HashMap<
+            String,
+            (
+                turso_pg_parser::prepared::PgPrepareStmt,
+                turso_core::WallClockInstant,
+            ),
+        >,
+    >,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
     /// text back when it stores the function, and with this the frontend
@@ -45,24 +60,32 @@ impl PgSessionState {
         }
     }
 
-    /// Keeps a statement of `PREPARE`. Fails when the session has one with
-    /// the name.
+    /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
+    /// `transaction`. Fails when the session has one with the name.
     pub(crate) fn prepare(
         &self,
         stmt: turso_pg_parser::prepared::PgPrepareStmt,
+        transaction: turso_core::WallClockInstant,
     ) -> Result<(), turso_pg_parser::ParseError> {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.contains_key(&stmt.name) {
             return Err(turso_pg_parser::prepared::already_prepared(&stmt.name));
         }
-        prepared.insert(stmt.name.clone(), stmt);
+        prepared.insert(stmt.name.clone(), (stmt, transaction));
         Ok(())
     }
 
+    /// The statement of `PREPARE` with the start of the transaction of the `PREPARE`.
     pub(crate) fn prepared(
         &self,
         name: &str,
-    ) -> Result<turso_pg_parser::prepared::PgPrepareStmt, turso_pg_parser::ParseError> {
+    ) -> Result<
+        (
+            turso_pg_parser::prepared::PgPrepareStmt,
+            turso_core::WallClockInstant,
+        ),
+        turso_pg_parser::ParseError,
+    > {
         self.prepared
             .lock()
             .unwrap()
@@ -91,6 +114,23 @@ impl PgSessionState {
         mutate(&mut settings);
     }
 
+    /// The zone that the `TimeZone` setting names.
+    pub(crate) fn time_zone(&self) -> Arc<FoundZone> {
+        let setting = self.setting("timezone");
+        let name = setting.as_deref().unwrap_or(DEFAULT_TIME_ZONE);
+        let mut cached = self.time_zone.lock().unwrap();
+        if let Some((cached_name, zone)) = cached.as_ref() {
+            if cached_name == name {
+                return zone.clone();
+            }
+        }
+        let zone = Arc::new(
+            turso_pg_tz::lookup(name).expect("the TimeZone setting names a zone that exists"),
+        );
+        *cached = Some((name.to_owned(), zone.clone()));
+        zone
+    }
+
     pub(crate) fn setting(&self, name: &str) -> Option<String> {
         self.settings.lock().unwrap().get(name).map(str::to_owned)
     }
@@ -101,7 +141,7 @@ impl PgSessionState {
 
     /// The name of the role set with SET ROLE, or `None` if the session's
     /// login role is current.
-    pub(crate) fn role_name(&self) -> Option<String> {
+    fn role_name(&self) -> Option<String> {
         let settings = self.settings.lock().unwrap();
         settings
             .current
@@ -179,7 +219,7 @@ pub(crate) struct ConnectionSettings {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SettingValues {
+struct SettingValues {
     search_path: Setting<Option<Vec<String>>>,
     /// The role set with SET ROLE, or `None` for the session's login role.
     role: Setting<Option<SetRole>>,
@@ -219,29 +259,29 @@ struct Setting<T> {
 }
 
 impl ConnectionSettings {
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.current.named.get(name)?.current().as_deref()
+    fn get(&self, name: &str) -> Option<&str> {
+        self.current
+            .named
+            .get(&*setting_key(name))?
+            .current()
+            .as_deref()
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.current.named.contains_key(name)
+    fn contains(&self, name: &str) -> bool {
+        self.current.named.contains_key(&*setting_key(name))
     }
 
-    pub(crate) fn current_values(&self) -> &SettingValues {
+    fn current_values(&self) -> &SettingValues {
         &self.current
     }
 
-    pub(crate) fn has_changes_to_end(&self) -> bool {
+    fn has_changes_to_end(&self) -> bool {
         self.memo_before_statement.is_some()
             || self.memo_before_transaction.is_some()
             || self.current.has_transaction_values
     }
 
-    pub(crate) fn save_memo_before_change(
-        &mut self,
-        statement_running: bool,
-        in_transaction: bool,
-    ) {
+    fn save_memo_before_change(&mut self, statement_running: bool, in_transaction: bool) {
         if statement_running && self.memo_before_statement.is_none() {
             self.memo_before_statement = Some(self.current.clone());
         }
@@ -265,7 +305,7 @@ impl ConnectionSettings {
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Option<String>, scope: SettingScope) {
-        let key = name.to_ascii_lowercase();
+        let key = setting_key(name).into_owned();
         self.names_as_defined
             .entry(key.clone())
             .or_insert_with(|| name.to_owned());
@@ -384,6 +424,10 @@ pub(crate) enum ConfigParameter {
     SearchPath,
     Role,
     ApplicationName,
+    TimeZone,
+    /// Whether CREATE FUNCTION checks the body of the function, as in
+    /// PostgreSQL. It is on by default.
+    CheckFunctionBodies,
     Fixed(&'static FixedParameter),
 }
 
@@ -399,6 +443,10 @@ pub(crate) fn find_parameter(name: &str) -> Option<Parameter<'_>> {
         ConfigParameter::Role
     } else if name.eq_ignore_ascii_case("application_name") {
         ConfigParameter::ApplicationName
+    } else if name.eq_ignore_ascii_case("timezone") {
+        ConfigParameter::TimeZone
+    } else if name.eq_ignore_ascii_case("check_function_bodies") {
+        ConfigParameter::CheckFunctionBodies
     } else if let Some(parameter) = FIXED_PARAMETERS
         .iter()
         .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
@@ -426,6 +474,25 @@ impl ConfigParameter {
                 });
                 Ok(value.unwrap_or_default().to_owned())
             }
+            Self::TimeZone => {
+                let zone = checked_setting(value)?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set(self.name(), zone.clone(), scope);
+                });
+                Ok(zone.unwrap_or_else(|| DEFAULT_TIME_ZONE.to_owned()))
+            }
+            Self::CheckFunctionBodies => {
+                let value = value
+                    .map(|value| {
+                        read_bool_setting(self.name(), value)
+                            .map(|on| if on { "on" } else { "off" })
+                    })
+                    .transpose()?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set(self.name(), value.map(str::to_owned), scope);
+                });
+                Ok(value.unwrap_or(CHECK_FUNCTION_BODIES_DEFAULT).to_owned())
+            }
             Self::Fixed(parameter) => {
                 if let Some(value) = value {
                     parameter.validate(value)?;
@@ -447,6 +514,14 @@ impl ConfigParameter {
                 .context::<PgSessionState>()
                 .and_then(|state| state.setting(self.name()))
                 .unwrap_or_default(),
+            Self::TimeZone => conn
+                .context::<PgSessionState>()
+                .and_then(|state| state.setting(self.name()))
+                .unwrap_or_else(|| DEFAULT_TIME_ZONE.to_owned()),
+            Self::CheckFunctionBodies => conn
+                .context::<PgSessionState>()
+                .and_then(|state| state.setting(self.name()))
+                .unwrap_or_else(|| CHECK_FUNCTION_BODIES_DEFAULT.to_owned()),
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
     }
@@ -456,6 +531,8 @@ impl ConfigParameter {
             Self::SearchPath => "search_path",
             Self::Role => "role",
             Self::ApplicationName => "application_name",
+            Self::TimeZone => "TimeZone",
+            Self::CheckFunctionBodies => "check_function_bodies",
             Self::Fixed(parameter) => parameter.name,
         }
     }
@@ -470,6 +547,10 @@ impl ConfigParameter {
         )
     }
 }
+
+/// The value of check_function_bodies in a session that did not set it, as
+/// in PostgreSQL.
+const CHECK_FUNCTION_BODIES_DEFAULT: &str = "on";
 
 pub(crate) struct FixedParameter {
     name: &'static str,
@@ -492,9 +573,7 @@ impl FixedParameter {
         let valid = match self.validation {
             FixedValidation::Exact => value_trimmed.eq_ignore_ascii_case(self.value),
             FixedValidation::Identifier => value == self.value,
-            FixedValidation::Bool(expected) => {
-                crate::functions::parse_pg_bool(value_trimmed) == Some(expected)
-            }
+            FixedValidation::Bool(expected) => read_bool_setting(self.name, value)? == expected,
             FixedValidation::DateStyle => {
                 let parts: Vec<_> = value_trimmed.split(',').map(str::trim).collect();
                 matches!(parts.as_slice(), [style] if style.eq_ignore_ascii_case("iso") || style.eq_ignore_ascii_case("mdy"))
@@ -511,7 +590,7 @@ impl FixedParameter {
             Ok(())
         } else {
             Err(crate::error::sqlstate_error(
-                turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "invalid value for parameter \"{}\": \"{value}\"; supported value is \"{}\"",
                     self.name, self.value
@@ -520,6 +599,19 @@ impl FixedParameter {
             ))
         }
     }
+}
+
+/// Reads the value of the Boolean setting `name` as PostgreSQL's parse_bool
+/// does, and gives PostgreSQL's error for a value that [`parse_bool`] does not
+/// read.
+fn read_bool_setting(name: &str, value: &str) -> turso_core::Result<bool> {
+    parse_bool(value).ok_or_else(|| {
+        crate::error::sqlstate_error(
+            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("parameter \"{name}\" requires a Boolean value"),
+            None,
+        )
+    })
 }
 
 // These fixed settings are mainly compatibility stubs for pg_dump, including
@@ -578,12 +670,17 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         validation: FixedValidation::Bool(false),
     },
     FixedParameter {
-        name: "quote_all_identifiers",
-        value: "off",
-        validation: FixedValidation::Bool(false),
+        name: "bytea_output",
+        value: "hex",
+        validation: FixedValidation::Exact,
     },
     FixedParameter {
-        name: "check_function_bodies",
+        name: "array_nulls",
+        value: "on",
+        validation: FixedValidation::Bool(true),
+    },
+    FixedParameter {
+        name: "quote_all_identifiers",
         value: "off",
         validation: FixedValidation::Bool(false),
     },
@@ -612,7 +709,32 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         value: "warning",
         validation: FixedValidation::Exact,
     },
+    // The formatting.c ports know only the C locale's symbols, which are also C.UTF-8's, the
+    // database locale.
+    FixedParameter {
+        name: "lc_monetary",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_numeric",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_time",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
 ];
+
+fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
 
 #[cfg(test)]
 mod tests {

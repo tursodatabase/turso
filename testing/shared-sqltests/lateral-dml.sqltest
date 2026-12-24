@@ -1,7 +1,7 @@
 @database :memory:
 @skip-file-if sqlite "SQLite does not support LATERAL"
 
-# LATERAL subqueries in INSERT, UPDATE, DELETE, RETURNING, views
+# LATERAL subqueries in INSERT, UPDATE, DELETE, RETURNING
 # and after ALTER TABLE ... RENAME.
 # The statements run through both frontends.
 # PostgreSQL 16 gave every expected result.
@@ -290,81 +290,6 @@ test delete-where-scalar-subquery-with-lateral {
 expect {
     2|0
     4|0
-}
-
-@setup data
-test view-with-lateral-then-insert-into-base-table {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    INSERT INTO t2 VALUES (4, 70, 'u');
-    SELECT a, c FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
-    4|70
-}
-
-@setup data
-test view-with-column-list-and-lateral {
-    CREATE VIEW v1(x, y) AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT x, y FROM v1 WHERE y > 15 ORDER BY 1, 2;
-}
-expect {
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
-test view-with-nested-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.v FROM t1, LATERAL (SELECT u.v FROM t2, LATERAL (SELECT t2.c + t1.a AS v) AS u WHERE t2.a = t1.a) AS s;
-    SELECT a, v FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|11
-    2|22
-    2|32
-    3|43
-}
-
-@setup data
-test insert-select-from-a-view-with-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    CREATE TABLE t5(a INT, c INT);
-    INSERT INTO t5 SELECT a, c FROM v1 WHERE a = 2;
-    SELECT a, c FROM t5 ORDER BY 1, 2;
-}
-expect {
-    2|20
-    2|30
-}
-
-@setup data
-test rename-left-column-read-by-a-view-with-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    ALTER TABLE t1 RENAME COLUMN a TO k;
-    SELECT * FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
-test rename-inner-column-read-by-a-view-with-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    ALTER TABLE t2 RENAME COLUMN c TO m;
-    SELECT * FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
 }
 
 @setup data

@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
@@ -15,10 +15,7 @@ use crate::{
         sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
-    vdbe::{
-        builder::ProgramBuilder,
-        insn::{Insn, TypeText},
-    },
+    vdbe::{builder::ProgramBuilder, insn::Insn},
     Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
@@ -49,31 +46,6 @@ pub trait Catalog: Send + Sync {
     ) -> Result<()> {
         let _ = (program, ctx);
         Err(statement.not_supported())
-    }
-
-    /// Whether this catalog stores the labels of enum types and gives their
-    /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
-    /// it does, a label in a statement has no id, and the statement calls
-    /// [`Catalog::emit_enum_labels`] while it runs.
-    fn provides_enum_label_ids(&self) -> bool {
-        false
-    }
-
-    /// Emits the bytecode that stores what `change` does to the labels of the
-    /// enum type `type_name`, in the transaction of the statement. It returns
-    /// the registers that hold the ids of the labels that `change` creates,
-    /// in the order of the labels. No id is ever given twice in one database.
-    fn emit_enum_labels(
-        &self,
-        program: &mut ProgramBuilder,
-        ctx: &CmdContext<'_>,
-        type_name: &str,
-        change: EnumLabelChange<'_>,
-    ) -> Result<Vec<usize>> {
-        let _ = (program, ctx, type_name, change);
-        Err(LimboError::InternalError(
-            "this catalog does not store the labels of enum types".to_string(),
-        ))
     }
 
     /// Steps that read this catalog's own tables while a schema is loaded.
@@ -122,6 +94,49 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Binds and types a domain CHECK constraint and returns the first error. Example: the
+    /// `VALUE > 0` of `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`. A user function call
+    /// must name its schema, as in a table CHECK.
+    pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
+        crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
+    }
+
+    /// Binds and types a domain's DEFAULT and returns the first error. `column` has the domain's
+    /// name and base type, as in PostgreSQL's cookDefault. Example: `CREATE DOMAIN d AS int
+    /// DEFAULT true` fails. A user function call must name its schema, as in a domain CHECK.
+    pub fn check_domain_default(
+        &self,
+        mut default: ast::Expr,
+        column: &crate::schema::Column,
+    ) -> Result<()> {
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        bind_column_default(&mut default, DefaultBind::Definition, column, self.resolver)
+    }
+
+    /// Binds and types an expression that the statement will store, and keeps each SQL
+    /// function call as a call. Catalogs read it to find dependencies, such as `f` in
+    /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's
+    /// resolver, because the schema does not have the expression yet.
+    pub fn analyze_new_expression(
+        &self,
+        namespace: NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let mut expr = expr.clone();
+        let namespace = NamespaceRef {
+            database_id: self.database_id,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(
+            &mut expr,
+            what,
+            namespace,
+            self.resolver,
+        )?;
+        Ok(expr)
     }
 
     /// Emits the bytecode that takes the next value of the sequence `name`
@@ -254,15 +269,11 @@ pub enum CatalogCmd<'a> {
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
-    CreateType(CreateType<'a>),
-    /// `ALTER TYPE` of an enum type stores the type again with its new
-    /// labels. The labels themselves are not dropped.
-    ReplaceType(CreateType<'a>),
-    DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
+    DialectCatalog(DialectCatalog<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -308,6 +319,14 @@ pub enum DependentObject {
         namespace: NamespaceId,
         name: String,
     },
+    /// A foreign key of the table `table` of `namespace`, another table,
+    /// that references the relation. `constraint` is the name of the key as
+    /// the dialect shows it.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        constraint: String,
+    },
 }
 
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
@@ -332,6 +351,12 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The statement text, in the dialect's syntax.
+    pub input: &'a str,
+    /// The index as the engine resolved the statement: which key is a
+    /// column of the table and which is an expression. Its root page is not
+    /// known yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -350,6 +375,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -490,6 +519,9 @@ pub struct AddColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The new column as the statement defines it, with the names of its
+    /// constraints.
+    pub definition: &'a ast::ColumnDefinition,
     pub statement: &'a str,
 }
 
@@ -506,6 +538,8 @@ pub struct AddConstraint<'a> {
     pub constraint_name: Option<&'a str>,
     /// The automatic index of a new UNIQUE constraint.
     pub automatic_index: Option<&'a AutomaticIndex>,
+    /// The set of a new UNIQUE constraint, one of the sets of `table`.
+    pub unique_set: Option<&'a UniqueSet>,
     pub statement: &'a str,
 }
 
@@ -515,6 +549,8 @@ pub struct DropColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The position that the dropped column had in the table.
+    pub column_index: usize,
     pub statement: &'a str,
 }
 
@@ -543,32 +579,6 @@ pub struct DropTrigger<'a> {
 pub struct CreateVirtualTable<'a> {
     pub name: &'a str,
     pub sql: &'a str,
-}
-
-/// A new custom type or domain of the main database. `sql` is the
-/// statement that creates it, as the engine stores it.
-#[derive(Debug, Clone, Copy)]
-pub struct CreateType<'a> {
-    pub name: &'a str,
-    pub sql: &'a TypeText,
-}
-
-/// What a statement does to the labels of an enum type.
-#[derive(Debug, Clone, Copy)]
-pub enum EnumLabelChange<'a> {
-    /// `CREATE TYPE`: these labels, in this order.
-    Create { labels: &'a [&'a str] },
-    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
-    /// the type has afterwards, counting from 0.
-    Add { label: &'a str, position: usize },
-    /// `ALTER TYPE ... RENAME VALUE`.
-    Rename { from: &'a str, to: &'a str },
-}
-
-/// A custom type or domain that the statement drops.
-#[derive(Debug, Clone, Copy)]
-pub struct DropType<'a> {
-    pub name: &'a str,
 }
 
 /// A new namespace of the main database. The catalog stores the namespace
@@ -607,6 +617,14 @@ pub struct DropFunction<'a> {
     pub functions: &'a [ast::FunctionSignature],
 }
 
+/// A statement about an object that only the dialect's catalog knows, such as
+/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
+#[derive(Debug, Clone, Copy)]
+pub struct DialectCatalog<'a> {
+    /// The statement text, in the frontend's syntax.
+    pub sql: &'a str,
+}
+
 /// A statement about roles, ownership, privileges or row-level security.
 /// The engine stores none of these; the dialect's catalog does all of the
 /// work in [`Catalog::emit_access`].
@@ -623,6 +641,14 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
+        privileges: &'a [GrantedPrivilege],
+        grantees: &'a [Grantee],
+    },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
@@ -683,6 +709,9 @@ impl AccessStatement<'_> {
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
             }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
+            }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()
             }
@@ -712,6 +741,17 @@ pub struct RelationName {
     pub name: String,
 }
 
+/// A privilege that a `GRANT` gives on relations or a `REVOKE` takes away,
+/// as PostgreSQL's `AccessPriv` has it: on the columns `columns` of each
+/// relation, or on the whole of each relation when there are none. The
+/// column names are normalized. The dialect checks that each relation has
+/// the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<String>,
+}
+
 /// What a statement's bytecode did to the dialect's tables. The dialect
 /// puts one in [`Insn::CatalogApply`](crate::Insn::CatalogApply) after the
 /// instructions that write the rows.
@@ -720,6 +760,18 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
     /// are the values of the registers the instruction names, in the same
     /// order.
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()>;
+}
+
+/// Whether [`Insn::CatalogApply`](crate::Insn::CatalogApply) binds stored expressions
+/// again after the change. Example: `CREATE OR REPLACE FUNCTION f` changes the body that a
+/// bound `DEFAULT f(1)` has inlined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundExpressions {
+    /// The change does not touch what a bound expression reads.
+    Keep,
+    /// Bind every stored expression again ([`Schema::bind_schema_expressions_again`]).
+    /// If one fails, the instruction fails and the schema stays as it was.
+    BindAgain,
 }
 
 /// Whom a relation belongs to after an [`AccessStatement::ChangeOwner`].

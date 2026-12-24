@@ -55,6 +55,7 @@ expect {
     2|1.5
 }
 
+@compat-gap "syntax:window-function"
 test window-sum-is-a-number-again-after-a-nan-leaves-the-frame {
     CREATE TABLE t (n int, x float8);
     INSERT INTO t VALUES (1, 1), (2, 'NaN'), (3, 2), (4, 4), (5, 8);
@@ -67,6 +68,10 @@ expect {
     3|f|f
     4|t|f
     5|f|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 

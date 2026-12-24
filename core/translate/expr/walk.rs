@@ -12,7 +12,8 @@ pub enum WalkControl {
 macro_rules! define_walk_expr {
     (
         $(#[$attr:meta])*
-        $name:ident(&'a $($mut:tt)?), $iter:ident, F: $($bound:tt)+
+        $name:ident(&'a $($mut:tt)?), $iter:ident,
+        $typed_children:ident, $unresolved_children:ident, F: $($bound:tt)+
     ) => {
         $(#[$attr])*
         pub fn $name<'a, F>(expr: &'a $($mut)? ast::Expr, func: &mut F) -> Result<WalkControl>
@@ -115,10 +116,19 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
-                                for arg in args.$iter().rev() {
-                                    stack.push(WalkItem::Expr(arg));
-                                }
+                            ast::Expr::Typed(typed) => {
+                                let first = stack.len();
+                                $typed_children(typed, &mut |child| {
+                                    stack.push(WalkItem::Expr(child))
+                                });
+                                stack[first..].reverse();
+                            }
+                            ast::Expr::Unresolved(unresolved) => {
+                                let first = stack.len();
+                                $unresolved_children(unresolved, &mut |child| {
+                                    stack.push(WalkItem::Expr(child))
+                                });
+                                stack[first..].reverse();
                             }
                             ast::Expr::FunctionCallStar { filter_over, .. } => {
                                 if let Some(over_clause) = &$($mut)? filter_over.over_clause {
@@ -174,17 +184,10 @@ macro_rules! define_walk_expr {
                             ast::Expr::Unary(_, expr) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
-                            ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                                unreachable!(
-                                    "Array and Subscript are desugared into function calls \
-                                     by the parser"
-                                )
-                            }
                             ast::Expr::Id(_)
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
-                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -192,9 +195,6 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Register { .. }
                             | ast::Expr::AggregateOfEnclosingQuery { .. }
                             | ast::Expr::Default => {}
-                            ast::Expr::FieldAccess { base, .. } => {
-                                stack.push(WalkItem::Expr(base));
-                            }
                         }
                     }
                     WalkItem::FrameBound(bound) => match bound {
@@ -214,18 +214,53 @@ macro_rules! define_walk_expr {
 
 define_walk_expr! {
     /// Recursively walks an immutable expression, applying a function to each sub-expression.
-    walk_expr(&'a), iter, F: FnMut(&'a ast::Expr) -> Result<WalkControl>
+    walk_expr(&'a), iter, typed_children, unresolved_children,
+    F: FnMut(&'a ast::Expr) -> Result<WalkControl>
 }
 
 define_walk_expr! {
     /// Walks a mutable expression, applying a function to each sub-expression.
-    walk_expr_mut(&'a mut), iter_mut, F: FnMut(&mut ast::Expr) -> Result<WalkControl>
+    walk_expr_mut(&'a mut), iter_mut, typed_children_mut, unresolved_children_mut,
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>
+}
+
+fn typed_children<'a>(typed: &'a ast::Typed, visit: &mut dyn FnMut(&'a ast::Expr)) {
+    typed.for_each_child(visit)
+}
+
+fn typed_children_mut<'a>(typed: &'a mut ast::Typed, visit: &mut dyn FnMut(&'a mut ast::Expr)) {
+    let visited: std::result::Result<(), std::convert::Infallible> =
+        typed.for_each_child_mut(&mut |child| {
+            visit(child);
+            Ok(())
+        });
+    match visited {
+        Ok(()) => {}
+    }
+}
+
+fn unresolved_children<'a>(unresolved: &'a ast::Unresolved, visit: &mut dyn FnMut(&'a ast::Expr)) {
+    unresolved.for_each_child(visit)
+}
+
+fn unresolved_children_mut<'a>(
+    unresolved: &'a mut ast::Unresolved,
+    visit: &mut dyn FnMut(&'a mut ast::Expr),
+) {
+    let visited: std::result::Result<(), std::convert::Infallible> =
+        unresolved.for_each_child_mut(&mut |child| {
+            visit(child);
+            Ok(())
+        });
+    match visited {
+        Ok(()) => {}
+    }
 }
 
 /// Walks a mutable expression with each sub-expression before the expression
 /// that holds it, so that `func` sees its children after it changed them.
 #[turso_macros::trace_stack]
-pub fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
+fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
 where
     F: FnMut(&mut ast::Expr) -> Result<()>,
 {
@@ -235,7 +270,7 @@ where
 
 /// Calls `visit` on each direct sub-expression of `expr`, in the order that
 /// [walk_expr_mut] visits them.
-pub(crate) fn for_each_child_mut(
+pub(super) fn for_each_child_mut(
     expr: &mut ast::Expr,
     visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
 ) -> Result<()> {
@@ -331,10 +366,9 @@ pub(crate) fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
-            }
+        ast::Expr::Typed(typed) => typed.for_each_child_mut(&mut |child| visit(child))?,
+        ast::Expr::Unresolved(unresolved) => {
+            unresolved.for_each_child_mut(&mut |child| visit(child))?
         }
         ast::Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter_clause) = &mut filter_over.filter_clause {
@@ -384,15 +418,10 @@ pub(crate) fn for_each_child_mut(
                 visit(raise_expr)?;
             }
         }
-        ast::Expr::FieldAccess { base, .. } => visit(base)?,
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
         ast::Expr::Id(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -454,18 +483,21 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// Return whether evaluating an expression may fail for a particular input.
 ///
 /// This is deliberately conservative. Extension functions can fail, `LIKE`
-/// can call a user-defined function, and JSON or array operators can reject
-/// their input. Callers use this when an optimization would evaluate an
-/// expression for more rows than the original plan.
+/// can call a user-defined function, JSON or array operators can reject
+/// their input, and a CAST can reject its operand, such as `'abc'::int` in
+/// PostgreSQL. Callers use this when an optimization would evaluate an
+/// expression for other rows than the original plan: more rows, or fewer
+/// rows when it stops at the first match.
 ///
-/// An operator can fail when a custom type's function runs it: `date + 1`
-/// rejects text that is not a date. `env` gives the operands' types.
-pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
+/// `ctx` gives the typer of typed nodes and the tables of the columns.
+pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, ctx: &ExprContext) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        can_fail |= runs_custom_type_function(expr, env);
-        if let ast::Expr::TypedCall { function, .. } = expr {
-            can_fail |= !env.dialect().typing().function(*function).leakproof;
+        if let ast::Expr::Typed(typed) = expr {
+            can_fail |= typed_node_can_fail(typed, ctx.catalog().typer());
+        }
+        if let ast::Expr::Column { table, column, .. } = expr {
+            can_fail |= virtual_column_read_can_fail(*table, *column, ctx);
         }
         if matches!(
             expr,
@@ -475,10 +507,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
                 | ast::Expr::Raise(_, _)
                 | ast::Expr::Binary(
                     _,
-                    ast::Operator::ArrowRight
-                        | ast::Operator::ArrowRightShift
-                        | ast::Operator::ArrayContains
-                        | ast::Operator::ArrayOverlap,
+                    ast::Operator::ArrowRight | ast::Operator::ArrowRightShift,
                     _
                 )
         ) {
@@ -492,6 +521,76 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     })
     .expect("walking an expression cannot fail");
     can_fail
+}
+
+/// Return whether reading a column can fail. A virtual generated column
+/// computes its expression on each read. In a STRICT table the read then also
+/// converts the value to the type of the column, which can fail.
+fn virtual_column_read_can_fail(
+    table_id: ast::TableInternalId,
+    column: usize,
+    ctx: &ExprContext,
+) -> bool {
+    ctx.with_btree_table(table_id, |table| {
+        let column = table
+            .columns()
+            .get(column)
+            .expect("a column reference names a column of its table");
+        if !column.is_virtual_generated() {
+            return false;
+        }
+        let expr = column
+            .bound_generated_expr()
+            .expect("a virtual column is generated");
+        // The expression reads the other columns of the table as SELF_TABLE.
+        let column_ctx = ExprContext::over_schema_table(table, ctx.resolver());
+        table.is_strict || expression_can_fail_on_input(expr, &column_ctx)
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a typed node can fail for some values. Its sub-expressions are checked separately.
+fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTyper) -> bool {
+    match typed {
+        // The input function refuses text that is not a valid value.
+        ast::Typed::CoerceViaIo { .. } | ast::Typed::ArrayCoerce { .. } => true,
+        // The constraints of the domain refuse some values.
+        ast::Typed::CoerceToDomain { .. } => true,
+        // The sub-arrays must have the same dimensions.
+        ast::Typed::Array { multidims, .. } => *multidims,
+        // The rows that are arrays must have the same dimensions.
+        ast::Typed::ArraySubLink { .. } => true,
+        // The body can be any expression. Inlining replaces this node before the planner asks.
+        ast::Typed::InlinableCall { .. } => true,
+        // A call fails for some values when its function is not leakproof.
+        ast::Typed::Func { .. }
+        | ast::Typed::Op { .. }
+        | ast::Typed::DistinctFrom { .. }
+        | ast::Typed::NullIf { .. }
+        | ast::Typed::ScalarArrayOp { .. }
+        | ast::Typed::Aggregate { .. }
+        | ast::Typed::MinMax { .. }
+        | ast::Typed::RowCompare { .. } => typed
+            .functions()
+            .iter()
+            .any(|function| !typer.function_info(*function).leakproof),
+        // These nodes call no function.
+        ast::Typed::Const { .. }
+        | ast::Typed::Param { .. }
+        | ast::Typed::ExecParam { .. }
+        | ast::Typed::Relabel { .. }
+        | ast::Typed::Collate { .. }
+        | ast::Typed::Case { .. }
+        | ast::Typed::CaseTest { .. }
+        | ast::Typed::CoerceToDomainValue { .. }
+        | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
+        | ast::Typed::Coalesce { .. }
+        | ast::Typed::BooleanTest { .. }
+        | ast::Typed::RowNullTest { .. }
+        | ast::Typed::SqlValueFunction { .. }
+        | ast::Typed::SubscriptingRef { .. } => false,
+    }
 }
 
 /// Whether `expr` is nondeterministic: it calls a scalar function that is not
@@ -510,6 +609,10 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
         expr,
         &resolver.catalog,
         is_nondeterministic_scalar_like_function,
+        |typed| {
+            typed_node_volatility(typed, resolver.catalog.typer())
+                != crate::dialect::FunctionVolatility::Immutable
+        },
     )
 }
 
@@ -522,19 +625,19 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(expr, &resolver.catalog, |func| {
-        is_volatile_function(func, resolver.catalog.dialect.as_ref())
+    expr_contains_function(expr, &resolver.catalog, is_volatile_function, |typed| {
+        typed_node_volatility(typed, resolver.catalog.typer())
+            == crate::dialect::FunctionVolatility::Volatile
     })
 }
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
 /// one statement can return different values, as for `random()`. A
-/// deterministic function, an aggregate, a window function, a date and time
-/// function and a function that `dialect` says is stable are not volatile.
-pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+/// deterministic function, an aggregate, a window function and a date/time function
+/// are not volatile.
+fn is_volatile_function(func: &Func) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
-        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
@@ -559,12 +662,13 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
     }
 }
 
-/// Returns true if this expression calls a function for which
-/// `matches_function` returns true. `catalog` resolves the names.
-pub(crate) fn expr_contains_function(
+/// Whether the expression calls a function that `matches_function` accepts, or has a typed node
+/// that `matches_typed` accepts.
+pub(super) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,
+    matches_typed: impl Fn(&ast::Typed) -> bool,
 ) -> Result<bool> {
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |e| -> Result<WalkControl> {
@@ -587,12 +691,13 @@ pub(crate) fn expr_contains_function(
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => catalog.resolve_function(name.as_str(), 0)?,
-            ast::Expr::TypedCall {
-                function,
-                args,
-                result: _result,
-                comparison: _comparison,
-            } => Some(catalog.resolve_function_id(*function, args.len())?),
+            ast::Expr::Typed(typed) => {
+                if matches_typed(typed) {
+                    found = true;
+                    return Ok(WalkControl::SkipChildren);
+                }
+                None
+            }
             _ => None,
         };
 
@@ -606,6 +711,75 @@ pub(crate) fn expr_contains_function(
     })?;
 
     Ok(found)
+}
+
+/// The volatility of the functions that a typed node runs itself. Its sub-expressions are checked
+/// separately.
+pub(crate) fn typed_node_volatility(
+    typed: &ast::Typed,
+    typer: &dyn crate::dialect::DialectTyper,
+) -> crate::dialect::FunctionVolatility {
+    use crate::dialect::FunctionVolatility;
+    match typed {
+        // These read the clock or the session and keep one value per statement, so they are
+        // stable.
+        ast::Typed::SqlValueFunction { .. } => FunctionVolatility::Stable,
+        // A CoerceViaIO is as volatile as the less constant of its two functions.
+        ast::Typed::CoerceViaIo { source, ty, .. } => {
+            let io = typer.io_coercion(*source, *ty);
+            max_volatility(
+                typer.function_info(io.output).volatility,
+                typer.function_info(io.input).volatility,
+            )
+        }
+        ast::Typed::Func { function, .. }
+        | ast::Typed::Op { function, .. }
+        | ast::Typed::DistinctFrom { function, .. }
+        | ast::Typed::NullIf { function, .. }
+        | ast::Typed::Aggregate { function, .. }
+        | ast::Typed::ScalarArrayOp { function, .. }
+        | ast::Typed::MinMax {
+            compare: function, ..
+        } => typer.function_info(*function).volatility,
+        ast::Typed::RowCompare { compares, .. } => compares
+            .iter()
+            .map(|function| typer.function_info(*function).volatility)
+            .fold(FunctionVolatility::Immutable, max_volatility),
+        // These nodes run no function of their own. PostgreSQL also ignores domain checks here.
+        ast::Typed::Const { .. }
+        | ast::Typed::CoerceToDomain { .. }
+        | ast::Typed::CoerceToDomainValue { .. }
+        | ast::Typed::Param { .. }
+        | ast::Typed::ExecParam { .. }
+        | ast::Typed::Relabel { .. }
+        | ast::Typed::ArrayCoerce { .. }
+        | ast::Typed::Collate { .. }
+        | ast::Typed::Case { .. }
+        | ast::Typed::CaseTest { .. }
+        | ast::Typed::Array { .. }
+        | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
+        | ast::Typed::Coalesce { .. }
+        | ast::Typed::BooleanTest { .. }
+        | ast::Typed::RowNullTest { .. }
+        | ast::Typed::SubscriptingRef { .. }
+        | ast::Typed::ArraySubLink { .. }
+        // The body, a sub-expression of the node, runs the code.
+        | ast::Typed::InlinableCall { .. } => FunctionVolatility::Immutable,
+    }
+}
+
+/// The volatility of an expression that runs functions of volatility `left` and `right`.
+fn max_volatility(
+    left: crate::dialect::FunctionVolatility,
+    right: crate::dialect::FunctionVolatility,
+) -> crate::dialect::FunctionVolatility {
+    use crate::dialect::FunctionVolatility::*;
+    match (left, right) {
+        (Volatile, _) | (_, Volatile) => Volatile,
+        (Stable, _) | (_, Stable) => Stable,
+        (Immutable, Immutable) => Immutable,
+    }
 }
 
 #[cfg(test)]
@@ -678,5 +852,16 @@ mod tests {
         pre.sort();
         post.sort();
         assert_eq!(pre, post);
+    }
+
+    /// A cast through text is as constant as the less constant of its output and input functions.
+    #[test]
+    fn a_cast_through_text_is_as_constant_as_its_functions() {
+        use crate::dialect::FunctionVolatility::*;
+        assert_eq!(max_volatility(Immutable, Immutable), Immutable);
+        assert_eq!(max_volatility(Stable, Immutable), Stable);
+        assert_eq!(max_volatility(Immutable, Stable), Stable);
+        assert_eq!(max_volatility(Stable, Volatile), Volatile);
+        assert_eq!(max_volatility(Volatile, Immutable), Volatile);
     }
 }

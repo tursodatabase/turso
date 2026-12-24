@@ -7,14 +7,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use turso_pg_parser::pg_query;
 
 #[derive(Default, Serialize)]
 pub struct Summary {
-    pub attempts: u64,
+    pub(crate) attempts: u64,
     pub generated: Generated,
-    pub unparsed_workloads: u64,
+    pub(crate) unparsed_workloads: u64,
     pub engines: BTreeMap<String, Engine>,
-    pub passed: u64,
+    pub(crate) passed: u64,
     pub failed: u64,
 }
 
@@ -93,7 +94,7 @@ impl Summary {
 pub struct Generated {
     pub workloads: u64,
     pub tables: u64,
-    pub empty_schemas: u64,
+    pub(crate) empty_schemas: u64,
     pub empty_tables: u64,
     pub populated_tables: u64,
     pub values_rows: u64,
@@ -259,6 +260,8 @@ impl Generated {
                     continue;
                 }
                 N::VariableSetStmt(_) => "set",
+                N::CreateSeqStmt(_) => "create_sequence",
+                N::SelectStmt(select) if select.values_lists.is_empty() => "select",
                 _ => "other",
             };
             result.feature(feature);
@@ -299,6 +302,9 @@ impl Generated {
                 ["pg_catalog", "int8"] => "bigint",
                 ["pg_catalog", "bool"] => "boolean",
                 ["text"] | ["pg_catalog", "text"] => "text",
+                ["smallserial"] => "smallserial",
+                ["serial"] => "serial",
+                ["bigserial"] => "bigserial",
                 _ => "other",
             };
             self.feature(&format!(

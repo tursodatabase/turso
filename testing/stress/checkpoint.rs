@@ -14,7 +14,7 @@ use crate::ThreadRng;
 /// RESTART/TRUNCATE/FULL in SQLite mode. PASSIVE checkpoints in MVCC mode
 /// need the experimental passive-checkpoint flag, which this binary does
 /// not enable, so pick from the other modes there.
-pub fn pick_mode(rng: &mut ThreadRng, tx_mode: TxMode) -> &'static str {
+pub(crate) fn pick_mode(rng: &mut ThreadRng, tx_mode: TxMode) -> &'static str {
     match tx_mode {
         TxMode::SQLite => {
             let pick: u32 = rng.random_range(0..100);
@@ -39,7 +39,7 @@ pub fn pick_mode(rng: &mut ThreadRng, tx_mode: TxMode) -> &'static str {
 /// Run a WAL checkpoint and sanity-check the (busy, log, checkpointed)
 /// result row. Lock contention is logged and skipped; corruption fails the
 /// run. A checkpoint that could not run reports busy=1 with NULL counters.
-pub async fn run_wal_checkpoint(
+pub(crate) async fn run_wal_checkpoint(
     conn: &StressConn,
     sql_logger: &SqlLogger,
     thread: &ThreadId,

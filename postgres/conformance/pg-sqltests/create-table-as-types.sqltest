@@ -1,0 +1,100 @@
+# CREATE TABLE AS gives each column the type, the type modifier and the
+# collation of its result column (intorel_startup), and a column of type
+# unknown becomes text. A column COLLATE clause names a row of pg_collation.
+
+@database :memory:
+
+test create-table-as-keeps-type-modifiers-and-collations {
+    CREATE TABLE t AS SELECT 'x'::"char" c, B'101'::bit(3) b, 'a'::varchar(5) COLLATE "C" v, array['a'::varchar(3)] av, 'q'::char(2) ch, '2020-01-01 10:00:00.123'::timestamp(2) ts, 1.5::numeric(5,2) n, 1 AS "Up";
+    SELECT c, b, v, av, ch, ts, n, "Up" FROM t;
+    SELECT attname, format_type(atttypid, atttypmod), attcollation FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    x|101|a|{a}|q |2020-01-01 10:00:00.12|1.50|1
+    c|"char"|0
+    b|bit(3)|0
+    v|character varying(5)|950
+    av|character varying(3)[]|100
+    ch|character(2)|100
+    ts|timestamp(2) without time zone|0
+    n|numeric(5,2)|0
+    Up|integer|0
+}
+
+test create-table-as-column-with-a-type-modifier-checks-new-values {
+    CREATE TABLE t AS SELECT 'q'::char(2) ch;
+    INSERT INTO t VALUES ('abc');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character
+}
+
+test create-table-as-gives-an-unknown-column-the-type-text {
+    CREATE TABLE t AS SELECT 'abc' AS u, NULL AS w;
+    SELECT pg_typeof(u), pg_typeof(w) FROM t;
+}
+expect {
+    text|text
+}
+
+test create-table-as-refuses-a-pseudo-type-column {
+    CREATE TABLE t AS SELECT NULL::void AS v;
+}
+@sqlstate 42P16
+expect error {
+    column "v" has pseudo-type void
+}
+
+@compat-gap "syntax:create-table-as"
+test create-table-as-of-an-interval-with-fields {
+    CREATE TABLE t AS SELECT '1'::interval day AS d;
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0;
+}
+expect {
+    interval day
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TABLE AS of a column of type interval day is not supported
+}
+
+# int2vector and oidvector are true arrays of int2 and oid, but not the
+# array types of them: a column keeps the vector type.
+test create-table-as-keeps-vector-types {
+    CREATE TABLE t AS SELECT '1 2'::int2vector i, '3 4'::oidvector o, array['5'::int2vector] a;
+    CREATE TABLE k AS SELECT indkey FROM pg_index LIMIT 1;
+    SELECT i, o, a FROM t;
+    SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('t'::regclass, 'k'::regclass) AND attnum > 0 ORDER BY attrelid, attnum;
+}
+expect {
+    1 2|3 4|{5}
+    i|int2vector
+    o|oidvector
+    a|int2vector[]
+    indkey|int2vector
+}
+
+@compat-gap "syntax:create-table-as"
+test create-table-as-of-an-interval-with-a-precision {
+    CREATE TABLE t AS SELECT '1.234'::interval(2) AS d;
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0;
+}
+expect {
+    interval(2)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TABLE AS of a column of type interval\(2\) is not supported
+}
+
+test column-collate-c-orders-by-bytes {
+    CREATE TABLE t (v text COLLATE "C");
+    INSERT INTO t VALUES ('b'), ('B'), ('a');
+    SELECT v FROM t ORDER BY v;
+}
+expect {
+    B
+    a
+    b
+}

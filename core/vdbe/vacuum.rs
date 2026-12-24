@@ -5,7 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::connection::extend_symbol_map;
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
-use crate::schema::{BTreeTable, Schema, SequencesByNamespace, TypeDef};
+use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
@@ -28,17 +28,17 @@ use turso_macros::{turso_assert, turso_assert_eq};
 /// and triggers (rootpage = 0).
 #[derive(Debug)]
 pub(crate) struct SchemaEntry {
-    pub entry_type: SchemaEntryType,
+    entry_type: SchemaEntryType,
     pub name: String,
     /// `sqlite_schema.tbl_name`: for indexes and triggers, this is the table
     /// the object belongs to; for tables and views it usually matches `name`.
-    pub tbl_name: String,
-    pub rootpage: i64,
-    pub sql: String,
+    tbl_name: String,
+    rootpage: i64,
+    sql: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SchemaEntryType {
+enum SchemaEntryType {
     Table,
     Index,
     Trigger,
@@ -46,7 +46,7 @@ pub(crate) enum SchemaEntryType {
 }
 
 impl SchemaEntryType {
-    pub fn from_str(s: &str) -> crate::Result<Self> {
+    fn from_str(s: &str) -> crate::Result<Self> {
         match s {
             "table" => Ok(Self::Table),
             "index" => Ok(Self::Index),
@@ -61,7 +61,7 @@ impl SchemaEntryType {
 
 impl SchemaEntry {
     /// Parse from a sqlite_schema row: (type, name, tbl_name, rootpage, sql)
-    pub fn from_row(row: &Row) -> crate::Result<Self> {
+    fn from_row(row: &Row) -> crate::Result<Self> {
         let entry_type = SchemaEntryType::from_str(row.get::<&str>(0)?)?;
         Ok(Self {
             entry_type,
@@ -75,11 +75,11 @@ impl SchemaEntry {
     /// Whether this entry represents a storage-backed object (table or index
     /// with rootpage != 0). MVCC can use negative rootpage values before
     /// checkpointing, so this checks `!= 0` rather than `> 0`.
-    pub fn is_storage_backed(&self) -> bool {
+    fn is_storage_backed(&self) -> bool {
         self.rootpage != 0
     }
 
-    pub fn is_sqlite_sequence(&self) -> bool {
+    fn is_sqlite_sequence(&self) -> bool {
         self.name == "sqlite_sequence"
     }
 
@@ -97,7 +97,7 @@ impl SchemaEntry {
     /// "table already exists". User-sequence backing tables, on the
     /// other hand, are the ONLY persistent representation of
     /// `CREATE SEQUENCE` — they must be replayed.
-    pub fn is_autoinc_sequence_backing_table(&self) -> bool {
+    fn is_autoinc_sequence_backing_table(&self) -> bool {
         let Some(seq_name) = self
             .name
             .strip_prefix(crate::schema::SEQ_BACKING_TABLE_PREFIX)
@@ -111,7 +111,7 @@ impl SchemaEntry {
     /// VACUUM neither creates nor copies them: replaying the view's
     /// `CREATE MATERIALIZED VIEW` creates them again and fills them, and
     /// the view itself, from the base tables that were already copied.
-    pub fn is_materialized_view_state_table(&self) -> bool {
+    fn is_materialized_view_state_table(&self) -> bool {
         crate::schema::is_materialized_view_state_table(&self.name)
     }
 }
@@ -127,7 +127,7 @@ fn replay_bypasses_reserved_names(name: &str) -> bool {
 /// Split rowid-ordered schema entries into the replay phases used by VACUUM.
 /// Returns indices into `entries` for `(tables_to_create, tables_to_copy,
 /// indexes_to_create, post_data_entries)`.
-pub(crate) fn classify_schema_entries(
+fn classify_schema_entries(
     entries: &[SchemaEntry],
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut tables_to_create: Vec<usize> = Vec::new();
@@ -210,18 +210,17 @@ pub(crate) fn classify_schema_entries(
 }
 
 /// Target database feature flags needed for schema replay during a vacuum build.
-pub(crate) fn vacuum_target_opts_from_source(source_db: &Database) -> DatabaseOpts {
+pub(super) fn vacuum_target_opts_from_source(source_db: &Database) -> DatabaseOpts {
     DatabaseOpts::new()
         .with_views(source_db.experimental_views_enabled())
         .with_index_method(source_db.experimental_index_method_enabled())
-        .with_custom_types(source_db.experimental_custom_types_enabled())
         .with_encryption(source_db.experimental_encryption_enabled())
         .with_autovacuum(source_db.experimental_autovacuum_enabled())
         .with_attach(source_db.experimental_attach_enabled())
         .with_without_rowid(source_db.experimental_without_rowid_enabled())
 }
 
-pub(crate) fn reject_unsupported_vacuum_auto_vacuum_mode(mode: AutoVacuumMode) -> Result<()> {
+pub(super) fn reject_unsupported_vacuum_auto_vacuum_mode(mode: AutoVacuumMode) -> Result<()> {
     if matches!(mode, AutoVacuumMode::Incremental) {
         return Err(LimboError::InternalError(
             "Incremental auto-vacuum is not supported".to_string(),
@@ -232,7 +231,7 @@ pub(crate) fn reject_unsupported_vacuum_auto_vacuum_mode(mode: AutoVacuumMode) -
 
 /// Database header metadata that the target build must finalize before commit.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct VacuumDbHeaderMeta {
+pub(super) struct VacuumDbHeaderMeta {
     read_version: RawVersion,
     write_version: RawVersion,
     schema_cookie: u32,
@@ -243,7 +242,7 @@ pub(crate) struct VacuumDbHeaderMeta {
 }
 
 impl VacuumDbHeaderMeta {
-    pub(crate) fn from_source_header(source: &DatabaseHeader) -> Self {
+    pub(super) fn from_source_header(source: &DatabaseHeader) -> Self {
         Self {
             read_version: source.read_version,
             write_version: source.write_version,
@@ -271,7 +270,7 @@ impl VacuumDbHeaderMeta {
 /// The temp directory is dropped after the connection and database handles so
 /// host files can be closed before the directory cleanup runs.
 pub(crate) struct VacuumTempDb {
-    pub conn: Arc<Connection>,
+    conn: Arc<Connection>,
     _db: Arc<Database>,
     #[cfg(test)]
     path: String,
@@ -290,11 +289,16 @@ fn vacuum_temp_db_encryption(
     let Some(cipher_mode) = source_conn.get_encryption_cipher_mode() else {
         return Ok((None, None));
     };
-    let encryption_key = source_conn.encryption_key.clone().ok_or_else(|| {
-        LimboError::InternalError(
-            "encrypted in-place VACUUM temp database requires source encryption key".to_string(),
-        )
-    })?;
+    let encryption_key = source_conn
+        .encryption_key
+        .as_deref()
+        .cloned()
+        .ok_or_else(|| {
+            LimboError::InternalError(
+                "encrypted in-place VACUUM temp database requires source encryption key"
+                    .to_string(),
+            )
+        })?;
     let encryption_opts = EncryptionOpts {
         cipher: cipher_mode.to_string(),
         hexkey: hex::encode(encryption_key.as_slice()),
@@ -419,7 +423,7 @@ fn set_schema_version_from_header_cookie(
 /// not the durability boundary. Before reporting success, VACUUM INTO forces a
 /// final TRUNCATE checkpoint under `SyncMode::Full` so the destination's main
 /// database file is self-contained and synced.
-pub(crate) fn finalize_vacuum_into_output(target: &VacuumTargetBuildContext) -> Result<()> {
+pub(super) fn finalize_vacuum_into_output(target: &VacuumTargetBuildContext) -> Result<()> {
     target.target_conn.set_sync_mode(crate::SyncMode::Full);
     target
         .target_conn
@@ -432,7 +436,7 @@ pub(crate) fn finalize_vacuum_into_output(target: &VacuumTargetBuildContext) -> 
 /// Copy functions, vtab modules, and index methods from one connection to
 /// another so that schema replay on the target sees the same symbols as
 /// the source.
-pub(crate) fn mirror_symbols(source: &Connection, target: &Connection) {
+pub(super) fn mirror_symbols(source: &Connection, target: &Connection) {
     let source_syms = source.syms.read();
     let mut target_syms = target.syms.write();
     extend_symbol_map(&mut target_syms.functions, &source_syms.functions);
@@ -444,39 +448,23 @@ pub(crate) fn mirror_symbols(source: &Connection, target: &Connection) {
     extend_symbol_map(&mut target_syms.index_methods, &source_syms.index_methods);
 }
 
-/// Capture non-builtin custom type definitions from the source schema.
-pub(crate) fn capture_custom_types(
-    source: &Connection,
-    db_id: usize,
-) -> Vec<(String, Arc<TypeDef>)> {
-    source.with_schema(db_id, |schema| {
-        schema
-            .type_registry()
-            .user_types()
-            .map(|(name, td)| (name.clone(), td.clone()))
-            .collect()
-    })
-}
-
 /// Configuration for building a compacted vacuum target database.
 /// Callers must mirror source symbols (functions, vtab modules, index methods)
 /// directly into the target connection before starting the state machine.
-pub(crate) struct VacuumTargetBuildConfig {
-    pub source_conn: Arc<Connection>,
+pub(super) struct VacuumTargetBuildConfig {
+    pub(super) source_conn: Arc<Connection>,
     /// Escaped schema name for safe SQL interpolation (e.g. `"main"`).
-    pub escaped_schema_name: String,
+    pub(super) escaped_schema_name: String,
     /// Database index for schema lookups on the source connection.
-    pub source_db_id: usize,
+    pub(super) source_db_id: usize,
     /// Database header metadata to write before committing the target database.
-    pub header_meta: VacuumDbHeaderMeta,
-    /// Pre-captured source custom type definitions for STRICT table replay.
-    pub source_custom_types: Vec<(String, Arc<TypeDef>)>,
+    pub(super) header_meta: VacuumDbHeaderMeta,
     /// Whether the target database should be placed in MVCC journal mode.
-    pub target_mvcc_enabled: bool,
+    pub(super) target_mvcc_enabled: bool,
     /// Auto-vacuum mode to use while rebuilding the target image.
-    pub target_auto_vacuum_mode: AutoVacuumMode,
+    pub(super) target_auto_vacuum_mode: AutoVacuumMode,
     /// Whether to copy the source MVCC metadata table into the target image.
-    pub copy_mvcc_metadata_table: bool,
+    pub(super) copy_mvcc_metadata_table: bool,
 }
 
 /// Context for the vacuum target build. Holds the target connection and all
@@ -509,7 +497,7 @@ impl VacuumTargetBuildContext {
         }
     }
 
-    pub(crate) fn cleanup_after_error(&mut self) -> Result<()> {
+    pub(super) fn cleanup_after_error(&mut self) -> Result<()> {
         self.phase = VacuumTargetBuildPhase::Done;
         if !self.target_conn.get_auto_commit() {
             // Target-build connections are disposable. On error we only need to
@@ -538,7 +526,7 @@ pub fn clean_up_target_build_after_error(
 
 /// Phases for the vacuum target build state machine.
 #[derive(Default)]
-pub(crate) enum VacuumTargetBuildPhase {
+enum VacuumTargetBuildPhase {
     /// Mirror symbols/types, set perf flags, begin target tx, prepare schema query.
     #[default]
     Init,
@@ -585,7 +573,7 @@ pub(crate) enum VacuumTargetBuildPhase {
 /// page_size, reserved bytes, source feature flags, and schema-replay symbols.
 ///
 /// It:
-/// 1. Mirrors source symbols and custom types to the target
+/// 1. Mirrors source symbols to the target
 /// 2. Queries sqlite_schema for all schema objects including rootpage, ordered by rowid
 /// 3. Creates storage-backed tables (rootpage != 0) in the target, excluding
 ///    sqlite_sequence (auto-created when AUTOINCREMENT tables are created)
@@ -598,7 +586,7 @@ pub(crate) enum VacuumTargetBuildPhase {
 ///    Custom index methods (FTS, vector) recreate and backfill their backing
 ///    indexes from the copied table data in this phase.
 /// 7. Finalizes target database header metadata, then commits the target transaction.
-pub(crate) fn vacuum_target_build_step(
+pub(super) fn vacuum_target_build_step(
     config: &VacuumTargetBuildConfig,
     state: &mut VacuumTargetBuildContext,
 ) -> crate::types::IOResultOr<()> {
@@ -607,17 +595,6 @@ pub(crate) fn vacuum_target_build_step(
 
         match current_phase {
             VacuumTargetBuildPhase::Init => {
-                // Mirror source custom type definitions into the target schema
-                // so that STRICT tables with custom type columns can resolve
-                // those types during CREATE TABLE replay.
-                if !config.source_custom_types.is_empty() {
-                    state.target_conn.with_schema_mut(|target_schema| {
-                        for (name, td) in &config.source_custom_types {
-                            target_schema.add_user_type(name.clone(), td.clone());
-                        }
-                    })?;
-                }
-
                 // Auto-vacuum must be installed before MVCC bootstrap creates
                 // internal tables, otherwise full auto-vacuum can reserve page
                 // 2 as a ptrmap page after MVCC has already used it as a root.
@@ -642,8 +619,8 @@ pub(crate) fn vacuum_target_build_step(
                 state.target_conn.set_check_constraints_ignored(true);
                 state.target_conn.wal_auto_actions_disable();
                 // The source rows are read as stored values (the SELECT is an
-                // internal helper statement), so they are written without
-                // ENCODE. SQLite's VACUUM copies the records unchanged too.
+                // internal helper statement), so they are written without the
+                // input conversion. SQLite's VACUUM copies the records unchanged too.
                 state.target_conn.set_writes_stored_values(true);
 
                 // Wrap all operations in a single write transaction so helper
@@ -1131,7 +1108,7 @@ fn table_sql_for_vacuum_replay(target_conn: &Arc<Connection>, sql: &str) -> Resu
 /// `target_schema_name` qualifies the table in the INSERT, for a table of a
 /// namespace, which the target names by the namespace's name; a
 /// table of the root is inserted into unqualified, into the target's main.
-pub(crate) fn build_copy_sql(
+fn build_copy_sql(
     escaped_schema_name: &str,
     escaped_table_name: &str,
     target_schema_name: Option<&str>,
@@ -1155,12 +1132,7 @@ pub(crate) fn build_copy_sql(
         if col.is_rowid_alias() {
             rowid_alias_col_idx = Some(i);
         }
-        let Some(name) = col.name.as_deref() else {
-            return Err(LimboError::Corrupt(format!(
-                "missing column name for table \"{escaped_table_name}\""
-            )));
-        };
-        let escaped = name.replace('"', "\"\"");
+        let escaped = col.name.replace('"', "\"\"");
         data_columns.push(format!("\"{escaped}\""));
     }
 
@@ -1461,7 +1433,7 @@ impl VacuumInPlaceOpContext {
         )
     }
 
-    pub(crate) fn cleanup(self, connection: &Arc<Connection>) -> Result<()> {
+    pub(super) fn cleanup(self, connection: &Arc<Connection>) -> Result<()> {
         let Self {
             db,
             phase,
@@ -1572,6 +1544,10 @@ fn coalesce_frame_runs(mut pairs: Vec<(PageRef, u64)>) -> Vec<(u64, Vec<PageRef>
 /// temp WAL (temp-WAL-only invariant). Returns the pre-allocated
 /// per-page `PageRef`s in logical page-id order plus the aggregate
 /// completion covering every run.
+#[turso_macros::spec(ensures: |out| out.as_ref().map_or(true, |(pages, _)| {
+    pages.len() == (batch_end - batch_start) as usize
+        && pages.iter().zip(batch_start..).all(|(p, id)| p.get().id() == id as usize)
+}))]
 fn start_temp_batch_reads(
     temp_pager: &Pager,
     batch_start: u32,
@@ -1813,7 +1789,8 @@ fn vacuum_in_place_step(
                     .into());
                 }
                 // 3. Reject readonly database, well you cannot edit a readonly db ^_^
-                if connection.is_readonly(db) {
+                // PRAGMA query_only refuses VACUUM with the same error, as in SQLite.
+                if connection.is_readonly(db) || connection.is_query_only() {
                     return Err(LimboError::ReadOnly.into());
                 }
                 // 4. Resolve source database mode.
@@ -1939,14 +1916,12 @@ fn vacuum_in_place_step(
                     open_vacuum_temp_db(connection, &source_db, page_size, reserved_space)?;
 
                 mirror_symbols(connection, &new_temp_db.conn);
-                let source_custom_types = capture_custom_types(connection, db);
 
                 let config = VacuumTargetBuildConfig {
                     source_conn: connection.clone(),
                     escaped_schema_name: "main".to_string(),
                     source_db_id: db,
                     header_meta,
-                    source_custom_types,
                     target_mvcc_enabled: false,
                     target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),
@@ -2509,8 +2484,7 @@ mod tests {
     use crate::storage::pager::Page;
     use crate::util::IOExt;
     use crate::{
-        Buffer, Clock, Completion, ConnectOpts, DatabaseOpts, File, MemoryIO, MonotonicInstant,
-        OpenFlags, WallClockInstant, IO,
+        Buffer, Clock, Completion, ConnectOpts, DatabaseOpts, File, MemoryIO, OpenFlags, IO,
     };
     use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 
@@ -2551,15 +2525,8 @@ mod tests {
         }
     }
 
-    impl Clock for SyncCountingIo {
-        fn current_time_monotonic(&self) -> MonotonicInstant {
-            self.inner.current_time_monotonic()
-        }
-
-        fn current_time_wall_clock(&self) -> WallClockInstant {
-            self.inner.current_time_wall_clock()
-        }
-    }
+    #[turso_macros::delegate(to = *self.inner)]
+    impl Clock for SyncCountingIo {}
 
     impl IO for SyncCountingIo {
         fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {

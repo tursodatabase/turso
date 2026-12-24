@@ -1,9 +1,9 @@
-# EXPLAIN through the PostgreSQL frontend.
-#
-# Simple EXPLAIN is intentionally mapped to SQLite's EXPLAIN QUERY PLAN.
-# PostgreSQL EXPLAIN options are rejected until their output semantics exist.
-
-@skip-file-if postgres "EXPLAIN shows the Turso query plan, and Turso rejects EXPLAIN options that PostgreSQL accepts"
+# EXPLAIN through the PostgreSQL frontend. PostgreSQL prints its own plan
+# tree, which the engine does not have. As a workaround, the frontend prints
+# the engine's query plan, and refuses EXPLAIN with options. Each test keeps
+# the answer of PostgreSQL 18.7 and the answer of tursopg. The options that
+# print times or buffer counts are turned off, so that the answer does not
+# change.
 
 @database :memory:
 
@@ -41,148 +41,298 @@ setup dml_items {
     INSERT INTO items VALUES (1, 10);
 }
 
+@compat-gap "syntax:explain"
 @setup explain_table
 test explain-select {
     EXPLAIN SELECT id FROM t WHERE id = 1;
 }
-expect {
+expect raw {
+Seq Scan on t  (cost=0.00..41.88 rows=13 width=4)
+  Filter: (id = 1)
+}
+expect @tursopg {
     1|0|0|SCAN t
 }
 
+# The statement under EXPLAIN gets the same typing as when it runs alone, so
+# a statement with a type error gives the error of the statement.
+@setup explain_table
+test explain-of-a-type-error-gives-the-type-error {
+    EXPLAIN SELECT id + true FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer \+ boolean
+}
+
+@compat-gap "syntax:explain"
 @setup uuid_index_table
 test explain-uses-the-index-of-a-uuid-column-for-a-cast-to-uuid {
     EXPLAIN SELECT id FROM ux WHERE u = '22222222-2222-2222-2222-222222222222'::uuid;
     SELECT id FROM ux WHERE u = '22222222-2222-2222-2222-222222222222'::uuid;
 }
-expect {
+expect raw {
+Bitmap Heap Scan on ux  (cost=4.21..14.37 rows=8 width=4)
+  Recheck Cond: (u = '22222222-2222-2222-2222-222222222222'::uuid)
+  ->  Bitmap Index Scan on ux_u  (cost=0.00..4.21 rows=8 width=0)
+        Index Cond: (u = '22222222-2222-2222-2222-222222222222'::uuid)
+2
+}
+expect @tursopg {
     1|0|0|SEARCH ux USING COVERING INDEX ux_u (u=?)
     2
 }
 
+@compat-gap "syntax:explain"
 @setup date_index_table
 test explain-uses-the-index-of-a-date-column-for-a-cast-to-date {
     EXPLAIN SELECT id FROM dx WHERE d = '2021-06-15'::date;
     SELECT id FROM dx WHERE d = '2021-06-15'::date;
 }
-expect {
+expect raw {
+Bitmap Heap Scan on dx  (cost=4.24..14.91 rows=11 width=4)
+  Recheck Cond: (d = '2021-06-15'::date)
+  ->  Bitmap Index Scan on dx_d  (cost=0.00..4.24 rows=11 width=0)
+        Index Cond: (d = '2021-06-15'::date)
+2
+}
+expect @tursopg {
     1|0|0|SEARCH dx USING COVERING INDEX dx_d (d=?)
     2
 }
 
+@compat-gap "syntax:explain"
 @setup like_index_table
 test explain-uses-a-partial-index-with-a-like-predicate {
     EXPLAIN SELECT id FROM users WHERE age = 3 AND name LIKE 'J%';
 }
-expect {
+expect raw {
+Index Scan using users_age on users  (cost=0.13..8.14 rows=1 width=4)
+  Index Cond: (age = 3)
+}
+expect @tursopg {
     1|0|0|SEARCH users USING COVERING INDEX users_age (age=?)
 }
 
+@compat-gap "syntax:explain"
 @setup like_index_table
 test explain-scans-when-the-like-predicate-differs {
     EXPLAIN SELECT id FROM users WHERE age = 3 AND name LIKE 'K%';
 }
-expect {
+expect raw {
+Seq Scan on users  (cost=0.00..28.00 rows=1 width=4)
+  Filter: ((name ~~ 'K%'::text) AND (age = 3))
+}
+expect @tursopg {
     1|0|0|SCAN users
 }
 
+@compat-gap "syntax:explain"
 @setup bytea_index_table
 test explain-uses-the-index-of-a-bytea-column-for-a-bare-literal {
     EXPLAIN SELECT id FROM bx WHERE b = '\\x02ff';
     SELECT id FROM bx WHERE b = '\\x02ff';
 }
-expect {
+expect raw {
+Bitmap Heap Scan on bx  (cost=4.20..13.67 rows=6 width=4)
+  Recheck Cond: (b = '\x02ff'::bytea)
+  ->  Bitmap Index Scan on bx_b  (cost=0.00..4.20 rows=6 width=0)
+        Index Cond: (b = '\x02ff'::bytea)
+2
+}
+expect @tursopg {
     1|0|0|SEARCH bx USING COVERING INDEX bx_b (b=?)
     2
 }
 
+@compat-gap "syntax:explain"
 @setup bytea_index_table
 test explain-uses-the-index-of-a-bytea-column-for-a-cast-to-bytea {
     EXPLAIN SELECT id FROM bx WHERE b = '\\x02ff'::bytea;
     SELECT id FROM bx WHERE b = '\\x02ff'::bytea;
 }
-expect {
+expect raw {
+Bitmap Heap Scan on bx  (cost=4.20..13.67 rows=6 width=4)
+  Recheck Cond: (b = '\x02ff'::bytea)
+  ->  Bitmap Index Scan on bx_b  (cost=0.00..4.20 rows=6 width=0)
+        Index Cond: (b = '\x02ff'::bytea)
+2
+}
+expect @tursopg {
     1|0|0|SEARCH bx USING COVERING INDEX bx_b (b=?)
     2
 }
 
+@compat-gap "syntax:explain"
 @setup bytea_index_table
 test explain-uses-the-index-of-a-bytea-column-for-a-range {
-    EXPLAIN SELECT id FROM bx WHERE b > '\\x02';
-    SELECT id FROM bx WHERE b > '\\x02' ORDER BY id;
+    EXPLAIN SELECT id FROM bx WHERE b > '\\x02' AND b < '\\x04';
+    SELECT id FROM bx WHERE b > '\\x02' AND b < '\\x04' ORDER BY id;
 }
-expect {
-    1|0|0|SEARCH bx USING COVERING INDEX bx_b (b>?)
+expect raw {
+Bitmap Heap Scan on bx  (cost=4.21..13.70 rows=6 width=4)
+  Recheck Cond: ((b > '\x02'::bytea) AND (b < '\x04'::bytea))
+  ->  Bitmap Index Scan on bx_b  (cost=0.00..4.21 rows=6 width=0)
+        Index Cond: ((b > '\x02'::bytea) AND (b < '\x04'::bytea))
+2
+3
+}
+expect @tursopg {
+    1|0|0|SEARCH bx USING COVERING INDEX bx_b (b>? AND b<?)
     2
     3
 }
 
+@compat-gap "syntax:explain"
 @setup dml_items
 test explain-insert-does-not-execute {
     EXPLAIN INSERT INTO items VALUES (2, 20);
     SELECT id, value FROM items;
 }
-expect {
+expect raw {
+Insert on items  (cost=0.00..0.01 rows=0 width=0)
+  ->  Result  (cost=0.00..0.01 rows=1 width=8)
+1|10
+}
+expect @tursopg {
     1|10
 }
 
+@compat-gap "syntax:explain"
 @setup dml_items
 test explain-update-does-not-execute {
     EXPLAIN UPDATE items SET value = 99 WHERE id = 1;
     SELECT id, value FROM items;
 }
-expect {
+expect raw {
+Update on items  (cost=0.15..8.17 rows=0 width=0)
+  ->  Index Scan using items_pkey on items  (cost=0.15..8.17 rows=1 width=10)
+        Index Cond: (id = 1)
+1|10
+}
+expect @tursopg {
     2|0|0|SEARCH items USING INTEGER PRIMARY KEY (rowid=?)
     1|10
 }
 
+@compat-gap "syntax:explain"
 @setup dml_items
 test explain-delete-does-not-execute {
     EXPLAIN DELETE FROM items WHERE id = 1;
     SELECT id, value FROM items;
 }
-expect {
+expect raw {
+Delete on items  (cost=0.15..8.17 rows=0 width=0)
+  ->  Index Scan using items_pkey on items  (cost=0.15..8.17 rows=1 width=6)
+        Index Cond: (id = 1)
+1|10
+}
+expect @tursopg {
     2|0|0|SEARCH items USING INTEGER PRIMARY KEY (rowid=?)
     1|10
 }
 
+@compat-gap "syntax:explain"
 test explain-result {
     EXPLAIN SELECT 1;
 }
 expect {
+    Result  (cost=0.00..0.01 rows=1 width=4)
+}
+expect @tursopg {
     1|0|0|SCAN CONSTANT ROW
 }
 
-test explain-analyze-errors {
-    EXPLAIN ANALYZE SELECT 1;
+@compat-gap "syntax:explain"
+test explain-analyze {
+    EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT 1;
+}
+expect {
+    Result  (cost=0.00..0.01 rows=1 width=4) (actual rows=1.00 loops=1)
 }
 @sqlstate 0A000
-expect error {}
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
 
-test explain-options-error {
+@compat-gap "syntax:explain"
+test explain-verbose-in-parentheses {
     EXPLAIN (VERBOSE) SELECT 1;
 }
-expect error {}
+expect raw {
+Result  (cost=0.00..0.01 rows=1 width=4)
+  Output: 1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
 
-test explain-verbose-errors {
+@compat-gap "syntax:explain"
+test explain-verbose {
     EXPLAIN VERBOSE SELECT 1;
 }
-expect error {}
+expect raw {
+Result  (cost=0.00..0.01 rows=1 width=4)
+  Output: 1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
 
-test explain-costs-off-errors {
+@compat-gap "syntax:explain"
+test explain-costs-off {
     EXPLAIN (COSTS OFF) SELECT 1;
 }
-expect error {}
-
-test explain-buffers-errors {
-    EXPLAIN (BUFFERS) SELECT 1;
+expect {
+    Result
 }
-expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
 
-test explain-format-json-errors {
+@compat-gap "syntax:explain"
+test explain-buffers {
+    EXPLAIN (BUFFERS, SUMMARY OFF) SELECT 1;
+}
+expect raw {
+Result  (cost=0.00..0.01 rows=1 width=4)
+Planning:
+  Buffers: shared hit=3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
+
+@compat-gap "syntax:explain"
+test explain-format-json {
     EXPLAIN (FORMAT JSON) SELECT 1;
 }
-expect error {}
+expect raw {
+[
+  {
+    "Plan": {
+      "Node Type": "Result",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.00,
+      "Total Cost": 0.01,
+      "Plan Rows": 1,
+      "Plan Width": 4,
+      "Disabled": false
+    }
+  }
+]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    EXPLAIN with options is not supported
+}
 
+@compat-gap "syntax:explain"
 test explain-order-by-primary-key-uses-index {
     CREATE TABLE k (code text PRIMARY KEY, n int);
     CREATE TABLE k2 (code text, n int, PRIMARY KEY (code));
@@ -192,7 +342,15 @@ test explain-order-by-primary-key-uses-index {
     EXPLAIN SELECT code FROM k2 ORDER BY code DESC LIMIT 3;
     EXPLAIN SELECT code FROM k3 ORDER BY code LIMIT 3;
 }
-expect {
+expect raw {
+Limit  (cost=0.15..0.30 rows=3 width=32)
+  ->  Index Only Scan using k_pkey on k  (cost=0.15..63.20 rows=1270 width=32)
+Limit  (cost=0.15..0.30 rows=3 width=32)
+  ->  Index Only Scan Backward using k2_pkey on k2  (cost=0.15..63.20 rows=1270 width=32)
+Limit  (cost=0.15..0.30 rows=3 width=32)
+  ->  Index Only Scan using k3_code on k3  (cost=0.15..63.20 rows=1270 width=32)
+}
+expect @tursopg {
     1|0|0|SCAN k USING COVERING INDEX sqlite_autoindex___turso_ns2200_k_1
     1|0|0|SCAN k2 USING COVERING INDEX sqlite_autoindex___turso_ns2200_k2_1
     1|0|0|SCAN k3 USING COVERING INDEX k3_code
@@ -200,6 +358,7 @@ expect {
 
 # smallint, integer and bigint are stored as the numbers they are, so an index
 # on such a column is in the order of its values.
+@compat-gap "syntax:explain"
 test explain-index-on-integer-column-serves-order-by-and-range {
     CREATE TABLE n (id int PRIMARY KEY, s smallint NOT NULL, i int NOT NULL, b bigint NOT NULL);
     CREATE INDEX n_s ON n (s);
@@ -210,13 +369,26 @@ test explain-index-on-integer-column-serves-order-by-and-range {
     EXPLAIN SELECT b FROM n ORDER BY b LIMIT 3;
     EXPLAIN SELECT i FROM n WHERE i > 5;
 }
-expect {
+expect raw {
+Limit  (cost=0.15..0.27 rows=3 width=2)
+  ->  Index Only Scan using n_s on n  (cost=0.15..70.70 rows=1770 width=2)
+Limit  (cost=0.15..0.27 rows=3 width=4)
+  ->  Index Only Scan Backward using n_i on n  (cost=0.15..70.70 rows=1770 width=4)
+Limit  (cost=0.15..0.27 rows=3 width=8)
+  ->  Index Only Scan using n_b on n  (cost=0.15..70.70 rows=1770 width=8)
+Bitmap Heap Scan on n  (cost=8.73..26.10 rows=590 width=4)
+  Recheck Cond: (i > 5)
+  ->  Bitmap Index Scan on n_i  (cost=0.00..8.58 rows=590 width=0)
+        Index Cond: (i > 5)
+}
+expect @tursopg {
     1|0|0|SCAN n USING COVERING INDEX n_s
     1|0|0|SCAN n USING COVERING INDEX n_i
     1|0|0|SCAN n USING COVERING INDEX n_b
     1|0|0|SEARCH n USING COVERING INDEX n_i (i>?)
 }
 
+@compat-gap "syntax:explain"
 test explain-default-order-by-uses-index-on-nullable-column {
     CREATE TABLE t (id int PRIMARY KEY, a int);
     CREATE INDEX t_a ON t (a);
@@ -224,16 +396,27 @@ test explain-default-order-by-uses-index-on-nullable-column {
     EXPLAIN SELECT id, a FROM t ORDER BY a DESC LIMIT 3;
     EXPLAIN SELECT id, a FROM t ORDER BY a NULLS FIRST LIMIT 3;
 }
-expect {
+expect raw {
+Limit  (cost=0.15..0.26 rows=3 width=8)
+  ->  Index Scan using t_a on t  (cost=0.15..78.06 rows=2260 width=8)
+Limit  (cost=0.15..0.26 rows=3 width=8)
+  ->  Index Scan Backward using t_a on t  (cost=0.15..78.06 rows=2260 width=8)
+Limit  (cost=61.81..61.82 rows=3 width=8)
+  ->  Sort  (cost=61.81..67.46 rows=2260 width=8)
+        Sort Key: a NULLS FIRST
+        ->  Seq Scan on t  (cost=0.00..32.60 rows=2260 width=8)
+}
+expect @tursopg {
     1|0|0|SCAN t USING COVERING INDEX t_a
     1|0|0|SCAN t USING COVERING INDEX t_a
     1|0|0|SCAN t
-    12|0|0|USE SORTER FOR ORDER BY
+    14|0|0|USE SORTER FOR ORDER BY
 }
 
 # The parts of a row-level security policy are conditions the optimizer can
 # use, so a role reads its rows through the index on the column the policy
 # compares with the role.
+@compat-gap "syntax:explain"
 test explain-select-seeks-index-of-policy-column {
     CREATE ROLE explain_policy_role;
     CREATE TABLE explain_policy_docs (id int primary key, owner text, archived boolean);
@@ -244,12 +427,17 @@ test explain-select-seeks-index-of-policy-column {
     SET ROLE explain_policy_role;
     EXPLAIN SELECT id FROM explain_policy_docs;
 }
-expect {
+expect raw {
+Seq Scan on explain_policy_docs  (cost=0.00..28.75 rows=3 width=4)
+  Filter: ((NOT archived) AND (owner = CURRENT_USER))
+}
+expect @tursopg {
     1|0|0|SEARCH explain_policy_docs USING INDEX explain_policy_docs_owner (owner=?)
 }
 
 # A subquery of a policy that reads no column is computed once, so the role
 # is still sought through the index.
+@compat-gap "syntax:explain"
 test explain-select-seeks-index-with-subquery-of-policy {
     CREATE ROLE explain_policy_subquery_role;
     CREATE TABLE explain_policy_subquery_docs (id int primary key, owner text);
@@ -260,12 +448,19 @@ test explain-select-seeks-index-with-subquery-of-policy {
     SET ROLE explain_policy_subquery_role;
     EXPLAIN SELECT id FROM explain_policy_subquery_docs;
 }
-expect {
+expect raw {
+Seq Scan on explain_policy_subquery_docs  (cost=0.01..25.89 rows=6 width=4)
+  Filter: (owner = (InitPlan 1).col1)
+  InitPlan 1
+    ->  Result  (cost=0.00..0.01 rows=1 width=64)
+}
+expect @tursopg {
     1|0|0|SEARCH explain_policy_subquery_docs USING COVERING INDEX explain_policy_subquery_docs_owner (owner=?)
 }
 
 # The body of an SQL function takes the place of the call, so the planner
 # seeks the index with the value that the body computes.
+@compat-gap "syntax:explain"
 test explain-select-seeks-index-with-a-call-of-a-sql-function {
     CREATE TABLE explain_function_notes (id int primary key, tenant text, body text);
     CREATE INDEX explain_function_notes_tenant ON explain_function_notes (tenant);
@@ -273,11 +468,16 @@ test explain-select-seeks-index-with-a-call-of-a-sql-function {
         AS $$ SELECT nullif(current_setting('app.tenant', true), '') $$;
     EXPLAIN SELECT * FROM explain_function_notes WHERE tenant = current_tenant();
 }
-expect {
+expect raw {
+Index Scan using explain_function_notes_tenant on explain_function_notes  (cost=0.15..8.17 rows=1 width=68)
+  Index Cond: (tenant = NULLIF(current_setting('app.tenant'::text, true), ''::text))
+}
+expect @tursopg {
     1|0|0|SEARCH explain_function_notes USING INDEX explain_function_notes_tenant (tenant=?)
 }
 
 # A policy that calls an SQL function also lets the planner seek the index.
+@compat-gap "syntax:explain"
 test explain-select-seeks-index-of-policy-that-calls-a-sql-function {
     CREATE ROLE explain_function_policy_role;
     CREATE TABLE explain_function_policy_docs (id int primary key, owner text);
@@ -290,6 +490,39 @@ test explain-select-seeks-index-of-policy-that-calls-a-sql-function {
     SET ROLE explain_function_policy_role;
     EXPLAIN SELECT id FROM explain_function_policy_docs;
 }
-expect {
+expect raw {
+Index Scan using explain_function_policy_docs_owner on explain_function_policy_docs  (cost=0.16..8.18 rows=1 width=4)
+  Index Cond: (owner = NULLIF(current_setting('app.owner'::text, true), ''::text))
+}
+expect @tursopg {
     1|0|0|SEARCH explain_function_policy_docs USING COVERING INDEX explain_function_policy_docs_owner (owner=?)
+}
+
+setup two_range_index_table {
+    CREATE TABLE ax (id int PRIMARY KEY, a int, d bigint);
+    INSERT INTO ax SELECT i, i % 20, i % 23 FROM generate_series(1, 400) AS s(i);
+    CREATE INDEX ax_a ON ax (a);
+    CREATE INDEX ax_d ON ax (d);
+}
+
+@compat-gap "syntax:explain"
+@setup two_range_index_table
+test explain-reads-two-indexes-for-two-ranges {
+    EXPLAIN SELECT id FROM ax WHERE a > 18 AND d >= 21 ORDER BY id;
+    SELECT id FROM ax WHERE a > 18 AND d >= 21 ORDER BY id;
+}
+expect raw {
+Sort  (cost=36.00..36.52 rows=206 width=4)
+  Sort Key: id
+  ->  Bitmap Heap Scan on ax  (cost=8.83..28.09 rows=206 width=4)
+        Recheck Cond: (d >= 21)
+        Filter: (a > 18)
+        ->  Bitmap Index Scan on ax_d  (cost=0.00..8.78 rows=617 width=0)
+              Index Cond: (d >= 21)
+159
+}
+expect @tursopg {
+    1|0|0|MULTI-INDEX AND ax (ax_a, ax_d)
+    30|0|0|USE SORTER FOR ORDER BY
+    159
 }

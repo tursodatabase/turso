@@ -1,93 +1,10 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::{Dialect, DialectChecks, DialectTyping};
+use turso_core::dialect::Dialect;
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
-
-struct CustomTypesDialect;
-
-impl Dialect for CustomTypesDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
-    fn name(&self) -> &'static str {
-        "custom-types"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
-    }
-
-    fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
-    }
-}
 
 fn open(
     path: &str,
@@ -122,64 +39,61 @@ fn custom_type_features_are_refused() {
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
-    for sql in [
-        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
-        "CREATE TYPE point AS STRUCT(x INT, y INT)",
-        "CREATE TYPE id AS UNION(a INT, b TEXT)",
-        "CREATE DOMAIN positive AS integer CHECK (value > 0)",
-        "DROP TYPE mood",
-        "DROP DOMAIN positive",
-        "CREATE TABLE t(a INTEGER[]) STRICT",
-        "SELECT ARRAY[1, 2]",
-        "SELECT array_length(ARRAY[1, 2])",
-    ] {
-        let error = error_of(conn.execute(sql));
-        assert!(
-            error.contains("not supported in SQLite mode"),
-            "{sql}: {error}"
-        );
-    }
     let statement = conn.prepare("SELECT 1").unwrap();
     let error = error_of(statement.get_column_type_info(0));
     assert!(error.contains("not supported in SQLite mode"), "{error}");
 }
 
+/// As in sqlite3, the statements of custom types are syntax errors.
 #[test]
-fn the_base_syntax_of_create_type_is_a_syntax_error() {
+fn the_statements_of_custom_types_are_syntax_errors() {
     let db = open(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect)).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
-    let error = error_of(conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100"));
-    assert!(error.contains("after the type name"), "{error}");
+    for (sql, word) in [
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "TYPE"),
+        ("CREATE TYPE point AS STRUCT(x INT, y INT)", "TYPE"),
+        ("CREATE TYPE id AS UNION(a INT, b TEXT)", "TYPE"),
+        ("CREATE TYPE cents BASE integer ENCODE value * 100", "TYPE"),
+        (
+            "CREATE DOMAIN positive AS integer CHECK (value > 0)",
+            "DOMAIN",
+        ),
+        ("ALTER TYPE mood ADD VALUE 'meh'", "TYPE"),
+        ("DROP TYPE mood", "TYPE"),
+        ("DROP DOMAIN positive", "DOMAIN"),
+    ] {
+        let error = error_of(conn.execute(sql));
+        assert!(
+            error.contains(&format!("near \"{word}\": syntax error")),
+            "{sql}: {error}"
+        );
+    }
 }
 
+/// A database with custom types from an older Turso is refused at open. Turso
+/// 0.9.0-pre.10 wrote the fixtures: `array` has an `integer[]` column, and
+/// `created_type` has `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 #[test]
 fn a_database_with_custom_types_is_refused() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("integration/custom_types_compat/fixtures");
     let temp_dir = TempDir::new().unwrap();
     let cases = [
         (
-            "array.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
+            "custom_types_array_v0.9.0-pre.10.db",
             "column t.a has a custom type",
         ),
         (
-            "created_type.db",
-            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "custom_types_created_type_v0.9.0-pre.10.db",
             "the database has a table of custom types",
         ),
     ];
-    for (file, sql, expected_error) in cases {
+    for (file, expected_error) in cases {
         let path = temp_dir.path().join(file);
+        std::fs::copy(fixtures.join(file), &path).unwrap();
         let path = path.to_str().unwrap();
-        {
-            let db = open(path, DatabaseOpts::new(), Arc::new(CustomTypesDialect)).unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.execute(sql).unwrap();
-            conn.close().unwrap();
-        }
         let error = error_of(
             open(path, DatabaseOpts::new(), Arc::new(SqliteDialect))
                 .and_then(|db| db.connect(ConnectOpts::new(SessionRole::Superuser)))
@@ -192,62 +106,4 @@ fn a_database_with_custom_types_is_refused() {
             "{file}: {error}"
         );
     }
-}
-
-/// `union_value()` takes its union type from the column that it writes. A
-/// nested `union_value()` takes the type of the variant, and after it the
-/// type of the column applies again.
-#[test]
-fn union_value_resolves_tags_against_the_written_column() {
-    let db = open(
-        ":memory:",
-        DatabaseOpts::new(),
-        Arc::new(CustomTypesDialect),
-    )
-    .unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    // In each COALESCE, the second union_value() comes after a nested
-    // union_value(). Its tag is a variant of outer_u and not of inner_u.
-    for sql in [
-        "CREATE TYPE inner_u AS UNION(i INT, t TEXT)",
-        "CREATE TYPE outer_u AS UNION(n inner_u, s TEXT)",
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, a outer_u, b inner_u) STRICT",
-        "INSERT INTO t VALUES \
-         (1, COALESCE(union_value('n', union_value('t', 'x')), union_value('s', 'y')), \
-         union_value('i', 7))",
-        "INSERT INTO t VALUES (2, union_value('s', 'y'), union_value('t', 'z'))",
-        "UPDATE t SET \
-         a = COALESCE(union_value('n', union_value('i', 8)), union_value('s', 'y')), \
-         b = union_value('t', 'w') \
-         WHERE id = 2",
-        "INSERT INTO t VALUES (1, NULL, NULL) ON CONFLICT(id) DO UPDATE SET \
-         a = COALESCE(union_value('n', union_value('i', 9)), union_value('s', 'y')), \
-         b = union_value('t', 'v')",
-    ] {
-        conn.execute(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
-    }
-    let rows = crate::common::limbo_exec_rows(
-        &conn,
-        "SELECT id, union_tag(a), union_tag(b), union_extract(b, 't') FROM t ORDER BY id",
-    );
-    assert_eq!(
-        rows,
-        vec![
-            vec![
-                rusqlite::types::Value::Integer(1),
-                rusqlite::types::Value::Text("n".into()),
-                rusqlite::types::Value::Text("t".into()),
-                rusqlite::types::Value::Text("v".into()),
-            ],
-            vec![
-                rusqlite::types::Value::Integer(2),
-                rusqlite::types::Value::Text("n".into()),
-                rusqlite::types::Value::Text("t".into()),
-                rusqlite::types::Value::Text("w".into()),
-            ],
-        ]
-    );
 }

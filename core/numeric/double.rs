@@ -18,7 +18,7 @@ impl Double {
         Double(value)
     }
 
-    pub const fn non_nan(value: f64) -> Option<Self> {
+    pub(crate) const fn non_nan(value: f64) -> Option<Self> {
         if value.is_nan() {
             return None;
         }
@@ -31,7 +31,7 @@ impl Double {
     }
 
     /// The 8 bytes of this value in a record.
-    pub const fn to_record_bytes(self) -> [u8; 8] {
+    pub(crate) const fn to_record_bytes(self) -> [u8; 8] {
         if self.0.is_nan() {
             Self::RECORD_NAN.to_be_bytes()
         } else {
@@ -40,7 +40,7 @@ impl Double {
     }
 
     /// The value of the 8 bytes of a REAL in a record, or `None` for NULL.
-    pub const fn from_record_bytes(bytes: [u8; 8]) -> Option<Self> {
+    pub(crate) const fn from_record_bytes(bytes: [u8; 8]) -> Option<Self> {
         if u64::from_be_bytes(bytes) == Self::RECORD_NAN {
             return Some(Double(f64::NAN));
         }
@@ -49,7 +49,7 @@ impl Double {
 
     /// Bits for hashing and sort prefixes, consistent with this type's equality.
     /// All NaNs share one positive encoding, as do both signs of zero.
-    pub const fn canonical_bits(self) -> u64 {
+    pub(crate) const fn canonical_bits(self) -> u64 {
         if self.0 == 0.0 {
             0.0f64.to_bits()
         } else if self.0.is_nan() {

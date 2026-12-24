@@ -129,7 +129,7 @@ pub unsafe extern "C" fn prepare_stmt(ctx: *mut ExtConn, sql: *const c_char) -> 
 
 /// This function expects 1 based indexing. Wraps core statement bind_at functionality
 /// this function does not take ownership of the provided arg value
-pub unsafe extern "C" fn stmt_bind_args_fn(ctx: *mut Stmt, idx: i32, arg: ExtValue) -> ResultCode {
+unsafe extern "C" fn stmt_bind_args_fn(ctx: *mut Stmt, idx: i32, arg: ExtValue) -> ResultCode {
     let Ok(stmt) = Stmt::from_ptr(ctx) else {
         tracing::error!("prepare_stmt: null stmt pointer");
         return ResultCode::Error;
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn stmt_bind_args_fn(ctx: *mut Stmt, idx: i32, arg: ExtVal
 /// preferring to handle the IO step result internally to prevent having to expose
 /// run_once. Returns the equivalent ResultCode which then maps to an external StepResult.
 /// This function is blocking
-pub unsafe extern "C" fn stmt_step(stmt: *mut Stmt) -> ResultCode {
+unsafe extern "C" fn stmt_step(stmt: *mut Stmt) -> ResultCode {
     let Ok(stmt) = Stmt::from_ptr(stmt) else {
         tracing::error!("stmt_step: failed to convert stmt to Stmt");
         return ResultCode::Error;
@@ -180,7 +180,7 @@ pub unsafe extern "C" fn stmt_step(stmt: *mut Stmt) -> ResultCode {
 
 /// Instead of returning a pointer to the row, sets the Stmt's 'cursor'/current_row
 /// to the next result row, and then the caller can access the resulting value on the Stmt.
-pub unsafe extern "C" fn stmt_get_row(ctx: *mut Stmt) {
+unsafe extern "C" fn stmt_get_row(ctx: *mut Stmt) {
     let Ok(stmt) = Stmt::from_ptr(ctx) else {
         tracing::error!("stmt_get_row: failed to convert stmt to Stmt");
         return;
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn stmt_get_row(ctx: *mut Stmt) {
 }
 
 /// Free the memory of the current row/cursor of the Stmt object.
-pub unsafe extern "C" fn stmt_free_current_row(ctx: *mut Stmt) {
+unsafe extern "C" fn stmt_free_current_row(ctx: *mut Stmt) {
     let Ok(stmt) = Stmt::from_ptr(ctx) else {
         return;
     };
@@ -220,10 +220,7 @@ pub unsafe extern "C" fn stmt_free_current_row(ctx: *mut Stmt) {
 
 /// Provides an easier API to get all the result column names associated with
 /// the prepared Statement. The caller is responsible for freeing the memory
-pub unsafe extern "C" fn stmt_get_column_names(
-    ctx: *mut Stmt,
-    count: *mut i32,
-) -> *mut *mut c_char {
+unsafe extern "C" fn stmt_get_column_names(ctx: *mut Stmt, count: *mut i32) -> *mut *mut c_char {
     if !count.is_null() {
         *count = 0;
     }
@@ -261,7 +258,7 @@ pub unsafe extern "C" fn stmt_get_column_names(
 
 /// Ffi/extension wrapper around core Statement::reset and
 /// cleans up resources associated with the Statement
-pub unsafe extern "C" fn stmt_close(stmt: *mut Stmt) {
+unsafe extern "C" fn stmt_close(stmt: *mut Stmt) {
     if stmt.is_null() {
         return;
     }

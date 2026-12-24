@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use turso_pg_client::{BackendEvent, ConnParams, PgConn, error_message};
+use turso_pg_parser::pg_query;
 
 /// How many CREATE DATABASE and DROP DATABASE statements run at the same time.
 const MAX_ADMIN_STATEMENTS: usize = 4;
 
 /// Backend that runs tests on a real PostgreSQL server. Each database instance is a
 /// new database on the server, so tests that run in parallel are isolated.
-pub struct PostgresBackend {
+pub(crate) struct PostgresBackend {
     server: Arc<PostgresServer>,
     timeout: Duration,
 }
@@ -25,7 +26,7 @@ impl PostgresBackend {
     /// The role in the DSN must be able to create databases. The tests of
     /// roles expect it to be the bootstrap superuser `postgres`, as the
     /// clients of tursopg are.
-    pub async fn connect(dsn: &str, timeout: Duration) -> Result<Self, BackendError> {
+    pub(crate) async fn connect(dsn: &str, timeout: Duration) -> Result<Self, BackendError> {
         let params =
             ConnParams::parse(dsn).map_err(|e| BackendError::NotAvailable(e.to_string()))?;
         let role = params.user.clone();
@@ -70,7 +71,7 @@ impl PostgresBackend {
     /// creates on the server during the run are kept. A role that existed
     /// before the run is kept too, since a test can try to create a role that
     /// exists, such as `postgres`, to check that it fails.
-    pub fn role_cleanup(&self) -> PostgresRoleCleanup {
+    pub(crate) fn role_cleanup(&self) -> PostgresRoleCleanup {
         PostgresRoleCleanup {
             server: Arc::clone(&self.server),
         }
@@ -79,12 +80,12 @@ impl PostgresBackend {
 
 /// Drops the roles that the tests of the run created and that did not exist
 /// when the run started.
-pub struct PostgresRoleCleanup {
+pub(crate) struct PostgresRoleCleanup {
     server: Arc<PostgresServer>,
 }
 
 impl PostgresRoleCleanup {
-    pub async fn drop_roles_created_by_the_run(self) -> Result<(), String> {
+    pub(crate) async fn drop_roles_created_by_the_run(self) -> Result<(), String> {
         let names = std::mem::take(&mut *self.server.created_roles.lock().unwrap());
         for name in names.difference(&self.server.roles_before_the_run) {
             self.server
@@ -148,7 +149,7 @@ impl SqlBackend for PostgresBackend {
 }
 
 /// A database that the backend made for one test on the PostgreSQL server.
-pub struct PostgresDatabaseInstance {
+struct PostgresDatabaseInstance {
     conn: PgConnection,
     server: Arc<PostgresServer>,
     name: String,

@@ -589,6 +589,16 @@ expect {
     3
 }
 
+# SQLite looks for the column before it checks that the table has another
+# column.
+test alter-table-drop-missing-column-of-one-column-table {
+    CREATE TABLE t (a);
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    no such column: "b"
+}
+
 @cross-check-integrity
 test alter-table-drop-column-special-name {
     CREATE TABLE t (a, b, "c c");

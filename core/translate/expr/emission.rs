@@ -1,7 +1,11 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
+use crate::translate::plan::{
+    result_column_name_from_subquery, whole_row_name, JoinedTable, NonFromClauseSubquery,
+};
 use crate::vdbe::builder::CursorType;
+use compact_str::CompactString;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
 pub fn emit_literal(
@@ -118,13 +122,16 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling.
+/// with proper column binding and alias handling. `subqueries` holds the
+/// planned subqueries of the clause.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // plan_subqueries_from_returning bound the names, so they are not bound
+    // bind_returning bound the names, so they are not bound
     // here again.
     crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
         |rc| match rc {
@@ -150,22 +157,37 @@ pub fn process_returning_clause(
                 // RETURNING "t"."id" is named `id` just like SELECT is.
                 let (alias, implicit_column_name) = match alias.as_ref() {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(name.as_str().to_string()), None)
+                        (Some(CompactString::from(name.as_str())), None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(name.as_str().to_string()))
+                        (None, Some(CompactString::from(name.as_str())))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A dialect can name a column without a name after a
+                    // scalar subquery in it.
+                    None => (
+                        whole_row_name(expr, table_references)
+                            .or_else(|| {
+                                result_column_name_from_subquery(expr, subqueries, resolver)
+                            })
+                            .map(CompactString::from),
+                        None,
+                    ),
                 };
 
-                result_columns.push(ResultSetColumn {
+                let column = ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
-                });
+                    value_type: resolver.typing.value_type(expr, Some(&*table_references)),
+                    name_source: NameSource::of(expr, Some(&*table_references)),
+                };
+                resolver
+                    .typing
+                    .assert_result_column_has_name(&column, table_references);
+                result_columns.push(column);
             }
             ast::ResultColumn::Star => {
                 let table = table_references
@@ -185,17 +207,20 @@ pub fn process_returning_clause(
                     };
 
                     result_columns.push(ResultSetColumn {
+                        value_type: resolver
+                            .typing
+                            .value_type(&column_expr, Some(&*table_references)),
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.as_str().into()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
-                        values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
+                unreachable!("bind_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -209,9 +234,9 @@ pub fn process_returning_clause(
 /// and a scan-back loop after the DML loop yields them to the caller.
 pub struct ReturningBufferCtx {
     /// Cursor ID of the ephemeral table to buffer results into
-    pub cursor_id: usize,
+    cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
-    pub num_columns: usize,
+    num_columns: usize,
 }
 
 impl ReturningBufferCtx {
@@ -226,8 +251,12 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
                 Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;
@@ -290,7 +319,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 }
 
 /// Emit bytecode to evaluate RETURNING expressions and produce result rows.
-/// RETURNING result expressions are otherwise evaluated as normal, but the columns of the target table
+/// RETURNING result expressions are otherwise evaluated as normal, but the columns of `target`
 /// are added to [Resolver::expr_to_reg_cache], meaning a reference to e.g tbl.col will effectively
 /// refer to a register where the OLD/NEW value of tbl.col is stored after an INSERT/UPDATE/DELETE.
 ///
@@ -301,6 +330,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
+    target: &JoinedTable,
     result_columns: &[ResultSetColumn],
     reg_columns_start: usize,
     rowid_reg: usize,
@@ -312,13 +342,8 @@ pub(crate) fn emit_returning_results<'a>(
         return Ok(());
     }
 
-    let cache_state = seed_returning_row_image_in_cache(
-        table_references,
-        reg_columns_start,
-        rowid_reg,
-        resolver,
-        layout,
-    )?;
+    let cache_state =
+        seed_returning_row_image_in_cache(target, reg_columns_start, rowid_reg, resolver, layout)?;
 
     let result = (|| {
         let result_start_reg = program.alloc_registers(result_columns.len());
@@ -357,7 +382,7 @@ pub(crate) fn emit_returning_results<'a>(
                 key_reg: eph_rowid_reg,
                 record_reg,
                 flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: String::new(),
+                table_name: CompactString::default(),
             });
         } else {
             program.emit_insn(Insn::ResultRow {
@@ -378,34 +403,34 @@ pub(crate) struct ReturningRowImageCacheState {
     cache_enabled: bool,
 }
 
+/// Maps the columns and the rowid of `target`, the table that the statement
+/// writes, to the registers of the row image. The caller gives `target` because
+/// it is not always the first joined table: an UPDATE with a write set joins only
+/// its scratch table and keeps `target` as an outer reference. If the cache misses,
+/// a column reference reads the cursor of `target`, and an FK action can already
+/// have changed that row.
 pub(crate) fn seed_returning_row_image_in_cache<'a>(
-    table_references: &TableReferences,
+    target: &JoinedTable,
     reg_columns_start: usize,
     rowid_reg: usize,
     resolver: &mut Resolver<'a>,
     layout: &ColumnLayout,
 ) -> Result<ReturningRowImageCacheState> {
-    turso_assert!(
-        table_references.joined_tables().len() == 1,
-        "RETURNING is only used with INSERT, UPDATE, or DELETE statements, which target a single table"
-    );
-    let table = table_references.joined_tables().first().unwrap();
-
     let cache_len = resolver.expr_to_reg_cache.len();
     let cache_enabled = resolver.expr_to_reg_cache_enabled;
     resolver.enable_expr_to_reg_cache();
     resolver.cache_expr_reg(
         std::borrow::Cow::Owned(Expr::RowId {
             database: None,
-            table: table.internal_id,
+            table: target.internal_id,
         }),
         rowid_reg,
     );
-    for (i, column) in table.columns().iter().enumerate() {
+    for (i, column) in target.columns().iter().enumerate() {
         let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
         let expr = Expr::Column {
             database: None,
-            table: table.internal_id,
+            table: target.internal_id,
             column: i,
             is_rowid_alias: column.is_rowid_alias(),
         };

@@ -1,0 +1,226 @@
+# A VALUES list is an input of UNION, INTERSECT and EXCEPT, as a SELECT is.
+
+@database :memory:
+
+test values-after-a-select {
+    SELECT 1 UNION ALL VALUES (2);
+}
+expect {
+    1
+    2
+}
+
+test values-before-a-select {
+    VALUES (1) UNION ALL SELECT 2;
+}
+expect {
+    1
+    2
+}
+
+test values-on-both-sides {
+    VALUES (1) UNION ALL VALUES (2), (3);
+    VALUES (1), (1) UNION VALUES (1);
+    VALUES (1) INTERSECT VALUES (1), (2);
+    VALUES (1), (2) EXCEPT VALUES (1);
+}
+expect {
+    1
+    2
+    3
+    1
+    1
+    2
+}
+
+test values-in-a-set-operation-with-order-by-and-limit {
+    SELECT 1, 'a'::text UNION ALL VALUES (2, 'b'::text) ORDER BY 1 DESC;
+    VALUES (1, 'a'::text) UNION ALL VALUES (2, 'b'::text), (3, 'c'::text) ORDER BY 1 DESC LIMIT 2;
+}
+expect {
+    2|b
+    1|a
+    3|c
+    2|b
+}
+
+test values-in-a-set-operation-in-a-subquery-and-a-cte {
+    SELECT 1 WHERE 1 IN (SELECT 3 UNION ALL VALUES (1));
+    SELECT * FROM (VALUES (1) UNION ALL VALUES (2)) AS t(x) ORDER BY x;
+    WITH c AS (VALUES (1) UNION ALL VALUES (2)) SELECT count(*) FROM c;
+    SELECT x FROM (VALUES (1), (2)) AS v(x) WHERE x IN (VALUES (2) UNION ALL VALUES (9));
+}
+expect {
+    1
+    1
+    2
+    2
+    2
+}
+
+test values-take-the-common-type-of-the-set-operation {
+    VALUES (2) UNION ALL VALUES (1.5);
+    VALUES (1), (2) UNION ALL SELECT 1.5;
+    SELECT 1 UNION ALL VALUES (1.5), (2) UNION ALL SELECT 3;
+    VALUES (1::int2) UNION ALL VALUES (2::int8) UNION ALL VALUES (3);
+    VALUES (1) EXCEPT VALUES (1.0);
+    VALUES (1) INTERSECT VALUES (1.0);
+}
+expect {
+    2
+    1.5
+    1
+    2
+    1.5
+    1
+    1.5
+    2
+    3
+    1
+    2
+    3
+    1
+}
+
+test values-of-a-regclass-next-to-an-integer {
+    VALUES ('pg_class'::regclass) UNION ALL VALUES (1247);
+}
+expect {
+    pg_class
+    pg_type
+}
+
+test values-next-to-a-select-of-the-same-registered-type {
+    SELECT true UNION ALL VALUES (true);
+    VALUES (false) UNION ALL SELECT true;
+    SELECT '2024-01-05'::date UNION ALL VALUES ('2024-01-06'::date);
+    SELECT 26::oid UNION ALL VALUES (27::oid);
+    SELECT 'x'::name UNION ALL VALUES ('y'::name);
+    SELECT 'pg_class'::regclass UNION ALL VALUES ('pg_type'::regclass);
+    SELECT x FROM (SELECT 'pg_class'::regclass UNION ALL VALUES ('pg_class'::regclass)) t(x);
+}
+expect {
+    t
+    t
+    f
+    t
+    2024-01-05
+    2024-01-06
+    26
+    27
+    x
+    y
+    pg_class
+    pg_type
+    pg_class
+    pg_class
+}
+
+test union-of-values-and-a-select-removes-equal-values-of-a-registered-type {
+    SELECT true UNION VALUES (true);
+    SELECT '2024-01-05'::date UNION VALUES ('2024-01-05'::date);
+    SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid UNION VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid);
+    SELECT 'int4'::regtype UNION VALUES ('int4'::regtype);
+}
+expect {
+    t
+    2024-01-05
+    a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+    integer
+}
+
+test values-of-a-boolean-next-to-an-integer {
+    SELECT true UNION ALL VALUES (1);
+}
+@sqlstate 42804
+expect error {
+    UNION types boolean and integer cannot be matched
+}
+
+test set-operation-with-values-as-the-list-of-in {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p);
+    SELECT conname FROM pg_constraint
+    WHERE confrelid IN (SELECT 'c'::regclass UNION ALL VALUES ('p'::regclass)) AND contype = 'f';
+}
+expect {
+    c_pid_fkey
+}
+
+test values-of-another-type-in-a-set-operation {
+    VALUES ('a'::text) UNION ALL VALUES (1);
+}
+@sqlstate 42804
+expect error {
+    UNION types text and integer cannot be matched
+}
+
+test values-of-string-literals-in-a-set-operation {
+    VALUES ('a') UNION ALL VALUES ('b');
+}
+expect {
+    a
+    b
+}
+
+test values-of-string-literals-next-to-an-integer {
+    VALUES (1) UNION ALL VALUES ('2');
+}
+@sqlstate 42804
+expect error {
+    UNION types integer and text cannot be matched
+}
+
+test values-of-nulls-in-a-set-operation {
+    SELECT 'x'::text UNION ALL VALUES (NULL);
+}
+expect {
+    x
+    
+}
+
+test values-rows-give-one-type-before-the-set-operation {
+    VALUES (NULL), (1) UNION ALL SELECT 1.5;
+    VALUES (1), (2.5) UNION ALL SELECT 1.5;
+    VALUES (NULL), (2) UNION ALL VALUES (NULL), (3.5);
+    VALUES (NULL), ('a'::text) UNION ALL SELECT 'b'::text;
+}
+expect {
+    
+    1
+    1.5
+    1
+    2.5
+    1.5
+    
+    2
+    
+    3.5
+    
+    a
+    b
+}
+
+test values-with-a-null-first-next-to-another-type {
+    VALUES (NULL), ('a'::text) UNION ALL SELECT 1;
+}
+@sqlstate 42804
+expect error {
+    UNION types text and integer cannot be matched
+}
+
+test values-with-a-null-last-next-to-another-type {
+    VALUES ('a'::text), (NULL) UNION ALL SELECT 1;
+}
+@sqlstate 42804
+expect error {
+    UNION types text and integer cannot be matched
+}
+
+test values-of-string-literals-with-a-collation-next-to-an-integer {
+    VALUES ('1' COLLATE "C") UNION ALL SELECT 2;
+}
+@sqlstate 42804
+expect error {
+    UNION types text and integer cannot be matched
+}

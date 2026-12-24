@@ -1,10 +1,10 @@
 pub mod backends;
 pub mod cli;
-pub mod comparison;
+mod comparison;
 pub mod format_real;
-pub mod gap;
-pub mod gap_removals;
-pub mod matrix_oracle;
+mod gap;
+mod gap_removals;
+mod matrix_oracle;
 pub mod output;
 pub mod parser;
 pub mod runner;

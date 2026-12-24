@@ -1,0 +1,191 @@
+@database :memory:
+
+# `x IN (SELECT y ..)` compares with the `=` operator of the types of x and y,
+# such as float84eq, date_eq_timestamp and timestamp_eq_timestamptz. No index
+# search can run these operators, so the probe calls the operator on each value
+# of the subquery. A NULL result of a call, and no true result, gives NULL.
+
+setup floats {
+    CREATE TABLE f (id int, d float8);
+    CREATE TABLE g (r float4);
+    INSERT INTO f VALUES (1, 1.5), (2, 0.1), (3, NULL), (4, 'NaN');
+    INSERT INTO g VALUES (1.5), (0.1), ('NaN');
+}
+
+# 0.1::float4 is not 0.1::float8, so 0.1 does not match.
+@setup floats
+test float8-in-a-subquery-of-float4 {
+    SELECT id FROM f WHERE d IN (SELECT r FROM g) ORDER BY id;
+    SELECT id FROM f WHERE d NOT IN (SELECT r FROM g) ORDER BY id;
+    SELECT id, d IN (SELECT r FROM g), d NOT IN (SELECT r FROM g) FROM f ORDER BY id;
+    SELECT id FROM f WHERE d = ANY (SELECT r FROM g) ORDER BY id;
+}
+expect {
+    1
+    4
+    2
+    1|t|f
+    2|f|t
+    3||
+    4|t|f
+    1
+    4
+}
+
+@setup floats
+test float8-in-a-subquery-of-float4-with-a-null {
+    SELECT id, d IN (SELECT r FROM g UNION ALL SELECT NULL), d NOT IN (SELECT r FROM g UNION ALL SELECT NULL) FROM f ORDER BY id;
+}
+expect {
+    1|t|f
+    2||
+    3||
+    4|t|f
+}
+
+@setup floats
+test float8-in-an-empty-subquery-of-float4 {
+    SELECT id, d IN (SELECT r FROM g WHERE false), d NOT IN (SELECT r FROM g WHERE false) FROM f ORDER BY id;
+}
+expect {
+    1|f|t
+    2|f|t
+    3|f|t
+    4|f|t
+}
+
+# One pair of float8 and float4 is enough for the whole row to need the loop.
+@setup floats
+test row-in-a-subquery-with-a-float4-column {
+    SELECT id, (d, 1) IN (SELECT r, 1 FROM g), (d, 1) NOT IN (SELECT r, 1 FROM g) FROM f ORDER BY id;
+    SELECT id, (1, d) IN (SELECT NULL::int, r FROM g), (2, d) IN (SELECT 1, r FROM g) FROM f ORDER BY id;
+    SELECT (2, 3) IN (SELECT 2, 3::float4), (2, 3) NOT IN (SELECT 3, 2::float4);
+}
+expect {
+    1|t|f
+    2|f|t
+    3||
+    4|t|f
+    1||f
+    2|f|f
+    3||f
+    4||f
+    t|t
+}
+
+# With no row in the subquery, the left side is not computed.
+@setup floats
+test row-in-an-empty-subquery-with-a-float4-column {
+    SELECT (d / 0, 1) IN (SELECT r, 1 FROM g WHERE false), (d / 0, 1) NOT IN (SELECT r, 1 FROM g WHERE false) FROM f WHERE id = 1;
+}
+expect {
+    f|t
+}
+
+# The left side is computed once for all rows of the subquery. So nextval takes one value from
+# the sequence.
+test volatile-left-side-of-a-subquery-of-float4-is-computed-once {
+    CREATE SEQUENCE s1 START 2;
+    CREATE SEQUENCE s2 START 2;
+    CREATE SEQUENCE s3 START 2;
+    CREATE SEQUENCE s4 START 2;
+    SELECT nextval('s1')::float8 IN (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT nextval('s2')::float8 NOT IN (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT nextval('s3')::float8 = ANY (SELECT 1::float4 UNION ALL SELECT 2::float4);
+    SELECT (nextval('s4'), 1.5::float8) IN (SELECT 1, 1.5::float4 UNION ALL SELECT 2, 1.5::float4);
+    SELECT currval('s1'), currval('s2'), currval('s3'), currval('s4');
+}
+expect {
+    t
+    f
+    t
+    t
+    2|2|2|2
+}
+
+# Every field of the left side is computed, also after a field that is not equal.
+@setup floats
+test row-in-a-subquery-with-a-float4-column-computes-every-field {
+    SELECT (id, d / 0) IN (SELECT 5, r FROM g) FROM f WHERE id = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# An index on either column does not change the result.
+@setup floats
+test float8-in-a-subquery-of-float4-with-indexes {
+    CREATE INDEX f_d ON f (d);
+    CREATE INDEX g_r ON g (r);
+    SELECT id FROM f WHERE d IN (SELECT r FROM g) ORDER BY id;
+    SELECT id FROM f WHERE d NOT IN (SELECT r FROM g) ORDER BY id;
+    SELECT id FROM f WHERE d IN (SELECT r FROM g WHERE r > 1) ORDER BY id;
+}
+expect {
+    1
+    4
+    2
+    1
+    4
+}
+
+# The subquery reads the outer row, so it runs again for each row.
+@setup floats
+test float8-in-a-correlated-subquery-of-float4 {
+    SELECT id FROM f WHERE d IN (SELECT r FROM g WHERE r > 1 AND f.id = 1) ORDER BY id;
+}
+expect {
+    1
+}
+
+setup dates {
+    CREATE TABLE a (id int, dt date);
+    CREATE TABLE b (ts timestamp);
+    INSERT INTO a VALUES (1, '2020-01-01'), (2, '2020-01-02'), (3, NULL);
+    INSERT INTO b VALUES ('2020-01-01 00:00'), ('2020-01-02 10:00');
+}
+
+# A date equals a timestamp at its midnight only.
+@setup dates
+test date-in-a-subquery-of-timestamp {
+    SELECT id FROM a WHERE dt IN (SELECT ts FROM b) ORDER BY id;
+    SELECT id, dt NOT IN (SELECT ts FROM b) FROM a ORDER BY id;
+    SELECT ts FROM b WHERE ts IN (SELECT dt FROM a) ORDER BY ts;
+    CREATE INDEX a_dt ON a (dt);
+    CREATE INDEX b_ts ON b (ts);
+    SELECT id FROM a WHERE dt IN (SELECT ts FROM b) ORDER BY id;
+    SELECT ts FROM b WHERE ts IN (SELECT dt FROM a) ORDER BY ts;
+}
+expect {
+    1
+    1|f
+    2|t
+    3|
+    2020-01-01 00:00:00
+    1
+    2020-01-01 00:00:00
+}
+
+test timestamp-in-a-subquery-of-timestamptz-with-an-index {
+    CREATE TABLE a (id int, ts timestamp);
+    CREATE TABLE b (tz timestamptz);
+    INSERT INTO a VALUES (1, '2024-01-05 10:00'), (2, '2024-01-05 12:00');
+    INSERT INTO b VALUES ('2024-01-05 10:00+00'), (NULL);
+    CREATE INDEX a_ts ON a (ts);
+    SELECT id FROM a WHERE ts IN (SELECT tz FROM b) ORDER BY id;
+    SELECT id, ts NOT IN (SELECT tz FROM b) FROM a ORDER BY id;
+}
+expect {
+    1
+    1|f
+    2|
+}
+
+# xid has `=` but no order, so no index search can run xideq either.
+test xid-in-a-subquery-of-xid {
+    SELECT '5'::xid IN (SELECT '5'::xid), '5'::xid IN (SELECT '6'::xid UNION ALL SELECT NULL), '5'::xid NOT IN (SELECT '6'::xid);
+}
+expect {
+    t||t
+}

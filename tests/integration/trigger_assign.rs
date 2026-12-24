@@ -5,172 +5,129 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt, TypeParam};
+use turso_core::ast;
 use turso_core::dialect::Dialect;
-use turso_core::schema::{BTreeTable, SchemaBuilder};
-use turso_core::types::{Conversion, Order, Type};
-use turso_core::{Connection, DialectChecks, DialectTyping, Func, Result, Value};
-use turso_sqlite::SqliteDialect;
+use turso_core::schema::Trigger;
+use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::{Connection, Result};
 
 /// The SQLite dialect, with the trigger command
 /// `SELECT test_assign('column', value)` read as `NEW.column := value`.
-struct AssignDialect {
-    /// Whether the dialect has custom types, which CREATE TYPE makes.
-    custom_types: bool,
-}
+struct AssignDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for AssignDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
     fn name(&self) -> &'static str {
-        if self.custom_types {
-            "test-assign-custom-types"
-        } else {
-            "test-assign"
-        }
+        "test-assign"
     }
 
-    fn requires_custom_types(&self) -> bool {
-        self.custom_types
-    }
-
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        let builder =
-            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
-        if self.custom_types {
-            builder.builtin_type(&Shout)
-        } else {
-            Ok(builder)
-        }
-    }
-
-    fn type_of(
+    fn compile_trigger_body(
         &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some("test_assign")
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
-    }
-
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        SqliteDialect.parse_table_sql(sql, root_page)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        SqliteDialect.parse_table_sql_ast(sql)
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        SqliteDialect.table_sql_for_replay(sql)
-    }
-
-    fn format_table_sql(
-        &self,
-        input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String> {
-        SqliteDialect.format_table_sql(input, tbl_name, body)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        SqliteDialect.resolve_function(name, arg_count)
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        for command in &trigger.commands {
+            if let Some((column, value)) = test_assignment(command) {
+                builder.append_new_row_assignment(&column, value.clone())?;
+                continue;
+            }
+            let statement = match test_statement(command) {
+                Some(statement) => statement,
+                None => turso_sqlite::trigger_cmd_to_stmt(command, builder),
+            };
+            builder.append_statement(statement)?;
+        }
+        Ok(())
     }
 }
 
-/// Text that a column stores in upper case: its ENCODE changes the value.
-/// CREATE TYPE cannot give a type its own ENCODE, so the dialect adds this
-/// type.
-#[derive(Debug)]
-struct Shout;
-
-impl Type for Shout {
-    fn name(&self) -> &str {
-        "shout"
+/// The column and the value of `command` when it is `SELECT
+/// test_assign('column', value)` with no other clause. None for any other
+/// command.
+fn test_assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_assign")
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
     }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    // The literal keeps its quotes, and a quote in the text is doubled.
+    let column = column.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some((ast::Name::exact(column.replace("''", "'")), value))
+}
 
-    fn params(&self) -> Vec<TypeParam> {
-        vec![TypeParam {
-            name: "value".to_string(),
-            ty: Some("text".to_string()),
-        }]
+/// The statement of the command `SELECT test_statement('sql')`, which the
+/// dialect gives to the body as the statement `sql`. None for any other
+/// command.
+fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall { name, args, .. } = single_value_of(select)? else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_statement") {
+        return None;
     }
+    let [sql] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(sql)) = sql.as_ref() else {
+        return None;
+    };
+    let sql = sql
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .replace("''", "'");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Ok(Some(ast::Cmd::Stmt(statement))) = parser.next_cmd() else {
+        panic!("test_statement takes one statement: {sql}");
+    };
+    Some(Box::new(statement))
+}
 
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(value.to_string().to_uppercase()))
-        }))
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
+/// The expression of `SELECT <expr>` with no FROM. None for any other SELECT.
+fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+    let ast::OneSelect::Select {
+        columns,
+        from: None,
+        ..
+    } = &select.body.select
+    else {
+        return None;
+    };
+    match columns.as_slice() {
+        [ast::ResultColumn::Expr(expr, _)] => Some(expr),
+        _ => None,
     }
 }
 
 fn open(mvcc: bool) -> TempDatabase {
     TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect {
-            custom_types: false,
-        }))
+        .with_dialect(Arc::new(AssignDialect))
         .with_mvcc(mvcc)
         .build()
 }
@@ -438,6 +395,49 @@ fn generated_column_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b, g, s FROM t"), ["1|21|42|22"]);
 }
 
+/// An assignment makes the statement that fires the trigger need a statement
+/// journal only when its value can abort, as a SELECT does. Each command of
+/// the body counts, not only the last one. `t` has no constraints, so the
+/// trigger decides.
+#[test]
+fn assignment_decides_statement_journal() {
+    for (body, can_abort) in [
+        ("SELECT test_assign('b', NEW.a * 10);", false),
+        ("SELECT test_assign('b', abs(NEW.a));", true),
+        (
+            "SELECT test_assign('b', 1); INSERT INTO log VALUES (NEW.a);",
+            false,
+        ),
+        (
+            "SELECT test_assign('b', 1); INSERT INTO strict_log VALUES (NEW.a);",
+            true,
+        ),
+        (
+            "INSERT INTO strict_log VALUES (NEW.a); SELECT test_assign('b', 1);",
+            true,
+        ),
+        (
+            "SELECT test_assign('b', abs(NEW.a)); INSERT INTO log VALUES (NEW.a);",
+            true,
+        ),
+    ] {
+        let db = open(false);
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(x);
+             CREATE TABLE strict_log(x NOT NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN {body} END;"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::stmt_journal::needs_stmt_journal(&conn, "INSERT INTO t VALUES (1, 2), (3, 4)"),
+            can_abort,
+            "{body}"
+        );
+    }
+}
+
 /// The constraints of the table and the type of the column apply to the
 /// value that the trigger sets, as to a value that the statement gives.
 #[test]
@@ -536,55 +536,86 @@ fn upsert_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b FROM u"), ["2|'key'"]);
 }
 
+/// CREATE TRIGGER accepts any assignment, as PostgreSQL accepts a trigger
+/// function that it cannot run. The statement that fires the trigger
+/// compiles its body, and an assignment that core cannot compile fails it
+/// there, before the statement changes a row. An assignment of an AFTER
+/// trigger or of a DELETE trigger fails, because core cannot run it yet.
 #[test]
-fn create_trigger_refuses_unsupported_assignments() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, g AS (a * 2));
-         CREATE VIEW v AS SELECT a FROM t;",
-    )
-    .unwrap();
-    for (sql, message) in [
+fn firing_statement_refuses_unsupported_assignments() {
+    for (trigger, statement, message) in [
         (
             "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT test_assign('a', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
+            "UPDATE t SET a = 1",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE DELETE ON t BEGIN SELECT test_assign('a', 1); END",
+            "DELETE FROM t",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('id', 1); END",
+            "UPDATE t SET a = 1",
             "a trigger cannot set the rowid NEW.id",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('nope', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "no such column: NEW.nope",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('id', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "a trigger cannot set the rowid NEW.id",
         ),
-        (
-            "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('g', 1); END",
-            "a trigger cannot set the generated column NEW.g",
-        ),
     ] {
-        let error = error(&conn, sql);
-        assert!(error.contains(message), "{sql}: {error}");
+        let db = open(false);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+             INSERT INTO t(a) VALUES (0);",
+        )
+        .unwrap();
+        conn.execute(trigger).unwrap();
+        let error = error(&conn, statement);
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(rows(&conn, "SELECT id, a FROM t"), ["1|0"], "{trigger}");
     }
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
-        ),
-        ["0"]
-    );
+}
+
+/// A trigger can assign a generated column, but the assignment has no
+/// effect: the statement computes the column after its BEFORE triggers, as
+/// PostgreSQL does.
+#[test]
+fn assignment_to_generated_column_has_no_effect() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, v AS (a * 2), s AS (a * 3) STORED);
+         CREATE TRIGGER ti BEFORE INSERT ON t BEGIN
+           SELECT test_assign('v', 100);
+           SELECT test_assign('s', 100);
+         END;
+         CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('v', 200);
+           SELECT test_assign('s', 200);
+         END;
+         INSERT INTO t(a) VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|1|2|3"]);
+    conn.execute("UPDATE t SET a = 2").unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|2|4|6"]);
+    conn.execute("INSERT INTO t(a) VALUES (2) ON CONFLICT (a) DO UPDATE SET a = 5")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|5|10|15"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
 }
 
 /// The schema stores the marker call as an ordinary SELECT, and the dialect
@@ -611,9 +642,7 @@ fn assignment_survives_reopen() {
     drop(db);
     let db = TempDatabase::builder()
         .with_db_path(&path)
-        .with_dialect(Arc::new(AssignDialect {
-            custom_types: false,
-        }))
+        .with_dialect(Arc::new(AssignDialect))
         .build();
     let conn = db.connect_limbo();
     conn.execute("INSERT INTO t(a) VALUES (1)").unwrap();
@@ -832,115 +861,6 @@ fn update_cdc_records_set_column() {
     );
 }
 
-/// Before the BEFORE INSERT triggers, INSERT computes the generated columns
-/// in the form that a read of the row gives, as UPDATE does, so a trigger
-/// reads a generated column of a custom type after its ENCODE. The test needs
-/// a type whose ENCODE changes the value, and only a test dialect can make
-/// one, so this is not a sqltest.
-#[test]
-fn insert_trigger_reads_encoded_generated_columns() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
-           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
-         CREATE TABLE log(g, h);
-         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-           INSERT INTO log VALUES (NEW.g, NEW.h);
-         END;
-         INSERT INTO t(a, b) VALUES (1, 1);",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT g, h FROM log"), ["'V1'|'W1'"]);
-    assert_eq!(rows(&conn, "SELECT a, b, g, h FROM t"), ["1|1|'V1'|'W1'"]);
-}
-
-/// The statement ENCODEs the value that a trigger sets in a column of a
-/// custom type. When the trigger does not set the column, the register keeps
-/// the stored value, which ENCODE keeps as it is. The trigger of tursopg
-/// cannot have a WHEN clause, so this is not a sqltest.
-#[test]
-fn update_trigger_sets_custom_type_column() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER, name shout) STRICT;
-         CREATE TABLE log(name);
-         INSERT INTO t VALUES (1, 'x');
-         CREATE TRIGGER tr BEFORE UPDATE ON t WHEN NEW.a < 3 BEGIN
-           INSERT INTO log VALUES (NEW.name);
-           SELECT test_assign('name', 'y' || NEW.a);
-         END;
-         UPDATE t SET a = 2;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
-    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["2|'Y2'"]);
-    conn.execute("UPDATE t SET a = 3").unwrap();
-    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["3|'Y2'"]);
-}
-
-/// The DO UPDATE of an upsert reads the row again after the BEFORE UPDATE
-/// triggers, which can change it in the table, and checks the row after
-/// that. The CHECK fails for the row before the trigger. The table stores
-/// the value of a column with a custom type as ENCODE gives it, and the
-/// ENCODE of the full row keeps that value.
-#[test]
-fn upsert_reads_custom_type_column_that_before_trigger_changes() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, name shout,
-           CHECK (b < 5 OR name = 'Y')) STRICT;
-         INSERT INTO t VALUES (1, 1, 'x');
-         CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN
-           UPDATE t SET name = 'y' WHERE a = NEW.a;
-         END;
-         INSERT INTO t VALUES (1, 2, 'z') ON CONFLICT (a) DO UPDATE SET b = 10;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b, name FROM t"), ["1|10|'Y'"]);
-}
-
-/// Before the BEFORE UPDATE triggers, the DO UPDATE computes the generated
-/// columns in the form that a read of the row gives, as UPDATE does, so a
-/// trigger reads a generated column of a custom type after its ENCODE. The
-/// test needs a type whose ENCODE changes the value, and only a test dialect
-/// can make one, so this is not a sqltest.
-#[test]
-fn upsert_trigger_reads_encoded_generated_columns() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
-           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
-         CREATE TABLE log(g, h);
-         INSERT INTO t(a, b) VALUES (1, 1);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           INSERT INTO log VALUES (NEW.g, NEW.h);
-         END;
-         UPDATE t SET b = 10;
-         INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20;",
-    )
-    .unwrap();
-    assert_eq!(
-        rows(&conn, "SELECT g, h FROM log"),
-        ["'V10'|'W10'", "'V20'|'W20'"]
-    );
-    assert_eq!(
-        rows(&conn, "SELECT a, b, g, h FROM t"),
-        ["1|20|'V20'|'W20'"]
-    );
-}
-
 /// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger
 /// sets a SET column and a column that SET does not change, and the statement
 /// changes the index and checks the constraints of the row after the
@@ -1083,48 +1003,40 @@ fn upsert_foreign_keys_read_set_column() {
     assert_eq!(rows(&conn, "SELECT k FROM cascade_child"), ["100"]);
 }
 
-/// When a trigger sets a column that has a custom type, the DO UPDATE
-/// computes the generated columns from the column as a read of the row gives
-/// it: after ENCODE.
+/// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar
+/// of SQLite keeps the other statements out of a trigger, but a dialect can
+/// give one to the body.
 #[test]
-fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
+fn body_runs_only_insert_update_delete_and_select() {
+    let db = open(false);
     let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER,
-           g TEXT AS (name || '!') STORED) STRICT;
-         INSERT INTO t(a, name, n) VALUES (1, 'x', 0);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           SELECT test_assign('name', 'y');
-         END;
-         INSERT INTO t(a, name, n) VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name, n, g FROM t"), ["'Y'|2|'Y!'"]);
-}
-
-/// A column with a custom type holds its stored value in the row of the DO
-/// UPDATE, and the trigger reads that value. The DO UPDATE ENCODEs the value
-/// that the trigger sets.
-#[test]
-fn upsert_update_trigger_sets_custom_type_column() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER) STRICT;
-         CREATE TABLE log(name);
-         INSERT INTO t VALUES (1, 'x', 0);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           INSERT INTO log VALUES (NEW.name);
-           SELECT test_assign('name', 'y' || NEW.n);
-         END;
-         INSERT INTO t VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
-    assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    for statement in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        "DROP TRIGGER tr",
+        "CREATE TABLE u(b)",
+        "PRAGMA user_version = 1",
+    ] {
+        let message = error(
+            &conn,
+            &format!(
+                "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+                   SELECT test_statement('{statement}');
+                 END;
+                 INSERT INTO t VALUES (1);"
+            ),
+        );
+        assert!(
+            message.contains(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+            "{statement}: {message}"
+        );
+        conn.execute("DROP TRIGGER IF EXISTS tr").unwrap();
+    }
 }
