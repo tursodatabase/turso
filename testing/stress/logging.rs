@@ -13,8 +13,33 @@ pub(crate) struct Tracer {
 }
 
 impl Tracer {
-    pub(crate) fn new(log_path: &str) -> Result<Self, std::io::Error> {
-        let log_file = std::fs::File::create(log_path)?;
+    /// Write the events of this process to the standard output. A test
+    /// command does this, because its driver keeps the output of the command.
+    #[cfg(not(shuttle))]
+    pub(crate) fn to_stdout() {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        if let Err(e) = tracing_subscriber::registry()
+            .with(filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stdout)
+                    .with_ansi(false),
+            )
+            .try_init()
+        {
+            println!("Unable to setup tracing: {e:?}");
+        }
+    }
+
+    /// Write the events of this process to a file, as JSON lines. With
+    /// `append`, the file keeps the events of the processes before this one.
+    pub(crate) fn to_file(log_path: &str, append: bool) -> Result<Self, std::io::Error> {
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(log_path)?;
         let (non_blocking, guard) = tracing_appender::non_blocking(log_file);
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         let (filter_layer, reload_handle) = reload::Layer::new(filter);

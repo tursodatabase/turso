@@ -208,7 +208,7 @@ If you suspect a multi-threading issue, you can run the stress test with ThreadS
 ```console
 rustup toolchain install nightly
 rustup override set nightly
-cargo run -Zbuild-std --target x86_64-unknown-linux-gnu -p turso_stress -- --vfs syscall --nr-threads 4 --nr-iterations 1000
+cargo run -Zbuild-std --target x86_64-unknown-linux-gnu -p turso_stress -- --vfs syscall --nr-threads 4 --nr-iterations 500
 ```
 
 ## Finding things to work on
@@ -461,8 +461,11 @@ make
 The run the stress testing tool with fault injection enabled:
 
 ```
-RUST_BACKTRACE=1 LD_PRELOAD=./testing/unreliable-libc/unreliable-libc.so cargo run -p turso_stress -- --nr-iterations 10000
+RUST_BACKTRACE=1 LD_PRELOAD=./testing/unreliable-libc/unreliable-libc.so cargo run -p turso_stress -- --nr-iterations 1200
 ```
+
+A fault can stop the setup of the database. The tool then stops with the error `the setup of the database stopped`,
+because a run without a database tests nothing. If this occurs, run the command again.
 
 ## Antithesis
 
