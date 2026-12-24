@@ -1,12 +1,9 @@
-use std::sync::Arc;
-use turso_core::{Database, MemoryIO, OpenOptions};
-
 /// tursopg runs each statement on a thread with a 2 MiB stack.
 const WORKER_STACK: usize = 2 << 20;
 
 #[test]
 fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
-    on_worker_stack(|conn| {
+    on_stack(WORKER_STACK, |conn| {
         // The first addition has height two. Every other addition also
         // needs parentheses around its right operand.
         for depth in 1..=50 {
@@ -21,7 +18,7 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
 
 #[test]
 fn scalar_subqueries_run_on_a_worker_stack() {
-    on_worker_stack(|conn| {
+    on_stack(WORKER_STACK, |conn| {
         for depth in [16, 64] {
             // The cast requires the PostgreSQL parser in the embedded path.
             let sql = format!("SELECT {}", scalar(depth));
@@ -38,7 +35,7 @@ fn scalar_subqueries_run_on_a_worker_stack() {
 
 #[test]
 fn nested_exists_can_select_no_columns() {
-    on_worker_stack(|conn| {
+    on_stack(WORKER_STACK, |conn| {
         conn.execute("CREATE TABLE t (x int)").unwrap();
         let sql = format!(
             "SELECT {}true{}",
@@ -51,7 +48,7 @@ fn nested_exists_can_select_no_columns() {
 
 #[test]
 fn excess_depth_does_not_stop_the_worker() {
-    on_worker_stack(|conn| {
+    on_stack(WORKER_STACK, |conn| {
         conn.execute("CREATE TABLE t (x int)").unwrap();
         let subquery = scalar(400);
         let sum = format!("{}1{}", "1+(".repeat(1000), ")".repeat(1000));
@@ -72,23 +69,36 @@ fn excess_depth_does_not_stop_the_worker() {
     });
 }
 
+#[test]
+fn a_small_stack_can_prepare_a_policy_or_return_a_depth_error() {
+    // A policy is copied and parsed a second time to check its stored text.
+    // In release the copy can need more stack than the decoder.
+    for kib in [192, 240] {
+        on_stack(kib << 10, |conn| {
+            conn.execute("CREATE TABLE t (x int)").unwrap();
+            for depth in [4, 12, 16, 40, 80] {
+                let sql = format!("CREATE POLICY p ON t USING (x = {})", scalar(depth));
+                if let Err(err) = conn.prepare(sql) {
+                    assert_eq!(err.sqlstate, "54001", "depth {depth}: {err}");
+                }
+            }
+            conn.execute("SELECT 42::bigint").unwrap();
+        });
+    }
+}
+
 fn scalar(depth: usize) -> String {
     format!("{}1::bigint{}", "(SELECT ".repeat(depth), ")".repeat(depth))
 }
 
-fn on_worker_stack(test: impl FnOnce(&turso_pg::Connection) + Send + 'static) {
+fn on_stack(bytes: usize, test: impl FnOnce(&turso_pg::Connection) + Send + 'static) {
+    // Open the catalogs before entering the worker, as the server does.
+    let (_, db) =
+        turso_pg::open_database(":memory:", None, Default::default(), Default::default()).unwrap();
+    let conn = turso_pg::Connection::connect(&db).unwrap();
     std::thread::Builder::new()
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            let db = Database::open(
-                Arc::new(MemoryIO::new()),
-                ":memory:",
-                OpenOptions::new(Arc::new(turso_pg::PostgresDialect)),
-            )
-            .unwrap();
-            let conn = turso_pg::Connection::connect(&db).unwrap();
-            test(&conn);
-        })
+        .stack_size(bytes)
+        .spawn(move || test(&conn))
         .expect("failed to spawn worker thread")
         .join()
         .expect("worker thread panicked");
