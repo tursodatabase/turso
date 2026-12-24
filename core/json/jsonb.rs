@@ -2124,8 +2124,17 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         let mut element_type = ElementType::TEXT;
+        let mut plain_start = start;
         let mut pos = special;
         loop {
+            // Each plain part excludes the escape before it, so a double
+            // quote here is always raw and requires TEXT5.
+            if quote == b'\''
+                && element_type != ElementType::TEXT5
+                && input[plain_start..pos].contains(&b'"')
+            {
+                element_type = ElementType::TEXT5;
+            }
             let Some(&c) = input.get(pos) else {
                 return Err(parse_error("Unexpected end of input", input.len()));
             };
@@ -2195,16 +2204,10 @@ impl Jsonb {
                 element_type = ElementType::TEXT5;
                 pos += 1;
             }
+            plain_start = pos;
             pos += plain_part_len(&input[pos..], quote);
         }
 
-        // A raw double quote in a single-quoted payload also makes the
-        // string TEXT5, whatever escapes it has: TEXT and TEXTJ payloads
-        // hold their double quotes as escapes already, so a raw one would
-        // be copied into the JSON text unescaped.
-        if quote == b'\'' && Self::has_raw_double_quote(&input[start..pos]) {
-            element_type = ElementType::TEXT5;
-        }
         if matches!(element_type, ElementType::TEXT5) {
             info.has_json5 = true;
         }
@@ -2212,22 +2215,6 @@ impl Jsonb {
             .map_err(|_| parse_error("Failed to write header", pos))?;
         self.data.extend_from_slice(&input[start..pos]);
         Ok(pos + 1) // Skip past closing quote
-    }
-
-    /// Whether `payload` holds a double quote that no backslash escapes.
-    /// The byte after a backslash is skipped whatever it is, which is
-    /// enough here: an escaped quote is `\"`, and the digits of a `\u`
-    /// escape are never a quote.
-    fn has_raw_double_quote(payload: &[u8]) -> bool {
-        let mut i = 0;
-        while i < payload.len() {
-            match payload[i] {
-                b'\\' => i += 2,
-                b'"' => return true,
-                _ => i += 1,
-            }
-        }
-        false
     }
 
     /// Parses an unquoted JSON5 object key, whose first byte is `first`. `pos`
@@ -5739,6 +5726,15 @@ mod tests {
     /// copied into the JSON text unescaped. SQLite writes TEXT5 here.
     #[test]
     fn single_quoted_string_with_raw_double_quote_is_text5() {
+        for (input, expected) in [
+            (r#"'a"\nb'"#, ElementType::TEXT5),
+            (r#"'a\n"\tb'"#, ElementType::TEXT5),
+            (r#"'a\"\nb'"#, ElementType::TEXTJ),
+        ] {
+            let json = Jsonb::from_str(input).unwrap();
+            let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+            assert_eq!(header.0, expected, "{input:?}");
+        }
         let cases = [
             ("'a\"b'", "\"a\\\"b\""),
             ("'\"'", "\"\\\"\""),
