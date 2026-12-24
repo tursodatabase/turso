@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/6800
+# Large ORDER BY integer literals are treated as column indexes
+
+@database :memory:
+
+@issue 6800
+test issue-6800-hex-order-by {
+    SELECT 2 AS a, 1 AS b UNION ALL SELECT 1, 2 ORDER BY 0x1;
+}
+expect {
+    1|2
+    2|1
+}

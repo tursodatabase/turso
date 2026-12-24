@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11024
+# ATTACH x.db AS y opens a file named x.db instead of failing with no such column
+
+@database :memory:
+
+@issue 11024
+test issue-11024-a {
+    ATTACH x.db AS y;
+}
+expect error {
+    no such column: x\.db
+}
