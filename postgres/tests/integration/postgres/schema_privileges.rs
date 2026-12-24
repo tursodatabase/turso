@@ -2,6 +2,7 @@
 //! database is opened again: the frontend reads them back from the stored
 //! rows of `pg_namespace`.
 
+use super::cross_schema_foreign_keys::{rows, switch_to_mvcc_journal_mode};
 use crate::common::TempDatabase;
 use turso_pg::PgConnection;
 
@@ -119,4 +120,27 @@ fn the_owner_of_a_schema_loses_usage_that_it_revokes_from_itself() {
     };
     assert_eq!(error.to_string(), "permission denied for schema app");
     assert_eq!(error.sqlstate, "42501");
+}
+
+/// Connection B loads its schema, then connection A runs a GRANT on `public` and makes a
+/// table of an enum of `public`, in MVCC mode. B loads the schema again before its next statement.
+#[test]
+fn a_second_connection_reads_an_enum_of_public_after_grant_on_public() {
+    let db = TempDatabase::builder().build();
+    switch_to_mvcc_journal_mode(&db);
+    let a = db.connect_postgres();
+    let b = db.connect_postgres();
+    assert_eq!(rows(&b, "SELECT 1"), "1");
+    for sql in [
+        "GRANT USAGE ON SCHEMA public TO PUBLIC",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE t (m mood PRIMARY KEY)",
+        "INSERT INTO t VALUES ('ok'), ('sad')",
+    ] {
+        a.execute(sql).unwrap();
+    }
+    assert_eq!(
+        rows(&b, "SELECT m::text AS label FROM t ORDER BY m"),
+        "sad ; ok"
+    );
 }

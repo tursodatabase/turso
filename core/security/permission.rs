@@ -188,8 +188,6 @@ pub enum Object {
     Trigger(String),
     /// A sequence, by name.
     Sequence(String),
-    /// A type or domain, by name.
-    Type(String),
     /// A function, by name, such as `load_extension`.
     Function(String),
     /// A role, by name.
@@ -210,7 +208,6 @@ impl fmt::Display for Object {
             Object::Index(name) => write!(f, "index {name}"),
             Object::Trigger(name) => write!(f, "trigger {name}"),
             Object::Sequence(name) => write!(f, "sequence {name}"),
-            Object::Type(name) => write!(f, "type {name}"),
             Object::Function(name) => write!(f, "function {name}"),
             Object::Role(name) => write!(f, "role {name}"),
             Object::Setting(name) => write!(f, "setting {name}"),

@@ -6,11 +6,11 @@
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
 
-use crate::deparse::unquote;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
-    existing_type_row, format_type_be, get_array_type, get_element_type, get_typtype, BITOID,
-    INT8OID, NUMERICOID, TYPTYPE_PSEUDO, UNKNOWNOID,
+    existing_type_row, format_type_be, get_array_type, get_element_type, get_multirange_range,
+    get_range_subtype, get_typtype, BITOID, INT8OID, NUMERICOID, TYPTYPE_DOMAIN,
+    TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::{pg_strtoint64, INVALID_OID};
@@ -29,23 +29,38 @@ const F_BIT_IN: Oid = 1564;
 impl TyperState {
     /// The type and collation of a column declared as `ty` with `collation`.
     /// Example: `n varchar(10) COLLATE "C"` has type varchar, typmod 14 and collation C.
-    pub(super) fn type_of_declaration(
+    pub(crate) fn type_of_declaration(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
     ) -> Result<ValueType> {
         let (type_oid, typmod) = self.typename_type_id_and_mod(ty)?;
-        let typcollation = self.get_typcollation(type_oid);
-        let result = match collation {
-            Some(collation) => get_collation_oid(
-                &*self.catalog,
-                &*self.env,
-                &self.path,
-                QualifiedName::unqualified(collation.as_str()),
-            )?,
-            None => typcollation,
+        let declared = ValueType {
+            ty: dialect_type(type_oid, typmod),
+            collation: CollationId(self.get_typcollation(type_oid)),
         };
-        if oid_is_valid(result) && !oid_is_valid(typcollation) {
+        match collation {
+            Some(collation) => self.type_with_collation(declared, collation),
+            None => Ok(declared),
+        }
+    }
+
+    /// The type `ty` with the collation of the clause `COLLATE collation`, for a column or an
+    /// index key. Port of the part that `GetColumnDefCollation` and `ComputeIndexAttrs` share.
+    /// Example: `CREATE INDEX ON t (n COLLATE "C")` fails with 42804 for an int column.
+    pub(crate) fn type_with_collation(
+        &self,
+        ty: ValueType,
+        collation: &ast::Name,
+    ) -> Result<ValueType> {
+        let collation = get_collation_oid(
+            &*self.catalog,
+            &*self.env,
+            &self.path,
+            QualifiedName::unqualified(collation.as_str()),
+        )?;
+        let type_oid = ty.ty.id.0;
+        if !self.type_is_collatable(type_oid) {
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
@@ -56,8 +71,8 @@ impl TyperState {
             .into());
         }
         Ok(ValueType {
-            ty: dialect_type(type_oid, typmod),
-            collation: CollationId(result),
+            collation: CollationId(collation),
+            ..ty
         })
     }
 
@@ -65,7 +80,7 @@ impl TyperState {
     /// [TyperState::type_of_declaration] reads it back with only pg_catalog on the search path.
     /// Fails for a pseudo-type.
     /// Example: `CREATE TABLE t AS SELECT 1.5::numeric(5,2) AS x` declares `x numeric(5,2)`.
-    pub(super) fn declaration_of_type(
+    pub(crate) fn declaration_of_type(
         &self,
         column: &str,
         ty: ValueType,
@@ -140,7 +155,8 @@ impl TyperState {
     }
 
     /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
-    fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
+    /// Also refuses a type that tursopg cannot read or write, see [Self::check_type_is_ported].
+    pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if get_typtype(self, typid)? == TYPTYPE_PSEUDO {
             return Err(Report::new(
                 errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
@@ -150,6 +166,49 @@ impl TyperState {
                 ),
             )
             .into());
+        }
+        self.check_type_is_ported(typid, |name| {
+            format!("column \"{column}\" has unsupported type {name}")
+        })
+    }
+
+    /// Fails with 0A000 and the message `message(type name)` when tursopg has no port of the
+    /// input or output function of `typid`, or of a type that `typid` holds: the element type
+    /// of an array, the base type of a domain, the subtype of a range or the range of a
+    /// multirange.
+    /// Example: `CREATE TABLE t (a xml[])` fails, because xml_in has no port.
+    // FIXME(pg-ports): PostgreSQL has no such rule. This is a tursopg convenience that fails
+    // closed: a column of such a type could hold only NULL or an empty array, and the first
+    // other value would fail with "function xml_in is not supported". The check makes the
+    // error come at CREATE TABLE instead. Remove this check when every input and output
+    // function in pg_type has a port.
+    pub(crate) fn check_type_is_ported(
+        &self,
+        typid: Oid,
+        message: impl FnOnce(String) -> String,
+    ) -> Result<()> {
+        let mut inner = typid;
+        while oid_is_valid(inner) {
+            let row = existing_type_row(self, inner)?;
+            for (function, verb) in [(row.typinput, "reads"), (row.typoutput, "writes")] {
+                if self.env.has_implementation(function) {
+                    continue;
+                }
+                let procform = self.proc_row(function)?;
+                return Err(Report::unsupported(message(format_type_be(self, typid)?))
+                    .detail(format!(
+                        "The function {}, which {verb} values of type {}, is not supported.",
+                        procform.proname,
+                        format_type_be(self, inner)?
+                    ))
+                    .into());
+            }
+            inner = match row.typtype {
+                TYPTYPE_DOMAIN => row.typbasetype,
+                TYPTYPE_RANGE => get_range_subtype(self, inner)?,
+                TYPTYPE_MULTIRANGE => get_multirange_range(self, inner)?,
+                _ => get_element_type(self, inner)?,
+            };
         }
         Ok(())
     }
@@ -211,7 +270,7 @@ impl TyperState {
 
     /// The schema of the type that the unqualified `name` finds, or None. A stored
     /// definition names this schema, so it reads the same type with no search path.
-    pub(super) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
+    pub(crate) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
             return Ok(None);
@@ -226,7 +285,7 @@ impl TyperState {
 
     /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
     /// Its errors do not quote the name, unlike `typenameType`.
-    pub(super) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
+    pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Report::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -236,7 +295,10 @@ impl TyperState {
                 ),
             )
             .into()),
-            Some((tup, _)) => Ok(tup.oid),
+            Some((tup, _)) => {
+                self.refuse_row_type_of_user_relation(&tup)?;
+                Ok(tup.oid)
+            }
             None => Err(Report::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type {} does not exist", type_name_to_string(type_name)),
@@ -270,7 +332,28 @@ impl TyperState {
             )
             .into());
         }
+        self.refuse_row_type_of_user_relation(&tup)?;
         Ok((tup, typmod))
+    }
+
+    /// Fails when `tup` is the row type of a user table, or an array of one.
+    fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
+        let element = match get_element_type(self, tup.oid)? {
+            INVALID_OID => None,
+            element => Some(existing_type_row(self, element)?),
+        };
+        let row_type = element.as_ref().unwrap_or(tup);
+        if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
+            // Not a row type, or a built-in table, which is never dropped.
+            return Ok(());
+        }
+        // FIXME(pg-depend): Workaround for the missing pg_depend. Without it, DROP TABLE
+        // cannot refuse while a stored definition names the row type, so all uses are refused.
+        Err(Report::unsupported(format!(
+            "the row type of the relation \"{}\" is not supported",
+            row_type.typname
+        ))
+        .into())
     }
 
     /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
@@ -288,7 +371,7 @@ impl TyperState {
 
     /// The lookup part of `parseTypeString`. With `soft`, a missing type or schema is the
     /// inner `Err`. The outer `Err` is an error that PostgreSQL always raises.
-    pub(super) fn parse_type_string_lookup(
+    pub(crate) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,
         soft: bool,
@@ -360,6 +443,7 @@ impl TyperState {
             None => return Ok(-1),
             Some(TypeSize::MaxSize(first)) => vec![first],
             Some(TypeSize::TypeSize(first, second)) => vec![first, second],
+            Some(TypeSize::Modifiers(modifiers)) => modifiers.iter().map(|m| &**m).collect(),
         };
         if !typ.typisdefined {
             return Err(Report::new(
@@ -458,7 +542,10 @@ fn type_name_to_string(type_name: &ast::Type) -> String {
 
 /// The text of a string constant. The AST holds it quoted, with quotes doubled.
 fn unquote_string(text: &str) -> String {
-    unquote(text).expect("the AST keeps the quotes of a string constant")
+    text.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("the AST keeps the quotes of a string constant")
+        .replace("''", "'")
 }
 
 #[cfg(test)]

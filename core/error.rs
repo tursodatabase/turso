@@ -73,7 +73,8 @@ pub struct ConstraintViolation {
     pub message: String,
     pub table_name: Option<String>,
     pub constraint_name: Option<String>,
-    pub index_name: Option<String>,
+    /// The index that found a duplicate key. None for the key of a rowid table.
+    pub index: Option<crate::sync::Arc<crate::schema::Index>>,
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
@@ -116,7 +117,7 @@ impl ConstraintViolation {
             message,
             table_name: None,
             constraint_name: None,
-            index_name: None,
+            index: None,
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
@@ -139,14 +140,6 @@ pub struct DialectError {
     /// What the user can do about the error, which a dialect may report
     /// apart from the message.
     pub hint: Option<String>,
-}
-
-/// A text that is not a label of an enum type. `type_name` is the name of
-/// the type without quotes.
-#[derive(Debug, Clone)]
-pub struct InvalidEnumLabel {
-    pub type_name: String,
-    pub label: String,
 }
 
 /// A DROP that was refused because other objects depend on what it drops.
@@ -279,9 +272,6 @@ pub enum LimboError {
     /// as ORDER BY with a position after the last result column.
     #[error("{0}")]
     InvalidColumnReference(String),
-    /// No cast between two types exists.
-    #[error("{0}")]
-    UndefinedCast(String),
     /// A text that is not valid JSON.
     #[error("malformed JSON")]
     MalformedJson,
@@ -326,9 +316,6 @@ pub enum LimboError {
     ParseFloatError(#[from] std::num::ParseFloatError),
     #[error("Parse error: {0}")]
     InvalidDate(String),
-    /// A date or time field is out of range, such as `2024-02-30`.
-    #[error("Parse error: {0}")]
-    DatetimeFieldOverflow(String),
     #[error("Parse error: {0}")]
     InvalidTime(String),
     #[error("Modifier parsing error: {0}")]
@@ -368,38 +355,11 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
-    /// A text that is not a label of an enum type.
-    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
-    InvalidEnumLabel(Box<InvalidEnumLabel>),
     /// A number does not fit its type, such as a numeric with too many digits.
     #[error("{0}")]
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
-    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
-    #[error("{0}")]
-    ArrayShape(String),
-    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
-    #[error("cannot accumulate null arrays")]
-    ArrayNullInput,
-    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
-    #[error("{0}")]
-    ArrayOperand(String),
-    /// A function that does not search or change an array of more than one dimension: 0A000.
-    #[error("{0}")]
-    ArrayDimensionsUnsupported(String),
-    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
-    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
-    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
-    /// A text that is not the text of an array.
-    #[error("malformed array literal: \"{0}\"")]
-    MalformedArrayLiteral(String),
-    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
-    #[error("array size exceeds the maximum allowed (134217727)")]
-    ArraySizeTooLarge,
-    /// An array has a bound that does not fit its 32-bit subscripts.
-    #[error("array {which} bound is too large: {bound}")]
-    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -853,7 +813,6 @@ impl LimboError {
             | Self::UndefinedColumn(..)
             | Self::UndefinedFunction(..)
             | Self::UndefinedParameter(..)
-            | Self::UndefinedCast(..)
             | Self::DuplicateTable(..)
             | Self::DuplicateColumn(..)
             | Self::DuplicateSchema(..)
@@ -888,7 +847,6 @@ impl LimboError {
             | Self::ParseIntError(..)
             | Self::ParseFloatError(..)
             | Self::InvalidDate(..)
-            | Self::DatetimeFieldOverflow(..)
             | Self::InvalidTime(..)
             | Self::InvalidModifier(..)
             | Self::InvalidArgument(..)
@@ -904,17 +862,8 @@ impl LimboError {
             | Self::IntegerOverflow
             | Self::DivisionByZero
             | Self::InvalidTextRepresentation(..)
-            | Self::InvalidEnumLabel(..)
             | Self::NumberOutOfRange(..)
             | Self::TooBig
-            | Self::ArrayShape(..)
-            | Self::ArrayNullInput
-            | Self::ArrayOperand(..)
-            | Self::ArrayDimensionsUnsupported(..)
-            | Self::ArrayTooManyDimensions { .. }
-            | Self::MalformedArrayLiteral(..)
-            | Self::ArraySizeTooLarge
-            | Self::ArrayBoundTooLarge { .. }
             | Self::TableLocked
             | Self::ReadOnly
             | Self::Busy
@@ -950,6 +899,100 @@ impl LimboError {
             Self::ForeignKeyConstraint(_) => true,
             Self::ConstraintViolation(violation) => violation.kind == ConstraintKind::ForeignKey,
             _ => false,
+        }
+    }
+
+    /// Whether the SQL of a statement raised the error, because a value that
+    /// it reads or writes is wrong, or because a constraint or a trigger
+    /// refused a row. It is false for an error of the engine, the storage, the
+    /// schema or the transaction, such as an IO error, `Busy` or `Interrupt`,
+    /// and for a feature that is not supported. The match has no wildcard: a
+    /// new error type must choose a side.
+    pub(crate) fn is_raised_by_statement(&self) -> bool {
+        match self {
+            Self::Constraint(..)
+            | Self::ConstraintViolation(..)
+            | Self::ForeignKeyConstraint(..)
+            | Self::Raise(..)
+            | Self::DatatypeMismatch
+            | Self::IntegerOverflow
+            | Self::DivisionByZero
+            | Self::InvalidTextRepresentation(..)
+            | Self::MalformedJson
+            | Self::NumberOutOfRange(..)
+            | Self::TooBig
+            | Self::InvalidDate(..)
+            | Self::InvalidTime(..)
+            | Self::InvalidModifier(..)
+            | Self::InvalidArgument(..)
+            | Self::InvalidFormatter(..)
+            | Self::ConversionError(..)
+            | Self::ParseIntError(..)
+            | Self::ParseFloatError(..)
+            | Self::NullValue
+            | Self::SequenceExhausted(..)
+            | Self::ExtensionError(..)
+            | Self::Dialect(..) => true,
+            Self::Corrupt(..)
+            | Self::NotADB
+            | Self::InternalError(..)
+            | Self::IoBackendUnavailable(..)
+            | Self::SqlError(..)
+            | Self::CacheError(..)
+            | Self::DatabaseFull
+            | Self::ParseError(..)
+            | Self::UndefinedTable(..)
+            | Self::UndefinedSequence { .. }
+            | Self::UndefinedColumn(..)
+            | Self::AmbiguousColumn(..)
+            | Self::MisusedAggregate(..)
+            | Self::MisusedWindowFunction(..)
+            | Self::InvalidColumnReference(..)
+            | Self::UndefinedFunction(..)
+            | Self::UndefinedParameter(..)
+            | Self::UndefinedDatabase { .. }
+            | Self::UndefinedIndex { .. }
+            | Self::DuplicateTable(..)
+            | Self::DuplicateColumn(..)
+            | Self::DuplicateSchema(..)
+            | Self::DuplicateObject(..)
+            | Self::NoSchemaToCreateIn
+            | Self::NotSupported(..)
+            | Self::InvalidFunctionType { .. }
+            | Self::LexerError(..)
+            | Self::EnvVarError(..)
+            | Self::TxError(..)
+            | Self::UndefinedSavepoint { .. }
+            | Self::NoActiveTransaction { .. }
+            | Self::TransactionAlreadyActive
+            | Self::CompletionError(..)
+            | Self::LockingError(..)
+            | Self::PermissionDenied(..)
+            | Self::RaiseIgnore
+            | Self::TableLocked
+            | Self::ReadOnly
+            | Self::Busy
+            | Self::StatementsInProgress(..)
+            | Self::Interrupt
+            | Self::BusySnapshot
+            | Self::Conflict(..)
+            | Self::SchemaUpdated
+            | Self::SchemaConflict
+            | Self::Page1NotAlloc
+            | Self::TxTerminated
+            | Self::WriteWriteConflict
+            | Self::CommitDependencyAborted
+            | Self::NoSuchTransactionID(..)
+            | Self::InvalidColumnType
+            | Self::InvalidBlobSize(..)
+            | Self::BlobHandleExpired
+            | Self::PlanningError(..)
+            | Self::CheckpointFailed(..)
+            | Self::UnsupportedEncoding(..)
+            | Self::OutOfMemory
+            | Self::DependentObjects(..)
+            | Self::UndefinedObject { .. }
+            | Self::WrongObjectType(..) => false,
         }
     }
 }

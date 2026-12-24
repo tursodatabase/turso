@@ -72,6 +72,11 @@ const F_ARRAY_IN: u32 = 750;
 struct Env;
 
 impl Environment for Env {
+    /// The input functions of the tests look up no name.
+    fn searching(&self, _path: &SearchPath) -> Arc<dyn Environment> {
+        Arc::new(Env)
+    }
+
     fn input(
         &self,
         input_function: u32,
@@ -142,6 +147,14 @@ impl ColumnTypes for Cx {
     fn subquery_columns(&self, _subquery_id: TableInternalId) -> Vec<ValueType> {
         assert!(!self.subquery.is_empty(), "the case has no subquery");
         self.subquery.clone()
+    }
+
+    fn column_level(&self, _table: TableInternalId) -> usize {
+        0
+    }
+
+    fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
+        Vec::new()
     }
 }
 
@@ -307,9 +320,7 @@ pub(super) fn sql_value(function: SqlValueFunction, precision: Option<i32>) -> E
 }
 
 pub(super) fn array(elements: Vec<Expr>) -> Expr {
-    Expr::Array {
-        elements: elements.into_iter().map(Box::new).collect(),
-    }
+    unresolved(Unresolved::Array(elements))
 }
 
 pub(super) fn in_list(lhs: Expr, rhs: Vec<Expr>) -> Expr {
@@ -516,7 +527,7 @@ fn bind(typer: &mut StatementTyperState, expr: &mut Expr, cx: &Cx) -> Result<(),
                 bind(typer, item, cx)?;
             }
         }
-        Expr::Array { elements } | Expr::Parenthesized(elements) => {
+        Expr::Parenthesized(elements) => {
             for element in elements {
                 bind(typer, element, cx)?;
             }
@@ -533,11 +544,13 @@ fn bind_cast_operand(
     operand: &mut Expr,
     cx: &Cx,
 ) -> Result<(), LimboError> {
-    if let Expr::Array { elements } = operand {
-        for element in elements {
-            bind_cast_operand(typer, element, cx)?;
+    if let Expr::Unresolved(node) = operand {
+        if let Unresolved::Array(elements) = &mut **node {
+            for element in elements {
+                bind_cast_operand(typer, element, cx)?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     bind(typer, operand, cx)
 }
@@ -677,16 +690,35 @@ fn render(expr: &Expr) -> String {
             query_type: SubqueryType::In { tests, .. },
             ..
         } => {
-            let [test] = tests.as_slice() else {
-                panic!("the typer refuses a row on the left of IN (subquery)");
+            let pair = |test: &ast::InSubqueryColumnTest, left: &Expr| {
+                format!(
+                    "{} {} {} {}",
+                    test.operator.0,
+                    test.input_collation.0,
+                    render(left),
+                    render(&test.value)
+                )
             };
-            format!(
-                "(in_sublink {} {} {} {})",
-                test.operator.0,
-                test.input_collation.0,
-                render(lhs),
-                render(&test.value)
-            )
+            let row_fields = match lhs.as_ref() {
+                Expr::Typed(node) => match node.as_ref() {
+                    Typed::Row { args, .. } => Some(args),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match (tests.as_slice(), row_fields) {
+                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+                (_, Some(args)) => {
+                    let pairs: String = tests
+                        .iter()
+                        .zip(args)
+                        .map(|(test, left)| format!(" ({})", pair(test, left)))
+                        .collect();
+                    format!("(in_sublink_row{pairs})")
+                }
+                ([test], _) => format!("(in_sublink {})", pair(test, lhs)),
+                _ => unreachable!("a left side that is not a row has one column test"),
+            }
         }
         Expr::Typed(node) => render_typed(node),
         other => {
@@ -909,6 +941,25 @@ fn render_typed(node: &Typed) -> String {
             if *is_null { "isnull" } else { "notnull" },
             render(arg)
         ),
+        // Prints the operator and collation of each pair. PostgreSQL's tree also lists btree
+        // families, and the typed node holds their comparison functions in that place.
+        Typed::RowCompare {
+            strategy,
+            operators,
+            input_collations,
+            left,
+            right,
+            compares: _,
+        } => {
+            let ids = |ids: Vec<u32>| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            format!(
+                "(rowcompare {strategy:?} (ops {}) (colls {}) (left{}) (right{}))",
+                ids(operators.iter().map(|id| id.0).collect()),
+                ids(input_collations.iter().map(|id| id.0).collect()),
+                render_list(left),
+                render_list(right)
+            )
+        }
         Typed::SqlValueFunction { function, ty } => {
             format!("(sqlvalue {function:?} {} {})", ty.id.0, ty.modifier.0)
         }
@@ -1635,24 +1686,6 @@ impl T {
         Ok(render(&expr))
     }
 
-    /// [T::typer_only] for `left IN (SELECT columns FROM t)` in WHERE.
-    pub(super) fn typer_only_sublink(
-        &self,
-        left: Expr,
-        columns: &[&str],
-    ) -> Result<String, LimboError> {
-        let cx = Cx {
-            subquery: columns
-                .iter()
-                .map(|name| column_type(column_index(name)))
-                .collect(),
-        };
-        let mut typer = self.typer.statement();
-        let mut expr = in_subquery(left);
-        bind(&mut typer, &mut expr, &cx)?;
-        Ok(render(&expr))
-    }
-
     /// Fails the test when a case differs from PostgreSQL, or when `expected/pg18.tsv` has a
     /// case of this test that the test did not run.
     pub(super) fn done(self) {
@@ -1770,6 +1803,7 @@ fn in_subquery(left: Expr) -> Expr {
             cursor_id: 0,
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
+            scan: false,
         },
     }
 }

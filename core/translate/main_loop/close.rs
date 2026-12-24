@@ -5,7 +5,7 @@ use crate::translate::main_loop::hash::{
 use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
-use crate::translate::subquery::emit_non_from_clause_subquery;
+use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
@@ -847,6 +847,7 @@ fn assign_new_subquery_output(
         SubqueryType::In {
             affinity_str,
             tests,
+            scan,
             ..
         } => {
             let (index, destination_affinity, is_delete) = match plan
@@ -867,6 +868,7 @@ fn assign_new_subquery_output(
                     cursor_id,
                     affinity_str: affinity_str.clone(),
                     tests: tests.clone(),
+                    scan: *scan,
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -909,11 +911,7 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
-                    turso_assert!(
-                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
-                        "a SELECT holds no row value split into its columns"
-                    );
-                    *query_type = new_query_type.clone();
+                    read_subquery_output(query_type, new_query_type);
                     found = true;
                 }
             }
@@ -1170,7 +1168,7 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg);
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {

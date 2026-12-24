@@ -31,10 +31,6 @@ test fk-self-reference-to-primary-key-with-missing-column {
 expect error {
     column "zz" named in key does not exist
 }
-@sqlstate 42703
-expect @tursopg error {
-    Column zz not found in table t
-}
 
 test fk-references-a-column-twice {
     CREATE TABLE parent (a int UNIQUE, b int);
@@ -243,10 +239,10 @@ expect error {referenced relation "tables" is not a table}
 test fk-references-engine-table-with-pg-catalog-first-in-search-path {
     CREATE SCHEMA s;
     SET search_path = pg_catalog, s;
-    CREATE TABLE s.child (pid int REFERENCES __turso_internal_column_acls(attrelid));
+    CREATE TABLE s.child (pid int REFERENCES __turso_internal_authid(id));
 }
 @sqlstate 42P01
-expect error {relation "__turso_internal_column_acls" does not exist}
+expect error {relation "__turso_internal_authid" does not exist}
 
 test fk-references-table-function {
     CREATE TABLE child (pid int REFERENCES unnest(id));
@@ -264,10 +260,10 @@ expect {
 }
 
 test fk-references-a-name-in-pg-catalog-that-is-no-relation {
-    CREATE TABLE child (pid int REFERENCES pg_catalog.__turso_internal_column_acls(attrelid));
+    CREATE TABLE child (pid int REFERENCES pg_catalog.__turso_internal_authid(id));
 }
 @sqlstate 42P01
-expect error {relation "pg_catalog.__turso_internal_column_acls" does not exist}
+expect error {relation "pg_catalog.__turso_internal_authid" does not exist}
 
 test fk-references-a-quoted-schema-named-like-pg-catalog {
     CREATE TABLE child (relid oid REFERENCES "PG_CATALOG".pg_class(oid));
@@ -276,7 +272,7 @@ test fk-references-a-quoted-schema-named-like-pg-catalog {
 expect error {schema "PG_CATALOG" does not exist}
 
 test fk-references-a-table-in-schema-main {
-    CREATE TABLE child (pid int REFERENCES main.__turso_internal_column_acls(attrelid));
+    CREATE TABLE child (pid int REFERENCES main.__turso_internal_authid(id));
 }
 @sqlstate 3F000
 expect error {schema "main" does not exist}
@@ -638,6 +634,11 @@ expect {
     10.0.0.0/8
 }
 
+# tursopg refuses the key with 0A000: PostgreSQL compares it with the
+# cross-type btree operator of pg_constraint.conpfeqop, such as
+# =(date,timestamp), and tursopg seeks a parent key only with values of
+# its own type.
+@compat-gap "syntax:foreign-key"
 test fk-type-date-to-timestamp-accepts-matching-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -648,6 +649,8 @@ test fk-type-date-to-timestamp-accepts-matching-row {
 expect {
     2024-01-01
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test fk-type-same-enum-accepts-matching-row {
     CREATE TYPE fk_color AS ENUM ('red', 'blue');
@@ -674,6 +677,11 @@ expect {
 }
 
 # GIVEN a date primary key WHEN a timestamp column references it THEN the foreign key is created, because the btree family of date has an equality operator for date and timestamp, although timestamp has no implicit cast to date
+# tursopg refuses the key with 0A000: PostgreSQL compares it with the
+# cross-type btree operator of pg_constraint.conpfeqop, such as
+# =(date,timestamp), and tursopg seeks a parent key only with values of
+# its own type.
+@compat-gap "syntax:foreign-key"
 test fk-type-timestamp-to-date-accepted {
     CREATE TABLE p (d date PRIMARY KEY);
     CREATE TABLE c (ts timestamp REFERENCES p (d));
@@ -682,6 +690,8 @@ test fk-type-timestamp-to-date-accepted {
 expect {
     c_ts_fkey
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # GIVEN an int2vector unique key WHEN an int2vector column references it THEN the foreign key is created
 test fk-type-int2vector-to-int2vector-accepted {
@@ -1813,10 +1823,56 @@ test fk-delete-set-null-action-keeps-another-key-whose-parent-it-removed {
 @sqlstate 23503
 expect error {}
 
-# The key (d, d2) has an unconverted column, d (a date child of a date
-# parent), and a converted column, d2 (a date child of a timestamp parent).
-# The action gets the OLD value of d with the parent type, and the OLD value
-# of d2 with the child type.
+# ON UPDATE CASCADE assigns the new bigint key to the int child column with
+# the cast of an assignment, which fails for a value out of the range of int.
+test fk-on-update-cascade-bigint-parent-out-of-range-of-int-child {
+    CREATE TABLE p (id int8 PRIMARY KEY);
+    CREATE TABLE c (r int4 REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = 5000000000 WHERE id = 1;
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+
+# ON UPDATE CASCADE assigns the new key to a child column of a domain, so the
+# check constraint of the domain runs.
+test fk-on-update-cascade-checks-the-domain-of-the-child-column {
+    CREATE DOMAIN small AS int4 CHECK (VALUE < 10);
+    CREATE TABLE p (id int4 PRIMARY KEY);
+    CREATE TABLE c (r small REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = 50 WHERE id = 1;
+}
+@sqlstate 23514
+expect error {
+    value for domain small violates check constraint "small_check"
+}
+
+# ON UPDATE CASCADE assigns the new text key to a varchar(3) child column
+# with the cast of an assignment, which refuses a longer value.
+test fk-on-update-cascade-text-parent-too-long-for-varchar-child {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (r varchar(3) REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab');
+    INSERT INTO c VALUES ('ab');
+    UPDATE p SET k = 'wxyz' WHERE k = 'ab';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying
+}
+
+# The key (d, d2) has a date child column of a date parent column, d, and a
+# date child column of a timestamp parent column, d2.
+# tursopg refuses the key with 0A000: PostgreSQL compares it with the
+# cross-type btree operator of pg_constraint.conpfeqop, such as
+# =(date,timestamp), and tursopg seeks a parent key only with values of
+# its own type.
+@compat-gap "syntax:foreign-key"
 test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns {
     CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
     CREATE TABLE c (d date, d2 date, FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
@@ -1829,6 +1885,8 @@ test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns 
 expect {
     2024-02-02|2024-02-02
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # ON UPDATE CASCADE assigns the new float8 key to the int child column with
 # the cast of an assignment. The new key is a parameter of type float8, not
@@ -1938,6 +1996,31 @@ test fk-self-reference-numeric-key-int-reference {
 expect {
     1
 }
+
+# PostgreSQL looks up the equality of a key in the operator family of the
+# parent key with the base type of a domain: =(bigint,integer) compares a
+# child of a domain over int4 with an int8 parent key.
+test fk-domain-over-int4-child-of-int8-parent {
+    CREATE DOMAIN int4_d AS int4;
+    CREATE TABLE p (a int8 PRIMARY KEY);
+    CREATE TABLE c (x int4_d REFERENCES p);
+    INSERT INTO p VALUES (5);
+    INSERT INTO c VALUES (5);
+    SELECT x FROM c;
+}
+expect {
+    5
+}
+
+test fk-domain-over-int4-child-of-int8-parent-without-parent {
+    CREATE DOMAIN int4_d AS int4;
+    CREATE TABLE p (a int8 PRIMARY KEY);
+    CREATE TABLE c (x int4_d REFERENCES p);
+    INSERT INTO p VALUES (5);
+    INSERT INTO c VALUES (6);
+}
+@sqlstate 23503
+expect error {insert or update on table "c" violates foreign key constraint "c_x_fkey"}
 
 # A foreign key without a name gets the name <table>_<columns>_fkey, with
 # the first number that no other constraint of the table has. It keeps the

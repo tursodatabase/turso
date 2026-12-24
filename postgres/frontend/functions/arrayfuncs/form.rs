@@ -65,7 +65,7 @@ impl<'a> ArrayElement<'a> {
     }
 
     /// The element as a datum, or `Value::Null`.
-    pub(in crate::functions) fn to_value(self) -> Value {
+    pub(crate) fn to_value(self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Integer(integer) => Value::from_i64(integer),
@@ -141,7 +141,7 @@ pub(crate) struct ArrayType<'a> {
 impl<'a> ArrayType<'a> {
     /// `DatumGetArrayTypeP`: the array of a datum of an array type. Panics
     /// on a datum of another form.
-    pub(in crate::functions) fn from_datum(datum: &'a Value) -> Self {
+    pub(crate) fn from_datum(datum: &'a Value) -> Self {
         match datum {
             Value::Blob(blob) => Self::from_bytes(blob),
             other => panic!("{other:?} is not an array datum"),
@@ -210,22 +210,22 @@ impl<'a> ArrayType<'a> {
     }
 
     /// `ARR_ELEMTYPE`: the pg_type oid of the elements.
-    pub(in crate::functions) fn elemtype(&self) -> Oid {
+    pub(crate) fn elemtype(&self) -> Oid {
         self.elemtype
     }
 
     /// `ARR_NDIM`: the number of dimensions, 0 for an empty array.
-    pub(in crate::functions) fn ndim(&self) -> usize {
+    pub(crate) fn ndim(&self) -> usize {
         self.ndim
     }
 
     /// `ARR_DIMS`: the length of each dimension.
-    pub(in crate::functions) fn dims(&self) -> &[i32] {
+    pub(crate) fn dims(&self) -> &[i32] {
         &self.dims[..self.ndim]
     }
 
     /// `ARR_LBOUND`: the lower bound of each dimension.
-    pub(in crate::functions) fn lbound(&self) -> &[i32] {
+    pub(crate) fn lbound(&self) -> &[i32] {
         &self.lbound[..self.ndim]
     }
 
@@ -236,7 +236,7 @@ impl<'a> ArrayType<'a> {
     }
 
     /// `ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a))`: the number of elements.
-    pub(in crate::functions) fn nitems(&self) -> usize {
+    pub(crate) fn nitems(&self) -> usize {
         self.nitems
     }
 

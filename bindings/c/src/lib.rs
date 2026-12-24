@@ -3701,10 +3701,12 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
             };
 
             // Use pragma table_info to get column information
-            match db_inner
-                .conn
-                .pragma_query(&format!("table_info({table_name})"))
-            {
+            // The name is quoted, so that a reserved word such as "union" is
+            // read as a name.
+            match db_inner.conn.pragma_query(&format!(
+                "table_info(\"{}\")",
+                table_name.replace('"', "\"\"")
+            )) {
                 Ok(rows) => {
                     let mut found_column = false;
                     for row in rows {

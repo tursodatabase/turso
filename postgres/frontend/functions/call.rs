@@ -20,20 +20,20 @@ pub(crate) struct Site {
     /// The type of each argument of the call, which is not the type of the
     /// pg_proc row when that type is polymorphic or `"any"`. Empty when the
     /// call has no expression.
-    pub(super) arg_types: Vec<Oid>,
+    pub(crate) arg_types: Vec<Oid>,
     /// The result type of the call, or `InvalidOid` when the call has no
     /// expression.
-    pub(super) return_type: Oid,
+    pub(crate) return_type: Oid,
     /// The input collation of the call, or `InvalidOid`.
-    pub(super) collation: Oid,
+    pub(crate) collation: Oid,
     /// Whether the last argument is the array of a `VARIADIC` call.
-    pub(super) variadic: bool,
+    pub(crate) variadic: bool,
 }
 
 impl Site {
     /// A call that no expression makes and that has no collation:
     /// PostgreSQL's `DirectFunctionCall`.
-    pub(super) const DIRECT: Site = Site {
+    pub(crate) const DIRECT: Site = Site {
         arg_types: Vec::new(),
         return_type: INVALID_OID,
         collation: INVALID_OID,
@@ -57,9 +57,9 @@ pub(crate) struct ResultColumn {
     /// The name of the column, which a function that returns `record` gets
     /// from the column definition list. None for another function, whose
     /// ports read the columns by their places.
-    pub(super) name: Option<String>,
-    pub(super) type_oid: Oid,
-    pub(super) typmod: i32,
+    pub(crate) name: Option<String>,
+    pub(crate) type_oid: Oid,
+    pub(crate) typmod: i32,
 }
 
 /// The state of an aggregate whose transition type is `internal`: a value
@@ -96,7 +96,7 @@ enum Args<'a> {
 
 impl<'a> Call<'a> {
     /// A call of a function on `args`.
-    pub(super) fn new(site: &'a Site, session: &'a dyn Session, args: &'a [Value]) -> Self {
+    pub(crate) fn new(site: &'a Site, session: &'a dyn Session, args: &'a [Value]) -> Self {
         Self {
             site,
             session,
@@ -107,7 +107,11 @@ impl<'a> Call<'a> {
     }
 
     /// A call of a function on the registers `args` of the engine.
-    fn of_registers(site: &'a Site, session: &'a dyn Session, args: &'a [Register]) -> Self {
+    pub(crate) fn of_registers(
+        site: &'a Site,
+        session: &'a dyn Session,
+        args: &'a [Register],
+    ) -> Self {
         Self {
             site,
             session,
@@ -121,14 +125,14 @@ impl<'a> Call<'a> {
     /// whose state is `state`. The argument of the type `internal` is then
     /// not in the arguments: [Call::datum] gives NULL for it, and the port
     /// reads the state with [Call::internal].
-    pub(super) fn in_aggregate(mut self, state: &'a RefCell<Internal>) -> Self {
+    pub(crate) fn in_aggregate(mut self, state: &'a RefCell<Internal>) -> Self {
         self.internal = Some(state);
         self
     }
 
     /// Makes the call a call in FROM that expects rows with the columns
     /// `desc` (`ReturnSetInfo.expectedDesc`).
-    fn with_expected_desc(mut self, desc: &'a [ResultColumn]) -> Self {
+    pub(crate) fn with_expected_desc(mut self, desc: &'a [ResultColumn]) -> Self {
         self.expected_desc = Some(desc);
         self
     }

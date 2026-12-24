@@ -9,11 +9,9 @@ use crate::functions::arrayfuncs::getarg_arraytype;
 use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_NULL_VALUE_NOT_ALLOWED};
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
-pub(super) const PORTS: &[Port] = ports![];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![pg_options_to_table];
+pub(super) const PORTS: &[Port] = ports![; set: pg_options_to_table];
 
 /// `pg_options_to_table(text[])`: one row for each option of the array of
 /// options, with the name of the option and its value.

@@ -4379,24 +4379,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pg_query"
-version = "18.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "457bfe74085c505ecaf5468416450969e2e52a66d26bc1a4b2f6944a2daee73f"
-dependencies = [
- "bindgen 0.66.1",
- "cc",
- "fs_extra",
- "glob",
- "itertools 0.10.5",
- "prost 0.13.5",
- "prost-build",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "pgwire"
 version = "0.36.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4425,48 +4407,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "x509-certificate",
-]
-
-[[package]]
-name = "phf"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
-dependencies = [
- "phf_macros",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
-dependencies = [
- "phf_shared",
- "rand 0.8.6",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
-dependencies = [
- "phf_generator",
- "phf_shared",
- "proc-macro2",
- "quote",
- "syn 2.0.100",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
-dependencies = [
- "siphasher",
 ]
 
 [[package]]
@@ -6141,13 +6081,13 @@ name = "sql_gen"
 version = "0.9.0-pre.10"
 dependencies = [
  "anarchist-readable-name-generator-lib",
- "pg_query",
  "proptest",
  "rand 0.9.4",
  "serde",
  "sql_gen_macros",
  "strum",
  "turso_pg_client",
+ "turso_pg_parser",
 ]
 
 [[package]]
@@ -6204,7 +6144,6 @@ dependencies = [
  "miette",
  "num_cpus",
  "owo-colors 4.2.3",
- "pg_query",
  "pretty_assertions",
  "query-result-oracle",
  "rand 0.9.4",
@@ -6220,6 +6159,7 @@ dependencies = [
  "turso_ast",
  "turso_parser",
  "turso_pg_client",
+ "turso_pg_parser",
 ]
 
 [[package]]
@@ -7458,7 +7398,7 @@ dependencies = [
  "getrandom 0.4.2",
  "hex",
  "parking_lot",
- "pg_query",
+ "postgres-types",
  "rustc-hash 2.1.1",
  "ryu",
  "serde",
@@ -7474,7 +7414,6 @@ dependencies = [
  "turso_pg_catalog",
  "turso_pg_client",
  "turso_pg_parser",
- "turso_pg_typing",
  "turso_pg_tz",
  "turso_sqlite",
 ]
@@ -7515,10 +7454,10 @@ dependencies = [
  "comfy-table",
  "hegeltest",
  "indicatif",
- "pg_query",
  "serde",
  "serde_json",
  "tempfile",
+ "turso_pg_parser",
  "url",
 ]
 
@@ -7526,9 +7465,16 @@ dependencies = [
 name = "turso_pg_parser"
 version = "0.9.0-pre.10"
 dependencies = [
+ "bindgen 0.66.1",
+ "cc",
  "criterion",
- "pg_query",
- "phf",
+ "fs_extra",
+ "glob",
+ "itertools 0.14.0",
+ "prost 0.13.5",
+ "prost-build",
+ "serde",
+ "serde_json",
  "thiserror 2.0.16",
  "turso_ast",
  "turso_pg_catalog",
@@ -7594,15 +7540,6 @@ dependencies = [
  "turso_pg_catalog",
  "twox-hash",
  "zerocopy",
-]
-
-[[package]]
-name = "turso_pg_typing"
-version = "0.9.0-pre.10"
-dependencies = [
- "turso_ast",
- "turso_macros",
- "turso_pg_catalog",
 ]
 
 [[package]]

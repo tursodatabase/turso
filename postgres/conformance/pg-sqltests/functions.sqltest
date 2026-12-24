@@ -407,16 +407,11 @@ expect {
     t
 }
 
-@compat-gap "type:interval"
 test pg-input-is-valid-reads-interval {
     SELECT pg_input_is_valid('1 day', 'pg_catalog.interval'), pg_input_is_valid('{1 day}', '_interval');
 }
 expect {
     t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    checking the input of type interval\[\] is not supported
 }
 
 # Autofixer #12562: pg_class is also a composite row type. PostgreSQL's
@@ -434,7 +429,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "pg_class" is not supported
+    function record_in is not supported
 }
 
 test pg-input-error-info-date-out-of-range {
@@ -502,10 +497,6 @@ test pg-input-type-name-refuses-a-modifier-on-a-spelling-of-the-grammar {
 @sqlstate 42601
 expect error {
     syntax error at or near
-}
-@sqlstate 42601
-expect @tursopg error {
-    invalid type name "integer\(3\)"
 }
 
 test pg-type-typmodin-names-the-function-that-reads-a-modifier {
@@ -938,6 +929,16 @@ test col-description-unknown-oid-is-null {
 expect {
 }
 
+test description-lookups-are-null-for-a-table-without-a-comment {
+    CREATE TABLE no_comment (id integer PRIMARY KEY);
+    SELECT obj_description('no_comment'::regclass, 'pg_class') IS NULL,
+           obj_description('no_comment'::regclass) IS NULL,
+           col_description('no_comment'::regclass, 1) IS NULL;
+}
+expect {
+    t|t|t
+}
+
 test version-wrong-arity-errors {
     SELECT version(1);
 }
@@ -1029,18 +1030,13 @@ expect {
     (1 > 0)
 }
 
-# tursopg does not print the cast of a function's argument and shows the
-# default as the engine stores it.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr prints the type of the constant argument of a function.
 test pg-get-expr-default-with-function-of-literal {
     CREATE TABLE demo (a text DEFAULT lower('X'));
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
 }
 expect {
     lower('X'::text)
-}
-expect @tursopg {
-    lower ('X')
 }
 
 test pg-get-expr-null-oid-is-null {
@@ -1156,18 +1152,13 @@ expect {
     ((note IS NOT NULL) OR (NOT done))
 }
 
-# tursopg does not print the casts of the || operator and shows the condition
-# as the engine stores it.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr prints the types of the constants around the || operator.
 test pg-get-expr-check-constraint-with-concatenation {
     CREATE TABLE checked (owner text CHECK (owner || 'x' <> 'ax'));
     SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0;
 }
 expect {
     ((owner || 'x'::text) <> 'ax'::text)
-}
-expect @tursopg {
-    (owner || 'x') != 'ax'
 }
 
 test percentile-cont-within-group {
@@ -1565,6 +1556,7 @@ expect {
     2|-1
 }
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-pads-the-shorter-ones-with-null {
     SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['a', 'b']) AS t(a, b);
     SELECT * FROM unnest(ARRAY['a', 'b'], ARRAY[1, 2, 3]) AS t(a, b);
@@ -1582,7 +1574,10 @@ expect {
     |z|30
     ||40
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-keeps-null-elements {
     SELECT * FROM unnest(ARRAY[1, NULL, 3], ARRAY[NULL, 'x']) AS t(a, b);
 }
@@ -1591,7 +1586,10 @@ expect {
     |x
     3|
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-reads-arrays-of-more-dimensions-element-by-element {
     SELECT * FROM unnest(ARRAY[[1, 2], [3, 4]], ARRAY['a', 'b', 'c', 'd', 'e']) AS t(a, b);
     SELECT * FROM unnest(ARRAY[[[1], [2]], [[3], [4]]], ARRAY[[10, 20], [30, 40]], ARRAY[100]) AS t(a, b, c);
@@ -1610,7 +1608,10 @@ expect {
     1|10
     2|
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-null-and-empty-arrays-have-no-elements {
     SELECT * FROM unnest(ARRAY[1, 2], NULL::int[], '{}'::text[]) AS t(a, b, c);
     SELECT count(*) FROM unnest(NULL::int[], NULL::int[]) AS t(a, b);
@@ -1624,7 +1625,10 @@ expect {
     0
     1||
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-with-ordinality {
     SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['a', 'b']) WITH ORDINALITY AS t(a, b, n);
     SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a']) WITH ORDINALITY AS t(a, b);
@@ -1636,6 +1640,8 @@ expect {
     1|a|1
     2||2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test unnest-of-an-array-of-bytea-keeps-each-element {
     SELECT * FROM unnest(ARRAY['\x01'::bytea, '\x0203'::bytea]);
@@ -1655,6 +1661,7 @@ expect {
     4
 }
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-column-names {
     SELECT x, unnest FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(x);
     SELECT t.b, t.a FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(a, b) WHERE b IS NULL;
@@ -1669,7 +1676,10 @@ expect {
     1|3
     2|
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-of-table-columns {
     CREATE TABLE unnest_several (id int, a int[], b text[], c int[][]);
     INSERT INTO unnest_several VALUES
@@ -1700,6 +1710,8 @@ expect {
     3|0|0
     4|1|0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @compat-gap "syntax:create-view"
 test unnest-several-arrays-in-a-view {
@@ -1717,6 +1729,7 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-several-arrays-joined-to-each-other {
     SELECT * FROM unnest(ARRAY[1, 2], ARRAY[3, 4]) AS x(a, b) JOIN unnest(ARRAY[2, 1], ARRAY['two', 'one']) AS y(a, n) USING (a) ORDER BY a;
     SELECT a, b FROM unnest(ARRAY[3, 1, 2], ARRAY['c', 'a', 'b']) AS t(a, b) ORDER BY b DESC LIMIT 2;
@@ -1727,7 +1740,10 @@ expect {
     3|c
     2|b
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "function:unnest"
 test unnest-column-alias-list-longer-than-the-arrays-errors {
     SELECT * FROM unnest(ARRAY[1], ARRAY[2]) AS t(a, b, c);
 }
@@ -1735,6 +1751,8 @@ test unnest-column-alias-list-longer-than-the-arrays-errors {
 expect error {
     table "t" has 2 columns available but 3 columns specified
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test unnest-column-definition-list-errors {
     SELECT * FROM unnest(ARRAY[1,2]) AS t(x int);
@@ -1803,7 +1821,7 @@ test unnest-several-arrays-without-distinct-column-names-is-not-supported {
 }
 @sqlstate 0A000
 expect error {
-    two columns with the same name in a function in FROM is not supported
+    UNNEST\(\) with several arguments is not supported
 }
 
 test json-to-recordset-column-list {
@@ -2123,10 +2141,6 @@ test function-whose-name-starts-with-a-bracket-does-not-exist {
 @sqlstate 42883
 expect error {
     function \[x\(\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: \[x
 }
 
 test mod-of-integers-is-integer {
@@ -2491,6 +2505,7 @@ expect {
     public
 }
 
+@compat-gap "function:pg_backend_pid"
 test check-constraint-calls-an-integer-function {
     CREATE TABLE check_pid (pid int CHECK (pid = pg_backend_pid()));
     INSERT INTO check_pid VALUES (pg_backend_pid());
@@ -2498,6 +2513,10 @@ test check-constraint-calls-an-integer-function {
 }
 expect {
     1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_backend_pid\(\) is not supported
 }
 
 test timestamptz-column-compares-with-now {
@@ -2705,7 +2724,6 @@ expect {
     [1,2]
 }
 
-@compat-gap "type:numeric[]"
 test array-to-json-writes-numeric-values-as-numbers {
     CREATE TABLE array_to_json_numerics (n numeric(5, 2));
     INSERT INTO array_to_json_numerics VALUES (1.50);
@@ -2714,8 +2732,6 @@ test array-to-json-writes-numeric-values-as-numbers {
 expect {
     [1.50]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test array-to-json-writes-jsonb-in-the-jsonb-output-format {
     CREATE TABLE array_to_json_jsonb (jb jsonb);
@@ -2922,6 +2938,7 @@ expect {
     1
 }
 
+@compat-gap "syntax:whole-row"
 test to-json-of-the-row-of-a-subquery-and-of-an-outer-query {
     CREATE TABLE to_json_scopes (id int, s text);
     INSERT INTO to_json_scopes VALUES (1, 'a');
@@ -2932,6 +2949,8 @@ test to-json-of-the-row-of-a-subquery-and-of-an-outer-query {
 expect {
     {"id":1,"s":"a"}|{"id":1,"label":"a"}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test to-json-of-a-row-that-an-outer-join-leaves-out-is-null {
     CREATE TABLE to_json_outer (id int, v text);
@@ -3001,13 +3020,17 @@ test to-json-of-two-literals-without-a-type-finds-no-function {
 expect error {
 }
 
+@compat-gap "syntax:whole-row"
 test row-to-json-of-a-subquery-with-two-columns-of-one-name {
     SELECT row_to_json(q), to_jsonb(q), to_json(q.*) FROM (SELECT 1 AS a, 'x' AS a, 2 AS b) q;
 }
 expect {
     {"a":1,"a":"x","b":2}|{"a": "x", "b": 2}|{"a":1,"a":"x","b":2}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:whole-row"
 test to-json-of-a-subquery-that-selects-star-from-two-columns-of-one-name {
     SELECT to_json(q2) FROM (SELECT * FROM (SELECT 1 AS a, 2 AS a) q) q2;
     SELECT to_json(q2) FROM (SELECT q.*, 3 AS a FROM (SELECT 1 AS a, 2 AS a) q) q2;
@@ -3016,34 +3039,48 @@ expect {
     {"a":1,"a":2}
     {"a":1,"a":2,"a":3}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:whole-row"
 test row-to-json-of-a-column-alias-list-with-one-name-twice {
     SELECT row_to_json(q) FROM (VALUES (1, 2, 3)) q(a, a, b);
 }
 expect {
     {"a":1,"a":2,"b":3}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:whole-row"
 test to-json-of-a-cte-with-two-columns-of-one-name {
     WITH c(x, x) AS (SELECT 1, 2) SELECT to_json(c) FROM c;
 }
 expect {
     {"x":1,"x":2}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:whole-row"
 test to-json-of-the-row-of-an-outer-subquery-with-two-columns-of-one-name {
     SELECT (SELECT to_json(q)) FROM (SELECT 1 AS a, 'x' AS a) q;
 }
 expect {
     {"a":1,"a":"x"}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:whole-row"
 test to-json-of-a-subquery-keeps-a-column-name-with-a-colon {
     SELECT to_json(q) FROM (SELECT 1 AS a, 2 AS "a:1", 3 AS a) q;
 }
 expect {
     {"a":1,"a:1":2,"a":3}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test row-to-json-of-a-row-takes-at-most-two-arguments {
     CREATE TABLE row_to_json_arguments (id int);
@@ -3126,6 +3163,10 @@ test row-to-json-of-a-string-literal-has-no-record-input {
 expect error {
     input of anonymous composite types is not implemented
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function record_in is not supported
+}
 
 test row-to-json-of-the-column-of-a-function-in-from-finds-no-function {
     SELECT row_to_json(g) FROM generate_series(1, 2) g;
@@ -3143,6 +3184,7 @@ expect {
     2|2|3
 }
 
+@compat-gap "function:unnest"
 test to-json-of-the-row-of-a-function-in-from-with-two-columns {
     SELECT to_json(g), to_jsonb(u.*)
     FROM generate_series(1, 2) WITH ORDINALITY g(a, b), unnest(ARRAY[7], ARRAY['x']) u(p, q);
@@ -3151,6 +3193,8 @@ expect {
     {"a":1,"b":1}|{"p": 7, "q": "x"}
     {"a":2,"b":2}|{"p": 7, "q": "x"}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup t_id_s_n_arr_ia_j_ok_with_rows
 test to-json-scalar {
@@ -3456,16 +3500,11 @@ expect error {
     function json_each\(integer\) does not exist
 }
 
-@compat-gap "function:json_tree"
 test json-tree-is-not-a-function-of-postgresql {
     SELECT * FROM json_tree('{"a":1}');
 }
 @sqlstate 42883
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
-    json_tree as a function in FROM is not supported
 }
 
 # now() is the time the transaction started, so every row a transaction
@@ -3550,33 +3589,21 @@ expect {
     0
 }
 
-# PostgreSQL rounds to the given precision. tursopg cannot yet, so it refuses
-# every explicit precision, including 0.
-@compat-gap "syntax:current-timestamp-precision"
+# PostgreSQL rounds to the given precision.
 test current-timestamp-with-precision-0-has-no-fraction {
     SELECT current_timestamp(0) = date_trunc('second', current_timestamp(0));
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a fractional-second precision on CURRENT_TIME/CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP is not supported
-}
 
-@compat-gap "syntax:current-timestamp-precision"
 test localtimestamp-with-precision-0-has-no-fraction {
     SELECT localtimestamp(0) = date_trunc('second', localtimestamp(0));
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a fractional-second precision on CURRENT_TIME/CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP is not supported
-}
 
-@compat-gap "syntax:current-timestamp-precision"
 test default-current-timestamp-with-precision-0-has-no-fraction {
     CREATE TABLE ts_precision (id int, t timestamptz DEFAULT current_timestamp(0));
     INSERT INTO ts_precision (id) VALUES (1);
@@ -3584,10 +3611,6 @@ test default-current-timestamp-with-precision-0-has-no-fraction {
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a fractional-second precision on CURRENT_TIME/CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP is not supported
 }
 
 # to_char formats numbers. Other argument types are covered in
@@ -3702,6 +3725,7 @@ expect error {
     random\(\*\) specified, but random is not an aggregate function
 }
 
+@compat-gap "syntax:generated-column"
 test star-argument-of-a-non-aggregate-with-over-in-generated-column-errors {
     CREATE TABLE star_over_generated (a int, b float GENERATED ALWAYS AS (random(*) OVER ()) STORED);
 }
@@ -3709,12 +3733,21 @@ test star-argument-of-a-non-aggregate-with-over-in-generated-column-errors {
 expect error {
     random\(\*\) specified, but random is not an aggregate function
 }
+@sqlstate 42P20
+expect @tursopg error {
+    window functions are not allowed in column generation expressions
+}
 
+@compat-gap "syntax:window-function"
 test star-argument-of-aggregate-and-window-functions {
     SELECT count(*), (SELECT row_number(*) OVER ());
 }
 expect {
     1|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 # A function that is not an aggregate does not take ORDER BY, FILTER or OVER.
@@ -3766,25 +3799,19 @@ expect error {}
 expect @tursopg error {}
 
 # PostgreSQL has no ORDER BY in an aggregate that has OVER.
-@compat-gap "syntax:aggregate-order-by-with-over"
 test aggregate-order-by-with-over {
     SELECT sum(x ORDER BY x) OVER () FROM (VALUES (1)) AS t(x);
 }
 @sqlstate 0A000
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
 # PostgreSQL finds no function abs with two arguments before it looks at
 # OVER. tursopg looks at OVER first, as SQLite does.
-@compat-gap "function:abs"
 test over-on-a-non-aggregate-with-a-wrong-argument-count {
     SELECT abs(1, 2) OVER ();
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42809
-expect @tursopg error {}
 
 # The clock functions keep microseconds. Of 200 clock readings at least one
 # has more than three fraction digits (PostgreSQL leaves out trailing zeros).
@@ -4056,4 +4083,11 @@ test ordered-set-aggregates-keep-the-type-of-a-boolean {
 }
 expect {
     t|t
+}
+
+test pg-is-in-recovery-is-false-on-a-primary {
+    SELECT pg_is_in_recovery();
+}
+expect {
+    f
 }

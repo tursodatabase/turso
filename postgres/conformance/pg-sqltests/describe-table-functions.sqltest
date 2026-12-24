@@ -1,0 +1,103 @@
+# Functions and catalog values that psql \d and \dT+ read. psql 18 sends a
+# query of pg_statistic_ext with pg_get_statisticsobjdef_columns and a query
+# of pg_publication with pg_relation_is_publishable for each table that \d
+# describes, and prints nothing of the table when one of them fails.
+# tursopg refuses CREATE STATISTICS and CREATE PUBLICATION, so the catalogs
+# have no rows, and the functions give PostgreSQL's answer for an oid that no
+# object has.
+# The expected rows are PostgreSQL 18.7's.
+
+@database :memory:
+
+test relation-is-publishable-only-for-a-table-of-a-user {
+    CREATE TABLE pub_t (id int PRIMARY KEY);
+    CREATE SEQUENCE pub_s;
+    CREATE INDEX pub_i ON pub_t (id);
+    SELECT pg_relation_is_publishable('pub_t'), pg_relation_is_publishable('pub_s'),
+           pg_relation_is_publishable('pub_i'), pg_relation_is_publishable('pg_class'),
+           pg_relation_is_publishable('pg_tables');
+}
+expect {
+    t|f|f|f|f
+}
+
+test relation-is-publishable-of-a-missing-relation-is-null {
+    SELECT pg_relation_is_publishable(0) IS NULL, pg_relation_is_publishable(NULL) IS NULL;
+}
+expect {
+    t|t
+}
+
+test statistics-object-text-of-a-missing-object-is-null {
+    CREATE TABLE stx_t (id int);
+    SELECT pg_get_statisticsobjdef_columns(0) IS NULL, pg_get_statisticsobjdef(0) IS NULL,
+           pg_get_statisticsobjdef_columns(NULL) IS NULL,
+           pg_get_statisticsobjdef('stx_t'::regclass) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test psql-describe-statistics-objects-of-a-table {
+    CREATE TABLE stx_t (id int);
+    SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
+    pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,
+      'd' = any(stxkind) AS ndist_enabled,
+      'f' = any(stxkind) AS deps_enabled,
+      'm' = any(stxkind) AS mcv_enabled,
+    stxstattarget
+    FROM pg_catalog.pg_statistic_ext
+    WHERE stxrelid = 'stx_t'::regclass
+    ORDER BY nsp, stxname;
+}
+expect {}
+
+test psql-describe-publications-of-a-table {
+    CREATE TABLE pub_t (id int);
+    SELECT pubname
+         , NULL
+         , NULL
+    FROM pg_catalog.pg_publication p
+         JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid
+         JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid
+    WHERE pc.oid ='pub_t'::regclass and pg_catalog.pg_relation_is_publishable('pub_t'::regclass)
+    UNION
+    SELECT pubname
+         , NULL
+         , NULL
+    FROM pg_catalog.pg_publication p
+    WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('pub_t'::regclass)
+    ORDER BY 1;
+}
+expect {}
+
+test owner-of-an-enum-and-a-domain-is-the-role-that-made-them {
+    CREATE TYPE own_mood AS ENUM ('sad');
+    CREATE DOMAIN own_posint AS integer;
+    SELECT typname, pg_get_userbyid(typowner), typowner::regrole FROM pg_type
+    WHERE typname IN ('own_mood', '_own_mood', 'own_posint', '_own_posint')
+    ORDER BY typname COLLATE pg_c_utf8;
+}
+expect {
+    _own_mood|postgres|postgres
+    _own_posint|postgres|postgres
+    own_mood|postgres|postgres
+    own_posint|postgres|postgres
+}
+
+test owner-of-an-enum-made-by-another-role-is-that-role {
+    CREATE ROLE own_r;
+    GRANT CREATE ON SCHEMA public TO own_r;
+    SET ROLE own_r;
+    CREATE TYPE own_m AS ENUM ('a');
+    SELECT typname, pg_get_userbyid(typowner) FROM pg_type
+    WHERE typname IN ('own_m', '_own_m') ORDER BY typname COLLATE pg_c_utf8;
+    DROP TYPE own_m;
+    RESET ROLE;
+    SELECT count(*) FROM pg_type WHERE typname = 'own_m';
+}
+expect {
+    _own_m|own_r
+    own_m|own_r
+    0
+}

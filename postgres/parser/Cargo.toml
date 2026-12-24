@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "PostgreSQL parser for Turso"
+# build.rs builds libpg_query, the C library of the copy of pg_query in
+# pg_query/. Cargo allows only one package with this name in a build.
+links = "pg_query"
 
 [lints]
 workspace = true
@@ -15,20 +18,21 @@ name = "turso_pg_parser"
 path = "lib.rs"
 
 [dependencies]
-pg_query = { workspace = true }
-phf = { workspace = true }
+itertools = { workspace = true }
+# The version of prost-build that made pg_query/protobuf.rs.
+prost = "0.13.5"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
 turso_pg_catalog = { workspace = true }
 
+[build-dependencies]
+bindgen = "0.66.1"
+cc = "1.0.83"
+fs_extra = "1.2.0"
+glob = "0.3.1"
+prost-build = "0.13.5"
+
 [dev-dependencies]
 criterion = { workspace = true }
-
-[features]
-default = []
-# Enable validation against real PostgreSQL (requires psql installed)
-validate_psql = []
-# Accept CREATE TRIGGER ... EXECUTE FUNCTION test_assign(...), which the
-# conformance tests use for a trigger that assigns to NEW. Only test builds
-# enable it.
-test_assign = []

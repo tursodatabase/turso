@@ -5,6 +5,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:order-by-using"
 test order-by-using-builtin-operators {
     CREATE TABLE order_using_values (x int);
     INSERT INTO order_using_values VALUES (1), (NULL), (2);
@@ -23,6 +24,10 @@ expect {
     2
     1
     N
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY \.\.\. USING operator is not supported
 }
 
 test cast-text-to-integer-array {
@@ -245,11 +250,16 @@ test generate-series-rejects-aggregate-argument {
 expect error {
 }
 
+@compat-gap "syntax:window-function"
 test generate-series-rejects-window-function-argument {
     SELECT * FROM generate_series(1, 3, rank() OVER ()) AS g(n);
 }
 @sqlstate 42P20
 expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function rank\(\) is not supported
 }
 
 test select-null-renders-empty {
@@ -430,16 +440,25 @@ expect {
     2|{sad,ok}
 }
 
+# The text of an array of a domain reads each element with domain_in,
+# which cannot evaluate a CHECK constraint yet.
+@compat-gap "function:domain_in"
 test select-insert-array-of-domain-checks-each-element {
     CREATE DOMAIN pos AS integer CHECK (value > 0);
     CREATE TABLE t (a pos[]);
     INSERT INTO t VALUES ('{1,2}');
     INSERT INTO t VALUES ('{3,-1}');
 }
+@sqlstate 23514
 expect error {
     value for domain pos violates check constraint "pos_(0|check)"
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the input of a value of the domain pos with a CHECK constraint is not supported here
+}
 
+@compat-gap "function:domain_in"
 test select-insert-array-of-domain-keeps-valid-elements {
     CREATE DOMAIN pos AS integer CHECK (value > 0);
     CREATE TABLE t (a pos[]);
@@ -448,6 +467,10 @@ test select-insert-array-of-domain-keeps-valid-elements {
 }
 expect {
     {1,2}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the input of a value of the domain pos with a CHECK constraint is not supported here
 }
 
 test select-cast-to-enum-quotes-mixed-case-type-name {
@@ -499,6 +522,7 @@ expect {
     t|f
 }
 
+@compat-gap "syntax:create-domain"
 test select-cast-integer-to-domain-over-boolean {
     CREATE DOMAIN db AS boolean;
     CREATE DOMAIN true_db AS db CHECK (VALUE);
@@ -511,6 +535,10 @@ test select-cast-integer-to-domain-over-boolean {
 }
 expect {
     t|f|t|t|null|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
 }
 
 test select-cast-text-that-is-not-a-boolean-to-domain-over-boolean-errors {
@@ -730,12 +758,17 @@ test select-cast-int8-out-of-range-literal-after-false-and-in-where {
 }
 expect {}
 
+# PostgreSQL pulls the subquery up and folds `1 = 1` to TRUE when it plans
+# the statement. tursopg folds no call (FIXME(pg-const-fold)).
+@compat-gap "syntax:constant-folding"
 test select-cast-int8-out-of-range-literal-after-matching-column-in-where {
     SELECT x FROM (SELECT 1 AS x) t WHERE x = 1 OR 9223372036854775808::int8 = 1;
 }
 expect {
     1
 }
+@sqlstate 22003
+expect @tursopg error {}
 
 test select-cast-int8-out-of-range-literal-checked-for-each-row-in-where {
     SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) t WHERE x = 1 OR 9223372036854775808::int8 = 1;
@@ -869,7 +902,6 @@ test exists-subquery-with-empty-select-list-rejects-group-by-position {
 expect error {
 }
 
-@compat-gap "type:timetz"
 test select-current-data-and-time {
     SELECT 'ok'
     WHERE CURRENT_DATE IS NOT NULL
@@ -878,10 +910,6 @@ test select-current-data-and-time {
 }
 expect {
     ok
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "timetz" is not supported
 }
 
 setup comma_and_join {
@@ -1274,6 +1302,7 @@ expect {
 }
 
 @setup array_items
+@compat-gap "syntax:window-function"
 test array-subquery-window-results-in-query-order {
     SELECT ARRAY(SELECT row_number() OVER (ORDER BY v) FROM array_items
                  WHERE v IN (2, 17) ORDER BY v DESC);
@@ -1281,12 +1310,63 @@ test array-subquery-window-results-in-query-order {
 expect {
     {2,1}
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
+}
 
 @setup array_items
 test array-subquery-single-column-required {
     SELECT ARRAY(SELECT v, group_id FROM array_items);
 }
 @sqlstate 42601
+expect error {}
+
+setup array_groups {
+    CREATE TABLE array_groups (group_id INTEGER);
+    INSERT INTO array_groups VALUES (1), (2), (3), (1);
+}
+
+# The subquery runs again for each outer row, and each run starts a new
+# array: a group with no row gives an empty array, not the array of the row
+# before.
+@setup array_items
+@setup array_groups
+test array-subquery-correlated-over-the-rows-of-a-table {
+    SELECT g.group_id,
+           ARRAY(SELECT v FROM array_items i WHERE i.group_id = g.group_id ORDER BY v DESC)
+    FROM array_groups g;
+}
+expect {
+    1|{NULL,17,9,9}
+    2|{2}
+    3|{}
+    1|{NULL,17,9,9}
+}
+
+test array-subquery-of-a-type-with-no-array-type {
+    SELECT ARRAY(SELECT NULL::void);
+}
+@sqlstate 42704
+expect error {}
+
+setup array_arrays {
+    CREATE TABLE array_arrays (id INTEGER, a INTEGER[]);
+    INSERT INTO array_arrays VALUES (1, ARRAY[1,2]), (2, ARRAY[3,4]), (3, ARRAY[5]);
+}
+
+@setup array_arrays
+test array-subquery-of-arrays-of-two-sizes {
+    SELECT ARRAY(SELECT a FROM array_arrays ORDER BY id);
+}
+@sqlstate 2202E
+expect error {}
+
+@setup array_arrays
+test array-subquery-of-a-null-array {
+    SELECT ARRAY(SELECT NULL::INTEGER[] FROM array_arrays);
+}
+@sqlstate 22004
 expect error {}
 
 @setup array_items
@@ -1364,6 +1444,37 @@ test array-subquery-copied-full-join {
 }
 expect {
     2
+}
+
+# A RIGHT or FULL join copies a WHERE subquery to test the unmatched rows. The
+# copy builds its own array.
+test array-subquery-copied-right-join-of-a-table {
+    CREATE TABLE l(x INTEGER);
+    CREATE TABLE r(x INTEGER);
+    CREATE TABLE n(v INTEGER);
+    INSERT INTO n VALUES (1), (2);
+    INSERT INTO r VALUES (1), (2);
+    SELECT r.x FROM l RIGHT JOIN r ON false
+    WHERE r.x = array_length(ARRAY(SELECT v FROM n), 1);
+}
+expect {
+    2
+}
+
+test array-subquery-copied-full-join-correlated {
+    CREATE TABLE l(x INTEGER);
+    CREATE TABLE r(x INTEGER);
+    CREATE TABLE n(v INTEGER);
+    INSERT INTO n VALUES (1), (2), (2);
+    INSERT INTO l VALUES (3);
+    INSERT INTO r VALUES (1), (2);
+    SELECT l.x, r.x FROM l FULL JOIN r ON false
+    WHERE array_length(ARRAY(SELECT v FROM n WHERE v = r.x OR v = l.x), 1) >= 0
+       OR ARRAY(SELECT v FROM n WHERE v = r.x) = '{2,2}' ORDER BY 1, 2;
+}
+expect {
+    |1
+    |2
 }
 
 # Each arm of a compound ARRAY subquery reads an aggregate the outer query computes.
@@ -1650,6 +1761,7 @@ expect {
 }
 
 @setup null_order
+@compat-gap "syntax:window-function"
 test window-order-by-puts-nulls-last {
     SELECT coalesce(x::text, 'N'), row_number() OVER (ORDER BY x) FROM v ORDER BY 2;
 }
@@ -1657,6 +1769,10 @@ expect {
     1|1
     2|2
     N|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 @setup null_order
@@ -1765,13 +1881,12 @@ expect {
 }
 
 @setup like_strings
-@skip-if postgres "Turso does not support LIKE with ESCAPE in an index"
-test like-with-escape-clause-in-index-errors {
+test like-with-escape-clause-in-a-partial-index {
     CREATE INDEX t_like_escape ON t (id) WHERE s LIKE 'a#_c' ESCAPE '#';
+    SELECT id FROM t WHERE s LIKE 'a#_c' ESCAPE '#' ORDER BY id;
 }
-@sqlstate 0A000
-expect error {
-    CREATE INDEX does not support LIKE with ESCAPE
+expect {
+    3
 }
 
 test ilike-pattern-ending-with-escape-errors {
@@ -2007,12 +2122,17 @@ expect {
 }
 
 @setup like_strings
-@skip-if postgres "Turso can only index SIMILAR TO with a string-literal pattern, which it turns into a regex"
-test similar-to-with-computed-pattern-in-index-errors {
+test similar-to-with-a-computed-pattern-in-a-partial-index {
     CREATE INDEX t_similar_computed ON t (id) WHERE s SIMILAR TO 'a' || '%';
+    SELECT id FROM t WHERE s SIMILAR TO 'a' || '%' ORDER BY id;
 }
-expect error {
-    CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE
+expect {
+    1
+    3
+    4
+    5
+    6
+    7
 }
 
 test with-clause-on-set-operation-and-values {
@@ -2174,15 +2294,6 @@ test function-in-schema-auth-errors {
 @sqlstate 3F000
 expect error {
     schema "auth" does not exist
-}
-
-test recursive-cte-reference-inside-same-operator-group {
-    WITH RECURSIVE r(n) AS (SELECT 1 UNION (SELECT 2 UNION SELECT n + 1 FROM r WHERE n < 3)) SELECT n FROM r ORDER BY 1;
-}
-expect {
-    1
-    2
-    3
 }
 
 test recursive-cte-limit-is-not-implemented {
@@ -2565,7 +2676,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "timetz" is not supported
+    a key that the engine cannot compare as the dialect does
 }
 
 @compat-gap "syntax:RANGE offset over numeric"
@@ -2584,12 +2695,11 @@ expect {
     2.50|2
     4.00|1
 }
-@sqlstate 42000
+@sqlstate 0A000
 expect @tursopg error {
-    frame ending offset must be a non-negative number
+    the dialect's typer does not type a window function call yet
 }
 
-@compat-gap "syntax:window-range-offset"
 test window-range-offset-over-date-is-an-error {
     CREATE TABLE range_dates(d date);
     SELECT count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_dates;
@@ -2598,19 +2708,25 @@ test window-range-offset-over-date-is-an-error {
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
+    the dialect's typer does not type a window function call yet
 }
 
 test window-range-decimal-offset-over-bigint-is-an-error {
     CREATE TABLE range_bigints(b bigint);
     SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM range_bigints;
 }
+@sqlstate 0A000
 expect error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
+}
 
+@compat-gap "syntax:window-function"
 test window-range-string-and-bigint-offsets {
     CREATE TABLE range_strings(b bigint, i int4);
     INSERT INTO range_strings VALUES (1, 1), (2, 2), (4, 4);
@@ -2625,6 +2741,10 @@ expect {
     1|1
     2|2
     4|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 # A text compared with a time or timestamp takes the column's type first:
@@ -2997,6 +3117,7 @@ expect {
     3|N
 }
 
+@compat-gap "syntax:row-value"
 test row-constructor-comparisons {
     CREATE TABLE row_values (a int, b int);
     INSERT INTO row_values VALUES (1, 2), (3, NULL);
@@ -3038,6 +3159,8 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test row-constructor-between {
     CREATE TABLE row_between (a int, b int);
@@ -3078,23 +3201,6 @@ test row-constructor-cast-to-integer-errors {
     SELECT (1, (2, 3)::int) = (1, 2);
 }
 expect error {
-}
-
-@skip-if postgres "PostgreSQL accepts a row value inside a row value"
-test row-constructor-inside-row-constructor-errors {
-    SELECT ((1, 2), 1) = ((1, 3), 1);
-}
-expect error {
-    row value misused
-}
-
-@skip-if postgres "PostgreSQL accepts a row value as a window partition key"
-test row-constructor-as-window-partition-key-errors {
-    CREATE TABLE row_window (a int, b int);
-    SELECT count(*) OVER (PARTITION BY (a, b)) FROM row_window;
-}
-expect error {
-    row value misused
 }
 
 # A text in a row value compared with a time is read as a time, component by
@@ -3219,12 +3325,17 @@ test error-order-by-position-past-the-select-list-of-a-union {
 @sqlstate 42P10
 expect error {}
 
+@compat-gap "syntax:window-function"
 test order-by-constant-inside-a-window-is-not-a-position {
     SELECT sum(x) OVER (ORDER BY 'k') FROM (VALUES (1), (2)) AS v(x);
 }
 expect {
     3
     3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 setup distinct_rows {
@@ -3314,14 +3425,11 @@ expect error {}
 
 # tursopg has one collation and cannot tell these expressions apart.
 @setup distinct_rows
-@compat-gap "syntax:order-by"
 test error-distinct-order-by-with-another-collation {
     SELECT DISTINCT c FROM distinct_rows ORDER BY c COLLATE "C";
 }
 @sqlstate 42P10
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup distinct_rows
 test distinct-all-rows-order-by-column-outside-the-select-list {

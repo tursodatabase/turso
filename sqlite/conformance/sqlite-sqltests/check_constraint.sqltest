@@ -2169,3 +2169,45 @@ test where-not-and-skips-abs-overflow {
 expect {
     1
 }
+
+# An UPDATE runs the CHECK constraints before it looks for a row with the new
+# rowid, as SQLite's sqlite3GenerateConstraintChecks does. So the CHECK error
+# comes first, and the ON CONFLICT IGNORE of the key does not skip the row.
+test check-runs-before-rowid-conflict-in-update {
+    CREATE TABLE t_ck_key (id INTEGER PRIMARY KEY, v REAL CHECK (v > 0));
+    INSERT INTO t_ck_key VALUES (1, 1.0), (2, 1.0);
+    UPDATE t_ck_key SET id = 2, v = -1 WHERE id = 1;
+}
+expect error {
+    ^CHECK constraint failed: v > 0
+}
+
+test check-runs-before-rowid-conflict-ignore-in-update {
+    CREATE TABLE t_ck_key_ign (id INTEGER PRIMARY KEY ON CONFLICT IGNORE, v REAL CHECK (v > 0));
+    INSERT INTO t_ck_key_ign VALUES (1, 1.0), (2, 1.0);
+    UPDATE t_ck_key_ign SET id = 2, v = -1 WHERE id = 1;
+}
+expect error {
+    ^CHECK constraint failed: v > 0
+}
+
+# SQLite checks the types of a STRICT row just before the first CHECK that
+# runs, and when no CHECK runs, after the rowid conflict check. The value of
+# the stored generated column g has the wrong type when a > 5.
+test strict-type-check-runs-before-rowid-conflict-when-a-check-runs {
+    CREATE TABLE t_ck_key_gen (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0), g INTEGER AS (CASE WHEN a > 5 THEN 'x' ELSE a END) STORED) STRICT;
+    INSERT INTO t_ck_key_gen (id, a) VALUES (1, 1), (2, 1);
+    UPDATE t_ck_key_gen SET id = 2, a = 10 WHERE id = 1;
+}
+expect error {
+    ^cannot store TEXT value in INTEGER column t_ck_key_gen.g
+}
+
+test strict-type-check-runs-after-rowid-conflict-when-no-check-runs {
+    CREATE TABLE t_ck_key_gen2 (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER AS (CASE WHEN a > 5 THEN 'x' ELSE a END) STORED) STRICT;
+    INSERT INTO t_ck_key_gen2 (id, a) VALUES (1, 1), (2, 1);
+    UPDATE t_ck_key_gen2 SET id = 2, a = 10 WHERE id = 1;
+}
+expect error {
+    ^UNIQUE constraint failed: t_ck_key_gen2.id
+}

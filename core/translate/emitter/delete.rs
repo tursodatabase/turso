@@ -581,7 +581,6 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             child_tbl,
             &fk_ref.columns[0],
             child_key.to_column_reg(child_positions[0]),
-            missing,
         )?;
         let tmpi = program.alloc_register();
         program.emit_insn(Insn::Copy {
@@ -628,14 +627,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
             });
         }
 
-        emit_child_key_in_parent_form(
-            program,
-            resolver,
-            child_tbl,
-            &fk_ref.columns,
-            probe,
-            missing,
-        )?;
+        emit_child_key_in_parent_form(program, resolver, child_tbl, &fk_ref.columns, probe)?;
         program.emit_insn(Insn::Affinity {
             start_reg: probe,
             count: std::num::NonZeroUsize::new(n).unwrap(),
@@ -973,7 +965,7 @@ fn emit_delete_row_common(
             column_count: table_reference.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
-            table_references,
+            table_reference,
             columns_start_reg,
             rowid_reg,
             &mut t_ctx.resolver,
@@ -1002,6 +994,7 @@ fn emit_delete_row_common(
         emit_returning_results(
             program,
             table_references,
+            table_reference,
             result_columns,
             columns_start_reg,
             rowid_reg,

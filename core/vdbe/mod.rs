@@ -25,8 +25,6 @@ use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
 use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub(crate) mod affinity;
-pub(crate) mod array;
-pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
 pub mod execute;
@@ -1352,8 +1350,10 @@ pub struct ProgramState {
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
-    /// The typed array loops, by the register that names each loop.
-    dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
+    /// The typed array loops, by the register that names each loop. None
+    /// until the first loop starts, because only typed array statements have
+    /// loops.
+    dialect_array_loops: Option<Box<FxHashMap<usize, DialectArrayLoop>>>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
@@ -1430,6 +1430,14 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// The start times of the statement and its transaction, fixed until the statement
+    /// ends. See `ScalarFuncContext::statement_times`.
+    fn times_of_statement(&mut self, connection: &Connection) -> crate::dialect::StatementTimes {
+        *self.statement_times.get_or_insert_with(|| {
+            crate::dialect::StatementTimes::new(connection.current_time_wall_clock(), connection)
+        })
+    }
+
     #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
         Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)
@@ -1487,7 +1495,7 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
-            dialect_array_loops: FxHashMap::default(),
+            dialect_array_loops: None,
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
             hash_tables: None,
@@ -1739,8 +1747,8 @@ impl ProgramState {
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
-        if !self.dialect_array_loops.is_empty() {
-            self.dialect_array_loops.clear();
+        if let Some(dialect_array_loops) = self.dialect_array_loops.as_deref_mut() {
+            dialect_array_loops.clear();
         }
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
@@ -2377,10 +2385,24 @@ impl ProgramState {
         self.fk_violations.clear();
     }
 
-    /// Keeps the first RESTRICT violation that `FkRestrict` leaves for the
-    /// end of the statement (see [StmtFkViolations::pending_error]).
+    /// Keeps the RESTRICT violation that `FkRestrict` found in place of the
+    /// kept one, if PostgreSQL checks it first (see
+    /// [StmtFkViolations::record_restrict]). The end of the statement reports
+    /// it (see [StmtFkViolations::pending_error]).
     fn record_fk_restrict(&mut self, error: LimboError) {
-        self.fk_violations.record_restrict(error);
+        self.fk_violations
+            .record_restrict(error, self.subprogram_depth);
+    }
+
+    /// Whether PostgreSQL checks the kept RESTRICT violation before one that
+    /// this program finds now and before the FK actions that this program
+    /// starts: the kept one comes from a program at the same or a smaller
+    /// subprogram depth.
+    fn kept_fk_restrict_comes_first(&self) -> bool {
+        self.fk_violations
+            .restrict_violation
+            .as_ref()
+            .is_some_and(|restrict| restrict.subprogram_depth <= self.subprogram_depth)
     }
 
     /// Takes the statement's immediate FK violation state, resetting it to empty.
@@ -2412,8 +2434,8 @@ impl ProgramState {
 /// Immediate foreign key violation state for a single statement.
 ///
 /// Tracks the count of open violations (`FkCounter`), the earliest counted
-/// violation error when it is known, and the first `RESTRICT` violation
-/// that `FkRestrict` keeps while `count > 0`.
+/// violation error when it is known, and the `RESTRICT` violation that
+/// `FkRestrict` keeps.
 ///
 /// FIXME(pg-triggers): the state keeps one total count, not each open key.
 /// After a repair while other counts stay open, it no longer knows which
@@ -2428,7 +2450,8 @@ pub(crate) struct StmtFkViolations {
     count: isize,
     /// Earliest non-action violation among the currently open counts.
     open_violation: OpenFkViolation,
-    /// First RESTRICT violation that `FkRestrict` kept because `count > 0`.
+    /// RESTRICT violation that `FkRestrict` kept, the one that PostgreSQL
+    /// checks first (see [Self::record_restrict]).
     /// Boxed, as the error of [OpenFkViolation::First], because few
     /// statements have one.
     restrict_violation: Option<Box<PendingFkRestrictViolation>>,
@@ -2454,6 +2477,8 @@ struct PendingFkRestrictViolation {
     /// True if a non-action violation was already open when this RESTRICT
     /// fired and `count` has not returned to zero since.
     preceded_by_violation: bool,
+    /// Subprogram depth of the program that kept the violation.
+    subprogram_depth: usize,
 }
 
 impl StmtFkViolations {
@@ -2508,13 +2533,24 @@ impl StmtFkViolations {
         }
     }
 
-    fn record_restrict(&mut self, error: LimboError) {
-        if self.restrict_violation.is_none() {
-            self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
-                error,
-                preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
-            }));
-        }
+    /// Keeps the RESTRICT violation that a program at `subprogram_depth`
+    /// found. PostgreSQL puts the RESTRICT checks of the rows that an FK
+    /// action changes at the end of its trigger queue, so it checks a
+    /// violation of a smaller depth first, and the first one of the same
+    /// depth. The caller does not call this when the kept violation comes
+    /// first.
+    fn record_restrict(&mut self, error: LimboError, subprogram_depth: usize) {
+        assert!(
+            self.restrict_violation
+                .as_ref()
+                .is_none_or(|restrict| restrict.subprogram_depth > subprogram_depth),
+            "FkRestrict replaces only a RESTRICT violation of a larger depth"
+        );
+        self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
+            error,
+            preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
+            subprogram_depth,
+        }));
     }
 
     fn pending_error(&self) -> Option<LimboError> {
@@ -2671,7 +2707,6 @@ pub struct PreparedProgram {
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
-    result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,
     /// The statement is ANALYZE, so its completion refreshes the in-memory
@@ -2717,6 +2752,9 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     destroys_btree: bool,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
 }
 
 /// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,

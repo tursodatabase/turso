@@ -46,7 +46,6 @@ use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
 use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
-use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
 use super::expr::{skip_parens_and_collate, unwrap_parens};
 
 /// Infer the affinity of a subquery result column from its expression.
@@ -143,11 +142,6 @@ pub struct ResultSetColumn {
     pub(crate) written_name: Option<CompactString>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub(crate) contains_aggregates: bool,
-    /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions, a registered type or an array. `expr` is only a
-    /// placeholder in a VALUES list. It is boxed because few columns have
-    /// it, and a prepared program keeps its result columns.
-    pub(crate) values_type: Option<Box<ExprType>>,
     /// The column's type in a typed dialect, once the result list is complete. In a set
     /// operation, the common type of all arms.
     pub(crate) value_type: Option<ast::ValueType>,
@@ -339,10 +333,11 @@ pub struct GroupBy {
     pub(super) sort_elided: bool,
     /// having clause split into a vec at 'AND' boundaries.
     pub(crate) having: Option<Vec<ast::Expr>>,
-    /// Columns of this query's tables that are read by subqueries running once
-    /// per group. The table scan has moved on by then, so each group saves
-    /// these values, like the columns of its result row.
-    pub(super) columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// Columns that are read by subqueries running once per group, and GROUP BY
+    /// expressions in the direct arguments of aggregates. The table scan has
+    /// moved on by then, so each group saves these values, like the columns of
+    /// its result row.
+    pub(super) exprs_saved_for_output: Vec<ast::Expr>,
     /// True when the optimizer added this GROUP BY while unnesting a subquery.
     pub(super) synthesized: bool,
 }
@@ -687,35 +682,6 @@ impl Plan {
             Plan::RecursiveCte(plan) => Some(&plan.query_destination),
             Plan::Delete(_) | Plan::Update(_) => None,
         }
-    }
-
-    /// Casts column `column` of the result of a SELECT plan to `type_name`:
-    /// in each SELECT of a compound SELECT, and in each row of a VALUES list.
-    pub(super) fn cast_select_result_column(
-        &mut self,
-        column: usize,
-        type_name: &ast::Type,
-    ) -> Result<()> {
-        match self {
-            Plan::Select(select) => select.cast_result_column(column, type_name),
-            Plan::CompoundSelect {
-                left, right_most, ..
-            } => {
-                for (select, _) in left {
-                    select.cast_result_column(column, type_name);
-                }
-                right_most.cast_result_column(column, type_name);
-            }
-            Plan::RecursiveCte(_) => {
-                crate::bail_parse_error!(
-                    "a cast of the result of a recursive query in IN is not supported"
-                );
-            }
-            Plan::Delete(_) | Plan::Update(_) => {
-                panic!("cast_select_result_column called on a non-SELECT plan")
-            }
-        }
-        Ok(())
     }
 
     /// Returns a mutable reference to the query destination for Select/CompoundSelect plans.
@@ -1398,21 +1364,6 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
-    /// Casts column `column` of the result to `type_name`.
-    pub(super) fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
-        let cast = |expr: &mut Expr| {
-            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
-            *expr = Expr::Cast {
-                expr: Box::new(value),
-                type_name: Some(type_name.clone()),
-            };
-        };
-        cast(&mut self.result_columns[column].expr);
-        for row in &mut self.values {
-            cast(&mut row[column]);
-        }
-    }
-
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1423,25 +1374,6 @@ impl SelectPlan {
             .is_empty()
             .then(|| &self.result_columns[column].expr);
         values.chain(result_column)
-    }
-
-    /// Replaces the expressions that [Self::column_exprs] gives for `column`
-    /// with `exprs`, which has one expression for each of them, in order.
-    pub(super) fn set_column_exprs(&mut self, column: usize, exprs: Vec<ast::Expr>) {
-        if self.values.is_empty() {
-            let [expr] = <[ast::Expr; 1]>::try_from(exprs)
-                .unwrap_or_else(|_| panic!("a result column has one expression"));
-            self.result_columns[column].expr = expr;
-            return;
-        }
-        assert_eq!(
-            exprs.len(),
-            self.values.len(),
-            "one expression for each row"
-        );
-        for (row, expr) in self.values.iter_mut().zip(exprs) {
-            *row[column] = expr;
-        }
     }
 
     pub(super) fn joined_tables(&self) -> &[JoinedTable] {
@@ -1562,7 +1494,7 @@ pub(crate) struct DeletePlan {
     /// True if foreign key constraints are on and the target table is the child
     /// or the parent of a foreign key (sqlite3FkRequired in SQLite). False for
     /// a TRUNCATE when the dialect runs no foreign key actions on table removal
-    /// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+    /// ([crate::dialect::ForeignKeyFacts::table_removal_runs_actions]). The
     /// DELETE emitter emits foreign key instructions for the deleted rows only
     /// when this is true.
     pub(super) checks_fks: bool,
@@ -1613,10 +1545,6 @@ pub(crate) struct UpdatePlan {
     pub(super) or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub(super) set_clauses: Vec<UpdateSetClause>,
-    /// For a STRICT target table, the source of each SET value, indexed by
-    /// column. It is found before UPDATE ... FROM moves the SET values into
-    /// its write-set SELECT.
-    pub(super) set_value_sources: Vec<crate::dialect::CastSource>,
     pub(super) where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub(super) returning: Option<Vec<ResultSetColumn>>,
@@ -1808,14 +1736,16 @@ pub(super) fn resolve_unqualified_column(
     tables: &[JoinedTable],
     column_name: &str,
 ) -> Result<Option<ResolvedColumn>> {
-    resolve_unqualified_column_except(tables, column_name, &[])
+    resolve_unqualified_column_except(tables, column_name, &[], None)
 }
 
-/// Like [resolve_unqualified_column], but the tables in `excluded` have no columns.
+/// Like [resolve_unqualified_column], but ignores the `excluded` tables. `dialect` gives the
+/// error for a name that several tables have, and None gives SQLite's error.
 pub(super) fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
     excluded: &[TableInternalId],
+    dialect: Option<&dyn crate::Dialect>,
 ) -> Result<Option<ResolvedColumn>> {
     let lookup = |table: &JoinedTable, include_rowid_names: bool| {
         if excluded.contains(&table.internal_id) {
@@ -1840,7 +1770,14 @@ pub(super) fn resolve_unqualified_column_except(
         |table| lookup(table, !has_declared_column),
     );
     if found.ambiguous {
-        crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
+        let refusal = crate::dialect::Refusal::AmbiguousColumn {
+            table: None,
+            column: column_name,
+        };
+        return Err(match dialect {
+            Some(dialect) => dialect.refusal_error(refusal),
+            None => refusal.sqlite_error(),
+        });
     }
     // With no match, the binder must still try rowid names and outer query scopes.
     Ok((!found.sources.is_empty()).then(|| {
@@ -3621,13 +3558,13 @@ pub(super) enum OutputColumnNames {
     Resolved,
 }
 
-/// The columns a query gives an outer query, and the type of each.
+/// The columns a query gives an outer query.
 pub(super) fn query_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<alloc::Vec<Column>> {
     let (result_columns, table_references) = naming_select(plan);
     if let Some(types) = result_value_types(result_columns) {
         return typed_query_output_columns(
@@ -3696,29 +3633,15 @@ pub(super) fn query_output_columns(
         .try_collect::<alloc::Vec<_>>()?;
 
     let context = ExprContext::new(Some(table_references), resolver);
-    let mut column_types = alloc::Vec::try_with_capacity_ext(columns.len())?;
-    for (column_index, column) in columns.iter_mut().enumerate() {
-        let result_expr = &result_columns[column_index].expr;
-        // A compound's column has the common type of every SELECT, but the
-        // text collation of the leftmost SELECT only, as in SQLite. The
-        // compound itself removes duplicates with the collation of
-        // `compound_column_collation`, which looks at every SELECT.
-        let result_type = query_column_type(plan, column_index, resolver);
-        let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
-        let dimensions = result_type.array_dimensions();
-        if dimensions > ast::MAX_ARRAY_DIMENSIONS {
-            crate::bail_parse_error!(
-                "result column {} is an array with {dimensions} dimensions, but arrays have at most {}",
-                column_index + 1,
-                ast::MAX_ARRAY_DIMENSIONS
-            );
-        }
-        column.set_array_dimensions(dimensions);
+    for (column, result_column) in columns.iter_mut().zip(result_columns) {
+        // A compound's column has the text collation of the leftmost SELECT
+        // only, as in SQLite. The compound itself removes duplicates with the
+        // collation of `compound_column_collation`, which looks at every
+        // SELECT.
+        let text_collation = expr_text_collation(&result_column.expr, &context, context.catalog())?;
         column.set_collation(Some(text_collation));
-        column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
-        column_types.try_push(result_type)?;
     }
-    Ok((columns, column_types))
+    Ok(columns)
 }
 
 /// [query_output_columns] for typed result columns. Each column has its typer type and
@@ -3729,9 +3652,8 @@ fn typed_query_output_columns(
     table_references: &TableReferences,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<alloc::Vec<Column>> {
     let mut columns = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
-    let mut column_types = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
     for (column_index, (result_column, value_type)) in result_columns.iter().zip(types).enumerate()
     {
         let name = explicit_columns
@@ -3760,26 +3682,19 @@ fn typed_query_output_columns(
         );
         column.set_value_type(*value_type);
         columns.try_push(column)?;
-        // SQLite rules must not read a type from a typed column.
-        column_types.try_push(ExprType::Unknown)?;
     }
-    Ok((columns, column_types))
+    Ok(columns)
 }
 
-/// The columns of a subquery in FROM, with their types and the columns whose
-/// name is not the name that the query gave them.
+/// The columns of a subquery in FROM, and the columns whose name is not the
+/// name that the query gave them.
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(
-    alloc::Vec<Column>,
-    alloc::Vec<ExprType>,
-    alloc::Vec<RenamedColumn>,
-)> {
-    let (mut columns, column_types) =
-        query_output_columns(plan, explicit_columns, names, resolver)?;
+) -> Result<(alloc::Vec<Column>, alloc::Vec<RenamedColumn>)> {
+    let mut columns = query_output_columns(plan, explicit_columns, names, resolver)?;
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),
@@ -3795,7 +3710,7 @@ fn subquery_output_columns(
             name_in_query,
         })
         .try_collect::<alloc::Vec<_>>()?;
-    Ok((columns, column_types, renamed_columns))
+    Ok((columns, renamed_columns))
 }
 
 /// The name that the query `plan` gave each of its output columns, which
@@ -3837,6 +3752,23 @@ fn output_column_names_in_query(
         .collect()
 }
 
+/// The name of a result column without a name whose bound expression `expr` is the row of a
+/// table of `tables`: the name of the table in the query, as `t` in `SELECT t FROM t`.
+pub(super) fn whole_row_name(expr: &ast::Expr, tables: &TableReferences) -> Option<String> {
+    let ast::Expr::Typed(node) = expr else {
+        return None;
+    };
+    let ast::Typed::WholeRow { table, .. } = &**node else {
+        return None;
+    };
+    let joined = tables.find_joined_table_by_internal_id(*table);
+    let outer = || tables.find_outer_query_ref_by_internal_id(*table);
+    joined
+        .map(|table| &table.identifier)
+        .or_else(|| outer().map(|table| &table.identifier))
+        .map(|name| name.to_string())
+}
+
 /// The name that the dialect gives a result column without a name after a
 /// scalar subquery in `expr`, the bound expression of the column. `subqueries`
 /// holds the subqueries that binding `expr` added, with their plans.
@@ -3865,7 +3797,7 @@ pub(super) fn result_column_name_from_subquery(
 
 /// The result columns that give the output columns of `plan` their names,
 /// and the tables that the result columns read: those of the first SELECT.
-fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
+pub(super) fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
     match plan {
         Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
         Plan::CompoundSelect {
@@ -3966,16 +3898,13 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, column_types, renamed_columns) =
+        let (columns, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
-        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
             plan: Box::new(plan),
             columns,
-            column_types,
-            dialect_column_types,
             renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
@@ -4020,13 +3949,12 @@ impl JoinedTable {
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, column_types, renamed_columns) =
+        let (columns, renamed_columns) =
             subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
         // and they may be materialized regardless of explicit keyword usage.
-        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let cte = cte_id.map(|id| crate::schema::FromClauseSubqueryCteMetadata {
             id,
             shared_materialization: false,
@@ -4040,8 +3968,6 @@ impl JoinedTable {
                 name: identifier,
                 plan: Box::new(plan),
                 columns,
-                column_types,
-                dialect_column_types,
                 renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
@@ -4085,7 +4011,7 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, column_types, renamed_columns) = subquery_output_columns(
+        let (mut columns, renamed_columns) = subquery_output_columns(
             query,
             explicit_columns,
             OutputColumnNames::AsWritten,
@@ -4101,7 +4027,6 @@ impl JoinedTable {
         let table = Table::RecursiveCteInput(Arc::new(RecursiveCteInput {
             name: identifier.clone(),
             columns,
-            column_types,
             renamed_columns,
             rules: resolver.schema().ident_rules(),
         }));
@@ -4478,51 +4403,6 @@ impl JoinedTable {
     }
 }
 
-/// The type the dialect assigns to each output column of `plan`. A column of
-/// a compound SELECT or a VALUES list has a type when every SELECT and row
-/// gives it the same one. cast_compound_columns and cast_values_columns
-/// convert them to their common type before this runs.
-pub(super) fn query_dialect_column_types(
-    plan: &Plan,
-    resolver: &Resolver,
-) -> Result<alloc::Vec<Option<ast::DialectType>>> {
-    let arms: Vec<&SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter()
-            .map(|(select, _)| select)
-            .chain([right_most.as_ref()])
-            .collect(),
-        // FIXME(pg-catalog): the columns of a recursive CTE get no type,
-        // because PostgreSQL types them from the non-recursive term and
-        // checks the recursive term against it.
-        Plan::RecursiveCte(_) => {
-            return Ok(std::iter::repeat_n(None, naming_select(plan).0.len())
-                .try_collect::<alloc::Vec<_>>()?);
-        }
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot define query output columns")
-        }
-    };
-    Ok((0..naming_select(plan).0.len())
-        .map(|column| {
-            let mut types = arms.iter().flat_map(|select| {
-                select.column_exprs(column).map(|expr| {
-                    crate::translate::expr::expr_dialect_type(
-                        expr,
-                        Some(&select.table_references),
-                        resolver,
-                    )
-                })
-            });
-            let first = types.next()??;
-            types.all(|ty| ty == Some(first)).then_some(first)
-        })
-        .try_collect::<alloc::Vec<_>>()?)
-}
-
 /// A definition of a rowid/index search.
 ///
 /// [SeekKey] is the condition that is used to seek to a specific row in a table/index.
@@ -4874,6 +4754,23 @@ impl Aggregate {
         }
     }
 
+    /// The direct arguments of a typed call with WITHIN GROUP, or None for other calls.
+    /// `args` then holds the sorted arguments.
+    /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, and `args` is `x`.
+    pub(super) fn direct_arguments(&self) -> Option<&[ast::Expr]> {
+        let ast::Expr::Typed(typed) = &self.original_expr else {
+            return None;
+        };
+        match &**typed {
+            ast::Typed::Aggregate {
+                within_group: true,
+                args,
+                ..
+            } => Some(args),
+            _ => None,
+        }
+    }
+
     pub(super) fn distinct_uses_order_key(&self) -> bool {
         self.is_distinct()
             && self.args.len() == 1
@@ -4881,6 +4778,13 @@ impl Aggregate {
             && exprs_are_equivalent(&self.args[0], &self.order_by()[0].expr)
     }
 
+    /// All expressions that the aggregate computes: those of each row, and the direct arguments.
+    pub(super) fn computed_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.input_exprs()
+            .chain(self.direct_arguments().unwrap_or_default())
+    }
+
+    /// The expressions that the aggregate computes for each row.
     pub(super) fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()
@@ -5249,6 +5153,9 @@ pub struct NonFromClauseSubquery {
     /// that aggregate. A subquery that reads an aggregate of its own query
     /// (depth 0) runs after the aggregate is computed.
     pub(super) reads_aggregate: Option<(usize, String)>,
+    /// The subquery calls a volatile function, such as `nextval`, at any depth. Always false in
+    /// SQLite mode, where nothing reads it.
+    pub(super) calls_volatile: bool,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub(super) preferred_eval_after_table: Option<TableInternalId>,

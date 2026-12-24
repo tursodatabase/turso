@@ -127,12 +127,10 @@ fn emit_sequence_initial_row(
     let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    let seq_btree = Arc::new(BTreeTable::from_stored_sql(
-        resolver.catalog.dialect.as_ref(),
-        &sql,
-        0,
-        false,
-    )?);
+    // This is a SQLite table, so the dialect reads its SQL with engine types.
+    let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
+        resolver.catalog.dialect.parse_table_sql(schema, &sql, 0)
+    })?);
     let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -1157,14 +1155,15 @@ pub(super) fn translate_create_sequence(
     // like that would be read as a sequence of another namespace. The other
     // reserved prefixes are for tables: a sequence's backing table has a
     // prefix of its own, so they cannot collide.
-    if resolver.catalog.dialect.supports_namespaces()
+    if resolver.facts().schema.supports_namespaces
         && normalized_name.starts_with(MANGLED_NAME_PREFIX)
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            seq_name.name.as_str()
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: seq_name.name.as_str(),
+            },
+        ));
     }
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
@@ -1332,28 +1331,18 @@ pub(super) fn translate_drop_sequence(
             name: normalized_name,
         });
     };
-    if let Some(usage) = schema::find_object_using_sequence(
-        resolver,
+    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
+    let sequences = std::slice::from_ref(&normalized_name);
+    connection.dialect().checks().check_drop_of_used_relation(
         connection,
         namespace,
-        std::slice::from_ref(&normalized_name),
-        schema::DroppedWithSequences::Nothing,
-    )? {
-        return Err(crate::LimboError::dependent_objects(
-            format!(
-                "sequence {}",
-                resolver.with_schema(namespace.database_id, |schema| {
-                    connection.dialect().relation_name_in_messages(
-                        connection,
-                        schema,
-                        namespace.id,
-                        &normalized_name,
-                    )
-                })
-            ),
-            vec![usage],
-        ));
-    }
+        dropped,
+        &|| {
+            schema::refuse_drop_of_used_sequences(
+                resolver, connection, namespace, sequences, dropped,
+            )
+        },
+    )?;
     let database_id = namespace.database_id;
     let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
@@ -1592,25 +1581,19 @@ pub(super) fn resolve_sequence_name(
 }
 
 /// The namespace and bare name of the sequence that `expr` calls `nextval`,
-/// `currval` or `setval` on, when that sequence exists.
+/// `currval` or `setval` on, such as `nextval('s')`, when it exists.
 pub(super) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    // FIXME(pg-catalog): the typer doesn't type function calls yet, so this
-    // never sees a typed nextval, currval or setval. When it does, it must
-    // leave them untyped or this must match their pg_proc ids, or the
-    // dependency on the sequence is lost.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
-    if !is_sequence_function(name.as_str()) {
-        return None;
-    }
     let ast::Expr::Literal(ast::Literal::String(text)) = args.first()?.as_ref() else {
         return None;
     };
-    resolve_sequence_name(&crate::util::dequote(text), resolver)
+    is_sequence_function(name.as_str())
+        .then(|| resolve_sequence_name(&crate::util::dequote(text), resolver))?
 }
 
 pub(super) fn is_sequence_function(name: &str) -> bool {

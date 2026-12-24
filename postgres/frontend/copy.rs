@@ -9,14 +9,16 @@
 //! - Empty field = empty string (not NULL)
 //! - Lines starting with `\.` = end of data
 
-use crate::error::sqlstate_error;
+use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::session::relation_lookup_namespaces;
-use crate::text::{value_text, TextType};
+use crate::values::{value_text, TextType};
 use std::sync::Arc;
+use turso_core::alloc::TursoSliceExt;
 use turso_core::{Connection, LimboError, Result, Row};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_DUPLICATE_COLUMN,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::{copy::CopyToStdout, quote_identifier};
 
@@ -36,19 +38,20 @@ impl CopyTextEncoder {
         }
     }
 
-    /// Append one COPY text record, including its trailing newline.
-    pub fn encode_row(&self, row: &Row, output: &mut Vec<u8>) {
+    /// Appends one COPY text record with its newline. Fails when a column's output function fails.
+    pub fn encode_row(&self, row: &Row, output: &mut Vec<u8>) -> Result<()> {
         assert_eq!(row.len(), self.columns.len());
         for (index, (value, text_type)) in row.get_values().zip(&self.columns).enumerate() {
             if index > 0 {
                 output.push(b'\t');
             }
-            match value_text(value, text_type, &self.connection) {
+            match value_text(value, text_type, &self.connection)? {
                 None => output.extend_from_slice(b"\\N"),
                 Some(text) => escape_copy_text(text.as_bytes(), output),
             }
         }
         output.push(b'\n');
+        Ok(())
     }
 }
 
@@ -71,71 +74,164 @@ pub(crate) fn prepare_copy_to_stdout(
     conn: &std::sync::Arc<turso_core::Connection>,
     spec: &CopyToStdout,
 ) -> Result<turso_core::Statement> {
-    let mut found = None;
-    for namespace in relation_lookup_namespaces(conn, spec.schema.as_deref()) {
-        let table = conn.with_schema(namespace.database_id(), |schema| {
-            let ns = namespace.target.id;
-            if schema.get_view(ns, &spec.table).is_some()
-                || schema.is_materialized_view(ns, &spec.table)
-            {
-                return Err(not_a_plain_table());
-            }
-            schema
-                .get_table(ns, &spec.table)
-                .map(|table| table.btree().ok_or_else(not_a_plain_table))
-                .transpose()
-        })?;
-        if let Some(table) = table {
-            found = Some((namespace, table));
-            break;
-        }
-    }
-    let (namespace, table) = found.ok_or_else(|| {
-        sqlstate_error(
-            ERRCODE_UNDEFINED_TABLE,
-            format!("COPY table '{}' does not exist", spec.table),
-            None,
-        )
-    })?;
-    let columns = if spec.columns.is_empty() {
-        table
-            .columns()
-            .iter()
-            .filter(|column| !column.hidden() && !column.is_generated())
-            .map(|column| &column.name)
-            .collect::<Vec<_>>()
-    } else {
-        for name in &spec.columns {
-            let (_, column) = table.get_column(name).ok_or_else(|| {
-                sqlstate_error(
-                    ERRCODE_UNDEFINED_COLUMN,
-                    format!("COPY column '{name}' does not exist"),
-                    None,
-                )
-            })?;
-            column.ensure_not_generated("COPY", name)?;
-        }
-        spec.columns.iter().collect()
-    };
-    let columns = columns
-        .into_iter()
+    let target = CopyTarget::find(
+        conn,
+        CopyDirection::To,
+        spec.schema.as_deref(),
+        &spec.table,
+        &spec.columns,
+    )?;
+    let columns = target
+        .columns
+        .iter()
         .map(|column| quote_identifier(column))
         .collect::<Vec<_>>()
         .join(", ");
-    conn.prepare_sqlite(format!(
-        "SELECT {columns} FROM {}.{}",
-        quote_identifier(&namespace.name),
-        quote_identifier(&spec.table)
-    ))
+    // A query in PostgreSQL syntax, so that COPY TO gets PostgreSQL's names, types and errors.
+    conn.prepare(format!("SELECT {columns} FROM {}", target.relation))
 }
 
-/// The error of COPY TO STDOUT from a relation that is not a table, such
-/// as a view.
-fn not_a_plain_table() -> LimboError {
-    sqlstate_error(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyDirection {
+    From,
+    To,
+}
+
+/// The table and columns of a COPY, found as PostgreSQL finds them, with its errors.
+pub(crate) struct CopyTarget {
+    /// Schema-qualified when it has a schema.
+    pub(crate) relation: String,
+    pub(crate) columns: Vec<String>,
+    /// The view that COPY FROM names. PostgreSQL refuses it only after it opens the file, so the
+    /// caller raises [view_copy_from_error] then.
+    pub(crate) view: Option<String>,
+}
+
+impl CopyTarget {
+    pub(crate) fn find(
+        conn: &Arc<Connection>,
+        direction: CopyDirection,
+        schema: Option<&str>,
+        table_name: &str,
+        columns: &[String],
+    ) -> Result<Self> {
+        if let Some(schema) = schema {
+            if conn.qualifier(schema).is_none() {
+                return Err(crate::session::undefined_schema(schema));
+            }
+        } else if crate::session::finds_catalog_relation(conn, table_name) {
+            // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only stored tables.
+            return Err(not_supported("COPY of a catalog table"));
+        }
+        let mut found = None;
+        for namespace in relation_lookup_namespaces(conn, schema) {
+            let relation = conn.with_schema(namespace.database_id(), |catalog| {
+                let ns = namespace.target.id;
+                if let Some(view) = catalog.get_view(ns, table_name) {
+                    // As in PostgreSQL, COPY TO refuses a view before it checks the columns, COPY
+                    // FROM after.
+                    if direction == CopyDirection::To {
+                        return Err(sqlstate_error_with_hint(
+                            ERRCODE_WRONG_OBJECT_TYPE,
+                            format!("cannot copy from view \"{table_name}\""),
+                            "Try the COPY (SELECT ...) TO variant.",
+                        ));
+                    }
+                    return Ok(Some((true, view.columns.clone())));
+                }
+                if catalog.is_materialized_view(ns, table_name) {
+                    // FIXME(pg-copy): PostgreSQL copies a materialized view to a file and refuses
+                    // COPY FROM after the column checks. We do not have a materialized view's
+                    // columns here.
+                    return Err(not_supported("COPY of a materialized view"));
+                }
+                catalog
+                    .get_table(ns, table_name)
+                    .map(|table| match table.btree() {
+                        Some(table) => Ok((false, table.columns().try_to_vec()?)),
+                        // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only
+                        // stored tables.
+                        None => Err(not_supported("COPY of a catalog table")),
+                    })
+                    .transpose()
+            })?;
+            if let Some(relation) = relation {
+                found = Some((namespace, relation));
+                break;
+            }
+        }
+        let Some((namespace, (is_view, relation_columns))) = found else {
+            let name = match schema {
+                Some(schema) => format!("{schema}.{table_name}"),
+                None => table_name.to_string(),
+            };
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_TABLE,
+                format!("relation \"{name}\" does not exist"),
+                None,
+            ));
+        };
+        let columns = if columns.is_empty() {
+            relation_columns
+                .iter()
+                .filter(|column| !column.hidden() && !column.is_generated())
+                .map(|column| column.name.to_string())
+                .collect()
+        } else {
+            let mut listed: Vec<String> = Vec::with_capacity(columns.len());
+            for name in columns {
+                let Some(column) = relation_columns
+                    .iter()
+                    .find(|column| !column.hidden() && column.name == *name)
+                else {
+                    return Err(sqlstate_error(
+                        ERRCODE_UNDEFINED_COLUMN,
+                        format!("column \"{name}\" of relation \"{table_name}\" does not exist"),
+                        None,
+                    ));
+                };
+                if column.is_generated() {
+                    return Err(sqlstate_error(
+                        ERRCODE_INVALID_COLUMN_REFERENCE,
+                        format!("column \"{name}\" is a generated column"),
+                        Some("Generated columns cannot be used in COPY.".to_string()),
+                    ));
+                }
+                if listed.contains(name) {
+                    return Err(sqlstate_error(
+                        ERRCODE_DUPLICATE_COLUMN,
+                        format!("column \"{name}\" specified more than once"),
+                        None,
+                    ));
+                }
+                listed.push(name.clone());
+            }
+            listed
+        };
+        // An unqualified name finds a temporary table first, as the lookup above did.
+        let relation = if namespace.database_id() == turso_core::TEMP_DB_ID {
+            quote_identifier(table_name)
+        } else {
+            format!(
+                "{}.{}",
+                quote_identifier(&namespace.name),
+                quote_identifier(table_name)
+            )
+        };
+        Ok(Self {
+            relation,
+            columns,
+            view: is_view.then(|| table_name.to_string()),
+        })
+    }
+}
+
+/// PostgreSQL's error for COPY FROM into a view.
+pub(crate) fn view_copy_from_error(view: &str) -> LimboError {
+    sqlstate_error_with_hint(
         ERRCODE_WRONG_OBJECT_TYPE,
-        "COPY TO STDOUT requires a plain table",
-        None,
+        format!("cannot copy to view \"{view}\""),
+        "To enable copying to a view, provide an INSTEAD OF INSERT trigger.",
     )
 }
 
@@ -147,7 +243,7 @@ pub(crate) fn parse_copy_text_format(
     data: &str,
     delimiter: char,
     null_string: &str,
-    num_columns: usize,
+    columns: &[String],
     header: bool,
 ) -> Result<Vec<CopyRow>> {
     let mut rows = Vec::new();
@@ -168,15 +264,19 @@ pub(crate) fn parse_copy_text_format(
         }
 
         let fields: Vec<&str> = line.split(delimiter).collect();
-        if fields.len() != num_columns {
+        // FIXME(pg-copy): PostgreSQL adds the CONTEXT "COPY t, line N: ...". We have no CONTEXT
+        // field.
+        if let Some(column) = columns.get(fields.len()) {
             return Err(sqlstate_error(
                 ERRCODE_BAD_COPY_FILE_FORMAT,
-                format!(
-                    "COPY: line {}: expected {} columns, got {}",
-                    line_num + 1,
-                    num_columns,
-                    fields.len()
-                ),
+                format!("missing data for column \"{column}\""),
+                None,
+            ));
+        }
+        if fields.len() > columns.len() {
+            return Err(sqlstate_error(
+                ERRCODE_BAD_COPY_FILE_FORMAT,
+                "extra data after last expected column",
                 None,
             ));
         }
@@ -279,10 +379,17 @@ fn invalid_byte_sequence(bytes: &[u8]) -> LimboError {
 mod tests {
     use super::*;
 
+    fn columns(count: usize) -> Vec<String> {
+        ["a", "b", "c"][..count]
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     #[test]
     fn test_basic_tsv() {
         let data = "1\thello\n2\tworld\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], vec![Some("1".into()), Some("hello".into())]);
         assert_eq!(rows[1], vec![Some("2".into()), Some("world".into())]);
@@ -291,7 +398,7 @@ mod tests {
     #[test]
     fn test_null_values() {
         let data = "1\t\\N\n\\N\thello\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows[0], vec![Some("1".into()), None]);
         assert_eq!(rows[1], vec![None, Some("hello".into())]);
     }
@@ -299,14 +406,14 @@ mod tests {
     #[test]
     fn test_empty_string() {
         let data = "1\t\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows[0], vec![Some("1".into()), Some(String::new())]);
     }
 
     #[test]
     fn test_backslash_escapes() {
         let data = "hello\\\\world\tline1\\nline2\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(
             rows[0],
             vec![Some("hello\\world".into()), Some("line1\nline2".into())]
@@ -316,7 +423,7 @@ mod tests {
     #[test]
     fn test_octal_and_hex_escapes() {
         let data = "a\\x41b\t\\101z\n\\xg\t\\x4\n\\1234\t\\303\\xA9\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows[0], vec![Some("aAb".into()), Some("Az".into())]);
         assert_eq!(rows[1], vec![Some("xg".into()), Some("\x04".into())]);
         assert_eq!(rows[2], vec![Some("S4".into()), Some("\u{e9}".into())]);
@@ -335,7 +442,7 @@ mod tests {
             ("\\300\\200x\n", "0xc0 0x80"),
             ("\\360\\237\\230\n", "0xf0 0x9f 0x98"),
         ] {
-            let result = parse_copy_text_format(data, '\t', "\\N", 1, false);
+            let result = parse_copy_text_format(data, '\t', "\\N", &columns(1), false);
             let expected = format!("invalid byte sequence for encoding \"UTF8\": {bad_bytes}");
             assert!(
                 matches!(&result, Err(LimboError::Dialect(error)) if error.message == expected),
@@ -347,7 +454,7 @@ mod tests {
     #[test]
     fn test_end_of_data_marker() {
         let data = "1\thello\n\\.\n2\tworld\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0], vec![Some("1".into()), Some("hello".into())]);
     }
@@ -355,44 +462,54 @@ mod tests {
     #[test]
     fn test_wrong_column_count() {
         let data = "1\t2\t3\n";
-        let result = parse_copy_text_format(data, '\t', "\\N", 2, false);
-        assert!(result.is_err());
+        let result = parse_copy_text_format(data, '\t', "\\N", &columns(2), false);
+        assert!(
+            matches!(&result, Err(LimboError::Dialect(error))
+                if error.message == "extra data after last expected column"),
+            "{result:?}"
+        );
+        let result = parse_copy_text_format("1\n", '\t', "\\N", &columns(2), false);
+        assert!(
+            matches!(&result, Err(LimboError::Dialect(error))
+                if error.message == "missing data for column \"b\""),
+            "{result:?}"
+        );
     }
 
     #[test]
     fn test_custom_delimiter() {
         let data = "1,hello\n2,world\n";
-        let rows = parse_copy_text_format(data, ',', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, ',', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows[0], vec![Some("1".into()), Some("hello".into())]);
     }
 
     #[test]
     fn test_custom_null_string() {
         let data = "1\tNULL\n";
-        let rows = parse_copy_text_format(data, '\t', "NULL", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "NULL", &columns(2), false).unwrap();
         assert_eq!(rows[0], vec![Some("1".into()), None]);
     }
 
     #[test]
     fn test_header_skip() {
         let data = "id\tname\n1\thello\n";
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, false).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), false).unwrap();
         assert_eq!(rows.len(), 2);
-        let rows = parse_copy_text_format(data, '\t', "\\N", 2, true).unwrap();
+        let rows = parse_copy_text_format(data, '\t', "\\N", &columns(2), true).unwrap();
         assert_eq!(rows, vec![vec![Some("1".into()), Some("hello".into())]]);
     }
 
     #[test]
     fn test_header_is_skipped_without_decoding() {
         for data in ["h\\377\nok\n", "h\\0\nok\n", "a\tb\tc\nok\n", "\nok\n"] {
-            let rows = parse_copy_text_format(data, '\t', "\\N", 1, true).unwrap();
+            let rows = parse_copy_text_format(data, '\t', "\\N", &columns(1), true).unwrap();
             assert_eq!(rows, vec![vec![Some("ok".into())]], "{data:?}");
         }
     }
 
     #[test]
     fn test_end_of_data_marker_on_header_line() {
-        let rows = parse_copy_text_format("\\.\nok\n", '\t', "\\N", 1, true).unwrap();
+        let rows = parse_copy_text_format("\\.\nok\n", '\t', "\\N", &columns(1), true).unwrap();
         assert!(rows.is_empty());
     }
 }

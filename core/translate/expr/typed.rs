@@ -28,16 +28,11 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::Parameter(_)
-        | ast::Expr::FieldAccess { .. }
-        | ast::Expr::Array { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        | ast::Expr::Subscript { .. }
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::TypedCall { .. }
         // Name binding and the planner replace these before code generation.
         | ast::Expr::Id(_)
         | ast::Expr::Name(_)
@@ -500,6 +495,48 @@ pub(super) fn translate_typed_node(
             target_register,
             resolver,
         )?,
+        ast::Typed::WholeRow {
+            table,
+            row_id,
+            fields,
+            ty,
+        } => {
+            let tables = referenced_tables.expect("a whole row reads a table of the query");
+            let done = program.allocate_label();
+            if tables.outer_join_may_null_extend(*table) {
+                // The row id is NULL exactly when an outer join left the row out.
+                // FIXME(pg-composite): PostgreSQL gives a NULL row for any relation that an outer
+                // join left out, also a subquery in FROM, which has no row id. A mark of such a
+                // row that a sorter row keeps too replaces this refusal.
+                let Some(row_id) = row_id else {
+                    return Err(LimboError::NotSupported(
+                        "the row of a table without a row id that an outer join can leave out"
+                            .to_string(),
+                    ));
+                };
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    row_id,
+                    target_register,
+                    resolver,
+                )?;
+                program.emit_insn(Insn::IsNull {
+                    reg: target_register,
+                    target_pc: done,
+                });
+            }
+            translate_node_call(
+                program,
+                referenced_tables,
+                NodeOp::Row { ty: *ty },
+                fields.iter(),
+                typed.value_type(boolean),
+                target_register,
+                resolver,
+            )?;
+            program.preassign_label_to_next_insn(done);
+        }
         ast::Typed::RowNullTest { arg, is_null } => translate_node_call(
             program,
             referenced_tables,
@@ -613,6 +650,79 @@ pub(super) fn translate_typed_node(
                 });
                 program.preassign_label_to_next_insn(next);
             }
+        }
+        ast::Typed::RowCompare {
+            strategy,
+            compares,
+            input_collations,
+            left,
+            right,
+            ..
+        } => {
+            // As in PostgreSQL (ExecEvalRowCompare), the first pair whose comparison is not zero
+            // sets the result, and a NULL comparison makes the result NULL.
+            // Example: `(1, NULL) < (1, 0)` is NULL.
+            let order_reg = program.alloc_register();
+            let decided = program.allocate_label();
+            let is_null = program.allocate_label();
+            let done = program.allocate_label();
+            let pairs = left.iter().zip(right);
+            for (index, (left, right)) in pairs.enumerate() {
+                let operands = [left, right];
+                let start_reg = translate_arguments(
+                    program,
+                    referenced_tables,
+                    operands.into_iter(),
+                    resolver,
+                )?;
+                let call = function_call(
+                    compares[index],
+                    argument_types(operands.into_iter(), referenced_tables, resolver)?,
+                    result_of(compares[index], resolver),
+                    input_collations[index],
+                    resolver,
+                )?;
+                emit_call(program, call, start_reg, order_reg);
+                program.emit_insn(Insn::IsNull {
+                    reg: order_reg,
+                    target_pc: is_null,
+                });
+                program.emit_insn(Insn::If {
+                    reg: order_reg,
+                    target_pc: decided,
+                    jump_if_null: false,
+                });
+            }
+            // The last order decides, or all pairs are equal and the order is zero.
+            // `when_jump` is the result if the IfPos or IfNeg below jumps, else `!when_jump`.
+            program.preassign_label_to_next_insn(decided);
+            let (when_jump, on_positive) = match strategy {
+                crate::dialect::Strategy::Less => (true, false),
+                crate::dialect::Strategy::LessEqual => (false, true),
+                crate::dialect::Strategy::GreaterEqual => (false, false),
+                crate::dialect::Strategy::Greater => (true, true),
+                crate::dialect::Strategy::Equal => {
+                    unreachable!("a row comparison with = is a comparison of each pair")
+                }
+            };
+            program.emit_int(i64::from(when_jump), target_register);
+            program.emit_insn(if on_positive {
+                Insn::IfPos {
+                    reg: order_reg,
+                    target_pc: done,
+                    decrement_by: 0,
+                }
+            } else {
+                Insn::IfNeg {
+                    reg: order_reg,
+                    target_pc: done,
+                }
+            });
+            program.emit_int(i64::from(!when_jump), target_register);
+            program.emit_insn(Insn::Goto { target_pc: done });
+            program.preassign_label_to_next_insn(is_null);
+            program.emit_null(target_register, None);
+            program.preassign_label_to_next_insn(done);
         }
         ast::Typed::BooleanTest { arg, test } => {
             let reg = program.alloc_register();
@@ -795,6 +905,7 @@ fn translate_scalar_array_op(
 }
 
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
+/// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(
     program: &mut ProgramBuilder,
     count: &ast::Expr,
@@ -1035,16 +1146,111 @@ pub(crate) fn with_case_test<T>(
     result
 }
 
+/// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
+/// side and each row in the ephemeral index `cursor_id`. A row with all tests true decides the
+/// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
+/// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
+///
+/// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
+/// not at all when the subquery has no row. Example: `nextval('s') IN (SELECT float4_col ..)`
+/// takes one value from the sequence.
+// FIXME(pg-opfamily): SLOW. This reads the rows of the subquery again for each left value, so
+// 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
+// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
+// See https://github.com/tursodatabase/turso/issues/14119
+pub(super) fn emit_in_subquery_scan(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    lhs: &ast::Expr,
+    not_in: bool,
+    (cursor_id, tests): (CursorID, &[ast::InSubqueryColumnTest]),
+    target_register: usize,
+) -> Result<usize> {
+    let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
+    let [next_row, found, done] = std::array::from_fn(|_| program.allocate_label());
+    program.emit_int(i64::from(not_in), target_register);
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: done,
+    });
+    let lhs_columns = in_operand_columns(lhs)?;
+    // Each test has two argument registers: the left value and the stored value.
+    let args_start = program.alloc_registers(2 * lhs_columns.len());
+    for (column, lhs) in lhs_columns.iter().enumerate() {
+        translate_expr(
+            program,
+            referenced_tables,
+            lhs,
+            args_start + 2 * column,
+            resolver,
+        )?;
+    }
+    // A label stands after the instruction before it. A constant left side moves to the code that
+    // runs once before the first row, and would take the start of the loop with it.
+    program.emit_insn(Insn::Noop);
+    let loop_start = program.allocate_label();
+    program.preassign_label_to_next_insn(loop_start);
+    for (column, (lhs, test)) in lhs_columns.into_iter().zip(tests).enumerate() {
+        let args = args_start + 2 * column;
+        program.emit_insn(Insn::Column {
+            cursor_id,
+            column,
+            dest: args + 1,
+            default: None,
+        });
+        let call = function_call(
+            test.function,
+            argument_types([lhs, &test.value].into_iter(), referenced_tables, resolver)?,
+            result_of(test.function, resolver),
+            test.input_collation,
+            resolver,
+        )?;
+        let result = if column == 0 { row_result } else { test_result };
+        emit_call(program, call, args, result);
+        program.emit_insn(Insn::IfNot {
+            reg: result,
+            target_pc: next_row,
+            jump_if_null: false,
+        });
+        if column > 0 {
+            program.emit_insn(Insn::And {
+                lhs: row_result,
+                rhs: test_result,
+                dest: row_result,
+            });
+        }
+    }
+    program.emit_insn(Insn::If {
+        reg: row_result,
+        target_pc: found,
+        jump_if_null: false,
+    });
+    program.emit_null(target_register, None);
+    program.preassign_label_to_next_insn(next_row);
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(found);
+    program.emit_int(i64::from(!not_in), target_register);
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
 /// Converts the values that a constraint error reports to text with each column's output
 /// function. Emit it right before the error, so only failing rows run the output functions.
-pub(super) fn emit_typed_constraint_values_output(
+pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,
     info: &mut ConstraintInfo,
     row_names: &[&str],
 ) -> Result<()> {
-    if !resolver.catalog.dialect.constraint_errors_show_values() {
+    if !resolver.facts().writes.constraint_errors_show_values {
         return Ok(());
     }
     let names = if info.row_values {
@@ -1066,7 +1272,7 @@ pub(super) fn emit_typed_constraint_values_output(
             collation: ast::CollationId::NONE,
         };
         let call = function_call(output, vec![plain], text, ast::CollationId::NONE, resolver)?;
-        let value_reg = info.violation_regs[i];
+        let value_reg = info.violation_regs[i] as usize;
         let output_reg = program.alloc_register();
         let is_null = program.allocate_label();
         program.emit_null(output_reg, None);
@@ -1076,7 +1282,8 @@ pub(super) fn emit_typed_constraint_values_output(
         });
         emit_call(program, call, value_reg, output_reg);
         program.preassign_label_to_next_insn(is_null);
-        info.violation_regs[i] = output_reg;
+        info.violation_regs[i] =
+            u32::try_from(output_reg).expect("a register index fits in 32 bits");
     }
     Ok(())
 }

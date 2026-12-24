@@ -1,0 +1,210 @@
+# The function-call form of a cast, such as `int4(b)`, in the expressions
+# that the catalogs store: a CHECK, a DEFAULT, a generated column, the keys
+# and the predicate of an index, and the condition of a policy.
+#
+# PostgreSQL reads a call with one argument whose name is a type as a cast
+# when the cast calls no function: a cast to the same type, a cast that
+# changes only the type (varchar to text), a cast through text (int to
+# text), and a constant of type unknown (func_get_detail gives
+# FUNCDETAIL_COERCION). The stored text keeps the schema of the type, as it
+# keeps the schema of a function.
+#
+# Each answer is the answer of PostgreSQL 18.7.
+
+@database :memory:
+
+test a-check-with-the-call-form-of-a-cast-is-stored {
+    CREATE TABLE cf (b int, v varchar, CHECK (int4(b) > 0), CHECK (text(v) <> ''), CHECK (text(b) <> '5'), CHECK (int8('5') > 0));
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cf'::regclass ORDER BY conname;
+    INSERT INTO cf VALUES (1, 'x');
+    SELECT b, v FROM cf;
+}
+expect {
+    CHECK ((b > 0))
+    CHECK (((b)::text <> '5'::text))
+    CHECK (('5'::bigint > 0))
+    CHECK (((v)::text <> ''::text))
+    1|x
+}
+
+test a-check-with-the-call-form-of-a-cast-to-the-same-type-refuses-a-row {
+    CREATE TABLE cf (b int, CHECK (int4(b) > 0));
+    INSERT INTO cf VALUES (0);
+}
+@sqlstate 23514
+expect error {new row for relation "cf" violates check constraint "cf_b_check"}
+
+test a-check-with-the-call-form-of-a-cast-through-text-refuses-a-row {
+    CREATE TABLE cf (b int, CHECK (text(b) <> '5'));
+    INSERT INTO cf VALUES (5);
+}
+@sqlstate 23514
+expect error {new row for relation "cf" violates check constraint "cf_b_check"}
+
+test a-default-with-the-call-form-of-a-cast-is-stored {
+    CREATE TABLE cf (b int, w1 int DEFAULT int4(5), w2 text DEFAULT text('a'::varchar), w3 text DEFAULT text(5), w4 bigint DEFAULT int8('5'));
+    SELECT attname, pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid = 'cf'::regclass ORDER BY 1;
+    INSERT INTO cf (b) VALUES (1);
+    SELECT * FROM cf;
+}
+expect {
+    w1|5
+    w2|('a'::character varying)::text
+    w3|(5)::text
+    w4|'5'::bigint
+    1|5|a|5|5
+}
+
+test a-generated-column-with-the-call-form-of-a-cast-is-stored {
+    CREATE TABLE cf (b int, v varchar, w1 int GENERATED ALWAYS AS (int4(b) + 1) STORED, w2 text GENERATED ALWAYS AS (text(v)) STORED, w3 text GENERATED ALWAYS AS (text(b)) STORED);
+    SELECT attname, pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid = 'cf'::regclass ORDER BY 1;
+    INSERT INTO cf (b, v) VALUES (4, 'x');
+    SELECT * FROM cf;
+}
+expect {
+    w1|(b + 1)
+    w2|(v)::text
+    w3|(b)::text
+    4|x|5|x|4
+}
+
+test an-index-with-the-call-form-of-a-cast-is-stored {
+    CREATE TABLE cf (b int, v varchar);
+    CREATE INDEX i2 ON cf (text(v));
+    CREATE INDEX i3 ON cf (text(b));
+    CREATE INDEX i4 ON cf (b) WHERE int4(b) > 0;
+    CREATE INDEX i5 ON cf (b) WHERE text(v) <> '';
+    CREATE INDEX i6 ON cf (b) WHERE int8('5') > b;
+    SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'cf'::regclass ORDER BY 1;
+    INSERT INTO cf VALUES (1, 'x'), (2, '');
+    SELECT b FROM cf WHERE text(v) = 'x';
+}
+expect {
+    i2|CREATE INDEX i2 ON public.cf USING btree (((v)::text))
+    i3|CREATE INDEX i3 ON public.cf USING btree (((b)::text))
+    i4|CREATE INDEX i4 ON public.cf USING btree (b) WHERE (b > 0)
+    i5|CREATE INDEX i5 ON public.cf USING btree (b) WHERE ((v)::text <> ''::text)
+    i6|CREATE INDEX i6 ON public.cf USING btree (b) WHERE ('5'::bigint > b)
+    1
+}
+
+# PostgreSQL stores a key that is a column after the cast as a column of the
+# index (ComputeIndexAttrs reads a Var as a column), so the index has no
+# expression. tursopg decides that from the written key, before the cast,
+# and keeps an expression.
+@compat-gap "syntax:create-index"
+test an-index-key-of-a-cast-to-the-same-type-is-the-column {
+    CREATE TABLE cf (b int);
+    CREATE INDEX i1 ON cf (int4(b));
+    SELECT pg_get_indexdef('i1'::regclass);
+    SELECT indkey, indexprs IS NULL FROM pg_index WHERE indexrelid = 'i1'::regclass;
+}
+expect {
+    CREATE INDEX i1 ON public.cf USING btree (b)
+    1|t
+}
+expect @tursopg {
+    CREATE INDEX i1 ON public.cf USING btree ((b))
+    0|f
+}
+
+test a-policy-with-the-call-form-of-a-cast-is-stored {
+    CREATE TABLE cf (b int, v varchar);
+    CREATE POLICY p1 ON cf USING (int4(b) > 0);
+    CREATE POLICY p2 ON cf USING (text(v) <> '');
+    CREATE POLICY p3 ON cf USING (text(b) <> '');
+    SELECT polname, pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = 'cf'::regclass ORDER BY 1;
+}
+expect {
+    p1|(b > 0)
+    p2|((v)::text <> ''::text)
+    p3|((b)::text <> ''::text)
+}
+
+test alter-table-adds-a-check-and-a-default-with-the-call-form-of-a-cast {
+    CREATE TABLE cf (b int, v varchar);
+    ALTER TABLE cf ADD CHECK (int4(b) > 0 AND text(v) <> '');
+    ALTER TABLE cf ADD COLUMN w text DEFAULT text(5);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cf'::regclass;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'cf'::regclass;
+    INSERT INTO cf (b, v) VALUES (1, 'x');
+    SELECT * FROM cf;
+}
+expect {
+    CHECK (((b > 0) AND ((v)::text <> ''::text)))
+    (5)::text
+    1|x|5
+}
+
+test a-select-with-the-call-form-of-a-cast {
+    CREATE TABLE cf (b int, v varchar);
+    INSERT INTO cf VALUES (3, 'x');
+    SELECT int4(b), text(v), text(b), int8('5'), int4(abs(b)), int8(b), float8(b) FROM cf;
+}
+expect {
+    3|x|3|5|3|3|3
+}
+
+# The stored text names the schema of the domain, so the CHECK and the
+# index find the domain with any search path.
+test the-call-form-of-a-cast-to-a-domain-of-a-schema-keeps-the-schema {
+    CREATE SCHEMA s;
+    SET search_path = s, public;
+    CREATE DOMAIN d AS text;
+    CREATE TABLE p (v varchar, CHECK (d(v) <> ''));
+    CREATE INDEX pi ON p (d(v));
+    RESET search_path;
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 's.p'::regclass;
+    SELECT pg_get_indexdef('s.pi'::regclass);
+    INSERT INTO s.p VALUES ('x');
+    SELECT v FROM s.p WHERE v::s.d = 'x';
+}
+expect {
+    CHECK ((((v)::s.d)::text <> ''::text))
+    CREATE INDEX pi ON s.p USING btree (((v)::s.d))
+    x
+}
+
+test the-call-form-of-a-cast-to-a-domain-of-a-schema-refuses-a-row-after-reset {
+    CREATE SCHEMA s;
+    SET search_path = s, public;
+    CREATE DOMAIN d AS text;
+    CREATE TABLE p (v varchar, CHECK (d(v) <> ''));
+    RESET search_path;
+    INSERT INTO s.p VALUES ('');
+}
+@sqlstate 23514
+expect error {new row for relation "p" violates check constraint "p_v_check"}
+
+# A cast to the same type is its argument. When the argument is a call, the
+# stored text gives the schema of the called function to that call only,
+# and not to the name of the type.
+test a-cast-to-the-same-type-of-a-call-names-no-schema-of-the-call {
+    CREATE SCHEMA s;
+    SET search_path = s, public;
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x';
+    CREATE TABLE p (b int, CHECK (int4(f(b)) > 0), CHECK (int4(abs(b)) > 0));
+    CREATE INDEX pj ON p (int4(f(b))) WHERE int4(f(b)) > 1;
+    RESET search_path;
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 's.p'::regclass ORDER BY conname;
+    SELECT pg_get_indexdef('s.pj'::regclass);
+    INSERT INTO s.p VALUES (2);
+    SELECT b FROM s.p;
+}
+expect {
+    CHECK ((s.f(b) > 0))
+    CHECK ((abs(b) > 0))
+    CREATE INDEX pj ON s.p USING btree (s.f(b)) WHERE (s.f(b) > 1)
+    2
+}
+
+test a-cast-to-the-same-type-of-a-call-of-a-schema-refuses-a-row-after-reset {
+    CREATE SCHEMA s;
+    SET search_path = s, public;
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x';
+    CREATE TABLE p (b int, CHECK (int4(f(b)) > 0));
+    RESET search_path;
+    INSERT INTO s.p VALUES (0);
+}
+@sqlstate 23514
+expect error {new row for relation "p" violates check constraint "p_b_check"}

@@ -27,7 +27,7 @@ use crate::functions::error::{
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::pqformat::pq_getmsgtext;
 use crate::functions::session::{EnumType, Session};
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     enum_in,
@@ -48,8 +48,6 @@ pub(super) const PORTS: &[Port] = ports![
     enum_range_bounds,
     enum_range_all,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `NAMEDATALEN`.
 const NAMEDATALEN: usize = 64;

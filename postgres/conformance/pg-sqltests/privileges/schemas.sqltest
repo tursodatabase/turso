@@ -143,9 +143,6 @@ expect error {
     must be owner of function sc_others_answer
 }
 
-# tursopg keeps no owner for a type or a domain, so only a superuser could
-# alter or drop one. It refuses to create them as another role.
-@compat-gap "syntax:create-type"
 test a-role-with-create-creates-a-type {
     CREATE ROLE sc_type_maker;
     GRANT CREATE ON SCHEMA public TO sc_type_maker;
@@ -156,12 +153,7 @@ test a-role-with-create-creates-a-type {
 expect {
     sad
 }
-@sqlstate 0A000
-expect @tursopg error {
-    creating a type or a domain as a role that is not a superuser is not supported
-}
 
-@compat-gap "syntax:create-domain"
 test a-role-with-create-creates-a-domain {
     CREATE ROLE sc_domain_maker;
     GRANT CREATE ON SCHEMA public TO sc_domain_maker;
@@ -171,10 +163,6 @@ test a-role-with-create-creates-a-domain {
 }
 expect {
     3
-}
-@sqlstate 0A000
-expect @tursopg error {
-    creating a type or a domain as a role that is not a superuser is not supported
 }
 
 test create-after-it-is-revoked-is-refused {
@@ -1175,6 +1163,20 @@ expect {
 }
 
 @setup usage_objects
+test a-domain-default-needs-no-usage {
+    CREATE DOMAIN public.su_domain AS int DEFAULT su.answer();
+    CREATE TABLE public.su_domain_default (c public.su_domain, y int);
+    GRANT INSERT, SELECT ON public.su_domain_default TO PUBLIC;
+    CREATE ROLE su_domain_default_writer;
+    SET ROLE su_domain_default_writer;
+    INSERT INTO public.su_domain_default (y) VALUES (1);
+    SELECT c, y FROM public.su_domain_default;
+}
+expect {
+    42|1
+}
+
+@setup usage_objects
 test a-default-with-currval-of-a-computed-name-needs-usage {
     SELECT nextval('su.s');
     CREATE TABLE public.su_currval_computed (c bigint DEFAULT currval('su.' || 's'), y int);
@@ -1200,10 +1202,6 @@ test the-search-path-skips-a-table-of-a-schema-without-usage {
 expect error {
     relation "t" does not exist
 }
-@sqlstate 42P01
-expect @tursopg error {
-    no such table: t
-}
 
 @setup usage_objects
 test the-search-path-skips-a-function-of-a-schema-without-usage {
@@ -1215,10 +1213,6 @@ test the-search-path-skips-a-function-of-a-schema-without-usage {
 @sqlstate 42883
 expect error {
     function answer\(\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: answer
 }
 
 @setup usage_objects
@@ -1473,6 +1467,10 @@ expect error {
 }
 
 @setup usage_objects
+# PostgreSQL parses the body as the caller at each call. The schema binds a
+# DEFAULT once and with no role, so the INSERT binds it again as the caller
+# and refuses the write when the body does not bind (FIXME(pg-fmgr-sql)).
+@compat-gap "syntax:function-body-bound-as-caller"
 test a-default-calls-a-function-whose-body-uses-a-sequence-of-a-schema-without-usage {
     CREATE FUNCTION public.next_s() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''su.s'')';
     CREATE TABLE public.df (id bigint DEFAULT public.next_s(), x int);
@@ -1484,6 +1482,10 @@ test a-default-calls-a-function-whose-body-uses-a-sequence-of-a-schema-without-u
 @sqlstate 42501
 expect error {
     permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
 }
 
 @setup usage_objects
@@ -1637,6 +1639,10 @@ expect {
 }
 
 @setup usage_objects
+# PostgreSQL parses the body as the caller at each call. The schema binds a
+# DEFAULT once and with no role, so the INSERT binds it again as the caller
+# and refuses the write when the body does not bind (FIXME(pg-fmgr-sql)).
+@compat-gap "syntax:function-body-bound-as-caller"
 test a-default-calls-a-function-whose-body-uses-a-schema-without-usage {
     CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
     CREATE TABLE public.d (x int DEFAULT public.calls_answer(), y int);
@@ -1648,6 +1654,137 @@ test a-default-calls-a-function-whose-body-uses-a-schema-without-usage {
 @sqlstate 42501
 expect error {
     permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+@setup usage_objects
+@compat-gap "syntax:function-body-bound-as-caller"
+test a-check-calls-a-function-whose-body-uses-a-schema-without-usage {
+    CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
+    CREATE TABLE public.ck (y int CHECK (public.calls_answer() > y));
+    GRANT INSERT ON public.ck TO PUBLIC;
+    CREATE ROLE su_check_body;
+    SET ROLE su_check_body;
+    INSERT INTO public.ck (y) VALUES (1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+@setup usage_objects
+@compat-gap "syntax:function-body-bound-as-caller"
+test an-update-checks-a-function-whose-body-uses-a-schema-without-usage {
+    CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
+    CREATE TABLE public.cku (y int CHECK (public.calls_answer() > y));
+    INSERT INTO public.cku VALUES (1);
+    GRANT SELECT, UPDATE ON public.cku TO PUBLIC;
+    CREATE ROLE su_check_body_update;
+    SET ROLE su_check_body_update;
+    UPDATE public.cku SET y = 2;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+@setup usage_objects
+@compat-gap "syntax:function-body-bound-as-caller"
+test a-generated-column-calls-a-function-whose-body-uses-a-schema-without-usage {
+    CREATE FUNCTION public.adds_answer(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT su.answer() + $1';
+    CREATE TABLE public.gen (y int, z int GENERATED ALWAYS AS (public.adds_answer(y)) STORED);
+    GRANT INSERT ON public.gen TO PUBLIC;
+    CREATE ROLE su_generated_body;
+    SET ROLE su_generated_body;
+    INSERT INTO public.gen (y) VALUES (1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+@setup usage_objects
+@compat-gap "syntax:function-body-bound-as-caller"
+test an-index-calls-a-function-whose-body-uses-a-schema-without-usage {
+    CREATE FUNCTION public.adds_answer(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT su.answer() + $1';
+    CREATE TABLE public.ix (y int);
+    CREATE INDEX ix_answer ON public.ix (public.adds_answer(y));
+    GRANT INSERT ON public.ix TO PUBLIC;
+    CREATE ROLE su_index_body;
+    SET ROLE su_index_body;
+    INSERT INTO public.ix (y) VALUES (1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+# PostgreSQL binds a DEFAULT only when the INSERT uses it.
+@setup usage_objects
+@compat-gap "syntax:function-body-bound-as-caller"
+test an-insert-that-gives-the-column-does-not-bind-the-default {
+    CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
+    CREATE TABLE public.du (x int DEFAULT public.calls_answer(), y int);
+    GRANT INSERT ON public.du TO PUBLIC;
+    CREATE ROLE su_default_unused;
+    SET ROLE su_default_unused;
+    INSERT INTO public.du VALUES (5, 1);
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a write by a role that cannot bind an SQL function body of the table's DEFAULT, CHECK, generated column or index expressions is not supported: permission denied for schema su
+}
+
+@setup usage_objects
+test a-default-calls-a-function-whose-body-uses-a-schema-with-usage {
+    CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
+    CREATE TABLE public.dw (x int DEFAULT public.calls_answer(), y int);
+    GRANT INSERT, SELECT ON public.dw TO PUBLIC;
+    CREATE ROLE su_default_body_user;
+    GRANT USAGE ON SCHEMA su TO su_default_body_user;
+    SET ROLE su_default_body_user;
+    INSERT INTO public.dw (y) VALUES (1);
+    SELECT x, y FROM public.dw;
+}
+expect {
+    43|1
+}
+
+# A DELETE computes no DEFAULT and no CHECK.
+@setup usage_objects
+test a-delete-does-not-bind-a-check-whose-function-body-uses-a-schema-without-usage {
+    CREATE FUNCTION public.calls_answer() RETURNS int LANGUAGE sql AS 'SELECT su.answer() + 1';
+    CREATE TABLE public.ckd (y int CHECK (public.calls_answer() > y));
+    INSERT INTO public.ckd VALUES (1);
+    GRANT SELECT, DELETE ON public.ckd TO PUBLIC;
+    CREATE ROLE su_check_body_delete;
+    SET ROLE su_check_body_delete;
+    DELETE FROM public.ckd;
+    SELECT count(*) FROM public.ckd;
+}
+expect {
+    0
 }
 
 # A superuser passes every check, also after it revoked USAGE from itself.
@@ -1817,4 +1954,28 @@ test has-schema-privilege-of-an-unknown-privilege-errors {
 @sqlstate 22023
 expect error {
     unrecognized privilege type: "select"
+}
+
+@setup usage_objects
+test a-domain-check-may-not-name-a-type-of-a-schema-without-usage {
+    CREATE ROLE su_regtype_domain_maker;
+    GRANT CREATE ON SCHEMA public TO su_regtype_domain_maker;
+    SET ROLE su_regtype_domain_maker;
+    CREATE DOMAIN public.su_regtype_domain AS regtype CHECK (VALUE <> 'su.mood'::regtype);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test a-column-default-may-not-name-a-type-of-a-schema-without-usage {
+    CREATE ROLE su_regtype_default_maker;
+    GRANT CREATE ON SCHEMA public TO su_regtype_default_maker;
+    SET ROLE su_regtype_default_maker;
+    CREATE TABLE public.su_regtype_default (a regtype DEFAULT 'su.mood'::regtype);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
 }

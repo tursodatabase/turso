@@ -1,38 +1,40 @@
-//! ORACLE_CATALOG=production uses Turso's catalog (default). Set it to
-//! postgres to supply the typer with the reference session's catalog.
-//! Both modes use the same parser, binder, strict typing hook and fixtures.
+//! Compares tursopg's result column types with the types that PostgreSQL's PREPARE reports.
 //! ORACLE_MODE=relaxed (default) reports Turso 0A000 separately. In strict
 //! mode every Turso 0A000 fails, even when PostgreSQL also returns 0A000.
 //! PG_DSN=postgresql://localhost/postgres cargo test -p turso_pg --lib type_differential::generated -- --ignored --nocapture
 //! SEED, GEN_CASES and WRONG_ARGS control generation. SAVE_CASES writes
 //! the fixture DDL and queries. REPLAY_CASES reads a trusted file in that format.
 //! Only fixture DDL runs. A mismatch fails the test after all cases are reported.
+//! With COMPARE_VALUES=1, `values::result_values_agree_with_postgres` also compares values
+//! and SQLSTATEs on one row.
 
 mod cases;
 mod expressions;
 mod generator;
 mod live_pg;
-mod snapshot;
 mod source;
+mod values;
 
-use crate::{Connection, DatabaseOpts, OpenFlags, TypingMode};
+use crate::{Connection, DatabaseOpts, OpenFlags};
 use live_pg::LivePg;
-use snapshot::Snapshot;
-use turso_core::dialect::{Dialect, DialectTyping};
 
 fn open() -> Connection {
-    let (_, db) = crate::open_database_with_typing(
-        ":memory:",
-        None,
-        OpenFlags::default(),
-        DatabaseOpts::new(),
-        TypingMode::Strict,
-    )
-    .unwrap();
+    let (_, db) =
+        crate::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new()).unwrap();
     Connection::connect(&db).unwrap()
 }
 
-fn fixture(pg: &LivePg, ddl: &str, catalog: &str) -> Connection {
+fn fixture(pg: &LivePg, ddl: &str) -> Connection {
+    pg_fixture(pg, ddl);
+    let conn = open();
+    let ddl = ddl.replace("CREATE TEMP TABLE", "CREATE TABLE");
+    conn.execute(&ddl)
+        .unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+    conn
+}
+
+/// Runs `ddl` on the server in a private schema that is dropped when the connection ends.
+fn pg_fixture(pg: &LivePg, ddl: &str) {
     assert_eq!(
         pg.query("SHOW server_version_num").unwrap()[0][0]
             .as_ref()
@@ -54,45 +56,6 @@ fn fixture(pg: &LivePg, ddl: &str, catalog: &str) -> Connection {
     let ddl = ddl.replace("CREATE TEMP TABLE", "CREATE TABLE");
     pg.query(&ddl)
         .unwrap_or_else(|e| panic!("{ddl}: {}", e.message));
-    let conn = match catalog {
-        "production" => open(),
-        "postgres" => open_with_snapshot(Snapshot::read(pg)),
-        _ => panic!("ORACLE_CATALOG must be production or postgres"),
-    };
-    conn.execute(&ddl)
-        .unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
-    conn
-}
-
-struct SnapshotDialect {
-    inner: crate::PostgresDialect,
-    typing: crate::catalog::PostgresTyping<Snapshot>,
-}
-
-#[turso_macros::delegate(to = self.inner)]
-impl Dialect for SnapshotDialect {
-    fn typing(&self) -> &dyn DialectTyping {
-        &self.typing
-    }
-}
-
-fn open_with_snapshot(snapshot: Snapshot) -> Connection {
-    let dialect = SnapshotDialect {
-        inner: crate::PostgresDialect::with_typing(TypingMode::Strict),
-        typing: crate::catalog::PostgresTyping {
-            mode: TypingMode::Strict,
-            catalog: snapshot,
-        },
-    };
-    let db = crate::session::open_with_dialect(
-        turso_core::Database::io_for_path(":memory:").unwrap(),
-        ":memory:",
-        OpenFlags::default(),
-        DatabaseOpts::new(),
-        dialect,
-    )
-    .unwrap();
-    Connection::connect(&db).unwrap()
 }
 
 type Signature = Result<(Vec<u32>, Vec<u32>), String>;
@@ -226,10 +189,8 @@ fn run(label: &str, ddl: &str, cases: impl Iterator<Item = impl AsRef<str>>) -> 
     let mode = OracleMode::from_env();
     let trace = std::env::var_os("TRACE_CASES").is_some();
     let pg = LivePg::connect_from_env().expect("PG_DSN must name PostgreSQL 18");
-    let catalog = std::env::var("ORACLE_CATALOG").unwrap_or_else(|_| "production".into());
-    let conn = fixture(&pg, ddl, &catalog);
-    // Limit each probe after loading the catalog. Reading all of pg_proc
-    // can take longer than an individual PREPARE on a busy server.
+    let conn = fixture(&pg, ddl);
+    // Limit each probe.
     pg.query("SET LOCAL statement_timeout='2s'").unwrap();
     let (mut count, mut matched, mut rejected, mut unsupported, mut mismatched) = (0, 0, 0, 0, 0);
     let mut failed = 0;
@@ -252,7 +213,7 @@ fn run(label: &str, ddl: &str, cases: impl Iterator<Item = impl AsRef<str>>) -> 
         }
     }
     assert!(count > 0);
-    println!("summary {label} catalog={catalog} mode={mode:?} cases={count} matched={matched} rejected={rejected} unsupported={unsupported} mismatched={mismatched} failed={failed}");
+    println!("summary {label} mode={mode:?} cases={count} matched={matched} rejected={rejected} unsupported={unsupported} mismatched={mismatched} failed={failed}");
     assert_eq!(failed, 0, "{label}");
     unsupported
 }

@@ -1,0 +1,203 @@
+# pg_get_sequence_data(regclass) gives last_value and is_called of a
+# sequence. pg_dump of PostgreSQL 18 reads the state of every sequence with
+# one query that calls it for each row of pg_sequence. The function does not
+# fail for a relation that it cannot read: the row is NULL. PostgreSQL 18.7
+# gave the answers.
+# PostgreSQL roles belong to the whole server, not to one database, so every
+# test uses its own role names.
+
+@database :memory:
+
+test sequence-data-of-a-new-sequence-is-its-start-value-not-called {
+    CREATE SEQUENCE s START 5;
+    SELECT * FROM pg_get_sequence_data('s');
+}
+expect {
+    5|f
+}
+
+test sequence-data-after-nextval-is-the-last-value-called {
+    CREATE SEQUENCE s START 5;
+    SELECT nextval('s'), nextval('s');
+    SELECT last_value, is_called FROM pg_get_sequence_data('s');
+}
+expect {
+    5|6
+    6|t
+}
+
+test sequence-data-after-setval-that-is-not-called {
+    CREATE SEQUENCE s;
+    SELECT setval('s', 40, false);
+    SELECT * FROM pg_get_sequence_data('s');
+    SELECT setval('s', 41);
+    SELECT * FROM pg_get_sequence_data('s');
+}
+expect {
+    40
+    40|f
+    41
+    41|t
+}
+
+test sequence-data-of-a-descending-sequence {
+    CREATE SEQUENCE d INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
+    SELECT * FROM pg_get_sequence_data('d');
+    SELECT nextval('d'), nextval('d');
+    SELECT * FROM pg_get_sequence_data('d');
+}
+expect {
+    100|f
+    100|97
+    97|t
+}
+
+test sequence-data-has-a-bigint-and-a-boolean {
+    CREATE SEQUENCE s AS smallint;
+    SELECT pg_typeof(last_value), pg_typeof(is_called) FROM pg_get_sequence_data('s');
+}
+expect {
+    bigint|boolean
+}
+
+# The query of pg_dump: the argument is a column of the table before the
+# call.
+test sequence-data-of-each-row-of-pg-sequence {
+    CREATE SEQUENCE a START 7;
+    CREATE SEQUENCE b;
+    CREATE TABLE t (id serial, x int);
+    SELECT nextval('b'), nextval('b'), nextval('b');
+    INSERT INTO t (x) VALUES (1), (2);
+    SELECT seqrelid::regclass, format_type(seqtypid, NULL), seqstart, seqincrement,
+           seqmax, seqmin, seqcache, seqcycle, last_value, is_called
+    FROM pg_catalog.pg_sequence, pg_get_sequence_data(seqrelid) ORDER BY seqrelid;
+}
+expect {
+    1|2|3
+    a|bigint|7|1|9223372036854775807|1|1|f|7|f
+    b|bigint|1|1|9223372036854775807|1|1|f|3|t
+    t_id_seq|integer|1|1|2147483647|1|1|f|2|t
+}
+
+test sequence-data-of-a-sequence-of-another-schema {
+    CREATE SCHEMA app;
+    CREATE SEQUENCE app.counter START 7;
+    SELECT nextval('app.counter');
+    SELECT * FROM pg_get_sequence_data('app.counter');
+}
+expect {
+    7
+    7|t
+}
+
+test sequence-data-of-a-quoted-name {
+    CREATE SEQUENCE "Odd ""Seq" START 3;
+    SELECT * FROM pg_get_sequence_data('"Odd ""Seq"');
+}
+expect {
+    3|f
+}
+
+test sequence-data-in-a-transaction-is-the-value-of-the-transaction {
+    CREATE SEQUENCE s;
+    BEGIN;
+    SELECT nextval('s');
+    SELECT * FROM pg_get_sequence_data('s');
+    COMMIT;
+    SELECT * FROM pg_get_sequence_data('s');
+}
+expect {
+    1
+    1|t
+    1|t
+}
+
+test sequence-data-of-a-null-argument-is-a-row-of-nulls {
+    SELECT count(*), count(last_value), count(is_called) FROM pg_get_sequence_data(NULL);
+}
+expect {
+    1|0|0
+}
+
+test sequence-data-of-a-relation-that-is-not-a-sequence-is-a-row-of-nulls {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_a ON t (a);
+    SELECT 'table', * FROM pg_get_sequence_data('t');
+    SELECT 'index', * FROM pg_get_sequence_data('t_a');
+    SELECT 'catalog', * FROM pg_get_sequence_data('pg_class');
+}
+expect {
+    table||
+    index||
+    catalog||
+}
+
+test sequence-data-of-an-oid-of-no-relation-is-a-row-of-nulls {
+    SELECT 'zero', * FROM pg_get_sequence_data(0::oid::regclass);
+    SELECT 'one', * FROM pg_get_sequence_data(1::oid::regclass);
+}
+expect {
+    zero||
+    one||
+}
+
+test sequence-data-without-a-privilege-is-a-row-of-nulls {
+    CREATE SEQUENCE sd_none_seq START 5;
+    CREATE ROLE sd_none_reader;
+    SET ROLE sd_none_reader;
+    SELECT count(*), count(last_value), count(is_called) FROM pg_get_sequence_data('sd_none_seq');
+}
+expect {
+    1|0|0
+}
+
+# currval needs SELECT or USAGE. pg_get_sequence_data needs SELECT.
+test sequence-data-with-usage-or-update-only-is-a-row-of-nulls {
+    CREATE SEQUENCE sd_usage_seq START 5;
+    CREATE ROLE sd_usage_reader;
+    GRANT USAGE, UPDATE ON SEQUENCE sd_usage_seq TO sd_usage_reader;
+    SET ROLE sd_usage_reader;
+    SELECT nextval('sd_usage_seq');
+    SELECT 'data', * FROM pg_get_sequence_data('sd_usage_seq');
+}
+expect {
+    5
+    data||
+}
+
+test sequence-data-with-select-is-the-state {
+    CREATE SEQUENCE sd_select_seq START 5;
+    CREATE ROLE sd_select_reader;
+    GRANT SELECT ON SEQUENCE sd_select_seq TO sd_select_reader;
+    SET ROLE sd_select_reader;
+    SELECT * FROM pg_get_sequence_data('sd_select_seq');
+}
+expect {
+    5|f
+}
+
+test sequence-data-of-the-owner-that-is-not-a-superuser {
+    CREATE ROLE sd_owner;
+    CREATE SEQUENCE sd_owned_seq START 9;
+    ALTER SEQUENCE sd_owned_seq OWNER TO sd_owner;
+    SET ROLE sd_owner;
+    SELECT * FROM pg_get_sequence_data('sd_owned_seq');
+}
+expect {
+    9|f
+}
+
+# A function that returns a row is a composite value outside FROM. tursopg
+# has no stored form of a composite value.
+@compat-gap "function:pg_get_sequence_data"
+test sequence-data-as-a-composite-value {
+    CREATE SEQUENCE s START 5;
+    SELECT pg_get_sequence_data('s');
+}
+expect {
+    (5,f)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function pg_get_sequence_data is not supported
+}

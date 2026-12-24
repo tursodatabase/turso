@@ -865,6 +865,7 @@ test check-constraint-of-a-date {
 @sqlstate 23514
 expect error {}
 
+@compat-gap "type:clock-constant"
 test default-now-and-current-date {
     CREATE TABLE t (id int, d date DEFAULT CURRENT_DATE, tz timestamptz DEFAULT now(), s timestamptz DEFAULT 'now');
     INSERT INTO t (id) VALUES (1);
@@ -873,8 +874,9 @@ test default-now-and-current-date {
 expect {
     t|t|t|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
-@compat-gap "type:date[]"
 test dates-have-an-array-type {
     CREATE TABLE t (d date[]);
     INSERT INTO t VALUES (ARRAY['2024-01-05'::date]);
@@ -883,8 +885,6 @@ test dates-have-an-array-type {
 expect {
     {2024-01-05}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test copy-to-stdout-writes-the-output {
     CREATE TABLE c (d date, ts timestamp, tz timestamptz);

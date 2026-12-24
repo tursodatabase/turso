@@ -42,5 +42,3 @@ test pg-user-mapping-is-read-only {
 }
 @sqlstate 42501
 expect error {permission denied for table pg_user_mapping}
-@sqlstate 42501
-expect @tursopg error {cannot delete from pg_catalog table "pg_user_mapping"}

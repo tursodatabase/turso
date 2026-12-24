@@ -59,16 +59,18 @@ use crate::functions::json::jsonapi::{
     check_stack_depth, JsonLexContext, JsonSemAction, JsonTokenType,
 };
 use crate::functions::json::{
-    check_key_and_value_arrays, check_pairs_array, composite_not_supported, escape_json_with_len,
-    extract_variadic_args, json_encode_date_time, VariadicArg,
+    check_key_and_value_arrays, check_pairs_array, escape_json_with_len, extract_variadic_args,
+    json_encode_date_time, VariadicArg,
 };
 use crate::functions::jsonfuncs::{
     json_categorize_type, make_json_lex_context, pg_parse_json_or_ereport, JsonTypeCategory,
 };
+use crate::functions::lsyscache::lookup_rowtype_tupdesc;
 use crate::functions::numeric::numeric_in_internal;
 use crate::functions::pqformat::{pq_getmsgbyte, pq_getmsgtext};
+use crate::functions::rowtypes::HeapTupleHeader;
 use crate::functions::varlena::enlarge_string_info;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 use jsonb_util::{
     convert_open_array, convert_open_object, jsonb_iterator_init, jsonb_iterator_next, jsonb_str,
     jsonb_value_to_jsonb, numeric_text, push_jsonb_value, with_numeric_datum, JbvType,
@@ -104,8 +106,6 @@ pub(super) const PORTS: &[Port] = ports![
     jsonb_float4,
     jsonb_float8,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `DatumGetJsonbP`: the root container of a `jsonb` datum.
 pub(super) fn get_jsonb(value: &Value) -> JsonbContainer<'_> {
@@ -704,7 +704,10 @@ fn datum_to_jsonb_internal<'a>(
                 array_to_jsonb_internal(call, ArrayType::from_bytes(val.blob()), result)?;
                 None
             }
-            JsonTypeCategory::Composite => return Err(composite_not_supported()),
+            JsonTypeCategory::Composite => {
+                composite_to_jsonb(call, HeapTupleHeader::from_bytes(val.blob()), result)?;
+                None
+            }
             JsonTypeCategory::Bool => {
                 let value = val.integer() != 0;
                 Some(if key_scalar {
@@ -819,6 +822,44 @@ fn array_dim_to_jsonb<'a>(
     }
 
     result.push(JsonbIteratorToken::EndArray, None)
+}
+
+/// `composite_to_jsonb`: adds the composite value `composite` to `result`
+/// as an object with a key for each column of its type.
+fn composite_to_jsonb<'a>(
+    call: &Call<'_>,
+    composite: HeapTupleHeader<'a>,
+    result: &mut JsonbInState<'a>,
+) -> Result<()> {
+    // Extract rowtype info and find a tupdesc.
+    let tupdesc = lookup_rowtype_tupdesc(call.session(), composite.type_id(), composite.typmod())?;
+    let values = composite.fields();
+
+    result.push(JsonbIteratorToken::BeginObject, None)?;
+
+    for (i, att) in tupdesc.iter().enumerate() {
+        if att.attisdropped {
+            continue;
+        }
+
+        // The name of a column is shorter than the longest string of a
+        // jsonb, so its length is not tested.
+        let key = JsonbValue::string(att.attname.as_str());
+        result.push(JsonbIteratorToken::Key, Some(key))?;
+
+        // heap_getattr: an attribute after the last field is NULL.
+        let val = values.get(i).copied().unwrap_or(ArrayElement::Null);
+
+        let (tcategory, outfuncoid) = if val.is_null() {
+            (JsonTypeCategory::Null, INVALID_OID)
+        } else {
+            json_categorize_type(call.session(), att.atttypid, true)?
+        };
+
+        datum_to_jsonb_internal(call, val, result, tcategory, outfuncoid, false)?;
+    }
+
+    result.push(JsonbIteratorToken::EndObject, None)
 }
 
 /// `jsonb_object(text[])`: the object whose keys and values are the
@@ -1293,10 +1334,14 @@ fn jsonb_float8(call: &Call<'_>) -> Result<Value> {
 mod tests {
     use super::test_values::CASES;
     use super::*;
+    use crate::functions::arrayfuncs::construct_md_array;
     use crate::functions::json::tests::{
         aggregate, call_typed, error_typed, jsonb, num, t, BOOL, BPCHAR, BYTEA, CHAR, FLOAT4,
-        FLOAT8, INT2, INT4, INT8, JSON, JSONB, NAME, NUMERIC, OID, RECORD, TEXT, UNKNOWN, VARCHAR,
+        FLOAT8, INT2, INT4, INT8, JSON, JSONB, NAME, NUMERIC, OID, PG_SHDESCRIPTION_ARRAY, RECORD,
+        TEXT, UNKNOWN, VARCHAR,
     };
+    use crate::functions::rowtypes::heap_form_tuple;
+    use crate::functions::rowtypes::tests::{shdescription, PG_SHDESCRIPTION};
     use crate::functions::tests::{error_of, i, run};
 
     fn hex(text: &str) -> Vec<u8> {
@@ -1466,11 +1511,29 @@ mod tests {
         );
     }
 
-    /// PostgreSQL stores a value of a composite type, and uses the cast to
-    /// `json` of a type that a user created.
+    /// `select to_jsonb(d), to_jsonb(array[d]) from (select (1::oid, null,
+    /// 'x')::pg_shdescription as d)`.
+    #[test]
+    fn to_jsonb_stores_a_composite_value() {
+        let row = shdescription(Some(1), None, Some("x"));
+        let object = "{\"objoid\": \"1\", \"classoid\": null, \"description\": \"x\"}";
+        assert_eq!(
+            out_typed("to_jsonb", &[(PG_SHDESCRIPTION, row.clone())]),
+            object
+        );
+        let rows = construct_md_array(&[row], &[1], &[1], PG_SHDESCRIPTION).unwrap();
+        assert_eq!(
+            out_typed("to_jsonb", &[(PG_SHDESCRIPTION_ARRAY, rows)]),
+            format!("[{object}]")
+        );
+    }
+
+    /// PostgreSQL stores a value of the type `record`, and uses the cast
+    /// to `json` of a type that a user created.
     #[test]
     fn to_jsonb_refuses_the_types_whose_form_is_not_here() {
-        assert_eq!(error_typed("to_jsonb", &[(RECORD, i(0))]).code, "0A000");
+        let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
+        assert_eq!(error_typed("to_jsonb", &[(RECORD, record)]).code, "0A000");
         assert_eq!(error_typed("to_jsonb", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_jsonb", &[(INVALID_OID, i(0))]);
         assert_eq!(
