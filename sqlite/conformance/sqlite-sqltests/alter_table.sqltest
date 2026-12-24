@@ -3158,6 +3158,79 @@ expect error {
     error in trigger g after drop column: no such column: "b"
 }
 
+# A TEMP trigger finds a table without a database name in temp, then in main,
+# then in the attached databases, as in SQLite.
+test alter-table-drop-column-keeps-temp-trigger-on-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t0 BEGIN SELECT 1; END;
+    ALTER TABLE t1 DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+}
+
+test alter-table-rename-column-keeps-temp-trigger-on-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t0 BEGIN SELECT 1; END;
+    ALTER TABLE t1 RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+    c
+}
+
+test alter-table-drop-column-keeps-temp-trigger-that-writes-an-attached-table {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x);
+    CREATE TABLE t1(a, b);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t1 BEGIN DELETE FROM t0 WHERE x = 1; END;
+    ALTER TABLE t1 DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t1');
+}
+expect {
+    a
+}
+
+# The rename of a column of an attached table changes the TEMP triggers that
+# read the table without a database name, as in SQLite.
+test alter-table-rename-column-of-an-attached-table-changes-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t0(x, y);
+    INSERT INTO aux1.t0 VALUES (1, 2), (3, 4);
+    CREATE TABLE t1(a);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t1 BEGIN
+        INSERT INTO log SELECT y FROM t0 WHERE x = new.a;
+        DELETE FROM t0 WHERE y = 4;
+    END;
+    ALTER TABLE aux1.t0 RENAME COLUMN y TO w;
+    INSERT INTO t1 VALUES (1);
+    SELECT * FROM log;
+    SELECT * FROM aux1.t0;
+}
+expect {
+    2
+    1|2
+}
+
+test alter-table-drop-column-refuses-temp-trigger-with-a-using-clause-of-attached-tables {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    CREATE TABLE x.k(a, m);
+    CREATE TABLE f(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE x.t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
+}
+
 test alter-rename-col-cross-table-qualified-ref {
     DROP TABLE IF EXISTS src;
     DROP TABLE IF EXISTS dst;

@@ -4992,29 +4992,9 @@ fn table_reference_exists_after_rename(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> bool {
-    let lookup_namespace = if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, table_name)
-                    .is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    };
-
-    let Some(lookup_namespace) = lookup_namespace else {
+    let Some(lookup_namespace) =
+        trigger_table_namespace(resolver, trigger_database_id, table_name, explicit_db_name)
+    else {
         return false;
     };
 
@@ -6043,35 +6023,6 @@ fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
     names
 }
 
-fn trigger_table_namespace(
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    table_name: &str,
-    explicit_db_name: Option<&str>,
-) -> Option<NamespaceRef> {
-    if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        // As in SQLite, a TEMP table or view hides a table or view of main
-        // with the same name.
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    }
-}
-
 /// Names that an expression can use to refer to a column of `table`, including
 /// the implicit rowid names when the table has a rowid.
 fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
@@ -6095,20 +6046,40 @@ fn resolve_trigger_command_table_for_alter(
     trigger_database_id: usize,
     table_name_norm: &str,
 ) -> Option<Arc<BTreeTable>> {
-    if trigger_database_id == crate::TEMP_DB_ID {
+    // A statement of a trigger names its table without a database name.
+    let namespace = trigger_table_namespace(resolver, trigger_database_id, table_name_norm, None)?;
+    resolver.with_schema(namespace.database_id, |schema| {
+        schema.get_btree_table(namespace.id, table_name_norm)
+    })
+}
+
+/// The namespace where a trigger of the database `trigger_database_id` finds
+/// the table or view `table_name`, which the trigger names with the database
+/// name `explicit_db_name`. As in SQLite, a TEMP trigger finds a name without
+/// a database name in temp, then in main, then in the attached databases.
+fn trigger_table_namespace(
+    resolver: &Resolver,
+    trigger_database_id: usize,
+    table_name: &str,
+    explicit_db_name: Option<&str>,
+) -> Option<NamespaceRef> {
+    if let Some(db_name) = explicit_db_name {
         resolver
-            .with_schema(crate::TEMP_DB_ID, |schema| {
-                schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
+            .resolve_namespace(&ast::QualifiedName::fullname(
+                ast::Name::exact(db_name.to_string()),
+                ast::Name::exact(table_name.to_string()),
+            ))
+            .ok()
+    } else if trigger_database_id == crate::TEMP_DB_ID {
+        resolver
+            .resolve_unqualified_existing(table_name, |schema, namespace, name| {
+                schema.get_table(namespace, name).is_some()
+                    || schema.get_view(namespace, name).is_some()
+                    || schema.get_materialized_view(namespace, name).is_some()
             })
-            .or_else(|| {
-                resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-                    schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
-                })
-            })
+            .ok()
     } else {
-        resolver.with_schema(trigger_database_id, |schema| {
-            schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
-        })
+        Some(NamespaceRef::root_of(trigger_database_id))
     }
 }
 
