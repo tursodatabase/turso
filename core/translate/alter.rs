@@ -4661,7 +4661,8 @@ impl TriggerColumnRename<'_> {
 
 /// Calls `f` with the schemas where a SELECT of a view or trigger of the
 /// database `database_id` finds the tables and views that it reads. As in
-/// SQLite, a TEMP view or trigger finds them in temp, then in main.
+/// SQLite, a TEMP view or trigger finds them in temp, then in main, then in
+/// the attached databases.
 fn with_source_schemas<T>(
     resolver: &Resolver,
     database_id: usize,
@@ -4669,11 +4670,13 @@ fn with_source_schemas<T>(
 ) -> T {
     resolver.with_schema(database_id, |schema| {
         if database_id == crate::TEMP_DB_ID {
+            let attached = resolver.catalog.attached_schemas();
             resolver.with_schema(crate::MAIN_DB_ID, |main| {
                 let temp_views = crate::schema::view::ViewBodyColumns::default();
-                f(crate::schema::view::SourceSchemas::temp_then_main(
+                f(crate::schema::view::SourceSchemas::of_temp(
                     schema,
                     main,
+                    &attached,
                     &temp_views,
                 ))
             })

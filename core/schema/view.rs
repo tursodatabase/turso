@@ -154,10 +154,11 @@ struct ViewSource {
 pub(crate) struct SourceSchemas<'a> {
     /// The schema of the database of the SELECT.
     schema: &'a Schema,
-    /// Main, for a SELECT of a TEMP view or trigger. As in SQLite, such a
-    /// SELECT finds a table or view without a database name in temp, else
-    /// in main, and one named `main.t` in main.
-    main: Option<MainOfTemp<'a>>,
+    /// The other databases, for a SELECT of a TEMP view or trigger. As in
+    /// SQLite, such a SELECT finds a table or view without a database name
+    /// in temp, else in main, else in the first attached database that has
+    /// it, and one named `main.t` or `aux.t` in that database.
+    others: Option<OtherDatabases<'a>>,
     /// The table of an ALTER TABLE, with its columns after the change, see
     /// [SourceSchemas::with_altered_table].
     altered: Option<AlteredTable<'a>>,
@@ -175,17 +176,32 @@ struct AlteredTable<'a> {
     views: &'a ViewBodyColumns,
 }
 
-/// Main for a SELECT of a TEMP view or trigger, see [SourceSchemas::main].
+/// The databases other than temp that a SELECT of a TEMP view or trigger
+/// reads, see [SourceSchemas::others].
 #[derive(Clone, Copy)]
-struct MainOfTemp<'a> {
-    schema: &'a Schema,
+struct OtherDatabases<'a> {
+    main: &'a Schema,
+    /// The attached databases, each with its normalized name, in the order
+    /// in which a name without a database name is searched.
+    attached: &'a [(String, Arc<Schema>)],
     /// The columns of the views of temp that the view column code read from
     /// their bodies, see [SourceSchemas::view_body_columns].
     temp_views: &'a ViewBodyColumns,
 }
 
+impl<'a> OtherDatabases<'a> {
+    /// Main, then the attached databases, each with its normalized name.
+    fn in_search_order(self) -> impl Iterator<Item = (&'a str, &'a Schema)> {
+        std::iter::once(("main", self.main)).chain(
+            self.attached
+                .iter()
+                .map(|(name, schema)| (name.as_str(), schema.as_ref())),
+        )
+    }
+}
+
 /// The columns of the views that the view column code reads from their
-/// bodies: the views of temp for the SELECTs that read temp, then main, and
+/// bodies: the views of temp for the SELECTs of TEMP views and triggers, and
 /// all views for the columns after an ALTER TABLE. The code reads each view
 /// one time, also when a view reads another view many times.
 #[derive(Default)]
@@ -203,22 +219,26 @@ impl<'a> SourceSchemas<'a> {
     pub(crate) fn of(schema: &'a Schema) -> Self {
         Self {
             schema,
-            main: None,
+            others: None,
             altered: None,
         }
     }
 
-    /// The schemas of a SELECT of a TEMP view or trigger. `temp_views` keeps
+    /// The schemas of a SELECT of a TEMP view or trigger. `attached` has the
+    /// attached databases, each with its normalized name, in the order in
+    /// which a name without a database name is searched. `temp_views` keeps
     /// the columns of the views of temp that such a SELECT reads.
-    pub(crate) fn temp_then_main(
+    pub(crate) fn of_temp(
         temp: &'a Schema,
         main: &'a Schema,
+        attached: &'a [(String, Arc<Schema>)],
         temp_views: &'a ViewBodyColumns,
     ) -> Self {
         Self {
             schema: temp,
-            main: Some(MainOfTemp {
-                schema: main,
+            others: Some(OtherDatabases {
+                main,
+                attached,
                 temp_views,
             }),
             altered: None,
@@ -260,19 +280,20 @@ impl<'a> SourceSchemas<'a> {
     /// schemas reads, from the body of the view: the body finds its tables
     /// and views in these schemas. [View::columns] of a view of temp has
     /// only the columns that temp gave when the view was built, so a TEMP
-    /// view that reads a table of main has none of them there, and no view
-    /// has there the columns after an ALTER TABLE. None for schemas that
-    /// read neither main from temp nor a table of an ALTER TABLE, for a view
-    /// whose body is being read, as in a view that is defined through
-    /// itself, and for a view whose columns cannot be found.
+    /// view that reads a table of another database has none of them there,
+    /// and no view has there the columns after an ALTER TABLE. None for
+    /// schemas that read neither the other databases of temp nor a table of
+    /// an ALTER TABLE, for a view whose body is being read, as in a view that
+    /// is defined through itself, and for a view whose columns cannot be
+    /// found.
     fn view_body_columns(
         &self,
         namespace: NamespaceId,
         view: &View,
     ) -> Option<crate::alloc::Vec<Column>> {
-        let body_columns = match (self.altered, self.main) {
+        let body_columns = match (self.altered, self.others) {
             (Some(altered), _) => altered.views,
-            (None, Some(main)) => main.temp_views,
+            (None, Some(others)) => others.temp_views,
             (None, None) => return None,
         };
         let key = std::ptr::from_ref(view);
@@ -295,46 +316,65 @@ impl<'a> SourceSchemas<'a> {
         self.schema
     }
 
-    /// Whether a name without a database qualifier is found in temp, else in
-    /// main.
-    pub(super) fn is_temp_then_main(&self) -> bool {
-        self.main.is_some()
+    /// Whether these are the schemas of a SELECT of a TEMP view or trigger,
+    /// which reads the other databases too.
+    pub(super) fn is_of_temp(&self) -> bool {
+        self.others.is_some()
     }
 
     /// Where the table or view `qualifier.name` of a SELECT in `namespace`
-    /// is, with `qualifier` None when no database name is written: the
-    /// schemas that the body of such a view reads, and the namespace of the
-    /// table or view. A table or view of main reads only main.
+    /// is, with `qualifier` None when no database name is written. A table
+    /// or view of another database reads only that database.
     pub(super) fn locate(
         &self,
         namespace: NamespaceId,
         qualifier: Option<&str>,
         name: &str,
-    ) -> (Self, NamespaceId) {
-        if let Some(main) = self.main {
-            let in_main = match qualifier {
-                Some(qualifier) => same(self.ident_rules(), qualifier, "main"),
-                None => {
-                    let has = |schema: &Schema, namespace| {
-                        schema.get_table(namespace, name).is_some()
-                            || schema.get_view(namespace, name).is_some()
-                    };
-                    !has(self.schema, namespace) && has(main.schema, NamespaceId::ROOT)
-                }
+    ) -> Location<'a> {
+        if let Some(others) = self.others {
+            let rules = self.ident_rules();
+            let has = |schema: &Schema, namespace| {
+                schema.get_table(namespace, name).is_some()
+                    || schema.get_view(namespace, name).is_some()
             };
-            if in_main {
-                let schemas = Self {
-                    altered: self.altered,
-                    ..Self::of(main.schema)
+            let other = match qualifier {
+                Some(qualifier) => others
+                    .in_search_order()
+                    .find(|(database, _)| same(rules, qualifier, database)),
+                None if has(self.schema, namespace) => None,
+                None => others
+                    .in_search_order()
+                    .find(|(_, schema)| has(schema, NamespaceId::ROOT)),
+            };
+            if let Some((database, schema)) = other {
+                return Location {
+                    schemas: Self {
+                        altered: self.altered,
+                        ..Self::of(schema)
+                    },
+                    namespace: NamespaceId::ROOT,
+                    other_database: Some(database),
                 };
-                return (schemas, NamespaceId::ROOT);
             }
         }
-        (
-            *self,
-            view_source_namespace(self.schema, namespace, qualifier),
-        )
+        Location {
+            schemas: *self,
+            namespace: view_source_namespace(self.schema, namespace, qualifier),
+            other_database: None,
+        }
     }
+}
+
+/// Where a SELECT finds a table or view, see [SourceSchemas::locate].
+pub(super) struct Location<'a> {
+    /// The schemas where the body of a view there finds its tables and views.
+    pub(super) schemas: SourceSchemas<'a>,
+    /// The namespace of the table or view.
+    pub(super) namespace: NamespaceId,
+    /// The normalized name of the database of the table or view, when it is
+    /// not the database of the SELECT: main or an attached database, for a
+    /// SELECT of a TEMP view or trigger.
+    pub(super) other_database: Option<&'a str>,
 }
 
 fn append_view_column_schema(
@@ -394,7 +434,11 @@ fn view_source_from_select_table(
                     .map(|db| normalize_ident(rules, db.as_str())),
                 alias: table_alias,
             });
-            let (table_schemas, table_namespace) = schemas.locate(
+            let Location {
+                schemas: table_schemas,
+                namespace: table_namespace,
+                ..
+            } = schemas.locate(
                 namespace,
                 name.namespace.as_ref().map(|q| q.as_str()),
                 &table_name,
@@ -1053,18 +1097,21 @@ pub(super) fn takes_renamed_column_name(
         if is_target(&table) {
             return true;
         }
-        let (view_schemas, view_namespace) =
-            schemas.locate(namespace, table.db_name.as_deref(), &table.name);
+        let Location {
+            schemas: view_schemas,
+            namespace: view_namespace,
+            other_database,
+        } = schemas.locate(namespace, table.db_name.as_deref(), &table.name);
         let Some(view) = view_schemas.schema.get_view(view_namespace, &table.name) else {
             return false;
         };
         // A column list names each column of the view. A view that is
-        // defined through itself has no column to follow. Only a view of
-        // temp has the schema of main in `main`, so the key tells a view of
-        // temp from a view of main with the same name.
+        // defined through itself has no column to follow. Only the schemas
+        // of a view of temp read the other databases, so the key tells a
+        // view of temp from a view of another database with the same name.
         if !view.explicit_columns.is_empty()
             || !views_seen.insert((
-                view_schemas.main.is_some(),
+                view_schemas.is_of_temp(),
                 view_namespace,
                 table.name.clone(),
             ))
@@ -1088,11 +1135,11 @@ pub(super) fn takes_renamed_column_name(
         let Some(mut next) = next else {
             return false;
         };
-        // A table that a view of main reads is in main, also for a TEMP
-        // trigger that has a table with the same name, so `is_target` gets
-        // the name of main.
-        if schemas.main.is_some() && view_schemas.main.is_none() {
-            next.db_name.get_or_insert_with(|| "main".to_string());
+        // A table that a view of another database reads is in that
+        // database, also for a TEMP trigger that has a table with the same
+        // name, so `is_target` gets the name of that database.
+        if let Some(database) = other_database {
+            next.db_name.get_or_insert_with(|| database.to_string());
         }
         table = next;
         schemas = view_schemas;
