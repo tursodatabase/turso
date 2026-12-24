@@ -49,6 +49,11 @@ pub trait Property: Send + Sync {
         Ok(())
     }
 
+    /// Called at a power loss, before `abort_fiber`, for a fiber whose `op`
+    /// has started and has not finished. The writes of `op` can be durable
+    /// or lost. Default implementation does nothing.
+    fn stop_op(&mut self, _txn_id: Option<u64>, _op: &Operation) {}
+
     /// Called when the database is restarted (all connections closed and reopened).
     /// `persisted_sequences` contains user sequence state read from backing tables
     /// after the restart, representing what the engine should use as starting points.
@@ -57,6 +62,17 @@ pub trait Property: Send + Sync {
     fn on_restart(
         &mut self,
         _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Called after a power loss and the reopen, before `on_restart`.
+    /// `query` runs SQL on a new connection and returns the rows.
+    /// Properties check here that the data of each transaction whose COMMIT
+    /// returned Ok survived. Default implementation does nothing.
+    fn check_after_power_loss(
+        &mut self,
+        _query: &mut dyn FnMut(&str) -> anyhow::Result<Vec<Vec<Value>>>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -107,6 +123,25 @@ impl Property for SimpleKeysDoNotDisappear {
         op: &Operation,
         result: &OpResult,
     ) -> anyhow::Result<()> {
+        // Arbitrary-SQL operations (Delete/Update/Insert from sql_generation)
+        // can target *any* committed table, including the simple_kv_* ones
+        // this property tracks. They may mutate or remove rows the
+        // tracker has marked as inserted-and-not-yet-deleted. Without
+        // parsing the generated SQL we don't know which keys survive, so
+        // conservatively forget the committed keys of each table that the
+        // SQL names. A failed statement counts too: with fsync faults, a
+        // COMMIT that fails can still be durable.
+        // The "tx" buckets (Some(txn_id)) are left alone — only
+        // committed keys are forgotten — because in-tx statements only
+        // affect the issuing tx's own view.
+        if let Operation::Delete { sql } | Operation::Update { sql } | Operation::Insert { sql } =
+            &op
+        {
+            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
+                global.retain(|(table_name, _), _| !sql.contains(table_name.as_str()));
+            }
+        }
+
         let Ok(rows) = result else {
             // ignore failed operations
             return Ok(());
@@ -154,34 +189,6 @@ impl Property for SimpleKeysDoNotDisappear {
                 });
         }
 
-        // `DeleteWorkload` generates arbitrary `DELETE FROM <tbl> WHERE ...`
-        // SQL via sql_generation, and its target table can be any
-        // committed table — including the `simple_kv_*` ones tracked by
-        // this property. We don't know which keys the DELETE removed, so
-        // a subsequent SELECT that misses a previously-inserted key
-        // would falsely trip "row disappeared". Conservatively forget
-        // every committed key on any successful Delete; we lose the
-        // ability to catch real disappearances on seeds with intervening
-        // DELETEs, but the property still flags the simpler
-        // INSERT-then-SELECT pattern which is its primary value.
-        // The "tx" buckets (Some(txn_id)) are left alone — only
-        // committed keys are forgotten — because in-tx DELETEs only
-        // affect the issuing tx's own view.
-        // Arbitrary-SQL operations (Delete/Update/Insert from sql_generation)
-        // can target *any* committed table, including the simple_kv_* ones
-        // this property tracks. They may mutate or remove rows the
-        // tracker has marked as inserted-and-not-yet-deleted. Without
-        // parsing the generated SQL we don't know which keys survive, so
-        // conservatively forget every committed key after any of them.
-        // We still catch the canonical INSERT-then-SELECT pattern on
-        // seeds without intervening arbitrary mutators.
-        if let Operation::Delete { .. } | Operation::Update { .. } | Operation::Insert { .. } = &op
-        {
-            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
-                global.clear();
-            }
-        }
-
         // on successful SELECT get information about the key AdditionMoment from the "commited" state: key_exec_id
         // calculate our current ViewMoment as start_exec_id (in auto-commit mode) or start moment of the current transaction: view_exec_id
         // if we have information about key in the "commited" state and key_exec_id < view_exec_id -> then key MUST be visible
@@ -212,6 +219,18 @@ impl Property for SimpleKeysDoNotDisappear {
         Ok(())
     }
 
+    fn stop_op(&mut self, _txn_id: Option<u64>, op: &Operation) {
+        // The op can be durable, so forget the committed keys that it can
+        // remove, as `finish_op` does.
+        if let Operation::Delete { sql } | Operation::Update { sql } | Operation::Insert { sql } =
+            op
+        {
+            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
+                global.retain(|(table_name, _), _| !sql.contains(table_name.as_str()));
+            }
+        }
+    }
+
     fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {
         if let Some(txn_id) = txn_id {
             self.txn_started_at.remove(&txn_id);
@@ -219,11 +238,30 @@ impl Property for SimpleKeysDoNotDisappear {
         }
         Ok(())
     }
+
+    fn check_after_power_loss(
+        &mut self,
+        query: &mut dyn FnMut(&str) -> anyhow::Result<Vec<Vec<Value>>>,
+    ) -> anyhow::Result<()> {
+        let mut keys: Vec<_> = self.simple_keys_added_at[&None].keys().cloned().collect();
+        keys.sort();
+        for (table_name, key) in keys {
+            let rows = query(&format!("SELECT key FROM {table_name} WHERE key = '{key}'"))
+                .map_err(|e| anyhow!("after power loss: table={table_name}, key={key}: {e}"))?;
+            if rows.is_empty() {
+                bail!(
+                    "row disappeared after power loss: table={table_name}, key={key}, \
+                     its COMMIT returned Ok"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validate a `PRAGMA integrity_check` result. Shared by the inline property and
 /// the post-run final-only check.
-fn validate_integrity_check_result(
+pub(crate) fn validate_integrity_check_result(
     step: usize,
     fiber_id: usize,
     result: &OpResult,
@@ -1312,6 +1350,8 @@ impl Property for SequenceCorrectnessProperty {
                     || err_msg.contains("Commit dependency aborted")
                     || err_msg.contains("Database schema conflict")
                     || err_msg.contains("setval requires an exclusive transaction")
+                    // The write may or may not be durable.
+                    || err_msg.contains(crate::INJECTED_FSYNC_FAILURE)
                 {
                     self.fiber_last_nextval
                         .remove(&(fiber_id, seq_name.clone()));
@@ -2506,6 +2546,57 @@ mod tests {
     }
 
     #[test]
+    fn delete_in_flight_at_power_loss_can_remove_committed_keys() {
+        let mut property = SimpleKeysDoNotDisappear::new();
+        let insert = Operation::SimpleInsert {
+            table_name: "simple_kv_0".to_string(),
+            key: "k".to_string(),
+            value_length: 1,
+        };
+        property
+            .finish_op(1, 0, None, 1, 1, &insert, &Ok(vec![]))
+            .unwrap();
+        // An autocommit DELETE is in flight at the power loss, and it is
+        // durable, so k is gone after the reopen.
+        let delete = Operation::Delete {
+            sql: "DELETE FROM simple_kv_0".to_string(),
+        };
+        property.stop_op(None, &delete);
+        property.abort_fiber(0, None).unwrap();
+        property
+            .check_after_power_loss(&mut |_| Ok(vec![]))
+            .unwrap();
+    }
+
+    #[test]
+    fn insert_in_flight_at_power_loss_can_commit_a_rolled_back_key() {
+        let mut property = RolledBackInsertsNotVisible::new();
+        let insert = Operation::SimpleInsert {
+            table_name: "t".to_string(),
+            key: "k".to_string(),
+            value_length: 1,
+        };
+        let select = Operation::SimpleSelect {
+            table_name: "t".to_string(),
+            key: "k".to_string(),
+        };
+        let done = Ok(vec![]);
+        property
+            .finish_op(1, 0, Some(1), 1, 1, &insert, &done)
+            .unwrap();
+        property
+            .finish_op(2, 0, Some(1), 2, 2, &Operation::Rollback, &done)
+            .unwrap();
+        // An autocommit insert of k is in flight at the power loss, and it
+        // is durable, so k is visible after the reopen.
+        property.stop_op(None, &insert);
+        property.abort_fiber(1, None).unwrap();
+        property.on_restart(&HashMap::new()).unwrap();
+        let row = Ok(vec![vec![Value::build_text("k"), Value::from_i64(1)]]);
+        property.finish_op(3, 0, None, 3, 3, &select, &row).unwrap();
+    }
+
+    #[test]
     fn rolled_back_key_is_visible_only_to_the_transaction_that_inserts_it_again() {
         let mut property = RolledBackInsertsNotVisible::new();
         let insert = Operation::SimpleInsert {
@@ -3283,6 +3374,24 @@ impl Property for RolledBackInsertsNotVisible {
         }
 
         Ok(())
+    }
+
+    fn stop_op(&mut self, txn_id: Option<u64>, op: &Operation) {
+        // The op can be durable. An autocommit insert can commit its key, and
+        // unstructured SQL can remove any key, as in `finish_op`.
+        match op {
+            Operation::SimpleInsert {
+                table_name, key, ..
+            } if txn_id.is_none() => {
+                let pair = (table_name.clone(), key.clone());
+                self.rolled_back.remove(&pair);
+                self.committed.insert(pair);
+            }
+            Operation::Delete { .. } | Operation::Update { .. } | Operation::Insert { .. } => {
+                self.rolled_back.clear();
+            }
+            _ => {}
+        }
     }
 
     fn abort_fiber(&mut self, _fiber_id: usize, txn_id: Option<u64>) -> anyhow::Result<()> {

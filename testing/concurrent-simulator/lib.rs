@@ -68,7 +68,7 @@ pub fn multiprocess_platform_io() -> anyhow::Result<Arc<dyn IO>> {
         Ok(Arc::new(turso_core::PlatformIO::new()?))
     }
 }
-pub use io::{IOFaultConfig, SimulatorIO};
+pub use io::{INJECTED_FSYNC_FAILURE, IOFaultConfig, SimulatorIO};
 pub use operations::{FiberState, OpContext, OpResult, Operation, TxMode};
 use turso_core::SessionRole;
 use yield_injection::{SimulatorYieldInjector, fiber_yield_seed};
@@ -319,6 +319,31 @@ pub struct WhopperOpts {
     /// would break the suspended statement.
     pub checkpoint_probe_probability: f64,
     pub fts_profile: Option<fts::FtsProfile>,
+    /// Fsync failures and power losses. All zero by default.
+    pub durability: DurabilityFaults,
+}
+
+/// Faults that test durability. When one of them is on, the simulator keeps a
+/// durable image of each file, runs every connection with `synchronous=FULL`,
+/// and continues after an injected fsync failure.
+#[derive(Debug, Clone, Default)]
+pub struct DurabilityFaults {
+    /// Probability that a `sync` fails.
+    pub fsync_failure_probability: f64,
+    /// Probability that a failed `sync` also drops the unsynced writes of the
+    /// file (Linux "fsyncgate").
+    pub fsyncgate_probability: f64,
+    /// Probability of a power loss on each step. A power loss drops all
+    /// connections without a close and reverts each file to its durable image.
+    pub power_loss_probability: f64,
+    /// Probability that an unsynced 512-byte sector survives a power loss.
+    pub torn_write_probability: f64,
+}
+
+impl DurabilityFaults {
+    pub fn enabled(&self) -> bool {
+        self.fsync_failure_probability > 0.0 || self.power_loss_probability > 0.0
+    }
 }
 
 /// Schema-generation bias
@@ -370,6 +395,7 @@ impl Default for WhopperOpts {
             allocation_fault_probability: 0.0,
             checkpoint_probe_probability: 0.01,
             fts_profile: None,
+            durability: DurabilityFaults::default(),
         }
     }
 }
@@ -397,6 +423,20 @@ impl WhopperOpts {
             max_steps: 1_000_000,
             cosmic_ray_probability: 0.0001,
             ..Default::default()
+        }
+    }
+
+    /// Create options for "durability" mode: fast mode plus fsync failures,
+    /// power losses and torn writes.
+    pub fn durability() -> Self {
+        Self {
+            durability: DurabilityFaults {
+                fsync_failure_probability: 0.02,
+                fsyncgate_probability: 0.5,
+                power_loss_probability: 0.0005,
+                torn_write_probability: 0.5,
+            },
+            ..Self::fast()
         }
     }
 
@@ -527,6 +567,11 @@ impl WhopperOpts {
         self.allocation_fault_probability = probability;
         self
     }
+
+    pub fn with_durability_faults(mut self, durability: DurabilityFaults) -> Self {
+        self.durability = durability;
+        self
+    }
 }
 
 /// Parameters for a created sequence.
@@ -574,6 +619,10 @@ pub struct Stats {
     pub checkpoint_probes: usize,
     /// Completed comparisons between the access paths of `scan_sim`
     pub scan_checks: usize,
+    /// Simulated power losses
+    pub power_losses: usize,
+    /// Operations that failed with an injected fsync failure
+    pub fsync_failures: usize,
 }
 
 /// Result of a single simulation step.
@@ -701,6 +750,7 @@ pub struct Whopper {
     /// See [`WhopperOpts::checkpoint_probe_probability`].
     checkpoint_probe_probability: f64,
     fts_profile: Option<fts::FtsProfile>,
+    durability: DurabilityFaults,
 }
 
 impl Whopper {
@@ -734,9 +784,14 @@ impl Whopper {
 
         let fault_config = IOFaultConfig {
             cosmic_ray_probability: opts.cosmic_ray_probability,
+            track_durability: opts.durability.enabled(),
+            fsync_failure_probability: opts.durability.fsync_failure_probability,
+            fsyncgate_probability: opts.durability.fsyncgate_probability,
         };
 
         let io = Arc::new(SimulatorIO::new(opts.keep_files, io_rng, fault_config));
+        // The schema setup below must not fail.
+        io.set_fsync_faults_armed(false);
         let file_sizes = io.file_sizes();
 
         // Use an absolute path to match `PRAGMA journal_mode = 'mvcc'` (which canonicalizes the
@@ -883,9 +938,11 @@ impl Whopper {
             allocation_fault_injector,
             checkpoint_probe_probability: opts.checkpoint_probe_probability,
             fts_profile: opts.fts_profile,
+            durability: opts.durability,
         };
 
         whopper.open_connections()?;
+        whopper.io.set_fsync_faults_armed(true);
 
         Ok(whopper)
     }
@@ -913,10 +970,40 @@ impl Whopper {
         let _cache_override =
             fts::FtsCacheOverride::new(self.fts_profile == Some(fts::FtsProfile::Snapshots));
         let fiber_idx = self.current_step % self.context.fibers.len();
-        self.perform_work(fiber_idx)?;
-        self.io.step()?;
-        self.step_fts_faults(fiber_idx)?;
+        let catch_fsync_stop = self.durability.fsync_failure_probability > 0.0;
+        let mut work = || -> anyhow::Result<()> {
+            self.perform_work(fiber_idx)?;
+            self.io.step()?;
+            self.step_fts_faults(fiber_idx)
+        };
+        let process_stopped = if catch_fsync_stop {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                Ok(result) => {
+                    result?;
+                    false
+                }
+                Err(payload) if is_failed_fsync_stop(payload.as_ref()) => true,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else {
+            work()?;
+            false
+        };
         self.current_step += 1;
+        let power_loss_probability = self.durability.power_loss_probability;
+        // With `data_sync_retry` off, the engine stops the process when an
+        // fsync fails. A process stop can be followed by a power loss before
+        // the OS writes the dirty pages, so the check after a power loss
+        // covers it.
+        if process_stopped {
+            println!(
+                "Process stopped on a failed fsync at step {}",
+                self.current_step
+            );
+            self.power_loss()?;
+        } else if power_loss_probability > 0.0 && self.rng.random_bool(power_loss_probability) {
+            self.power_loss()?;
+        }
 
         if file_size_soft_limit_exceeded(&self.wal_path, self.file_sizes.clone()) {
             return Ok(StepResult::WalSizeLimitExceeded);
@@ -1175,7 +1262,15 @@ impl Whopper {
 
             if let Err(error) = op_result {
                 let in_tx = ctx.fiber.state.is_in_tx() && !ctx.fiber.connection.get_auto_commit();
-                match crate::error_handling::classify_op_error(&error, in_tx) {
+                let action = if error.to_string().contains(INJECTED_FSYNC_FAILURE) {
+                    // The engine must survive a failed fsync and keep the
+                    // committed data durable. Continue the run to check it.
+                    ctx.stats.fsync_failures += 1;
+                    crate::error_handling::recoverable_error_action(in_tx)
+                } else {
+                    crate::error_handling::classify_op_error(&error, in_tx)
+                };
+                match action {
                     crate::error_handling::ErrorAction::Rollback => {
                         ctx.fiber.current_op = Some(Operation::Rollback);
                     }
@@ -1595,6 +1690,71 @@ impl Whopper {
         Ok(())
     }
 
+    /// Simulate a power loss. Drop all statements, connections and the
+    /// database without a close, revert each file to its durable image (with
+    /// torn writes), then reopen. Check that the database is not corrupt and
+    /// that each property accepts the data that survived.
+    pub fn power_loss(&mut self) -> anyhow::Result<()> {
+        self.stats.power_losses += 1;
+        println!("Power loss at step {}", self.current_step);
+        let fibers = self.context.fibers.drain(..).collect::<Vec<_>>();
+        for (fiber_id, fiber) in fibers.iter().enumerate() {
+            for prop in &self.properties {
+                let mut prop = prop.lock().unwrap();
+                if let Some(op) = &fiber.current_op {
+                    prop.stop_op(fiber.txn_id, op);
+                }
+                prop.abort_fiber(fiber_id, fiber.txn_id)?;
+            }
+        }
+        for fiber in fibers {
+            drop(fiber.statement.into_inner());
+            drop(fiber.connection);
+        }
+        turso_core::clear_database_registry();
+        self.io.power_loss(self.durability.torn_write_probability);
+
+        // Recovery and the checks below must not fail.
+        self.io.set_fsync_faults_armed(false);
+        self.open_connections()?;
+        let integrity = {
+            let conn = &self.context.fibers[0].connection;
+            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+            let mut rows = Vec::new();
+            stmt.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                Ok(())
+            })?;
+            rows
+        };
+        properties::validate_integrity_check_result(self.current_step, 0, &Ok(integrity))
+            .map_err(|e| anyhow::anyhow!("after power loss: {e}"))?;
+        self.stats.integrity_checks += 1;
+
+        let conn = self.context.fibers[0].connection.clone();
+        let mut query = |sql: &str| -> anyhow::Result<Vec<Vec<Value>>> {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = Vec::new();
+            stmt.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                Ok(())
+            })?;
+            Ok(rows)
+        };
+        for prop in &self.properties {
+            prop.lock().unwrap().check_after_power_loss(&mut query)?;
+        }
+
+        let persisted_sequences = self.query_persisted_sequence_states()?;
+        for prop in &self.properties {
+            prop.lock().unwrap().on_restart(&persisted_sequences)?;
+        }
+        self.rebuild_sequences_after_restart(&persisted_sequences);
+        self.check_fts_after_reopen()?;
+        self.io.set_fsync_faults_armed(true);
+        Ok(())
+    }
+
     /// Query backing tables to get persisted state for each sequence
     /// (user-created AND AUTOINCREMENT-implicit). Direction-aware:
     /// ascending sequences keep the max value, descending keep the
@@ -1747,6 +1907,10 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            if self.durability.enabled() {
+                // A COMMIT that returns Ok must survive a power loss.
+                conn.set_sync_mode(turso_core::SyncMode::Full);
+            }
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(
@@ -1970,4 +2134,14 @@ fn file_size_soft_limit_exceeded(
         sizes.get(wal_path).cloned().unwrap_or(0)
     };
     wal_size > FILE_SIZE_SOFT_LIMIT
+}
+
+/// Returns true when a panic is the stop of the engine on a failed fsync with
+/// `data_sync_retry` off (`assert_sync_error_may_retry` in core).
+fn is_failed_fsync_stop(payload: &(dyn std::any::Any + Send)) -> bool {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    message.is_some_and(|m| m.starts_with("fsync error (data_sync_retry=off)"))
 }

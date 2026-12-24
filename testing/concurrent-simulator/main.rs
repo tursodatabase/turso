@@ -35,7 +35,7 @@ struct Args {
     #[command(subcommand)]
     subcommand: Option<SubCmd>,
 
-    /// Simulation mode (fast, chaos, schema-clone-faults, btree-rebalance/btree-rekey, recovery-heavy, fts-merge, fts-snapshots, fts-recovery, ragnarök/ragnarok)
+    /// Simulation mode (fast, chaos, schema-clone-faults, btree-rebalance/btree-rekey, recovery-heavy, durability, fts-merge, fts-snapshots, fts-recovery, ragnarök/ragnarok)
     #[arg(long, default_value = "fast")]
     mode: String,
     /// Pick the workloads, the connection count and the fault probabilities from the seed
@@ -436,6 +436,12 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
             whopper.stats.fts_checkpoints
         );
     }
+    if whopper.stats.power_losses > 0 || whopper.stats.fsync_failures > 0 {
+        println!(
+            "durability: {} power losses, {} operations failed with an injected fsync failure",
+            whopper.stats.power_losses, whopper.stats.fsync_failures
+        );
+    }
     let prop_result = if loop_err.is_none() {
         whopper.finalize_properties()
     } else {
@@ -567,7 +573,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
     } else {
         let allow_passive_checkpoint =
             !args.enable_mvcc || args.enable_experimental_mvcc_passive_checkpoint;
-        let w: Vec<(u32, Box<dyn Workload>)> = vec![
+        let mut w: Vec<(u32, Box<dyn Workload>)> = vec![
             (
                 5,
                 Box::new(WalCheckpointWorkload {
@@ -605,6 +611,16 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
         ];
+        if args.mode == "durability" && allow_passive_checkpoint {
+            // RESTART and TRUNCATE checkpoints reset the WAL. A failed fsync
+            // of the database file during them can lose committed data.
+            w.push((
+                5,
+                Box::new(WalCheckpointWorkload {
+                    allow_passive: false,
+                }),
+            ));
+        }
         let w = match swarm {
             Some(swarm) => {
                 let w = swarm.pick_workloads(w);
@@ -687,6 +703,7 @@ fn build_inprocess_opts(
         "btree-rebalance" | "btree-rekey" => WhopperOpts::btree_rebalance(),
         "ragnarök" | "ragnarok" => WhopperOpts::ragnarok(),
         "recovery-heavy" => WhopperOpts::recovery_heavy(),
+        "durability" => WhopperOpts::durability(),
         mode => return Err(anyhow::anyhow!("Unknown mode: {}", mode)),
     };
 

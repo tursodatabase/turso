@@ -27,9 +27,7 @@ fn run_to_done(stmt: &mut Statement, io: &SimulatorIO) {
 #[test]
 fn test_concurrent_commit_no_yield_spin() {
     let io_rng = ChaCha8Rng::seed_from_u64(42);
-    let fault_config = IOFaultConfig {
-        cosmic_ray_probability: 0.0,
-    };
+    let fault_config = IOFaultConfig::default();
     let io = Arc::new(SimulatorIO::new(false, io_rng, fault_config));
 
     let db_path = format!("test-yield-spin-{}.db", std::process::id());
@@ -321,9 +319,7 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
     let io = Arc::new(SimulatorIO::new(
         false,
         ChaCha8Rng::seed_from_u64(7),
-        IOFaultConfig {
-            cosmic_ray_probability: 0.0,
-        },
+        IOFaultConfig::default(),
     ));
     let db_path = format!("test-fts-plan-{}.db", std::process::id());
     let db = Database::open_file_with_flags(
@@ -583,4 +579,28 @@ fn test_mvcc_checkpointed_upsert_changing_ipk() {
         }
     }
     whopper.finalize_properties().expect("finalize properties");
+}
+
+/// Seed 192 in durability mode: a checkpoint restarted the WAL before the DB
+/// fsync. The DB fsync failed and the OS dropped the dirty DB pages, so the
+/// restart was not undone. A power loss then lost the WAL frames that were not
+/// yet durable in the DB file, and the reopened database was corrupt
+/// ("Invalid varint").
+#[test]
+fn test_durability_seed_survives_failed_checkpoint_fsync_and_power_loss() {
+    let directory = tempfile::tempdir().expect("create a directory for the run");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+        .args(["--mode", "durability", "--max-steps", "20000"])
+        .env("SEED", "192")
+        .env_remove("RUST_LOG")
+        .current_dir(directory.path())
+        .output()
+        .expect("start turso_whopper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "seed 192 failed:\n{stdout}{stderr}"
+    );
+    assert!(stdout.contains("power losses"), "{stdout}");
 }
