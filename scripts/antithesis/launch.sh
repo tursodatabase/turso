@@ -32,5 +32,5 @@ curl --fail -u "$ANTITHESIS_USER:$ANTITHESIS_PASSWD" \
       \"custom.disk_fault_fsyncgate\":\"true\",
       \"custom.include_for_node_termination\":\"\",
       \"antithesis.config_image\":\"$ANTITHESIS_DOCKER_REPO/limbo-config:antithesis-latest\",
-      \"antithesis.images\":\"$ANTITHESIS_DOCKER_REPO/limbo-workload:antithesis-latest\"$REPORT_RECIPIENTS
+      \"antithesis.images\":\"$ANTITHESIS_DOCKER_REPO/limbo-workload:antithesis-latest;$ANTITHESIS_DOCKER_REPO/limbo-stress-server:antithesis-latest\"$REPORT_RECIPIENTS
       } }"

@@ -53,11 +53,25 @@ RUN if [ "$antithesis" = "true" ]; then \
 WORKDIR /app/bindings/python
 RUN maturin build
 
-WORKDIR /app/testing/unreliable-libc
-RUN make
+#
+# The image of the stress server. It has no test template: Antithesis runs a
+# test command in each container that has the command, and the commands must
+# run only in the workload container.
+#
+
+FROM debian:bookworm-slim AS server
+COPY --from=builder /usr/lib/libvoidstar.so* /usr/lib/
+COPY --from=builder /app/target/antithesis/turso_stress /bin/turso_stress
+COPY testing/stress/docker-server.sh /bin
+RUN chmod +x /bin/docker-server.sh
+
+ENV RUST_BACKTRACE=1
+
+ENTRYPOINT ["/bin/docker-server.sh"]
 
 #
-# The final image.
+# The image of the workload. It is the last stage, so a build without a target
+# makes this image.
 #
 
 FROM debian:bookworm-slim AS runtime
@@ -67,7 +81,6 @@ RUN pip install --break-system-packages antithesis
 WORKDIR /app
 EXPOSE 8080
 COPY --from=builder /usr/lib/libvoidstar.so* /usr/lib/
-COPY --from=builder /app/testing/unreliable-libc/unreliable-libc.so /usr/lib/
 COPY --from=builder /app/target/antithesis/turso_stress /bin/turso_stress
 COPY --from=builder /app/target/antithesis/turso_stress /symbols
 COPY testing/stress/docker-entrypoint.sh /bin
@@ -81,16 +94,8 @@ COPY ./testing/antithesis/bank-test/*.py /opt/antithesis/test/v1/bank-test/
 COPY ./testing/antithesis/stress-composer/*.py /opt/antithesis/test/v1/stress-composer/
 COPY ./testing/antithesis/multiprocess/*.py /opt/antithesis/test/v1/multiprocess/
 COPY ./testing/antithesis/stress /opt/antithesis/test/v1/stress
-COPY ./testing/antithesis/stress-fts /opt/antithesis/test/v1/stress-fts
-COPY ./testing/antithesis/stress-fts-mvcc /opt/antithesis/test/v1/stress-fts-mvcc
-COPY ./testing/antithesis/stress-memory_yield /opt/antithesis/test/v1/stress-memory_yield
-COPY ./testing/antithesis/stress-io_uring /opt/antithesis/test/v1/stress-io_uring
-COPY ./testing/antithesis/stress-mvcc /opt/antithesis/test/v1/stress-mvcc
-COPY ./testing/antithesis/stress-io_uring-mvcc /opt/antithesis/test/v1/stress-io_uring-mvcc
-COPY ./testing/antithesis/stress-unreliable /opt/antithesis/test/v1/stress-unreliable
-COPY ./testing/antithesis/stress-crash /opt/antithesis/test/v1/stress-crash
 RUN chmod 777 -R /opt/antithesis/test/v1
-RUN chmod -x /opt/antithesis/test/v1/multiprocess/helper_*.py /opt/antithesis/test/v1/stress-composer/helper_utils.py /opt/antithesis/test/v1/stress-unreliable/helper_integrity_check.py /opt/antithesis/test/v1/stress-crash/helper_recovery_check.py
+RUN chmod -x /opt/antithesis/test/v1/multiprocess/helper_*.py /opt/antithesis/test/v1/stress-composer/helper_utils.py
 
 RUN mkdir /opt/antithesis/catalog
 RUN ln -s /opt/antithesis/test/v1/bank-test/*.py /opt/antithesis/catalog

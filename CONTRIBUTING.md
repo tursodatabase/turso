@@ -497,10 +497,12 @@ export ANTITHESIS_DOCKER_REPO=
 export ANTITHESIS_EMAIL=
 ```
 
-You can then publish a new Antithesis workflow with:
+You can then publish the images of a new Antithesis workflow with:
 
 ```bash
 scripts/antithesis/publish-workload.sh
+scripts/antithesis/publish-server.sh
+scripts/antithesis/publish-config.sh
 ```
 
 And launch an Antithesis test run with:
