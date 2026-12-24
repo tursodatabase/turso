@@ -1,4 +1,4 @@
-use std::{ops::Deref, sync::atomic::Ordering};
+use std::ops::Deref;
 
 use crate::{Connection, Result, Statement};
 
@@ -40,7 +40,8 @@ pub enum DropBehavior {
     /// Roll back the changes. This is the default.
     Rollback,
 
-    /// Commit the changes.
+    /// Commit the changes. If a constraint or stale snapshot prevents the
+    /// commit, roll back and report the commit error on the next access.
     Commit,
 
     /// Do not commit or roll back changes - this will leave the transaction or
@@ -101,15 +102,17 @@ impl From<u8> for DropBehavior {
 pub struct Transaction<'conn> {
     conn: &'conn Connection,
     drop_behavior: DropBehavior,
+    id: u64,
     in_progress: bool,
 }
 
 impl Transaction<'_> {
     /// Begin a new transaction. Cannot be nested;
     ///
-    /// Even though we don't mutate the connection, we take a `&mut Connection`
-    /// to prevent nested transactions on the same connection. For cases
-    /// where this is unacceptable, [`Transaction::new_unchecked`] is available.
+    /// The mutable borrow prevents nested transactions through this handle.
+    /// A clone shares the transaction and can run SQL between calls.
+    /// Use a separate connection for an independent transaction.
+    /// See [`Transaction::new_unchecked`] for the shared-borrow variant.
     #[inline]
     pub async fn new(
         conn: &mut Connection,
@@ -122,19 +125,19 @@ impl Transaction<'_> {
     ///
     /// If a transaction is already open, this will return an error. Where
     /// possible, [`Transaction::new`] should be preferred, as it provides a
-    /// compile-time guarantee that transactions are not nested.
+    /// compile-time check against nesting through the same handle.
     #[inline]
     pub async fn new_unchecked(
         conn: &Connection,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        conn.execute(behavior.begin_sql(), ())
-            .await
-            .map(move |_| Transaction {
-                conn,
-                drop_behavior: DropBehavior::Rollback,
-                in_progress: true,
-            })
+        let id = conn.begin_transaction(behavior).await?;
+        Ok(Transaction {
+            id,
+            conn,
+            drop_behavior: DropBehavior::Rollback,
+            in_progress: true,
+        })
     }
 
     // Use the Connection to Prepare a statement.
@@ -168,7 +171,10 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _commit(&mut self) -> Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
+        // SQL on the connection can end this transaction and start another one.
+        // Commit what is open, as SQL and rusqlite do, but never a transaction
+        // that another live handle started.
+        self.conn.end_transaction(self.id, "COMMIT").await?;
         self.in_progress = false;
         Ok(())
     }
@@ -181,7 +187,7 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _rollback(&mut self) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
+        self.conn.end_transaction(self.id, "ROLLBACK").await?;
         self.in_progress = false;
         Ok(())
     }
@@ -229,13 +235,7 @@ impl Drop for Transaction<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.in_progress {
-            self.conn
-                .dangling_tx
-                .store(self.drop_behavior(), Ordering::SeqCst);
-        } else {
-            self.conn
-                .dangling_tx
-                .store(DropBehavior::Ignore, Ordering::SeqCst);
+            self.conn.defer_transaction(self.id, self.drop_behavior());
         }
     }
 }
@@ -286,7 +286,6 @@ impl Connection {
         &mut self,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        self.maybe_handle_dangling_tx().await?;
         Transaction::new(self, behavior).await
     }
 

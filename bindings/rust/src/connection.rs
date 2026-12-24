@@ -7,146 +7,267 @@ use crate::IntoParams;
 use crate::Row;
 use crate::Rows;
 use crate::Statement;
+use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::task::Waker;
+use std::task::{Context, Poll, Waker};
+use turso_sdk_kit::rsapi::{TursoConnection, TursoStatement, TursoStatusCode};
 pub type Result<T> = std::result::Result<T, Error>;
 
-const EXCLUSIVE_OPERATION: usize = usize::MAX;
-
-struct ConnectionOperationGate {
-    state: AtomicUsize,
+/// Each call that drives the engine owns the connection until it returns a
+/// row or finishes. Only a batch also needs all cursors to be closed.
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Statement,
+    Batch,
+    EndTransaction(u64),
 }
 
 pub(crate) struct ConnectionOperationGuard {
-    gate: Arc<ConnectionOperationGate>,
-    exclusive: bool,
+    session: Arc<Session>,
 }
 
-/// Atomic wrapper for [DropBehavior]
-pub(crate) struct AtomicDropBehavior {
-    inner: AtomicU8,
+struct Session {
+    inner: Arc<TursoConnection>,
+    extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
+    state: Mutex<ConnectionState>,
 }
 
-impl AtomicDropBehavior {
-    fn new(behavior: DropBehavior) -> Self {
-        Self {
-            inner: AtomicU8::new(behavior.into()),
-        }
-    }
-
-    fn load(&self, ordering: Ordering) -> DropBehavior {
-        self.inner.load(ordering).into()
-    }
-
-    pub(crate) fn store(&self, behavior: DropBehavior, ordering: Ordering) {
-        self.inner.store(behavior.into(), ordering);
-    }
+#[derive(Default)]
+struct ConnectionState {
+    running: Option<u64>,
+    cursors: usize,
+    // Both resetting a cursor and dropping the last statement can enter
+    // the SDK. Finish them before releasing the current operation.
+    deferred: VecDeque<Cleanup>,
+    /// The action to apply for a dropped `Transaction`, with the generation of
+    /// the transaction that is open when the handle drops.
+    pending: Option<(u64, DropBehavior)>,
+    next_handle: u64,
+    transaction: Option<ActiveTransaction>,
 }
 
-// A database connection.
+enum Cleanup {
+    Reset(Arc<Mutex<crate::StatementState>>, u64),
+    Drop(Box<TursoStatement>),
+}
+
+struct ActiveTransaction {
+    handle: u64,
+    // The Rust object keeps its original ID even if SQL on the same handle
+    // ends the transaction and starts another one.
+    id: u64,
+    generation: u64,
+}
+
+/// A database connection.
+///
+/// Clones share a database session. Use [`crate::Database::connect`] for each
+/// independent task. While one call waits for I/O, another call on the same
+/// connection returns [`Error::Misuse`]. A cursor between rows lets another
+/// statement run. A batch requires all cursors to finish or close.
+///
+/// Clones share transactions. A statement on a clone between calls joins
+/// the open transaction. If a clone ends it and starts another one, the
+/// original [`Transaction`](crate::transaction::Transaction) cannot finish
+/// the new transaction.
 pub struct Connection {
-    /// Inner is an Option so that when a Connection is dropped we can take the inner
-    /// (Actual connection) out of it and put it back into the ConnectionPool
-    /// the only time inner will be None is just before the Connection is freed after the
-    /// inner connection has been recyled into the connection pool
-    inner: Option<Arc<turso_sdk_kit::rsapi::TursoConnection>>,
+    handle: u64,
+    session: Arc<Session>,
     pub(crate) transaction_behavior: TransactionBehavior,
-    /// If there is a dangling transaction after it was dropped without being finished,
-    /// [Connection::dangling_tx] will be set to the [DropBehavior] of the dangling transaction,
-    /// and the corresponding action will be taken when a new transaction is requested
-    /// or the connection queries/executes.
-    /// We cannot do this eagerly on Drop because drop is not async.
-    ///
-    /// By default, the value is [DropBehavior::Ignore] which effectively does nothing.
-    pub(crate) dangling_tx: AtomicDropBehavior,
-    pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
-    operation_gate: Arc<ConnectionOperationGate>,
 }
 
 assert_send_sync!(Connection);
 
 impl Clone for Connection {
     fn clone(&self) -> Self {
+        let mut state = self.session.state.lock().unwrap();
+        state.next_handle += 1;
         Self {
-            inner: self.inner.clone(),
-            transaction_behavior: self.transaction_behavior,
-            dangling_tx: AtomicDropBehavior::new(self.dangling_tx.load(Ordering::SeqCst)),
-            extra_io: self.extra_io.clone(),
-            operation_gate: self.operation_gate.clone(),
+            handle: state.next_handle,
+            ..self.for_statement()
         }
     }
 }
 
 impl Connection {
-    pub(crate) fn create(
-        conn: Arc<turso_sdk_kit::rsapi::TursoConnection>,
-        extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
-    ) -> Self {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let connection = Connection {
-            inner: Some(conn),
-            transaction_behavior: TransactionBehavior::Deferred,
-            dangling_tx: AtomicDropBehavior::new(DropBehavior::Ignore),
-            extra_io,
-            operation_gate: Arc::new(ConnectionOperationGate::new()),
-        };
-        connection
+    // A statement acts on behalf of the handle that prepared it.
+    pub(crate) fn for_statement(&self) -> Self {
+        Self {
+            handle: self.handle,
+            transaction_behavior: self.transaction_behavior,
+            session: self.session.clone(),
+        }
     }
 
-    pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                let mut stmt = self.prepare("ROLLBACK").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Commit => {
-                let mut stmt = self.prepare("COMMIT").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => {
-                panic!("Transaction dropped unexpectedly.");
+    pub(crate) fn create(
+        conn: Arc<TursoConnection>,
+        extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
+    ) -> Self {
+        Self {
+            handle: 0,
+            transaction_behavior: TransactionBehavior::Deferred,
+            session: Arc::new(Session {
+                inner: conn,
+                state: Mutex::new(ConnectionState::default()),
+                extra_io,
+            }),
+        }
+    }
+
+    pub(crate) async fn start_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.begin_operation(Operation::Statement).await
+    }
+
+    async fn begin_operation(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
+        let guard = self.reserve(operation)?;
+        self.finish_dropped_transaction().await?;
+        Ok(guard)
+    }
+
+    pub(crate) fn reserve_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.reserve(Operation::Statement)
+    }
+
+    fn reserve(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
+        let mut state = self.session.state.lock().unwrap();
+        if let Operation::EndTransaction(id) = operation {
+            if state.transaction.as_ref().map(|tx| tx.id) != Some(id) {
+                return Err(Error::Misuse("transaction is no longer active".into()));
             }
         }
+        if state.running.is_some() || (operation == Operation::Batch && state.cursors != 0) {
+            return Err(Error::Misuse(
+                "connection is busy with another operation".to_string(),
+            ));
+        }
+        state.running = Some(self.handle);
+        Ok(ConnectionOperationGuard {
+            session: self.session.clone(),
+        })
+    }
+
+    pub(crate) fn close_cursor(&self, reset: Option<(Arc<Mutex<crate::StatementState>>, u64)>) {
+        let mut state = self.session.state.lock().unwrap();
+        state.cursors -= 1;
+        if let Some((stmt, generation)) = reset {
+            self.schedule_cleanup(state, Cleanup::Reset(stmt, generation));
+        }
+    }
+
+    pub(crate) fn close_statement(&self, stmt: Box<TursoStatement>) {
+        let state = self.session.state.lock().unwrap();
+        self.schedule_cleanup(state, Cleanup::Drop(stmt));
+    }
+
+    fn schedule_cleanup(
+        &self,
+        mut state: std::sync::MutexGuard<'_, ConnectionState>,
+        cleanup: Cleanup,
+    ) {
+        if state.running.is_some() {
+            state.deferred.push_back(cleanup);
+            return;
+        }
+        state.running = Some(self.handle);
+        drop(state);
+        let _operation = ConnectionOperationGuard {
+            session: self.session.clone(),
+        };
+        cleanup.run();
+    }
+
+    pub(crate) async fn begin_transaction(&self, behavior: TransactionBehavior) -> Result<u64> {
+        let _operation = self.start_statement().await?;
+        // A previous handle can drop during BEGIN on the same connection
+        // through unchecked_transaction(). Retire it before the engine can
+        // turn off autocommit for the new transaction.
+        if self.session.inner.get_auto_commit() {
+            self.session.state.lock().unwrap().transaction = None;
+        }
+        self.step_transaction_control(behavior.begin_sql()).await?;
+        let id = self.session.inner.explicit_transaction_generation();
+        self.session.state.lock().unwrap().transaction = Some(ActiveTransaction {
+            handle: self.handle,
+            id,
+            generation: id,
+        });
+        Ok(id)
+    }
+
+    pub(crate) async fn end_transaction(&self, id: u64, sql: &str) -> Result<()> {
+        // A stale handle must not even trigger cleanup of its replacement.
+        let _operation = self.reserve(Operation::EndTransaction(id))?;
+        self.step_transaction_control(sql).await?;
+        self.session.state.lock().unwrap().transaction = None;
         Ok(())
+    }
+
+    pub(crate) fn defer_transaction(&self, id: u64, behavior: DropBehavior) {
+        let mut state = self.session.state.lock().unwrap();
+        let conn = &self.session.inner;
+        // Drop can race with a clone's statement while it waits for I/O.
+        state.observe_transaction(conn);
+        let Some(tx) = state.transaction.take_if(|tx| tx.id == id) else {
+            return;
+        };
+        // The engine can roll back on its own, e.g. INSERT OR ROLLBACK.
+        if !conn.get_auto_commit() && behavior != DropBehavior::Ignore {
+            state.pending = Some((tx.generation, behavior));
+        }
+    }
+
+    async fn step_transaction_control(&self, sql: &str) -> Result<()> {
+        let mut stmt = self.session.inner.prepare_single(sql)?;
+        std::future::poll_fn(|cx| self.poll_execute(&mut stmt, cx)).await?;
+        Ok(())
+    }
+
+    pub(crate) fn poll_execute(
+        &self,
+        stmt: &mut TursoStatement,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<u64>> {
+        let result = stmt.execute(Some(cx.waker()))?;
+        match result.status {
+            TursoStatusCode::Io => self.poll_statement_io(stmt, cx),
+            TursoStatusCode::Done => Poll::Ready(Ok(result.rows_changed)),
+            TursoStatusCode::Row => unreachable!("execute consumes all rows"),
+        }
+    }
+
+    pub(crate) fn poll_statement_io<T>(
+        &self,
+        stmt: &TursoStatement,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<T>> {
+        stmt.run_io()?;
+        if let Some(extra_io) = &self.session.extra_io {
+            extra_io(cx.waker().clone())?;
+        }
+        Poll::Pending
     }
 
     /// Query the database with SQL.
     pub async fn query(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<Rows> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.query(params).await
+        let operation = self.start_statement().await?;
+        let mut stmt = self.prepare_inner(sql)?;
+        stmt.query_with_operation_guard(params, Some(operation))
     }
 
     /// Execute SQL statement on the database.
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.execute(params).await
-    }
-
-    /// get the inner connection
-    fn get_inner_connection(&self) -> Result<Arc<turso_sdk_kit::rsapi::TursoConnection>> {
-        match &self.inner {
-            Some(inner) => Ok(inner.clone()),
-            None => Err(Error::Misuse("inner connection must be set".to_string())),
-        }
+        let _operation = self.start_statement().await?;
+        let mut stmt = self.prepare_inner(sql)?;
+        let result = stmt.execute_without_operation_guard(params).await;
+        stmt.drop_in_operation();
+        result
     }
 
     /// Execute a batch of SQL statements on the database.
     pub async fn execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         self.prepare_execute_batch(sql).await?;
         Ok(())
     }
@@ -262,9 +383,7 @@ impl Connection {
                     results: Vec::new(),
                 })?;
         }
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         // With a transaction already open on the connection, another BEGIN
         // would fail; the statements join the open transaction instead
         // (matching the serverless driver).
@@ -285,8 +404,7 @@ impl Connection {
             }
         }
         if let Some(behavior) = wrap {
-            self.execute_without_operation_guard(behavior.begin_sql(), ())
-                .await?;
+            self.step_transaction_control(behavior.begin_sql()).await?;
         }
         let statement_count = stmts.len();
         let mut results = Vec::with_capacity(statement_count);
@@ -313,7 +431,7 @@ impl Connection {
             }
         }
         if wrap.is_some() {
-            if let Err(error) = self.execute_without_operation_guard("COMMIT", ()).await {
+            if let Err(error) = self.step_transaction_control("COMMIT").await {
                 return self.rollback_batch(error).await;
             }
         }
@@ -323,8 +441,8 @@ impl Connection {
     /// Execute one statement of a batch, buffering its rows.
     async fn execute_batch_statement(&self, stmt: BatchStatement) -> Result<BatchResult> {
         let rowid_before = self.last_insert_rowid();
-        let mut prepared = self.prepare(&stmt.sql).await?;
-        let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
+        let mut prepared = self.prepare_inner(&stmt.sql)?;
+        let mut rows = prepared.query_without_operation_guard(stmt.params)?;
         let columns = rows.columns();
         let mut buffered = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -342,6 +460,8 @@ impl Connection {
         } else {
             0
         };
+        drop(rows);
+        prepared.drop_in_operation();
         Ok(BatchResult::new(
             columns,
             buffered,
@@ -352,46 +472,36 @@ impl Connection {
 
     /// Prepare a SQL statement for later execution.
     pub async fn prepare(&self, sql: impl AsRef<str>) -> Result<Statement> {
-        let conn = self.get_inner_connection()?;
-        let stmt = conn.prepare_single(sql)?;
+        let _operation = self.reserve_statement()?;
+        self.prepare_inner(sql)
+    }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+    fn prepare_inner(&self, sql: impl AsRef<str>) -> Result<Statement> {
+        let stmt = self.session.inner.prepare_single(sql)?;
+        Ok(Statement::new(self, stmt))
     }
 
     /// Prepare a SQL statement for later execution, caching it in the connection.
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
-        let conn = self.get_inner_connection()?;
-        let stmt = conn.prepare_cached(sql)?;
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        let _operation = self.reserve_statement()?;
+        let stmt = self.session.inner.prepare_cached(sql)?;
+        Ok(Statement::new(self, stmt))
     }
 
     async fn prepare_execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         let mut sql = sql.as_ref();
         while let Some((stmt, offset)) = conn.prepare_first(sql)? {
-            let mut stmt = Statement {
-                conn: self.clone(),
-                inner: Arc::new(Mutex::new(stmt)),
-            };
+            let mut stmt = Statement::new(self, stmt);
             let _ = stmt.execute_without_operation_guard(()).await?;
+            stmt.drop_in_operation();
             sql = &sql[offset..];
         }
         Ok(())
     }
 
     async fn rollback_batch<T>(&self, error: Error) -> Result<T> {
-        match self.execute_without_operation_guard("ROLLBACK", ()).await {
+        match self.step_transaction_control("ROLLBACK").await {
             Ok(_) => Err(error),
             Err(rollback_error) => Err(Error::BatchRollbackFailed {
                 error: Box::new(error),
@@ -400,39 +510,67 @@ impl Connection {
         }
     }
 
-    pub(crate) fn acquire_shared_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_shared()
-    }
-
-    fn acquire_exclusive_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_exclusive()
-    }
-
-    async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                self.execute_without_operation_guard("ROLLBACK", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+    async fn finish_dropped_transaction(&self) -> Result<()> {
+        let Some((generation, mut behavior)) = self.session.state.lock().unwrap().pending else {
+            return Ok(());
+        };
+        let conn = &self.session.inner;
+        // A cancelled commit can leave autocommit on before the result is
+        // known. Report the uncertainty once, before running any more SQL.
+        if conn.get_auto_commit() {
+            self.session.state.lock().unwrap().pending = None;
+            if behavior == DropBehavior::Commit {
+                return Err(Error::Error(
+                    "the dropped transaction's commit was interrupted; check whether it was committed"
+                        .to_string(),
+                ));
             }
-            DropBehavior::Commit => {
-                self.execute_without_operation_guard("COMMIT", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn execute_without_operation_guard(
-        &self,
-        sql: impl AsRef<str>,
-        params: impl IntoParams,
-    ) -> Result<u64> {
-        let mut stmt = self.prepare(sql).await?;
-        stmt.execute_without_operation_guard(params).await
+        let mut commit_error = None;
+        while !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
+            let sql = match behavior {
+                DropBehavior::Rollback => "ROLLBACK",
+                DropBehavior::Commit => "COMMIT",
+                DropBehavior::Ignore => {
+                    unreachable!("ignore does not schedule transaction cleanup")
+                }
+                DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            };
+            match self.step_transaction_control(sql).await {
+                Ok(_) => break,
+                Err(error @ (Error::Constraint(_) | Error::BusySnapshot(_)))
+                    if behavior == DropBehavior::Commit =>
+                {
+                    // This transaction cannot commit. Record the rollback before
+                    // polling it so another call can finish it after cancellation.
+                    let mut current = self.session.state.lock().unwrap();
+                    if current.pending != Some((generation, behavior)) {
+                        return Err(error);
+                    }
+                    behavior = DropBehavior::Rollback;
+                    current.pending = Some((generation, behavior));
+                    commit_error = Some(error);
+                }
+                Err(error) => {
+                    // The engine ended the transaction, so the stored action
+                    // cannot run. Report the error once instead of on every
+                    // later call.
+                    if conn.get_auto_commit() {
+                        let mut current = self.session.state.lock().unwrap();
+                        if current.pending == Some((generation, behavior)) {
+                            current.pending = None;
+                        }
+                    }
+                    return Err(commit_error.unwrap_or(error));
+                }
+            }
+        }
+        let mut current = self.session.state.lock().unwrap();
+        if current.pending == Some((generation, behavior)) {
+            current.pending = None;
+        }
+        commit_error.map_or(Ok(()), Err)
     }
 
     /// Query a pragma.
@@ -467,14 +605,15 @@ impl Connection {
 
     /// Returns the rowid of the last row inserted.
     pub fn last_insert_rowid(&self) -> i64 {
-        let conn = self.get_inner_connection().unwrap();
+        let conn = &self.session.inner;
         conn.last_insert_rowid()
     }
 
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {
-        let conn = self.get_inner_connection()?;
+        let _operation = self.reserve_statement()?;
+        let conn = &self.session.inner;
         conn.cacheflush()?;
         Ok(())
     }
@@ -488,12 +627,12 @@ impl Connection {
         &self,
         view_name: &str,
     ) -> Result<Vec<Option<String>>> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         Ok(conn.materialized_view_chosen_value_collations(view_name)?)
     }
 
     pub fn is_autocommit(&self) -> Result<bool> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         Ok(conn.get_auto_commit())
     }
 
@@ -512,7 +651,7 @@ impl Connection {
     /// 4. Step through query -> returns Busy -> sleep/yield for 2 ms (totaling 5 ms of sleep)
     /// 5. Step through query -> returns Busy -> return Busy to user
     pub fn busy_timeout(&self, duration: std::time::Duration) -> Result<()> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         conn.set_busy_timeout(duration);
         Ok(())
     }
@@ -524,7 +663,7 @@ impl Connection {
     /// (for example a long aggregate over an in-memory or cached table).
     /// `Duration::ZERO` disables the limit, which is the default.
     pub fn set_query_timeout(&self, duration: std::time::Duration) -> Result<()> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         conn.set_query_timeout(duration);
         Ok(())
     }
@@ -543,7 +682,7 @@ impl Connection {
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         conn.set_progress_handler(
             ops,
             handler.map(|f| Box::new(f) as Box<dyn Fn() -> bool + Send + Sync>),
@@ -558,7 +697,7 @@ impl Connection {
     /// call from another thread through a clone of the connection, and it is a
     /// no-op when no statement is running.
     pub fn interrupt(&self) -> Result<()> {
-        let conn = self.get_inner_connection()?;
+        let conn = &self.session.inner;
         conn.interrupt();
         Ok(())
     }
@@ -570,57 +709,58 @@ impl Debug for Connection {
     }
 }
 
-impl ConnectionOperationGate {
-    fn new() -> Self {
-        Self {
-            state: AtomicUsize::new(0),
-        }
+impl ConnectionOperationGuard {
+    pub(crate) fn open_cursor(&self) {
+        self.session.state.lock().unwrap().cursors += 1;
     }
+}
 
-    fn acquire_shared(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state == EXCLUSIVE_OPERATION {
-                return Err(Error::Misuse(
-                    "connection is busy executing a batch".to_string(),
-                ));
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(ConnectionOperationGuard {
-                        gate: self.clone(),
-                        exclusive: false,
-                    });
-                }
-                Err(current) => state = current,
+impl ConnectionState {
+    fn observe_transaction(&mut self, conn: &TursoConnection) {
+        let Some(tx) = &mut self.transaction else {
+            return;
+        };
+        let generation = conn.explicit_transaction_generation();
+        if generation != tx.generation {
+            // A different BEGIN on a clone replaces the Rust transaction.
+            // Ordinary reads and writes on that clone still belong to it.
+            if self.running == Some(tx.handle) {
+                tx.generation = generation;
+            } else {
+                self.transaction = None;
             }
         }
-    }
-
-    fn acquire_exclusive(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        self.state
-            .compare_exchange(0, EXCLUSIVE_OPERATION, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Error::Misuse("connection is busy with another operation".to_string()))?;
-        Ok(ConnectionOperationGuard {
-            gate: self.clone(),
-            exclusive: true,
-        })
     }
 }
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        if self.exclusive {
-            let previous = self.gate.state.swap(0, Ordering::Release);
-            debug_assert_eq!(previous, EXCLUSIVE_OPERATION);
-        } else {
-            let previous = self.gate.state.fetch_sub(1, Ordering::Release);
-            debug_assert!(previous > 0 && previous != EXCLUSIVE_OPERATION);
+        loop {
+            let mut state = self.session.state.lock().unwrap();
+            let Some(cleanup) = state.deferred.pop_front() else {
+                state.observe_transaction(&self.session.inner);
+                state.running = None;
+                return;
+            };
+            // The engine can invoke callbacks during cleanup.
+            drop(state);
+            cleanup.run();
+        }
+    }
+}
+
+impl Cleanup {
+    fn run(self) {
+        match self {
+            Self::Drop(stmt) => drop(stmt),
+            Self::Reset(stmt, generation) => {
+                let mut stmt = stmt.lock().unwrap();
+                if stmt.generation == generation {
+                    if let Err(err) = stmt.inner.reset() {
+                        tracing::error!("failed to close cursor: {err}");
+                    }
+                }
+            }
         }
     }
 }
@@ -629,6 +769,23 @@ impl Drop for ConnectionOperationGuard {
 mod tests {
     use super::*;
     use crate::Builder;
+
+    #[tokio::test]
+    async fn last_statement_handle_waits_for_the_current_operation() -> Result<()> {
+        let db = Builder::new_local(":memory:").build().await?;
+        let conn = db.connect()?;
+        let stmt = conn.prepare("SELECT 1").await?;
+        let alias = stmt.clone();
+        let operation = conn.reserve_statement()?;
+        drop(stmt);
+        assert!(conn.session.state.lock().unwrap().deferred.is_empty());
+        drop(alias);
+        let queued = conn.session.state.lock().unwrap().deferred.len();
+        assert_eq!(queued, 1);
+        drop(operation);
+        assert!(conn.session.state.lock().unwrap().deferred.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rollback_batch_preserves_both_errors() {
