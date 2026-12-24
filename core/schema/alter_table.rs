@@ -677,14 +677,17 @@ mod rename_column_view {
                     ..
                 } => {
                     let before_cols = self.output_column_names(select, &[], false, ctes)?;
-                    let lateral_scopes: Vec<&[RenameFromItem]> = if *lateral {
+                    // As in SQLite, a subquery in a FROM clause reads the FROM
+                    // items of the SELECTs around its SELECT. A LATERAL
+                    // subquery also reads the items on its left.
+                    let scopes: Vec<&[RenameFromItem]> = if *lateral {
                         std::iter::once(visible_sources)
                             .chain(outer_scopes.iter().copied())
                             .collect()
                     } else {
-                        Vec::new()
+                        outer_scopes.to_vec()
                     };
-                    *changed |= self.rewrite_select(select, &lateral_scopes, ctes)?;
+                    *changed |= self.rewrite_select(select, &scopes, ctes)?;
                     let after_cols = self.output_column_names(select, &[], true, ctes)?;
                     Ok(self.derived_item(alias, before_cols, &after_cols))
                 }

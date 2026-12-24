@@ -1398,3 +1398,33 @@ expect {
     1
     1
 }
+
+# A subquery in a FROM clause reads the tables of the SELECTs around its
+# SELECT, as in SQLite. So in such a subquery of a view, `t.a` and `a` take
+# the new name with the table of the outer SELECT, and `a` that names a
+# column of the FROM items of the subquery keeps its name.
+test rename-column-renames-view-references-to-an-outer-select-in-a-from-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (7);
+    CREATE VIEW v1 AS SELECT (SELECT z FROM (SELECT t.a AS z)) FROM t;
+    CREATE VIEW v2 AS SELECT (SELECT z FROM (SELECT a AS z)) FROM t;
+    CREATE VIEW v3 AS SELECT (SELECT z FROM (SELECT a AS z FROM u)) FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v1', 'v2', 'v3') ORDER BY name;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+}
+expect {
+    CREATE VIEW v1 AS SELECT (SELECT z FROM (SELECT t.q AS z)) FROM t
+    CREATE VIEW v2 AS SELECT (SELECT z FROM (SELECT q AS z)) FROM t
+    CREATE VIEW v3 AS SELECT (SELECT z FROM (SELECT a AS z FROM u)) FROM t
+    1
+    2
+    1
+    2
+    7
+    7
+}
