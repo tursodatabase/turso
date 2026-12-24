@@ -364,6 +364,25 @@ impl Connection {
     /// sends the SQL text, exactly as with a freshly prepared statement.
     /// The cache holds 16 descriptions by default and evicts the least recently
     /// used description first.
+    ///
+    /// # Example
+    ///
+    /// After a schema change, flush the cache so the next call fetches
+    /// the new column metadata.
+    ///
+    /// ```rust,no_run
+    /// # async fn run(conn: turso_serverless::Connection) -> turso_serverless::Result<()> {
+    /// conn.set_prepared_statement_cache_capacity(32)?;
+    /// let sql = "SELECT * FROM users";
+    /// let before = conn.prepare_cached(sql).await?;
+    ///
+    /// conn.execute("ALTER TABLE users ADD COLUMN email TEXT", ()).await?;
+    /// conn.flush_prepared_statement_cache()?;
+    /// let after = conn.prepare_cached(sql).await?;
+    /// assert_eq!(after.column_count(), before.column_count() + 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
         let sql = sql.as_ref();
         let cached = self.cached_statements.lock().unwrap().get(sql).cloned();
