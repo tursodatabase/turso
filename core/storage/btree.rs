@@ -62,7 +62,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::BinaryHeap,
     fmt::Debug,
-    ops::ControlFlow,
+    ops::{ControlFlow, Range},
     pin::Pin,
     sync::Arc,
 };
@@ -278,6 +278,8 @@ struct BalanceContext {
     sibling_count_new: usize,
     cell_array: CellArray,
     old_cell_count_per_page_cumulative: [u16; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
+    /// Whether one of the old pages is corrupt.
+    is_corrupt: bool,
     #[cfg(debug_assertions)]
     cells_debug: crate::alloc::Vec<crate::alloc::Vec<u8>>,
 }
@@ -292,6 +294,7 @@ impl std::fmt::Debug for BalanceContext {
                 "old_cell_count_per_page_cumulative",
                 &self.old_cell_count_per_page_cumulative,
             )
+            .field("is_corrupt", &self.is_corrupt)
             .finish()
     }
 }
@@ -4230,6 +4233,7 @@ impl BTreeCursor {
                     let mut old_cell_count_per_page_cumulative: [u16;
                         MAX_NEW_SIBLING_PAGES_AFTER_BALANCE] =
                         [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE];
+                    let mut is_corrupt = false;
 
                     let page_type = balance_info.pages_to_balance[0]
                         .as_ref()
@@ -4247,30 +4251,16 @@ impl BTreeCursor {
                     {
                         let old_page = old_page.as_ref().unwrap();
                         let old_page_contents = old_page.get_contents();
-                        let page_type = old_page_contents.page_type()?;
-                        let max_local = payload_overflow_threshold_max(page_type, usable_space);
-                        let min_local = payload_overflow_threshold_min(page_type, usable_space);
-                        let cell_count = old_page_contents.cell_count();
-                        let cell_pointer_array_offset =
-                            old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
-                        for cell_idx in 0..cell_count {
-                            let cell_pointer = old_page_contents.read_u16_no_offset(
-                                cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
-                            );
-                            let (cell_start, cell_len, _) = old_page_contents
-                                .cell_get_raw_region_at(
-                                    cell_pointer as usize,
-                                    usable_space,
-                                    max_local,
-                                    min_local,
-                                    page_type,
-                                )?;
-                            let buf = old_page_contents.as_ptr();
-                            let cell_buf = &mut buf[cell_start..cell_start + cell_len];
-                            // TODO(pere): make this reference and not copy
-                            cell_array.cell_payloads.push(to_static_buf(cell_buf));
-                        }
+                        // This checks the header and the freeblocks, so `collect_cells` can use them.
+                        compute_free_space(old_page_contents, usable_space)?;
+                        let has_correct_layout = collect_cells(
+                            old_page_contents,
+                            usable_space,
+                            &mut cell_array.cell_payloads,
+                        )?;
+                        is_corrupt |=
+                            !has_correct_layout || old_page_contents.page_type()? != page_type;
                         // Insert overflow cells into correct place
                         let offset = total_cells_inserted;
                         for overflow_cell in old_page_contents.overflow_cells.iter_mut() {
@@ -4626,6 +4616,7 @@ impl BTreeCursor {
                             sibling_count_new,
                             cell_array,
                             old_cell_count_per_page_cumulative,
+                            is_corrupt,
                             #[cfg(debug_assertions)]
                             cells_debug,
                         }),
@@ -4681,6 +4672,7 @@ impl BTreeCursor {
                             sibling_count_new,
                             cell_array,
                             old_cell_count_per_page_cumulative,
+                            is_corrupt,
                             #[cfg(debug_assertions)]
                             cells_debug,
                         },
@@ -5009,14 +5001,23 @@ impl BTreeCursor {
                             let page = pages_to_balance_new[page_idx].as_ref().unwrap();
                             tracing::debug!("pre_edit_page(page={})", page.get().id());
                             let page_contents = page.get_contents();
-                            edit_page(
-                                page_contents,
-                                start_old_cells,
-                                start_new_cells,
-                                number_new_cells,
-                                cell_array,
-                                usable_space,
-                            )?;
+                            if *is_corrupt {
+                                edit_page(
+                                    page_contents,
+                                    start_old_cells,
+                                    start_new_cells,
+                                    number_new_cells,
+                                    cell_array,
+                                    usable_space,
+                                )?;
+                            } else if start_old_cells != start_new_cells
+                                || page_contents.cell_count() != number_new_cells
+                                || !page_contents.overflow_cells.is_empty()
+                            {
+                                let cells = &cell_array.cell_payloads[start_new_cells..];
+                                let cells = &cells[..number_new_cells];
+                                rebuild_page(page_contents, cells, usable_space)?;
+                            }
                             debug_validate_cells!(page_contents, usable_space);
                             tracing::trace!(
                                 "edit_page page={} cells={}",
@@ -9839,6 +9840,185 @@ fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
     unsafe { std::mem::transmute::<&mut [u8], &'static mut [u8]>(buf) }
 }
 
+/// Adds the cells of `page` to `cells`, without the overflow cells of the page. Returns whether each
+/// byte of the cell content area is in exactly one cell, freeblock or fragment. If this is not
+/// true, the page is corrupt.
+///
+/// A balance collects the cells of three pages. This function is not inlined, because the compiler
+/// keeps the values of the loop on the stack when it inlines the loop into the balance.
+#[spec(
+    // This checks the fields of the header and the list of freeblocks.
+    requires: compute_free_space(page, usable_space).is_ok(),
+    ensures: |out| out.is_err()
+        || *out.as_ref().unwrap() == page_layout_consistent(page, usable_space, None),
+)]
+#[inline(never)]
+fn collect_cells(
+    page: &PageContent,
+    usable_space: usize,
+    cells: &mut crate::alloc::Vec<&'static mut [u8]>,
+) -> Result<bool> {
+    let page_type = page.page_type()?;
+    let max_local = payload_overflow_threshold_max(page_type, usable_space);
+    let min_local = payload_overflow_threshold_min(page_type, usable_space);
+    let buf = page.as_ptr();
+    let content_area = page.cell_content_area() as usize;
+
+    let cell_pointers =
+        &page.as_ptr()[page.cell_pointer_array_offset()..page.unallocated_region_start()];
+    // The cells replace empty slices, because a push for each cell is slower.
+    let first_cell = cells.len();
+    let cell_count = cell_pointers.len() / CELL_PTR_SIZE_BYTES;
+    cells.resize_with(first_cell + cell_count, Default::default);
+    let cell_pointers = cell_pointers.chunks_exact(CELL_PTR_SIZE_BYTES);
+    // The bytes before the content area and the reserved bytes are also in use.
+    let mut used_bytes = UsedBytes::new(buf.len());
+    used_bytes.add(usable_space..buf.len());
+    // Cells that are adjacent in the page are one range.
+    let mut adjacent_cells = 0..content_area;
+    for (cell, cell_pointer) in cells[first_cell..].iter_mut().zip(cell_pointers) {
+        let (start, len, _) = PageContent::cell_raw_region(
+            buf,
+            u16::from_be_bytes([cell_pointer[0], cell_pointer[1]]) as usize,
+            usable_space,
+            max_local,
+            min_local,
+            page_type,
+        )?;
+        if start + len == adjacent_cells.start {
+            adjacent_cells.start = start;
+        } else {
+            used_bytes.add(adjacent_cells);
+            adjacent_cells = start..start + len;
+        }
+        *cell = to_static_buf(&mut buf[start..start + len]);
+    }
+    used_bytes.add(adjacent_cells);
+
+    let mut freeblock = page.first_freeblock() as usize;
+    while freeblock != 0 {
+        let size = page.read_u16_no_offset(freeblock + 2) as usize;
+        used_bytes.add(freeblock..freeblock + size);
+        freeblock = page.read_u16_no_offset(freeblock) as usize;
+    }
+    let fragments = page.num_frag_free_bytes() as usize;
+    Ok(!used_bytes.overlap
+        && used_bytes.count + fragments == buf.len()
+        && page.unallocated_region_start() <= content_area)
+}
+
+/// The bytes of a page that are in use. This finds cells that overlap.
+struct UsedBytes {
+    /// One bit for each byte of the page.
+    bits: SmallVec<[u64; PageSize::DEFAULT as usize / 64 + 1]>,
+    count: usize,
+    /// Whether [Self::add] got a byte two times.
+    overlap: bool,
+}
+
+impl UsedBytes {
+    fn new(page_size: usize) -> Self {
+        Self {
+            bits: smallvec::smallvec![0; page_size / 64 + 1],
+            count: 0,
+            overlap: false,
+        }
+    }
+
+    #[inline(never)]
+    fn add(&mut self, bytes: Range<usize>) {
+        let bits = self.bits.as_mut_slice();
+        let mut set = |word: usize, mask: u64| {
+            self.overlap |= bits[word] & mask != 0;
+            bits[word] |= mask;
+        };
+        let (first, last) = (bytes.start / 64, bytes.end / 64);
+        let first_mask = u64::MAX << (bytes.start % 64);
+        let last_mask = !(u64::MAX << (bytes.end % 64));
+        if first == last {
+            set(first, first_mask & last_mask);
+        } else {
+            set(first, first_mask);
+            set(last, last_mask);
+            for word in first + 1..last {
+                set(word, u64::MAX);
+            }
+        }
+        self.count += bytes.len();
+    }
+}
+
+/// Makes `cells` the only cells of `page`. As rebuildPage in SQLite, it writes them in their order,
+/// from the end of the page to its start, so that the page has no freeblocks and no fragmented
+/// bytes. This function is not inlined, for the same reason as [collect_cells].
+#[spec(
+    // Only balance_non_root calls this function, and page 1 is always a root page.
+    requires: page.offset() == 0,
+    captures: cells.iter().map(|cell| cell.to_vec()).collect::<Vec<_>>() as expected,
+    ensures: [
+        |out| out.is_err() || page.cell_count() == expected.len(),
+        |out| out.is_err() || page_cells_match(page, 0, &expected, usable_space),
+        |out| out.is_err() || page_layout_consistent(page, usable_space, None),
+    ],
+)]
+#[inline(never)]
+fn rebuild_page(
+    page: &mut PageContent,
+    cells: &[&'static mut [u8]],
+    usable_space: usize,
+) -> Result<()> {
+    let mut cell_pointer = page.cell_pointer_array_offset();
+    let cell_pointers_end = cell_pointer + cells.len() * CELL_PTR_SIZE_BYTES;
+    let buf = page.as_ptr();
+    let buf_start = buf.as_ptr() as usize;
+    // Some of the cells are in this page, which the loop writes to, so it reads them from a copy.
+    let old_page = SmallVec::<[u8; PageSize::DEFAULT as usize]>::from_slice(buf);
+
+    let mut content_area = usable_space;
+    // Cells that are adjacent in the old page stay adjacent, so one copy moves all of them. This is
+    // their range in the old page. Their new place starts at `content_area`.
+    let mut moved_cells = 0..0;
+    let move_cells = |buf: &mut [u8], moved_cells: Range<usize>, content_area: usize| {
+        if moved_cells.start != content_area {
+            buf[content_area..content_area + moved_cells.len()]
+                .copy_from_slice(&old_page[moved_cells]);
+        }
+    };
+    for cell in cells {
+        let cell_size = cell.len().max(MINIMUM_CELL_SIZE);
+        if unlikely(content_area < cell_pointers_end + cell_size) {
+            return_corrupt!("rebuild_page: the cells do not fit in the page");
+        }
+        let old_offset = (cell.as_ptr() as usize).wrapping_sub(buf_start);
+        let is_in_old_page = old_offset < old_page.len();
+        if is_in_old_page && old_offset + cell_size == moved_cells.start {
+            moved_cells.start = old_offset;
+            content_area -= cell_size;
+        } else {
+            move_cells(buf, moved_cells, content_area);
+            content_area -= cell_size;
+            if is_in_old_page {
+                moved_cells = old_offset..old_offset + cell_size;
+            } else {
+                moved_cells = 0..0;
+                buf[content_area..content_area + cell.len()].copy_from_slice(cell);
+            }
+        }
+        buf[cell_pointer..cell_pointer + CELL_PTR_SIZE_BYTES]
+            .copy_from_slice(&(content_area as u16).to_be_bytes());
+        cell_pointer += CELL_PTR_SIZE_BYTES;
+    }
+    move_cells(buf, moved_cells, content_area);
+
+    page.write_cell_count(cells.len() as u16);
+    page.write_cell_content_area(content_area);
+    page.write_first_freeblock(0);
+    page.write_fragmented_bytes_count(0);
+    Ok(())
+}
+
+/// Does the work of [rebuild_page] if a page of the balance is corrupt. It frees the cells that leave
+/// the page and inserts the new cells, so it finds errors that [rebuild_page] does not find.
 #[spec(
     // Only balance_non_root calls this function, and page 1 is always a root page.
     requires: page.offset() == 0,
@@ -10703,7 +10883,8 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
         let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page.cell_get_raw_region_at(
+        let (_, size, _) = PageContent::cell_raw_region(
+            page.as_ptr(),
             pc as usize,
             usable_space,
             max_local,
@@ -15753,6 +15934,71 @@ mod tests {
         }
     }
 
+    /// A balance reads the cells of its sibling pages, and their cell count can be corrupt.
+    #[test]
+    fn free_space_of_page_with_too_large_cell_count_is_corrupt() {
+        let (pager, _) = empty_btree();
+        let usable_space = pager.usable_space();
+        let page = page_with_three_cells(&pager);
+        let contents = page.get_contents();
+        let max_cell_count = (usable_space - LEAF_PAGE_HEADER_SIZE_BYTES) / CELL_PTR_SIZE_BYTES;
+        for cell_count in [max_cell_count + 1, 0xFFFF] {
+            contents.write_cell_count(cell_count as u16);
+            assert_corrupt(compute_free_space(contents, usable_space));
+        }
+    }
+
+    /// The incorrect layouts have the correct sum of cell sizes and free bytes.
+    #[test]
+    fn collect_cells_finds_incorrect_layout() {
+        let (pager, _) = empty_btree();
+        let usable_space = pager.usable_space();
+        let is_correct = |change: &dyn Fn(&mut PageContent)| {
+            let page = page_with_three_cells(&pager);
+            change(page.get_contents());
+            let mut cells = crate::alloc::vec![];
+            collect_cells(page.get_contents(), usable_space, &mut cells).unwrap()
+        };
+        let copy_pointer = |page: &PageContent, from: usize, to: usize| {
+            let pointers = page.cell_pointer_array_offset();
+            page.as_ptr().copy_within(
+                pointers + 2 * from..pointers + 2 * from + 2,
+                pointers + 2 * to,
+            );
+        };
+        assert!(is_correct(&|_| {}));
+        assert!(is_correct(&|page| {
+            drop_cell(page, 1, usable_space).unwrap()
+        }));
+        // Two pointers to one cell, and no pointer to another cell of the same size.
+        assert!(!is_correct(&|page| copy_pointer(page, 0, 1)));
+        // The first cell is one byte shorter, and the second cell is one byte longer.
+        assert!(!is_correct(&|page| {
+            page.as_ptr()[page.cell_get_raw_start_offset(0)] -= 1;
+            page.as_ptr()[page.cell_get_raw_start_offset(1)] += 1;
+        }));
+        // The only pointer is to a deleted cell in a freeblock.
+        assert!(!is_correct(&|page| {
+            let deleted_cell = page.cell_get_raw_start_offset(0) as u16;
+            drop_cell(page, 0, usable_space).unwrap();
+            drop_cell(page, 0, usable_space).unwrap();
+            let pointer = page.cell_pointer_array_offset();
+            page.write_u16_no_offset(pointer, deleted_cell);
+        }));
+    }
+
+    /// A balance does not rebuild a page with overlapping cells, because this hides the error.
+    #[test]
+    fn balance_of_page_with_overlapping_cells_is_an_error() {
+        assert_corrupt(insert_after_corruption(|_, _, children| {
+            let page = children[1].get_contents();
+            for cell_idx in 1..page.cell_count() {
+                // The second byte of the payload size.
+                page.as_ptr()[page.cell_get_raw_start_offset(cell_idx) + 1] += 5;
+            }
+        }));
+    }
+
     #[test]
     fn balance_of_page_in_use_is_an_error() {
         // The last child of the root is also the child before it, the root, or page 1.
@@ -15773,6 +16019,22 @@ mod tests {
                 run_until_done(|| pager.free_page(Some(page.clone()), id), pager).unwrap();
             }
         }));
+    }
+
+    /// The header of a page can have a wrong number of free bytes. A balance corrects it, also if
+    /// the page keeps its cells.
+    #[test]
+    fn balance_corrects_free_space_of_page_that_keeps_its_cells() {
+        let mut first_child = None;
+        insert_after_corruption(|_, _, children| {
+            let page = children[0].get_contents();
+            page.write_fragmented_bytes_count(50);
+            first_child = Some((children[0].clone(), page.cell_count()));
+        })
+        .unwrap();
+        let (page, cell_count) = first_child.unwrap();
+        assert_eq!(page.get_contents().cell_count(), cell_count);
+        assert_eq!(page.get_contents().num_frag_free_bytes(), 0);
     }
 
     /// Changes the pages of a table: the root and its three children. Then inserts a row that the
@@ -15805,11 +16067,98 @@ mod tests {
         insert_record(&mut cursor, &pager, last_rowid - 1, value(2000))
     }
 
+    fn page_with_three_cells(pager: &Arc<Pager>) -> PageRef {
+        let page = run_until_done(|| pager.allocate_page(), pager).unwrap();
+        btree_init_page(&page, PageType::TableLeaf, 0, pager.usable_space());
+        for cell_idx in 0..3 {
+            insert_cell(cell_idx, 100, page.clone(), pager.clone());
+        }
+        page
+    }
+
     fn assert_corrupt<T: std::fmt::Debug>(result: Result<T>) {
         assert!(
             matches!(result, Err(LimboError::Corrupt(_))),
             "expected Corrupt error, got {result:?}"
         );
+    }
+
+    #[test]
+    fn rebuild_page_writes_own_cells_and_cells_of_siblings() {
+        let (mut rng, seed) = rng_from_time_or_env();
+        tracing::info!("seed={}", seed);
+
+        const ITERATIONS: usize = 100;
+        for _ in 0..ITERATIONS {
+            let (pager, _) = empty_btree();
+            let usable_space = pager.usable_space();
+            let mut cells: Vec<&'static mut [u8]> = Vec::new();
+            // Three siblings, with cells in a random physical order and with holes between them.
+            let pages: Vec<PageRef> = (0..3)
+                .map(|_| {
+                    let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+                    btree_init_page(&page, PageType::TableLeaf, 0, usable_space);
+                    let max_size = [20, 200, 1024][rng.next_u64() as usize % 3];
+                    loop {
+                        let size = rng.next_u64() % max_size;
+                        let contents = page.get_contents();
+                        if compute_free_space(contents, usable_space).unwrap() < size as usize + 20
+                        {
+                            break;
+                        }
+                        let cell_idx = rng.next_u64() % (contents.cell_count() as u64 + 1);
+                        insert_cell(cell_idx, size as u16, page.clone(), pager.clone());
+                        if rng.next_u64() % 4 == 0 {
+                            let contents = page.get_contents();
+                            let cell_idx = rng.next_u64() as usize % contents.cell_count();
+                            drop_cell(contents, cell_idx, usable_space).unwrap();
+                        }
+                    }
+                    let contents = page.get_contents();
+                    for cell_idx in 0..contents.cell_count() {
+                        let (start, len) = contents
+                            .cell_get_raw_region(cell_idx, usable_space)
+                            .unwrap();
+                        cells.push(to_static_buf(&mut contents.as_ptr()[start..start + len]));
+                    }
+                    page
+                })
+                .collect();
+
+            // The middle page gets a random range of all cells.
+            let first = rng.next_u64() as usize % cells.len();
+            let mut free_space = usable_space - LEAF_PAGE_HEADER_SIZE_BYTES;
+            let mut end = first;
+            while end < cells.len() && rng.next_u64() % 64 != 0 {
+                let size = cells[end].len() + CELL_PTR_SIZE_BYTES;
+                if size > free_space {
+                    break;
+                }
+                free_space -= size;
+                end += 1;
+            }
+            let expected: Vec<Vec<u8>> = cells[first..end].iter().map(|c| c.to_vec()).collect();
+            let contents = pages[1].get_contents();
+            rebuild_page(contents, &cells[first..end], usable_space).unwrap();
+
+            #[cfg(debug_assertions)]
+            debug_validate_cells_core(contents, usable_space);
+            let actual: Vec<Vec<u8>> = (0..contents.cell_count())
+                .map(|cell_idx| {
+                    let (start, len) = contents
+                        .cell_get_raw_region(cell_idx, usable_space)
+                        .unwrap();
+                    contents.as_ptr()[start..start + len].to_vec()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                compute_free_space(contents, usable_space).unwrap(),
+                free_space
+            );
+            assert_eq!(contents.first_freeblock(), 0);
+            assert_eq!(contents.num_frag_free_bytes(), 0);
+        }
     }
 
     fn insert_cell(cell_idx: u64, size: u16, page: PageRef, pager: Arc<Pager>) {
