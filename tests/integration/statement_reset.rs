@@ -190,7 +190,7 @@ fn attached_transaction_survives_reprepare_after_schema_change(
 
     let sqlite_dir = tempfile::TempDir::new()?;
     let sqlite_main_path = sqlite_dir.path().join("main.db");
-    let sqlite_aux_path = sqlite_dir.path().join("aux.db");
+    let sqlite_aux_path = sqlite_dir.path().join("attached.db");
     let sqlite = rusqlite::Connection::open(sqlite_main_path)?;
     sqlite.execute(
         &format!("ATTACH '{}' AS aux", sqlite_aux_path.display()),

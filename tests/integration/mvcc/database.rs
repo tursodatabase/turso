@@ -13119,7 +13119,7 @@ fn test_analyze_in_concurrent_tx_upgrades_to_exclusive() {
 fn test_ddl_on_attached_db_in_concurrent_tx_upgrades() {
     let db = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
 
     let conn = db.connect();
     drive_attach(&conn, aux_path.to_str().unwrap(), "aux");
@@ -13227,7 +13227,7 @@ fn test_create_index_exclusive_acquire_rechecks_committed_tx_after_cas() {
 fn dropped_main_commit_rolls_back_attached_mvcc_txs() {
     let db = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
 
     let conn = db.connect();
     drive_attach(&conn, aux_path.to_str().unwrap(), "aux");
@@ -13288,7 +13288,7 @@ fn dropped_main_commit_rolls_back_attached_mvcc_txs() {
 fn dropped_attached_commit_releases_attached_read_lock() {
     let db = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
 
     let conn = db.connect();
     drive_attach(&conn, aux_path.to_str().unwrap(), "aux");
@@ -14248,7 +14248,7 @@ fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
             let opts = DatabaseOpts::new().with_attach(true);
             let mut db = MvccTestDbNoConn::new_with_random_db_with_opts(opts);
             let aux_dir = tempfile::TempDir::new().unwrap();
-            let aux_path = aux_dir.path().join("aux.db");
+            let aux_path = aux_dir.path().join("attached.db");
             let attach = format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap());
             let table = if with_attached { "aux.u" } else { "t" };
             let conn = db.connect();
