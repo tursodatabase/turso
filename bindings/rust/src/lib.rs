@@ -393,11 +393,18 @@ impl Database {
 #[derive(Clone)]
 pub struct Statement {
     conn: Connection,
-    inner: Arc<Mutex<Box<turso_sdk_kit::rsapi::TursoStatement>>>,
+    inner: Arc<Mutex<StatementState>>,
+}
+
+struct StatementState {
+    stmt: Box<turso_sdk_kit::rsapi::TursoStatement>,
+    // Rows can outlive a reset or reuse of the statement by a clone.
+    generation: u64,
 }
 
 struct Execute {
     stmt: Statement,
+    generation: u64,
     _operation_guard: Option<connection::ConnectionOperationGuard>,
 }
 
@@ -416,11 +423,10 @@ impl Future for Execute {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         loop {
-            match self.stmt.step(0, cx)? {
+            match self.stmt.step(self.generation, 0, cx)? {
                 Poll::Ready(Step::Row(_)) => continue,
                 Poll::Ready(Step::Done(_)) => {
-                    let n_change = self.stmt.inner.lock().unwrap().n_change();
-                    return Poll::Ready(Ok(n_change as u64));
+                    return Poll::Ready(Ok(self.stmt.n_change()));
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -429,8 +435,29 @@ impl Future for Execute {
 }
 
 impl Statement {
-    fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Step>> {
-        let mut stmt = self.inner.lock().unwrap();
+    fn new(conn: &Connection, stmt: Box<turso_sdk_kit::rsapi::TursoStatement>) -> Self {
+        Self {
+            conn: conn.clone(),
+            inner: Arc::new(Mutex::new(StatementState {
+                stmt,
+                generation: 0,
+            })),
+        }
+    }
+
+    fn step(
+        &self,
+        generation: u64,
+        columns: usize,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<Step>> {
+        let mut state = self.inner.lock().unwrap();
+        if generation != state.generation {
+            return Poll::Ready(Err(Error::Misuse(
+                "statement has been reset or reused".to_string(),
+            )));
+        }
+        let stmt = &mut state.stmt;
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
                 let mut values = smallvec::SmallVec::with_capacity(columns);
@@ -471,10 +498,15 @@ impl Statement {
         params: impl IntoParams,
         operation_guard: Option<connection::ConnectionOperationGuard>,
     ) -> Result<Rows> {
-        self.reset()?;
+        let generation = self.bind(params)?;
+        Ok(Rows::new(self.clone(), generation, operation_guard))
+    }
 
-        let mut stmt = self.inner.lock().unwrap();
+    fn bind(&self, params: impl IntoParams) -> Result<u64> {
         let params = params.into_params()?;
+        let mut state = self.inner.lock().unwrap();
+        state.reset()?;
+        let stmt = &mut state.stmt;
         match params {
             params::Params::None => (),
             params::Params::Positional(values) => {
@@ -489,8 +521,7 @@ impl Statement {
                 }
             }
         }
-        let rows = Rows::new(self.clone(), operation_guard);
-        Ok(rows)
+        Ok(state.generation)
     }
 
     /// Execute this prepared statement.
@@ -512,30 +543,9 @@ impl Statement {
         params: impl IntoParams,
         operation_guard: Option<connection::ConnectionOperationGuard>,
     ) -> Result<u64> {
-        {
-            // Reset the statement before executing
-            self.inner.lock().unwrap().reset()?;
-        }
-        let params = params.into_params()?;
-        match params {
-            params::Params::None => (),
-            params::Params::Positional(values) => {
-                for (i, value) in values.into_iter().enumerate() {
-                    let mut stmt = self.inner.lock().unwrap();
-                    stmt.bind_positional(i + 1, value.into())?;
-                }
-            }
-            params::Params::Named(values) => {
-                for (name, value) in values.into_iter() {
-                    let mut stmt = self.inner.lock().unwrap();
-                    let position = stmt.named_position(name)?;
-                    stmt.bind_positional(position, value.into())?;
-                }
-            }
-        }
-
         let execute = Execute {
             stmt: self.clone(),
+            generation: self.bind(params)?,
             _operation_guard: operation_guard,
         };
         execute.await
@@ -543,12 +553,12 @@ impl Statement {
 
     /// Returns the number of columns in the result set.
     pub fn column_count(&self) -> usize {
-        self.inner.lock().unwrap().column_count()
+        self.inner.lock().unwrap().stmt.column_count()
     }
 
     /// Returns the name of the column at the given index.
     pub fn column_name(&self, idx: usize) -> Result<String> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().stmt;
         if idx >= stmt.column_count() {
             return Err(Error::Misuse(format!(
                 "column index {idx} out of bounds (statement has {} columns)",
@@ -562,7 +572,7 @@ impl Statement {
 
     /// Returns the names of all columns in the result set.
     pub fn column_names(&self) -> Vec<String> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().stmt;
         let n = stmt.column_count();
         (0..n)
             .map(|i| {
@@ -574,7 +584,7 @@ impl Statement {
 
     /// Returns the index of the column with the given name.
     pub fn column_index(&self, name: &str) -> Result<usize> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().stmt;
         let n = stmt.column_count();
         for i in 0..n {
             let col_name = stmt
@@ -591,7 +601,7 @@ impl Statement {
 
     /// Returns columns of the result of this prepared statement.
     pub fn columns(&self) -> Vec<Column> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().stmt;
 
         let n = stmt.column_count();
 
@@ -610,14 +620,12 @@ impl Statement {
 
     /// Reset internal statement state after previous execution so it can be reused again
     pub fn reset(&self) -> Result<()> {
-        let mut stmt = self.inner.lock().unwrap();
-        stmt.reset()?;
-        Ok(())
+        self.inner.lock().unwrap().reset()
     }
 
     /// Returns the number of rows modified (insert/delete operations) by the most recent executed statement.
     pub fn n_change(&self) -> u64 {
-        self.inner.lock().unwrap().n_change() as u64
+        self.inner.lock().unwrap().stmt.n_change() as u64
     }
 
     /// Execute a query that returns the first [`Row`].
@@ -633,6 +641,15 @@ impl Statement {
         // Otherwise Drop of the statement will cause transaction rollback
         while rows.next().await?.is_some() {}
         Ok(first_row)
+    }
+}
+
+impl StatementState {
+    fn reset(&mut self) -> Result<()> {
+        // Even a failed reset ends the previous execution.
+        self.generation = self.generation.wrapping_add(1);
+        self.stmt.reset()?;
+        Ok(())
     }
 }
 

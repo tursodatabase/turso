@@ -12,7 +12,6 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::Waker;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -350,12 +349,7 @@ impl Connection {
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_single(sql)?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        Ok(Statement::new(self, stmt))
     }
 
     /// Prepare a SQL statement for later execution, caching it in the connection.
@@ -363,22 +357,14 @@ impl Connection {
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_cached(sql)?;
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        Ok(Statement::new(self, stmt))
     }
 
     async fn prepare_execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
         let conn = self.get_inner_connection()?;
         let mut sql = sql.as_ref();
         while let Some((stmt, offset)) = conn.prepare_first(sql)? {
-            let mut stmt = Statement {
-                conn: self.clone(),
-                inner: Arc::new(Mutex::new(stmt)),
-            };
+            let mut stmt = Statement::new(self, stmt);
             let _ = stmt.execute_without_operation_guard(()).await?;
             sql = &sql[offset..];
         }

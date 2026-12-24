@@ -1579,41 +1579,6 @@ impl ProgramState {
             )
     }
 
-    /// Begin one step of the current run. An interrupted or failed run
-    /// resumes at the instruction that stopped it, as after a busy or I/O
-    /// pause; `mark_failed` has cleared the insert row ID, so a run that
-    /// then completes does not report the failed attempt as a success. A
-    /// done run repeats Done until reset, as on main.
-    fn begin_step(&mut self) -> Option<ProgramStep> {
-        self.result_row = None;
-        match self.execution_state {
-            ProgramExecutionState::Init | ProgramExecutionState::Running => {
-                self.execution_state = ProgramExecutionState::Running;
-                None
-            }
-            // A pending interrupt stays set until the next instruction checks it.
-            ProgramExecutionState::Interrupting => None,
-            ProgramExecutionState::Done => Some(ProgramStep::Done),
-            ProgramExecutionState::Interrupted | ProgramExecutionState::Failed => {
-                self.execution_state = ProgramExecutionState::Running;
-                None
-            }
-        }
-    }
-
-    fn mark_done(&mut self) {
-        crate::native_ext::close_cursors(&mut self.cursors);
-        self.execution_state = ProgramExecutionState::Done;
-        // The metrics of a statement are read when it is done (see
-        // Statement::step), so they are synced one time here, and
-        // not for each row.
-        self.sync_step_counts();
-    }
-
-    fn mark_interrupted(&mut self) {
-        self.execution_state = ProgramExecutionState::Interrupted;
-    }
-
     pub(crate) fn mark_failed(&mut self) {
         self.execution_state = ProgramExecutionState::Failed;
         self.last_insert_rowid = None;
@@ -2831,16 +2796,14 @@ impl Program {
         if let QueryMode::Normal = query_mode {
             return self.normal_step(state, connection, pager, waker).into();
         }
-        if let Some(terminal) = state.begin_step() {
-            return terminal.into();
-        }
+        state.execution_state = ProgramExecutionState::Running;
         let result = self.explain_step_for_mode(state, connection, pager, query_mode);
         match &result {
             Ok(StepResult::Done) => {
-                state.mark_done();
+                state.execution_state = ProgramExecutionState::Done;
             }
             Ok(StepResult::Interrupt) => {
-                state.mark_interrupted();
+                state.execution_state = ProgramExecutionState::Interrupted;
             }
             Err(_) => {
                 state.mark_failed();
@@ -3121,34 +3084,44 @@ impl Program {
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
-        let result = match state.begin_step() {
-            Some(terminal) => terminal,
-            None => {
-                let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
-                let vdbe_trace = connection.get_vdbe_trace();
-                let result = if enable_tracing || vdbe_trace {
-                    dispatch_loop_traced(
-                        self,
-                        state,
-                        connection,
-                        pager,
-                        waker,
-                        enable_tracing,
-                        vdbe_trace,
-                    )
-                } else {
-                    dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
-                };
-                match &result {
-                    ProgramStep::Row => {}
-                    ProgramStep::Done => state.mark_done(),
-                    ProgramStep::Interrupt => state.mark_interrupted(),
-                    ProgramStep::Error(_) => state.mark_failed(),
-                    _ => {}
-                }
-                result
-            }
+        // An interrupt requested between two steps stays pending until the
+        // next instruction checks it.
+        if !state.is_interrupted() {
+            state.execution_state = ProgramExecutionState::Running;
+        }
+        let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
+        let vdbe_trace = connection.get_vdbe_trace();
+        let result = if enable_tracing || vdbe_trace {
+            dispatch_loop_traced(
+                self,
+                state,
+                connection,
+                pager,
+                waker,
+                enable_tracing,
+                vdbe_trace,
+            )
+        } else {
+            dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
         };
+        match &result {
+            ProgramStep::Row => {}
+            ProgramStep::Done => {
+                crate::native_ext::close_cursors(&mut state.cursors);
+                state.execution_state = ProgramExecutionState::Done;
+                // The metrics of a statement are read when it is done (see
+                // Statement::step), so they are synced one time here, and
+                // not for each row.
+                state.sync_step_counts();
+            }
+            ProgramStep::Interrupt => {
+                state.execution_state = ProgramExecutionState::Interrupted;
+            }
+            ProgramStep::Error(_) => {
+                state.mark_failed();
+            }
+            _ => {}
+        }
         if !matches!(result, ProgramStep::IO | ProgramStep::Yield) {
             state.current_time = None;
         }
@@ -3189,6 +3162,10 @@ impl Program {
             // every iteration defeats LLVM's hoisting because the opcode call
             // below is opaque to it.
             let insns = program.insns.as_slice();
+            // Invalidate the previous result row once per step call: rows are only
+            // handed out between step calls, and ResultRow returns immediately
+            // after setting a fresh one.
+            let _ = state.result_row.take();
             // The outer loop runs once per step call and is re-entered only when an
             // instruction completed its IO inline; the inner loop dispatches
             // instructions without re-inspecting the completion slot every time.

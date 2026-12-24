@@ -2665,6 +2665,36 @@ async fn test_returning_rows_report_insert_rowid_after_completion() {
 }
 
 #[tokio::test]
+async fn test_stale_rows_cannot_take_a_later_insert_rowid() -> turso::Result<()> {
+    let conn = memory_connection().await;
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let mut stmt = conn
+        .prepare("INSERT INTO notes VALUES (?1) RETURNING id")
+        .await?;
+    let mut first = stmt.query([1]).await?;
+    stmt.clone().execute([2]).await?;
+    let stale = first.next().await;
+    assert_eq!(first.last_insert_rowid(), None);
+    assert!(matches!(stale, Err(turso::Error::Misuse(_))));
+
+    let mut second = stmt.query([3]).await?;
+    let mut third = stmt.query([4]).await?;
+    assert!(matches!(second.next().await, Err(turso::Error::Misuse(_))));
+    assert_eq!(second.last_insert_rowid(), None);
+    assert_eq!(third.next().await?.unwrap().get::<i64>(0)?, 4);
+    assert!(third.next().await?.is_none());
+    assert_eq!(third.last_insert_rowid(), Some(4));
+
+    let mut reset = stmt.query([5]).await?;
+    stmt.reset()?;
+    assert!(matches!(reset.next().await, Err(turso::Error::Misuse(_))));
+    assert_eq!(reset.last_insert_rowid(), None);
+    assert_eq!(third.last_insert_rowid(), Some(4));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_failed_returning_cursor_stays_finished_after_statement_reuse() {
     let conn = memory_connection().await;
     for sql in [

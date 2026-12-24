@@ -1,22 +1,24 @@
-use crate::{
-    assert_send_sync, connection::ConnectionOperationGuard, Column, Error, Result, Statement, Step,
-    Value,
-};
+use crate::{connection::ConnectionOperationGuard, Column, Error, Result, Statement, Step, Value};
 use std::fmt::Debug;
-use std::future::Future;
 
 /// Results of a prepared statement query.
 pub struct Rows {
     inner: Statement,
+    generation: u64,
     _operation_guard: Option<ConnectionOperationGuard>,
     exhausted: bool,
     last_insert_rowid: Option<i64>,
 }
 
 impl Rows {
-    pub(crate) fn new(inner: Statement, operation_guard: Option<ConnectionOperationGuard>) -> Self {
+    pub(crate) fn new(
+        inner: Statement,
+        generation: u64,
+        operation_guard: Option<ConnectionOperationGuard>,
+    ) -> Self {
         Self {
             inner,
+            generation,
             _operation_guard: operation_guard,
             exhausted: false,
             last_insert_rowid: None,
@@ -58,33 +60,15 @@ impl Rows {
     }
 
     /// Fetch the next row of this result set.
+    ///
+    /// Resetting or reusing the statement invalidates unfinished rows.
+    /// The next fetch on those rows returns [`Error::Misuse`].
     pub async fn next(&mut self) -> Result<Option<Row>> {
         if self.exhausted {
             return Ok(None);
         }
-        struct Next {
-            columns: usize,
-            stmt: Statement,
-        }
-
-        impl Future for Next {
-            type Output = Result<Step>;
-
-            fn poll(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(self.columns, cx)
-            }
-        }
-
-        assert_send_sync!(Next);
-
-        let next = Next {
-            columns: self.inner.inner.lock().unwrap().column_count(),
-            stmt: self.inner.clone(),
-        };
-
+        let columns = self.inner.column_count();
+        let next = std::future::poll_fn(|cx| self.inner.step(self.generation, columns, cx));
         match next.await {
             Ok(Step::Row(row)) => Ok(Some(row)),
             Ok(Step::Done(last_insert_rowid)) => {
