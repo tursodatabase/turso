@@ -1177,6 +1177,51 @@ expect {
     1
 }
 
+# A TEMP view finds a table without a database qualifier in temp, else in
+# main, as in SQLite. So the rename of a column of a table of main knows the
+# columns of the tables of main that a TEMP view reads.
+test rename-column-changes-temp-view-references-to-tables-of-main {
+    CREATE TABLE t(a);
+    CREATE TABLE w(b);
+    CREATE TABLE u(a);
+    INSERT INTO t VALUES (1);
+    INSERT INTO w VALUES (2);
+    INSERT INTO u VALUES (6);
+    CREATE TEMP VIEW v AS SELECT t.a FROM (w AS t), t;
+    CREATE TEMP VIEW v2 AS SELECT (SELECT a FROM u) AS x, a FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_temp_schema WHERE name IN ('v', 'v2') ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM v2;
+}
+expect {
+    CREATE VIEW v AS SELECT t.q FROM (w AS t), t
+    CREATE VIEW v2 AS SELECT (SELECT a FROM u) AS x, q FROM t
+    1
+    6|1
+}
+
+# A TEMP table hides the table of main with the same name in a TEMP view.
+# A name with the database qualifier `main` names the table of main.
+test rename-column-of-a-table-of-main-keeps-temp-view-references-to-a-temp-table {
+    CREATE TABLE t(a);
+    CREATE TEMP TABLE t(a);
+    INSERT INTO main.t VALUES (1);
+    INSERT INTO temp.t VALUES (7);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    CREATE TEMP VIEW v2 AS SELECT (SELECT main.t.a FROM t) AS x FROM main.t;
+    ALTER TABLE main.t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_temp_schema WHERE name IN ('v', 'v2') ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM v2;
+}
+expect {
+    CREATE VIEW v AS SELECT a FROM t
+    CREATE VIEW v2 AS SELECT (SELECT main.t.q FROM t) AS x FROM main.t
+    7
+    1
+}
+
 # In a TEMP trigger too, `main.t.a` names the table of main, also inside a
 # subquery that reads the TEMP table `t`.
 test rename-column-renames-temp-trigger-reference-with-the-database-of-the-outer-table {

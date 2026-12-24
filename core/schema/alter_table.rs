@@ -95,17 +95,50 @@ mod rename_column_view {
         old_column: &str,
         new_column: &str,
     ) -> Result<Option<RewrittenView>> {
-        let rules = schema.ident_rules();
-        let local_names = std::iter::once(normalize_ident(rules, target_db_name))
+        rewrite_view_sql_in_schemas(
+            dialect,
+            view_sql,
+            SourceSchemas::of(schema),
+            namespace,
+            target_db_name,
+            target_table,
+            target_db_name,
+            old_column,
+            new_column,
+        )
+    }
+
+    /// [rewrite_view_sql_for_column_rename] of a view of any database, such
+    /// as a TEMP view, which can read the renamed table of another database.
+    /// `schemas` has the schemas where the body of the view finds its tables
+    /// and views, and `namespace` is the namespace of the view, where its
+    /// names resolve. `view_database` is the name of the database of the
+    /// view, and `target_db_name` the name of the database of the renamed
+    /// table.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_view_sql_in_schemas(
+        dialect: &dyn crate::dialect::Dialect,
+        view_sql: &str,
+        schemas: SourceSchemas,
+        namespace: NamespaceId,
+        view_database: &str,
+        target_table: &str,
+        target_db_name: &str,
+        old_column: &str,
+        new_column: &str,
+    ) -> Result<Option<RewrittenView>> {
+        let rules = schemas.ident_rules();
+        let local_names = std::iter::once(normalize_ident(rules, view_database))
             .chain(
-                schema
+                schemas
+                    .schema()
                     .namespace_name(namespace)
                     .map(|name| normalize_ident(rules, name)),
             )
             .collect();
         ViewColumnRename {
             dialect,
-            schemas: SourceSchemas::of(schema),
+            schemas,
             namespace,
             local_names,
             target_table_norm: normalize_ident(rules, target_table),
@@ -134,6 +167,8 @@ mod rename_column_view {
     struct ViewColumnRename<'a> {
         dialect: &'a dyn crate::dialect::Dialect,
         /// The schemas where the body of the view finds its tables and views.
+        /// As in SQLite, a TEMP view finds a name without a database
+        /// qualifier in temp, else in main.
         schemas: SourceSchemas<'a>,
         /// The namespace of the view being rewritten.
         namespace: NamespaceId,
@@ -539,8 +574,8 @@ mod rename_column_view {
                     }
                     let Some(location) = self.locate(written_db.as_deref(), &table_name_norm)
                     else {
-                        // A table of another database. The rename does not
-                        // know its columns.
+                        // A table of another database, which only a TEMP view
+                        // reads. The rename does not know its columns.
                         let databases: Vec<String> = written_db.into_iter().collect();
                         return Ok(RenameFromItem {
                             qualifier,
@@ -557,7 +592,7 @@ mod rename_column_view {
                                 .map(|column| column.name.clone())
                                 .collect::<Vec<_>>()
                         };
-                        let renames_column = match self.rewrite_view_sql(&view.sql)? {
+                        let renames_column = match self.rewrite_read_view(&location, &view.sql)? {
                             Some(rewritten) => {
                                 view.columns.len() == rewritten.columns.len()
                                     && takes_new_name(
@@ -646,6 +681,32 @@ mod rename_column_view {
                     })
                 }
             }
+        }
+
+        /// Rewrites the SQL of a view at `location` that the view body
+        /// reads. A view of another database, such as a view of main that a
+        /// TEMP view reads, finds its tables and views in its own database.
+        fn rewrite_read_view(
+            &mut self,
+            location: &ItemLocation,
+            view_sql: &str,
+        ) -> Result<Option<RewrittenView>> {
+            if location.schemas.is_temp_then_main() == self.schemas.is_temp_then_main() {
+                return self.rewrite_view_sql(view_sql);
+            }
+            ViewColumnRename {
+                dialect: self.dialect,
+                schemas: location.schemas,
+                namespace: location.namespace,
+                local_names: location.databases.clone(),
+                target_table_norm: self.target_table_norm.clone(),
+                target_database: self.target_database.clone(),
+                old_column: self.old_column,
+                old_column_norm: self.old_column_norm.clone(),
+                new_column: self.new_column,
+                visiting_views: HashSet::default(),
+            }
+            .rewrite_view_sql(view_sql)
         }
 
         /// The FROM item of a subquery, a parenthesized FROM clause or a CTE
@@ -760,16 +821,26 @@ mod rename_column_view {
 
         /// Where the table or view `name`, with the database qualifier
         /// `written_db`, that the view body reads is. None for a table or
-        /// view of another database, whose columns the rename does not know.
+        /// view of another database, which a view body reads only when the
+        /// view is a TEMP view, and whose columns the rename does not know.
         fn locate(&self, written_db: Option<&str>, name: &str) -> Option<ItemLocation<'a>> {
-            if written_db.is_some_and(|db| !self.local_names.iter().any(|local| local == db)) {
+            let names_main_from_temp =
+                |db: &str| self.schemas.is_temp_then_main() && same(self.rules(), db, "main");
+            if written_db.is_some_and(|db| {
+                !self.local_names.iter().any(|local| local == db) && !names_main_from_temp(db)
+            }) {
                 return None;
             }
             let (schemas, namespace) = self.schemas.locate(self.namespace, written_db, name);
+            let databases = if self.schemas.is_temp_then_main() && !schemas.is_temp_then_main() {
+                vec!["main".to_string()]
+            } else {
+                self.local_names.clone()
+            };
             Some(ItemLocation {
                 schemas,
                 namespace,
-                databases: self.local_names.clone(),
+                databases,
             })
         }
 
@@ -914,6 +985,7 @@ mod rename_column_view {
     }
 }
 
+pub(crate) use rename_column_view::rewrite_view_sql_in_schemas;
 pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
 
 /// Rewrite table-qualified column references in a CHECK constraint expression,

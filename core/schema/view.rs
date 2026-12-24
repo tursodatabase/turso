@@ -136,8 +136,14 @@ impl<'a> SourceSchemas<'a> {
     }
 
     /// The schema of the database of the SELECT.
-    pub(super) fn schema(&self) -> &'a Schema {
+    pub(crate) fn schema(&self) -> &'a Schema {
         self.schema
+    }
+
+    /// Whether a name without a database qualifier is found in temp, else in
+    /// main.
+    pub(super) fn is_temp_then_main(&self) -> bool {
+        self.main.is_some()
     }
 
     /// Where the table or view `qualifier.name` of a SELECT in `namespace`
