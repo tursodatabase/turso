@@ -2051,11 +2051,27 @@ impl Jsonb {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
-            // Write header and content
-            if let Some(&header) = TEXT_HEADERS.get(len) {
+            // A single-quoted string with a raw double quote in its payload
+            // is TEXT5, as SQLite writes it: only TEXT5 payloads hold a raw
+            // double quote, because the other element types escape it.
+            let element_type = if quote == b'\'' && rest[..len].contains(&b'"') {
+                ElementType::TEXT5
+            } else {
+                ElementType::TEXT
+            };
+
+            // Write header and content. Short TEXT payloads have their
+            // header in TEXT_HEADERS; everything else goes through
+            // write_element_header.
+            let text_header = if element_type == ElementType::TEXT {
+                TEXT_HEADERS.get(len).copied()
+            } else {
+                None
+            };
+            if let Some(header) = text_header {
                 self.data.push(header);
             } else {
-                self.write_element_header(header_pos, ElementType::TEXT, len, false)
+                self.write_element_header(header_pos, element_type, len, false)
                     .map_err(|_| PError::Message {
                         msg: "Failed to write header".to_string(),
                         location: Some(pos),
@@ -2124,8 +2140,17 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         let mut element_type = ElementType::TEXT;
+        let mut plain_start = start;
         let mut pos = special;
         loop {
+            // Each plain part excludes the escape before it, so a double
+            // quote here is always raw and requires TEXT5.
+            if quote == b'\''
+                && element_type != ElementType::TEXT5
+                && input[plain_start..pos].contains(&b'"')
+            {
+                element_type = ElementType::TEXT5;
+            }
             let Some(&c) = input.get(pos) else {
                 return Err(parse_error("Unexpected end of input", input.len()));
             };
@@ -2195,6 +2220,7 @@ impl Jsonb {
                 element_type = ElementType::TEXT5;
                 pos += 1;
             }
+            plain_start = pos;
             pos += plain_part_len(&input[pos..], quote);
         }
 
@@ -5705,6 +5731,39 @@ mod tests {
                 assert_eq!(json.to_string().unwrap(), input, "{input:?}");
             }
         }
+    }
+
+    /// A single-quoted string with a raw double quote in its payload is
+    /// TEXT5, with or without other escapes: TEXT and TEXTJ payloads hold
+    /// their double quotes as escapes already, so a raw one would be
+    /// copied into the JSON text unescaped. SQLite writes TEXT5 here.
+    #[test]
+    fn single_quoted_string_with_raw_double_quote_is_text5() {
+        for (input, expected) in [
+            (r#"'a"\nb'"#, ElementType::TEXT5),
+            (r#"'a\n"\tb'"#, ElementType::TEXT5),
+            (r#"'a\"\nb'"#, ElementType::TEXTJ),
+        ] {
+            let json = Jsonb::from_str(input).unwrap();
+            let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+            assert_eq!(header.0, expected, "{input:?}");
+        }
+        let cases = [
+            ("'a\"b'", "\"a\\\"b\""),
+            ("'\"'", "\"\\\"\""),
+            ("'a\\n\"b'", "\"a\\n\\\"b\""),
+            ("['s\"q']", "[\"s\\\"q\"]"),
+        ];
+        for (input, expected_json) in cases {
+            let json = Jsonb::from_str(input).unwrap();
+            assert_eq!(json.to_string().unwrap(), expected_json, "{input:?}");
+        }
+        let json = Jsonb::from_str("'a\\n\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
+        let json = Jsonb::from_str("'a\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
     }
 
     #[test]
