@@ -1283,3 +1283,92 @@ expect {
     6
     6
 }
+
+# A column that a NATURAL join shares names the leftmost table that has it,
+# as SQLite's lookupName finds it. So the rename gives it the new name when
+# that table is the renamed table, in a view and in a trigger.
+test rename-column-renames-a-column-that-a-natural-join-shares {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (7, 3);
+    CREATE VIEW v AS SELECT a FROM t NATURAL JOIN u;
+    CREATE VIEW w AS SELECT a FROM t NATURAL JOIN t AS k;
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN
+        INSERT INTO log SELECT a FROM t NATURAL JOIN u;
+        INSERT INTO log SELECT a FROM t NATURAL JOIN t AS k;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v', 'w') ORDER BY name;
+    INSERT INTO ev VALUES (1);
+    SELECT * FROM v ORDER BY 1;
+    SELECT * FROM w ORDER BY 1;
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    CREATE VIEW v AS SELECT q FROM t NATURAL JOIN u
+    CREATE VIEW w AS SELECT q FROM t NATURAL JOIN t AS k
+    1
+    2
+    1
+    2
+    1
+    1
+    2
+    2
+}
+
+# A RIGHT JOIN takes the column that a NATURAL join shares from the
+# rightmost table, and a FULL JOIN merges the columns of both tables into one
+# value, which the rename does not change, as in SQLite.
+test rename-column-renames-a-natural-join-column-of-the-table-that-the-join-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (7, 3);
+    CREATE VIEW v1 AS SELECT a FROM u NATURAL RIGHT JOIN t;
+    CREATE VIEW v2 AS SELECT a FROM u NATURAL LEFT JOIN t;
+    CREATE VIEW v3 AS SELECT a FROM t NATURAL FULL JOIN u;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v1 ORDER BY 1;
+    SELECT * FROM v2 ORDER BY 1;
+    SELECT * FROM v3 ORDER BY 1;
+}
+expect {
+    1
+    2
+    7
+    7
+    7
+    7
+}
+
+# The ORDER BY terms of a view and a trigger find a column that a NATURAL
+# join shares in the same way.
+test rename-column-renames-order-by-terms-over-a-natural-join {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE TABLE ev(z);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (7, 3);
+    CREATE VIEW v AS SELECT a FROM t NATURAL JOIN u UNION ALL SELECT c FROM u ORDER BY a;
+    CREATE TRIGGER tr AFTER INSERT ON ev BEGIN
+        INSERT INTO log SELECT b FROM t NATURAL JOIN u ORDER BY a DESC;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    INSERT INTO ev VALUES (1);
+    SELECT * FROM v;
+    SELECT * FROM log;
+}
+expect {
+    CREATE VIEW v AS SELECT q FROM t NATURAL JOIN u UNION ALL SELECT c FROM u ORDER BY q
+    1
+    2
+    3
+    3
+    2
+}
