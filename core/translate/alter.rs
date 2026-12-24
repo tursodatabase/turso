@@ -23,8 +23,7 @@ use super::{
 use crate::{
     schema::alter_table::{
         find_from_item, item_qualifier, rename_identifiers, rewrite_check_expr_table_refs,
-        rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename, FoundFromItem,
-        RenameFromItem,
+        rewrite_trigger_cmd_table_refs, rewrite_view_sql_in_schemas, FoundFromItem, RenameFromItem,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1724,55 +1723,45 @@ pub(super) fn translate_alter_table(
                         "unknown database id {database_id} during ALTER TABLE"
                     ))
                 })?;
-                views_to_rewrite = resolver.with_schema(database_id, |s| -> Result<_> {
-                    let mut rewrites = Vec::new();
-                    for (view_name, view) in s.views(namespace.id) {
-                        if let Some(rewritten) = rewrite_view_sql_for_column_rename(
-                            connection.dialect().as_ref(),
-                            &view.sql,
-                            s,
-                            namespace.id,
-                            table_name,
-                            &target_db_name,
-                            from,
-                            col_name,
-                        )? {
-                            rewrites.push(RewrittenView {
-                                namespace,
-                                name: view_name.to_string(),
-                                sql: rewritten.sql,
-                            });
-                        }
-                    }
-                    Ok(rewrites)
-                })?;
-                // Also search temp schema for views referencing the renamed column
-                // (temp views can reference main/attached tables).
-                if database_id != crate::TEMP_DB_ID {
-                    let temp_rewrites =
-                        resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
+                // The views of `view_namespace`, a namespace of the database
+                // `view_database`, that the rename changes.
+                let rewrite_views_of = |view_namespace: NamespaceRef, view_database: &str| {
+                    with_source_schemas(
+                        resolver,
+                        view_namespace.database_id,
+                        |schemas| -> Result<Vec<RewrittenView>> {
                             let mut rewrites = Vec::new();
-                            for (view_name, view) in s.views(NamespaceId::ROOT) {
-                                if let Some(rewritten) = rewrite_view_sql_for_column_rename(
+                            for (view_name, view) in schemas.schema().views(view_namespace.id) {
+                                if let Some(rewritten) = rewrite_view_sql_in_schemas(
                                     connection.dialect().as_ref(),
                                     &view.sql,
-                                    s,
-                                    NamespaceId::ROOT,
+                                    schemas,
+                                    view_namespace.id,
+                                    view_database,
                                     table_name,
                                     &target_db_name,
                                     from,
                                     col_name,
                                 )? {
                                     rewrites.push(RewrittenView {
-                                        namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
+                                        namespace: view_namespace,
                                         name: view_name.to_string(),
                                         sql: rewritten.sql,
                                     });
                                 }
                             }
                             Ok(rewrites)
-                        })?;
-                    views_to_rewrite.extend(temp_rewrites);
+                        },
+                    )
+                };
+                views_to_rewrite = rewrite_views_of(namespace, &target_db_name)?;
+                // The TEMP views too, since a TEMP view can read a table of
+                // any database.
+                if database_id != crate::TEMP_DB_ID {
+                    views_to_rewrite.extend(rewrite_views_of(
+                        NamespaceRef::root_of(crate::TEMP_DB_ID),
+                        "temp",
+                    )?);
                 }
             }
             let has_temp_rewrites = triggers_to_rewrite
