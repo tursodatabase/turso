@@ -561,3 +561,18 @@ expect {
     1|1
     2|3
 }
+
+# A group in parentheses without an alias that starts the FROM list is a part
+# of the list, so a column of the view that names a table of the group has
+# the type of the column of that table.
+test view-column-of-a-leading-from-group-has-the-type-of-its-table-column {
+    CREATE TABLE view_group_left(x INTEGER, y TEXT);
+    CREATE TABLE view_group_right(z REAL);
+    CREATE VIEW view_group AS
+        SELECT view_group_left.x, z FROM (view_group_left JOIN view_group_right);
+    SELECT name, type FROM pragma_table_info('view_group') ORDER BY cid;
+}
+expect {
+    x|INTEGER
+    z|REAL
+}

@@ -172,7 +172,7 @@ pub(super) fn parse_from(
 /// inlined, so that the moves of the [SelectTable] are not in the frame of
 /// [parse_from].
 #[inline(never)]
-fn unwrap_leading_from_groups(from: FromClause) -> FromClause {
+pub(crate) fn unwrap_leading_from_groups(from: FromClause) -> FromClause {
     let mut select_owned = from.select;
     let mut joins_owned = from.joins;
     // SQLite removes an unaliased group when it starts the FROM clause.
