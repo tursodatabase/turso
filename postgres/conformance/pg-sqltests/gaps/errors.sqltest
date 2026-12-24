@@ -668,18 +668,12 @@ expect {
     tt[]
 }
 
-# FIXME(pg-parse-depth): pg_query sends the parse tree as a protobuf
-# message, and its decoder stops at 100 levels of nested messages, which a
-# sum nested 47 deep has. PostgreSQL parses it.
-@compat-gap "syntax:nested-expression"
 test a-sum-nested-47-deep {
     SELECT 1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1+(1)))))))))))))))))))))))))))))))))))))))))))))));
 }
 expect {
     48
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # The keys of a unique jsonb column and of a unique int[] column. PostgreSQL
 # compares them with the btree operator class of the type (jsonb_ops,
