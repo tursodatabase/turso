@@ -683,6 +683,58 @@ expect {
     21
 }
 
+# A TEMP trigger finds the tables of a subquery in temp, then in main, as it
+# finds the tables of its FROM clauses. So a reference to a column of such a
+# subquery that reads the renamed column of main takes the new name, as in a
+# trigger of main. SQLite refuses these renames.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a subquery"
+test rename-column-changes-temp-trigger-references-through-a-subquery-of-a-table-of-main {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE log(x);
+    CREATE TEMP TABLE w(z);
+    INSERT INTO temp.w VALUES (0);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.u BEGIN
+        INSERT INTO log SELECT s.a FROM (SELECT a FROM t) AS s;
+        INSERT INTO log SELECT s.a + 10 FROM (SELECT a FROM t, w) AS s;
+        INSERT INTO log SELECT s.a + 20 FROM (SELECT a FROM main.t) AS s;
+        INSERT INTO log SELECT s.a + 30 FROM (SELECT a FROM v) AS s;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (5);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    1
+    11
+    21
+    31
+}
+
+# A TEMP table hides the table of main with the same name, also in a
+# subquery of a TEMP trigger. So the rename of the column of main keeps the
+# reference to the column of a subquery that reads the TEMP table, as in
+# SQLite.
+test rename-column-keeps-temp-trigger-reference-through-a-subquery-of-a-temp-table {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    CREATE TEMP TABLE t(a);
+    INSERT INTO temp.t VALUES (7);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.u BEGIN
+        INSERT INTO log SELECT s.a FROM (SELECT a FROM t) AS s;
+    END;
+    ALTER TABLE main.t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (5);
+    SELECT * FROM log ORDER BY rowid;
+}
+expect {
+    7
+}
+
 # A column of a view that an alias names keeps its name, so the trigger
 # keeps its reference, as in SQLite.
 test rename-column-keeps-trigger-reference-to-a-view-column-that-an-alias-names {

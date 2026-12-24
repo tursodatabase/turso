@@ -3464,12 +3464,12 @@ impl TargetQualifiers {
                     (_, Some(name)) | (ast::SelectTable::TableCall(name, _, _, _), None) => {
                         trigger_from_table_has_column(resolver, database_id, name, old_col_norm)
                     }
-                    _ => resolver
-                        .with_schema(database_id, |schema| {
+                    _ => rename
+                        .with_source_schemas(database_id, |schemas| {
                             crate::schema::view::select_table_column_names(
                                 NamespaceId::ROOT,
                                 select_table,
-                                schema,
+                                schemas,
                                 &self.ctes,
                             )
                         })?
@@ -3892,11 +3892,11 @@ impl TriggerColumnRename<'_> {
         outer_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         let outer_target_qualifiers = &TargetQualifiers {
-            ctes: self.resolver.with_schema(self.database_id, |schema| {
+            ctes: self.with_source_schemas(self.database_id, |schemas| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
                     &select.with,
-                    schema,
+                    schemas,
                     &outer_target_qualifiers.ctes,
                 )
             })?,
@@ -4028,11 +4028,11 @@ impl TriggerColumnRename<'_> {
                     Some(name) => {
                         trigger_from_table_column_names(self.resolver, self.database_id, name)
                     }
-                    None => self.resolver.with_schema(self.database_id, |schema| {
+                    None => self.with_source_schemas(self.database_id, |schemas| {
                         crate::schema::view::select_table_column_names(
                             NamespaceId::ROOT,
                             select_table,
-                            schema,
+                            schemas,
                             ctes,
                         )
                     })?,
@@ -4080,11 +4080,11 @@ impl TriggerColumnRename<'_> {
         let Some(namespace) = namespace else {
             return Ok(false);
         };
-        self.resolver.with_schema(namespace.database_id, |schema| {
+        self.with_source_schemas(namespace.database_id, |schemas| {
             crate::schema::view::select_table_takes_renamed_column(
                 namespace.id,
                 select_table,
-                schema,
+                schemas,
                 ctes,
                 self.old_col_norm,
                 &|table| {
@@ -4095,6 +4095,27 @@ impl TriggerColumnRename<'_> {
                     )
                 },
             )
+        })
+    }
+
+    /// Calls `f` with the schemas where a SELECT of a trigger of the
+    /// database `database_id` finds the tables and views that it reads. As
+    /// in SQLite, a TEMP trigger finds them in temp, then in main.
+    fn with_source_schemas<T>(
+        &self,
+        database_id: usize,
+        f: impl FnOnce(crate::schema::view::SourceSchemas) -> T,
+    ) -> T {
+        self.resolver.with_schema(database_id, |schema| {
+            if database_id == crate::TEMP_DB_ID {
+                self.resolver.with_schema(crate::MAIN_DB_ID, |main| {
+                    f(crate::schema::view::SourceSchemas::temp_then_main(
+                        schema, main,
+                    ))
+                })
+            } else {
+                f(crate::schema::view::SourceSchemas::of(schema))
+            }
         })
     }
 

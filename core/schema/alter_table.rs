@@ -3,7 +3,7 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
-    extract_view_columns, takes_renamed_column_name, ViewColumnSchema, ViewTable,
+    extract_view_columns, takes_renamed_column_name, SourceSchemas, ViewColumnSchema, ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -788,7 +788,7 @@ mod rename_column_view {
                     // of a view that reads the renamed column takes the new
                     // name, as `a` of `SELECT * FROM v` when v has `t.a`.
                     if takes_renamed_column_name(
-                        self.schema,
+                        SourceSchemas::of(self.schema),
                         self.namespace,
                         &view_columns.tables,
                         &view_columns.columns[index],
