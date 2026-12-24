@@ -1402,7 +1402,7 @@ impl Value {
         Self::exec_like_with_case(pattern, text, escape, false)
     }
 
-    pub fn exec_like_with_case(
+    pub(crate) fn exec_like_with_case(
         pattern: &str,
         text: &str,
         escape: Option<char>,

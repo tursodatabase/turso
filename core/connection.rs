@@ -2057,12 +2057,8 @@ impl Connection {
         self.check_constraints_pragma.get()
     }
 
-    pub fn is_case_sensitive_like(&self) -> bool {
+    pub(crate) fn is_case_sensitive_like(&self) -> bool {
         self.case_sensitive_like.get()
-    }
-
-    pub fn set_case_sensitive_like(&self, enable: bool) {
-        self.set_compiled_flag(CompiledSetting::CaseSensitiveLike, enable);
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
