@@ -413,6 +413,8 @@ On a backend that runs Turso (`rust`, `cli` with a tursodb binary, `js` and `tur
 | no `expect @<backend>` block, and any other output, an error, a panic, or a crash or a timeout of the engine process | pass: the issue reproduces |
 | has an `expect @<backend>` block and matches neither block | fail: the message names the output, the correct answer and the recorded answer |
 
+With `--isolate`, a crash or a timeout of the child process while the test runs counts the same way (see Isolated runs in [cli-usage.md](cli-usage.md)).
+
 The pretty output shows `issue #N reproduces` after a pass. In the JSON output the outcome is `known_issue`, not `passed`. The summary counts it as passed.
 
 On a reference engine (the `postgres` and `sqlite` backends, and the `cli` backend with a `sqlite3` binary) the test checks the default block like a normal test. It ignores each `expect @<backend>` block, also the block for its own backend, because these blocks hold Turso answers.

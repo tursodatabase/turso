@@ -8,7 +8,13 @@ use std::path::Path;
 /// Output format trait
 pub trait OutputFormat {
     /// Write a test that the run selected, before any test runs
-    fn write_planned(&mut self, file: &Path, name: &str, database: &DatabaseConfig);
+    fn write_planned(
+        &mut self,
+        file: &Path,
+        name: &str,
+        database: &DatabaseConfig,
+        crash_issue: Option<u64>,
+    );
 
     /// Write results for a single test (for streaming output)
     fn write_test(&mut self, result: &TestResult);

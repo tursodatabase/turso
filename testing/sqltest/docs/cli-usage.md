@@ -49,7 +49,7 @@ sqltest run <PATHS>... [OPTIONS]
 | `--fail-fast` | | | Stop at the first failed test or error |
 | `--filter <PATTERN>` | `-f` | | Filter tests by name (glob pattern) |
 | `--isolate` | | | Run each test file in its own process (see [Isolated runs](#isolated-runs)) |
-| `--jobs <N>` | `-j` | CPU count | Maximum concurrent test jobs. With `--isolate`, also the maximum number of concurrent processes |
+| `--jobs <N>` | `-j` | CPU count | Maximum concurrent test jobs. With `--isolate`, the maximum number of concurrent processes; each process runs one test at a time |
 | `--output <FORMAT>` | `-o` | `pretty` | Output format: `pretty` or `json` |
 | `--timeout <SECS>` | | `90` | Timeout in seconds: per query with the `cli`, `js`, `tursopg` and `postgres` backends, and per test file with `--isolate`. Without `--isolate`, the `rust` backend does not use it |
 | `--postgres-dsn <URL>` | | | With `--backend postgres`: the URL of the PostgreSQL server, for example `postgres://sqltest@127.0.0.1:5432/postgres` |
@@ -71,12 +71,19 @@ sqltest run <PATHS>... [OPTIONS]
 The `rust` and `tursopg-embedded` backends run the tests in the runner process.
 The runner catches a panic, but a stack overflow, an abort or a segfault stops
 the run, and a hang blocks it. With `--isolate`, each test file runs in a child
-process: the same binary with the same options, for that one file. The runner
-kills a child after `--timeout` seconds. When a child stops before it completes
-the file, each test of the file that has no result fails. The reason tells what
-occurred, for example `timeout after 90s` or `process killed by signal 11`, and
-shows the last lines of the stderr of the child. Each child makes the default
-databases and fixtures that its file needs.
+process: the same binary with the same options, for that one file. A child runs
+one test at a time (`--jobs` sets the number of children), so the runner knows
+which test ran when the child stopped. The runner kills a child after
+`--timeout` seconds. On Unix, when a child stops abnormally, or when
+`--fail-fast` stops the run, the runner also kills the processes that the child
+started, for example tursodb. When a child stops before it completes the file, the test
+that ran fails. The reason tells what occurred, for example `timeout after 90s`
+or `process killed by signal 11`, and shows the last lines of the stderr of the
+child. An `@issue` test without an `expect @<backend>` block reproduces its
+issue instead (see Issue Tests in [dsl-spec.md](dsl-spec.md)). Each test of the
+file that did not start fails with `did not run: the process ended during test
+<name>: <cause>`. Each child makes the default databases and fixtures that its
+file needs.
 
 #### Examples
 

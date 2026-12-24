@@ -43,7 +43,14 @@ impl Default for PrettyOutput {
 }
 
 impl OutputFormat for PrettyOutput {
-    fn write_planned(&mut self, _file: &Path, _name: &str, _database: &DatabaseConfig) {}
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        _name: &str,
+        _database: &DatabaseConfig,
+        _crash_issue: Option<u64>,
+    ) {
+    }
 
     fn write_test(&mut self, result: &TestResult) {
         let file_str = result.file.display().to_string();

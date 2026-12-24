@@ -1,10 +1,9 @@
 use super::OutputFormat;
-use crate::isolate::ChildLine;
+use crate::isolate::{ChildLine, write_child_line};
 use crate::parser::ast::DatabaseConfig;
 use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// JSON output for machine consumption
@@ -59,7 +58,14 @@ struct JsonReport {
 }
 
 impl OutputFormat for JsonOutput {
-    fn write_planned(&mut self, _file: &Path, _name: &str, _database: &DatabaseConfig) {}
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        _name: &str,
+        _database: &DatabaseConfig,
+        _crash_issue: Option<u64>,
+    ) {
+    }
 
     fn write_test(&mut self, result: &TestResult) {
         let (outcome, reason) = match &result.outcome {
@@ -141,26 +147,23 @@ impl OutputFormat for JsonOutput {
 /// that the child wrote before a crash.
 pub(super) struct JsonLinesOutput;
 
-impl JsonLinesOutput {
-    fn write_line(&self, line: &ChildLine) {
-        let json = serde_json::to_string(line).expect("a child line serializes to JSON");
-        let mut stdout = std::io::stdout().lock();
-        // The parent sees a missing line as a missing result.
-        let _ = writeln!(stdout, "{json}");
-        let _ = stdout.flush();
-    }
-}
-
 impl OutputFormat for JsonLinesOutput {
-    fn write_planned(&mut self, _file: &Path, name: &str, database: &DatabaseConfig) {
-        self.write_line(&ChildLine::Planned {
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        name: &str,
+        database: &DatabaseConfig,
+        crash_issue: Option<u64>,
+    ) {
+        write_child_line(&ChildLine::Planned {
             name: name.to_string(),
             database: database.clone(),
+            crash_issue,
         });
     }
 
     fn write_test(&mut self, result: &TestResult) {
-        self.write_line(&ChildLine::Result(result.clone()));
+        write_child_line(&ChildLine::Result(result.clone()));
     }
 
     fn write_file(&mut self, result: &FileResult) {
@@ -170,7 +173,7 @@ impl OutputFormat for JsonLinesOutput {
     }
 
     fn write_summary(&mut self, _summary: &RunSummary) {
-        self.write_line(&ChildLine::Done);
+        write_child_line(&ChildLine::Done);
     }
 
     fn flush(&mut self) {}

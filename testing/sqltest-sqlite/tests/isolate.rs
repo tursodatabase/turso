@@ -97,3 +97,202 @@ fn isolate_fails_the_tests_of_a_crashed_or_hung_file_and_runs_the_other_files() 
         "{hangs}"
     );
 }
+
+const ISSUE_ABORTS: &str = r#"
+@database :memory:
+
+@issue 1
+test issue-aborts {
+    SELECT 'sqltest-debug-abort';
+}
+expect {
+    sqltest-debug-abort
+}
+"#;
+
+const ISSUE_HANGS: &str = r#"
+@database :memory:
+
+@issue 2
+test issue-hangs {
+    SELECT 'sqltest-debug-hang';
+}
+expect {
+    sqltest-debug-hang
+}
+"#;
+
+const ISSUE_ABORTS_WITH_RECORDED_ANSWER: &str = r#"
+@database :memory:
+
+@issue 3
+test issue-aborts-recorded {
+    SELECT 'sqltest-debug-abort';
+}
+expect {
+    sqltest-debug-abort
+}
+expect @rust {
+    wrong
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn isolate_counts_a_crash_or_hang_of_an_issue_test_as_a_reproduction() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("issue-aborts.sqltest"), ISSUE_ABORTS).unwrap();
+    std::fs::write(dir.path().join("issue-hangs.sqltest"), ISSUE_HANGS).unwrap();
+    std::fs::write(
+        dir.path().join("issue-aborts-recorded.sqltest"),
+        ISSUE_ABORTS_WITH_RECORDED_ANSWER,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sqltest"))
+        .args(["run", "--isolate", "--timeout", "2", "-o", "json"])
+        .arg(dir.path())
+        .env("SQLTEST_DEBUG_FAULTS", "1")
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A crash of a test with a recorded wrong answer is a new behavior: it fails.
+    assert_eq!(output.status.code(), Some(1), "stdout:\n{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let outcome = |name: &str| {
+        report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|file| file["results"].as_array().unwrap())
+            .find(|result| result["name"] == name)
+            .unwrap_or_else(|| panic!("no result for {name}: {report}"))["outcome"]
+            .clone()
+    };
+    assert_eq!(outcome("issue-aborts"), "known_issue");
+    assert_eq!(outcome("issue-hangs"), "known_issue");
+    assert_eq!(outcome("issue-aborts-recorded"), "failed");
+}
+
+const ISSUE_ABORTS_AND_ISSUE_FIXED: &str = r#"
+@database :memory:
+
+@issue 1
+test a-crashes {
+    SELECT 'sqltest-debug-abort';
+}
+expect {
+    sqltest-debug-abort
+}
+
+@issue 2
+test b-fixed {
+    SELECT 1;
+}
+expect {
+    1
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn isolate_does_not_count_a_test_that_did_not_start_as_a_reproduction() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("mask.sqltest"),
+        ISSUE_ABORTS_AND_ISSUE_FIXED,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sqltest"))
+        .args(["run", "--isolate", "--jobs", "4", "-o", "json"])
+        .arg(dir.path())
+        .env("SQLTEST_DEBUG_FAULTS", "1")
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout:\n{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let result = |name: &str| {
+        report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|file| file["results"].as_array().unwrap())
+            .find(|result| result["name"] == name)
+            .unwrap_or_else(|| panic!("no result for {name}: {report}"))
+            .clone()
+    };
+    assert_eq!(result("a-crashes")["outcome"], "known_issue");
+    // The child runs one test at a time: b-fixed ran before the crash and
+    // fails as fixed, or it did not start and fails as not run.
+    let fixed = result("b-fixed");
+    assert_eq!(fixed["outcome"], "failed", "{fixed}");
+    let reason = fixed["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("issue #2 fixed")
+            || reason.starts_with(
+                "did not run: the process ended during test a-crashes: process killed by signal 6"
+            ),
+        "{fixed}"
+    );
+}
+
+/// An engine that starts a process, which keeps running, and then aborts the
+/// runner process that started the engine.
+const ENGINE_ABORTS_ITS_RUNNER: &str = r#"#!/bin/sh
+sleep 1000 >/dev/null 2>&1 &
+echo $! > "$SQLTEST_TEST_PID_FILE"
+kill -ABRT $PPID
+sleep 5
+"#;
+
+#[cfg(unix)]
+#[test]
+fn isolate_kills_the_processes_that_a_crashed_child_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("passes.sqltest"), PASSES).unwrap();
+    let engine = dir.path().join("engine.sh");
+    std::fs::write(&engine, ENGINE_ABORTS_ITS_RUNNER).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pid_file = dir.path().join("engine.pid");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sqltest"))
+        .args(["run", "--isolate", "--jobs", "1", "--timeout", "30"])
+        .args(["--backend", "cli", "--binary"])
+        .arg(&engine)
+        .arg(dir.path().join("passes.sqltest"))
+        .env("SQLTEST_TEST_PID_FILE", &pid_file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim();
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let mut still_alive = alive();
+    for _ in 0..50 {
+        if !still_alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        still_alive = alive();
+    }
+    let _ = Command::new("kill").args(["-KILL", pid]).status();
+    assert!(!still_alive, "process {pid} of the engine still runs");
+}

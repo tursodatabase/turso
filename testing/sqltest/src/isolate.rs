@@ -1,11 +1,12 @@
 //! `sqltest run --isolate`: each test file runs in a child process, so that a
 //! crash or a hang of one file does not stop the other files.
 //!
-//! The child is the same binary with `--isolate-child`. It writes one JSON line
-//! for each test that it selected before any test runs, one line for each
-//! result, and a last line when the run is complete. The parent reads these
-//! lines after the child stops, and makes a failed result for each selected
-//! test that has no result.
+//! The child is the same binary with `--isolate-child` and `--jobs 1`. It
+//! writes one JSON line for each test that it selected before any test runs,
+//! one line when a test starts, one line for each result, and a last line when
+//! the run is complete. The parent reads these lines after the child stops. A
+//! test that started and has no result gets the outcome of the crash. A
+//! selected test that did not start fails.
 
 use crate::backends::BackendError;
 use crate::output::OutputFormat;
@@ -14,6 +15,7 @@ use crate::runner::{FileResult, LoadedTests, TestOutcome, TestResult};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -31,11 +33,29 @@ pub(crate) enum ChildLine {
     Planned {
         name: String,
         database: DatabaseConfig,
+        /// The issue that a crash or a timeout of this test reproduces: the
+        /// test has `@issue` and no recorded wrong answer
+        crash_issue: Option<u64>,
+    },
+    /// A test that starts now
+    Started {
+        name: String,
+        database: DatabaseConfig,
     },
     /// The result of one test
     Result(TestResult),
     /// The child completed the run and wrote all results
     Done,
+}
+
+/// Write one line of a child to stdout at once, so that the parent gets the
+/// lines that the child wrote before a crash.
+pub(crate) fn write_child_line(line: &ChildLine) {
+    let json = serde_json::to_string(line).expect("a child line serializes to JSON");
+    let mut stdout = std::io::stdout().lock();
+    // The parent sees a missing line as a missing result.
+    let _ = writeln!(stdout, "{json}");
+    let _ = stdout.flush();
 }
 
 /// How a child stopped before it completed the run.
@@ -148,12 +168,18 @@ async fn run_child(exe: &Path, run: &IsolatedRun, path: &Path) -> Result<FileRes
     let stderr = stderr.await.expect("the stderr reader does not panic");
 
     let mut planned = Vec::new();
+    let mut started = Vec::new();
     let mut results = Vec::new();
     let mut done = false;
     // A line that is not JSON is output of the engine, not of the runner.
     for line in String::from_utf8_lossy(&stdout).lines() {
         match serde_json::from_str::<ChildLine>(line) {
-            Ok(ChildLine::Planned { name, database }) => planned.push((name, database)),
+            Ok(ChildLine::Planned {
+                name,
+                database,
+                crash_issue,
+            }) => planned.push((name, database, crash_issue)),
+            Ok(ChildLine::Started { name, database }) => started.push((name, database)),
             Ok(ChildLine::Result(result)) => results.push(result),
             Ok(ChildLine::Done) => done = true,
             Err(_) => {}
@@ -161,16 +187,16 @@ async fn run_child(exe: &Path, run: &IsolatedRun, path: &Path) -> Result<FileRes
     }
     if !done {
         for result in &results {
-            if let Some(index) = planned
-                .iter()
-                .position(|(name, database)| *name == result.name && *database == result.database)
-            {
+            if let Some(index) = planned.iter().position(|(name, database, _)| {
+                *name == result.name && *database == result.database
+            }) {
                 planned.swap_remove(index);
             }
         }
         results.extend(unfinished_results(
             path,
             planned,
+            &started,
             &end,
             &stderr,
             start.elapsed(),
@@ -222,12 +248,15 @@ fn read_all(
 }
 
 /// The results of a file whose child stopped before it completed the run:
-/// a failed result for each test in `missing`, or one failed result for the
-/// file when `missing` is empty. The reason tells how the child stopped and
-/// shows the last lines of its stderr.
+/// a result for each test in `missing`, or one failed result for the file
+/// when `missing` is empty. A missing test that `started` ran when the child
+/// stopped: it gets the outcome of the crash, which tells how the child
+/// stopped and shows the last lines of its stderr. A missing test that did not
+/// start fails and names the test that ran.
 fn unfinished_results(
     file: &Path,
-    missing: Vec<(String, DatabaseConfig)>,
+    missing: Vec<(String, DatabaseConfig, Option<u64>)>,
+    started: &[(String, DatabaseConfig)],
     end: &ChildEnd,
     stderr: &[u8],
     duration: Duration,
@@ -240,31 +269,52 @@ fn unfinished_results(
     let lines: Vec<&str> = stderr.lines().collect();
     let tail = lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..].join("\n");
     let reason = if tail.is_empty() {
-        cause
+        cause.clone()
     } else {
         format!("{cause}\nlast lines of stderr:\n{tail}")
     };
-    let missing = if missing.is_empty() {
-        vec![(
-            "(process)".to_string(),
-            DatabaseConfig {
+    if missing.is_empty() {
+        return vec![TestResult {
+            name: "(process)".to_string(),
+            file: PathBuf::from(file),
+            database: DatabaseConfig {
                 location: DatabaseLocation::Memory,
                 readonly: false,
             },
-        )]
-    } else {
-        missing
-    };
+            outcome: TestOutcome::Failed { reason },
+            duration,
+        }];
+    }
+    let running = missing
+        .iter()
+        .position(|(name, database, _)| started.iter().any(|(n, d)| n == name && d == database));
+    let running_name = running.map(|index| missing[index].0.clone());
     missing
         .into_iter()
-        .map(|(name, database)| TestResult {
-            name,
-            file: PathBuf::from(file),
-            database,
-            outcome: TestOutcome::Failed {
-                reason: reason.clone(),
-            },
-            duration,
+        .enumerate()
+        .map(|(index, (name, database, crash_issue))| {
+            let ran = running == Some(index);
+            let outcome = match crash_issue {
+                Some(issue) if ran => TestOutcome::KnownIssue { issue },
+                _ if ran => TestOutcome::Failed {
+                    reason: reason.clone(),
+                },
+                _ => TestOutcome::Failed {
+                    reason: match &running_name {
+                        Some(running) => {
+                            format!("did not run: the process ended during test {running}: {cause}")
+                        }
+                        None => format!("did not run: the process ended between tests: {reason}"),
+                    },
+                },
+            };
+            TestResult {
+                name,
+                file: PathBuf::from(file),
+                database,
+                outcome,
+                duration,
+            }
         })
         .collect()
 }

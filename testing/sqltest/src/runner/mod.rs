@@ -1107,6 +1107,9 @@ pub struct RunnerConfig {
     cross_check_binary: Option<PathBuf>,
     /// Stop the run at the first failed test or error
     fail_fast: bool,
+    /// Write a line to stdout when a test starts, for the parent of an
+    /// isolated run
+    report_starts: bool,
 }
 
 impl Default for RunnerConfig {
@@ -1119,6 +1122,7 @@ impl Default for RunnerConfig {
             snapshot_filter: None,
             cross_check_binary: None,
             fail_fast: false,
+            report_starts: false,
         }
     }
 }
@@ -1156,6 +1160,11 @@ impl RunnerConfig {
 
     pub(crate) fn with_fail_fast(mut self, fail_fast: bool) -> Self {
         self.fail_fast = fail_fast;
+        self
+    }
+
+    pub(crate) fn with_report_starts(mut self, report_starts: bool) -> Self {
+        self.report_starts = report_starts;
         self
     }
 }
@@ -1365,8 +1374,15 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         for (test, options) in jobs {
             let backend = Arc::clone(&self.backend);
             let semaphore = Arc::clone(&self.semaphore);
+            let report_starts = self.config.report_starts;
             futures.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire_owned().await.unwrap();
+                if report_starts {
+                    crate::isolate::write_child_line(&crate::isolate::ChildLine::Started {
+                        name: test.name().to_string(),
+                        database: options.db_config.clone(),
+                    });
+                }
                 run_single(backend, test, options).await
             }));
         }
@@ -1468,21 +1484,21 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         // the process, and the parent of an isolated run must know which tests
         // did not report a result.
         for (tests, snapshots, matrices) in &jobs {
-            let names = tests
+            let planned = tests
                 .iter()
-                .map(|(test, options)| (test.name(), options))
+                .map(|(test, options)| planned_test(test, options))
                 .chain(
                     snapshots
                         .iter()
-                        .map(|(test, options)| (test.name(), options)),
+                        .map(|(test, options)| planned_test(test, options)),
                 )
                 .chain(
                     matrices
                         .iter()
-                        .map(|(test, options)| (test.name(), options)),
+                        .map(|(test, options)| planned_test(test, options)),
                 );
-            for (name, options) in names {
-                output.write_planned(&options.file_path, name, &options.db_config);
+            for (name, options, crash_issue) in planned {
+                output.write_planned(&options.file_path, name, &options.db_config, crash_issue);
             }
         }
         output.flush();
@@ -1669,6 +1685,19 @@ pub fn summarize(start: Instant, results: &[FileResult]) -> RunSummary {
 
     summary.duration = start.elapsed();
     summary
+}
+
+/// The name of a selected test and the issue that a crash or a timeout of
+/// the test reproduces, if any.
+fn planned_test<'a, T: Runnable>(
+    test: &'a T,
+    options: &'a RunOptions,
+) -> (&'a str, &'a RunOptions, Option<u64>) {
+    let crash_issue = match test.abnormal_end_outcome("the process ended", options) {
+        TestOutcome::KnownIssue { issue } => Some(issue),
+        _ => None,
+    };
+    (test.name(), options, crash_issue)
 }
 
 #[cfg(test)]

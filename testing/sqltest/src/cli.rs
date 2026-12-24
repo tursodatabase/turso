@@ -481,8 +481,10 @@ async fn run_tests(
             binary.clone().into(),
             "--node".into(),
             node.clone().into(),
+            // One test at a time, so that the parent knows which test ran
+            // when the child stopped.
             "--jobs".into(),
-            jobs.to_string().into(),
+            "1".into(),
             "--timeout".into(),
             timeout.to_string().into(),
             "--snapshot-mode".into(),
@@ -529,7 +531,8 @@ async fn run_tests(
         .with_max_jobs(jobs)
         .with_mvcc(mvcc)
         .with_snapshot_update_mode(snapshot_mode)
-        .with_fail_fast(fail_fast);
+        .with_fail_fast(fail_fast)
+        .with_report_starts(isolate_child);
     if let Some(f) = filter {
         config = config.with_filter(f);
     }
