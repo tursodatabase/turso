@@ -39,7 +39,10 @@ struct UnusedDescriptor {
 
 /// An open file and its lock on the whole file. Files of the same process do not exclude each
 /// other. The process keeps its lock on the inode until the last file that holds one releases it.
-pub(super) struct LockableFile {
+///
+/// An `IO` backend that takes no locks must also open its files with this type. Otherwise the close
+/// of such a file removes the lock that another backend holds on the same inode.
+pub struct LockableFile {
     /// `None` only while the file is dropped.
     file: Option<File>,
     path: String,
@@ -48,7 +51,7 @@ pub(super) struct LockableFile {
 }
 
 impl LockableFile {
-    pub(super) fn open(path: &str, flags: OpenFlags) -> Result<Self> {
+    pub fn open(path: &str, flags: OpenFlags) -> Result<Self> {
         let read_only = flags.contains(OpenFlags::ReadOnly);
         let file = match take_unused_descriptor(path, read_only) {
             Some(file) => file,

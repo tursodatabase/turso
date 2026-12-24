@@ -28,6 +28,7 @@ cfg_block! {
         #[cfg(feature = "fs")]
         pub use unix::UnixIO;
         pub use unix::UnixIO as PlatformIO;
+        pub use unix_lock::LockableFile;
         pub use PlatformIO as SyscallIO;
     }
 
