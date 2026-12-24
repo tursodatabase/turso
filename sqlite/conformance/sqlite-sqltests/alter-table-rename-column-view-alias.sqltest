@@ -1652,6 +1652,31 @@ expect {
     7
 }
 
+# A column of a FROM subquery in a trigger can take its name from a name that
+# the rename changes, as `new.a` or a column of an outer SELECT. A name of the
+# old column through that subquery then names no column, so the rename fails,
+# as in SQLite.
+test rename-column-refuses-trigger-name-through-a-subquery-of-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT s.a FROM (SELECT new.a) AS s; END;
+    ALTER TABLE t RENAME COLUMN a TO x;
+}
+expect error {
+    error in trigger g after rename: no such column: s.a
+}
+
+test rename-column-refuses-trigger-name-through-a-subquery-of-an-outer-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON w BEGIN INSERT INTO log SELECT (SELECT s.a FROM (SELECT t.a) AS s) FROM t; END;
+    ALTER TABLE t RENAME COLUMN a TO x;
+}
+expect error {
+    error in trigger g after rename: no such column: s.a
+}
+
 # The body of a TEMP view gives its columns. The schema of temp does not give
 # the columns of a table of main, so a TEMP view or trigger that reads such a
 # TEMP view takes the new name through it, as through a view of main.

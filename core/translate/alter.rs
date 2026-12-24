@@ -3478,6 +3478,20 @@ impl TargetQualifiers {
             column,
         )
     }
+
+    /// Whether `qualifier`, with the database qualifier `database`, names a
+    /// FROM item in scope that the rename knows has no column `column`.
+    fn names_item_without_column(
+        &self,
+        database: Option<&str>,
+        qualifier: &str,
+        column: &str,
+    ) -> bool {
+        self.scopes
+            .iter()
+            .flatten()
+            .any(|item| item.is_named_without_column(database, qualifier, column))
+    }
 }
 
 /// The table or view `table_name`, with the database qualifier
@@ -4432,6 +4446,19 @@ impl TriggerColumnRename<'_> {
                     } else {
                         return Err(no_such_column_error(&error_column_ref));
                     }
+                } else if mode.rewritten_name().is_none()
+                    && from_target_qualifiers.names_item_without_column(
+                        database.as_deref(),
+                        &ns_norm,
+                        old_col_norm,
+                    )
+                {
+                    // A column of a FROM subquery can take its name from a
+                    // name that the rename changed, as `new.a` in
+                    // `(SELECT new.a) AS s`. Then a name of the old column
+                    // through that subquery, as `s.a`, names no column in
+                    // the rewritten trigger, and SQLite refuses the rename.
+                    return Err(no_such_column_error(&error_column_ref));
                 }
             }
             ast::Expr::Id(col) => {
