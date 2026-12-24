@@ -1242,6 +1242,26 @@ expect {
     1
 }
 
+# A CTE hides the table with the same name in each SELECT inside the SELECT
+# of its WITH clause, as in SQLite.
+test rename-column-keeps-view-subquery-references-to-a-cte-of-an-outer-select {
+    CREATE TABLE t(a);
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES (1);
+    CREATE VIEW v AS WITH t AS (SELECT a FROM u) SELECT * FROM (SELECT a FROM t);
+    CREATE VIEW v2 AS WITH t AS (SELECT a FROM u) SELECT (SELECT a FROM t) AS x FROM u;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v', 'v2') ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM v2;
+}
+expect {
+    CREATE VIEW v AS WITH t AS (SELECT a FROM u) SELECT * FROM (SELECT a FROM t)
+    CREATE VIEW v2 AS WITH t AS (SELECT a FROM u) SELECT (SELECT a FROM t) AS x FROM u
+    1
+    1
+}
+
 # A table-valued function has the columns of its table, so `value` names
 # the column of json_each in the subquery, in a view and in a trigger.
 test rename-column-keeps-references-to-a-column-of-a-table-valued-function {
