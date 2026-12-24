@@ -338,111 +338,94 @@ You can use the `Rc<Connection>` to query the same underlying connection that cr
 **NOTE**: Requires 'vfs' feature enabled.
 
 ```rust
-use turso_ext::{ExtResult, VfsDerive, VfsExtension, VfsFile, Callback};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use turso_ext::{BufferRef, Callback, ExtResult, ResultCode, VfsDerive, VfsExtension, VfsFile};
 
-/// Your struct must also impl Default
+/// Keeps its files in memory. The struct must implement `Default`.
 #[derive(VfsDerive, Default)]
-pub struct TestFS {
-    callbacks: CallbackQueue,
+struct ExampleVfs {
+    files: Mutex<HashMap<String, ExampleFile>>,
 }
 
-impl VfsExtension for TestFS {
-    const NAME: &'static str = "testvfs";
-    type File = TestFile;
-    fn run_once(&self) -> ExtResult<()> {
-        log::debug!("running once with testing VFS");
-        self.callbacks.process_all();
-        Ok(())
-    }
+#[derive(Clone, Default)]
+struct ExampleFile(Arc<Mutex<Vec<u8>>>);
 
-    fn open_file(&self, path: &str, flags: i32, _direct: bool) -> ExtResult<Self::File> {
-        let _ = env_logger::try_init();
-        log::debug!("opening file with testing VFS: {path} flags: {flags}");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(flags & 1 != 0)
-            .open(path)
-            .map_err(|_| ResultCode::Error)?;
-        Ok(TestFile {
-            file,
-            io: self.callbacks.clone(),
-        })
+impl VfsExtension for ExampleVfs {
+    const NAME: &'static str = "example";
+    type File = ExampleFile;
+
+    fn open_file(&self, path: &str, flags: i32, _direct: bool) -> ExtResult<ExampleFile> {
+        let mut files = self.files.lock().map_err(|_| ResultCode::Error)?;
+        let create = flags & 1 != 0;
+        if !create && !files.contains_key(path) {
+            return Err(ResultCode::NotFound);
+        }
+        Ok(files.entry(path.to_string()).or_default().clone())
     }
 
     fn remove_file(&self, path: &str) -> ExtResult<()> {
-        let _ = env_logger::try_init();
-        log::debug!("remove file with testing VFS: {path}");
-        std::fs::remove_file(path).map_err(|_| ResultCode::Error)
+        let mut files = self.files.lock().map_err(|_| ResultCode::Error)?;
+        files.remove(path).map(|_| ()).ok_or(ResultCode::NotFound)
     }
 }
 
-impl VfsFile for TestFile {
-    fn read(&mut self, mut buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
-        log::debug!(
-            "reading file with testing VFS: bytes: {} offset: {}",
-            buf.len(),
-            offset
-        );
-        if self.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-            return Err(ResultCode::Error);
-        }
-        let len = buf.len();
-        let buf = buf.as_mut_slice();
-        let res = self
-            .file
-            .read(&mut buf[..len])
-            .map_err(|_| ResultCode::Error)
-            .map(|n| n as i32)?;
-        self.io.enqueue(cb, res);
+impl VfsFile for ExampleFile {
+    // No other process can open these files, so there is nothing to lock. A VFS that
+    // stores files on disk must lock them here.
+    fn lock(&mut self, _exclusive: bool) -> ExtResult<()> {
         Ok(())
     }
 
-    fn write(&mut self, buf: turso_ext::BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
-        log::debug!(
-            "writing to file with testing VFS: bytes: {} offset: {offset}",
-            buf.len()
-        );
-        if self.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-            return Err(ResultCode::Error);
+    fn unlock(&self) -> ExtResult<()> {
+        Ok(())
+    }
+
+    fn read(&mut self, mut buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
+        let data = self.0.lock().map_err(|_| ResultCode::Error)?;
+        let start = data.len().min(offset as usize);
+        let len = buf.len().min(data.len() - start);
+        buf[..len].copy_from_slice(&data[start..start + len]);
+        drop(data);
+        cb(len as i32);
+        Ok(())
+    }
+
+    fn write(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()> {
+        let mut data = self.0.lock().map_err(|_| ResultCode::Error)?;
+        let start = offset as usize;
+        let end = start + buf.len();
+        if data.len() < end {
+            data.resize(end, 0);
         }
-        let len = buf.len();
-        let n = self
-            .file
-            .write(&buf[..len])
-            .map_err(|_| ResultCode::Error)
-            .map(|n| n as i32)?;
-        self.io.enqueue(cb, n);
+        data[start..end].copy_from_slice(&buf);
+        drop(data);
+        cb(buf.len() as i32);
         Ok(())
     }
 
     fn sync(&self, cb: Callback) -> ExtResult<()> {
-        log::debug!("syncing file with testing VFS");
-        self.file.sync_all().map_err(|_| ResultCode::Error)?;
-        self.io.enqueue(cb, 0);
+        cb(0);
         Ok(())
     }
 
     fn truncate(&self, len: i64, cb: Callback) -> ExtResult<()> {
-        log::debug!("truncating file with testing VFS to length: {len}");
-        self.file
-            .set_len(len as u64)
-            .map_err(|_| ResultCode::Error)?;
-        self.io.enqueue(cb, 0);
+        self.0.lock().map_err(|_| ResultCode::Error)?.resize(len as usize, 0);
+        cb(0);
         Ok(())
     }
 
     fn size(&self) -> i64 {
-        self.file.metadata().map(|m| m.len() as i64).unwrap_or(-1)
+        self.0.lock().map_or(-1, |data| data.len() as i64)
     }
 }
 ```
 
 #### File locking
 
-The example above does not lock its files, so only one process at a time can use a database through it.
-If two processes write the same database without a lock, committed rows are lost. To prevent this,
-implement `VfsFile::lock` and `VfsFile::unlock`:
+`VfsFile::lock` and `VfsFile::unlock` are required. The example above keeps its files in memory, so
+no other process can open them and there is nothing to lock. If other processes can open your files,
+lock them. If two processes write the same database without a lock, committed rows are lost.
 
 - Turso calls `lock` each time it opens a file for writing through the VFS: the database, the WAL, the MVCC log, and the temporary files of sorts, hash joins and `VACUUM`.
 - Do not wait for the lock. If another process holds it, return `ResultCode::Busy`, and the open fails with a busy error.

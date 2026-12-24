@@ -47,15 +47,11 @@ pub trait VfsFile: Send + Sync {
     /// the open fails with a busy error. Turso can open the same file more than once in one
     /// process, and all of these opens must get the lock.
     ///
-    /// The default does nothing. With it, two processes can write the same database and lose
-    /// committed rows.
-    fn lock(&mut self, _exclusive: bool) -> ExtResult<()> {
-        Ok(())
-    }
+    /// If this returns `Ok` without a lock, two processes can write the same database and lose
+    /// committed rows. Do that only if no other process can open the file.
+    fn lock(&mut self, exclusive: bool) -> ExtResult<()>;
     /// Release the lock. Turso calls this before `close`, and only if `lock` returned `Ok`.
-    fn unlock(&self) -> ExtResult<()> {
-        Ok(())
-    }
+    fn unlock(&self) -> ExtResult<()>;
     fn read(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()>;
     fn write(&mut self, buf: BufferRef, offset: i64, cb: Callback) -> ExtResult<()>;
     fn sync(&self, cb: Callback) -> ExtResult<()>;
