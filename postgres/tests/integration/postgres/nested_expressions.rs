@@ -4,22 +4,82 @@ use turso_core::{Database, MemoryIO, OpenOptions};
 /// tursopg runs each statement on a thread with a 2 MiB stack.
 const WORKER_STACK: usize = 2 << 20;
 
-/// The deepest `1+(1+(...))` that the expression depth limit of 100 allows:
-/// each level adds two levels of expression.
-const DEEPEST_ARITHMETIC: usize = 49;
-
-/// The deepest `1+(1+(...))` that pg_query's protobuf decoder reads. Deeper gives 0A000.
-const DEEPEST_DECODED_ARITHMETIC: usize = 46;
-
-/// The translator of the PostgreSQL parse tree recurses one time for each
-/// level of a nested expression. In a debug build, 44 levels of nested
-/// arithmetic overflowed a 2 MiB stack and stopped the process. Each
-/// depth up to the limit must give a result.
 #[test]
 fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
+    on_worker_stack(|conn| {
+        // The first addition has height two. Every other addition also
+        // needs parentheses around its right operand.
+        for depth in 1..=50 {
+            let sql = format!("SELECT {}1{}", "1+(".repeat(depth), ")".repeat(depth));
+            conn.execute(sql)
+                .unwrap_or_else(|err| panic!("depth {depth}: {err}"));
+        }
+        let sql = format!("SELECT {}1{}", "1+(".repeat(51), ")".repeat(51));
+        assert_eq!(conn.execute(sql).unwrap_err().sqlstate, "54001");
+    });
+}
+
+#[test]
+fn scalar_subqueries_run_on_a_worker_stack() {
+    on_worker_stack(|conn| {
+        for depth in [16, 64] {
+            // The cast requires the PostgreSQL parser in the embedded path.
+            let sql = format!("SELECT {}", scalar(depth));
+            conn.execute(&sql).unwrap();
+            conn.inner().execute(&sql).unwrap();
+        }
+        conn.execute(format!("PREPARE p AS SELECT {}", scalar(64)))
+            .unwrap();
+        conn.execute("EXECUTE p").unwrap();
+        conn.execute(format!("SELECT {} AS x INTO c", scalar(64)))
+            .unwrap();
+    });
+}
+
+#[test]
+fn nested_exists_can_select_no_columns() {
+    on_worker_stack(|conn| {
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        let sql = format!(
+            "SELECT {}true{}",
+            "EXISTS (SELECT FROM t WHERE ".repeat(32),
+            ")".repeat(32)
+        );
+        conn.execute(sql).unwrap();
+    });
+}
+
+#[test]
+fn excess_depth_does_not_stop_the_worker() {
+    on_worker_stack(|conn| {
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        let subquery = scalar(400);
+        let sum = format!("{}1{}", "1+(".repeat(1000), ")".repeat(1000));
+        for sql in [
+            format!("SELECT {}", scalar(100)),
+            format!("PREPARE p AS SELECT {subquery}"),
+            format!("CREATE POLICY p ON t USING (x = {subquery})"),
+            format!("CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT {subquery}'"),
+            format!("CREATE TABLE c (x int DEFAULT {sum})"),
+            format!("SELECT {}", scalar(2800)),
+            format!("SELECT {}", scalar(10_000)),
+        ] {
+            let err = conn.execute(&sql).unwrap_err();
+            assert_eq!(err.sqlstate, "54001", "{}: {err}", &sql[..24]);
+            assert_eq!(err.message, "stack depth limit exceeded");
+            conn.execute("SELECT 42::bigint").unwrap();
+        }
+    });
+}
+
+fn scalar(depth: usize) -> String {
+    format!("{}1::bigint{}", "(SELECT ".repeat(depth), ")".repeat(depth))
+}
+
+fn on_worker_stack(test: impl FnOnce(&turso_pg::Connection) + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(WORKER_STACK)
-        .spawn(|| {
+        .spawn(move || {
             let db = Database::open(
                 Arc::new(MemoryIO::new()),
                 ":memory:",
@@ -27,16 +87,7 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
             )
             .unwrap();
             let conn = turso_pg::Connection::connect(&db).unwrap();
-            for depth in 1..=DEEPEST_ARITHMETIC {
-                let sql = format!("SELECT {}1{}", "1+(".repeat(depth), ")".repeat(depth));
-                match conn.execute(&sql) {
-                    Ok(_) => assert!(depth <= DEEPEST_DECODED_ARITHMETIC, "depth {depth}"),
-                    Err(err) if depth > DEEPEST_DECODED_ARITHMETIC => {
-                        assert_eq!(err.sqlstate, "0A000", "depth {depth}: {err}")
-                    }
-                    Err(err) => panic!("depth {depth}: {err}"),
-                }
-            }
+            test(&conn);
         })
         .expect("failed to spawn worker thread")
         .join()
