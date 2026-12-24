@@ -7120,3 +7120,46 @@ test gencol_strict_virtual_type_check_before_rowid_conflict {
 expect error {
     cannot store TEXT value in INT column t3.h
 }
+
+# OR REPLACE puts the DEFAULT of a column in place of a NULL. The DEFAULT 7 of
+# the REAL column becomes 7.0 before the generated columns read it, so the
+# index and the STORED column hold '7.0'.
+test gencol_strict_update_or_replace_converts_default {
+    CREATE TABLE t4(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED) STRICT;
+    CREATE INDEX t4v ON t4(v);
+    INSERT INTO t4(a) VALUES (1);
+    UPDATE OR REPLACE t4 SET a = NULL;
+    SELECT a, v, s FROM t4;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}
+
+# A DEFAULT of a wrong type fails for its own column, before the generated
+# column that reads it.
+test gencol_strict_update_or_replace_checks_type_of_default {
+    CREATE TABLE t5(a INT NOT NULL DEFAULT 'x', v INT AS (a) NOT NULL) STRICT;
+    INSERT INTO t5(a) VALUES (1);
+    UPDATE OR REPLACE t5 SET a = NULL;
+}
+expect error {
+    cannot store TEXT value in INT column t5.a
+}
+
+# The NOT NULL checks of an UPDATE come after its BEFORE triggers, and so does
+# the conversion of the DEFAULT.
+test gencol_update_or_replace_converts_default_after_before_trigger {
+    CREATE TABLE t6(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED);
+    CREATE INDEX t6v ON t6(v);
+    CREATE TRIGGER t6bu BEFORE UPDATE ON t6 BEGIN SELECT 1; END;
+    INSERT INTO t6(a) VALUES (1);
+    UPDATE OR REPLACE t6 SET a = NULL;
+    SELECT a, v, s FROM t6;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}
