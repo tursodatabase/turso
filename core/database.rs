@@ -470,8 +470,7 @@ pub(crate) enum DbHeaderReadState {
 pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
-    /// Pager built; no read-tx yet. Begins the read-tx for the page-1 read, and
-    /// waits while a blocking checkpoint holds the WAL reader barrier.
+    /// Pager built; no read-tx yet. Begins the read-tx for the page-1 read.
     BeginReadTx { pager: Arc<Pager>, attempts: u32 },
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
     /// The pager is in the `Arc` that the callers keep, so that it is not
@@ -2000,6 +1999,54 @@ impl Database {
         Ok(())
     }
 
+    /// Checks the page codec against the database header and returns the
+    /// auto-vacuum mode that the header declares.
+    fn auto_vacuum_mode_from_header(
+        &self,
+        pager: &Pager,
+        header: &DatabaseHeader,
+    ) -> Result<AutoVacuumMode> {
+        if self.initialized() {
+            let page_transform = pager.io_ctx.read().page_transform().clone();
+            if let PageTransform::Codec(codec) = page_transform {
+                let bootstrap_page_size = pager.get_page_size_unchecked().get() as usize;
+                let bootstrap_reserved_space = pager.get_reserved_space().ok_or_else(|| {
+                    LimboError::InternalError(
+                        "page codec reserved space was not initialized".to_string(),
+                    )
+                })?;
+                let decoded_page_size = header.page_size.get() as usize;
+                if decoded_page_size != bootstrap_page_size {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec bootstrap page size {bootstrap_page_size} does not match decoded page-1 size {decoded_page_size}"
+                    )));
+                }
+                if header.reserved_space != bootstrap_reserved_space {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec bootstrap reserved space {bootstrap_reserved_space} does not match decoded page-1 reserved space {}",
+                        header.reserved_space
+                    )));
+                }
+                let required_reserved_space = codec.required_reserved_bytes();
+                if header.reserved_space != required_reserved_space {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec requires exactly {required_reserved_space} reserved bytes, but decoded page 1 provides {}",
+                        header.reserved_space
+                    )));
+                }
+            }
+        }
+        if header.vacuum_mode_largest_root_page.get() > 0 {
+            if header.incremental_vacuum_enabled.get() > 0 {
+                Ok(AutoVacuumMode::Incremental)
+            } else {
+                Ok(AutoVacuumMode::Full)
+            }
+        } else {
+            Ok(AutoVacuumMode::None)
+        }
+    }
+
     /// Necessary Pager initialization, so that we are prepared to read from Page 1.
     /// For encrypted databases, the encryption key must be provided to properly decrypt page 1.
     /// Blocking shim over [`Database::_init_nonblock`], retained for the
@@ -2011,30 +2058,9 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
     ) -> Result<Arc<Pager>> {
         let mut st = InitState::default();
-        let mut barrier_waits = 0u32;
-        let result = self.io.block(|| {
-            let result = self._init_nonblock(&mut st, encryption_key, page_codec.as_ref());
-            if let Ok(IOResult::IO(io)) = &result {
-                if io.is_explicit_yield() {
-                    // The wait is for a blocking checkpoint of another connection, not
-                    // for IO. Give its thread time with the backoff of
-                    // `Wal::begin_read_tx` (about 10 seconds in total), then return
-                    // Busy: a caller that drives the checkpoint on this thread cannot
-                    // advance it while this function blocks.
-                    barrier_waits += 1;
-                    if barrier_waits > 100 {
-                        return Err(LimboError::Busy.into());
-                    }
-                    if barrier_waits < 10 {
-                        self.io.yield_now();
-                    } else {
-                        let delay_us = ((barrier_waits - 9) * (barrier_waits - 9) * 39) as u64;
-                        self.io.sleep(std::time::Duration::from_micros(delay_us));
-                    }
-                }
-            }
-            result
-        });
+        let result = self
+            .io
+            .block(|| self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()));
         if result.is_err() {
             st.cancel();
         }
@@ -2074,11 +2100,22 @@ impl Database {
                             let pager = pager.clone();
                             *st = InitState::ReadPage1 { pager };
                         }
-                        // A blocking checkpoint of another connection holds the WAL
-                        // reader barrier. Wait for it: yield so that the caller can run
-                        // the checkpoint, then begin the read transaction again.
+                        // A blocking MVCC checkpoint of another connection holds the WAL
+                        // reader barrier. Do not wait for it and do not read page 1: the
+                        // MVCC store keeps the committed database header in memory.
                         Err(LimboError::Busy) if pager.blocked_by_wal_reader_barrier() => {
-                            return Ok(IOResult::IO(IOCompletions(Completion::new_yield())));
+                            let header = self.get_mv_store().as_ref().and_then(|mv_store| {
+                                mv_store.with_header(|header| *header, None).ok()
+                            });
+                            let Some(header) = header else {
+                                return Err(LimboError::Busy.into());
+                            };
+                            let mode = self.auto_vacuum_mode_from_header(pager, &header)?;
+                            pager.set_auto_vacuum_mode(mode);
+                            let InitState::BeginReadTx { pager, .. } = std::mem::take(st) else {
+                                unreachable!("state is BeginReadTx");
+                            };
+                            return Ok(IOResult::Done(pager));
                         }
                         // Under heavy same-process connection churn, the shared WAL
                         // bootstrap path can briefly contend on short-lived in-process
@@ -2101,57 +2138,12 @@ impl Database {
                     // once the read completes or errors.
                     let mode = match HeaderRef::from_pager(pager) {
                         Ok(IOResult::Done(header_ref)) => {
-                            let header = header_ref.borrow();
-                            let validate_codec_header = || -> Result<()> {
-                                if self.initialized() {
-                                    let page_transform =
-                                        pager.io_ctx.read().page_transform().clone();
-                                    if let PageTransform::Codec(codec) = page_transform {
-                                        let bootstrap_page_size =
-                                            pager.get_page_size_unchecked().get() as usize;
-                                        let bootstrap_reserved_space =
-                                            pager.get_reserved_space().ok_or_else(|| {
-                                                LimboError::InternalError(
-                                                    "page codec reserved space was not initialized"
-                                                        .to_string(),
-                                                )
-                                            })?;
-                                        let decoded_page_size = header.page_size.get() as usize;
-                                        if decoded_page_size != bootstrap_page_size {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec bootstrap page size {bootstrap_page_size} does not match decoded page-1 size {decoded_page_size}"
-                                            )));
-                                        }
-                                        if header.reserved_space != bootstrap_reserved_space {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec bootstrap reserved space {bootstrap_reserved_space} does not match decoded page-1 reserved space {}",
-                                                header.reserved_space
-                                            )));
-                                        }
-                                        let required_reserved_space =
-                                            codec.required_reserved_bytes();
-                                        if header.reserved_space != required_reserved_space {
-                                            return Err(LimboError::InvalidArgument(format!(
-                                                "page codec requires exactly {required_reserved_space} reserved bytes, but decoded page 1 provides {}",
-                                                header.reserved_space
-                                            )));
-                                        }
-                                    }
+                            match self.auto_vacuum_mode_from_header(pager, header_ref.borrow()) {
+                                Ok(mode) => mode,
+                                Err(err) => {
+                                    pager.end_read_tx();
+                                    return Err(err.into());
                                 }
-                                Ok(())
-                            };
-                            if let Err(err) = validate_codec_header() {
-                                pager.end_read_tx();
-                                return Err(err.into());
-                            }
-                            if header.vacuum_mode_largest_root_page.get() > 0 {
-                                if header.incremental_vacuum_enabled.get() > 0 {
-                                    AutoVacuumMode::Incremental
-                                } else {
-                                    AutoVacuumMode::Full
-                                }
-                            } else {
-                                AutoVacuumMode::None
                             }
                         }
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),

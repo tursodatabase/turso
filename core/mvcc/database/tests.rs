@@ -4117,13 +4117,11 @@ mod count_checkpoint_hooks {
         pub(super) reader_in_hook: Mutex<Option<Arc<Pager>>>,
         /// The result of the read tx that `on_checkpoint_start` began.
         pub(super) reader_in_hook_result: Mutex<Option<Result<()>>>,
-        /// `on_checkpoint_start` starts a connection open on this database.
+        /// `on_checkpoint_start` opens a connection on this database with a blocking
+        /// `connect()`.
         pub(super) connect_in_hook: Mutex<Option<Arc<Database>>>,
-        /// The open that `on_checkpoint_start` started: `Ok(true)` if it waits on an
-        /// explicit yield, `Ok(false)` if it finished.
-        pub(super) connect_in_hook_result: Mutex<Option<Result<bool>>>,
-        /// The state of the open that `on_checkpoint_start` started.
-        pub(super) connect_in_hook_state: Mutex<Option<crate::ConnectAsyncState>>,
+        /// The result of the open that `on_checkpoint_start` made.
+        pub(super) connect_in_hook_result: Mutex<Option<Result<Arc<Connection>>>>,
     }
 
     impl CountCheckpointHooks {
@@ -4136,7 +4134,6 @@ mod count_checkpoint_hooks {
                 reader_in_hook_result: Mutex::new(None),
                 connect_in_hook: Mutex::new(None),
                 connect_in_hook_result: Mutex::new(None),
-                connect_in_hook_state: Mutex::new(None),
             }
         }
     }
@@ -4233,22 +4230,8 @@ mod count_checkpoint_hooks {
                 *self.reader_in_hook_result.lock() = Some(pager.begin_read_tx());
             }
             if let Some(db) = self.connect_in_hook.lock().take() {
-                let mut state = crate::ConnectAsyncState::new();
-                let result = loop {
-                    let opts = ConnectOpts::new(SessionRole::Superuser);
-                    match db.connect_async(opts, &mut state) {
-                        Ok(IOResult::Done(_)) => break Ok(false),
-                        Ok(IOResult::IO(io)) if io.is_explicit_yield() => break Ok(true),
-                        Ok(IOResult::IO(io)) => {
-                            if let Err(err) = io.wait(db.io.as_ref()) {
-                                break Err(err);
-                            }
-                        }
-                        Err(err) => break Err(*err),
-                    }
-                };
-                *self.connect_in_hook_result.lock() = Some(result);
-                *self.connect_in_hook_state.lock() = Some(state);
+                let opened = db.connect(ConnectOpts::new(SessionRole::Superuser));
+                *self.connect_in_hook_result.lock() = Some(opened);
             }
             self.inner.on_checkpoint_start()
         }
@@ -4412,14 +4395,15 @@ fn truncate_checkpoint_blocks_wal_reader_after_on_checkpoint_start(
     opener_pager.end_read_tx();
 }
 
-/// What this test checks: a connection open that starts while a TRUNCATE MVCC
-/// checkpoint holds the WAL reader barrier waits on an explicit yield, and
-/// completes after the checkpoint.
-/// Why this matters: the barrier is an internal wait. If the open returns Busy, an
-/// application that opens connections while auto-checkpoints run gets
-/// "database is locked" from `connect()`.
+/// What this test checks: a blocking `connect()` succeeds while a TRUNCATE MVCC
+/// checkpoint of another connection is in `on_checkpoint_start`, on the thread that
+/// drives the checkpoint, and the checkpoint then succeeds.
+/// Why this matters: the checkpoint holds the WAL reader barrier at that point. A
+/// `connect()` that waits for the barrier cannot finish on a single thread, and a
+/// `connect()` that returns Busy gives "database is locked" to an application that
+/// opens connections while auto-checkpoints run.
 #[test]
-fn connection_open_waits_for_truncate_checkpoint_reader_barrier() {
+fn connection_open_succeeds_during_truncate_checkpoint() {
     use crate::mvcc;
     use crate::mvcc::persistent_storage::DurableStorage;
     use crate::storage::wal::CheckpointMode;
@@ -4453,39 +4437,26 @@ fn connection_open_waits_for_truncate_checkpoint_reader_barrier() {
         .unwrap();
     commit_tx(mv_store, &conn, tx_id).unwrap();
 
-    *hooks.connect_in_hook.lock() = Some(db.clone());
+    *hooks.connect_in_hook.lock() = Some(db);
     let truncate = CheckpointMode::Truncate {
         upper_bound_inclusive: None,
     };
     let result = conn.checkpoint(truncate);
     let open_in_hook = hooks.connect_in_hook_result.lock().take();
-    let mut open_state = hooks.connect_in_hook_state.lock().take().unwrap();
 
+    let opened = match open_in_hook {
+        Some(Ok(opened)) => opened,
+        other => panic!(
+            "connect() failed while the checkpoint ran: {:?}",
+            other.map(|r| r.err())
+        ),
+    };
     assert!(
         result.is_ok(),
         "checkpoint failed after on_checkpoint_start: {result:?}"
     );
     assert_eq!(hooks.starts.load(Ordering::Acquire), 1);
     assert_eq!(hooks.ends.load(Ordering::Acquire), 1);
-    assert!(
-        matches!(open_in_hook, Some(Ok(true))),
-        "the open in the checkpoint must wait on an explicit yield: {open_in_hook:?}"
-    );
-
-    // The same open completes after the checkpoint.
-    let opened = loop {
-        let opts = ConnectOpts::new(SessionRole::Superuser);
-        match db.connect_async(opts, &mut open_state).unwrap() {
-            IOResult::Done(opened) => break opened,
-            IOResult::IO(io) => {
-                assert!(
-                    !io.is_explicit_yield(),
-                    "the open must not wait after the checkpoint released the barrier"
-                );
-                io.wait(db.io.as_ref()).unwrap();
-            }
-        }
-    };
     assert!(!opened.pager.load().holds_read_lock());
 }
 
