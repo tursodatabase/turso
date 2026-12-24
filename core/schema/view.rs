@@ -15,10 +15,11 @@ use crate::util::{
 };
 use crate::vdbe::affinity::Affinity;
 use crate::{
-    schema::{Column, Schema, Table},
+    schema::{Column, Schema, Table, View},
     LimboError, Result,
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::cell::RefCell;
 
 /// Information about a table referenced in a view
 #[derive(Debug, Clone)]
@@ -113,11 +114,33 @@ struct ViewSource {
 pub(crate) struct SourceSchemas<'a> {
     /// The schema of the database of the SELECT.
     schema: &'a Schema,
-    /// The schema of main, for a SELECT of a TEMP trigger. As in SQLite,
-    /// such a SELECT finds a table or view without a database name in temp,
-    /// else in main, and one named `main.t` in main.
-    main: Option<&'a Schema>,
+    /// Main, for a SELECT of a TEMP view or trigger. As in SQLite, such a
+    /// SELECT finds a table or view without a database name in temp, else
+    /// in main, and one named `main.t` in main.
+    main: Option<MainOfTemp<'a>>,
 }
+
+/// Main for a SELECT of a TEMP view or trigger, see [SourceSchemas::main].
+#[derive(Clone, Copy)]
+struct MainOfTemp<'a> {
+    schema: &'a Schema,
+    /// The columns of the views of temp that the view column code read from
+    /// their bodies, see [SourceSchemas::temp_view_columns].
+    temp_views: &'a TempViewColumns,
+}
+
+/// The columns of the views of temp that the view column code reads from
+/// their bodies, for the SELECTs that read temp, then main. The code reads
+/// each view one time, also when a view reads another view many times.
+#[derive(Default)]
+pub(crate) struct TempViewColumns {
+    views: RefCell<ColumnsOfTempViews>,
+}
+
+/// The columns of each view of temp, by namespace and normalized name. None
+/// while the code reads the view, so that a view that is defined through
+/// itself stops there, and for a view whose columns the code cannot find.
+type ColumnsOfTempViews = HashMap<(NamespaceId, String), Option<crate::alloc::Vec<Column>>>;
 
 impl<'a> SourceSchemas<'a> {
     /// The schemas of a SELECT that reads only its own database.
@@ -125,12 +148,46 @@ impl<'a> SourceSchemas<'a> {
         Self { schema, main: None }
     }
 
-    /// The schemas of a SELECT of a TEMP trigger.
-    pub(crate) fn temp_then_main(temp: &'a Schema, main: &'a Schema) -> Self {
+    /// The schemas of a SELECT of a TEMP view or trigger. `temp_views` keeps
+    /// the columns of the views of temp that such a SELECT reads.
+    pub(crate) fn temp_then_main(
+        temp: &'a Schema,
+        main: &'a Schema,
+        temp_views: &'a TempViewColumns,
+    ) -> Self {
         Self {
             schema: temp,
-            main: Some(main),
+            main: Some(MainOfTemp {
+                schema: main,
+                temp_views,
+            }),
         }
+    }
+
+    /// The columns of `view`, the view `name` of temp in `namespace`, that a
+    /// SELECT with these schemas reads, from the body of the view: the body
+    /// finds its tables and views in temp, then in main. [View::columns] of a
+    /// view of temp has only the columns that temp gave when the view was
+    /// built, so a TEMP view that reads a table of main has none of them
+    /// there. None without main, for a view whose body is being read, as in
+    /// a view that is defined through itself, and for a view whose columns
+    /// cannot be found.
+    fn temp_view_columns(
+        &self,
+        namespace: NamespaceId,
+        name: &str,
+        view: &View,
+    ) -> Option<crate::alloc::Vec<Column>> {
+        let temp_views = self.main?.temp_views;
+        let key = (namespace, name.to_string());
+        let read = temp_views.views.borrow().get(&key).cloned();
+        if let Some(columns) = read {
+            return columns;
+        }
+        temp_views.views.borrow_mut().insert(key.clone(), None);
+        let columns = columns_of_view(namespace, view, *self).ok();
+        temp_views.views.borrow_mut().insert(key, columns.clone());
+        columns
     }
 
     pub(super) fn ident_rules(&self) -> &'static dyn IdentRules {
@@ -166,11 +223,11 @@ impl<'a> SourceSchemas<'a> {
                         schema.get_table(namespace, name).is_some()
                             || schema.get_view(namespace, name).is_some()
                     };
-                    !has(self.schema, namespace) && has(main, NamespaceId::ROOT)
+                    !has(self.schema, namespace) && has(main.schema, NamespaceId::ROOT)
                 }
             };
             if in_main {
-                return (Self::of(main), NamespaceId::ROOT);
+                return (Self::of(main.schema), NamespaceId::ROOT);
             }
         }
         (
@@ -258,10 +315,14 @@ fn view_source_from_select_table(
                     view = None;
                 }
             }
-            let source_columns: &[Column] = match (&table, &view) {
-                (Some(table), _) => table.columns(),
-                (None, Some(view)) => &view.columns,
-                (None, None) => &[],
+            let body_columns = view.as_ref().and_then(|view| {
+                table_schemas.temp_view_columns(table_namespace, &table_name, view)
+            });
+            let source_columns: &[Column] = match (&table, &view, &body_columns) {
+                (Some(table), _, _) => table.columns(),
+                (None, Some(_), Some(columns)) => columns,
+                (None, Some(view), None) => &view.columns,
+                (None, None, _) => &[],
             };
             let columns = source_columns
                 .iter()
@@ -959,6 +1020,25 @@ pub fn extract_view_columns(
         SourceSchemas::of(schema),
         &HashMap::default(),
     )
+}
+
+/// The columns of `view`, a view of `namespace`, as its body gives them when
+/// it finds its tables and views in `schemas`. [View::columns] has the
+/// columns that the schema of the view alone gave when the view was built,
+/// so a TEMP view that reads a table of main has none of them there.
+pub(crate) fn columns_of_view(
+    namespace: NamespaceId,
+    view: &View,
+    schemas: SourceSchemas,
+) -> Result<crate::alloc::Vec<Column>> {
+    let mut columns =
+        extract_view_columns_inner(namespace, &view.select_stmt, schemas, &HashMap::default())?;
+    // A column list names the columns, as [ViewColumnSchema::rename_columns]
+    // does.
+    for (view_column, name) in columns.columns.iter_mut().zip(&view.explicit_columns) {
+        view_column.column.name.clone_from(name);
+    }
+    columns.flat_columns()
 }
 
 /// The tables `select` reads, each with the namespace it is written

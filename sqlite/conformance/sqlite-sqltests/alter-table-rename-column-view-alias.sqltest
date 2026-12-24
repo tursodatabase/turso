@@ -1493,3 +1493,43 @@ expect {
     1
     7
 }
+
+# The body of a TEMP view gives its columns. The schema of temp does not give
+# the columns of a table of main, so a TEMP view or trigger that reads such a
+# TEMP view takes the new name through it, as through a view of main.
+@skip-if sqlite "sqlite does not rewrite a view or trigger that reads the column through a view"
+test rename-column-renames-temp-views-and-triggers-that-read-temp-views {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v1 AS SELECT * FROM t;
+    CREATE TEMP VIEW v2 AS SELECT * FROM v1;
+    CREATE TEMP VIEW v3 AS SELECT a FROM v1;
+    CREATE TEMP VIEW v4 AS SELECT a FROM v2;
+    CREATE TEMP TRIGGER tr AFTER INSERT ON f BEGIN INSERT INTO log SELECT a FROM v2; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name, sql FROM sqlite_temp_master WHERE name IN ('v3', 'v4') ORDER BY name;
+    SELECT * FROM v3;
+    SELECT * FROM v4;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    v3|CREATE VIEW v3 AS SELECT q FROM v1
+    v4|CREATE VIEW v4 AS SELECT q FROM v2
+    1
+    1
+    1
+}
+
+# The rename reads the body of each TEMP view one time. So a TEMP view that
+# is defined through itself stops the rename, as in SQLite.
+test rename-column-stops-at-a-temp-view-defined-through-itself {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT * FROM v AS x, v AS y;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    view v is circularly defined
+}

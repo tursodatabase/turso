@@ -23,7 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
-use crate::schema::view::SourceSchemas;
+use crate::schema::view::{SourceSchemas, TempViewColumns};
 use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
@@ -17177,7 +17177,8 @@ pub(super) fn op_alter_column(
                     };
                     if view_namespace.database_id == crate::TEMP_DB_ID {
                         conn.with_schema(crate::MAIN_DB_ID, |main| {
-                            rewrite(SourceSchemas::temp_then_main(schema, main))
+                            let temp_views = TempViewColumns::default();
+                            rewrite(SourceSchemas::temp_then_main(schema, main, &temp_views))
                         })
                     } else {
                         rewrite(SourceSchemas::of(schema))

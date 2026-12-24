@@ -3495,21 +3495,23 @@ fn trigger_from_table(
     written_db: Option<&str>,
 ) -> Option<(NamespaceRef, Vec<String>)> {
     let namespace = trigger_table_namespace(resolver, trigger_database_id, table_name, written_db)?;
-    let columns = resolver.with_schema(namespace.database_id, |schema| {
+    let names = |columns: &[crate::schema::Column]| {
+        columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<String>>()
+    };
+    let columns = with_source_schemas(resolver, namespace.database_id, |schemas| {
+        let schema = schemas.schema();
         if let Some(table) = schema.get_table(namespace.id, table_name) {
-            return Some(
-                table
-                    .columns()
-                    .iter()
-                    .map(|column| column.name.clone())
-                    .collect(),
-            );
+            return Some(names(table.columns()));
         }
         schema.get_view(namespace.id, table_name).map(|view| {
-            view.columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect()
+            // The body of the view gives its columns, also for a TEMP view
+            // that reads a table of main, which has none of them in
+            // `view.columns`. A view whose body has no columns keeps those.
+            crate::schema::view::columns_of_view(namespace.id, &view, schemas)
+                .map_or_else(|_| names(&view.columns), |columns| names(&columns))
         })
     })?;
     Some((namespace, columns))
@@ -4469,8 +4471,11 @@ fn with_source_schemas<T>(
     resolver.with_schema(database_id, |schema| {
         if database_id == crate::TEMP_DB_ID {
             resolver.with_schema(crate::MAIN_DB_ID, |main| {
+                let temp_views = crate::schema::view::TempViewColumns::default();
                 f(crate::schema::view::SourceSchemas::temp_then_main(
-                    schema, main,
+                    schema,
+                    main,
+                    &temp_views,
                 ))
             })
         } else {

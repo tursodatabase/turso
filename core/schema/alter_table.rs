@@ -3,8 +3,8 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
-    extract_cte_columns, extract_view_columns_inner, takes_renamed_column_name, SourceSchemas,
-    ViewColumnSchema, ViewTable,
+    columns_of_view, extract_cte_columns, extract_view_columns_inner, takes_renamed_column_name,
+    SourceSchemas, ViewColumnSchema, ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -645,12 +645,20 @@ mod rename_column_view {
                                 .map(|column| column.name.clone())
                                 .collect::<Vec<_>>()
                         };
+                        // The body of the view gives its columns where the
+                        // view is, also for a TEMP view that reads a table of
+                        // main, which has none of them in `view.columns`.
+                        let before = names(&columns_of_view(
+                            location.namespace,
+                            &view,
+                            location.schemas,
+                        )?);
                         let renames_column = match self.rewrite_read_view(&location, &view.sql)? {
                             Some(rewritten) => {
-                                view.columns.len() == rewritten.columns.len()
+                                before.len() == rewritten.columns.len()
                                     && takes_new_name(
                                         rules,
-                                        &names(&view.columns),
+                                        &before,
                                         &names(&rewritten.columns),
                                         &self.old_column_norm,
                                     )
@@ -660,7 +668,7 @@ mod rename_column_view {
                         return Ok(RenameFromItem {
                             qualifier,
                             databases: location.databases,
-                            columns: Some(normalized_names(rules, &names(&view.columns))),
+                            columns: Some(normalized_names(rules, &before)),
                             renames_column,
                             join_info: None,
                         });
