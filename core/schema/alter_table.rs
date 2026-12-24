@@ -324,22 +324,28 @@ mod rename_column_view {
                 items: outer_ctes.items.clone(),
             };
             if let Some(ref mut with_clause) = select.with {
-                for cte in &mut with_clause.ctes {
+                // As in SQLite, each CTE of a WITH clause is in scope in the
+                // SELECT of each CTE of the clause: in its own SELECT, so the
+                // recursive SELECT of `WITH RECURSIVE t(a) AS (SELECT 1 UNION
+                // SELECT a+1 FROM t)` reads the CTE and not a table `t`, and
+                // in the SELECT of an earlier CTE, as `t` in `WITH u AS
+                // (SELECT a FROM t), t AS (SELECT 5 AS a) ...`. There, the
+                // columns of a CTE have the names that the rename gives to
+                // the columns of its SELECT before the SELECT is rewritten.
+                let mut before = Vec::with_capacity(with_clause.ctes.len());
+                for cte in &with_clause.ctes {
                     let name = normalize_ident(self.rules(), cte.tbl_name.as_str());
                     let before_cols =
                         self.output_column_names(&cte.select, &cte.columns, false, &ctes)?;
-                    // As in SQLite, a CTE is in scope in its own SELECT, so
-                    // the recursive SELECT of `WITH RECURSIVE t(a) AS (SELECT
-                    // 1 UNION SELECT a+1 FROM t)` reads the CTE and not a
-                    // table `t`. There, its columns have the names that the
-                    // rename gives to the columns of the SELECT before the
-                    // SELECT is rewritten.
                     let renamed_cols =
                         self.output_column_names(&cte.select, &cte.columns, true, &ctes)?;
                     ctes.items.insert(
                         name.clone(),
                         self.derived_item(&None, before_cols.clone(), &renamed_cols),
                     );
+                    before.push((name, before_cols));
+                }
+                for (cte, (name, before_cols)) in with_clause.ctes.iter_mut().zip(before) {
                     // As a subquery in a FROM clause, the SELECT of a CTE
                     // reads the FROM items of the SELECTs around the SELECT
                     // of its WITH clause.
