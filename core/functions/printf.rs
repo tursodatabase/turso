@@ -132,10 +132,8 @@ fn parse_format_spec(
         None
     };
 
-    // Skip long length modifiers, which do not affect SQL values.
-    while chars.peek() == Some(&'l') {
-        chars.next();
-    }
+    // Length modifiers do not affect SQL values.
+    parse_length_modifier(chars);
 
     // Type character
     let spec_type = chars.next().unwrap_or('\0');
@@ -910,11 +908,7 @@ pub fn printf_c_arg_plan(format: &str) -> Vec<PrintfCArg> {
                 parse_number(&mut chars);
             }
         }
-        let mut longs = 0;
-        while chars.peek() == Some(&'l') {
-            longs += 1;
-            chars.next();
-        }
+        let longs = parse_length_modifier(&mut chars);
         match chars.next() {
             Some('d' | 'i' | 'r') => plan.push(if longs >= 1 {
                 PrintfCArg::Int64
@@ -936,6 +930,16 @@ pub fn printf_c_arg_plan(format: &str) -> Vec<PrintfCArg> {
         }
     }
     plan
+}
+
+/// Consume at most two `l` characters and return their count.
+fn parse_length_modifier(chars: &mut Peekable<Chars>) -> usize {
+    let mut longs = 0;
+    while longs < 2 && chars.peek() == Some(&'l') {
+        chars.next();
+        longs += 1;
+    }
+    longs
 }
 
 /// Value-level entry point, shared by the SQL printf()/format() functions
@@ -1739,17 +1743,29 @@ mod tests {
     }
 
     #[test]
-    fn test_c_arg_plan_stops_at_short_length_modifier() {
-        for format in ["%hd", "%hhd", "%lhd", "%hd%s"] {
+    fn test_c_arg_plan_stops_at_unsupported_length_modifier() {
+        for format in [
+            "%hd", "%hhd", "%lhd", "%hd%s", "%llld", "%lllld", "%llld%s", "%lll",
+        ] {
             assert!(printf_c_arg_plan(format).is_empty(), "{format}");
         }
+        for format in ["%d%*.*hd%s", "%d%*.*llld%s"] {
+            assert_eq!(
+                printf_c_arg_plan(format),
+                vec![PrintfCArg::Int32, PrintfCArg::Int32, PrintfCArg::Int32],
+                "{format}",
+            );
+        }
         assert_eq!(
-            printf_c_arg_plan("%d%*.*hd%s"),
-            vec![PrintfCArg::Int32, PrintfCArg::Int32, PrintfCArg::Int32],
-        );
-        assert_eq!(
-            printf_c_arg_plan("%ld%lld"),
-            vec![PrintfCArg::Int64, PrintfCArg::Int64],
+            printf_c_arg_plan("%d%u%ld%lld%lu%llu"),
+            vec![
+                PrintfCArg::Int32,
+                PrintfCArg::Uint32,
+                PrintfCArg::Int64,
+                PrintfCArg::Int64,
+                PrintfCArg::Int64,
+                PrintfCArg::Int64,
+            ],
         );
     }
 

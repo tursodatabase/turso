@@ -184,7 +184,8 @@ Returns a formatted string using printf-style format specifiers. `printf` is an 
 | `%%` | Literal percent sign |
 
 The `l` and `ll` length modifiers do not change the size of SQL integer values, which are already 64-bit.
-The `h` and `hh` modifiers are unsupported. An unsupported conversion stops formatting and returns
+The `h` and `hh` modifiers and runs of three or more `l` characters are unsupported.
+An unsupported conversion stops formatting and returns
 the text produced so far, or `NULL` if no text or conversion has been processed.
 
 ```sql

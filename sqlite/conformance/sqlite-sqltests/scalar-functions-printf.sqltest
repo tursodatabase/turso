@@ -12,13 +12,28 @@ expect {
     NULL|'a'|NULL|'a'|NULL|'a'
 }
 
-test printf-short-length-stops-formatting {
-    SELECT quote(printf('%d%hd%d', 1, 2, 3)),
-           quote(printf('%n%hd%d', 2, 3)),
-           quote(printf('a%*.*hd%d', 4, 2, 5, 6));
+test printf-unsupported-long-length-modifiers {
+    SELECT quote(printf('%llld', 5)),
+           quote(printf('a%llld', 5)),
+           quote(printf('%lllld', 5)),
+           quote(printf('%lll', 5)),
+           quote(format('%llld', 5)),
+           quote(format('a%lllld%s', 5, 'b'));
 }
 expect {
-    '1'|''|'a'
+    NULL|'a'|NULL|NULL|NULL|'a'
+}
+
+test printf-unsupported-length-stops-formatting {
+    SELECT quote(printf('%d%hd%d', 1, 2, 3)),
+           quote(printf('%n%hd%d', 2, 3)),
+           quote(printf('a%*.*hd%d', 4, 2, 5, 6)),
+           quote(printf('%d%llld%d', 1, 2, 3)),
+           quote(printf('%n%llld%d', 2, 3)),
+           quote(printf('a%*.*llld%d', 4, 2, 5, 6));
+}
+expect {
+    '1'|''|'a'|'1'|''|'a'
 }
 
 test printf-supported-long-length-modifiers {
