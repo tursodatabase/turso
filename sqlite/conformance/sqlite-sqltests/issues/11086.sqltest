@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11086
+# UNION/INTERSECT keep the last-seen value's storage class (0 vs 0.0), diverging from SQLite and from DISTINCT
+
+@database :memory:
+
+test regression-11086-a {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (0.0), (0);
+    SELECT a, typeof(a) FROM (SELECT a FROM t UNION SELECT a FROM t);
+    SELECT a, typeof(a) FROM (SELECT a FROM t INTERSECT SELECT a FROM t);
+    SELECT a, typeof(a) FROM (SELECT DISTINCT a FROM t);
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES (0), (0.0);
+    SELECT a, typeof(a) FROM (SELECT a FROM u UNION SELECT a FROM u);
+}
+expect {
+    0|integer
+    0|integer
+    0.0|real
+    0.0|real
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/7733
+# ALTER TABLE RENAME COLUMN fails for TEMP trigger with NEW/OLD column refs on main table
+@database :memory:
+test temp-trigger-new-ref-rename-column {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER trg AFTER UPDATE ON t BEGIN SELECT NEW.a; END;
+    ALTER TABLE t RENAME COLUMN a TO a2;
+    INSERT INTO t VALUES (1, 2);
+    UPDATE t SET b = 3;
+    SELECT group_concat(name) FROM pragma_table_info('t');
+    SELECT a2, b FROM t;
+}
+expect {
+    a2,b
+    1|3
+}

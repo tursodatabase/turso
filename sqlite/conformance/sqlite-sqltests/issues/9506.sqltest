@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/9506
+# Upsert: `excluded.<INTEGER PRIMARY KEY>` is NULL when the insert doesn't supply the id
+
+@database :memory:
+
+@skip-if mvcc "with MVCC, excluded.id in the second upsert is 3, not 2"
+test issue-9506 {
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE, title TEXT);
+    INSERT INTO posts (uuid, title) VALUES ('u1', 'first');
+    INSERT INTO posts (uuid, title) VALUES ('u1', 'x')
+          ON CONFLICT (uuid) DO UPDATE SET title = coalesce(excluded.id, 'NULL');
+    SELECT * FROM posts;
+    INSERT INTO posts (uuid, title) VALUES ('u1', 'updated')
+          ON CONFLICT (uuid) DO UPDATE SET id = excluded.id, title = excluded.title;
+    SELECT * FROM posts;
+}
+expect {
+    1|u1|2
+    2|u1|updated
+}
+
+

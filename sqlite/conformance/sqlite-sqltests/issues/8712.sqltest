@@ -1,0 +1,43 @@
+
+# https://github.com/tursodatabase/turso/issues/8712
+# ON DELETE CASCADE deletes child rows whose parent row still exists
+
+@database :memory:
+
+test issue-8712 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k TEXT PRIMARY KEY);
+    CREATE TABLE c(k TEXT COLLATE NOCASE REFERENCES p(k) ON DELETE CASCADE ON UPDATE CASCADE);
+    CREATE TABLE v(k TEXT REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES('A'),('a');
+    INSERT INTO c VALUES('A'),('a');
+    DELETE FROM p WHERE k='A';
+    SELECT count(*) FROM p;
+    SELECT ifnull(group_concat(k),'(none)') FROM c;
+    DELETE FROM c;
+    INSERT INTO p VALUES('A');
+    INSERT INTO c VALUES('A'),('a');
+    UPDATE p SET k='z' WHERE k='A';
+    SELECT group_concat(k) FROM (SELECT k FROM c ORDER BY k);
+    DELETE FROM c;
+    DELETE FROM p;
+    INSERT INTO p VALUES('A'),('a');
+    INSERT INTO v VALUES('A'),('a');
+    DELETE FROM p WHERE k='A';
+    SELECT group_concat(k) FROM v;
+    DELETE FROM v;
+    DELETE FROM p;
+    INSERT INTO p VALUES('a'),('b');
+    INSERT INTO c VALUES('a'),('b');
+    DELETE FROM p WHERE k='a';
+    SELECT group_concat(k) FROM c;
+}
+expect {
+    1
+    a
+    a,z
+    a
+    b
+}
+
+

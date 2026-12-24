@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11166
+# When the outer statement is INSERT/UPDATE OR IGNORE
+
+@database :memory:
+
+test regression-11166-a {
+    CREATE TABLE p(a INT) STRICT;
+    CREATE TABLE q(x);
+    CREATE TRIGGER tq AFTER INSERT ON q BEGIN INSERT INTO p VALUES('x'); END;
+    INSERT OR IGNORE INTO q VALUES(1);
+    SELECT * FROM q;
+}
+expect error {
+    cannot store TEXT value in INT column p\.a
+}

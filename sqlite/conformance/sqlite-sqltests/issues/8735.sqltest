@@ -1,0 +1,36 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8735
+# Swapping a correlated predicate's operands breaks all but the first row
+
+@database :memory:
+
+test issue-8735 {
+    CREATE TABLE t(id INT);
+    CREATE TABLE u(id INT, v INT);
+    CREATE TABLE w(v INT, x TEXT);
+    INSERT INTO t VALUES(1),(2),(3);
+    INSERT INTO u VALUES(1,10),(2,20),(3,30);
+    INSERT INTO w VALUES(10,'a'),(20,'b'),(30,'c');
+    SELECT t.id, (SELECT w.x FROM u JOIN w ON u.v = w.v WHERE t.id = u.id) FROM t ORDER BY t.id;
+    SELECT t.id, (SELECT count(*) FROM u JOIN w ON u.v = w.v WHERE t.id > u.id) FROM t ORDER BY t.id;
+    SELECT t.id, (SELECT w.x FROM u JOIN w ON u.v = w.v WHERE u.id = t.id) FROM t ORDER BY t.id;
+    CREATE INDEX i ON u(v);
+    SELECT t.id, (SELECT w.x FROM u JOIN w ON u.v = w.v WHERE t.id = u.id) FROM t ORDER BY t.id;
+}
+expect {
+    1|a
+    2|b
+    3|c
+    1|0
+    2|1
+    3|2
+    1|a
+    2|b
+    3|c
+    1|a
+    2|b
+    3|c
+}
+
+

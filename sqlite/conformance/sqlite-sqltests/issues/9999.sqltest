@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9999
+# CTE referenced from a subquery in LIMIT, OFFSET or ON is not resolved (reads a same-named table)
+
+@database :memory:
+
+test issue-9999 {
+    CREATE TABLE c(v);
+    INSERT INTO c VALUES (1);
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1),(2),(3);
+    WITH c(v) AS (SELECT 2) SELECT a FROM t LIMIT (SELECT v FROM c);
+    WITH c(v) AS (SELECT 2) SELECT a FROM t LIMIT 1 OFFSET (SELECT v FROM c);
+}
+expect {
+    1
+    2
+    3
+}
+
+

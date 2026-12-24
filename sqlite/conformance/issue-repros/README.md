@@ -20,6 +20,6 @@ scripts/issue-repro-check.sh N
 ```
 
 When a pull request fixes issue #N, remove the `@issue N` lines and move the file to
-`sqlite/conformance/sqlite-sqltests/`. The test is then a regression test.
+`sqlite/conformance/sqlite-sqltests/issues/`. The test is then a regression test.
 
 When an issue reproduces only without MVCC, add `@skip-if mvcc "<reason>"` to its tests.

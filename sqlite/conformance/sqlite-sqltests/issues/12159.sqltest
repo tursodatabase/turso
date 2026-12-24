@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/12159
+# When the child key has a full index, every parent-side check that does not…
+
+@database :memory:
+
+test regression-12159-a {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t1(a INTEGER PRIMARY KEY);
+    CREATE TABLE t2(b REFERENCES t1(a) DEFERRABLE INITIALLY DEFERRED, c);
+    CREATE INDEX i3 ON t2(b);
+    INSERT INTO t1 VALUES(1);
+    INSERT INTO t2 VALUES(1,1),(1,2);
+    BEGIN;
+    DELETE FROM t1;
+    DELETE FROM t2 WHERE c=1;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

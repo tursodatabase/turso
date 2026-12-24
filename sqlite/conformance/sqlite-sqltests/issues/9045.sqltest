@@ -1,0 +1,17 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9045
+# Float literals with a large negative exponent lose precision
+
+@database :memory:
+
+test issue-9045 {
+    SELECT 1e-300;
+    SELECT 1e-300 * 1e300;
+}
+expect {
+    1.0e-300
+    1.0
+}
+
+

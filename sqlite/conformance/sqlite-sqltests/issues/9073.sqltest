@@ -1,0 +1,25 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9073
+# A CTE is not found in a subquery inside a JOIN ON clause
+
+@database :memory:
+
+test issue-9073 {
+    WITH c AS (SELECT 1 AS x)
+        SELECT * FROM c a JOIN c b ON b.x = (SELECT max(x) FROM c);
+    WITH c AS (SELECT 1 AS x)
+        SELECT * FROM c a JOIN c b ON b.x IN (SELECT x FROM c);
+    WITH c AS (SELECT 1 AS x)
+        SELECT * FROM c a JOIN c b ON EXISTS (SELECT 1 FROM c);
+    WITH c AS (SELECT 1 AS x)
+        SELECT * FROM c WHERE x = (SELECT max(x) FROM c);
+}
+expect {
+    1|1
+    1|1
+    1|1
+    1
+}
+
+

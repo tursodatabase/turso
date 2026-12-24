@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10321
+# UPDATE SET (plain UPDATE and UPSERT DO UPDATE) cannot name a column whose name has non-ASCII letters, e.g. "Ä"; Turso re
+
+@database :memory:
+
+test issue-10321 {
+    CREATE TABLE t("Ä");
+    INSERT INTO t VALUES(1);
+    UPDATE t SET "Ä" = 2;
+    UPDATE t SET Ä = 3;
+    SELECT "Ä" FROM t;
+}
+expect {
+    3
+}
+
+

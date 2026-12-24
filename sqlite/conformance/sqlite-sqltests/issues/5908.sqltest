@@ -1,0 +1,33 @@
+
+# https://github.com/tursodatabase/turso/issues/5908
+# FULL OUTER JOIN fails with CTEs, derived tables, and views
+
+@database :memory:
+
+test issue-5908 {
+    CREATE TABLE t1(a INTEGER);
+    CREATE TABLE t2(b INTEGER);
+    INSERT INTO t1 VALUES(1),(2),(3);
+    INSERT INTO t2 VALUES(2),(3),(4);
+    SELECT * FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.b;
+    WITH cte1 AS (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3),
+             cte2 AS (SELECT 2 AS b UNION ALL SELECT 3 UNION ALL SELECT 4)
+        SELECT * FROM cte1 FULL OUTER JOIN cte2 ON cte1.a = cte2.b;
+    SELECT * FROM (SELECT a FROM t1) s1 FULL OUTER JOIN (SELECT b FROM t2) s2 ON s1.a = s2.b;
+}
+expect {
+    1|
+    2|2
+    3|3
+    |4
+    1|
+    2|2
+    3|3
+    |4
+    1|
+    2|2
+    3|3
+    |4
+}
+
+

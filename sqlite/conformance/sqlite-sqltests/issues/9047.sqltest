@@ -1,0 +1,21 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9047
+# RENAME COLUMN rewrites a same-named column of another table inside a trigger body
+
+@database :memory:
+
+test issue-9047 {
+    CREATE TABLE t(old_col INTEGER);
+    CREATE TABLE source_rows(old_col INTEGER);
+    CREATE TABLE audit_log(seen INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO audit_log SELECT old_col FROM source_rows; END;
+    ALTER TABLE t RENAME COLUMN old_col TO new_col;
+    INSERT INTO t(new_col) VALUES (99);
+    SELECT sql FROM sqlite_master WHERE name='t_ai';
+}
+expect {
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO audit_log SELECT old_col FROM source_rows; END
+}
+
+

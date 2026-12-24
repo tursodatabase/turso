@@ -1,0 +1,45 @@
+# https://github.com/tursodatabase/turso/issues/10198
+# UPDATE OF triggers match rowid aliases by column instead of by name: SET rowid fires UPDATE OF <ipk>, UPDATE OF rowid never fires
+
+@database :memory:
+
+test issue-10198 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr BEFORE UPDATE OF id ON t BEGIN INSERT INTO log VALUES ('fired'); END;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET rowid = 5;
+    UPDATE t SET oid = 6;
+    UPDATE t SET id = 7;
+    SELECT group_concat(v) FROM log;
+}
+expect {
+    fired
+}
+
+
+
+test issue-10198-of-rowid {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER UPDATE OF rowid ON t BEGIN INSERT INTO log VALUES ('fired'); END;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = 5;
+    UPDATE t SET rowid = 6;
+    SELECT group_concat(v) FROM log;
+}
+expect {
+    fired
+}
+
+test issue-10198-no-ipk {
+    CREATE TABLE t(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER UPDATE OF rowid ON t BEGIN INSERT INTO log VALUES ('fired'); END;
+    INSERT INTO t VALUES ('a');
+    UPDATE t SET rowid = 7;
+    SELECT group_concat(v) FROM log;
+}
+expect {
+    fired
+}

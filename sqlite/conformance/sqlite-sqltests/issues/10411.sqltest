@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10411
+# Function name in brackets gives a syntax error
+
+@database :memory:
+
+test issue-10411 {
+    SELECT [upper]('a');
+}
+expect {
+    A
+}
+
+

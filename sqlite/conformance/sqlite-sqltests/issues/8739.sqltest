@@ -1,0 +1,34 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8739
+# An expression index ignores a comparison's COLLATE, so DELETE empties the table
+
+@database :memory:
+
+test issue-8739 {
+    CREATE TABLE t(a TEXT, c INTEGER);
+    INSERT INTO t VALUES('A',1),('a',2),('b',3);
+    CREATE INDEX ix ON t(lower(a));
+    SELECT c FROM t WHERE lower(a) = 'A' COLLATE NOCASE;
+    SELECT c FROM t WHERE lower(a) > 'A' COLLATE NOCASE;
+    DELETE FROM t WHERE lower(a) > 'A' COLLATE NOCASE;
+    SELECT c FROM t;
+    CREATE TABLE u(a TEXT, c INTEGER);
+    INSERT INTO u VALUES('A',1),('a',2),('b',3);
+    SELECT c FROM u WHERE lower(a) = 'A' COLLATE NOCASE;
+    CREATE INDEX ux ON u(a);
+    SELECT c FROM u WHERE a = 'A' COLLATE NOCASE;
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+    1
+    2
+    1
+    2
+}
+
+

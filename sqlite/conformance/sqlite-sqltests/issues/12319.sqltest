@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12319
+# SELECT * from a subquery that has lag and another unnamed window column…
+
+@database :memory:
+
+test regression-12319-a {
+    CREATE TABLE t(x INT);
+    INSERT INTO t VALUES(1),(2);
+    SELECT * FROM (SELECT lag(x) OVER (ORDER BY x), sum(x) OVER (ORDER BY x) FROM t);
+}
+expect {
+    |1
+    1|3
+}

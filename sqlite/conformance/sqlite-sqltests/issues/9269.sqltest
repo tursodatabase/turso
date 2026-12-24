@@ -1,0 +1,13 @@
+@database :memory:
+
+test issue-9269 {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (1);
+    CREATE TABLE ch(id INTEGER PRIMARY KEY, x INTEGER, v AS (x + 1) REFERENCES p(id));
+    INSERT INTO ch(id, x) VALUES (1, 0);
+    INSERT INTO ch(id, x) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET x = 5;
+}
+expect error {
+    FOREIGN KEY
+}

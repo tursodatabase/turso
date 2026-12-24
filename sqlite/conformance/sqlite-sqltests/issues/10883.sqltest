@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10883
+# An expression-index key matches an expression with the comparison operands…
+
+@database :memory:
+
+test regression-10883-a {
+    CREATE TABLE t(a, b COLLATE NOCASE, c);
+    CREATE INDEX i ON t(b=c);
+    INSERT INTO t VALUES (1,'x','X'),(2,'y','y'),(3,NULL,'a');
+    SELECT sum(c=b) FROM t;
+    SELECT count(*) FROM t WHERE c=b;
+}
+expect {
+    1
+    1
+}

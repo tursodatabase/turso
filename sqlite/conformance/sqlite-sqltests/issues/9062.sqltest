@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/9062
+
+@database :memory:
+
+test issue-9062 {
+    CREATE TABLE t(a INT);
+    SELECT abs(a) FILTER (WHERE a > 0) FROM t;
+}
+expect error {
+    FILTER may not be used with non-aggregate abs\(\)
+}

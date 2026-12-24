@@ -1,0 +1,45 @@
+
+# https://github.com/tursodatabase/turso/issues/8715
+# A correlated subquery over a hash join drops its rowid correlation
+
+@database :memory:
+
+test issue-8715 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, g, n);
+    CREATE TABLE u(g);
+    CREATE TABLE r(k);
+    INSERT INTO t VALUES(1,'p',1),(2,'q',2);
+    INSERT INTO u VALUES('p'),('q');
+    INSERT INTO r VALUES(1),(2),(3);
+    SELECT k, (SELECT count(*) FROM t JOIN u ON u.g=t.g WHERE t.a=r.k) FROM r ORDER BY k;
+    DELETE FROM r WHERE (SELECT count(*) FROM t JOIN u ON u.g=t.g WHERE t.a=r.k) = 0;
+    SELECT k FROM r ORDER BY k;
+    DELETE FROM r;
+    INSERT INTO r VALUES(1),(2),(3);
+    SELECT k, (SELECT count(*) FROM t JOIN u ON u.g=t.g WHERE t.n=r.k) FROM r ORDER BY k;
+    SELECT k, (SELECT count(*) FROM t JOIN u ON u.g=t.g WHERE t.a+0=r.k) FROM r ORDER BY k;
+    SELECT k, (SELECT count(*) FROM t WHERE t.a=r.k) FROM r ORDER BY k;
+    CREATE INDEX i ON u(g);
+    SELECT k, (SELECT count(*) FROM t JOIN u ON u.g=t.g WHERE t.a=r.k) FROM r ORDER BY k;
+}
+expect {
+    1|1
+    2|1
+    3|0
+    1
+    2
+    1|1
+    2|1
+    3|0
+    1|1
+    2|1
+    3|0
+    1|1
+    2|1
+    3|0
+    1|1
+    2|1
+    3|0
+}
+
+

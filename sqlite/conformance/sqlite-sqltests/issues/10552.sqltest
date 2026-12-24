@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10552
+# A DELETE that removes both a parent row and the child row referencing it through an immediate self-referencing NO ACTION
+
+@database :memory:
+
+test issue-10552 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE s(id INTEGER PRIMARY KEY, k2 INTEGER REFERENCES s(id));
+    INSERT INTO s VALUES(1,NULL),(2,1);
+    DELETE FROM s WHERE id>=1;
+    SELECT * FROM s;
+}
+expect {
+}
+
+

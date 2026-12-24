@@ -1,0 +1,20 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9040
+# IN operator uses the collation of the right side instead of the left operand
+
+@database :memory:
+
+test issue-9040 {
+    CREATE TABLE r(value TEXT COLLATE NOCASE);
+    INSERT INTO r VALUES('a');
+    SELECT 'A' IN (value),
+               'A' IN ('a' COLLATE NOCASE, 'x'),
+               ('A' COLLATE NOCASE) IN (value COLLATE BINARY)
+        FROM r;
+}
+expect {
+    0|0|1
+}
+
+
