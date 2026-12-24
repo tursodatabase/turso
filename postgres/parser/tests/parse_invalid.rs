@@ -292,3 +292,30 @@ fn test_split_refuses_a_notify_parameter_payload() {
         );
     }
 }
+
+#[test]
+fn the_grammar_can_run_out_of_stack_before_protobuf_encoding() {
+    use turso_pg_parser::{split_statements, ParseError};
+
+    let sql = format!(
+        "SELECT {}1{}",
+        "(SELECT ".repeat(10_000),
+        ")".repeat(10_000)
+    );
+    for error in [
+        parse(&sql).unwrap_err(),
+        split_statements(&sql).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                ParseError::Sqlstate {
+                    sqlstate: "54001",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), "stack depth limit exceeded");
+    }
+}
