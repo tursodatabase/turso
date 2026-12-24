@@ -8673,10 +8673,10 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. For PREPARE, this takes the query out of the statement.
 pub fn frontend_stmt(
     sql: &str,
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
     if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
@@ -9832,8 +9832,9 @@ mod tests {
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
-            let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
+            let mut parsed = crate::parse(sql).unwrap();
+            let frontend = frontend_stmt(sql, &mut parsed).unwrap();
+            frontend.map(|stmt| match stmt {
                 FrontendStmt::Set(_) => "set",
                 FrontendStmt::SetTransaction => "set transaction",
                 FrontendStmt::Show(_) => "show",

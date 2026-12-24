@@ -862,8 +862,8 @@ fn test_prepare_keeps_the_case_of_a_named_argument() {
     // The kept query is parsed again at EXECUTE, so a mixed-case name must
     // stay in quotes, as PostgreSQL writes it.
     let sql = r#"PREPARE p(oid) AS SELECT f("Foo" := $1)"#;
-    let parsed = parse(sql).unwrap();
-    let Some(FrontendStmt::Prepare(prepared)) = frontend_stmt(sql, &parsed).unwrap() else {
+    let mut parsed = parse(sql).unwrap();
+    let Some(FrontendStmt::Prepare(prepared)) = frontend_stmt(sql, &mut parsed).unwrap() else {
         panic!("PREPARE is not a statement that the frontend runs");
     };
     assert_eq!(prepared.query, r#"SELECT f("Foo" := $1)"#);
