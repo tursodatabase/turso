@@ -2,6 +2,7 @@ pub mod check;
 pub mod error;
 pub mod fmt;
 pub mod keyword;
+pub mod stack;
 pub mod typed;
 
 pub use typed::{

@@ -208,3 +208,10 @@ The PostgreSQL frontend depends on postgres-types, distributed by the rust-postg
 
 * License: licenses/postgres-types-mit-license.md (MIT License)
 * Homepage: https://github.com/sfackler/rust-postgres
+
+This project depends on stacker, distributed by Alex Crichton and the
+rust-lang project, to read how much stack a thread has left:
+
+* License: licenses/stacker-apache-license.md (Apache License v2.0)
+* License: licenses/stacker-mit-license.md (MIT License)
+* Homepage: https://github.com/rust-lang/stacker
