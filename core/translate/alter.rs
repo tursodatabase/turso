@@ -3630,12 +3630,6 @@ fn trigger_from_table(
     Some((namespace, columns))
 }
 
-#[derive(Clone, Copy)]
-enum ColumnRenameExprTraversal {
-    Normal,
-    RewriteResultExpr,
-}
-
 fn no_such_column_error(column_ref: &str) -> LimboError {
     LimboError::UndefinedColumn(format!("no such column: {column_ref}"))
 }
@@ -3687,12 +3681,7 @@ impl TriggerColumnRename<'_> {
 
         if let Some(when_expr) = when_clause {
             let mut when_expr = when_expr.clone();
-            validate.expr(
-                &mut when_expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                &TargetQualifiers::default(),
-            )?;
+            validate.expr(&mut when_expr, None, &TargetQualifiers::default())?;
         }
 
         for cmd in commands {
@@ -3742,19 +3731,13 @@ impl TriggerColumnRename<'_> {
                 for set in sets.iter_mut() {
                     self.expr(
                         &mut set.expr,
-                        ColumnRenameExprTraversal::Normal,
                         Some(tbl_name.as_str()),
                         &from_target_qualifiers,
                     )?;
                 }
 
                 if let Some(where_expr) = where_clause {
-                    self.expr(
-                        where_expr,
-                        ColumnRenameExprTraversal::Normal,
-                        Some(tbl_name.as_str()),
-                        &from_target_qualifiers,
-                    )?;
+                    self.expr(where_expr, Some(tbl_name.as_str()), &from_target_qualifiers)?;
                 }
 
                 if let Some(from_clause) = from {
@@ -3797,7 +3780,6 @@ impl TriggerColumnRename<'_> {
                 if let Some(where_expr) = where_clause {
                     self.expr(
                         where_expr,
-                        ColumnRenameExprTraversal::Normal,
                         Some(tbl_name.as_str()),
                         &self.changed_table_qualifiers(tbl_name.as_str()),
                     )?;
@@ -3839,7 +3821,6 @@ impl TriggerColumnRename<'_> {
             for target in &mut index.targets {
                 self.expr(
                     &mut target.expr,
-                    ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
@@ -3857,7 +3838,6 @@ impl TriggerColumnRename<'_> {
             if let Some(where_clause) = &mut index.where_clause {
                 self.expr(
                     where_clause,
-                    ColumnRenameExprTraversal::Normal,
                     Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
@@ -3891,20 +3871,10 @@ impl TriggerColumnRename<'_> {
                         }
                     }
                 }
-                self.expr(
-                    &mut set.expr,
-                    ColumnRenameExprTraversal::Normal,
-                    Some(insert_table_name),
-                    &update_qualifiers,
-                )?;
+                self.expr(&mut set.expr, Some(insert_table_name), &update_qualifiers)?;
             }
             if let Some(expr) = where_clause {
-                self.expr(
-                    expr,
-                    ColumnRenameExprTraversal::Normal,
-                    Some(insert_table_name),
-                    &update_qualifiers,
-                )?;
+                self.expr(expr, Some(insert_table_name), &update_qualifiers)?;
             }
         }
 
@@ -4039,28 +4009,13 @@ impl TriggerColumnRename<'_> {
                 }
                 None => body_target_qualifiers,
             };
-            self.expr(
-                &mut sorted_col.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                target_qualifiers,
-            )?;
+            self.expr(&mut sorted_col.expr, None, target_qualifiers)?;
         }
 
         if let Some(ref mut limit) = select.limit {
-            self.expr(
-                &mut limit.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                body_target_qualifiers,
-            )?;
+            self.expr(&mut limit.expr, None, body_target_qualifiers)?;
             if let Some(ref mut offset) = limit.offset {
-                self.expr(
-                    offset,
-                    ColumnRenameExprTraversal::Normal,
-                    None,
-                    body_target_qualifiers,
-                )?;
+                self.expr(offset, None, body_target_qualifiers)?;
             }
         }
 
@@ -4266,7 +4221,7 @@ impl TriggerColumnRename<'_> {
             } => {
                 for col in columns {
                     if let ast::ResultColumn::Expr(expr, _) = col {
-                        self.result_expr(expr, visible_target_qualifiers)?;
+                        self.expr(expr, None, visible_target_qualifiers)?;
                     }
                 }
 
@@ -4275,42 +4230,22 @@ impl TriggerColumnRename<'_> {
                 }
 
                 if let Some(ref mut where_expr) = where_clause {
-                    self.expr(
-                        where_expr,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        visible_target_qualifiers,
-                    )?;
+                    self.expr(where_expr, None, visible_target_qualifiers)?;
                 }
 
                 for expr in distinctness
                     .iter_mut()
                     .flat_map(|distinctness| distinctness.exprs_mut())
                 {
-                    self.expr(
-                        expr,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        visible_target_qualifiers,
-                    )?;
+                    self.expr(expr, None, visible_target_qualifiers)?;
                 }
 
                 if let Some(ref mut group_by) = group_by {
                     for expr in &mut group_by.exprs {
-                        self.expr(
-                            expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            visible_target_qualifiers,
-                        )?;
+                        self.expr(expr, None, visible_target_qualifiers)?;
                     }
                     if let Some(ref mut having_expr) = group_by.having {
-                        self.expr(
-                            having_expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            visible_target_qualifiers,
-                        )?;
+                        self.expr(having_expr, None, visible_target_qualifiers)?;
                     }
                 }
 
@@ -4321,12 +4256,7 @@ impl TriggerColumnRename<'_> {
             ast::OneSelect::Values(values) => {
                 for row in values {
                     for expr in row {
-                        self.expr(
-                            expr,
-                            ColumnRenameExprTraversal::Normal,
-                            None,
-                            outer_target_qualifiers,
-                        )?;
+                        self.expr(expr, None, outer_target_qualifiers)?;
                     }
                 }
             }
@@ -4383,12 +4313,7 @@ impl TriggerColumnRename<'_> {
             if let (Some(ast::JoinConstraint::On(expr)), Some(on_target_qualifiers)) =
                 (&mut join.constraint, &on_target_qualifiers)
             {
-                self.expr(
-                    expr,
-                    ColumnRenameExprTraversal::Normal,
-                    None,
-                    on_target_qualifiers,
-                )?;
+                self.expr(expr, None, on_target_qualifiers)?;
             }
         }
         Ok(())
@@ -4408,12 +4333,7 @@ impl TriggerColumnRename<'_> {
             }
             ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
-                    self.expr(
-                        arg,
-                        ColumnRenameExprTraversal::Normal,
-                        None,
-                        outer_target_qualifiers,
-                    )?;
+                    self.expr(arg, None, outer_target_qualifiers)?;
                 }
             }
             ast::SelectTable::Table(_, _, _) => {}
@@ -4428,42 +4348,19 @@ impl TriggerColumnRename<'_> {
         visible_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         for expr in &mut window.partition_by {
-            self.expr(
-                expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                visible_target_qualifiers,
-            )?;
+            self.expr(expr, None, visible_target_qualifiers)?;
         }
 
         for sorted_col in &mut window.order_by {
-            self.expr(
-                &mut sorted_col.expr,
-                ColumnRenameExprTraversal::Normal,
-                None,
-                visible_target_qualifiers,
-            )?;
+            self.expr(&mut sorted_col.expr, None, visible_target_qualifiers)?;
         }
 
         Ok(())
     }
 
-    fn result_expr(
-        &self,
-        expr: &mut ast::Expr,
-        visible_target_qualifiers: &TargetQualifiers,
-    ) -> Result<()> {
-        let traversal = match self.mode {
-            ColumnRenameMode::Validate => ColumnRenameExprTraversal::Normal,
-            ColumnRenameMode::Rewrite { .. } => ColumnRenameExprTraversal::RewriteResultExpr,
-        };
-        self.expr(expr, traversal, None, visible_target_qualifiers)
-    }
-
     fn expr(
         &self,
         expr: &mut ast::Expr,
-        traversal: ColumnRenameExprTraversal,
         context_table_name: Option<&str>,
         from_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
@@ -4486,13 +4383,7 @@ impl TriggerColumnRename<'_> {
 
         walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
             match e {
-                ast::Expr::Exists(select) => {
-                    if matches!(traversal, ColumnRenameExprTraversal::RewriteResultExpr) {
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    self.select(select, from_target_qualifiers)?;
-                }
-                ast::Expr::Subquery(select) => {
+                ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     self.select(select, from_target_qualifiers)?;
                 }
                 ast::Expr::InSelect {
