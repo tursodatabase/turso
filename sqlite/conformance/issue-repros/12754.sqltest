@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/12754
+# A trigger body that reads from generate_series fails with 'unsafe use of virtual table'
+
+@database :memory:
+
+@issue 12754
+@skip-if mvcc "virtual table"
+test issue-12754 {
+    CREATE TABLE t(a); CREATE TABLE s(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO s SELECT value FROM generate_series(1, new.a); END;
+    INSERT INTO t VALUES(2);
+    SELECT * FROM s;
+}
+expect {
+    1
+    2
+}

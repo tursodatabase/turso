@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13626
+# FK mismatch errors on parent table
+
+@database :memory:
+
+@issue 13626
+test issue-13626 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a,b);
+    CREATE TABLE c(x REFERENCES p(b));
+    DELETE FROM p;
+}
+expect error {
+    foreign key mismatch
+}

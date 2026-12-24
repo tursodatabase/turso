@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13930
+# BETWEEN with blob concat
+
+@database :memory:
+
+@issue 13930
+test issue-13930 {
+    SELECT SUBSTR('it''s', 256311, -830567) AS expr0, REPLACE(' ', '', 'x') AS expr1, 'DW3adRUh' BETWEEN 67431 AND X'27274670677C4B457D7E484963345E414C5C6C585A20' || X'C3' AS expr2;
+}
+expect {
+    it's| |0
+}

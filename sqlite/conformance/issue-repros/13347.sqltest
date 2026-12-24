@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13347
+# differential fuzzer ordered-aggregates failure: CASE returning blob, then || blob
+
+@database :memory:
+
+@issue 13347
+test issue-13347 {
+    SELECT typeof(CASE WHEN 249161.4 THEN X'71' END || X'42');
+}
+expect {
+    text
+}

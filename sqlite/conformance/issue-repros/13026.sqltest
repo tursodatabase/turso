@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13026
+# printf precision over 1000
+
+@database :memory:
+
+@issue 13026
+test issue-13026 {
+    SELECT length(printf('%.2000f',1.5)), length(printf('%.2000e',1.5)), length(printf('%#.2000g',1.5));
+}
+expect {
+    2002|2006|2001
+}

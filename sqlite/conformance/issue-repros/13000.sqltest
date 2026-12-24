@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13000
+# RENAME COLUMN wrong view column names
+
+@database :memory:
+
+@issue 13000
+test issue-13000 {
+    CREATE TABLE t(x, y); CREATE VIEW v1 AS SELECT y AS x FROM t; ALTER TABLE t RENAME COLUMN x TO z;
+    SELECT name FROM pragma_table_info('v1');
+}
+expect {
+    x
+}

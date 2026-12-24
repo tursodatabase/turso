@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13331
+# differential fuzzer ordered-aggregates failure seed 9354221970395568587
+
+@database :memory:
+
+@issue 13331
+test issue-13331 {
+    SELECT typeof(CASE WHEN 'CHZzEDCM' THEN NULL || X'2566' ELSE X'756D' || X'486A' END);
+}
+expect {
+    text
+}

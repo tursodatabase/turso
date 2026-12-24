@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/14250
+# CREATE TABLE IF NOT EXISTS of an existing table fails in query_only mode
+
+@database :memory:
+
+@issue 14250
+test issue-14250-create {
+    CREATE TABLE t(a);
+    PRAGMA query_only=1;
+    CREATE TABLE IF NOT EXISTS t(a);
+    SELECT 'ok';
+}
+expect {
+    ok
+}
+
+@issue 14250
+test issue-14250-drop {
+    CREATE TABLE t(a);
+    PRAGMA query_only=1;
+    DROP TABLE IF EXISTS nope;
+    SELECT 'ok';
+}
+expect {
+    ok
+}

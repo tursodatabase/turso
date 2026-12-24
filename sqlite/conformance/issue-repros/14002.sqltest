@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14002
+# differential fuzzer joins failure seed 3162425195907337322
+@database :memory:
+@issue 14002
+test natural_right_join_same_alias_distinct {
+CREATE TEMP TABLE t(a, b, c, d);
+INSERT INTO t VALUES (-950722, NULL, NULL, '-950722');
+SELECT DISTINCT * FROM temp.t AS t935 NATURAL RIGHT JOIN temp.t AS t935 WHERE t935.a ORDER BY t935.a ASC NULLS FIRST;
+}
+expect {
+-950722|||-950722
+}

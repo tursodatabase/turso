@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12706
+# Temp trigger SQL keeps TEMP keyword
+
+@database :memory:
+
+@issue 12706
+test issue-12706 {
+    CREATE TEMP TABLE t(a);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;
+    SELECT sql FROM temp.sqlite_master WHERE type='trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END
+}

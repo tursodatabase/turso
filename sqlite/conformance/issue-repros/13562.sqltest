@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13562
+# differential fuzzer: blob >= (blob || blob) differs from SQLite
+
+@database :memory:
+
+@issue 13562
+test issue-13562 {
+    SELECT X'4D7E6624' >= (X'5C274939' || X'75345C48');
+}
+expect {
+    1
+}

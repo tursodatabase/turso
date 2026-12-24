@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12877
+# Compound ORDER BY with a double-quoted string matches a column's SQL text
+
+@database :memory:
+
+@issue 12877
+test issue-12877 {
+    CREATE TABLE w(v);
+    INSERT INTO w VALUES (10),(20);
+    SELECT v+1 FROM w UNION ALL SELECT 5 ORDER BY "v+1";
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}

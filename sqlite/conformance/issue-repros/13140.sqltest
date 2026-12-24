@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13140
+# differential fuzzer correlated-subqueries failure seed 771521549247767609
+
+@database :memory:
+
+@issue 13140
+test issue-13140 {
+    SELECT typeof(X'6E454B' || MAX(-789135.7466085162, -2147483649, 838412, X'FF80', 995636.4409949919));
+}
+expect {
+    text
+}

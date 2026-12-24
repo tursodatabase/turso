@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14142
+# differential fuzzer: MAX over blob concatenation returns blob instead of text
+
+@database :memory:
+
+@issue 14142
+test issue-14142 {
+    SELECT typeof(MAX(CHAR(937525, -295756, -933751), 'laIVQ' >= X'4D42482570373F227B275F7747', X'56446D77216D' || X'6E365679734E'));
+}
+expect {
+    text
+}

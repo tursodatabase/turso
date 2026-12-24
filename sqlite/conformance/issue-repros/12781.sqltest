@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12781
+# unicode() of U+FFFF
+
+@database :memory:
+
+@issue 12781
+test issue-12781 {
+    SELECT unicode(char(65535)), unicode(x'efbfbf'), unicode(x'f4908080');
+}
+expect {
+    65533|65533|1114112
+}

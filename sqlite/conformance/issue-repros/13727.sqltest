@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13727
+# x IN ('v' COLLATE NOCASE) with one value ignores the collation of the value
+
+@database :memory:
+
+@issue 13727
+test issue-13727 {
+    SELECT 'ABC' IN ('abc' COLLATE NOCASE);
+}
+expect {
+1
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12552
+# CREATE TABLE AS SELECT FROM sqlite_schema copies own schema row
+
+@database :memory:
+
+@issue 12552
+test issue-12552 {
+    CREATE TABLE t(a);
+    CREATE TABLE x AS SELECT name FROM sqlite_schema;
+    SELECT * FROM x ORDER BY 1;
+}
+expect {
+    
+    t
+}

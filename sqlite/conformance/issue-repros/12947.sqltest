@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/12947
+# CREATE VIRTUAL TABLE IF NOT EXISTS fails on an existing table when the module is missing
+
+@database :memory:
+
+@issue 12947
+@skip-if mvcc "virtual table"
+test issue-12947-missing-module {
+    CREATE TABLE tt(a, b);
+    CREATE VIRTUAL TABLE IF NOT EXISTS tt USING nosuchmodule;
+    SELECT 'after if not exists';
+}
+expect {
+    after if not exists
+}
+
+@issue 12947
+@skip-if mvcc "virtual table"
+test issue-12947-tvf-module {
+    CREATE TABLE tt(a, b);
+    CREATE VIRTUAL TABLE IF NOT EXISTS tt USING generate_series;
+    SELECT 'after if not exists';
+}
+expect {
+    after if not exists
+}

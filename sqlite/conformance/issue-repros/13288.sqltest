@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13288
+# WHERE condition with COLLATE on whole condition
+
+@database :memory:
+
+@issue 13288
+test issue-13288 {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, c TEXT);
+    INSERT INTO t1 VALUES(1,'A'),(2,'b'),(3,'C');
+    SELECT * FROM t1 WHERE c IN ('A','b') COLLATE NOCASE ORDER BY a;
+}
+expect {
+    1|A
+    2|b
+}

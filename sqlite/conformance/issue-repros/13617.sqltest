@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/13617
+# WITHOUT ROWID deferred FK drop child
+
+@database :memory:
+
+@issue 13617
+@skip-if mvcc "WITHOUT ROWID"
+test issue-13617 {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x PRIMARY KEY REFERENCES p DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID;
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1);
+    PRAGMA foreign_keys=ON;
+    BEGIN;
+    DELETE FROM p;
+    DROP TABLE c;
+    COMMIT;
+    SELECT count(*) FROM p;
+}
+expect {
+    0
+}

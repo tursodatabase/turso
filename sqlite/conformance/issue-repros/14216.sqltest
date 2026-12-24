@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14216
+# row compared with subquery fails in query with GROUP BY
+
+@database :memory:
+
+@issue 14216
+test issue-14216 {
+    CREATE TABLE t(a,b); INSERT INTO t VALUES(1,2); SELECT a, (a,b)=(SELECT 1,2) FROM t GROUP BY a,b;
+}
+expect {
+    1|1
+}

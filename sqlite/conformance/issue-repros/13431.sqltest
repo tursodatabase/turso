@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13431
+# MAX of blob concat result
+
+@database :memory:
+
+@issue 13431
+test issue-13431 {
+    SELECT typeof(MAX(1, x'FF80' || x'2866'));
+}
+expect {
+text
+}

@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/13278
+# json_patch() and json_type() return NULL for malformed JSON when the other argument is NULL
+
+@database :memory:
+
+@issue 13278
+test issue-13278-json-patch--ab {
+    SELECT json_patch('abc', NULL);
+}
+expect error {
+    malformed JSON
+}
+
+@issue 13278
+test issue-13278-jsonb-patch--a {
+    SELECT jsonb_patch('abc', NULL);
+}
+expect error {
+    malformed JSON
+}
+
+@issue 13278
+test issue-13278-json-type--abc {
+    SELECT json_type('abc', NULL);
+}
+expect error {
+    malformed JSON
+}
+
