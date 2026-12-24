@@ -1437,3 +1437,38 @@ fn expression_height_counts_inserted_parentheses() {
     translate(&format!("SELECT {sum}, {sum}")).unwrap();
     assert_eq!(error(&format!("SELECT 1+({sum})")).0, "54001");
 }
+
+#[test]
+fn expression_height_counts_the_subquery_of_a_quantified_comparison() {
+    let args = format!("false{}", "::boolean".repeat(97));
+    translate(&format!("SELECT false <> ALL (SELECT {args})")).unwrap();
+    assert_eq!(
+        error(&format!("SELECT false <> ALL (SELECT {args}::boolean)")).0,
+        "54001"
+    );
+}
+
+#[test]
+fn expression_height_counts_the_wrapper_of_a_sql_syntax_call() {
+    let args = format!("now(){}", "::timestamp".repeat(97));
+    translate(&format!("SELECT EXTRACT(YEAR FROM {args})")).unwrap();
+    let sql = format!("SELECT EXTRACT(YEAR FROM {args}::timestamp)");
+    assert_eq!(error(&sql).0, "54001");
+}
+
+#[test]
+fn expression_height_counts_a_function_query_as_a_subquery() {
+    let translator = PostgreSQLTranslator::new();
+    let args = format!("false{}", "::boolean".repeat(98));
+    translator
+        .translate_function_query(&format!("SELECT {args} FROM t"))
+        .unwrap();
+    let sql = format!("SELECT {args}::boolean FROM t");
+    assert!(matches!(
+        translator.translate_function_query(&sql),
+        Err(ParseError::Sqlstate {
+            sqlstate: "54001",
+            ..
+        })
+    ));
+}

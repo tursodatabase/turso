@@ -4412,7 +4412,7 @@ impl PostgreSQLTranslator {
         if is_star {
             return Err(unsupported());
         }
-        let mut select = self.translate_select(select)?;
+        let mut select = self.with_expr_height(|| self.translate_select(select))?;
         select.limit = Some(ast::Limit {
             expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".to_string()))),
             offset: None,
@@ -4483,6 +4483,7 @@ impl PostgreSQLTranslator {
         };
         // Stored expressions print such a call in SQL syntax again: `EXTRACT(year FROM d)`.
         if func_call.funcformat() == pg_query::protobuf::CoercionForm::CoerceSqlSyntax {
+            self.add_child_level()?;
             return Ok(unresolved(ast::Unresolved::SqlSyntaxCall(call)));
         }
         Ok(call)
@@ -4818,7 +4819,9 @@ impl PostgreSQLTranslator {
                     name: operator_name(&sub_link.oper_name)?,
                     all: sub_link.sub_link_type() == SubLinkType::AllSublink,
                     left: test_expr()?,
-                    right: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
+                    right: ast::Expr::Subquery(Box::new(
+                        self.with_expr_height(|| self.translate_select(select_stmt))?,
+                    )),
                 }))
             }
             other => Err(ParseError::internal_error(format!(
