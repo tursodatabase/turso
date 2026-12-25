@@ -969,6 +969,54 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
     Ok(())
 }
 
+/// A REPLACE on the rowid that fails the type check of a STRICT table keeps the
+/// conflicting row, as in SQLite. Such a statement can open no savepoint, so
+/// the row must be converted before the REPLACE deletes the old row.
+#[turso_macros::test]
+fn rowid_replace_with_a_type_error_keeps_the_old_row(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE plain(id INTEGER PRIMARY KEY, a INTEGER) STRICT")?;
+    conn.execute(
+        "CREATE TABLE indexed(id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE) STRICT",
+    )?;
+    conn.execute(
+        "CREATE TABLE own_replace(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a INTEGER) STRICT",
+    )?;
+    conn.execute("INSERT INTO plain VALUES (1, 1)")?;
+    conn.execute("INSERT INTO indexed VALUES (1, 1, 1)")?;
+    conn.execute("INSERT INTO own_replace VALUES (1, 1)")?;
+    for (statement, select, expected) in [
+        (
+            "INSERT OR REPLACE INTO plain VALUES (1, 'x')",
+            "SELECT * FROM plain",
+            "1|1",
+        ),
+        (
+            "INSERT OR REPLACE INTO indexed VALUES (1, 'x', 2)",
+            "SELECT * FROM indexed",
+            "1|1|1",
+        ),
+        (
+            "INSERT INTO own_replace VALUES (1, 'x')",
+            "SELECT * FROM own_replace",
+            "1|1",
+        ),
+    ] {
+        conn.execute("BEGIN")?;
+        let err = conn
+            .execute(statement)
+            .expect_err("the new row has the wrong type");
+        assert!(
+            format!("{err}").contains("cannot store TEXT value in INTEGER column"),
+            "{statement}: unexpected error: {err}"
+        );
+        assert_eq!(query_rows(&conn, select), vec![expected], "{statement}");
+        conn.execute("COMMIT")?;
+        assert_eq!(query_rows(&conn, select), vec![expected], "{statement}");
+    }
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────
 // Regression: issue #13659 — nextval() exhaustion must roll back statement
 // ──────────────────────────────────────────────────────────

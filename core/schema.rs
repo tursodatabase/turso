@@ -5436,6 +5436,20 @@ impl BTreeTable {
         ColumnsMut { table: self }
     }
 
+    /// A copy of `table` for Insn::TypeCheck that checks only `columns`: the
+    /// other columns get ANY, which the check accepts.
+    pub(crate) fn type_check_table_of_columns(
+        table: &Arc<BTreeTable>,
+        columns: &ColumnMask,
+    ) -> Arc<BTreeTable> {
+        let mut modified = (**table).clone();
+        for (index, column) in modified.columns.iter_mut().enumerate() {
+            if !columns.get(index) {
+                column.ty_str = "ANY".to_string();
+            }
+        }
+        Arc::new(modified)
+    }
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
     /// Does not touch the column itself.
     pub(crate) fn rename_column_in_keys(&mut self, old_name: &str, new_name: &str) {

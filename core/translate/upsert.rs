@@ -8,13 +8,17 @@ use std::sync::Arc;
 
 use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
 
-use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor};
+use super::emitter::gencol::{compute_generated_columns, emit_row_from_cursor, GeneratedColumns};
 use super::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, StatementValues,
+    checks_virtual_generated_early, emit_generated_column_type_check, emit_input_conversion,
+    emit_whole_row_type_check, row_conversion, RowConversionPoint, RowWrite, StatementValues,
+};
+use super::emitter::update::{
+    checks_evaluated_by_update, emit_new_rowid_conflict_check, OldRowSeek,
 };
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
+use crate::error::SQLITE_ERROR;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
@@ -619,7 +623,6 @@ pub(super) fn emit_upsert(
 
     // The DO UPDATE expressions read the conflicting row and `excluded` from
     // registers.
-    let excluded_start = insertion.first_col_register();
     let rows_in_registers = [
         RowInRegisters {
             table: do_update.tables.joined_tables()[0].internal_id,
@@ -631,7 +634,7 @@ pub(super) fn emit_upsert(
         // (resolve.c lookupName, EXCLUDED_TABLE_NUMBER).
         RowInRegisters {
             table: do_update.excluded,
-            columns_start: excluded_start,
+            columns_start: insertion.first_col_register(),
             rowid_reg: insertion.key_register(),
             keeps_collation: false,
         },
@@ -677,14 +680,50 @@ pub(super) fn emit_upsert(
     }
 
     let set_pairs = &do_update.assignments;
-    let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
     let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_database_id = upsert_namespace.database_id;
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
+    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
+    // The columns that the DO UPDATE changes, also the generated columns that read them and
+    // the rowid alias when SET changes the rowid.
+    let affected_columns = match table_btree.as_deref() {
+        Some(bt) => Some(
+            bt.columns_affected_by_update(
+                directly_changed_cols
+                    .iter()
+                    .chain(rowid_alias_idx.filter(|_| rowid_changed)),
+            )?,
+        ),
+        None => None,
+    };
+    // As in SQLite, where the DO UPDATE is an UPDATE (sqlite3UpsertDoUpdate calls
+    // sqlite3Update), the CHECK constraints that it evaluates and its BEFORE triggers decide
+    // the point at which it converts the new row.
+    let evaluated_checks = match (table_btree.as_deref(), &affected_columns) {
+        (Some(bt), Some(affected_columns)) => {
+            checks_evaluated_by_update(resolver, bt, affected_columns, rowid_changed)?
+        }
+        _ => Vec::new(),
+    };
+    let conversion = table_btree.as_deref().map(|bt| {
+        row_conversion(
+            resolver,
+            connection,
+            bt,
+            RowWrite::Update {
+                has_before_triggers: !before_update_triggers.is_empty(),
+            },
+            &evaluated_checks,
+        )
+    });
+    let values_conversion = conversion.map(|conversion| conversion.values);
+    let whole_row_conversion = conversion.map(|conversion| conversion.row);
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
-    // them.
-    let defers_notnull_checks =
-        converts_values_before_not_null || !before_update_triggers.is_empty();
+    // them. BEFORE triggers make the values convert before NOT NULL, so this
+    // point covers them.
+    let defers_notnull_checks = values_conversion == Some(RowConversionPoint::NotNullChecks);
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -757,11 +796,11 @@ pub(super) fn emit_upsert(
         },
     )?;
 
-    if let Some(bt) = table.btree() {
+    if let (Some(RowConversionPoint::NotNullChecks), Some(bt)) = (values_conversion, &table_btree) {
         emit_input_conversion(
             program,
             resolver,
-            &bt,
+            bt,
             new_start,
             &layout,
             StatementValues::of_insert(program),
@@ -794,7 +833,12 @@ pub(super) fn emit_upsert(
                 &layout,
                 resolver,
             )?;
-            emit_generated_column_type_check(program, btree_table, new_start)?;
+            emit_generated_column_type_check(
+                program,
+                btree_table,
+                new_start,
+                GeneratedColumns::All,
+            )?;
             let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
             let new_registers: Vec<usize> = (0..num_cols)
                 .map(|i| layout.to_register(new_start, i))
@@ -929,37 +973,64 @@ pub(super) fn emit_upsert(
         &layout,
         resolver,
     )?;
+    // As in SQLite, the VIRTUAL generated columns are checked when they are
+    // computed, and the STORED ones with the whole row below. The early check
+    // is needed only when a step before the whole row can fail first.
+    let checks_virtual_early = table_btree.as_deref().is_some_and(|bt| {
+        checks_virtual_generated_early(
+            bt,
+            new_rowid_reg.is_some()
+                && whole_row_conversion == Some(RowConversionPoint::UniqueChecks),
+        )
+    });
+    if let (Some(bt), true) = (&table_btree, checks_virtual_early) {
+        emit_generated_column_type_check(program, bt, new_start, GeneratedColumns::VirtualOnly)?;
+    }
     emit_generated_column_notnull_checks(program, ctx, new_start, &layout);
 
-    if let Some(bt) = table.btree() {
-        if bt.is_strict {
-            program.emit_insn(Insn::TypeCheck {
-                start_reg: new_start,
-                count: bt.columns().len(),
-                check_generated: true,
-                table_reference: Arc::clone(&bt),
-            });
+    // Converts the new row at `whole_row_conversion`: converts the values when that
+    // was not done before NOT NULL, then checks the types of the row.
+    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+    let convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> crate::Result<()> {
+        let Some(bt) = table.btree() else {
+            return Ok(());
+        };
+        if values_conversion != Some(RowConversionPoint::NotNullChecks) {
+            emit_input_conversion(
+                program,
+                resolver,
+                &bt,
+                new_start,
+                &layout,
+                StatementValues::of_insert(program),
+            )?;
         }
+        emit_whole_row_type_check(program, &bt, new_start, checks_virtual_early)?;
+        Ok(())
+    };
+    if whole_row_conversion != Some(RowConversionPoint::UniqueChecks) {
+        convert_row(program, resolver)?;
+    }
 
+    if let Some(bt) = table.btree() {
         // Rows that row-level security does not let the role write fail
         // before the CHECK constraints, as in PostgreSQL.
-        let rowid_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
         emit_row_checks(
             program,
             resolver,
             &row_checks.updated_row,
             table_references,
-            rowid_reg,
-            layout.row_registers(bt.columns(), new_start, rowid_reg),
+            new_rowid,
+            layout.row_registers(bt.columns(), new_start, new_rowid),
         )?;
 
         // Evaluate CHECK constraints on the new values
         emit_check_constraints(
             program,
-            &bt.check_constraints,
+            &evaluated_checks,
             resolver,
             &bt,
-            new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+            new_rowid,
             bt.columns()
                 .iter()
                 .enumerate()
@@ -971,8 +1042,25 @@ pub(super) fn emit_upsert(
         )?;
     }
 
-    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
+    // As in sqlite3GenerateConstraintChecks, the rowid is checked after the CHECK
+    // constraints, and before the foreign keys and the indexes. The foreign key checks
+    // read the old row from the cursor, so the cursor goes back to it after the probe.
+    if let Some(rnew) = new_rowid_reg {
+        emit_new_rowid_conflict_check(
+            program,
+            &table_references.joined_tables()[0],
+            ctx.cursor_id,
+            ctx.conflict_rowid_reg,
+            rnew,
+            ast::ResolveType::Abort,
+            rowid_alias_idx,
+            ctx.loop_labels.row_done,
+            OldRowSeek::AfterProbe(ctx.loop_labels.row_done),
+        );
+    }
+    if whole_row_conversion == Some(RowConversionPoint::UniqueChecks) {
+        convert_row(program, resolver)?;
+    }
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
@@ -981,14 +1069,8 @@ pub(super) fn emit_upsert(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
-    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
-    if let Some(bt) = table.btree() {
+    if let (Some(bt), Some(affected_cols)) = (table.btree(), &affected_columns) {
         if connection.foreign_keys_enabled() {
-            let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-            let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
-            let affected_cols = bt.columns_affected_by_update(
-                directly_changed_cols.iter().chain(rowid_alias_if_changed),
-            )?;
             emit_fk_update_checks(
                 program,
                 &bt,
@@ -996,8 +1078,8 @@ pub(super) fn emit_upsert(
                 ctx.cursor_id,
                 ctx.conflict_rowid_reg,
                 new_start,
-                rowid_new_reg,
-                &affected_cols,
+                new_rowid,
+                affected_cols,
                 upsert_namespace,
                 resolver,
                 &layout,
@@ -1011,45 +1093,6 @@ pub(super) fn emit_upsert(
     // image before any index entry is touched: a constraint failure must
     // abort the statement without leaving the indexes out of sync with the
     // table (issue #6858).
-    let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-
-    // If SET changed the rowid, ensure no other row already owns the new one.
-    if let Some(rnew) = new_rowid_reg {
-        let ok = program.allocate_label();
-
-        // If equal to old rowid, skip uniqueness probe
-        program.emit_insn(Insn::Eq {
-            lhs: rnew,
-            rhs: ctx.conflict_rowid_reg,
-            target_pc: ok,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // If another row already has rnew -> constraint
-        program.emit_insn(Insn::NotExists {
-            cursor: ctx.cursor_id,
-            rowid_reg: rnew,
-            target_pc: ok,
-        });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: compact_str::format_compact!(
-                "{}.{}",
-                table.name(),
-                table
-                    .columns()
-                    .iter()
-                    .find(|c| c.is_rowid_alias())
-                    .map_or("rowid", |c| c.name.as_str())
-            ),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
-        program.preassign_label_to_next_insn(ok);
-    }
-
     struct PendingIndexRebuild {
         idx_cid: usize,
         idx_meta: Arc<Index>,

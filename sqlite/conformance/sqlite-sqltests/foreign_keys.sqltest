@@ -8078,3 +8078,36 @@ expect {
     1,NULL
     NULL,NULL
 }
+
+# A DO UPDATE that changes the rowid checks the foreign keys of the old row
+# after it checks that the new rowid is free. That check moves the cursor to
+# the row after the free rowid (id 7), so the foreign key checks must not read
+# the old row from there.
+@cross-check-integrity
+test fk-upsert-new-rowid-checks-old-key-of-referenced-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE);
+    CREATE TABLE c(x REFERENCES t(u));
+    INSERT INTO t VALUES (1,10),(2,20),(7,30);
+    INSERT INTO c VALUES (20);
+    INSERT INTO t VALUES (2,0) ON CONFLICT(id) DO UPDATE SET id=6,u=99;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-upsert-new-rowid-ignores-key-of-next-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE);
+    CREATE TABLE c(x REFERENCES t(u));
+    INSERT INTO t VALUES (1,10),(2,20),(7,30);
+    INSERT INTO c VALUES (30);
+    INSERT INTO t VALUES (2,0) ON CONFLICT(id) DO UPDATE SET id=6,u=99;
+    SELECT * FROM t;
+}
+expect {
+    1|10
+    6|99
+    7|30
+}

@@ -7084,3 +7084,82 @@ expect {
     1|2|5|y
     2|3|7|x
 }
+
+# A STRICT table checks the types of its STORED generated columns with the
+# whole row, after the rowid conflict, so a row that the conflict skips can
+# hold a generated value of a wrong type.
+test gencol_strict_stored_type_check_after_rowid_conflict {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t1(id, a) VALUES (1, '1');
+    INSERT OR IGNORE INTO t1(id, a) VALUES (1, 'x');
+    INSERT INTO t1(id, a) VALUES (1, 'x') ON CONFLICT (id) DO NOTHING;
+    SELECT * FROM t1;
+}
+expect {
+    1|1|1
+}
+
+@skip-if sqlite "SQLite only checks the types of STRICT generated columns with the whole row from 3.51; the CI runner binary is older"
+test gencol_strict_stored_type_check_after_do_update_rowid_conflict {
+    CREATE TABLE t2(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED) STRICT;
+    INSERT INTO t2(id, a) VALUES (1, '1'), (2, '2');
+    INSERT INTO t2(id, a) VALUES (2, '2') ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x';
+}
+expect error {
+    UNIQUE constraint failed: t2.id
+}
+
+# The VIRTUAL generated columns are checked when they are computed, before
+# the rowid conflict and before the STORED generated columns.
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test gencol_strict_virtual_type_check_before_rowid_conflict {
+    CREATE TABLE t3(id INTEGER PRIMARY KEY, a TEXT, g INT AS (a) STORED, h INT AS (a)) STRICT;
+    INSERT INTO t3(id, a) VALUES (1, '1'), (2, '2');
+    UPDATE OR IGNORE t3 SET id = 1, a = 'x' WHERE id = 2;
+}
+expect error {
+    cannot store TEXT value in INT column t3.h
+}
+
+# OR REPLACE puts the DEFAULT of a column in place of a NULL. The DEFAULT 7 of
+# the REAL column becomes 7.0 before the generated columns read it, so the
+# index and the STORED column hold '7.0'.
+test gencol_strict_update_or_replace_converts_default {
+    CREATE TABLE t4(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED) STRICT;
+    CREATE INDEX t4v ON t4(v);
+    INSERT INTO t4(a) VALUES (1);
+    UPDATE OR REPLACE t4 SET a = NULL;
+    SELECT a, v, s FROM t4;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}
+
+# A DEFAULT of a wrong type fails for its own column, before the generated
+# column that reads it.
+test gencol_strict_update_or_replace_checks_type_of_default {
+    CREATE TABLE t5(a INT NOT NULL DEFAULT 'x', v INT AS (a) NOT NULL) STRICT;
+    INSERT INTO t5(a) VALUES (1);
+    UPDATE OR REPLACE t5 SET a = NULL;
+}
+expect error {
+    cannot store TEXT value in INT column t5.a
+}
+
+# The NOT NULL checks of an UPDATE come after its BEFORE triggers, and so does
+# the conversion of the DEFAULT.
+test gencol_update_or_replace_converts_default_after_before_trigger {
+    CREATE TABLE t6(a REAL NOT NULL DEFAULT 7, v TEXT AS (a), s TEXT AS (a) STORED);
+    CREATE INDEX t6v ON t6(v);
+    CREATE TRIGGER t6bu BEFORE UPDATE ON t6 BEGIN SELECT 1; END;
+    INSERT INTO t6(a) VALUES (1);
+    UPDATE OR REPLACE t6 SET a = NULL;
+    SELECT a, v, s FROM t6;
+    PRAGMA integrity_check;
+}
+expect {
+    7.0|7.0|7.0
+    ok
+}

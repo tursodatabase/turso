@@ -1,5 +1,8 @@
-use super::gencol::{compute_generated_columns, emit_row_from_cursor};
-use super::new_values::{emit_generated_column_type_check, emit_input_conversion, StatementValues};
+use super::gencol::{compute_generated_columns, emit_row_from_cursor, GeneratedColumns};
+use super::new_values::{
+    checks_virtual_generated_early, emit_generated_column_type_check, emit_input_conversion,
+    emit_whole_row_type_check, row_conversion, RowConversionPoint, RowWrite, StatementValues,
+};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
@@ -972,6 +975,10 @@ fn notnull_conflict_resolution(
 /// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
 /// then the generated columns, once they are computed again from those values.
 /// `include_column` picks the columns of the pass.
+///
+/// Returns whether a check of the pass can put a DEFAULT in place of a NULL.
+/// The row was converted to the types of its columns before these checks, so
+/// the caller must then convert it again before a later step reads the DEFAULT.
 fn emit_deferred_notnull_checks<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -980,7 +987,9 @@ fn emit_deferred_notnull_checks<'a>(
     skip_row_label: BranchOffset,
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
+    let mut replaces_null = false;
+
     for (idx, table_column) in target_table.table.columns().iter().enumerate() {
         if !table_column.notnull() || table_column.is_rowid_alias() {
             continue;
@@ -989,18 +998,23 @@ fn emit_deferred_notnull_checks<'a>(
             continue;
         }
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
+        let or_conflict =
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column);
+        replaces_null |=
+            matches!(or_conflict, ResolveType::Replace) && table_column.bound_default().is_some();
         emit_notnull_constraint_check(
             program,
             table_references,
             target_reg,
             table_column,
             column_ctx.table_name,
-            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
+            or_conflict,
             skip_row_label,
             &t_ctx.resolver,
         )?;
     }
-    Ok(())
+
+    Ok(replaces_null)
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
@@ -1280,18 +1294,32 @@ fn emit_update_insns<'a>(
     };
     let has_before_triggers = !before_update_triggers.is_empty();
 
-    // SQLite type-checks a STRICT table's new values while computing generated
-    // columns, so on such a table a wrong type wins over a NOT NULL violation.
+    // The CHECK constraints that the UPDATE evaluates, and the points at which it converts
+    // the new row, which depend on them.
+    let evaluated_checks = match target_btree.as_deref() {
+        Some(btree) => {
+            checks_evaluated_by_update(&t_ctx.resolver, btree, &affected_columns, updates_rowid)?
+        }
+        None => Vec::new(),
+    };
+    let conversion = target_btree.as_deref().map(|btree| {
+        row_conversion(
+            &t_ctx.resolver,
+            connection,
+            btree,
+            RowWrite::Update {
+                has_before_triggers,
+            },
+            &evaluated_checks,
+        )
+    });
+    let values_conversion = conversion.map(|conversion| conversion.values);
+
+    // When the new row is converted before its NOT NULL checks, a wrong type of a STRICT
+    // table wins over a NOT NULL violation. The BEFORE triggers defer the checks anyway.
     let notnull_checks_follow_type_check = !has_before_triggers
-        && target_table.table.btree().is_some_and(|btree| {
-            btree.is_strict
-                && (btree.columns().iter().any(|c| c.is_generated())
-                    || t_ctx
-                        .resolver
-                        .facts()
-                        .writes
-                        .converts_values_before_not_null)
-        });
+        && values_conversion == Some(RowConversionPoint::NotNullChecks)
+        && target_btree.as_deref().is_some_and(|btree| btree.is_strict);
 
     let table_column_was_read = emit_update_column_values(
         program,
@@ -1305,119 +1333,96 @@ fn emit_update_insns<'a>(
         columns_modified_by_triggers,
     )?;
 
-    // For non-STRICT tables, apply column affinity to the NEW values early.
-    // This must happen before index operations and triggers so that all operations
-    // use the converted values.
-    if let Some(btree_table) = target_table.table.btree() {
-        if !btree_table.is_strict {
-            let affinity = btree_table
-                .columns()
-                .iter()
-                .filter(|c| !c.is_virtual_generated())
-                .map(|c| c.affinity());
-
-            // Only emit Affinity if there's meaningful affinity to apply
-            if affinity.clone().any(|a| a != Affinity::Blob) {
-                if let Ok(count) = NonZeroUsize::try_from(layout.num_non_virtual_cols()) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: start,
-                        count,
-                        affinities: affinity.map(|a| a.aff_mask()).collect(),
-                    });
-                }
-            }
-        }
-    }
-
     // Fire BEFORE UPDATE triggers and preserve old_registers for AFTER triggers
     let mut has_after_triggers = false;
-    let preserved_old_registers: Option<Vec<usize>> =
-        if let Some(btree_table) = target_table.table.btree() {
-            has_after_triggers = has_triggers_including_temp(
-                &t_ctx.resolver,
-                update_namespace,
-                TriggerEvent::Update,
-                Some(updated_column_names),
+    let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) =
+        target_table.table.btree()
+    {
+        has_after_triggers = has_triggers_including_temp(
+            &t_ctx.resolver,
+            update_namespace,
+            TriggerEvent::Update,
+            Some(updated_column_names),
+            &btree_table,
+            connection,
+        );
+
+        let needs_old_registers =
+            has_before_triggers || has_after_triggers || has_parent_fk_actions;
+
+        // Only read OLD row values when triggers or FK cascades need them
+        let columns = target_table.table.columns();
+        let old_registers: Option<Vec<usize>> = if needs_old_registers {
+            // A virtual column allocates more registers to compute its value, so
+            // allocate the registers of all columns first. The foreign key actions
+            // read the OLD row as one register for each column, in declaration order.
+            let first_reg = program.alloc_registers(col_len);
+            let mut regs: Vec<usize> = (first_reg..first_reg + col_len).collect();
+            emit_row_from_cursor(
+                program,
                 &btree_table,
-                connection,
-            );
+                target_table_cursor_id,
+                &regs,
+                &t_ctx.resolver,
+            )?;
+            regs.push(beg);
+            Some(regs)
+        } else {
+            None
+        };
 
-            let needs_old_registers =
-                has_before_triggers || has_after_triggers || has_parent_fk_actions;
+        if has_before_triggers {
+            let old_registers =
+                old_registers.expect("old_registers allocated when has_before_triggers");
+            // As in sqlite3Update, the row is converted before the triggers, and a
+            // wrong type fails before them, so they never see it.
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                &btree_table,
+                start,
+                &layout,
+                StatementValues::Part,
+            )?;
+            // NEW row values are already in 'start' registers.
+            // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
+            // use the new rowid register; otherwise use the current rowid (beg).
+            let new_rowid_reg = effective_rowid_reg;
 
-            // Only read OLD row values when triggers or FK cascades need them
-            let columns = target_table.table.columns();
-            let old_registers: Option<Vec<usize>> = if needs_old_registers {
-                // A virtual column allocates more registers to compute its value, so
-                // allocate the registers of all columns first. The foreign key actions
-                // read the OLD row as one register for each column, in declaration order.
-                let first_reg = program.alloc_registers(col_len);
-                let mut regs: Vec<usize> = (first_reg..first_reg + col_len).collect();
-                emit_row_from_cursor(
+            // Compute virtual columns for NEW values.
+            if let Table::BTree(ref btree) = target_table.table {
+                let new_ctx =
+                    DmlColumnContext::layout(columns, start, new_rowid_reg, layout.clone());
+                compute_generated_columns(
                     program,
-                    &btree_table,
-                    target_table_cursor_id,
-                    &regs,
+                    &btree.columns_topo_sort()?,
+                    &new_ctx,
                     &t_ctx.resolver,
+                    btree,
                 )?;
-                regs.push(beg);
-                Some(regs)
-            } else {
-                None
-            };
+            }
+            emit_generated_column_type_check(program, &btree_table, start, GeneratedColumns::All)?;
 
-            if has_before_triggers {
-                let old_registers =
-                    old_registers.expect("old_registers allocated when has_before_triggers");
-                // SQLite rejects a wrong type before firing the triggers, so they
-                // never see it.
-                emit_input_conversion(
-                    program,
-                    &t_ctx.resolver,
-                    &btree_table,
-                    start,
-                    &layout,
-                    StatementValues::Part,
-                )?;
-                // NEW row values are already in 'start' registers.
-                // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
-                // use the new rowid register; otherwise use the current rowid (beg).
-                let new_rowid_reg = effective_rowid_reg;
+            let new_registers = (0..col_len)
+                .map(|i| layout.to_register(start, i))
+                .chain(std::iter::once(new_rowid_reg))
+                .collect();
 
-                // Compute virtual columns for NEW values.
-                if let Table::BTree(ref btree) = target_table.table {
-                    let new_ctx =
-                        DmlColumnContext::layout(columns, start, new_rowid_reg, layout.clone());
-                    compute_generated_columns(
-                        program,
-                        &btree.columns_topo_sort()?,
-                        &new_ctx,
-                        &t_ctx.resolver,
-                        btree,
-                    )?;
-                }
-                emit_generated_column_type_check(program, &btree_table, start)?;
+            let firing = firing
+                .as_ref()
+                .expect("an UPDATE of a B-tree table has a firing statement");
+            let old_row = Some(old_registers.clone());
+            let row = FiringRow::new(Some(new_registers), old_row, trigger_ignore_jump_label);
+            fire_triggers(
+                program,
+                &mut t_ctx.resolver,
+                firing,
+                &before_update_triggers,
+                &row,
+            )?;
 
-                let new_registers = (0..col_len)
-                    .map(|i| layout.to_register(start, i))
-                    .chain(std::iter::once(new_rowid_reg))
-                    .collect();
-
-                let firing = firing
-                    .as_ref()
-                    .expect("an UPDATE of a B-tree table has a firing statement");
-                let old_row = Some(old_registers.clone());
-                let row = FiringRow::new(Some(new_registers), old_row, trigger_ignore_jump_label);
-                fire_triggers(
-                    program,
-                    &mut t_ctx.resolver,
-                    firing,
-                    &before_update_triggers,
-                    &row,
-                )?;
-
-                // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
-                program.emit_insn(Insn::NotExists {
+            // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
+            program.emit_insn(Insn::NotExists {
                 cursor: target_table_cursor_id,
                 rowid_reg: beg,
                 target_pc: check_rowid_not_exists_label.expect(
@@ -1425,32 +1430,34 @@ fn emit_update_insns<'a>(
                 ),
             });
 
-                if has_after_triggers {
-                    // Preserve pseudo-row 'OLD' for AFTER triggers by copying to new registers
-                    // (since registers might be overwritten during trigger execution)
-                    let preserved: Vec<usize> = old_registers
-                        .iter()
-                        .map(|old_reg| {
-                            let preserved_reg = program.alloc_register();
-                            program.emit_insn(Insn::Copy {
-                                src_reg: *old_reg,
-                                dst_reg: preserved_reg,
-                                extra_amount: 0,
-                            });
-                            preserved_reg
-                        })
-                        .collect();
-                    Some(preserved)
-                } else {
-                    Some(old_registers)
-                }
+            if has_after_triggers {
+                // Preserve pseudo-row 'OLD' for AFTER triggers by copying to new registers
+                // (since registers might be overwritten during trigger execution)
+                let preserved: Vec<usize> = old_registers
+                    .iter()
+                    .map(|old_reg| {
+                        let preserved_reg = program.alloc_register();
+                        program.emit_insn(Insn::Copy {
+                            src_reg: *old_reg,
+                            dst_reg: preserved_reg,
+                            extra_amount: 0,
+                        });
+                        preserved_reg
+                    })
+                    .collect();
+                Some(preserved)
             } else {
-                // No BEFORE triggers — pass through whatever old_registers we have
-                old_registers
+                Some(old_registers)
             }
         } else {
-            None
-        };
+            // No BEFORE triggers — pass through whatever old_registers we have
+            old_registers
+        }
+    } else {
+        None
+    };
+
+    let mut default_after_triggers = false;
 
     // If BEFORE UPDATE triggers fired, they may have modified the row being updated.
     // According to the SQLite documentation, the behavior in these cases is undefined:
@@ -1484,7 +1491,7 @@ fn emit_update_insns<'a>(
         // from the first emit_update_column_values call. In SQLite, NOT NULL
         // constraint checks happen after BEFORE triggers fire. The generated
         // columns are checked below, after they are computed again.
-        emit_deferred_notnull_checks(
+        default_after_triggers = emit_deferred_notnull_checks(
             program,
             table_references,
             &target_table,
@@ -1521,19 +1528,39 @@ fn emit_update_insns<'a>(
 
     let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
-    if let Table::BTree(ref btree) = target_table.table {
-        emit_input_conversion(
-            program,
-            &t_ctx.resolver,
+    // A new rowid that does not REPLACE is checked for a conflict before the whole row is
+    // converted when that conversion is at RowConversionPoint::UniqueChecks (see below).
+    let new_rowid_without_replace = rowid_set_clause_reg
+        .filter(|_| !matches!(effective_rowid_alias_conflict, ResolveType::Replace));
+    let converts_row_after_rowid_check =
+        conversion.is_none_or(|conversion| conversion.row == RowConversionPoint::UniqueChecks);
+    let checks_virtual_early = target_btree.as_deref().is_some_and(|btree| {
+        checks_virtual_generated_early(
             btree,
-            start,
-            &layout,
-            StatementValues::Part,
-        )?;
+            new_rowid_without_replace.is_some() && converts_row_after_rowid_check,
+        )
+    });
+    if let Table::BTree(ref btree) = target_table.table {
+        // With BEFORE triggers the row was converted before them. It is
+        // converted again here when a NOT NULL check after them can put a
+        // DEFAULT in it. The types of a STRICT row are always checked again,
+        // because a trigger of the dialect can assign NEW.
+        if values_conversion != Some(RowConversionPoint::UniqueChecks)
+            && (btree.is_strict || !has_before_triggers || default_after_triggers)
+        {
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                btree,
+                start,
+                &layout,
+                StatementValues::Part,
+            )?;
+        }
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
             // they read the DEFAULT that OR REPLACE put in place of a NULL.
-            emit_deferred_notnull_checks(
+            let replaces_null = emit_deferred_notnull_checks(
                 program,
                 table_references,
                 &target_table,
@@ -1542,6 +1569,20 @@ fn emit_update_insns<'a>(
                 t_ctx,
                 |column| !column.is_generated(),
             )?;
+
+            // As in sqlite3GenerateConstraintChecks (`nSeenReplace`), the row
+            // is converted again after all the NOT NULL checks, so a NOT NULL
+            // error comes before the type error of a DEFAULT.
+            if replaces_null {
+                emit_input_conversion(
+                    program,
+                    &t_ctx.resolver,
+                    btree,
+                    start,
+                    &layout,
+                    StatementValues::Part,
+                )?;
+            }
         }
         let has_check_constraints = !btree.check_constraints.is_empty();
         let cols = btree.columns();
@@ -1587,6 +1628,16 @@ fn emit_update_insns<'a>(
                 &t_ctx.resolver,
                 btree,
             )?;
+            // As in SQLite, the VIRTUAL generated columns are checked when they are computed,
+            // and the STORED ones with the whole row below.
+            if checks_virtual_early {
+                emit_generated_column_type_check(
+                    program,
+                    btree,
+                    start,
+                    GeneratedColumns::VirtualOnly,
+                )?;
+            }
         }
     }
 
@@ -1608,50 +1659,48 @@ fn emit_update_insns<'a>(
         columns_modified_by_triggers,
     );
 
-    // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads a column
-    // that the UPDATE changes, or the rowid when the UPDATE changes the rowid.
-    let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
-    if let Some(btree_table) = target_table.table.btree() {
-        if !connection.check_constraints_ignored() {
-            for check in &btree_table.check_constraints {
-                let mut reads_changed = false;
-                walk_expr(
-                    check.bound_expr(),
-                    &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        reads_changed |= match e {
-                            ast::Expr::Column {
-                                column,
-                                is_rowid_alias,
-                                table: _table,
-                                database: _database,
-                            } => {
-                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
-                            }
-                            ast::Expr::RowId {
-                                table: _table,
-                                database: _database,
-                            } => updates_rowid,
-                            _ => false,
-                        };
-                        Ok(WalkControl::Continue)
-                    },
-                )?;
-                if reads_changed {
-                    relevant_checks.push(check.clone());
-                }
-            }
+    // The check of the conflict of a new rowid that does not REPLACE. As in
+    // sqlite3GenerateConstraintChecks, it comes after the CHECK constraints and before the
+    // indexes, so a PK ABORT, FAIL or ROLLBACK fires before an index IGNORE can skip the row.
+    // The whole row is converted after it when `conversion.row` is
+    // RowConversionPoint::UniqueChecks, and before it, with the CHECK constraints, otherwise.
+    let emit_new_rowid_check = |program: &mut ProgramBuilder| {
+        if let Some(new_rowid_reg) = new_rowid_without_replace {
+            emit_new_rowid_conflict_check(
+                program,
+                &target_table,
+                target_table_cursor_id,
+                beg,
+                new_rowid_reg,
+                effective_rowid_alias_conflict,
+                rowid_alias_index,
+                skip_row_label,
+                check_rowid_not_exists_label.map_or(OldRowSeek::Never, OldRowSeek::Always),
+            );
         }
+    };
+    if converts_row_after_rowid_check {
+        emit_new_rowid_check(program);
     }
-    // SQLite checks the types of a STRICT row just before the first CHECK
-    // that runs, and when no CHECK runs, after the rowid conflict check.
-    let type_check_before_checks = !relevant_checks.is_empty();
 
     // Evaluate STRICT type checks and CHECK constraints before any index mutations.
     // This ensures that if a constraint fails, indexes remain consistent.
     if let Some(btree_table) = target_table.table.btree() {
-        if btree_table.is_strict && type_check_before_checks {
-            emit_row_type_check(program, &btree_table, start);
+        if values_conversion == Some(RowConversionPoint::UniqueChecks) {
+            // After the check of the conflict of the new rowid above, as in
+            // sqlite3GenerateConstraintChecks, so UPDATE OR IGNORE skips a row whose new rowid
+            // exists also when a new value has a wrong type.
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                &btree_table,
+                start,
+                &layout,
+                StatementValues::Part,
+            )?;
         }
+        //TODO we should only type-check the generated columns whose dependencies were updated.
+        emit_whole_row_type_check(program, &btree_table, start, checks_virtual_early)?;
 
         // Rows that row-level security does not let the role write fail
         // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
@@ -1668,12 +1717,12 @@ fn emit_update_insns<'a>(
             )?;
         }
 
-        if !relevant_checks.is_empty() {
+        if !evaluated_checks.is_empty() {
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
             emit_check_constraints(
                 program,
-                &relevant_checks,
+                &evaluated_checks,
                 &mut t_ctx.resolver,
                 &btree_table,
                 effective_rowid_reg,
@@ -1685,74 +1734,8 @@ fn emit_update_insns<'a>(
             )?;
         }
     }
-
-    // Non-REPLACE PK constraint check. It runs after the CHECK constraints and
-    // before the index preflight, in SQLite's order. So a CHECK error comes before
-    // a rowid conflict, and PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can
-    // silently skip the row.
-    if target_table.table.btree().is_some()
-        && updates_rowid
-        && !matches!(effective_rowid_alias_conflict, ResolveType::Replace)
-    {
-        let record_label = program.allocate_label();
-        let target_reg = rowid_set_clause_reg.unwrap();
-
-        // If the new rowid equals the old rowid, no conflict
-        program.emit_insn(Insn::Eq {
-            lhs: target_reg,
-            rhs: beg,
-            target_pc: record_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // If a row with the new rowid doesn't exist, no conflict
-        program.emit_insn(Insn::NotExists {
-            cursor: target_table_cursor_id,
-            rowid_reg: target_reg,
-            target_pc: record_label,
-        });
-
-        // Handle conflict resolution for rowid/primary key conflict.
-        // Replace is excluded by the outer guard; only Ignore/Abort/Fail/Rollback reach here.
-        match effective_rowid_alias_conflict {
-            ResolveType::Ignore => {
-                // For IGNORE, skip this row's update but continue with other rows
-                program.emit_insn(Insn::Goto {
-                    target_pc: skip_row_label,
-                });
-            }
-            _ => {
-                // ABORT/FAIL/ROLLBACK behavior
-                emit_rowid_conflict_halt(
-                    program,
-                    &target_table,
-                    rowid_alias_index,
-                    target_reg,
-                    effective_rowid_alias_conflict,
-                );
-            }
-        }
-
-        program.preassign_label_to_next_insn(record_label);
-    }
-
-    // After the PK check above, NotExists may have repositioned the cursor.
-    // Re-seek to the row under update so old-image reads in Phase 2 are correct.
-    if updates_rowid && !matches!(effective_rowid_alias_conflict, ResolveType::Replace) {
-        if let Some(label) = check_rowid_not_exists_label {
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: label,
-            });
-        }
-    }
-
-    if let Some(btree_table) = target_table.table.btree() {
-        if btree_table.is_strict && !type_check_before_checks {
-            emit_row_type_check(program, &btree_table, start);
-        }
+    if !converts_row_after_rowid_check {
+        emit_new_rowid_check(program);
     }
 
     emit_update_index_and_fk_checks(
@@ -2133,17 +2116,48 @@ fn emit_update_insns<'a>(
     Ok(())
 }
 
-/// Checks the types of the row of a STRICT `table` in the registers that start
-/// at `start`, with its generated columns and with the DEFAULT values that OR
-/// REPLACE put in place of a NULL.
-fn emit_row_type_check(program: &mut ProgramBuilder, table: &Arc<BTreeTable>, start: usize) {
-    program.emit_insn(Insn::TypeCheck {
-        start_reg: start,
-        count: table.columns().len(),
-        //TODO we should only type-check the generated columns whose dependencies were updated.
-        check_generated: true,
-        table_reference: Arc::clone(table),
-    });
+/// The CHECK constraints of `table` that an UPDATE evaluates: all of them when
+/// the dialect says so
+/// ([crate::dialect::WriteFacts::update_evaluates_every_check]),
+/// else, as SQLite's sqlite3ExprReferencesUpdatedColumn, the ones that read a
+/// column that the UPDATE changes (`affected_columns`), or the rowid when the
+/// UPDATE changes the rowid.
+pub(in crate::translate) fn checks_evaluated_by_update(
+    resolver: &Resolver,
+    table: &BTreeTable,
+    affected_columns: &ColumnMask,
+    updates_rowid: bool,
+) -> Result<Vec<CheckConstraint>> {
+    if resolver.facts().writes.update_evaluates_every_check {
+        return Ok(table.check_constraints.to_vec());
+    }
+    let mut evaluated = Vec::new();
+    for check in &table.check_constraints {
+        let mut reads_changed = false;
+        walk_expr(
+            check.bound_expr(),
+            &mut |e: &ast::Expr| -> Result<WalkControl> {
+                reads_changed |= match e {
+                    ast::Expr::Column {
+                        column,
+                        is_rowid_alias,
+                        table: _table,
+                        database: _database,
+                    } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
+                    ast::Expr::RowId {
+                        table: _table,
+                        database: _database,
+                    } => updates_rowid,
+                    _ => false,
+                };
+                Ok(WalkControl::Continue)
+            },
+        )?;
+        if reads_changed {
+            evaluated.push(check.clone());
+        }
+    }
+    Ok(evaluated)
 }
 
 /// Emits the index updates and the foreign key checks of one row of an UPDATE,
@@ -2754,6 +2768,90 @@ fn emit_rowid_replace<'a>(
         target_pc: row_not_found_label,
     });
     Ok(())
+}
+
+/// What [emit_new_rowid_conflict_check] does with the table cursor after the
+/// check. The jump goes to the label when the row under update is gone.
+#[derive(Clone, Copy)]
+pub(in crate::translate) enum OldRowSeek {
+    /// Seek the row under update, also when the rowid does not change: a
+    /// BEFORE trigger can delete the row.
+    Always(BranchOffset),
+    /// Seek back to the row under update only when the probe of a new rowid
+    /// moved the cursor, because a step after the check reads the old row.
+    AfterProbe(BranchOffset),
+    /// Leave the cursor where the probe put it.
+    Never,
+}
+
+/// Checks the conflict of `new_rowid_reg`, the new rowid of the row under
+/// update, for an `on_conflict` that is not REPLACE: IGNORE skips the row, and
+/// the other resolutions halt. The check moves the table cursor; `seek` says
+/// when the cursor goes back to the row under update, whose rowid is in
+/// `old_rowid_reg`.
+#[expect(clippy::too_many_arguments)]
+pub(in crate::translate) fn emit_new_rowid_conflict_check(
+    program: &mut ProgramBuilder,
+    target_table: &JoinedTable,
+    target_table_cursor_id: usize,
+    old_rowid_reg: usize,
+    new_rowid_reg: usize,
+    on_conflict: ResolveType,
+    rowid_alias_index: Option<usize>,
+    skip_row_label: BranchOffset,
+    seek: OldRowSeek,
+) {
+    if target_table.table.btree().is_some() {
+        let no_conflict = program.allocate_label();
+        let rowid_unchanged = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: new_rowid_reg,
+            rhs: old_rowid_reg,
+            target_pc: rowid_unchanged,
+            flags: CmpInsFlags::default(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: new_rowid_reg,
+            target_pc: no_conflict,
+        });
+        match on_conflict {
+            ResolveType::Ignore => {
+                program.emit_insn(Insn::Goto {
+                    target_pc: skip_row_label,
+                });
+            }
+            ResolveType::Abort | ResolveType::Fail | ResolveType::Rollback => {
+                emit_rowid_conflict_halt(
+                    program,
+                    target_table,
+                    rowid_alias_index,
+                    new_rowid_reg,
+                    on_conflict,
+                );
+            }
+            ResolveType::Replace => {
+                unreachable!("a rowid conflict that REPLACEs deletes the conflicting row instead")
+            }
+        }
+        program.preassign_label_to_next_insn(no_conflict);
+        if let OldRowSeek::AfterProbe(label) = seek {
+            program.emit_insn(Insn::NotExists {
+                cursor: target_table_cursor_id,
+                rowid_reg: old_rowid_reg,
+                target_pc: label,
+            });
+        }
+        program.preassign_label_to_next_insn(rowid_unchanged);
+    }
+    if let OldRowSeek::Always(label) = seek {
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: old_rowid_reg,
+            target_pc: label,
+        });
+    }
 }
 
 /// Halt with the PRIMARY KEY error for a new rowid that is already taken.
