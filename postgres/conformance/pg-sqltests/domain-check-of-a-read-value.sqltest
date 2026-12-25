@@ -274,3 +274,53 @@ expect {
 expect @tursopg error {
     a sequence function in an expression that a function runs is not supported
 }
+
+# The session keeps a CHECK that it ran. Each change below makes the kept one wrong.
+
+setup above-limit {
+    CREATE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 0';
+    CREATE DOMAIN above AS integer CHECK (value > public.lower_limit());
+    SELECT '{5}'::above[];
+}
+
+# PostgreSQL keeps the check with the old function in the type cache of the session.
+@setup above-limit
+@compat-gap "function:domain_in"
+test check-after-its-function-is-replaced {
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{5}'::above[];
+}
+expect {
+    {5}
+}
+@sqlstate 23514
+expect @tursopg error {
+    value for domain above violates check constraint "above_check"
+}
+
+@setup above-limit
+test check-after-a-rollback-of-the-replaced-function {
+    BEGIN;
+    CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
+    SELECT '{11}'::above[];
+    ROLLBACK;
+    SELECT '{5}'::above[];
+}
+expect {
+    {11}
+    {5}
+}
+
+test check-of-a-new-domain-after-a-rollback-of-the-old-one {
+    BEGIN;
+    CREATE DOMAIN d AS integer CHECK (value > 0);
+    SELECT '{1}'::d[];
+    ROLLBACK;
+    CREATE DOMAIN d AS integer CHECK (value < 0);
+    SELECT '{-1}'::d[];
+    SELECT '{1}'::d[];
+}
+@sqlstate 23514
+expect error {
+    value for domain d violates check constraint "d_check"
+}

@@ -210,6 +210,10 @@ pub(crate) fn translate_expression(
     program.prologue();
     let result = program.alloc_register();
     expr::translate_expr(&mut program, None, expr, result, &resolver)?;
+    crate::turso_assert!(
+        resolver.typing.clock_times().is_none(),
+        "a constant of an expression that later statements run again depends on the time"
+    );
     program.emit_result_row(result, 1);
     if program.uses_transaction() {
         return Err(crate::LimboError::NotSupported(
