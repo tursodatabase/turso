@@ -1553,6 +1553,7 @@ pub(super) fn translate_create_table(
         resolver,
         connection,
     )? {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
 
@@ -2202,6 +2203,7 @@ pub(super) fn translate_create_virtual_table(
         .is_some()
     {
         if *if_not_exists {
+            program.skip_ddl(crate::MAIN_DB_ID, resolver)?;
             return Ok(());
         }
         bail_error!(
@@ -2319,6 +2321,7 @@ pub(super) fn translate_drop_table(
 
     let Some(namespace) = resolver.find_existing_table(&tbl_name)? else {
         if if_exists {
+            program.skip_ddl(crate::MAIN_DB_ID, resolver)?;
             return Ok(());
         }
         bail_error!(
@@ -2335,6 +2338,7 @@ pub(super) fn translate_drop_table(
 
     let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, name)) else {
         if if_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         bail_error!(

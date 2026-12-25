@@ -162,6 +162,7 @@ pub(super) fn translate_create_index(
     program.begin_write_on_database(database_id, resolver)?;
 
     if schema::relation_name_is_taken(resolver, namespace, &idx_name, if_not_exists)? {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
     // Check if the index is being created on a valid btree table and
@@ -172,6 +173,7 @@ pub(super) fn translate_create_index(
     if !schema_unique {
         // If IF NOT EXISTS is specified, silently return without error
         if if_not_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         crate::bail_error!(
@@ -1414,6 +1416,7 @@ pub(super) fn translate_drop_index(
 
     let Some(namespace) = resolver.find_existing_index(qualified_name)? else {
         if if_exists {
+            program.skip_ddl(crate::MAIN_DB_ID, resolver)?;
             return Ok(());
         }
         return Err(crate::error::LimboError::UndefinedIndex {
@@ -1432,6 +1435,7 @@ pub(super) fn translate_drop_index(
     // then return normaly, otherwise show an error.
     if maybe_index.is_none() {
         if if_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         } else {
             return Err(crate::error::LimboError::UndefinedIndex {

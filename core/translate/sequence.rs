@@ -1167,6 +1167,7 @@ pub(super) fn translate_create_sequence(
     }
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
     // Check if sequence already exists
@@ -1175,6 +1176,7 @@ pub(super) fn translate_create_sequence(
     });
     if exists {
         if if_not_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         bail_error!(
@@ -1325,6 +1327,7 @@ pub(super) fn translate_drop_sequence(
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
         if if_exists {
+            program.skip_ddl(crate::MAIN_DB_ID, resolver)?;
             return Ok(());
         }
         return Err(LimboError::UndefinedSequence {
@@ -1349,6 +1352,7 @@ pub(super) fn translate_drop_sequence(
     let dropped = emit_drop_sequence(program, resolver, connection, namespace, &normalized_name)?;
     if !dropped {
         if if_exists {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         return Err(LimboError::UndefinedSequence {

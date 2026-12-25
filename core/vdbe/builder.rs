@@ -403,6 +403,7 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
+    const SKIPS_DDL: u16 = 1 << 5;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
@@ -566,6 +567,16 @@ impl ProgramBuilderFlags {
     #[inline]
     pub(crate) const fn set_writes_stored_values(&mut self, v: bool) {
         self.set(Self::WRITES_STORED_VALUES, v)
+    }
+
+    /// Whether IF [NOT] EXISTS makes the statement do nothing (see
+    /// [ProgramBuilder::skip_ddl]).
+    pub(crate) const fn skips_ddl(self) -> bool {
+        self.get(Self::SKIPS_DDL)
+    }
+    #[inline]
+    const fn set_skips_ddl(&mut self, v: bool) {
+        self.set(Self::SKIPS_DDL, v)
     }
 
     /// Whether expression translation must ignore selected expression indexes.
@@ -2476,6 +2487,25 @@ impl ProgramBuilder {
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
+    }
+
+    /// Makes a DDL statement that IF [NOT] EXISTS skips start a read of
+    /// `database_id` in place of a write. The read compares the schema cookie,
+    /// so a prepared statement compiles again when the schema changes.
+    pub(crate) fn skip_ddl(
+        &mut self,
+        database_id: usize,
+        resolver: &Resolver,
+    ) -> Result<(), alloc::TryReserveError> {
+        self.flags.set_skips_ddl(true);
+        // sqlite3_stmt_readonly is false for such a statement, as in SQLite
+        // (sqlite3ForceNotReadOnly).
+        self.flags.set_readonly(false);
+        self.write_databases = BitSet::default();
+        self.txn_mode = TransactionMode::None;
+        self.begin_read_operation()?;
+        self.begin_read_on_database(database_id, resolver)?;
+        Ok(())
     }
 
     pub(crate) const fn begin_concurrent_operation(&mut self) {

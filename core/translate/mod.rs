@@ -704,7 +704,7 @@ fn translate_statement(
             // without upgrading an unrelated main snapshot for attached-only
             // writes.
             program.begin_read_operation()?;
-        } else {
+        } else if !program.flags.skips_ddl() {
             program.begin_write_operation()?;
         }
     }
