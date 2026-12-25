@@ -320,10 +320,20 @@ fn check_literal_equivalency(lhs: &Literal, rhs: &Literal, literals: LiteralMatc
                 && spelling.is_of_empty_in_list()
                 && n == "1"
         }
-        (Literal::Numeric(n1), Literal::Numeric(n2)) => cmp_numeric_strings(n1, n2),
+        (Literal::Numeric(n1), Literal::Numeric(n2)) => {
+            if literals == LiteralMatch::Spelling {
+                n1 == n2
+            } else {
+                cmp_numeric_strings(n1, n2)
+            }
+        }
         (Literal::String(s1), Literal::String(s2)) => s1 == s2,
         (Literal::Blob(b1), Literal::Blob(b2)) => {
-            ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            if literals == LiteralMatch::Spelling {
+                b1 == b2
+            } else {
+                ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            }
         }
         (Literal::Keyword(k1), Literal::Keyword(k2)) => check_ident_equivalency(k1, k2),
         (Literal::Null, Literal::Null) => true,
@@ -655,8 +665,10 @@ pub(crate) fn expr_matches_schema_expr(expr: &Expr, schema_expr: &Expr) -> bool 
     )
 }
 
-/// Like [exprs_are_equivalent_as_written], but the spelling of TRUE and FALSE
-/// counts too, as in SQLite's sqlite3ExprCompare: `TRUE` is not `true`.
+/// Like [exprs_are_equivalent_as_written], but the spelling of TRUE and
+/// FALSE, of numbers, of blobs and of the type of a CAST counts too, as in
+/// SQLite's sqlite3ExprCompare: `TRUE` is not `true`, `1.0` is not `1.00`,
+/// and `CAST(a AS text)` is not `CAST(a AS TEXT)`.
 pub(crate) fn exprs_are_same_as_written(expr1: &Expr, expr2: &Expr) -> bool {
     exprs_match(expr1, expr2, false, None, LiteralMatch::Spelling)
 }
@@ -673,16 +685,17 @@ pub(crate) fn schema_expr_is_equivalent(
     exprs_match(schema_expr, expr, true, Some(table), LiteralMatch::Value)
 }
 
-/// How [exprs_match] compares two literals.
+/// How [exprs_match] compares two literals, and the types of two CASTs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LiteralMatch {
     /// By their spelling, as SQLite's sqlite3ExprCompare compares them: `TRUE`
-    /// is not `true`, and FALSE is not 0.
+    /// is not `true`, FALSE is not 0, `1.0` is not `1.00`, and the type of
+    /// `CAST(a AS text)` is not that of `CAST(a AS TEXT)`.
     Spelling,
-    /// By their values. The spelling of TRUE and FALSE does not count, so that
-    /// a statement matches the schema of a file from main, which wrote `true`
-    /// as `TRUE`. A FALSE or TRUE is no number, as in SQLite: `sum(a IN ())`
-    /// is not `sum(0)`, and `ON CONFLICT(a + true)` does not match an index on
+    /// By their values. The spelling does not count, so that a statement
+    /// matches the schema of a file from main, which wrote `true` as `TRUE`.
+    /// A FALSE or TRUE is no number, as in SQLite: `sum(a IN ())` is not
+    /// `sum(0)`, and `ON CONFLICT(a + true)` does not match an index on
     /// `a + 1`.
     Value,
     /// By their values, and the FALSE and TRUE that the parser builds for
@@ -778,6 +791,9 @@ fn exprs_match(
         ) => {
             exprs_match(expr1, expr2, operands_can_swap, self_table, literals)
                 && match (type1, type2) {
+                    // sqlite3ExprCompare compares the text of the type, so
+                    // its size counts too.
+                    (Some(t1), Some(t2)) if literals == LiteralMatch::Spelling => t1 == t2,
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
                 }
