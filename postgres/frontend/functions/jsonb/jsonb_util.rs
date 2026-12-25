@@ -1027,7 +1027,7 @@ pub(in crate::functions) fn jsonb_deep_contains<'a>(
     let mut vcontained = JsonbValue::Null;
 
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let rval = jsonb_iterator_next(val, &mut vval, false);
     let mut rcont = jsonb_iterator_next(m_contained, &mut vcontained, false);
@@ -1451,7 +1451,7 @@ pub(in crate::functions) fn jsonb_str(bytes: &[u8]) -> &str {
 /// stores an end offset for the value changes it.
 fn convert_jsonb_value(buffer: &mut Vec<u8>, val: &JsonbValue<'_>, level: i32) -> Result<JEntry> {
     // This function calls itself for each level of the value.
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     match val {
         JsonbValue::Array {

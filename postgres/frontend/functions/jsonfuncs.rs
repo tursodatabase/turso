@@ -1733,7 +1733,7 @@ impl PathWalk<'_, '_> {
     /// Each element of the path before the last one must exist. When one
     /// does not exist, the copy has no change.
     fn set_path(&mut self, level: usize) -> Result<()> {
-        check_stack_depth()?;
+        let _depth = check_stack_depth()?;
 
         let Some(pathelem) = self.path[level] else {
             return Err(ereport(
