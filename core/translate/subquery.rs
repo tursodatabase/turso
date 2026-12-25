@@ -2779,10 +2779,12 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             continue;
         }
         // These subqueries run once per input row: in output columns and
-        // ORDER BY keys of a query without aggregation, in GROUP BY keys, and
-        // in an aggregate's arguments or FILTER clause.
+        // ORDER BY keys of a query without aggregation, in output columns of a
+        // query with GROUP BY (the sorter keeps each row's result), in GROUP
+        // BY keys, and in an aggregate's arguments or FILTER clause.
         let runs_once_per_input_row = match subquery.origin {
-            SubqueryOrigin::SelectList | SubqueryOrigin::SelectOrderBy => has_direct_row_output,
+            SubqueryOrigin::SelectList => has_direct_row_output || has_grouped_output,
+            SubqueryOrigin::SelectOrderBy => has_direct_row_output,
             SubqueryOrigin::SelectGroupBy => true,
             _ => false,
         } || aggregate_subquery_ids.contains(&subquery.internal_id);

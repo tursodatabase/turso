@@ -920,36 +920,6 @@ fn replace_subquery_output(
         Ok(found)
     }
 
-    fn replace_in_seek(
-        seek: &mut SeekDef,
-        subquery_id: TableInternalId,
-        old_query_type: &SubqueryType,
-        new_query_type: &SubqueryType,
-    ) -> Result<bool> {
-        let mut found = false;
-        for key in &mut seek.prefix {
-            if let Some(source) = &mut key.in_values {
-                found |= replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
-            }
-            for expr in [
-                key.eq.as_mut().map(|value| &mut value.1),
-                key.lower_bound.as_mut().map(|value| &mut value.1),
-                key.upper_bound.as_mut().map(|value| &mut value.1),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                found |= replace_in_expr(expr, subquery_id, new_query_type)?;
-            }
-        }
-        for key in [&mut seek.start, &mut seek.end] {
-            if let SeekKeyComponent::Expr(expr) = &mut key.last_component {
-                found |= replace_in_expr(expr, subquery_id, new_query_type)?;
-            }
-        }
-        Ok(found)
-    }
-
     fn replace_in_source(
         source: &mut InSeekSource,
         subquery_id: TableInternalId,
@@ -990,50 +960,13 @@ fn replace_subquery_output(
     }
 
     let mut operation_uses_subquery = false;
-    match operation {
-        Operation::Scan(Scan::VirtualTable { constraints, .. }) => {
-            for constraint in constraints {
-                operation_uses_subquery |=
-                    replace_in_expr(constraint, subquery_id, new_query_type)?;
+    for input in operation.loop_start_inputs_mut() {
+        operation_uses_subquery |= match input {
+            LoopStartInput::Expr(expr) => replace_in_expr(expr, subquery_id, new_query_type)?,
+            LoopStartInput::InSource(source) => {
+                replace_in_source(source, subquery_id, old_query_type, new_query_type)?
             }
-        }
-        Operation::Search(Search::RowidEq { cmp_expr }) => {
-            operation_uses_subquery |= replace_in_expr(cmp_expr, subquery_id, new_query_type)?;
-        }
-        Operation::Search(Search::Seek { seek_def, .. }) => {
-            operation_uses_subquery |=
-                replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?;
-        }
-        Operation::Search(Search::InSeek { source, .. }) => {
-            operation_uses_subquery |=
-                replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
-        }
-        Operation::MultiIndexScan(scan) => {
-            for branch in &mut scan.branches {
-                operation_uses_subquery |= match &mut branch.access {
-                    MultiIndexBranchAccess::Seek { seek_def } => {
-                        replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?
-                    }
-                    MultiIndexBranchAccess::InSeek { source } => {
-                        replace_in_source(source, subquery_id, old_query_type, new_query_type)?
-                    }
-                };
-                if let Some(filters) = &mut branch.union_residuals {
-                    for expr in filters
-                        .pre_filter_exprs
-                        .iter_mut()
-                        .chain(filters.post_filter_exprs.iter_mut())
-                    {
-                        operation_uses_subquery |=
-                            replace_in_expr(expr, subquery_id, new_query_type)?;
-                    }
-                }
-            }
-        }
-        Operation::Scan(Scan::BTreeTable { .. } | Scan::Subquery { .. })
-        | Operation::Scan(Scan::RecursiveCteInput)
-        | Operation::IndexMethodQuery(_)
-        | Operation::HashJoin(_) => {}
+        };
     }
 
     for condition in conditions {

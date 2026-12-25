@@ -3544,7 +3544,116 @@ impl Operation {
             _ => false,
         }
     }
+
+    /// The values that this access method reads when the loop of its table
+    /// starts, for example the keys of a seek.
+    pub(super) fn loop_start_inputs(&self) -> Vec<LoopStartInput<&ast::Expr, &InSeekSource>> {
+        loop_start_inputs!(self, &SeekDef)
+    }
+
+    /// The values of [Operation::loop_start_inputs], in a form that can change them.
+    pub(super) fn loop_start_inputs_mut(
+        &mut self,
+    ) -> Vec<LoopStartInput<&mut ast::Expr, &mut InSeekSource>> {
+        loop_start_inputs!(self, &mut SeekDef)
+    }
 }
+
+/// A value that an access method reads when the loop of its table starts.
+pub(super) enum LoopStartInput<E, S> {
+    Expr(E),
+    /// The IN values of a search.
+    InSource(S),
+}
+
+/// Collects the [LoopStartInput]s of an `&Operation` or an `&mut Operation`.
+/// The patterns bind references of the same kind as the operation, so one
+/// body serves both forms. `$seek_def` is `&SeekDef` or `&mut SeekDef`.
+macro_rules! loop_start_inputs {
+    ($operation:expr, $seek_def:ty) => {{
+        let mut inputs = Vec::new();
+        let mut seek_defs: Vec<$seek_def> = Vec::new();
+        match $operation {
+            Operation::Scan(Scan::VirtualTable { constraints, .. }) => {
+                inputs.extend(constraints.into_iter().map(LoopStartInput::Expr));
+            }
+            Operation::Search(Search::RowidEq { cmp_expr }) => {
+                inputs.push(LoopStartInput::Expr(cmp_expr));
+            }
+            Operation::Search(Search::Seek { seek_def, .. }) => seek_defs.push(seek_def),
+            Operation::Search(Search::InSeek { source, .. }) => {
+                inputs.push(LoopStartInput::InSource(source));
+            }
+            Operation::IndexMethodQuery(IndexMethodQuery { arguments, .. }) => {
+                inputs.extend(arguments.into_iter().map(LoopStartInput::Expr));
+            }
+            Operation::MultiIndexScan(MultiIndexScanOp { branches, .. }) => {
+                for MultiIndexBranch {
+                    access,
+                    union_residuals,
+                    ..
+                } in branches
+                {
+                    match access {
+                        MultiIndexBranchAccess::Seek { seek_def } => seek_defs.push(seek_def),
+                        MultiIndexBranchAccess::InSeek { source } => {
+                            inputs.push(LoopStartInput::InSource(source));
+                        }
+                    }
+                    if let Some(UnionBranchPrePostFilters {
+                        pre_filter_exprs,
+                        post_filter_exprs,
+                        ..
+                    }) = union_residuals
+                    {
+                        inputs.extend(
+                            pre_filter_exprs
+                                .into_iter()
+                                .chain(post_filter_exprs)
+                                .map(LoopStartInput::Expr),
+                        );
+                    }
+                }
+            }
+            // The hash join code reads the keys of its probe.
+            Operation::Scan(
+                Scan::BTreeTable { .. } | Scan::Subquery { .. } | Scan::RecursiveCteInput,
+            )
+            | Operation::HashJoin(_) => {}
+        }
+        for SeekDef {
+            prefix, start, end, ..
+        } in seek_defs
+        {
+            for SeekRangeConstraint {
+                eq,
+                lower_bound,
+                upper_bound,
+                in_values,
+                ..
+            } in prefix
+            {
+                if let Some(source) = in_values {
+                    inputs.push(LoopStartInput::InSource(source));
+                }
+                for (_, expr, _) in [eq, lower_bound, upper_bound].into_iter().flatten() {
+                    inputs.push(LoopStartInput::Expr(expr));
+                }
+            }
+            for key in [start, end] {
+                if let SeekKey {
+                    last_component: SeekKeyComponent::Expr(expr),
+                    ..
+                } = key
+                {
+                    inputs.push(LoopStartInput::Expr(expr));
+                }
+            }
+        }
+        inputs
+    }};
+}
+use loop_start_inputs;
 
 /// How a query names the columns it gives an outer query, when no explicit
 /// column list names them.
