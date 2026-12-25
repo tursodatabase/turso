@@ -225,6 +225,8 @@ A column cannot be dropped if any of the following conditions are true:
 
 When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
 
+A trigger can also read the column through a view, as `SELECT b FROM v` when `v` is `SELECT * FROM t`. The drop then fails, as in SQLite. A trigger that reads only other columns of a view does not stop the drop.
+
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples

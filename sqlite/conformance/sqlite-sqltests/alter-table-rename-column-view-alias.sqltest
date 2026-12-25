@@ -760,6 +760,24 @@ expect {
     31
 }
 
+# A TEMP trigger on the renamed table of main can also read the column
+# through a view. The check of the rewritten trigger reads the view with the
+# new name of the column, so the rename changes the reference, as in a trigger
+# of main. SQLite refuses this rename.
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a view"
+test rename-column-changes-temp-trigger-on-the-table-that-reads-the-column-through-a-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT b FROM v; END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    INSERT INTO t VALUES (1, 2);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
 # A TEMP table hides the table of main with the same name, also in a
 # subquery of a TEMP trigger. So the rename of the column of main keeps the
 # reference to the column of a subquery that reads the TEMP table, as in
@@ -1680,9 +1698,8 @@ expect error {
     error in trigger tr after drop column: no such column: b
 }
 
-# The check does not know the columns of a `*` of a view or of a table-valued
-# function here, so it does not read such a CTE, as main did: the name of the
-# CTE then names the table with that name.
+# A `*` of a view in a CTE gives the columns of the body of the view, as in
+# SQLite. A table with the name of the CTE does not change them.
 test drop-column-keeps-trigger-that-reads-a-cte-of-a-star-of-a-view {
     CREATE TABLE t(a, b);
     CREATE TABLE u(c);

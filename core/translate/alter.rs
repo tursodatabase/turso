@@ -818,7 +818,7 @@ pub(super) fn translate_alter_table(
                 }
                 if let Some(bad_col) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
-                    &table_name_norm,
+                    &original_btree,
                     &btree,
                     resolver,
                     trigger_entry.namespace.database_id,
@@ -831,7 +831,7 @@ pub(super) fn translate_alter_table(
                 }
                 if let Some(bad_col) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
-                    &table_name_norm,
+                    &original_btree,
                     &post_drop_btree,
                     resolver,
                     trigger_entry.namespace.database_id,
@@ -3376,7 +3376,7 @@ fn rewrite_trigger_sql_for_column_rename(
         };
         if let Some(bad_column) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
-            &target_table_name,
+            &trigger_table,
             checked_table,
             resolver,
             trigger_database_id,
@@ -4520,7 +4520,7 @@ fn with_source_schemas<T>(
     resolver.with_schema(database_id, |schema| {
         if database_id == crate::TEMP_DB_ID {
             resolver.with_schema(crate::MAIN_DB_ID, |main| {
-                let temp_views = crate::schema::view::TempViewColumns::default();
+                let temp_views = crate::schema::view::ViewBodyColumns::default();
                 f(crate::schema::view::SourceSchemas::temp_then_main(
                     schema,
                     main,
@@ -4576,14 +4576,20 @@ fn rename_excluded_column_refs(
 /// reference (whether related to the drop or pre-existing) causes the drop to fail.
 ///
 /// Returns `Some(column_name)` if a bad column reference is found, `None` if all OK.
+///
+/// `table_in_schema` is the altered table as the schema has it. The check
+/// reads it, also in the bodies of views, with the columns of
+/// `post_drop_table`.
 fn validate_trigger_columns_after_drop(
     trigger: &crate::schema::Trigger,
-    altered_table_norm: &str,
+    table_in_schema: &BTreeTable,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> Result<Option<String>> {
+    let altered_table_norm =
+        &normalize_ident(table_in_schema.name.rules(), table_in_schema.name.as_str());
     let allow_bare_owning_columns = trigger_database_id == altered_database_id
         && crate::schema::ident::same(
             resolver.schema().ident_rules(),
@@ -4605,6 +4611,7 @@ fn validate_trigger_columns_after_drop(
         ctes: std::cell::RefCell::new(Vec::new()),
         allow_bare_owning_columns,
         altered_table_norm,
+        table_in_schema,
         post_drop_table,
         resolver,
         trigger_database_id,
@@ -4862,6 +4869,9 @@ struct DropColumnCheck<'a> {
     ctes: std::cell::RefCell<CteScopes>,
     allow_bare_owning_columns: bool,
     altered_table_norm: &'a str,
+    /// The altered table as the schema has it, which the check reads with
+    /// the columns of `post_drop_table`.
+    table_in_schema: &'a BTreeTable,
     post_drop_table: &'a BTreeTable,
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
@@ -5354,8 +5364,8 @@ impl DropColumnCheck<'_> {
     /// The columns of the CTE that `name` names, when a WITH clause around
     /// the check has a CTE with that name and `name` has no database name.
     /// None for a CTE whose columns the check does not know, as for a `*`
-    /// of a view or a table-valued function. The check then reads the name
-    /// as the name of a table, as main did for each CTE.
+    /// of a table-valued function. The check then reads the name as the
+    /// name of a table, as main did for each CTE.
     fn cte_columns(&self, name: &ast::QualifiedName) -> Option<Vec<String>> {
         if name.namespace.is_some() {
             return None;
@@ -5453,8 +5463,8 @@ impl DropColumnCheck<'_> {
         None
     }
 
-    /// Gets the column names of a table, from the post-drop table if it is the
-    /// altered table.
+    /// Gets the column names of a table or view, from the post-drop table if
+    /// it is the altered table, also in the bodies of views.
     fn table_columns(
         &self,
         table_name: &str,
@@ -5462,6 +5472,7 @@ impl DropColumnCheck<'_> {
     ) -> Option<Vec<String>> {
         let DropColumnCheck {
             altered_table_norm,
+            table_in_schema,
             post_drop_table,
             resolver,
             trigger_database_id,
@@ -5478,12 +5489,43 @@ impl DropColumnCheck<'_> {
                 altered_table_norm,
             )
         {
-            Some(referenceable_column_names(post_drop_table))
-        } else {
-            resolver.with_schema(lookup_namespace.database_id, |s| {
-                s.get_table(lookup_namespace.id, table_name)
-                    .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
-            })
+            return Some(referenceable_column_names(post_drop_table));
+        }
+        let table_columns = resolver.with_schema(lookup_namespace.database_id, |s| {
+            s.get_table(lookup_namespace.id, table_name)
+                .map(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+        });
+        match table_columns {
+            // The check does not know the columns of a virtual table, so it
+            // takes each name of one as a name that resolves.
+            Some(columns) => columns,
+            // A view gives the columns of its body, where the altered table
+            // has the columns after the drop, also through other views.
+            None => {
+                let views = crate::schema::view::ViewBodyColumns::default();
+                with_source_schemas(resolver, lookup_namespace.database_id, |schemas| {
+                    let schemas = schemas.with_altered_table(
+                        table_in_schema,
+                        post_drop_table.columns(),
+                        &views,
+                    );
+                    let view = schemas.schema().get_view(lookup_namespace.id, table_name)?;
+                    let names = |columns: &[crate::schema::Column]| {
+                        columns
+                            .iter()
+                            .map(|column| {
+                                normalize_ident(resolver.schema().ident_rules(), &column.name)
+                            })
+                            .collect()
+                    };
+                    // When the code cannot read the columns of the body, the
+                    // view keeps the columns that it has.
+                    Some(
+                        crate::schema::view::columns_of_view(lookup_namespace.id, &view, schemas)
+                            .map_or_else(|_| names(&view.columns), |columns| names(&columns)),
+                    )
+                })
+            }
         }
     }
 }
