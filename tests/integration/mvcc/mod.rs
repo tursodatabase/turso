@@ -1111,6 +1111,88 @@ fn test_create_drop_index_same_tx_recover(db: TempDatabase) -> anyhow::Result<()
     Ok(())
 }
 
+/// The transactions of the log change the order of the keys of an index and the table that
+/// has it, between writes to the index. Replay reads the keys of each write in the order
+/// that the index had at that time. The first rows are written before a checkpoint, so
+/// the log also deletes entries that only the database file has.
+#[turso_macros::test]
+fn test_recover_index_whose_definition_changes_in_the_log(db: TempDatabase) -> anyhow::Result<()> {
+    const LOG: &[&str] = &[
+        "insert into t values (3, 'c', 3), (4, 'D', 4)",
+        "drop index i",
+        "create index i on t(v collate nocase desc, n)",
+        "insert into t values (5, 'b', 5), (6, 'E', 6)",
+        "delete from t where v = 'a'",
+        // Another table with an index, which the log drops and creates again below.
+        "create table other(v text unique, n)",
+        "insert into other values ('x', 1), ('Y', 2)",
+        "alter table t rename to u",
+        "update u set v = v || 'z' where n = 3",
+        "alter table u rename column v to w",
+        "update u set w = 'F' where n = 4",
+        // The entries that this transaction deletes are in the old order, and the entries
+        // that it inserts are in the new order.
+        "begin",
+        "delete from u where n = 5",
+        // The transaction writes to the old index and then drops it, so this entry is in no
+        // index after the transaction.
+        "insert into u values (9, 'old', 9)",
+        "drop index i",
+        "create index i on u(n desc, w)",
+        "insert into u values (7, 'g', 7), (8, 'H', 8)",
+        "delete from u where n = 9",
+        "commit",
+        "drop table other",
+        "create table other(n, v text collate nocase unique)",
+        "insert into other values (1, 'x'), (2, 'Y')",
+        "delete from u where n = 8",
+    ];
+    let path = db.path.clone();
+    let io = db.io.clone();
+    let check = |conn: &Arc<turso_core::Connection>, when: &str| {
+        let by_index: Vec<(i64, String)> =
+            conn.exec_rows("select n, w from u indexed by i where n > 0 order by n desc");
+        let expected = [(7, "g"), (6, "E"), (4, "F"), (3, "cz"), (2, "B")];
+        assert_eq!(
+            by_index,
+            expected.map(|(n, w)| (n, w.to_string())).to_vec(),
+            "{when}"
+        );
+        let other: Vec<(i64,)> = conn.exec_rows("select n from other where v = 'y'");
+        assert_eq!(other, vec![(2,)], "{when}");
+        let integrity: Vec<(String,)> = conn.exec_rows("pragma integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)], "{when}");
+    };
+
+    {
+        let conn = db.connect_limbo();
+        conn.execute("pragma journal_mode = 'mvcc'")?;
+        conn.execute("create table t(id integer primary key, v text, n)")?;
+        conn.execute("create index i on t(v)")?;
+        conn.execute("insert into t values (1, 'a', 1), (2, 'B', 2)")?;
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+        for sql in LOG {
+            conn.execute(sql)?;
+        }
+        check(&conn, "before the reopen");
+    }
+    drop(db);
+
+    {
+        let db = Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect))?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        check(&conn, "after the replay");
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        check(&conn, "after the checkpoint");
+    }
+    let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    check(&conn, "after the second open");
+
+    Ok(())
+}
+
 /// CREATE TABLE followed by RENAME in the same transaction creates and deletes
 /// a schema row for a B-tree id that still survives under a new schema row.
 /// Rows for the surviving table must remain durable after recovery.

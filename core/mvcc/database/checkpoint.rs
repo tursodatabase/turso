@@ -4,7 +4,7 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, DialectStateRows, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
+    DeleteRowStateMachine, DialectState, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
     RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
@@ -4173,9 +4173,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     schema_rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    DialectStateRows::All(&self.state_rows),
+                    DialectState::Rows(&self.state_rows),
                     schema_cookie,
                     &tvfs,
+                    crate::schema::StoredBindFailure::of_load(self.connection.dialect().as_ref()),
                 )?;
                 Ok(TransitionResult::Done(schema))
             }

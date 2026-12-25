@@ -419,6 +419,49 @@ fn dialect_catalog_survives_mvcc_recovery() {
     conn.close().unwrap();
 }
 
+/// The replay of the logical log parses each stored table a fixed number of times, however
+/// many transactions of the log change the schema.
+#[test]
+fn log_replay_does_not_parse_every_table_for_each_schema_change() {
+    const TABLES: usize = 30;
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "dialect-replay-parses.db";
+    {
+        let db = open_db(&io, path, Arc::new(TestDialect::default())).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        for i in 0..TABLES {
+            conn.execute(format!("CREATE TABLE t{i} (x UNIQUE)"))
+                .unwrap();
+            conn.execute(format!("INSERT INTO t{i} VALUES (1), (2)"))
+                .unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let dialect = Arc::new(TestDialect::default());
+    let db = open_db(&io, path, dialect.clone()).unwrap();
+    let parses = dialect.parse_calls.load(Ordering::SeqCst);
+    // One parse for the order of the keys of the table's index, and one for the schema of
+    // the database. The 10 more are for the internal tables that the engine makes.
+    assert!(
+        parses <= 2 * TABLES + 10,
+        "the open parsed {parses} stored tables"
+    );
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows = conn
+        .prepare("SELECT x FROM t7 WHERE x = 2")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(2)]]);
+    conn.close().unwrap();
+}
+
 #[test]
 fn dialect_catalog_available_in_initialized_temp_schema() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
