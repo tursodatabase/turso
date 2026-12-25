@@ -801,12 +801,21 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // FIXME(pg-typer-hooks): PostgreSQL accepts `SELECT last_value FROM s`. Core reads sequence
-    // state into untyped registers. Typed constants or a scan of the sequence would replace this.
-    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+    // FIXME(pg-sequence-wal): in PostgreSQL, log_cnt is the number of nextval calls left
+    // before it writes the next WAL record for the sequence. Core has no such counter, and
+    // last_value does not give it: log_cnt is 32 after `nextval('s')` and 0 after
+    // `setval('s', 1)`. A checkpoint also changes what the next nextval stores.
+    fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
-            "reading a sequence as a relation is not supported".to_string(),
+            "reading log_cnt of a sequence after its first nextval or setval is not supported"
+                .to_string(),
         ))
+    }
+
+    fn check_reads_and_changes_sequence(&self, sequence: &str) -> Result<()> {
+        Err(turso_core::LimboError::NotSupported(format!(
+            "reading sequence \"{sequence}\" in a statement that also calls nextval or setval on it is not supported"
+        )))
     }
 
     fn check_drop_of_foreign_key_column(&self, _table: &str, _column: &str) -> Result<()> {

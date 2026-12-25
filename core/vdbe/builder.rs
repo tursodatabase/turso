@@ -264,6 +264,8 @@ pub struct ProgramBuilder {
     /// zero, a constant stays where it is emitted, so its register cannot be
     /// reused.
     constants_in_place_depth: usize,
+    /// The sequences that the program reads in FROM or changes with nextval or setval.
+    pub(crate) sequence_uses: Vec<crate::translate::sequence::SequenceUse>,
     /// How many expressions hold the expression that is compiled now, in
     /// the expression that it is a part of. See [Self::compile_nested_expr].
     expr_depth: usize,
@@ -876,6 +878,7 @@ impl ProgramBuilder {
             constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
+            sequence_uses: Vec::new(),
             expr_depth: 0,
             label_to_resolved_offset: take_spare(
                 SPARE_LABELS.with(std::cell::Cell::take),

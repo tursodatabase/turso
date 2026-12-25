@@ -1361,6 +1361,43 @@ mod tests {
         Ok(())
     }
 
+    /// The connection keeps the sequence of its last nextval with the
+    /// currval of that sequence. setval does not change which sequence it
+    /// is, and DROP SEQUENCE makes the connection forget it.
+    #[test]
+    fn test_last_used_sequence_follows_nextval() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("temp_last_used_sequence");
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE SEQUENCE lu_a")?;
+        conn.execute("CREATE SEQUENCE lu_b START 10")?;
+        assert_eq!(conn.last_used_sequence_value(), None);
+
+        let _: Vec<(i64,)> = conn.exec_rows("SELECT setval('lu_b', 50)");
+        assert_eq!(conn.last_used_sequence_value(), None);
+        let _: Vec<(i64,)> = conn.exec_rows("SELECT nextval('lu_a')");
+        assert_eq!(
+            conn.last_used_sequence_value(),
+            Some((0, "lu_a".to_string(), 1))
+        );
+        let _: Vec<(i64,)> = conn.exec_rows("SELECT nextval('lu_b')");
+        let _: Vec<(i64,)> = conn.exec_rows("SELECT setval('lu_b', 70)");
+        assert_eq!(
+            conn.last_used_sequence_value(),
+            Some((0, "lu_b".to_string(), 70))
+        );
+
+        // Another connection has its own last sequence.
+        let other = db.connect_limbo();
+        assert_eq!(other.last_used_sequence_value(), None);
+
+        conn.execute("DROP SEQUENCE lu_b")?;
+        conn.execute("CREATE SEQUENCE lu_b")?;
+        assert_eq!(conn.last_used_sequence_value(), None);
+        Ok(())
+    }
+
     /// Sequences persist across database close/reopen and all functions
     /// (nextval, currval, setval) work correctly on the reopened database.
     #[test]

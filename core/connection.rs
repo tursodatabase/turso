@@ -559,9 +559,55 @@ pub(crate) enum CompiledSetting {
 /// The MVCC transaction of each attached database, by database id.
 type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>;
 
-/// The last value that each sequence gave to a connection, by the database
-/// and the normalized name of the sequence.
-type SequenceCurrvals = HashMap<(usize, String), i64>;
+/// The sequence values that one connection has seen.
+#[derive(Default)]
+struct SequenceCurrvals {
+    /// The last value of each sequence, by database id and normalized name (for currval()).
+    values: HashMap<(usize, String), i64>,
+    /// The sequence of the last nextval (for lastval()). setval does not change it.
+    last_nextval: Option<(usize, String)>,
+    /// Whether the transaction drops a sequence. Then its end removes the values of the
+    /// sequences that do not exist.
+    drops_sequence: bool,
+    /// The sequences that the transaction created, the newest last.
+    created: Vec<CreatedSequence>,
+}
+
+/// A sequence that the current transaction created, with what the connection knew about an
+/// older sequence of the same name. A rollback brings that sequence back.
+struct CreatedSequence {
+    key: (usize, String),
+    /// How many savepoints were open. ROLLBACK TO one of them undoes the sequence.
+    open_savepoints: usize,
+    old_value: Option<i64>,
+    /// Whether the last nextval is still on the older sequence. Any later nextval makes it false.
+    old_was_last_nextval: bool,
+}
+
+impl SequenceCurrvals {
+    /// Keeps only the values of the sequences for which `keep` is true.
+    fn retain(&mut self, keep: impl Fn(&(usize, String)) -> bool) {
+        self.values.retain(|key, _| keep(key));
+        self.last_nextval = self.last_nextval.take().filter(|key| keep(key));
+    }
+
+    /// Forgets the values of the sequences that were created with at least `open_savepoints`
+    /// open savepoints, and restores those of the older sequences with the same names.
+    fn undo_created(&mut self, open_savepoints: usize) {
+        while let Some(created) = self
+            .created
+            .pop_if(|created| created.open_savepoints >= open_savepoints)
+        {
+            self.retain(|key| *key != created.key);
+            if created.old_was_last_nextval {
+                self.last_nextval = Some(created.key.clone());
+            }
+            if let Some(value) = created.old_value {
+                self.values.insert(created.key, value);
+            }
+        }
+    }
+}
 
 /// Database connection handle.
 ///
@@ -4301,12 +4347,27 @@ impl Connection {
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
-    pub(crate) fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .write()
-            .get_or_insert_with(Box::default)
-            .insert((database_id, normalized), value);
+    /// `is_nextval` also makes it the sequence of lastval().
+    pub(crate) fn set_sequence_currval(
+        &self,
+        database_id: usize,
+        name: &str,
+        value: i64,
+        is_nextval: bool,
+    ) {
+        let key = (
+            database_id,
+            crate::util::normalize_ident(self.ident_rules(), name),
+        );
+        let mut currvals = self.sequence_currvals.write();
+        let currvals = currvals.get_or_insert_with(Box::default);
+        if is_nextval {
+            currvals.last_nextval = Some(key.clone());
+            for created in &mut currvals.created {
+                created.old_was_last_nextval = false;
+            }
+        }
+        currvals.values.insert(key, value);
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
@@ -4315,27 +4376,79 @@ impl Connection {
         self.sequence_currvals
             .read()
             .as_deref()?
+            .values
             .get(&(database_id, normalized))
             .copied()
     }
 
-    /// Drop this connection's currval entry for a sequence. Called on DROP
-    /// SEQUENCE (and implicit drops via DROP TABLE on AUTOINCREMENT) so that
-    /// a subsequent `CREATE SEQUENCE <same-name>` does not silently inherit
-    /// the stale per-session currval from the prior sequence — `currval()`
-    /// on the fresh sequence must error with "not yet defined in this
-    /// session" until a nextval/setval establishes it.
-    pub(crate) fn clear_sequence_currval(&self, database_id: usize, name: &str) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.remove(&(database_id, normalized));
+    /// Drops this connection's currval and lastval of the sequence named `name`. Called when
+    /// CREATE SEQUENCE (or CREATE TABLE with AUTOINCREMENT) makes a new sequence, so that
+    /// currval() of the new sequence fails until its first nextval or setval, also when an
+    /// older sequence had the same name. A rollback brings the values of that sequence back.
+    pub(crate) fn clear_currval_of_new_sequence(&self, database_id: usize, name: &str) {
+        let key = (
+            database_id,
+            crate::util::normalize_ident(self.ident_rules(), name),
+        );
+        let open_savepoints = self.named_savepoints.read().len();
+        let mut currvals = self.sequence_currvals.write();
+        let currvals = currvals.get_or_insert_with(Box::default);
+        currvals.created.push(CreatedSequence {
+            open_savepoints,
+            old_value: currvals.values.get(&key).copied(),
+            old_was_last_nextval: currvals.last_nextval.as_ref() == Some(&key),
+            key: key.clone(),
+        });
+        currvals.retain(|kept| *kept != key);
+    }
+
+    /// Records that the transaction drops a sequence. DROP SEQUENCE itself keeps the value,
+    /// because a rollback brings the sequence back:
+    /// `BEGIN; DROP SEQUENCE s; ROLLBACK; SELECT currval('s')` works.
+    pub(crate) fn mark_sequence_dropped(&self) {
+        self.sequence_currvals
+            .write()
+            .get_or_insert_with(Box::default)
+            .drops_sequence = true;
+    }
+
+    /// Updates the sequence values at the end of a transaction. A rollback undoes the sequences
+    /// that the transaction created. The values of sequences that do not exist are removed,
+    /// because another connection can create a sequence with the same name, and currval() of
+    /// the new sequence must fail.
+    pub(crate) fn finish_transaction_of_sequence_values(&self, rolled_back: bool) {
+        let has_work =
+            |currvals: &SequenceCurrvals| currvals.drops_sequence || !currvals.created.is_empty();
+        if !self
+            .sequence_currvals
+            .read()
+            .as_deref()
+            .is_some_and(has_work)
+        {
+            return;
         }
+        let mut currvals = self.sequence_currvals.write();
+        let currvals = currvals.as_deref_mut().expect("checked above");
+        if rolled_back {
+            currvals.undo_created(0);
+        }
+        currvals.created.clear();
+        currvals.drops_sequence = false;
+        let supports_namespaces = self.dialect().facts().schema.supports_namespaces;
+        currvals.retain(|(database_id, mangled)| {
+            let (namespace, name) = crate::namespace::demangle_name(supports_namespaces, mangled);
+            self.with_schema(*database_id, |schema| schema.has_sequence(namespace, name))
+        });
     }
 
     /// Drop this connection's currval entries for every sequence.
     pub fn clear_sequence_currvals(&self) {
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.clear();
+            currvals.retain(|_| false);
+            for created in &mut currvals.created {
+                created.old_value = None;
+                created.old_was_last_nextval = false;
+            }
         }
     }
 
@@ -4344,8 +4457,23 @@ impl Connection {
     /// database id.
     pub(crate) fn clear_sequence_currvals_of_database(&self, database_id: usize) {
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.retain(|(db, _), _| *db != database_id);
+            currvals.retain(|(db, _)| *db != database_id);
         }
+    }
+
+    /// Returns the database id, normalized name and currval of the sequence of this
+    /// connection's last nextval, for lastval(). None when there was no nextval, or when this
+    /// connection made a new sequence with the same name since. The caller checks that the
+    /// sequence still exists.
+    pub fn last_used_sequence_value(&self) -> Option<(usize, String, i64)> {
+        let currvals = self.sequence_currvals.read();
+        let currvals = currvals.as_deref()?;
+        let (database_id, name) = currvals.last_nextval.clone()?;
+        let value = *currvals
+            .values
+            .get(&(database_id, name.clone()))
+            .expect("nextval sets the currval of the sequence that it records");
+        Some((database_id, name, value))
     }
 
     /// Total times this connection's autonomous sequence inner-tx ran into
@@ -5409,6 +5537,11 @@ impl Connection {
             return SavepointResult::Commit;
         }
         savepoints.truncate(target_idx);
+        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
+            for created in &mut currvals.created {
+                created.open_savepoints = created.open_savepoints.min(target_idx);
+            }
+        }
         SavepointResult::Release
     }
 
@@ -5427,6 +5560,9 @@ impl Connection {
         // ROLLBACK TO keeps the target savepoint itself on the stack;
         // only nested savepoints above it are discarded.
         savepoints.truncate(target_idx + 1);
+        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
+            currvals.undo_created(target_idx + 1);
+        }
         Some(info)
     }
 
@@ -5601,6 +5737,7 @@ impl Connection {
         // view delta captured within it is void. Leaving them behind would
         // apply phantom changes to the views at the next successful commit.
         self.transaction_changes.clear();
+        self.finish_transaction_of_sequence_values(true);
     }
 
     /// Roll back transaction state for helpers that start a manual `BEGIN`
@@ -5670,6 +5807,7 @@ impl Connection {
         }
         self.clear_tx_poison();
         self.clear_named_savepoints();
+        self.finish_transaction_of_sequence_values(rolled_back);
         Ok(())
     }
 

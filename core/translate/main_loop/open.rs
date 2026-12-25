@@ -592,6 +592,10 @@ pub(super) fn emit_table_read_start(
                             } else {
                                 None
                             };
+                            let is_built = match &table.table {
+                                Table::FromClauseSubquery(subquery) => subquery.auto_index_is_built,
+                                _ => None,
+                            };
                             let AutoIndexResult {
                                 use_bloom_filter, ..
                             } = emit_autoindex(
@@ -603,6 +607,7 @@ pub(super) fn emit_table_read_start(
                                     ),
                                     index_cursor_id: index_cursor_id
                                         .expect("an ephemeral index must have an index cursor"),
+                                    is_built,
                                     table_has_rowid,
                                     num_seek_keys,
                                     seek_def,

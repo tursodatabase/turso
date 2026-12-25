@@ -287,7 +287,8 @@ The "current value" reachable from a fresh connection depends on mode:
 ## Reading a sequence
 
 A sequence can be read in `FROM` like a table. It has one row with the columns
-`last_value`, `log_cnt` and `is_called`. `log_cnt` is always 0.
+`last_value`, `log_cnt` and `is_called`. `log_cnt` is always 0. The PostgreSQL frontend
+refuses to read `log_cnt`, also through `*`, when `is_called` is true.
 
 ```sql
 CREATE SEQUENCE s START 10;
@@ -298,6 +299,22 @@ SELECT last_value, is_called FROM s;  -- 10 | 1
 
 `is_called` is 0 until `nextval()` or `setval()` with `is_called` true has run.
 `last_value` is the value of the last call, or the start value before the first.
+
+A query reads the sequence once, when it starts. The rows of a joined table do not
+read it again, also when they call `nextval()`. A correlated subquery runs once for each
+outer row, so it reads the sequence each time:
+
+```sql
+CREATE SEQUENCE s;
+SELECT x.n, s.last_value
+FROM (SELECT nextval('s') AS n FROM (VALUES (1), (2))) x, s;  -- 1 | 1, 2 | 1
+SELECT x.n, (SELECT last_value FROM s WHERE x.n > 0)
+FROM (SELECT nextval('s') AS n FROM (VALUES (1), (2))) x;     -- 3 | 3, 4 | 4
+```
+
+The PostgreSQL frontend refuses a statement that reads a sequence in `FROM` and also calls
+`nextval()` or `setval()` on it.
+
 The read shows the calls of other connections and the earlier calls of the same
 transaction, as `nextval()` does, and not the snapshot of the transaction.
 

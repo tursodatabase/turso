@@ -42,9 +42,9 @@ use crate::{
         },
         optimizer::optimize_select_plan,
         plan::{
-            plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
-            JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            plan_has_outer_scope_dependency, plan_is_correlated, plan_reads_sequence_state,
+            ColumnUsedMask, EvalAt, JoinInfo, JoinOrderMember, JoinedTable, NonFromClauseSubquery,
+            Plan, SubqueryEvalPhase, SubqueryOrigin, SubqueryState, TableReferences,
         },
     },
     types::Value,
@@ -88,6 +88,13 @@ pub(super) fn materialized_from_clause_subquery_storage(
     }
 }
 
+/// Whether a count of CTE references includes those in the bodies of other CTEs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CteBodies {
+    Skip,
+    Count,
+}
+
 // Count the CTE reads in this query tree that can share one materialized
 // result.
 //
@@ -97,14 +104,17 @@ fn count_shared_cte_references(
     counts: &mut HashMap<usize, usize>,
     table_references: &TableReferences,
     non_from_clause_subqueries: &[NonFromClauseSubquery],
+    bodies: CteBodies,
 ) {
     for table in table_references.joined_tables() {
         if let Table::FromClauseSubquery(from_clause_subquery) = &table.table {
             if let Some(cte_id) = from_clause_subquery.cte_id() {
                 *counts.entry(cte_id).or_default() += 1;
-                continue;
+                if bodies == CteBodies::Skip {
+                    continue;
+                }
             }
-            count_shared_cte_references_in_plan(counts, from_clause_subquery.plan.as_ref());
+            count_shared_cte_references_in_plan(counts, from_clause_subquery.plan.as_ref(), bodies);
         }
     }
 
@@ -123,16 +133,21 @@ fn count_shared_cte_references(
         {
             continue;
         }
-        count_shared_cte_references_in_plan(counts, subquery_plan);
+        count_shared_cte_references_in_plan(counts, subquery_plan, bodies);
     }
 }
 
-fn count_shared_cte_references_in_plan(counts: &mut HashMap<usize, usize>, plan: &Plan) {
+fn count_shared_cte_references_in_plan(
+    counts: &mut HashMap<usize, usize>,
+    plan: &Plan,
+    bodies: CteBodies,
+) {
     match plan {
         Plan::Select(select_plan) => count_shared_cte_references(
             counts,
             &select_plan.table_references,
             &select_plan.non_from_clause_subqueries,
+            bodies,
         ),
         Plan::CompoundSelect {
             left, right_most, ..
@@ -142,17 +157,19 @@ fn count_shared_cte_references_in_plan(counts: &mut HashMap<usize, usize>, plan:
                     counts,
                     &select_plan.table_references,
                     &select_plan.non_from_clause_subqueries,
+                    bodies,
                 );
             }
             count_shared_cte_references(
                 counts,
                 &right_most.table_references,
                 &right_most.non_from_clause_subqueries,
+                bodies,
             );
         }
         Plan::RecursiveCte(recursive_cte) => {
-            count_shared_cte_references_in_plan(counts, &recursive_cte.initial_query);
-            count_shared_cte_references_in_plan(counts, &recursive_cte.recursive_query);
+            count_shared_cte_references_in_plan(counts, &recursive_cte.initial_query, bodies);
+            count_shared_cte_references_in_plan(counts, &recursive_cte.recursive_query, bodies);
         }
         Plan::Delete(_) | Plan::Update(_) => {}
     }
@@ -164,46 +181,86 @@ pub(super) fn mark_shared_cte_materialization_requirements(
     table_references: &mut TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
 ) {
-    fn annotate_plan(plan: &mut Plan) {
-        match plan {
-            Plan::Select(select_plan) => mark_shared_cte_materialization_requirements(
-                &mut select_plan.table_references,
-                &mut select_plan.non_from_clause_subqueries,
-            ),
-            Plan::CompoundSelect {
-                left, right_most, ..
-            } => {
-                for (select_plan, _) in left.iter_mut() {
-                    mark_shared_cte_materialization_requirements(
-                        &mut select_plan.table_references,
-                        &mut select_plan.non_from_clause_subqueries,
-                    );
-                }
-                mark_shared_cte_materialization_requirements(
-                    &mut right_most.table_references,
-                    &mut right_most.non_from_clause_subqueries,
+    let mut query_tree_counts = HashMap::default();
+    count_shared_cte_references(
+        &mut query_tree_counts,
+        table_references,
+        non_from_clause_subqueries,
+        CteBodies::Count,
+    );
+    mark_shared_ctes_of_select(
+        table_references,
+        non_from_clause_subqueries,
+        &query_tree_counts,
+    );
+}
+
+/// The compound SELECT form of [mark_shared_cte_materialization_requirements]. The arms can
+/// use the same CTE.
+fn mark_shared_ctes_of_compound(plan: &mut Plan) {
+    let mut query_tree_counts = HashMap::default();
+    count_shared_cte_references_in_plan(&mut query_tree_counts, plan, CteBodies::Count);
+    mark_shared_ctes_of_plan(plan, &query_tree_counts);
+}
+
+fn mark_shared_ctes_of_plan(plan: &mut Plan, query_tree_counts: &HashMap<usize, usize>) {
+    match plan {
+        Plan::Select(select_plan) => mark_shared_ctes_of_select(
+            &mut select_plan.table_references,
+            &mut select_plan.non_from_clause_subqueries,
+            query_tree_counts,
+        ),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => {
+            for (select_plan, _) in left.iter_mut() {
+                mark_shared_ctes_of_select(
+                    &mut select_plan.table_references,
+                    &mut select_plan.non_from_clause_subqueries,
+                    query_tree_counts,
                 );
             }
-            Plan::RecursiveCte(recursive_cte) => {
-                annotate_plan(&mut recursive_cte.initial_query);
-                annotate_plan(&mut recursive_cte.recursive_query);
-            }
-            Plan::Delete(_) | Plan::Update(_) => {}
+            mark_shared_ctes_of_select(
+                &mut right_most.table_references,
+                &mut right_most.non_from_clause_subqueries,
+                query_tree_counts,
+            );
         }
+        Plan::RecursiveCte(recursive_cte) => {
+            mark_shared_ctes_of_plan(&mut recursive_cte.initial_query, query_tree_counts);
+            mark_shared_ctes_of_plan(&mut recursive_cte.recursive_query, query_tree_counts);
+        }
+        Plan::Delete(_) | Plan::Update(_) => {}
     }
+}
 
+/// `query_tree_counts` has the number of references to each CTE in the whole query tree. A CTE
+/// that reads a sequence is shared when the tree has two of them, wherever they are, because
+/// each read of the sequence can give a different row. Any other CTE is shared when this
+/// SELECT and its subqueries have two references.
+fn mark_shared_ctes_of_select(
+    table_references: &mut TableReferences,
+    non_from_clause_subqueries: &mut [NonFromClauseSubquery],
+    query_tree_counts: &HashMap<usize, usize>,
+) {
     let mut shared_ref_counts = HashMap::default();
     count_shared_cte_references(
         &mut shared_ref_counts,
         table_references,
         non_from_clause_subqueries,
+        CteBodies::Skip,
     );
+    let has_two = |counts: &HashMap<usize, usize>, cte_id| {
+        counts.get(&cte_id).copied().unwrap_or_default() > 1
+    };
 
     for table in table_references.joined_tables_mut().iter_mut() {
         if let Table::FromClauseSubquery(from_clause_subquery) = &mut table.table {
             let from_clause_subquery = Arc::make_mut(from_clause_subquery);
             let shared_materialization = from_clause_subquery.cte_id().is_some_and(|cte_id| {
-                shared_ref_counts.get(&cte_id).copied().unwrap_or_default() > 1
+                (has_two(&shared_ref_counts, cte_id)
+                    || (has_two(query_tree_counts, cte_id)
+                        && plan_reads_sequence_state(&from_clause_subquery.plan)))
                     && !plan_has_outer_scope_dependency(&from_clause_subquery.plan)
             });
             from_clause_subquery.set_shared_materialization(shared_materialization);
@@ -220,7 +277,7 @@ pub(super) fn mark_shared_cte_materialization_requirements(
                     "annotated CTE materialization requirements"
                 );
             }
-            annotate_plan(from_clause_subquery.plan.as_mut());
+            mark_shared_ctes_of_plan(from_clause_subquery.plan.as_mut(), query_tree_counts);
         }
     }
 
@@ -231,7 +288,7 @@ pub(super) fn mark_shared_cte_materialization_requirements(
         else {
             continue;
         };
-        annotate_plan(subquery_plan);
+        mark_shared_ctes_of_plan(subquery_plan, query_tree_counts);
     }
 }
 
@@ -547,7 +604,9 @@ pub(super) fn plan_bound_query(
         &mut right_most.non_from_clause_subqueries,
         &mut right_most.table_references,
         resolver,
-    )
+    )?;
+    mark_shared_ctes_of_compound(plan);
+    Ok(())
 }
 
 /// Plans the subqueries in the FROM subqueries, CTEs and views of
@@ -1312,6 +1371,7 @@ fn pre_materialize_multi_ref_ctes_in_tables(
                                     from_clause_subquery.plan.as_mut(),
                                     t_ctx,
                                     &from_clause_subquery.columns,
+                                    TableFill::Once,
                                 )
                             },
                         )?;
@@ -1518,6 +1578,7 @@ fn emit_from_clause_table(
         from_clause_has_right_or_full_join,
     )?;
     let table_reference = &mut tables.joined_tables_mut()[table_index];
+    emit_sequence_log_cnt_check(program, table_reference, &t_ctx.resolver)?;
     // As in SQLite, the MATERIALIZE step that fills a subquery's table comes
     // before the step that reads the table. A coroutine's body stays below the
     // step that reads it.
@@ -1568,6 +1629,113 @@ fn emit_from_clause_table(
     }
     program.pop_current_parent_explain();
     Ok(())
+}
+
+/// Reads the sequences in the FROM clause of `plan` into their registers, one time for each run
+/// of `plan`. The rows of a join partner do not read them again:
+///
+/// ```sql
+/// -- last_value is the same in all rows
+/// SELECT x.n, s.last_value FROM (SELECT nextval('s') AS n FROM t) x, s;
+/// -- the subquery runs for each row of x, so each row has its own last_value
+/// SELECT x.n, (SELECT last_value FROM s WHERE x.n > 0) FROM (SELECT nextval('s') AS n FROM t) x;
+/// ```
+///
+/// A sequence in a subquery in FROM is read here too. A subquery that runs on its own schedule
+/// reads its sequences itself: a CTE that is kept in a table, a recursive CTE, and a LATERAL
+/// subquery that PostgreSQL does not merge into the query.
+#[inline(never)]
+pub(super) fn emit_sequence_state_reads(
+    program: &mut ProgramBuilder,
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    if let Some(read) = plan.sequence_state.as_mut().filter(|read| !read.emitted) {
+        super::sequence::emit_sequence_state_read(
+            program,
+            resolver,
+            read.namespace,
+            &read.sequence.name,
+            &read.sequence,
+            read.value,
+            read.is_called,
+        )?;
+        read.emitted = true;
+    }
+    for table in plan.table_references.joined_tables_mut() {
+        let Table::FromClauseSubquery(subquery) = &mut table.table else {
+            continue;
+        };
+        if subquery.requires_table_materialization() || !plan_reads_sequence_state(&subquery.plan) {
+            continue;
+        }
+        let is_lateral = table.join_info.as_ref().is_some_and(|info| info.lateral);
+        match Arc::make_mut(subquery).plan.as_mut() {
+            Plan::Select(plan) => {
+                if !is_lateral || select_core_can_be_flattened(plan) {
+                    emit_sequence_state_reads(program, plan, resolver)?;
+                }
+            }
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                if !is_lateral {
+                    for (plan, _) in left {
+                        emit_sequence_state_reads(program, plan, resolver)?;
+                    }
+                    emit_sequence_state_reads(program, right_most, resolver)?;
+                }
+            }
+            Plan::RecursiveCte(_) => {}
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a read of `log_cnt` of a sequence in FROM as the dialect says
+/// ([crate::dialect::DialectChecks::check_reads_log_cnt_of_called_sequence]). The statement
+/// fails when it runs, because `log_cnt` is known (0) while `is_called` is false.
+///
+/// This runs when the table is emitted. Before that, `col_used_mask` does not include columns
+/// that only a correlated subquery reads.
+fn emit_sequence_log_cnt_check(
+    program: &mut ProgramBuilder,
+    table: &JoinedTable,
+    resolver: &Resolver,
+) -> Result<()> {
+    const LOG_CNT_COLUMN: usize = 1;
+    let Table::FromClauseSubquery(subquery) = &table.table else {
+        return Ok(());
+    };
+    let Plan::Select(plan) = subquery.plan.as_ref() else {
+        return Ok(());
+    };
+    let Some(read) = &plan.sequence_state else {
+        return Ok(());
+    };
+    if !table.col_used_mask.get(LOG_CNT_COLUMN) {
+        return Ok(());
+    }
+    turso_assert!(read.emitted, "the query reads its sequences first");
+    let checks = resolver.catalog.dialect.checks();
+    match checks.check_reads_log_cnt_of_called_sequence() {
+        Ok(()) => Ok(()),
+        Err(crate::LimboError::NotSupported(message)) => {
+            let not_called = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg: read.is_called,
+                target_pc: not_called,
+                jump_if_null: false,
+            });
+            program.emit_insn(Insn::NotSupported { message });
+            program.preassign_label_to_next_insn(not_called);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Allocates the cursors that a LATERAL subquery reads, and chooses how a table
@@ -1823,6 +1991,20 @@ fn emit_materialized_table_rows(
     t_ctx: &mut TranslateCtx,
     from_clause_subquery: &mut FromClauseSubquery,
 ) -> Result<usize> {
+    // PostgreSQL also reads a sequence once for a CTE that it does not merge into the query.
+    let fill = if plan_is_correlated(&from_clause_subquery.plan)
+        || (!from_clause_subquery.requires_table_materialization()
+            && plan_reads_sequence_state(&from_clause_subquery.plan))
+    {
+        TableFill::EachRun
+    } else {
+        TableFill::Once
+    };
+    if fill == TableFill::EachRun && plan_reads_sequence_state(&from_clause_subquery.plan) {
+        let auto_index_is_built = program.alloc_register();
+        program.emit_int(0, auto_index_is_built);
+        from_clause_subquery.auto_index_is_built = Some(auto_index_is_built);
+    }
     let (result_columns_start, cursor_id, shared_table) = program.with_materialization_eqp(
         from_clause_subquery.cte_id(),
         &from_clause_subquery.name,
@@ -1832,6 +2014,7 @@ fn emit_materialized_table_rows(
                 from_clause_subquery.plan.as_mut(),
                 t_ctx,
                 &from_clause_subquery.columns,
+                fill,
             )
         },
     )?;
@@ -2165,7 +2348,7 @@ fn emit_indexed_materialized_subquery(
         };
     }
 
-    let build_end = if plan_is_correlated(plan) {
+    let build_end = if plan_is_correlated(plan) || plan_reads_sequence_state(plan) {
         None
     } else {
         let label = program.allocate_label();
@@ -2202,12 +2385,23 @@ fn emit_indexed_materialized_subquery(
     Ok(())
 }
 
+/// How often the table of a FROM clause subquery is filled when the query around it runs
+/// more than once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableFill {
+    /// In the first run. Later runs read the same rows.
+    Once,
+    /// In each run.
+    EachRun,
+}
+
 #[inline(never)]
 fn emit_materialized_subquery_table(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
     columns: &[Column],
+    fill: TableFill,
 ) -> Result<(usize, CursorID, Option<MaterializedCteInfo>)> {
     use super::plan::EphemeralRowidMode;
 
@@ -2236,7 +2430,7 @@ fn emit_materialized_subquery_table(
     // A correlated parent query can reach this code more than once.
     // SQLite keeps an uncorrelated FROM source for the full statement, and
     // fills it in a subroutine that later references of a CTE call too.
-    let fill_subroutine = if plan_is_correlated(plan) {
+    let fill_subroutine = if fill == TableFill::EachRun {
         None
     } else {
         let fill_subroutine = Subroutine {

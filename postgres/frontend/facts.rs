@@ -25,6 +25,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         having_or_sort_aggregate_makes_query_grouped: true,
         limit_offset_evaluation: LimitOffsetEvaluation::ByDialect,
         rejects_scalar_subquery_with_several_rows: true,
+        sequence_column_types: ["int8", "int8", "bool"],
     },
     values: ValueFacts {
         nan_is_a_value: true,

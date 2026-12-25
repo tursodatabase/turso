@@ -44,8 +44,6 @@ use turso_pg_catalog::errcodes::{
 const NAMEOID: Oid = 19;
 
 /// The functions of this module by the C function that their pg_proc row names in `prosrc`.
-// FIXME(pg-sequence-functions): lastval() has no code, because the session does not keep the
-// last sequence that nextval used. The typer refuses it with 0A000.
 pub(crate) const PORTS: &[Port] = &[
     Port::new("current_user", PortFn::Backend(current_user)),
     Port::new("session_user", PortFn::Backend(session_user)),
@@ -94,6 +92,7 @@ pub(crate) const PORTS: &[Port] = &[
         PortFn::Backend(has_schema_privilege),
     ),
     Port::new("currval_oid", PortFn::Backend(currval)),
+    Port::new("lastval", PortFn::Backend(lastval)),
     Port::new("pg_is_in_recovery", PortFn::Backend(pg_is_in_recovery)),
     Port::new(
         "pg_get_sequence_data",
@@ -175,6 +174,49 @@ fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
             None,
         )),
     }
+}
+
+/// Returns the currval of the sequence that the session's last nextval used.
+/// Example: after `SELECT nextval('a')` and `SELECT setval('b', 50)`, lastval() returns a's value.
+fn lastval(conn: &Connection, _args: &[Register]) -> Result<Value> {
+    let not_defined = || {
+        sqlstate_error(
+            ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "lastval is not yet defined in this session".to_string(),
+            None,
+        )
+    };
+    let Some((database_id, mangled, value)) = conn.last_used_sequence_value() else {
+        return Err(not_defined());
+    };
+    assert_eq!(
+        database_id, MAIN_DB_ID,
+        "a sequence of this frontend is in the main database"
+    );
+    let (namespace, name) = turso_core::namespace::demangle_name(true, &mangled);
+    let schema = conn.current_schema();
+    let classes = class_catalog(&schema).expect("a database of the frontend has its relations");
+    // Another session can drop the sequence after the nextval.
+    // FIXME(pg-sequence-functions): PostgreSQL keeps the value with the oid of the sequence. Core
+    // keeps it with the name, so after another session drops `s` and creates a new `s`,
+    // lastval() returns the old value, where PostgreSQL fails with 55000.
+    if !classes
+        .get_by_relname(namespace, name)
+        .is_some_and(|class| class.relkind == RelationKind::Sequence)
+    {
+        return Err(not_defined());
+    }
+    let namespace = NamespaceRef {
+        database_id: MAIN_DB_ID,
+        id: namespace,
+    };
+    // PostgreSQL needs SELECT or USAGE on the sequence.
+    if !conn.may_read_sequence(namespace, name) {
+        return Err(LimboError::PermissionDenied(Box::new(
+            PermissionDenied::privilege(Action::Read, Object::Sequence(name.to_string())),
+        )));
+    }
+    Ok(datum::int64(value))
 }
 
 /// `pg_get_sequence_data(regclass)`: `last_value` and `is_called`, for pg_dump.

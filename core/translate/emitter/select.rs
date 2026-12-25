@@ -100,6 +100,11 @@ pub(in crate::translate) fn emit_query<'a>(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
+    // This is before the subqueries, because they can call nextval.
+    if plan.reads_sequence_state() {
+        crate::translate::subquery::emit_sequence_state_reads(program, plan, &t_ctx.resolver)?;
+    }
+
     emit_before_loop_subqueries(program, plan, t_ctx)?;
 
     // Handle VALUES clause - emit values after subqueries are prepared
@@ -1235,6 +1240,7 @@ fn build_materialized_build_input_plan(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;
