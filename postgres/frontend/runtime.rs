@@ -58,8 +58,11 @@ pub(crate) struct ConnectionSession<'a> {
     connection: &'a Connection,
     /// None outside a statement, such as when writing a value for a client.
     times: Option<turso_core::StatementTimes>,
-    /// None for a session that reads no value of a user's type ([Self::of]).
-    domain_checks: Option<DomainChecks<'a>>,
+    /// The connection that runs the CHECK constraints of domains. None for a session that reads no
+    /// value of a user's type ([Self::of]).
+    checking_connection: Option<&'a Arc<Connection>>,
+    /// Built at the first check, because most calls do none.
+    domain_checks: std::cell::OnceCell<Box<DomainChecks<'a>>>,
     /// Built at the first lookup, because most ports do none.
     lookups: std::cell::OnceCell<CatalogSession>,
 }
@@ -72,7 +75,8 @@ impl<'a> ConnectionSession<'a> {
             state: crate::session::session_state(connection)?,
             connection,
             times: None,
-            domain_checks: None,
+            checking_connection: None,
+            domain_checks: std::cell::OnceCell::new(),
             lookups: std::cell::OnceCell::new(),
         })
     }
@@ -84,7 +88,7 @@ impl<'a> ConnectionSession<'a> {
             turso_core::StatementTimes::new(connection.current_time_wall_clock(), connection);
         Ok(Self {
             times: Some(times),
-            domain_checks: Some(DomainChecks::new(connection, times)),
+            checking_connection: Some(connection),
             ..Self::of(connection)?
         })
     }
@@ -92,7 +96,7 @@ impl<'a> ConnectionSession<'a> {
     fn of_call(context: &'a CallContext<'a>) -> Result<Self> {
         Ok(Self {
             times: Some(context.times),
-            domain_checks: Some(DomainChecks::new(context.connection, context.times)),
+            checking_connection: Some(context.connection),
             ..Self::of(context.connection)?
         })
     }
@@ -150,10 +154,13 @@ impl SessionState for ConnectionSession<'_> {
     }
 
     fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
-        self.domain_checks
-            .as_ref()
-            .expect("code that reads the catalog reads no value of a domain")
-            .check(domain, value)
+        let checks = self.domain_checks.get_or_init(|| {
+            let (Some(connection), Some(times)) = (self.checking_connection, self.times) else {
+                unreachable!("code that reads the catalog reads no value of a domain");
+            };
+            Box::new(DomainChecks::new(connection, times))
+        });
+        checks.check(domain, value)
     }
 }
 
