@@ -15995,39 +15995,14 @@ pub(super) fn op_rename_table(
             }
         }
 
-        let mut view_rewrites = Vec::new();
-        let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
-        for view_namespace in view_namespaces {
-            for (view_name, view) in schema.views(view_namespace) {
-                if !sql_might_reference_identifier(&view.sql, &normalized_from) {
-                    continue;
-                }
-                let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
-                    continue;
-                };
-                if let Some(rewrite) = rewrite_view_for_table_rename(
-                    connection.ident_rules(),
-                    stmt,
-                    &normalized_from,
-                    to,
-                    view_namespace == *namespace,
-                    qualifiers.as_deref(),
-                ) {
-                    view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
-                }
-            }
-        }
-        for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
-            let view = Arc::make_mut(
-                schema
-                    .view_mut(view_namespace, &view_name)
-                    .expect("view being rewritten should be in schema"),
-            );
-            view.sql = new_sql;
-            view.select_stmt = new_select;
-        }
-
-        Ok(())
+        rename_table_in_views(
+            &conn,
+            schema,
+            &normalized_from,
+            to,
+            &|view_namespace| view_namespace == *namespace,
+            qualifiers.as_deref(),
+        )
     })??;
 
     if *db != crate::TEMP_DB_ID && conn.temp.database.read().is_some() {
@@ -16095,12 +16070,69 @@ pub(super) fn op_rename_table(
                     temp_qualifiers.as_deref(),
                 );
             }
-            Ok(())
+
+            // As in SQLite, a TEMP view that reads the table reads it with
+            // the new name. The statement writes the same text to the rows
+            // of temp.
+            rename_table_in_views(
+                &conn,
+                schema,
+                &normalized_from,
+                to,
+                &|_| *unqualified_temp_names_table,
+                temp_qualifiers.as_deref(),
+            )
         })??;
     }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Renames the table `normalized_from` to `to` in the views of `schema` that
+/// name it. A view of the namespace `n` names the table without a qualifier
+/// when `unqualified_names_table(n)`, and `table_qualifiers` are the
+/// qualifiers that name the table, see [table_qualifiers].
+fn rename_table_in_views(
+    conn: &Connection,
+    schema: &mut Schema,
+    normalized_from: &str,
+    to: &str,
+    unqualified_names_table: &dyn Fn(NamespaceId) -> bool,
+    table_qualifiers: Option<&[String]>,
+) -> crate::Result<()> {
+    let mut view_rewrites = Vec::new();
+    let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
+    for view_namespace in view_namespaces {
+        for (view_name, view) in schema.views(view_namespace) {
+            if !sql_might_reference_identifier(&view.sql, normalized_from) {
+                continue;
+            }
+            let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
+                continue;
+            };
+            if let Some(rewrite) = rewrite_view_for_table_rename(
+                conn.ident_rules(),
+                stmt,
+                normalized_from,
+                to,
+                unqualified_names_table(view_namespace),
+                table_qualifiers,
+            ) {
+                view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
+            }
+        }
+    }
+    for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
+        let view = Arc::make_mut(
+            schema
+                .view_mut(view_namespace, &view_name)
+                .expect("view being rewritten should be in schema"),
+        );
+        view.sql = new_sql;
+        view.select_stmt = new_select;
+    }
+    Ok(())
 }
 
 pub(super) fn op_drop_column(
