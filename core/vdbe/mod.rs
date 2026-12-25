@@ -1243,6 +1243,9 @@ pub struct ProgramState {
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
     /// Excludes new root statements while an explicit checkpoint is suspended.
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
+    /// The error of a statement that failed and closed its MVCC cursors. Each step before the
+    /// next reset returns it again.
+    error_until_reset: Option<Box<LimboError>>,
     pub parameters: Vec<Value>,
     commit_state: CommitState,
     /// In-flight commit-state-machine for an autonomous sequence
@@ -1471,6 +1474,7 @@ impl ProgramState {
             execution_state: ProgramExecutionState::Init,
             query_deadline: None,
             explicit_checkpoint_guard: None,
+            error_until_reset: None,
             parameters: Vec::new(),
             commit_state: CommitState::Ready,
             sequence_inner_commit: None,
@@ -1642,6 +1646,53 @@ impl ProgramState {
             )
     }
 
+    /// Closes the cursors that read through MVCC, as a reset does, after the statement failed.
+    fn close_dyn_cursors(&mut self) {
+        for slot in &mut self.cursors {
+            if matches!(slot, Some(Cursor::Dyn(..))) {
+                if let Some(Cursor::Dyn(cursor, ..)) = slot.take() {
+                    cursor.recycle();
+                }
+            }
+        }
+    }
+
+    /// Makes the cursors that read through MVCC stop keeping row versions, after the last read
+    /// of the statement. The statement can stay open for a long time before its reset. The
+    /// cursors stay open until then, because the reset gives their B-tree cursors back for
+    /// reuse, and closing them earlier makes short write statements slower.
+    fn stop_counting_dyn_cursors(&mut self) {
+        for cursor in self.cursors.iter_mut().flatten() {
+            if let Cursor::Dyn(cursor, ..) = cursor {
+                cursor.stop_counting_as_open();
+            }
+        }
+    }
+
+    /// Closes the index method cursors, and the index method cursors that bytecode closed
+    /// before. Their outcome hooks ran at the end of the statement, so nothing uses them
+    /// after it.
+    fn close_index_method_cursors(&mut self) {
+        let Some(index_methods) = self.index_methods.as_deref_mut() else {
+            return;
+        };
+        for (cursor_id, slot) in self.cursors.iter_mut().enumerate() {
+            let context = index_methods
+                .contexts
+                .get_mut(cursor_id)
+                .and_then(Option::take);
+            if !matches!(slot, Some(Cursor::IndexMethod(_))) {
+                continue;
+            }
+            if let (Some(Cursor::IndexMethod(mut cursor)), Some(context)) = (slot.take(), context) {
+                cursor.close(&context);
+            }
+        }
+        for (mut cursor, context) in index_methods.closed_cursors.drain(..) {
+            cursor.close(&context);
+        }
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -1677,17 +1728,8 @@ impl ProgramState {
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
-        for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
-            let context = self
-                .index_methods
-                .as_deref_mut()
-                .and_then(|index_methods| index_methods.contexts.get_mut(cursor_id))
-                .and_then(Option::take);
-            if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
-                (cursor.as_mut(), context.as_ref())
-            {
-                cursor.close(context);
-            }
+        self.close_index_method_cursors();
+        for cursor in self.cursors.iter_mut() {
             match cursor.take() {
                 Some(Cursor::BTree(cursor, ..)) => {
                     crate::storage::btree::CursorTrait::recycle(cursor)
@@ -1697,9 +1739,6 @@ impl ProgramState {
             }
         }
         if let Some(index_methods) = self.index_methods.as_deref_mut() {
-            for (mut cursor, context) in index_methods.closed_cursors.drain(..) {
-                cursor.close(&context);
-            }
             index_methods.restart_finalization();
         }
         self.registers.clear(..);
@@ -1710,6 +1749,7 @@ impl ProgramState {
         self.execution_state = ProgramExecutionState::Init;
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
+        self.error_until_reset = None;
         self.current_time = None;
         self.statement_times = None;
         #[cfg(feature = "json")]
@@ -3186,6 +3226,9 @@ impl Program {
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
+        if let Some(error) = &state.error_until_reset {
+            return ProgramStep::Error(error.clone());
+        }
         // An interrupt requested between two steps stays pending until the
         // next instruction checks it.
         if !state.is_interrupted() {
@@ -3209,6 +3252,12 @@ impl Program {
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
+                state.stop_counting_dyn_cursors();
+                // An index method cursor, such as the cursor of an FTS index, can hold MVCC
+                // cursors inside.
+                if state.index_methods.is_some() && state.mv_store(connection).is_some() {
+                    state.close_index_method_cursors();
+                }
                 crate::native_ext::close_cursors(&mut state.cursors);
                 state.execution_state = ProgramExecutionState::Done;
                 // The metrics of a statement are read when it is done (see
@@ -3216,10 +3265,26 @@ impl Program {
                 // not for each row.
                 state.sync_step_counts();
             }
+            // A step after an interrupt continues the scan, so the cursors keep the row
+            // versions that they see until the statement is reset.
             ProgramStep::Interrupt => {
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
-            ProgramStep::Error(_) => {
+            // The MVCC cursors of a failed statement keep row versions from GC, also after
+            // the end of its transaction. SQLite does not continue a failed statement either,
+            // so the cursors close as at a reset, and a later step cannot read through them.
+            // A caller retries some errors with the same statement, so those keep the cursors.
+            ProgramStep::Error(error) => {
+                let mvcc = state.mv_store(connection).is_some();
+                let has_mvcc_cursors = state.cursors.iter().any(|cursor| {
+                    matches!(cursor, Some(Cursor::Dyn(..)))
+                        || mvcc && matches!(cursor, Some(Cursor::IndexMethod(_)))
+                });
+                if has_mvcc_cursors && !caller_retries(error) {
+                    state.close_dyn_cursors();
+                    state.close_index_method_cursors();
+                    state.error_until_reset = Some(error.clone());
+                }
                 state.execution_state = ProgramExecutionState::Failed;
             }
             _ => {}
@@ -3228,6 +3293,15 @@ impl Program {
             state.current_time = None;
         }
         return result;
+
+        /// Whether the caller can step the statement again after `error` and expect it to
+        /// continue: a busy error, or a schema change that the statement prepares again for.
+        fn caller_retries(error: &LimboError) -> bool {
+            matches!(
+                error,
+                LimboError::Busy | LimboError::StatementsInProgress(_) | LimboError::SchemaUpdated
+            )
+        }
 
         #[inline(never)]
         fn dispatch_loop_traced(
@@ -3563,6 +3637,7 @@ impl Program {
         execute::vtab_commit_all(connection)?;
         return_if_io!(execute::index_method_stage_statement_all(state));
         state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+        state.close_dyn_cursors();
         // Sequence backing-table compaction and sqlite_sequence sync are
         // emitted as straight-line bytecode inside the nextval / advance_past
         // / setval translators (`core/translate/sequence.rs`,

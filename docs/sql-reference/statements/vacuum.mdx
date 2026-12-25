@@ -61,6 +61,7 @@ When the database uses MVCC (`PRAGMA journal_mode = mvcc`), additional rules app
 
 - All MVCC changes must be checkpointed first. If the MVCC log contains uncheckpointed changes, `VACUUM` returns an error — run `PRAGMA wal_checkpoint(TRUNCATE)` first.
 - No other MVCC transaction may be active on any connection. `VACUUM` returns a busy error if one is found.
+- No statement may still read after the end of its transaction. A `SELECT` that is not done can continue to read after the `COMMIT` or `ROLLBACK` of its connection. An interrupted statement, and a statement that returned a busy result, can also continue. Each such statement blocks `VACUUM` until it is done, reset or finalized. Until then, `VACUUM` returns a busy error. A statement that failed does not block `VACUUM`.
 - During the operation the MVCC subsystem is paused so that the rebuilt schema and log can be reconciled atomically.
 
 ## VACUUM INTO

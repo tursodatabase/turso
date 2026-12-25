@@ -879,6 +879,10 @@ pub trait CursorTrait: Any + Send + Sync {
     /// allocation in the pager's pool for the next cursor; the default is a
     /// plain drop.
     fn recycle(self: Box<Self>) {}
+    /// An MVCC cursor stops keeping the row versions of its snapshot. The
+    /// caller makes sure that the cursor reads no more rows. A cursor that
+    /// wraps another cursor passes the call on, so this method has no default.
+    fn stop_counting_as_open(&mut self);
     /// Mirror of SQLite's BTCF_Multiple flag; toggled by Pager when a bucket
     /// crosses the 1↔2 threshold.
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
@@ -8015,6 +8019,9 @@ impl CursorTrait for BTreeCursor {
     fn get_skip_advance(&self) -> bool {
         self.skip_advance
     }
+
+    /// A B-tree cursor keeps no row versions.
+    fn stop_counting_as_open(&mut self) {}
 
     /// Drop the page stack and auxiliary caches so the cursor will re-navigate
     /// from the root on its next access. Used when saving the position via

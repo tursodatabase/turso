@@ -324,6 +324,8 @@ PRAGMA journal_mode = mvcc;
 ```
 
 When MVCC mode is active, you can use `BEGIN CONCURRENT` for optimistic concurrent write transactions. See [Transactions](/docs/sql-reference/statements/transactions#begin-concurrent) for details.
+
+A change from MVCC mode to WAL mode runs a `TRUNCATE` checkpoint. While a `SELECT` reads after the `COMMIT` or `ROLLBACK` of its connection, the change fails with a busy error, as the checkpoint does.
 </Info>
 
 ### auto_vacuum
@@ -695,7 +697,7 @@ A checkpoint writes pages from the WAL file back to the database file.
 
 Inside a transaction, the checkpoint fails with `database table is locked` once the transaction has read or written the database. Right after `BEGIN`, before any read, it runs normally.
 
-In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log.
+In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log. A `SELECT` that is not done can continue to read after the `COMMIT` or `ROLLBACK` of its connection. Until it is done, reset or finalized, a `TRUNCATE` checkpoint fails with a busy error. The automatic checkpoint after a commit does not run then, and the `COMMIT` succeeds. So the logical log grows until the `SELECT` is done, reset or finalized.
 
 On a database opened by the sync SDK in WAL mode, `PRAGMA wal_checkpoint` copies only the frames the sync engine knows are synced with the remote. Frames after them (local changes not pushed yet, and the sync engine's own bookkeeping) stay in the WAL, because the next pull reads the pages as they were before those frames. So `PASSIVE` can report fewer checkpointed frames than log frames, and `FULL`, `RESTART` and `TRUNCATE` return busy = 1, as when a reader blocks them. Call `checkpoint()` on the sync database to empty the WAL. In MVCC mode the checkpoint is not limited.
 
@@ -728,6 +730,7 @@ PRAGMA mvcc_checkpoint_threshold = 1000;
 ### mvcc_gc_threshold
 
 Sets the threshold that controls how aggressively Turso garbage-collects obsolete MVCC row versions.
+The value -1 turns off garbage collection at commit, so only a checkpoint removes obsolete versions.
 
 ```sql
 PRAGMA mvcc_gc_threshold = 1000;

@@ -3471,6 +3471,17 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
         }
 
         index_methods.finalized = true;
+        // The statement reads no more rows through its index-method cursors. They stay open
+        // for the outcome hooks, but their MVCC cursors must not count as readers, or the
+        // automatic checkpoint after the commit returns Busy.
+        for cursor in state.cursors.iter_mut().flatten() {
+            if let Cursor::IndexMethod(cursor) = cursor {
+                cursor.stop_counting_cursors();
+            }
+        }
+        for (cursor, _) in &mut index_methods.closed_cursors {
+            cursor.stop_counting_cursors();
+        }
         Ok(IOResult::Done(()))
     }
 }

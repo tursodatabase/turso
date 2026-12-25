@@ -2548,10 +2548,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
                 tracing::debug!("Acquiring blocking checkpoint lock");
                 if !self.lock_states.blocking_checkpoint_lock_held {
-                    let locked = self.checkpoint_lock.write();
-                    if !locked {
-                        return Err(crate::LimboError::Busy);
-                    }
+                    self.mvstore.try_write_blocking_checkpoint_lock()?;
                     self.lock_states.blocking_checkpoint_lock_held = true;
                 }
 

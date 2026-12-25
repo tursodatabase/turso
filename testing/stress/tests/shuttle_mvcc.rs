@@ -1070,3 +1070,59 @@ async fn fts_aborted_writer_scenario() {
         "FTS returned an unexpected error after a writer aborted: {result:?}"
     );
 }
+
+#[test]
+fn shuttle_test_select_after_commit_with_concurrent_commit_gc() {
+    // Not the PCT scheduler: the COMMIT of the reader waits in a loop for an older commit
+    // that is in progress, and PCT can then run the reader and never the writer.
+    let scheduler = RandomScheduler::new(200);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(select_after_commit_with_commit_gc_scenario(2, 12)));
+}
+
+/// A `SELECT` that continues after the `COMMIT` of its connection keeps the versions of its
+/// snapshot in the GC low-water mark through its open cursors. Writers update each row in each
+/// commit, so the version chains grow and each commit removes dead versions. If a commit
+/// computes a low-water mark that misses the cursors of the reader, it removes a version
+/// that the reader still reads, and the reader sees a row with another value or no row.
+async fn select_after_commit_with_commit_gc_scenario(num_writers: usize, rounds: i64) {
+    let (db, _dir) = setup_mvcc_db(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+         INSERT INTO t VALUES (1, 0), (2, 0), (3, 0);",
+    )
+    .await;
+
+    let mut handles = Vec::new();
+    for _ in 0..num_writers {
+        let conn = db.connect().unwrap();
+        handles.push(turso_stress::future::spawn(async move {
+            for _ in 0..rounds {
+                let _ = conn.execute("UPDATE t SET v = v + 1", ()).await;
+            }
+        }));
+    }
+
+    let reader = db.connect().unwrap();
+    for _ in 0..rounds / 4 {
+        reader.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        let mut rows = reader.query("SELECT id, v FROM t", ()).await.unwrap();
+        let mut seen = Vec::new();
+        let first = rows.next().await.unwrap().unwrap();
+        seen.push((first.get::<i64>(0).unwrap(), first.get::<i64>(1).unwrap()));
+        reader.execute("COMMIT", ()).await.unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            seen.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()));
+            shuttle::future::yield_now().await;
+        }
+        let v = seen[0].1;
+        assert_eq!(
+            seen,
+            vec![(1, v), (2, v), (3, v)],
+            "the SELECT read rows of different snapshots"
+        );
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+}

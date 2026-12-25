@@ -1338,7 +1338,10 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(
+            begin_ts,
+            crate::mvcc::database::WalPos::ORIGIN,
+        )),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -1759,7 +1762,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
         .btree_row_is_valid(
             &store,
             table_id,
-            reader_id,
+            store.read_snapshot(reader_id).unwrap(),
             &idx_key(10),
             crate::vdbe::metrics::CursorWorkRef::new(
                 &crate::vdbe::metrics::new_cursor_work_handle()
@@ -1772,7 +1775,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
         .btree_row_is_valid(
             &store,
             table_id,
-            reader_id,
+            store.read_snapshot(reader_id).unwrap(),
             &idx_key(30),
             crate::vdbe::metrics::CursorWorkRef::new(
                 &crate::vdbe::metrics::new_cursor_work_handle()
@@ -2503,7 +2506,10 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(
+            begin_ts,
+            crate::mvcc::database::WalPos::ORIGIN,
+        )),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -2772,6 +2778,27 @@ fn test_gc_rule2_superseded_below_lwm_with_current() {
     assert_eq!(dropped, 1);
     assert_eq!(versions.len(), 1);
     assert!(versions[0].end().is_none()); // only current remains
+}
+
+/// The transaction that created a version is committed, but has not yet replaced its id in the
+/// version with its commit timestamp. A later transaction already ended the version.
+#[test]
+fn test_gc_rule2_superseded_before_creator_rewrote_begin() {
+    let mut versions: RowVersionChain = crate::alloc::vec![
+        make_rv(Some(TxTimestampOrID::TxID(1)), ts(5)),
+        make_rv(ts(5), None),
+    ]
+    .into();
+    let dropped = MvStore::<MvccClock>::gc_version_chain(
+        &mut versions,
+        10,
+        0,
+        false,
+        crate::mvcc::database::WalPos::STAGED,
+    );
+    assert_eq!(dropped, 1);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].begin(), ts(5));
 }
 
 /// Garbage collection removes only versions that are provably unreachable and keeps versions still required for visibility and safety.
@@ -3577,6 +3604,38 @@ fn test_gc_incremental_keeps_held_reader_row() {
         crate::mvcc::database::WalPos::ORIGIN
     );
     assert_eq!(versions[0].end(), None);
+}
+
+#[test]
+fn test_removed_versions_do_not_delay_next_gc() {
+    let db = MvccTestDb::new();
+    let mv = &db.mvcc_store;
+    mv.set_gc_threshold(10);
+    mv.live_version_count_approx.store(100, Ordering::Relaxed);
+    mv.live_versions_at_last_gc.store(100, Ordering::Relaxed);
+
+    mv.dec_live_version_count_approx(90);
+    assert!(!mv.should_gc());
+    mv.live_version_count_approx
+        .fetch_add(10, Ordering::Relaxed);
+    assert!(mv.should_gc());
+}
+
+/// With 40 open transactions, only each third commit reads all of them. The commits between
+/// use an older low-water mark, which keeps more versions than needed.
+#[test]
+fn test_commits_share_low_water_mark_when_many_transactions_are_open() {
+    let db = MvccTestDb::new();
+    let mv = &db.mvcc_store;
+    let pager = db.conn.pager.load().clone();
+    let open: Vec<_> = (0..40)
+        .map(|_| mv.begin_tx(pager.clone()).unwrap())
+        .collect();
+    let oldest = mv.txs.get(&open[0]).unwrap().value().begin_ts;
+
+    let end_ts = mv.get_commit_timestamp(|_| {});
+    let marks = [(); 4].map(|_| mv.commit_gc_lwm(end_ts));
+    assert_eq!(marks, [0, 0, oldest, oldest]);
 }
 
 // ─── GC quickcheck property tests ────────────────────────────────────────
