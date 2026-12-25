@@ -33,7 +33,7 @@ Run the stress test under ThreadSanitizer. It needs a nightly toolchain with the
 
 ```bash
 RUSTFLAGS="-Zsanitizer=thread" cargo +nightly run -Zbuild-std --target x86_64-unknown-linux-gnu \
-  -p turso_stress -- --vfs syscall --nr-threads 4 --nr-iterations 1000
+  -p turso_stress -- --vfs syscall --nr-threads 4 --nr-iterations 500
 ```
 
 Flags: `--vfs`, `--nr-threads` (`-t`), `--nr-iterations` (`-i`); see `--help` for the rest.

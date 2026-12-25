@@ -1,9 +1,24 @@
-use rand::Rng;
-use turso_stress::ThreadId;
+//! The statements of the FTS workload, and the query that checks an FTS
+//! index.
 
-use crate::{conn::StressConn, sql_logging::SqlLogger, ThreadRng};
+use rand::Rng;
+
+use crate::rng::CommandRng;
+use crate::sql::{Profile, Statement};
 
 pub(crate) const TOKENS: &[&str] = &["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+
+/// The number of different row IDs that a workload with no bias uses.
+const DEFAULT_KEY_SPACE: u32 = 400;
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Insert,
+    Update,
+    Delete,
+    Optimize,
+    Check,
+}
 
 pub(crate) fn schema(tables: usize) -> Vec<String> {
     assert!(tables > 0, "FTS workload requires at least one table");
@@ -17,138 +32,66 @@ pub(crate) fn schema(tables: usize) -> Vec<String> {
         .collect()
 }
 
-pub async fn run(
-    conn: &StressConn,
-    rng: &mut ThreadRng,
+pub(crate) fn random_statement(
+    rng: &mut CommandRng,
     tables: usize,
-    logger: &SqlLogger,
-    thread: &ThreadId,
-) {
+    profile: &Profile,
+) -> Statement {
     let table = rng.random_range(0..tables);
-    let id = rng.random_range(0..400);
-    let result = match rng.random_range(0..5) {
-        0 => {
-            let body = body(rng);
-            conn.execute(
-                &format!("INSERT OR REPLACE INTO fts_docs_{table} VALUES ({id}, '{body}')"),
-                (),
-            )
-            .await
-            .map(|_| ())
+    let id = rng.random_range(0..profile.key_space.unwrap_or(DEFAULT_KEY_SPACE));
+    // The index changes, so this statement has the share of one type of
+    // write statement.
+    let optimize = (profile.insert + profile.update + profile.delete) / 3;
+    let operation = *rng.choose_weighted(&[
+        (Operation::Insert, profile.insert),
+        (Operation::Update, profile.update),
+        (Operation::Delete, profile.delete),
+        (Operation::Optimize, optimize),
+        (Operation::Check, profile.read),
+    ]);
+    Statement::Plain(match operation {
+        Operation::Insert => {
+            let body = body(rng, profile);
+            format!("INSERT OR REPLACE INTO fts_docs_{table} VALUES ({id}, '{body}')")
         }
-        1 => {
-            let body = body(rng);
-            conn.execute(
-                &format!("UPDATE fts_docs_{table} SET body = '{body}' WHERE id = {id}"),
-                (),
-            )
-            .await
-            .map(|_| ())
+        Operation::Update => {
+            let body = body(rng, profile);
+            format!("UPDATE fts_docs_{table} SET body = '{body}' WHERE id = {id}")
         }
-        2 => conn
-            .execute(&format!("DELETE FROM fts_docs_{table} WHERE id = {id}"), ())
-            .await
-            .map(|_| ()),
-        3 => conn
-            .execute(&format!("OPTIMIZE INDEX fts_idx_{table}"), ())
-            .await
-            .map(|_| ()),
-        _ => check(conn, table, rng.choose::<&str>(TOKENS), logger, thread).await,
-    };
-    if let Err(turso::Error::Corrupt(e)) = result {
-        turso_macros::turso_assert_unreachable!("corrupt error in FTS workload", { "thread": thread, "table": table, "error": e });
-    }
+        Operation::Delete => format!("DELETE FROM fts_docs_{table} WHERE id = {id}"),
+        Operation::Optimize => format!("OPTIMIZE INDEX fts_idx_{table}"),
+        Operation::Check => {
+            return Statement::FtsCheck {
+                table,
+                token: rng.choose::<&str>(TOKENS),
+            }
+        }
+    })
 }
 
-fn body(rng: &mut ThreadRng) -> String {
-    (0..rng.random_range(1..=8))
+fn body(rng: &mut CommandRng, profile: &Profile) -> String {
+    let tokens = if profile.large_values {
+        rng.random_range(200..=2000)
+    } else {
+        rng.random_range(1..=8)
+    };
+    (0..tokens)
         .map(|_| *rng.choose(TOKENS))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-pub(crate) async fn check(
-    conn: &StressConn,
-    table: usize,
-    token: &str,
-    logger: &SqlLogger,
-    thread: &ThreadId,
-) -> turso::Result<()> {
-    let sql = format!(
-        "WITH indexed AS (SELECT id FROM fts_docs_{table} WHERE fts_match(body, '{token}')),
-         scanned AS (SELECT id FROM fts_docs_{table} WHERE (' ' || body || ' ') LIKE '% {token} %')
-         SELECT (SELECT count(*) FROM (SELECT id FROM indexed EXCEPT SELECT id FROM scanned)),
-                (SELECT count(*) FROM (SELECT id FROM scanned EXCEPT SELECT id FROM indexed)),
-                (SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'fts_idx_{table}')"
-    );
-    let result = async {
-        let mut rows = conn.query(&sql, ()).await?;
-        let row = rows.next().await?.expect("FTS check must return a row");
-        let extra = row.get::<i64>(0)?;
-        let missing = row.get::<i64>(1)?;
-        let indexes = row.get::<i64>(2)?;
-        turso_macros::turso_assert!(extra == 0 && missing == 0 && indexes == 1,
-            "FTS search disagrees with table scan or index is missing",
-            { "table": table, "token": token, "extra": extra, "missing": missing, "indexes": indexes });
-        Ok(())
-    }.await;
-    logger.log_result(thread, &sql, &result);
-    result
-}
-
-#[cfg(all(test, not(shuttle), not(antithesis)))]
-mod tests {
-    use crate::opts::Opts;
-    use clap::Parser;
-
-    #[test]
-    fn fts_is_opt_in_and_rejects_reference_databases() {
-        assert!(!Opts::try_parse_from(["turso_stress"]).unwrap().fts);
-        assert!(Opts::try_parse_from(["turso_stress", "--fts"]).unwrap().fts);
-        assert!(Opts::try_parse_from(["turso_stress", "--fts", "--db-ref", "ref.db"]).is_err());
-    }
-
-    #[test]
-    fn caller_options_override_singleton_defaults() {
-        for (threads, iterations) in [("--nr-threads", "--nr-iterations"), ("-t", "-i")] {
-            let opts = Opts::try_parse_from([
-                "turso_stress",
-                "--fts",
-                "--nr-threads",
-                "2",
-                "--nr-iterations",
-                "10000",
-                "--tx-mode",
-                "concurrent",
-                threads,
-                "3",
-                iterations,
-                "7",
-                "--tx-mode",
-                "sqlite",
-                "--tables",
-                "2",
-                "--busy-timeout",
-                "123",
-                "--seed",
-                "42",
-                "--db-file",
-                "/tmp/fts test.db",
-                "--vfs",
-                "syscall",
-                "--skip-integrity-check",
-            ])
-            .unwrap();
-            assert!(opts.fts);
-            assert_eq!(opts.nr_threads, 3);
-            assert_eq!(opts.nr_iterations, 7);
-            assert_eq!(opts.tx_mode, crate::opts::TxMode::SQLite);
-            assert_eq!(opts.tables, Some(2));
-            assert_eq!(opts.busy_timeout, 123);
-            assert_eq!(opts.seed, Some(42));
-            assert_eq!(opts.db_file.as_deref(), Some("/tmp/fts test.db"));
-            assert_eq!(opts.vfs.as_deref(), Some("syscall"));
-            assert!(opts.skip_integrity_check);
-        }
-    }
+/// Give the query that compares the FTS index of a table with a scan of the
+/// table, for the rows that have `token`. Its row has the number of rows
+/// that only the index has, the number of rows that only the scan has, and
+/// the number of FTS indexes of the table.
+pub(crate) fn check_sql(table: usize, token: &str) -> String {
+    // The statement has no line break, so that it is one line of the SQL log.
+    format!(
+        "WITH indexed AS (SELECT id FROM fts_docs_{table} WHERE fts_match(body, '{token}')), \
+         scanned AS (SELECT id FROM fts_docs_{table} WHERE (' ' || body || ' ') LIKE '% {token} %') \
+         SELECT (SELECT count(*) FROM (SELECT id FROM indexed EXCEPT SELECT id FROM scanned)), \
+         (SELECT count(*) FROM (SELECT id FROM scanned EXCEPT SELECT id FROM indexed)), \
+         (SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'fts_idx_{table}')"
+    )
 }

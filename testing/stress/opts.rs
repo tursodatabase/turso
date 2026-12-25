@@ -1,33 +1,66 @@
-use std::fmt;
 use std::path::PathBuf;
 
 use clap::{command, Parser};
 
-/// Transaction mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-#[clap(rename_all = "lowercase")]
-pub(crate) enum TxMode {
-    /// SQLite transaction mode with single-writer, multiple-reader semantics.
-    SQLite,
-    /// Concurrent transaction mode with multiple-writer, multiple-reader semantics.
-    Concurrent,
-}
+use crate::commands::Command;
+use crate::protocol::TxMode;
 
-impl fmt::Display for TxMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TxMode::SQLite => write!(f, "sqlite"),
-            TxMode::Concurrent => write!(f, "concurrent"),
-        }
-    }
-}
-
+/// Without a subcommand, the tool runs the local mode: one process has the
+/// server and a scheduler that starts the test commands.
 #[derive(Parser, Clone)]
 #[command(name = "turso_stress")]
 #[command(author, version, about, long_about = None)]
 #[command(args_override_self = true)]
-pub struct Opts {
-    #[clap(long, conflicts_with = "db_ref", help = "Run the FTS workload")]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct Opts {
+    #[command(subcommand)]
+    pub(crate) mode: Option<Mode>,
+
+    #[command(flatten)]
+    pub(crate) local: LocalOpts,
+}
+
+#[derive(clap::Subcommand, Clone)]
+pub(crate) enum Mode {
+    /// Run the server: the process that has the database open
+    Server(ServerOpts),
+    /// Run one test command against a server
+    Client(ClientOpts),
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct ServerOpts {
+    /// The address that the server listens on
+    #[clap(long, default_value = "127.0.0.1:7878")]
+    pub(crate) listen: String,
+
+    /// Database file. The server keeps its logs and its state next to this file
+    #[clap(short = 'd', long)]
+    pub(crate) db_file: String,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct ClientOpts {
+    /// The address of the server
+    #[clap(long, env = "TURSO_STRESS_SERVER", default_value = "127.0.0.1:7878")]
+    pub(crate) server: String,
+
+    /// Random seed for reproducibility
+    #[clap(long)]
+    pub(crate) seed: Option<u64>,
+
+    /// The time in seconds that the command tries to connect to the server
+    #[clap(long, default_value_t = 30)]
+    pub(crate) connect_timeout: u64,
+
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+/// What the setup of a database decides.
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct WorkloadOpts {
+    #[clap(long, help = "Run the FTS workload")]
     pub(crate) fts: bool,
 
     /// Create a read-only AFTER trigger on each generated table. On by default;
@@ -38,23 +71,6 @@ pub struct Opts {
     /// Transaction mode
     #[clap(long, help = "transaction mode", default_value_t = TxMode::SQLite)]
     pub(crate) tx_mode: TxMode,
-
-    /// Number of threads to run
-    #[clap(short = 't', long, help = "the number of threads", default_value_t = 1)]
-    pub nr_threads: usize,
-
-    /// Number of iterations per thread
-    #[clap(
-        short = 'i',
-        long,
-        help = "the number of iterations",
-        default_value_t = normal_or_constrained(100_000, 1000)
-    )]
-    pub nr_iterations: usize,
-
-    /// Database file
-    #[clap(short = 'd', long, help = "database file")]
-    pub(crate) db_file: Option<String>,
 
     /// Select VFS
     #[clap(
@@ -74,6 +90,29 @@ pub struct Opts {
         default_value_t = 5000
     )]
     pub(crate) busy_timeout: u64,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct LocalOpts {
+    #[command(flatten)]
+    pub(crate) workload: WorkloadOpts,
+
+    /// The largest number of test commands that run at the same time
+    #[clap(short = 't', long, default_value_t = 1)]
+    pub(crate) nr_threads: usize,
+
+    /// The number of test commands that the run starts. One command runs
+    /// about 20 statements
+    #[clap(
+        short = 'i',
+        long,
+        default_value_t = normal_or_constrained(12_000, 120)
+    )]
+    pub(crate) nr_iterations: usize,
+
+    /// Database file
+    #[clap(short = 'd', long, help = "database file")]
+    pub(crate) db_file: Option<String>,
 
     #[clap(
         long,
@@ -83,16 +122,20 @@ pub struct Opts {
 
     /// Random seed for reproducibility
     #[clap(long, help = "Random seed for reproducibility")]
-    pub seed: Option<u64>,
+    pub(crate) seed: Option<u64>,
 
-    #[clap(long, help = "Reference DB to take schema and initial state")]
+    #[clap(
+        long,
+        conflicts_with = "fts",
+        help = "Reference DB to take schema and initial state"
+    )]
     pub(crate) db_ref: Option<PathBuf>,
 
     #[clap(
         long,
         help = "If true, this will run a modified minimal version of turso_stress that ensure the DB is deterministic (no sources of randomness that are not controlled by the seed)"
     )]
-    pub check_uncontrolled_nondeterminism: bool,
+    pub(crate) check_uncontrolled_nondeterminism: bool,
 }
 
 /// Returns a constrained value when running under miri or shuttle,
@@ -102,5 +145,109 @@ const fn normal_or_constrained<T: Copy>(normal_val: T, constrained_val: T) -> T 
         constrained_val
     } else {
         normal_val
+    }
+}
+
+#[cfg(all(test, not(shuttle), not(antithesis)))]
+mod tests {
+    use clap::Parser;
+
+    use super::{Mode, Opts};
+    use crate::commands::Command;
+    use crate::protocol::TxMode;
+
+    #[test]
+    fn fts_is_opt_in_and_rejects_reference_databases() {
+        let fts = |args: &[&str]| Opts::try_parse_from(args).map(|opts| opts.local.workload.fts);
+        assert!(!fts(&["turso_stress"]).unwrap());
+        assert!(fts(&["turso_stress", "--fts"]).unwrap());
+        assert!(fts(&["turso_stress", "--fts", "--db-ref", "ref.db"]).is_err());
+    }
+
+    #[test]
+    fn a_later_option_overrides_an_earlier_one() {
+        for (threads, iterations) in [("--nr-threads", "--nr-iterations"), ("-t", "-i")] {
+            let opts = Opts::try_parse_from([
+                "turso_stress",
+                "--fts",
+                "--nr-threads",
+                "2",
+                "--nr-iterations",
+                "10000",
+                "--tx-mode",
+                "concurrent",
+                threads,
+                "3",
+                iterations,
+                "7",
+                "--tx-mode",
+                "sqlite",
+                "--tables",
+                "2",
+                "--busy-timeout",
+                "123",
+                "--seed",
+                "42",
+                "--db-file",
+                "/tmp/fts test.db",
+                "--vfs",
+                "syscall",
+                "--skip-integrity-check",
+            ])
+            .unwrap()
+            .local;
+            assert!(opts.workload.fts);
+            assert_eq!(opts.nr_threads, 3);
+            assert_eq!(opts.nr_iterations, 7);
+            assert_eq!(opts.workload.tx_mode, TxMode::SQLite);
+            assert_eq!(opts.workload.tables, Some(2));
+            assert_eq!(opts.workload.busy_timeout, 123);
+            assert_eq!(opts.seed, Some(42));
+            assert_eq!(opts.db_file.as_deref(), Some("/tmp/fts test.db"));
+            assert_eq!(opts.workload.vfs.as_deref(), Some("syscall"));
+            assert!(opts.skip_integrity_check);
+        }
+    }
+
+    #[test]
+    fn a_client_takes_the_options_of_the_setup_command() {
+        let opts = Opts::try_parse_from([
+            "turso_stress",
+            "client",
+            "--server",
+            "stress-server:7878",
+            "setup",
+            "--tx-mode",
+            "concurrent",
+            "--vfs",
+            "io_uring",
+        ])
+        .unwrap();
+        let Some(Mode::Client(client)) = opts.mode else {
+            panic!("the arguments select the client mode");
+        };
+        assert_eq!(client.server, "stress-server:7878");
+        let Command::Setup(workload) = client.command else {
+            panic!("the arguments select the setup command");
+        };
+        assert_eq!(workload.tx_mode, TxMode::Concurrent);
+        assert_eq!(workload.vfs.as_deref(), Some("io_uring"));
+        assert!(!workload.fts);
+    }
+
+    #[test]
+    fn the_crash_command_refuses_a_ratio_of_zero() {
+        let one_in = |value: &str| {
+            Opts::try_parse_from(["turso_stress", "client", "crash-server", "--one-in", value])
+        };
+        assert!(one_in("20").is_ok());
+        assert!(one_in("0").is_err());
+    }
+
+    #[test]
+    fn the_local_options_do_not_mix_with_a_subcommand() {
+        assert!(
+            Opts::try_parse_from(["turso_stress", "--nr-threads", "2", "client", "query"]).is_err()
+        );
     }
 }

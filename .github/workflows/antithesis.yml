@@ -83,6 +83,9 @@ jobs:
     - name: Publish workload
       run: bash ./scripts/antithesis/publish-workload.sh
 
+    - name: Publish stress server
+      run: bash ./scripts/antithesis/publish-server.sh
+
     - name: Publish config
       run: bash ./scripts/antithesis/publish-config.sh
 
@@ -95,7 +98,7 @@ jobs:
         password: ${{ secrets.ANTITHESIS_PASSWD }}
         github_token: ${{ secrets.ANTITHESIS_GITHUB_TOKEN }}
         config_image: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-config:antithesis-latest
-        images: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-workload:antithesis-latest
+        images: ${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-workload:antithesis-latest;${{ secrets.ANTITHESIS_DOCKER_REPO }}/limbo-stress-server:antithesis-latest
         description: >-
           Turso - ${{ github.event_name }}
           on ${{ github.ref_name }} (${{ github.sha }})
