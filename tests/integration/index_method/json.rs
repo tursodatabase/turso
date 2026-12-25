@@ -89,7 +89,9 @@ async fn null_and_empty_objects_are_allowed_but_invalid_roots_are_rejected() {
         .await
         .expect_err("invalid input should be rejected");
     assert!(
-        error.to_string().contains("requires JSON text or NULL"),
+        error
+            .to_string()
+            .contains("requires JSON text, JSONB blob, or NULL"),
         "{error}"
     );
     assert_eq!(row_count(&conn).await, 3);
@@ -264,6 +266,177 @@ async fn text_only_indexes_keep_their_existing_behavior() {
     hits(&conn, "title:release", &[1]).await;
 }
 
+#[tokio::test]
+async fn jsonb_blobs_are_indexed_with_paths_types_and_unicode() {
+    let (_db, conn) = docs(RAW_JSON).await;
+    insert_jsonb(
+        &conn,
+        1,
+        r#"{"person":"PERSON-1","status":"active","address":{"city":"London"},"reviewers":["PERSON-1","PERSON-2"],"budget":100,"done":true,"имя":"Анна"}"#,
+    )
+    .await;
+    insert_jsonb(
+        &conn,
+        2,
+        r#"{"person":"PERSON 1","status":"inactive","address":{"city":"Paris"},"reviewers":[],"budget":20,"done":false}"#,
+    )
+    .await;
+    hits(&conn, "title:release AND body:meeting", &[1, 2]).await;
+    hits(&conn, "properties.person:PERSON-1", &[1]).await;
+    hits(&conn, "properties.person:person-1", &[]).await;
+    hits(&conn, "title:release AND properties.status:active", &[1]).await;
+    for query in [
+        "properties.address.city:London",
+        "properties.reviewers:PERSON-2",
+        "properties.budget:[50 TO 200]",
+        "properties.done:true",
+        "properties.имя:Анна",
+    ] {
+        hits(&conn, query, &[1]).await;
+    }
+}
+
+#[tokio::test]
+async fn jsonb_null_and_empty_objects_are_allowed_but_invalid_roots_and_raw_blobs_are_rejected() {
+    let (_db, conn) = docs(RAW_JSON).await;
+    conn.execute("INSERT INTO docs VALUES(1,'SQL null','',NULL)", ())
+        .await
+        .expect("test operation should succeed");
+    insert_jsonb(&conn, 2, "null").await;
+    insert_jsonb(&conn, 3, "{}").await;
+    for invalid in ["[]", "[{}]", "123", "true", r#""string""#] {
+        let error = conn
+            .execute("INSERT INTO docs VALUES(99,'Bad','',jsonb(?))", [invalid])
+            .await
+            .expect_err("non-object JSONB should be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid JSON object in FTS column 'properties'"),
+            "{invalid}: {error}"
+        );
+    }
+    for sql in [
+        "INSERT INTO docs VALUES(99,'Bad','',x'7b7d')",
+        "INSERT INTO docs VALUES(99,'Bad','',x'deadbeef')",
+        "INSERT INTO docs VALUES(99,'Bad','',x'')",
+    ] {
+        let error = conn
+            .execute(sql, ())
+            .await
+            .expect_err("non-JSONB blob should be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("requires JSON text, JSONB blob, or NULL"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(row_count(&conn).await, 3);
+    hits(&conn, "properties.person:PERSON-1", &[]).await;
+
+    // A BLOB-affinity column keeps numeric values as INTEGER instead of coercing to TEXT.
+    let (_blob_db, blob_conn) = database(":memory:").await;
+    blob_conn
+        .execute(
+            "CREATE TABLE blob_docs(id INTEGER PRIMARY KEY, properties BLOB)",
+            (),
+        )
+        .await
+        .expect("test operation should succeed");
+    blob_conn
+        .execute(
+            "CREATE INDEX blob_docs_fts ON blob_docs USING fts(properties) WITH (json_fields='properties')",
+            (),
+        )
+        .await
+        .expect("test operation should succeed");
+    let error = blob_conn
+        .execute("INSERT INTO blob_docs VALUES(1, 42)", ())
+        .await
+        .expect_err("integer value in BLOB JSON column should be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("requires JSON text, JSONB blob, or NULL"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn jsonb_supports_mixed_rows_backfill_updates_rollback_reopen_and_delete() {
+    let dir = tempfile::tempdir().expect("test operation should succeed");
+    let path = dir.path().join("jsonb-fts.db");
+    let path = path.to_str().expect("test operation should succeed");
+    let (db, conn) = database(path).await;
+    conn.execute(
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT, properties BLOB)",
+        (),
+    )
+    .await
+    .expect("test operation should succeed");
+    insert_jsonb(&conn, 1, r#"{"person":"PERSON-1"}"#).await;
+    insert(&conn, 2, r#"{"person":"PERSON-2"}"#).await;
+    conn.execute(
+        "INSERT INTO docs VALUES(3,'Release checklist','Meeting notes',NULL)",
+        (),
+    )
+    .await
+    .expect("test operation should succeed");
+    conn.execute(
+        &format!(
+            "CREATE INDEX docs_fts ON docs USING fts(title,body,properties) WITH ({RAW_JSON})"
+        ),
+        (),
+    )
+    .await
+    .expect("test operation should succeed");
+    hits(&conn, "properties.person:PERSON-1", &[1]).await;
+    hits(&conn, "properties.person:PERSON-2", &[2]).await;
+
+    conn.execute("BEGIN", ())
+        .await
+        .expect("test operation should succeed");
+    insert_jsonb(&conn, 4, r#"{"person":"PERSON-4"}"#).await;
+    conn.execute("ROLLBACK", ())
+        .await
+        .expect("test operation should succeed");
+    hits(&conn, "properties.person:PERSON-4", &[]).await;
+
+    conn.execute(
+        "UPDATE docs SET properties=jsonb(?) WHERE id=2",
+        [r#"{"person":"PERSON-2B"}"#],
+    )
+    .await
+    .expect("test operation should succeed");
+    conn.execute(
+        "UPDATE docs SET properties=? WHERE id=1",
+        [r#"{"person":"PERSON-1T"}"#],
+    )
+    .await
+    .expect("test operation should succeed");
+    conn.execute("UPDATE docs SET properties=NULL WHERE id=3", ())
+        .await
+        .expect("test operation should succeed");
+    hits(&conn, "properties.person:PERSON-1", &[]).await;
+    hits(&conn, "properties.person:PERSON-1T", &[1]).await;
+    hits(&conn, "properties.person:PERSON-2", &[]).await;
+    hits(&conn, "properties.person:PERSON-2B", &[2]).await;
+
+    conn.execute("OPTIMIZE INDEX docs_fts", ())
+        .await
+        .expect("test operation should succeed");
+    drop(conn);
+    drop(db);
+    let (_db, conn) = database(path).await;
+    hits(&conn, "properties.person:PERSON-1T", &[1]).await;
+    hits(&conn, "properties.person:PERSON-2B", &[2]).await;
+    conn.execute("DELETE FROM docs WHERE id=2", ())
+        .await
+        .expect("test operation should succeed");
+    hits(&conn, "properties.person:PERSON-2B", &[]).await;
+}
+
 async fn docs(options: &str) -> (Database, Connection) {
     let (db, conn) = database(":memory:").await;
     conn.execute(
@@ -289,6 +462,15 @@ async fn docs(options: &str) -> (Database, Connection) {
 async fn insert(conn: &Connection, id: i64, properties: &str) {
     conn.execute(
         "INSERT INTO docs VALUES(?1,'Release checklist','Meeting notes',?2)",
+        turso::params![id, properties],
+    )
+    .await
+    .expect("test operation should succeed");
+}
+
+async fn insert_jsonb(conn: &Connection, id: i64, properties: &str) {
+    conn.execute(
+        "INSERT INTO docs VALUES(?1,'Release checklist','Meeting notes',jsonb(?2))",
         turso::params![id, properties],
     )
     .await

@@ -1262,3 +1262,35 @@ test fts-drop-table-with-self-referencing-set-null-on-indexed-column {
 expect {
     0
 }
+
+@backend cli
+test fts-json-fields-jsonb {
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, props BLOB);
+    INSERT INTO docs VALUES
+        (1, 'alpha', jsonb('{"person":"PERSON-1","budget":100}')),
+        (2, 'beta', '{"person":"PERSON-2","budget":50}'),
+        (3, 'gamma', jsonb('null')),
+        (4, 'delta', NULL);
+    CREATE INDEX docs_fts ON docs USING fts (title, props)
+        WITH (json_fields = 'props', json_tokenizer = 'raw');
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.person:PERSON-1') ORDER BY id;
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.budget:[50 TO 200]') ORDER BY id;
+    INSERT INTO docs VALUES (5, 'epsilon', jsonb('{"person":"PERSON-1","tags":["v1","v2"]}'));
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.person:PERSON-1') ORDER BY id;
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.tags:v2') ORDER BY id;
+    UPDATE docs SET props = jsonb('{"person":"PERSON-9"}') WHERE id = 1;
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.person:PERSON-1') ORDER BY id;
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.person:PERSON-9') ORDER BY id;
+    DELETE FROM docs WHERE id = 5;
+    SELECT id FROM docs WHERE fts_match(title, props, 'props.tags:v2') ORDER BY id;
+}
+expect {
+    1
+    1
+    2
+    1
+    5
+    5
+    5
+    1
+}
