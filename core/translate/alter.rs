@@ -4394,6 +4394,9 @@ impl TriggerColumnRename<'_> {
                     FoundFromItem::Item(item) => {
                         if item.renames_column {
                             if let Some(new_col_norm) = mode.rewritten_name() {
+                                if item.renames_into_used_name(old_col_norm, new_col_norm) {
+                                    return Err(no_such_column_error(&error_column_ref));
+                                }
                                 *col = ast::Name::from_string(new_col_norm);
                             } else {
                                 return Err(no_such_column_error(&error_column_ref));
@@ -4476,6 +4479,13 @@ impl TriggerColumnRename<'_> {
                 // name that no FROM item has can name a column of the table
                 // of the trigger, see names_without_item_read_trigger_table.
                 let renames = match from_target_qualifiers.find(rules, None, None, old_col_norm) {
+                    FoundFromItem::Item(item)
+                        if mode.rewritten_name().is_some_and(|new_col_norm| {
+                            item.renames_into_used_name(old_col_norm, new_col_norm)
+                        }) =>
+                    {
+                        return Err(no_such_column_error(old_col_norm));
+                    }
                     FoundFromItem::Item(item) => item.renames_column,
                     FoundFromItem::Ambiguous => false,
                     FoundFromItem::NotFound => {

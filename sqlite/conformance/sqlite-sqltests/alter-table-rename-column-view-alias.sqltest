@@ -656,6 +656,53 @@ expect {
     1|20
 }
 
+# A column of a view, a subquery or a CTE takes the new name only when no
+# other column of it has that name. Else a name of the renamed column through
+# it would read the other column, so the rename fails, as in SQLite, which
+# does not change such a name.
+test rename-column-refuses-a-name-through-a-subquery-that-has-the-new-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT a FROM (SELECT b AS q, a FROM t);
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: a
+}
+
+test rename-column-refuses-a-qualified-name-through-a-view-that-has-the-new-name {
+    CREATE TABLE t(a, b);
+    CREATE VIEW w AS SELECT b AS q, a FROM t;
+    CREATE VIEW v AS SELECT w.a FROM w;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: w.a
+}
+
+test rename-column-refuses-a-trigger-name-through-a-subquery-that-has-the-new-name {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN DELETE FROM log WHERE x IN (SELECT a FROM (SELECT b AS q, a FROM t)); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: a
+}
+
+# A name of the column that already has the new name keeps reading it.
+test rename-column-keeps-a-name-of-the-column-that-has-the-new-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT q FROM (SELECT b AS q, a FROM t);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+}
+expect {
+    2
+}
+
 # The names of an ON term resolve with the FROM items from before the
 # rename, as the result columns do. So `k.a` takes the new name with the
 # column of the subquery k, also when k is the first FROM item, in a group in
