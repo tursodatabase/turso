@@ -37,8 +37,8 @@ use crate::{
             EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
-            bind_names_and_subqueries, get_expr_affinity, translate_expr, unwrap_parens, walk_expr,
-            walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
+            bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
+            walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
         optimizer::optimize_select_plan,
         plan::{
@@ -297,6 +297,7 @@ pub(super) fn plan_select_arm(
     )?;
 
     assign_select_subquery_eval_phases(plan)?;
+    save_group_values_of_direct_arguments(plan)?;
     mark_shared_cte_materialization_requirements(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
@@ -398,28 +399,33 @@ fn plan_subquery_result(
         planned.push(subquery);
     }
     if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
-        // Binding splits SET (a, b) = (SELECT ...) into two references to
-        // one result. Each keeps its column offset and width.
-        if let (
-            SubqueryType::RowValue {
-                result_reg_start,
-                row_count_reg,
-                ..
-            },
-            SubqueryType::RowValue {
-                result_reg_start: start,
-                row_count_reg: count,
-                ..
-            },
-        ) = (&mut *query_type, &subquery.query_type)
-        {
-            *result_reg_start = *start;
-            *row_count_reg = *count;
-        } else {
-            *query_type = subquery.query_type.clone();
-        }
+        read_subquery_output(query_type, &subquery.query_type);
     }
     Ok(WalkControl::SkipChildren)
+}
+
+/// Makes `query_type`, the type of a node that reads a subquery, read the registers or the cursor
+/// in `output`. A node of a row value keeps its column and width, because several nodes can read
+/// one subquery. Example: `SET (a, b) = (SELECT x, y ..)` has a node for x and a node for y.
+pub(super) fn read_subquery_output(query_type: &mut SubqueryType, output: &SubqueryType) {
+    if let (
+        SubqueryType::RowValue {
+            result_reg_start,
+            row_count_reg,
+            ..
+        },
+        SubqueryType::RowValue {
+            result_reg_start: start,
+            row_count_reg: count,
+            ..
+        },
+    ) = (&mut *query_type, output)
+    {
+        *result_reg_start = *start;
+        *row_count_reg = *count;
+    } else {
+        *query_type = output.clone();
+    }
 }
 
 /// Plans a bound subquery and gives it the registers or the cursor of its
@@ -585,9 +591,9 @@ fn finish_row_value_subquery_plan(
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
     let row_count_reg = (resolver
-        .catalog
-        .dialect
-        .rejects_scalar_subquery_with_several_rows()
+        .facts()
+        .queries
+        .rejects_scalar_subquery_with_several_rows
         && !is_single_row_aggregate)
         .then(|| program.alloc_register());
     set_select_plan_destination(
@@ -609,7 +615,7 @@ fn finish_row_value_subquery_plan(
         column: 0,
         row_count_reg,
     };
-    if resolver.catalog.dialect.limit_offset_evaluation()
+    if resolver.facts().queries.limit_offset_evaluation
         == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {
@@ -681,6 +687,7 @@ fn finish_array_subquery_plan(
             result: column,
             input_collation: ast::CollationId::NONE,
         },
+        direct_count: 0,
         func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
     });
     let result_reg = program.alloc_register();
@@ -708,13 +715,13 @@ fn finish_in_subquery_plan(
 ) -> Result<SubqueryType> {
     // The column types come from the typer. Without a typer they are None.
     let types = plan.result_value_types();
-    let typed_key_collation = match &types {
+    let typed_key_collations = match &types {
         Some(types) => {
             turso_assert!(
                 tests.len() == types.len(),
                 "the typer compares each column of an IN subquery"
             );
-            Some(typed_in_subquery_collation(
+            Some(typed_in_subquery_collations(
                 lhs,
                 referenced_tables,
                 &tests,
@@ -728,16 +735,13 @@ fn finish_in_subquery_plan(
             None
         }
     };
-    let typed = typed_key_collation.is_some();
+    let typed = typed_key_collations.is_some();
     let lhs = &*lhs;
     let result_columns = plan.select_result_columns();
     let table_references = plan.select_table_references();
     // e.g. (x,y) IN (SELECT ...)
     // or x IN (SELECT ...)
-    let lhs_columns = match unwrap_parens(lhs)? {
-        ast::Expr::Parenthesized(exprs) => either::Left(exprs.iter().map(|e| e.as_ref())),
-        expr => either::Right(core::iter::once(expr)),
-    };
+    let lhs_columns = in_operand_columns(lhs)?;
     let lhs_column_count = lhs_columns.len();
     if lhs_column_count != result_columns.len() {
         crate::bail_parse_error!(
@@ -750,7 +754,7 @@ fn finish_in_subquery_plan(
     // for its NotFound/Found probes.
     let mut affinity_chars = String::with_capacity(lhs_column_count);
     let mut lhs_exprs = Vec::with_capacity(lhs_column_count);
-    for (i, lhs_expr) in lhs_columns.enumerate() {
+    for (i, lhs_expr) in lhs_columns.into_iter().enumerate() {
         lhs_exprs.push(lhs_expr);
         if typed {
             // Typed values get no SQLite affinity.
@@ -776,10 +780,11 @@ fn finish_in_subquery_plan(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            // The typer refuses a row on the left side, so a typed IN has one column.
-            // A scan reads every stored value, so the order of the index does not matter.
-            let collation = if let Some(collation) = &typed_key_collation {
-                collation.clone().unwrap_or(CollationSeq::BINARY)
+            // A scan reads every stored row, so the order of the index does not matter.
+            let collation = if let Some(collations) = &typed_key_collations {
+                collations
+                    .as_ref()
+                    .map_or(CollationSeq::BINARY, |collations| collations[i].clone())
             } else {
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
@@ -824,44 +829,53 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
         tests,
-        scan: matches!(typed_key_collation, Some(None)),
+        scan: matches!(typed_key_collations, Some(None)),
     })
 }
 
-/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`, or None when an index
-/// search cannot run the typer's `=` and the probe must call it on each stored value.
+/// Returns the collation of each ephemeral index column for a typed `lhs IN (subquery)`, or None
+/// when an index search cannot run the typer's `=` of each column and the probe must call it on
+/// each stored row.
 // FIXME(pg-opfamily): SLOW. None makes `date_col IN (SELECT timestamp_col ..)` read every stored
-// value for each left value. An index search compares the left value with the stored values as if
+// row for each left value. An index search compares the left value with the stored values as if
 // both had one type. It must use PostgreSQL's comparison function for the two types, such as
 // `date_cmp_timestamp`. See https://github.com/tursodatabase/turso/issues/14119
-fn typed_in_subquery_collation(
+fn typed_in_subquery_collations(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
     tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
-) -> Result<Option<CollationSeq>> {
+) -> Result<Option<Vec<CollationSeq>>> {
     let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
-    let [test] = tests else {
-        unreachable!("the typer refuses a row on the left side of IN (subquery)");
-    };
-    let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
-        Ok(typer
-            .key_search(test.operator, test.input_collation, key, key_side)?
-            .filter(|search| search.strategy == Strategy::Equal)
-            .map(|search| search.order))
-    };
-    // The optimizer can also search an index on the left side with each stored value,
-    // so a search keyed on the left side must run the operator too.
-    let stored = typing.value_type(&test.value, None);
-    let left = typing.value_type(lhs, Some(referenced_tables));
-    let (Some(order), Some(_)) = (
-        search(stored, BinaryExprSide::Rhs)?,
-        search(left, BinaryExprSide::Lhs)?,
-    ) else {
-        return Ok(None);
-    };
-    crate::translate::collate::key_order_collation(typer, stored, order).map(Some)
+    let lhs_columns = in_operand_columns(lhs)?;
+    turso_assert!(
+        lhs_columns.len() == tests.len(),
+        "the typer compares each field of the left side with one column"
+    );
+    let mut collations = Vec::with_capacity(tests.len());
+    for (lhs, test) in lhs_columns.into_iter().zip(tests) {
+        let search = |key: ast::ValueType, key_side: BinaryExprSide| -> Result<Option<KeyOrder>> {
+            Ok(typer
+                .key_search(test.operator, test.input_collation, key, key_side)?
+                .filter(|search| search.strategy == Strategy::Equal)
+                .map(|search| search.order))
+        };
+        // The optimizer can also search an index on the left side with each stored value,
+        // so a search keyed on the left side must run the operator too.
+        let stored = typing.value_type(&test.value, None);
+        let left = typing.value_type(lhs, Some(referenced_tables));
+        let (Some(order), Some(_)) = (
+            search(stored, BinaryExprSide::Rhs)?,
+            search(left, BinaryExprSide::Lhs)?,
+        ) else {
+            return Ok(None);
+        };
+        collations.push(crate::translate::collate::key_order_collation(
+            typer, stored, order,
+        )?);
+    }
+    Ok(Some(collations))
 }
 
 /// Assigns registers and cursors to the bound subqueries of a statement clause.
@@ -950,7 +964,7 @@ pub(super) fn bind_returning(
     // entry of the target. A statement without RETURNING binds no names, so
     // it needs no pseudo tables.
     let returned_row: Vec<_> =
-        if !returning.is_empty() && resolver.catalog.dialect.returning_uses_table_name() {
+        if !returning.is_empty() && resolver.facts().names.returning_uses_table_name {
             table_references
                 .joined_tables()
                 .iter()
@@ -1529,7 +1543,7 @@ fn emit_from_clause_table(
 
     if let Some(execution_mode) = &execution_mode {
         if let Some((from_clause_subquery, internal_id)) =
-            subquery_rows_to_emit(program, table_reference, execution_mode)
+            subquery_rows_to_emit(program, table_reference, execution_mode, &t_ctx.resolver)
         {
             emit_from_clause_subquery_rows(
                 program,
@@ -1602,6 +1616,7 @@ fn subquery_rows_to_emit<'a>(
     program: &mut ProgramBuilder,
     table_reference: &'a mut JoinedTable,
     execution_mode: &FromClauseSubqueryExecutionMode,
+    resolver: &Resolver,
 ) -> Option<(&'a mut FromClauseSubquery, TableInternalId)> {
     let JoinedTable {
         table: Table::FromClauseSubquery(from_clause_subquery),
@@ -1617,7 +1632,19 @@ fn subquery_rows_to_emit<'a>(
     if from_clause_subquery.parenthesized_join_columns.is_some() {
         keep_used_join_group_columns(from_clause_subquery, col_used_mask, execution_mode);
     }
-    if reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id) {
+    let reuses_rows =
+        reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id);
+    // The code of a later LATERAL subquery that reads the row comes before the loop that writes
+    // the register. With a direct index, that code reads the index cursor instead.
+    let reads_index_only = !reuses_rows
+        && matches!(
+            execution_mode,
+            FromClauseSubqueryExecutionMode::DirectMaterializedIndex(_)
+        );
+    if !reads_index_only && resolver.typing.whole_row_columns(*internal_id).is_some() {
+        program.alloc_subquery_row_register(*internal_id);
+    }
+    if reuses_rows {
         None
     } else {
         Some((from_clause_subquery, *internal_id))
@@ -2400,6 +2427,7 @@ pub(super) fn emit_non_from_clause_subquery(
                 register: *result_reg,
                 func: AccumulatorFunc::Agg(AggFunc::Dialect(aggregate.clone())),
                 collation: None,
+                direct_args_reg: None,
             }),
             _ => None,
         };
@@ -2667,10 +2695,11 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     // per input row by the aggregate step code in the main loop, even when the
     // aggregate itself belongs to HAVING or ORDER BY. Deferring them to the
     // grouped output subroutine would emit their materialization after their
-    // first use, so they must keep their phase floor (issue #6807).
+    // first use, so they must keep their phase floor (issue #6807). The same is
+    // true for a subquery in a direct argument, which AggFinal reads.
     let mut aggregate_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for agg in &plan.aggregates {
-        for expr in agg.input_exprs() {
+        for expr in agg.computed_exprs() {
             walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
                 if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
                     aggregate_subquery_ids.push(*subquery_id);
@@ -2836,7 +2865,70 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     let columns_read_by_group_subqueries =
         columns_read_by_subqueries(plan, SubqueryEvalPhase::GroupedOutput);
     if let Some(group_by) = plan.group_by.as_mut() {
-        group_by.columns_read_by_group_subqueries = columns_read_by_group_subqueries;
+        group_by.exprs_saved_for_output = columns_read_by_group_subqueries;
+    }
+    Ok(())
+}
+
+/// Saves the GROUP BY values that the direct arguments of the aggregates read, because the
+/// arguments are computed after the group's last row.
+/// Example: `f` in `percentile_disc(f) WITHIN GROUP (ORDER BY x)` with `GROUP BY f`.
+fn save_group_values_of_direct_arguments(plan: &mut SelectPlan) -> Result<()> {
+    let group_exprs = plan.group_by.as_ref().map_or(&[][..], |g| &g.exprs);
+    let mut saved = Vec::new();
+    for arg in plan
+        .aggregates
+        .iter()
+        .flat_map(|agg| agg.direct_arguments().unwrap_or_default())
+    {
+        walk_expr(arg, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if group_exprs
+                .iter()
+                .any(|group| crate::util::exprs_are_equivalent(group, e))
+            {
+                saved.push(e.clone());
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                // FIXME(pg-ungrouped-column): PostgreSQL rejects an ungrouped column with 42803,
+                // and accepts one that depends on a grouped primary key. A check of GROUP BY
+                // that reads direct arguments too would replace this refusal.
+                ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. }
+                    if plan
+                        .table_references
+                        .find_joined_table_by_internal_id(*table)
+                        .is_some() =>
+                {
+                    Err(crate::LimboError::NotSupported(
+                        "a direct argument of an ordered-set aggregate that reads a column \
+                         outside GROUP BY"
+                            .to_string(),
+                    ))
+                }
+                // A correlated subquery runs for each input row, so it has no value for a group
+                // with no rows, and it can read an ungrouped column.
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } if plan
+                    .non_from_clause_subqueries
+                    .iter()
+                    .any(|s| s.internal_id == *subquery_id && s.correlated) =>
+                {
+                    Err(crate::LimboError::NotSupported(
+                        "a direct argument of an ordered-set aggregate with a subquery that \
+                         reads a column of an outer query"
+                            .to_string(),
+                    ))
+                }
+                _ => Ok(WalkControl::Continue),
+            }
+        })?;
+    }
+    if let Some(group_by) = plan.group_by.as_mut() {
+        group_by.exprs_saved_for_output.extend(saved);
     }
     Ok(())
 }

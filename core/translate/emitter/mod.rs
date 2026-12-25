@@ -459,6 +459,11 @@ impl<'a> Resolver<'a> {
         self.catalog.schema()
     }
 
+    /// The constant answers of the statement's dialect.
+    pub(crate) fn facts(&self) -> &crate::dialect::DialectFacts {
+        self.catalog.dialect.facts()
+    }
+
     #[cfg(feature = "simulator")]
     pub(super) fn set_subquery_unnesting_mode(&mut self, mode: crate::SubqueryUnnestingMode) {
         self.subquery_unnesting_mode = mode;
@@ -482,8 +487,9 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Whether `action` makes a foreign key violation fail at once. Like
-    /// SQLite, `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
+    /// Whether `action` makes a foreign key violation a RESTRICT violation,
+    /// which a later step of the statement cannot repair. Like SQLite,
+    /// `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
     pub(super) fn fk_action_is_restrict(&self, action: RefAct) -> bool {
         action == RefAct::Restrict && !self.defer_foreign_keys
     }
@@ -1987,7 +1993,7 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+    match t_ctx.resolver.facts().queries.limit_offset_evaluation {
         LimitOffsetEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(
@@ -2542,7 +2548,7 @@ fn emit_check_constraint_bytecode(
                 );
                 // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    if resolver.catalog.dialect.constraint_errors_show_values() {
+                    if resolver.facts().writes.constraint_errors_show_values {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
                         emit_typed_constraint_values_output(

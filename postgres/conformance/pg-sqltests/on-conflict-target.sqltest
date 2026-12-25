@@ -92,3 +92,39 @@ test target-with-the-where-of-a-partial-index {
 expect {
     1|1
 }
+
+@compat-gap "syntax:on-conflict"
+test target-with-a-where-that-implies-the-where-of-a-partial-index {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX p_a ON p (a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (a) WHERE b > 0 AND b < 10 DO NOTHING;
+    SELECT a, b FROM p;
+}
+expect {
+    1|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON CONFLICT with a WHERE that is not written as the WHERE of the partial index is not supported
+}
+
+test target-without-the-where-of-a-partial-index {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX p_a ON p (a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (a) DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}
+
+test target-with-a-where-and-a-column-of-no-index {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX p_a ON p (a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (b) WHERE b > 5 DO NOTHING;
+}
+@sqlstate 42P10
+expect error {
+    there is no unique or exclusion constraint matching the ON CONFLICT specification
+}

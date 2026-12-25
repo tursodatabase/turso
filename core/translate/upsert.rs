@@ -37,6 +37,7 @@ use crate::translate::trigger_exec::{
     fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
     FiringTriggers, UpdatedColumns,
 };
+use crate::translate::typing::TyperHandle;
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
@@ -162,10 +163,12 @@ pub(super) enum ResolvedUpsertTarget {
 }
 
 /// The constraint that the conflict target of `upsert` names, as SQLite's
-/// upsert.c sqlite3UpsertAnalyzeTarget. The target and its WHERE are bound
-/// like the other names of the INSERT, so they see the table by `alias` when
-/// the INSERT has one. The keys and the WHERE of each index are bound to the
-/// same table, so that the bound expressions can be compared.
+/// upsert.c sqlite3UpsertAnalyzeTarget, or, in a dialect where
+/// [crate::dialect::WriteFacts::upsert_target_matches_key_set] holds, as
+/// PostgreSQL's infer_arbiter_indexes. The target and its WHERE are bound like
+/// the other names of the INSERT, so they see the table by `alias` when the
+/// INSERT has one. The keys and the WHERE of each index are bound to the same
+/// table, so that the bound expressions can be compared.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_upsert_target(
     binder: &mut super::bind::BindContext<'_>,
@@ -255,18 +258,24 @@ pub(super) fn resolve_upsert_target(
         })
         .collect::<crate::Result<Vec<_>>>()?;
 
+    // PostgreSQL also asks every target to be a key instead of as many keys
+    // as targets, so that a key that repeats a column counts once.
+    let match_key_set = resolver.facts().writes.upsert_target_matches_key_set;
+
     // The rowid, by a name of the rowid or by its INTEGER PRIMARY KEY.
-    if let [(target, None)] = targets.as_slice() {
-        if matches!(
-            target,
-            ast::Expr::RowId { .. }
-                | ast::Expr::Column {
-                    is_rowid_alias: true,
-                    ..
-                }
-        ) {
-            return Ok(ResolvedUpsertTarget::PrimaryKey);
-        }
+    let is_rowid = |(target, collation): &(&ast::Expr, Option<&str>)| {
+        collation.is_none()
+            && matches!(
+                target,
+                ast::Expr::RowId { .. }
+                    | ast::Expr::Column {
+                        is_rowid_alias: true,
+                        ..
+                    }
+            )
+    };
+    if (targets.len() == 1 || match_key_set) && targets.iter().all(is_rowid) {
+        return Ok(ResolvedUpsertTarget::PrimaryKey);
     }
 
     // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
@@ -275,33 +284,42 @@ pub(super) fn resolve_upsert_target(
     let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table.name()).cloned().collect()
     });
+    let mut partial_index_has_other_where = false;
     'indexes: for idx in indexes {
-        if !idx.unique || idx.columns.len() != targets.len() {
+        if !idx.unique || (!match_key_set && idx.columns.len() != targets.len()) {
+            continue;
+        }
+        let is_key = |pos: usize, (target, collation): &(&ast::Expr, Option<&str>)| {
+            let ic = &idx.columns[pos];
+            collation.is_none_or(|c| {
+                crate::schema::ident::same(table.ident_rules(), c, ic.collation.to_string())
+            }) && match idx.bound_key_expr(pos) {
+                Some(key) => exprs_are_equivalent_as_written(target, key),
+                None => matches!(
+                    target,
+                    ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                ),
+            }
+        };
+        for pos in 0..idx.columns.len() {
+            if !targets.iter().any(|target| is_key(pos, target)) {
+                continue 'indexes;
+            }
+        }
+        if match_key_set
+            && !targets
+                .iter()
+                .all(|target| (0..idx.columns.len()).any(|pos| is_key(pos, target)))
+        {
             continue;
         }
         if let Some(index_where) = idx.bound_where_clause() {
-            if !target_where.as_ref().is_some_and(|target_where| {
-                exprs_are_equivalent_as_written(target_where, index_where)
-            }) {
+            let Some(target_where) = &target_where else {
                 continue;
-            }
-        }
-        for (pos, ic) in idx.columns.iter().enumerate() {
-            let key = idx.bound_key_expr(pos);
-            let key_collation = ic.collation.to_string();
-            let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| {
-                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
-                }) && match &key {
-                    Some(key) => exprs_are_equivalent_as_written(target, key),
-                    None => matches!(
-                        target,
-                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                    ),
-                }
             };
-            if !targets.iter().any(is_key) {
-                continue 'indexes;
+            if !exprs_are_equivalent_as_written(target_where, index_where) {
+                partial_index_has_other_where = true;
+                continue;
             }
         }
         return Ok(ResolvedUpsertTarget::Index(idx));
@@ -309,7 +327,9 @@ pub(super) fn resolve_upsert_target(
     Err(resolver
         .catalog
         .dialect
-        .refusal_error(crate::dialect::Refusal::NoConflictTarget))
+        .refusal_error(crate::dialect::Refusal::NoConflictTarget {
+            partial_index_has_other_where,
+        }))
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
@@ -356,12 +376,18 @@ impl BoundDoUpdate {
         &self,
         sets: &[ast::Set],
         where_clause: Option<&ast::Expr>,
+        typing: &TyperHandle,
     ) -> crate::Result<roles::ColumnsRead> {
         let target = self.tables.joined_tables()[0].internal_id;
         let mut read = roles::ColumnsRead::default();
         for table in [target, self.excluded] {
             let exprs = sets.iter().map(|set| set.expr.as_ref()).chain(where_clause);
-            read.add(&roles::columns_read_of(table, exprs, &self.subqueries)?)?;
+            read.add(&roles::columns_read_of(
+                typing,
+                table,
+                exprs,
+                &self.subqueries,
+            )?)?;
         }
         Ok(read)
     }
@@ -493,10 +519,12 @@ pub(super) fn bind_do_update(
 /// would violate a UNIQUE/PRIMARY KEY constraint and that the user requested
 /// `ON CONFLICT ... DO UPDATE`.
 ///
+/// The table cursor is on the conflicting row, and `conflict_rowid_reg` holds its rowid.
+///
 /// High-level flow:
-/// 1. Seek to the conflicting row by rowid and load the current row snapshot
-///    into a contiguous set of registers.
-/// 2. Optionally duplicate CURRENT into BEFORE* (for index rebuild and CDC).
+/// 1. Load the current row snapshot into a contiguous set of registers.
+/// 2. Take CURRENT as BEFORE* (for index rebuild and CDC), or a copy of it if
+///    BEFORE UPDATE triggers can change the row.
 /// 3. Copy CURRENT into NEW, then evaluate SET expressions into NEW,
 ///    with all references to the target table columns rewritten to read from
 ///    the CURRENT registers (per SQLite semantics).
@@ -527,12 +555,6 @@ pub(super) fn emit_upsert(
     // The messages and the instructions below have the lowercase name.
     let table_name = table.legacy_name();
 
-    // Seek & snapshot CURRENT
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: ctx.cursor_id,
-        src_reg: ctx.conflict_rowid_reg,
-        target_pc: ctx.loop_labels.row_done,
-    });
     if let Some(written_rowids_cursor_id) = ctx.written_rowids_cursor_id {
         let row_not_written = program.allocate_label();
         program.emit_insn(Insn::NotExists {
@@ -565,8 +587,24 @@ pub(super) fn emit_upsert(
         .collect();
     emit_row_from_cursor(program, ctx.table, ctx.cursor_id, &current_regs, resolver)?;
 
-    // BEFORE for index maintenance / CDC
-    let before_start = if ctx.cdc_table.is_some() || !ctx.idx_cursors.is_empty() {
+    let upsert_namespace: NamespaceRef = ctx.namespace;
+    let table_btree = table.btree();
+    let firing = table_btree.as_ref().map(|btree_table| {
+        do_update_firing_statement(btree_table, upsert_namespace, set_column_names)
+    });
+    let before_update_triggers = match &firing {
+        Some(firing) => resolver.triggers().of(firing, TriggerTime::Before)?,
+        None => FiringTriggers::default(),
+    };
+
+    // BEFORE for index maintenance / CDC. A BEFORE UPDATE trigger can change the row on disk.
+    // Then BEFORE is read again after the trigger, and CURRENT stays the row that the
+    // expressions and the triggers see.
+    let before_start = if ctx.cdc_table.is_none() && ctx.idx_cursors.is_empty() {
+        None
+    } else if before_update_triggers.is_empty() {
+        Some(current_start)
+    } else {
         let s = program.alloc_registers(num_cols);
         program.emit_insn(Insn::Copy {
             src_reg: current_start,
@@ -574,8 +612,6 @@ pub(super) fn emit_upsert(
             extra_amount: num_cols - 1,
         });
         Some(s)
-    } else {
-        None
     };
 
     // NEW = CURRENT, then apply SET
@@ -648,19 +684,9 @@ pub(super) fn emit_upsert(
     }
 
     let set_pairs = &do_update.assignments;
-    let converts_values_before_not_null =
-        resolver.catalog.dialect.converts_values_before_not_null();
-    let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
-    let upsert_namespace: NamespaceRef = ctx.namespace;
+    let converts_values_before_not_null = resolver.facts().writes.converts_values_before_not_null;
+    let key_may_be_generated = resolver.facts().writes.generates_integer_primary_keys;
     let upsert_database_id = upsert_namespace.database_id;
-    let table_btree = table.btree();
-    let firing = table_btree.as_ref().map(|btree_table| {
-        do_update_firing_statement(btree_table, upsert_namespace, set_column_names)
-    });
-    let before_update_triggers = match &firing {
-        Some(firing) => resolver.triggers().of(firing, TriggerTime::Before)?,
-        None => FiringTriggers::default(),
-    };
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
     // them.

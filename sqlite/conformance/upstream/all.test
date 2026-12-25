@@ -457,7 +457,7 @@ set test_files {
   progress             fail
   ptrchng              fail
   pushdown             fail
-  queryonly            fail
+  queryonly            pass
   quick                skip {meta-runner: sources permutations.test and runs the whole suite again}
   quickcheck           pass
   quote                fail

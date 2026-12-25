@@ -420,29 +420,11 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
                 Cow::Borrowed(component.as_ref())
             }))
         }
-        Expr::SubqueryResult {
-            subquery_id,
-            lhs: None,
-            not_in,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs,
-                    column,
-                    row_count_reg,
-                },
-        } if *num_regs > 1 && idx < *num_regs => Ok(Cow::Owned(Expr::SubqueryResult {
-            subquery_id: *subquery_id,
-            lhs: None,
-            not_in: *not_in,
-            query_type: ast::SubqueryType::RowValue {
-                result_reg_start: *result_reg_start,
-                num_regs: 1,
-                column: column + idx,
-                row_count_reg: *row_count_reg,
-            },
-        })),
-        _ => Ok(Cow::Borrowed(expr)),
+        value => Ok(value
+            .row_subquery_columns()
+            .filter(|columns| columns.len() > 1)
+            .and_then(|mut columns| columns.nth(idx))
+            .map_or(Cow::Borrowed(expr), Cow::Owned)),
     }
 }
 

@@ -45,7 +45,7 @@ fn validate_materialized(
         crate::bail_parse_error!("materialized views are not supported on attached databases");
     }
     if is_reserved_object_name(
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         normalized_view_name,
     ) && !connection.is_nested_stmt()
     {
@@ -345,7 +345,7 @@ fn validate_create_view(
         )));
     }
     if is_reserved_object_name(
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         normalized_view_name,
     ) && !connection.is_nested_stmt()
     {

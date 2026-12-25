@@ -52,6 +52,14 @@ def test_schema_operations():
     shell.quit()
 
 
+def test_schema_view_with_reserved_word_name():
+    shell = TestTursoShell(init_commands="")
+    shell.execute_dot("CREATE TABLE t(a);")
+    shell.execute_dot('CREATE VIEW "union" AS SELECT a AS foo FROM t;')
+    shell.run_test_fn(".schema", lambda x: "/* union(foo) */" in x, "schema-view-named-union-has-its-columns")
+    shell.quit()
+
+
 def test_file_operations():
     shell = TestTursoShell()
     shell.run_test("file-open", ".open testing/system/testing.db", "")
@@ -635,6 +643,7 @@ def main():
     test_basic_queries()
     test_explain_query_plan_format_json()
     test_schema_operations()
+    test_schema_view_with_reserved_word_name()
     test_file_operations()
     test_joins()
     test_left_join_self()

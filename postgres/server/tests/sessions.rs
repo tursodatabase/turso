@@ -317,6 +317,39 @@ fn describe_of_a_statement_without_rows_sends_no_data() {
     }
 }
 
+/// The row of a FROM item has the name of the item, also when the row of a function is the value
+/// of its column `n`. The names and the types are those of `\gdesc` of PostgreSQL 18.7.
+#[test]
+fn row_of_a_from_item_is_described_with_the_name_of_the_item() {
+    const INT4_OID: u32 = 23;
+    const JSON_OID: u32 = 114;
+    const RECORD_OID: u32 = 2249;
+    let server = TestServer::start();
+    let mut client = server.connect();
+    let sql =
+        "SELECT s, s.*, g, to_json(g), (s) FROM (SELECT 1 AS a) s, generate_series(1, 1) g(n)";
+    let events = client.simple_query(sql).unwrap();
+    let columns = events.iter().find_map(|event| match event {
+        BackendEvent::RowDescription(columns) => Some(columns),
+        _ => None,
+    });
+    let columns: Vec<_> = columns
+        .unwrap_or_else(|| panic!("{events:?}"))
+        .iter()
+        .map(|column| (column.name.as_str(), column.type_oid))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ("s", RECORD_OID),
+            ("a", INT4_OID),
+            ("g", INT4_OID),
+            ("to_json", JSON_OID),
+            ("s", RECORD_OID),
+        ]
+    );
+}
+
 #[test]
 fn slow_statement_does_not_stall_other_clients() {
     // With one worker thread, a statement that holds the worker stops all

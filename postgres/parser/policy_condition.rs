@@ -2,6 +2,7 @@
 //! The catalog stores this text as the condition of the policy, and a load
 //! of the schema reads it back.
 
+use crate::pg_query;
 use pg_query::protobuf::{Node, SelectStmt};
 use pg_query::NodeEnum;
 

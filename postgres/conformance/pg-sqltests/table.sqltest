@@ -320,6 +320,105 @@ test table-unique-with-a-column-named-twice {
 @sqlstate 42701
 expect error {column "a" appears twice in unique constraint}
 
+test table-primary-key-with-a-column-named-twice {
+    CREATE TABLE t (a int, PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in primary key constraint}
+
+test table-primary-key-with-a-missing-column-named-twice {
+    CREATE TABLE t (a int, PRIMARY KEY (z, z));
+}
+@sqlstate 42703
+expect error {column "z" named in key does not exist}
+
+test table-unique-with-a-missing-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (z, z));
+}
+@sqlstate 42703
+expect error {column "z" named in key does not exist}
+
+# PostgreSQL takes the keys in order. It looks for the key in the table
+# before it compares the key with the earlier keys.
+test table-unique-with-a-missing-column-before-the-repeated-column {
+    CREATE TABLE t (a int, UNIQUE (a, b, a, b));
+}
+@sqlstate 42703
+expect error {column "b" named in key does not exist}
+
+test table-primary-key-with-a-missing-column-before-the-repeated-column {
+    CREATE TABLE t (a int, PRIMARY KEY (a, b, a, b));
+}
+@sqlstate 42703
+expect error {column "b" named in key does not exist}
+
+test table-unique-with-a-repeated-column-before-the-missing-column {
+    CREATE TABLE t (a int, UNIQUE (a, a, z));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-primary-key-with-a-repeated-column-before-the-missing-column {
+    CREATE TABLE t (a int, PRIMARY KEY (a, a, z));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in primary key constraint}
+
+# PostgreSQL checks the key columns before the other parts of the statement.
+test table-unique-with-a-column-named-twice-and-a-missing-foreign-key-table {
+    CREATE TABLE t (a int REFERENCES nope, UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-unique-with-a-column-named-twice-and-a-check-of-a-missing-column {
+    CREATE TABLE t (a int, UNIQUE (a, a), CHECK (zz > 0));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL finds a system column in each table.
+test table-unique-with-a-system-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (ctid, ctid));
+}
+@sqlstate 42701
+expect error {column "ctid" appears twice in unique constraint}
+
+test table-unique-with-a-system-column-before-the-repeated-column {
+    CREATE TABLE t (a int, UNIQUE (a, ctid, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL takes the constraints in the order of the statement. tursopg
+# drops a UNIQUE constraint with the columns of the PRIMARY KEY before it
+# checks the keys, so it does not check the keys of that constraint.
+@compat-gap "syntax:primary-key"
+test table-unique-with-a-column-named-twice-before-a-missing-column-of-a-later-constraint {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+@sqlstate 42703
+expect @tursopg error {column "z" named in key does not exist}
+
+test table-two-unique-constraints-with-the-same-column-named-twice {
+    CREATE TABLE t (a int, UNIQUE (a, a), UNIQUE (z), UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+# PostgreSQL does not check the constraints of a table that it does not create.
+test table-if-not-exists-skips-a-unique-with-a-column-named-twice {
+    CREATE TABLE t (a int);
+    CREATE TABLE IF NOT EXISTS t (a int, UNIQUE (a, a));
+    INSERT INTO t VALUES (1), (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
 test table-unique-of-two-columns-whose-names-differ-in-case {
     CREATE TABLE u (a int, "A" int, UNIQUE (a, "A"));
     INSERT INTO u VALUES (1, 1), (1, 2);
@@ -727,6 +826,52 @@ expect {
     2|2|1
 }
 
+# PostgreSQL takes a unique index as an arbiter of a conflict target only when
+# its keys and the targets are the same set of columns. The index on (b, b) is
+# no arbiter of the target (a, b), so a row that conflicts only in it fails and
+# updates no row. It is the arbiter of the target (b).
+setup upsert_repeated_key {
+    CREATE TABLE upsert_rk (a bigint PRIMARY KEY, b double precision, UNIQUE (a, b));
+    CREATE UNIQUE INDEX upsert_rk_bb ON upsert_rk (b, b);
+}
+
+@setup upsert_repeated_key
+test table-upsert-index-with-repeated-key-is-no-arbiter-of-other-columns {
+    INSERT INTO upsert_rk VALUES (7, 7.0), (649522, 7.0) ON CONFLICT (a, b) DO UPDATE SET a = 8;
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "upsert_rk_bb"}
+
+@setup upsert_repeated_key
+test table-upsert-index-with-repeated-key-does-not-update-existing-row {
+    INSERT INTO upsert_rk VALUES (7, 7.0);
+    INSERT INTO upsert_rk VALUES (649522, 7.0) ON CONFLICT (a, b) DO UPDATE SET a = 8;
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "upsert_rk_bb"}
+
+@setup upsert_repeated_key
+test table-upsert-target-names-index-with-repeated-key {
+    INSERT INTO upsert_rk VALUES (7, 7.0);
+    INSERT INTO upsert_rk VALUES (649522, 7.0) ON CONFLICT (b) DO UPDATE SET a = 9;
+    SELECT a, b FROM upsert_rk;
+}
+expect {
+    9|7
+}
+
+# The set of the targets (a, a) is the integer primary key, which tursopg
+# keeps as the rowid with no index.
+test table-upsert-repeated-target-names-integer-primary-key {
+    CREATE TABLE upsert_rpk (a int PRIMARY KEY, v int);
+    INSERT INTO upsert_rpk VALUES (1, 1);
+    INSERT INTO upsert_rpk VALUES (1, 2) ON CONFLICT (a, a) DO UPDATE SET v = 3;
+    SELECT a, v FROM upsert_rpk;
+}
+expect {
+    1|3
+}
+
 test table-named-with-a-bracket-at-the-start {
     CREATE TABLE "[t" (a int);
     INSERT INTO "[t" VALUES (1);
@@ -891,7 +1036,6 @@ expect error {
     "t" is not a view
 }
 
-@compat-gap "syntax:create-domain"
 test table-domain-not-null-default-fills-omitted-column {
     CREATE DOMAIN nn_default AS int NOT NULL DEFAULT 3;
     CREATE TABLE t (a nn_default, b int);
@@ -900,10 +1044,6 @@ test table-domain-not-null-default-fills-omitted-column {
 }
 expect {
     3|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test table-domain-not-null-default-rejects-explicit-null {

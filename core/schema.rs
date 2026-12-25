@@ -215,7 +215,7 @@ type StoredView = (NamespaceId, String, i64);
 
 /// Which rows of `sqlite_schema` a read of it builds.
 ///
-/// Workaround: a dialect with state tables ([crate::dialect::Dialect::schema_state_tables])
+/// Workaround: a dialect with state tables ([crate::dialect::SchemaFacts::state_tables])
 /// reads `sqlite_schema` twice. The first read builds the state tables, the dialect
 /// then gets its state from their rows, and the second read builds the rest. The stored
 /// text of a table names types that only the state has, such as `mood` from
@@ -232,7 +232,7 @@ pub(crate) enum SchemaRowsPart {
 impl SchemaRowsPart {
     /// The part that the first read of `sqlite_schema` builds.
     pub(crate) fn first(dialect: &dyn crate::dialect::Dialect) -> Self {
-        if dialect.schema_state_tables().is_empty() {
+        if dialect.facts().schema.state_tables.is_empty() {
             Self::All
         } else {
             Self::StateTables
@@ -241,7 +241,8 @@ impl SchemaRowsPart {
 
     /// Whether this part builds the row of type `ty` named `name`.
     fn has(self, dialect: &dyn crate::dialect::Dialect, ty: &str, name: &str) -> bool {
-        let is_state_table = || ty == "table" && dialect.schema_state_tables().contains(&name);
+        let is_state_table =
+            || ty == "table" && dialect.facts().schema.state_tables.contains(&name);
         match self {
             Self::All => true,
             Self::StateTables => is_state_table(),
@@ -294,9 +295,9 @@ impl StoredBindFailure {
     /// Workaround: how a schema load for `dialect` binds stored expressions. None when the
     /// last load step binds them ([load::StoredExpressions]), not
     /// [Schema::populate_views_then_indices].
-    /// See [crate::dialect::Dialect::binds_names_at_create].
+    /// See [crate::dialect::SchemaFacts::binds_names_at_create].
     pub(crate) fn of_load(dialect: &dyn crate::dialect::Dialect) -> Option<Self> {
-        (!dialect.binds_names_at_create()).then_some(Self::OfLoad)
+        (!dialect.facts().schema.binds_names_at_create).then_some(Self::OfLoad)
     }
 }
 
@@ -3128,7 +3129,7 @@ impl Schema {
                 .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
-            let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
+            let binds_defaults = resolver.facts().schema.binds_names_at_create;
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
                 for (name, table) in &namespace.tables {
@@ -3414,7 +3415,9 @@ impl Schema {
     /// rows in the file: MVCC recovery gives its rows to the dialect.
     fn state_table_sources(&self, dialect: &dyn crate::dialect::Dialect) -> Vec<StateTableSource> {
         dialect
-            .schema_state_tables()
+            .facts()
+            .schema
+            .state_tables
             .iter()
             .filter_map(|&table| {
                 let bt = self.get_btree_table(NamespaceId::ROOT, table)?;
@@ -3822,7 +3825,7 @@ impl Schema {
     ///
     /// The keys come in the order in which they apply to a row of the parent
     /// table, which the dialect chooses (see
-    /// [crate::dialect::Dialect::foreign_key_order]). For SQLite, the keys of
+    /// [crate::dialect::ForeignKeyFacts::order]). For SQLite, the keys of
     /// the table that was created last come first, and within a table the key
     /// that was declared last comes first. For PostgreSQL, the order is the
     /// reverse.
@@ -4167,6 +4170,7 @@ impl Schema {
                         },
                     },
                     comparison_affinity: Affinity::Blob,
+                    restrict_trigger_affinity: Affinity::Blob,
                     comparison: typed_key_column_comparison(
                         typer,
                         fk,
@@ -4188,6 +4192,14 @@ impl Schema {
                     },
                     comparison_affinity: crate::translate::expr::do_comparison_affinity(
                         parent_column.affinity(),
+                        child_column.affinity(),
+                    ),
+                    restrict_trigger_affinity: crate::translate::expr::do_comparison_affinity(
+                        if parent_is_rowid {
+                            Affinity::Integer
+                        } else {
+                            Affinity::None
+                        },
                         child_column.affinity(),
                     ),
                     comparison: ForeignKeyComparison::StoredValues,
@@ -7222,14 +7234,22 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
 }
 
 impl UniqueSet {
-    /// Builds the set of a table constraint such as `UNIQUE (a, b)`.
+    /// Builds the set of a table constraint such as `UNIQUE (a, b)` or
+    /// `PRIMARY KEY (a, b)`.
     pub(crate) fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
-        let ast::TableConstraint::Unique {
-            columns,
-            conflict_clause,
-        } = &constraint.constraint
-        else {
-            unreachable!("from_table_constraint called with a constraint that is not UNIQUE");
+        let (columns, conflict_clause, is_primary_key) = match &constraint.constraint {
+            ast::TableConstraint::Unique {
+                columns,
+                conflict_clause,
+            } => (columns, conflict_clause, false),
+            ast::TableConstraint::PrimaryKey {
+                columns,
+                conflict_clause,
+                ..
+            } => (columns, conflict_clause, true),
+            _ => unreachable!(
+                "from_table_constraint called with a constraint that is not a key constraint"
+            ),
         };
         let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
         for column in columns {
@@ -7252,11 +7272,20 @@ impl UniqueSet {
         }
         Ok(UniqueSet {
             columns: unique_columns,
-            is_primary_key: false,
+            is_primary_key,
             placement: ConstraintPlacement::Table,
             conflict_clause: *conflict_clause,
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
         })
+    }
+
+    /// Whether a column before `position` has the name of the column at
+    /// `position`. `rules` compare the column names.
+    pub(crate) fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
+        let name = &self.columns[position].name;
+        self.columns[..position]
+            .iter()
+            .any(|earlier| ident::same(rules, &earlier.name, name))
     }
 
     /// Whether `other` has the same columns as this set, in the same order.
@@ -7839,7 +7868,7 @@ impl Column {
     }
 
     /// Sets the column's dialect type. The column then has no affinity.
-    pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
+    pub fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
         self.override_affinity(Affinity::Blob);
     }
@@ -8439,10 +8468,10 @@ pub struct IndexColumn {
     /// b.pos_in_table == 1
     pub pos_in_table: usize,
     pub collation: CollationSeq,
-    /// The COLLATE the index or constraint SQL names for this column, if any.
+    /// The collation name in the COLLATE that the index or constraint SQL gives this column, if any.
     /// Reading the schema again keeps it even when the column's own
     /// collation has changed since, as after ALTER COLUMN.
-    pub(crate) explicit_collation: Option<TextCollation>,
+    pub(crate) explicit_collation: Option<ast::Name>,
     pub default: Option<Box<Expr>>,
     /// Expression for expression indexes, as written. None for simple column
     /// indexes. A column that is a virtual generated column also has its
@@ -8493,6 +8522,11 @@ impl IndexColumn {
             default: None,
             expr: None,
         }
+    }
+
+    /// The collation name in the COLLATE that the index SQL gives this key, if any.
+    pub fn explicit_collation(&self) -> Option<&ast::Name> {
+        self.explicit_collation.as_ref()
     }
 
     /// The expression of an expression index column such as `lower(name)`.
@@ -8721,7 +8755,8 @@ impl Index {
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
-                    explicit_collation,
+                    explicit_collation: explicit_collation
+                        .map(|collation| ast::Name::exact(collation.name())),
                     default: column.default.clone(),
                     expr: None,
                 })
@@ -8786,7 +8821,8 @@ impl Index {
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
                     collation,
-                    explicit_collation,
+                    explicit_collation: explicit_collation
+                        .map(|collation| ast::Name::exact(collation.name())),
                     default: col.default.clone(),
                     expr: None,
                 })

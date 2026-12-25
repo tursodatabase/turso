@@ -21,6 +21,11 @@ pub enum Refusal<'a> {
     /// The arms of a set operation have different column counts.
     /// - `operator`: as written, such as `UNION ALL`.
     CompoundColumnCount { operator: &'a str },
+    /// The recursive term of a recursive CTE has an aggregate or GROUP BY, such as
+    /// `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT max(n) FROM r) SELECT * FROM r`.
+    /// - `aggregates`: it has an aggregate. PostgreSQL refuses only that, and Turso refuses
+    ///   both.
+    GroupedRecursiveTerm { aggregates: bool },
     /// An ORDER BY or GROUP BY position is out of range.
     /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
@@ -41,12 +46,9 @@ pub enum Refusal<'a> {
         kind: super::SelfReference,
     },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
-    /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
-    ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,
-        row_of_table: Option<&'a str>,
     },
     /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
@@ -55,6 +57,9 @@ pub enum Refusal<'a> {
         table: Option<&'a str>,
         column: &'a str,
     },
+    /// More than one table of one query has the name `table`, which stands for the row of a table.
+    /// Example: `SELECT t FROM t, other.t`.
+    AmbiguousTable { table: &'a str },
     /// No relation has the written name `name`.
     MissingRelation { name: &'a str },
     /// A scalar subquery has `columns` columns instead of one.
@@ -64,7 +69,10 @@ pub enum Refusal<'a> {
         in_result_list: bool,
     },
     /// No unique index matches the ON CONFLICT target.
-    NoConflictTarget,
+    /// - `partial_index_has_other_where`: a partial unique index has the target's columns, but
+    ///   its WHERE is written differently. With the index `(a) WHERE b > 0`, PostgreSQL accepts
+    ///   `ON CONFLICT (a) WHERE b > 5`. Turso fails with 0A000.
+    NoConflictTarget { partial_index_has_other_where: bool },
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
@@ -80,7 +88,9 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
-            Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
+            Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
+                LimboError::AmbiguousColumn
+            }
             Self::AggregateNotAllowed { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
@@ -90,6 +100,7 @@ impl Refusal<'_> {
             }
             Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
             Self::CompoundColumnCount { .. }
+            | Self::GroupedRecursiveTerm { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::ReservedObjectName { .. } => LimboError::ParseError,
@@ -107,6 +118,9 @@ impl Refusal<'_> {
             Self::CompoundColumnCount { operator } => format!(
                 "SELECTs to the left and right of {operator} do not have the same number of result columns"
             ),
+            Self::GroupedRecursiveTerm { .. } => {
+                "recursive aggregate queries not supported".to_string()
+            }
             Self::PositionNotInSelectList {
                 clause,
                 columns,
@@ -135,7 +149,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: Some(table),
                 column,
-                ..
             }
             | Self::UnknownQualifier { table, column } => {
                 format!("no such column: {table}.{column}")
@@ -143,7 +156,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: None,
                 column,
-                ..
             } => format!("no such column: {column}"),
             Self::AmbiguousColumn {
                 table: Some(table),
@@ -153,6 +165,7 @@ impl Refusal<'_> {
                 table: None,
                 column,
             } => format!("ambiguous column name: {column}"),
+            Self::AmbiguousTable { table } => format!("ambiguous table name: {table}"),
             Self::MissingRelation { name } => format!("no such table: {name}"),
             Self::ScalarSubqueryColumnCount {
                 in_result_list: true,
@@ -162,7 +175,7 @@ impl Refusal<'_> {
                 columns,
                 in_result_list: false,
             } => format!("sub-select returns {columns} columns - expected 1"),
-            Self::NoConflictTarget => {
+            Self::NoConflictTarget { .. } => {
                 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_string()
             }
             Self::ReservedObjectName { name } => {

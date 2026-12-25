@@ -2,6 +2,7 @@
 //! the frontend reparses the source text when it writes the catalog rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
+use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
 use pg_query::NodeRef;
@@ -78,8 +79,8 @@ pub enum PgDomainElement {
         condition: String,
         no_inherit: bool,
     },
-    /// `DEFAULT expression`.
-    Default,
+    /// `DEFAULT expression`. `expression` is pg_query's text, read by [`domain_default`].
+    Default { expression: String },
     /// An element that PostgreSQL refuses, with the SQLSTATE and message of its error.
     Refused {
         sqlstate: &'static str,
@@ -227,7 +228,15 @@ fn domain_element(
                 no_inherit: constraint.is_no_inherit,
             })
         }
-        Ok(ConstrType::ConstrDefault) => Ok(PgDomainElement::Default),
+        Ok(ConstrType::ConstrDefault) => {
+            let expression = constraint
+                .raw_expr
+                .as_deref()
+                .ok_or_else(|| ParseError::internal_error("DEFAULT without an expression"))?;
+            Ok(PgDomainElement::Default {
+                expression: crate::policy_condition::deparse_expr(expression)?,
+            })
+        }
         Ok(ConstrType::ConstrUnique) => refused(
             ERRCODE_SYNTAX_ERROR,
             "unique constraints not possible for domains",
@@ -282,20 +291,41 @@ fn type_name_text(name: &pg_query::protobuf::TypeName) -> Result<String, ParseEr
 /// Reads the text of a domain's CHECK constraint. Fails with PostgreSQL's error for a
 /// column other than `VALUE`, a subquery or a parameter. `VALUE` becomes `Id("value")`.
 pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
-    let sql = format!("SELECT {condition}");
+    domain_expression(condition, "check constraint", refusal_of_check_column)
+}
+
+/// Reads the text of a domain's DEFAULT. Fails with PostgreSQL's error for a column, a
+/// subquery or a parameter.
+pub fn domain_default(expression: &str) -> Result<ast::Expr, ParseError> {
+    domain_expression(expression, "DEFAULT expression", |_| {
+        Some(ParseError::sqlstate(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "cannot use column reference in DEFAULT expression",
+        ))
+    })
+}
+
+/// Reads the text of an expression of a domain. `place` names the expression in PostgreSQL's
+/// errors, and `refusal_of_column` gives the error for a column that it cannot have.
+fn domain_expression(
+    text: &str,
+    place: &str,
+    refusal_of_column: fn(&pg_query::protobuf::ColumnRef) -> Option<ParseError>,
+) -> Result<ast::Expr, ParseError> {
+    let sql = format!("SELECT {text}");
     let parse_result = crate::parse(&sql)?;
     let mut select = match parse_result.protobuf.stmts.as_slice() {
         [statement] => match statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
             Some(Node::SelectStmt(select)) => select.clone(),
             _ => {
                 return Err(ParseError::internal_error(
-                    "a domain CHECK is not an expression",
+                    "a domain CHECK or DEFAULT is not an expression",
                 ))
             }
         },
         _ => {
             return Err(ParseError::internal_error(
-                "a domain CHECK is not an expression",
+                "a domain CHECK or DEFAULT is not an expression",
             ))
         }
     };
@@ -303,7 +333,18 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
     for target in &mut select.target_list {
         crate::policy_condition::for_each_node(target, &mut |node| {
             if refusal.is_none() {
-                refusal = refusal_in_domain_check(node);
+                refusal = match node {
+                    Node::ColumnRef(column) => refusal_of_column(column),
+                    Node::SubLink(_) => Some(ParseError::sqlstate(
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
+                        format!("cannot use subquery in {place}"),
+                    )),
+                    Node::ParamRef(param) => Some(ParseError::sqlstate(
+                        ERRCODE_UNDEFINED_PARAMETER,
+                        format!("there is no parameter ${}", param.number),
+                    )),
+                    _ => None,
+                };
             }
         })?;
     }
@@ -313,42 +354,29 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
     crate::translator::PostgreSQLTranslator::new().translate_function_body(&sql)
 }
 
-/// PostgreSQL's error for `node` in a domain's CHECK constraint, which has no table.
-fn refusal_in_domain_check(node: &pg_query::protobuf::node::Node) -> Option<ParseError> {
-    match node {
-        Node::ColumnRef(column) => {
-            let names: Vec<&str> = column
-                .fields
-                .iter()
-                .map(|field| match &field.node {
-                    Some(Node::String(name)) => name.sval.as_str(),
-                    _ => "*",
-                })
-                .collect();
-            match names.as_slice() {
-                ["value"] => None,
-                [column] => Some(ParseError::sqlstate(
-                    ERRCODE_UNDEFINED_COLUMN,
-                    format!("column \"{column}\" does not exist"),
-                )),
-                [.., table, _] => Some(ParseError::sqlstate(
-                    ERRCODE_UNDEFINED_TABLE,
-                    format!("missing FROM-clause entry for table \"{table}\""),
-                )),
-                [] => Some(ParseError::internal_error(
-                    "a column reference with no name",
-                )),
-            }
-        }
-        Node::SubLink(_) => Some(ParseError::sqlstate(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "cannot use subquery in check constraint",
+/// PostgreSQL's error for `column` in a domain's CHECK constraint, which has no table.
+fn refusal_of_check_column(column: &pg_query::protobuf::ColumnRef) -> Option<ParseError> {
+    let names: Vec<&str> = column
+        .fields
+        .iter()
+        .map(|field| match &field.node {
+            Some(Node::String(name)) => name.sval.as_str(),
+            _ => "*",
+        })
+        .collect();
+    match names.as_slice() {
+        ["value"] => None,
+        [column] => Some(ParseError::sqlstate(
+            ERRCODE_UNDEFINED_COLUMN,
+            format!("column \"{column}\" does not exist"),
         )),
-        Node::ParamRef(param) => Some(ParseError::sqlstate(
-            ERRCODE_UNDEFINED_PARAMETER,
-            format!("there is no parameter ${}", param.number),
+        [.., table, _] => Some(ParseError::sqlstate(
+            ERRCODE_UNDEFINED_TABLE,
+            format!("missing FROM-clause entry for table \"{table}\""),
         )),
-        _ => None,
+        [] => Some(ParseError::internal_error(
+            "a column reference with no name",
+        )),
     }
 }
 
@@ -491,7 +519,9 @@ mod tests {
                     condition: "value <> 'x'".into(),
                     no_inherit: false
                 },
-                PgDomainElement::Default,
+                PgDomainElement::Default {
+                    expression: "'a'".into()
+                },
                 PgDomainElement::Refused {
                     sqlstate: turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
                     message: "unique constraints not possible for domains",

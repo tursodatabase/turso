@@ -103,6 +103,18 @@ impl<'a> CmdContext<'a> {
         crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
     }
 
+    /// Binds and types a domain's DEFAULT and returns the first error. `column` has the domain's
+    /// name and base type, as in PostgreSQL's cookDefault. Example: `CREATE DOMAIN d AS int
+    /// DEFAULT true` fails. A user function call must name its schema, as in a domain CHECK.
+    pub fn check_domain_default(
+        &self,
+        mut default: ast::Expr,
+        column: &crate::schema::Column,
+    ) -> Result<()> {
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        bind_column_default(&mut default, DefaultBind::Definition, column, self.resolver)
+    }
+
     /// Binds and types an expression that the statement will store, and keeps each SQL
     /// function call as a call. Catalogs read it to find dependencies, such as `f` in
     /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's

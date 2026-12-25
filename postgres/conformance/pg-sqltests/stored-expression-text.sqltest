@@ -364,6 +364,19 @@ expect error {
     invalid attnum 2 for relation "u"
 }
 
+# The expression has the number of the column, which a dropped column
+# before it does not change. The other relation names the column with that
+# number.
+test pg-get-expr-names-the-column-with-the-number-after-a-dropped-column {
+    CREATE TABLE t (a int, b int, CONSTRAINT c CHECK (b > 0));
+    ALTER TABLE t DROP COLUMN a;
+    CREATE TABLE o (x int, y int);
+    SELECT pg_get_expr(conbin, 'o'::regclass), pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conname = 'c';
+}
+expect {
+    (y > 0)|(b > 0)
+}
+
 test pg-get-expr-of-a-condition-whose-subquery-reads-a-column-needs-the-relation {
     CREATE TABLE t (a int, name text);
     CREATE POLICY p ON t USING ((SELECT name) = 'x');

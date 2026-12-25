@@ -6,7 +6,7 @@
 //!   `pg_get_catalog_foreign_keys`, `pg_relation_is_updatable`,
 //!   `pg_column_is_updatable`, `pg_current_logfile`,
 //!   `pg_get_replica_identity_index`, `pg_basetype`, `pg_collation_for`),
-//!   and `parse_ident`, `pg_get_keywords` and `any_value_transfn`.
+//!   and `parse_ident` and `pg_get_keywords`.
 
 use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::{Oid, PgProc};
@@ -24,6 +24,7 @@ pub(super) const PORTS: &[Port] = ports![
     pg_num_nonnulls,
     pg_typeof,
     pg_input_is_valid,
+    any_value_transfn,
     ; row:
     pg_input_error_info,
 ];
@@ -158,6 +159,13 @@ fn input_function_call_safe(
         }
         Err(error) => Err(error),
     }
+}
+
+/// `any_value_transfn`: returns the state, which is the group's first non-NULL value.
+/// The function is strict and `any_value` has no initial value, so the executor stores the
+/// first non-NULL input as the state without a call.
+fn any_value_transfn(call: &Call<'_>) -> Result<Value> {
+    Ok(call.datum(0).clone())
 }
 
 #[cfg(test)]

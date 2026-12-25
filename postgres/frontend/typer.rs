@@ -179,6 +179,14 @@ impl DialectTyper for PgTyper {
         Ok(order)
     }
 
+    fn type_with_collation(
+        &self,
+        ty: ast::ValueType,
+        collation: &ast::Name,
+    ) -> Result<ast::ValueType> {
+        self.typer.type_with_collation(ty, collation)
+    }
+
     fn primary_key_is_row_id(&self, ty: ast::ValueType) -> Result<bool> {
         // A row id is stored as an int8, so a key can be the row id only when core orders it
         // as its family does, also against int8. Only integer_ops (int2, int4, int8) has that.
@@ -387,6 +395,10 @@ impl DialectTyper for PgTyper {
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints> {
         crate::user_types::domain_constraints(self.catalog.user_types(), domain.0)
     }
+
+    fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>> {
+        crate::user_types::type_default(self.catalog.user_types(), ty.0)
+    }
 }
 
 /// How core compares a child value with a parent key value of a foreign key.
@@ -456,14 +468,10 @@ fn foreign_key_comparison(
 }
 
 /// The session's search path: the `search_path` schemas that exist and that the role has
-/// USAGE on. Statements get the same schemas, so a run-time lookup finds what they found.
+/// USAGE on, with pg_catalog at its place. Statements get the same schemas, so a run-time
+/// lookup finds what they found.
 pub(crate) fn session_search_path(conn: &turso_core::Connection) -> SearchPath {
-    let search_order: Vec<NamespaceRef> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
-    search_path(&search_order)
+    search_path(&conn.search_order_with_catalog())
 }
 
 /// The search path of `search_order`. Each namespace is a schema of the main database.
@@ -636,6 +644,14 @@ impl StatementTyper for PgStatementTyper {
         self.0.resolve_call(call, context)
     }
 
+    fn enter_sql_body(&mut self, function: ast::FunctionId) {
+        self.0.enter_sql_body(function.0);
+    }
+
+    fn leave_sql_body(&mut self) {
+        self.0.leave_sql_body();
+    }
+
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
@@ -699,9 +715,11 @@ impl StatementTyper for PgStatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.0.function_columns(call, name, alias, columns, context)
+        self.0
+            .function_columns(call, name, alias, columns, clause, context)
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {

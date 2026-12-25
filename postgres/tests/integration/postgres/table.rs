@@ -668,25 +668,18 @@ fn identity_kind_is_kept_after_reopen() {
     assert_eq!(kinds, [("a", "a"), ("b", "d"), ("c", ""), ("d", "")]);
 }
 
-/// Older versions stored a UNIQUE constraint that names a column twice. As in
-/// those versions, the core connection translates without the check that
-/// refuses such a constraint. The table stays usable after the schema loads
-/// again.
+/// The dialect of the database refuses a UNIQUE constraint that names a
+/// column twice, so the core connection refuses it too.
 #[turso_macros::test]
-fn stored_unique_with_a_column_named_twice_still_loads(db: TempDatabase) {
+fn core_connection_refuses_unique_with_a_column_named_twice(db: TempDatabase) {
     let raw = db.connect_limbo();
-    raw.execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
-        .unwrap();
-    drop(raw);
-    let db = db.reopen();
-    let conn = db.connect_postgres();
-    conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap();
-    let error = conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap_err();
-    assert_eq!(error.sqlstate, "23505", "{error}");
-    let error = conn
-        .execute("CREATE TABLE again (b int, UNIQUE (b, b))")
+    let error = raw
+        .execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
         .unwrap_err();
-    assert_eq!(error.sqlstate, "42701", "{error}");
+    assert!(
+        matches!(error, turso_core::LimboError::DuplicateColumn(_)),
+        "{error}"
+    );
 }
 
 /// VACUUM rebuilds the database from the stored text of its tables, which

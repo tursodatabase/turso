@@ -906,7 +906,14 @@ fn arrays_subscripts_and_slices_are_their_nodes() {
         expr("ARRAY(SELECT a FROM t)"),
         Expr::Unresolved(node) if matches!(*node, Unresolved::ArraySubLink(_))
     ));
-    assert_not_supported("SELECT (a).b FROM t", "field of a composite value");
+    assert_eq!(
+        expr("(a).b"),
+        unresolved(Unresolved::FieldSelect {
+            base: id("a"),
+            field: "b".to_string(),
+        })
+    );
+    assert_not_supported("SELECT (a).ctid FROM t", "field ctid of a row");
     assert_not_supported("SELECT (a).* FROM t", ".*");
 }
 
@@ -952,9 +959,14 @@ fn collate_keeps_the_name_of_the_collation() {
             collation_name: name("en_US"),
         }
     );
-    assert_not_supported(
-        "CREATE INDEX i ON t (a COLLATE \"de-x-icu\")",
-        "COLLATE in an index key",
+    let ast::Stmt::CreateIndex { columns, .. } =
+        translate("CREATE INDEX i ON t (a COLLATE \"de-x-icu\")").unwrap()
+    else {
+        panic!("not a CREATE INDEX");
+    };
+    assert_eq!(
+        *columns[0].expr,
+        Expr::Collate(Box::new(id("a")), name("de-x-icu"))
     );
 }
 

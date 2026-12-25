@@ -6,6 +6,7 @@ use super::live_pg::{LivePg, ServerError};
 use super::{pg_fixture, settings};
 use crate::{Connection, DatabaseOpts, OpenFlags};
 use turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
+use turso_pg_parser::pg_query;
 
 /// The result that PostgreSQL returns for a statement.
 enum Expected {

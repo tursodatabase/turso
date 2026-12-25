@@ -341,6 +341,75 @@ fn oids_are_never_reused_even_across_a_reopen() {
     assert_eq!(d_oid, 16393, "oids survive a reopen");
 }
 
+/// The rows of the stored table of `pg_attribute` of the user relations,
+/// each as `relation.number name type oid acl`.
+fn stored_attributes(conn: &Arc<Connection>) -> Vec<String> {
+    conn.prepare_engine_schema_statement(
+        "SELECT c.relname, a.attnum, a.attname, a.atttypid, a.attacl \
+         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid ORDER BY 1, 2",
+    )
+    .unwrap()
+    .run_collect_rows()
+    .unwrap()
+    .iter()
+    .map(|row| format!("{}.{} {} {} {}", row[0], row[1], row[2], row[3], row[4]))
+    .collect()
+}
+
+/// The stored table has a row for each column of each user relation and
+/// no row of a built-in relation, and the rows survive a reopen.
+#[test]
+fn pg_attribute_stores_the_rows_of_the_user_relations_across_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let pg = db.connect_postgres();
+    let conn = db.connect_limbo();
+
+    pg.execute("CREATE ROLE reader").unwrap();
+    pg.execute("CREATE TABLE t (id int PRIMARY KEY, name text, n bigint)")
+        .unwrap();
+    pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
+    pg.execute("GRANT SELECT (name) ON t TO reader").unwrap();
+    let rows = [
+        "t.1 id 23 ",
+        "t.2 name 25 {reader=r/postgres}",
+        "t.3 n 20 ",
+        "t_name.1 name 25 ",
+        "t_pkey.1 id 23 ",
+    ];
+    assert_eq!(stored_attributes(&conn), rows);
+
+    drop(pg);
+    drop(conn);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    let conn = db.connect_limbo();
+    assert_eq!(stored_attributes(&conn), rows);
+
+    // The privilege on the column is in force after the reopen.
+    pg.execute("SET ROLE reader").unwrap();
+    pg.execute("SELECT name FROM t").unwrap();
+    let error = pg.execute("SELECT n FROM t").unwrap_err();
+    assert_eq!(error.sqlstate, "42501", "{error}");
+    pg.execute("RESET ROLE").unwrap();
+
+    pg.execute("ALTER TABLE t RENAME COLUMN name TO title")
+        .unwrap();
+    pg.execute("ALTER TABLE t DROP COLUMN n").unwrap();
+    pg.execute("DROP INDEX t_name").unwrap();
+    assert_eq!(
+        stored_attributes(&conn),
+        [
+            "t.1 id 23 ",
+            "t.2 title 25 {reader=r/postgres}",
+            // The row of the dropped column stays.
+            "t.3 ........pg.dropped.3........ 0 ",
+            "t_pkey.1 id 23 "
+        ]
+    );
+    pg.execute("DROP TABLE t").unwrap();
+    assert!(stored_attributes(&conn).is_empty());
+}
+
 #[test]
 fn a_rename_keeps_the_oid_and_owner() {
     let db = TempDatabase::builder().build();
@@ -709,9 +778,9 @@ fn pg_depend_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
         .unwrap();
     assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
-    // The columns after a dropped column get new numbers.
+    // The columns after a dropped column keep their numbers.
     pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
-    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 2 a"]);
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY NONE").unwrap();
     assert!(sequence_owners(&pg, "t_id_seq").is_empty());
@@ -735,7 +804,7 @@ fn the_owner_of_a_sequence_is_the_same_after_a_reopen(db: TempDatabase) {
         ["t_id_seq", "u_id_seq", "free", "given"].map(|sequence| sequence_owners(pg, sequence))
     };
     let expected = [
-        vec!["t.id 1 a".to_string()],
+        vec!["t.id 2 a".to_string()],
         vec!["u.id 1 i".to_string()],
         vec![],
         vec!["u.x 2 a".to_string()],
@@ -1207,10 +1276,11 @@ fn ddl_updates_stored_class_columns(db: TempDatabase) {
         ]]
     );
     pg.execute("ALTER TABLE counts DROP COLUMN y").unwrap();
+    // The dropped column still counts.
     assert_eq!(
         read(),
         vec![vec![
-            Value::from_i64(2),
+            Value::from_i64(3),
             Value::from_i64(1),
             Value::from_i64(1)
         ]]

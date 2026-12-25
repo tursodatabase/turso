@@ -11,9 +11,7 @@
 //! the row of an index without a scan.
 //!
 //! `indkey` has the number of each key column, and 0 for an expression. The
-//! number of a column is its position in the table, so a statement that
-//! drops a column of a table writes the new `indkey` of each index of the
-//! table.
+//! number of a column never changes, see [`crate::attributes`].
 //!
 //! `indexprs` and `indpred` are of the type `pg_node_tree` in PostgreSQL: a
 //! form that only the server reads, and that `pg_get_expr` prints. The
@@ -28,8 +26,9 @@ use turso_core::schema::Schema;
 use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_pg_catalog::{CatalogTable, PgIndex};
 
+use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
+use crate::catalog_writer::{emit_oid_reference, CatalogWriter};
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -125,9 +124,8 @@ impl StoredExpression {
 pub(crate) struct IndexKey {
     /// `indisprimary`: whether the index is of a PRIMARY KEY constraint.
     pub(crate) primary: bool,
-    /// The position in the table of each key column, None for an
-    /// expression: `indkey`.
-    pub(crate) positions: Vec<Option<usize>>,
+    /// The number of each key column, None for an expression: `indkey`.
+    pub(crate) numbers: Vec<Option<AttrNumber>>,
 }
 
 /// The query that reads the index, the table and the key of each row of
@@ -158,33 +156,42 @@ pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)>
         return Err(corrupt());
     }
     // The text of an int2vector has its numbers with a space between them.
-    let positions = indkey
+    let numbers = indkey
         .as_str()
         .split_whitespace()
-        .map(|number| match number.parse::<usize>() {
-            Ok(0) => Ok(None),
-            Ok(number) => Ok(Some(number - 1)),
-            Err(_) => Err(corrupt()),
+        .map(|number| {
+            number
+                .parse()
+                .ok()
+                .and_then(AttrNumber::from_stored_or_zero)
+                .ok_or_else(corrupt)
         })
         .collect::<Result<Vec<_>>>()?;
     let key = IndexKey {
         primary: *primary == 1,
-        positions,
+        numbers,
     };
     Ok((*index, *table, key))
 }
 
 /// Emits the insert of the row of the index `index`. `oid_reg` holds the
-/// oid of the index and `table_oid_reg` the oid of its table.
+/// oid of the index and `table_oid_reg` the oid of its table. `key` is its
+/// `indkey`.
 pub(crate) fn emit_new_index(
     program: &mut ProgramBuilder,
     schema: &Schema,
     oid_reg: usize,
     table_oid_reg: usize,
     index: &NewIndex,
+    key: &[Option<AttrNumber>],
 ) -> Result<()> {
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
     let row = writer.alloc_row(program);
+    let key: Vec<i64> = key
+        .iter()
+        .copied()
+        .map(AttrNumber::stored_or_zero)
+        .collect();
     let copy = |program: &mut ProgramBuilder, src_reg: usize, dst_reg: usize| {
         program.emit_insn(Insn::Copy {
             src_reg,
@@ -223,9 +230,8 @@ pub(crate) fn emit_new_index(
                 + i64::from(column.nulls_first) * INDOPTION_NULLS_FIRST
         })
         .collect();
-    let positions = index.columns.iter().map(|column| column.position);
     let vectors = [
-        (INDKEY_COLUMN, vector_text(&indkey(positions))),
+        (INDKEY_COLUMN, vector_text(&key)),
         (INDOPTION_COLUMN, vector_text(&options)),
     ];
     for (column, value) in vectors {
@@ -271,39 +277,8 @@ pub(crate) fn emit_drop_index(
     Ok(())
 }
 
-/// Emits the change of `indkey` of the index with the oid `oid` to the
-/// numbers of the columns at `positions`, None for an expression.
-pub(crate) fn emit_set_indkey(
-    program: &mut ProgramBuilder,
-    schema: &Schema,
-    oid: i64,
-    positions: &[Option<usize>],
-) -> Result<()> {
-    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgIndex>())?;
-    let oid_reg = program.alloc_register();
-    program.emit_int(oid, oid_reg);
-    let row = writer.seek_row(program, oid_reg, missing_row(oid));
-    let indkey = vector_text(&indkey(positions.iter().copied()));
-    writer.update(
-        program,
-        &row,
-        &[INDKEY_COLUMN],
-        Duplicates::Refuse,
-        |program| emit_vector(program, indkey, row.column(INDKEY_COLUMN)),
-    );
-    Ok(())
-}
-
 fn missing_row(oid: i64) -> String {
     format!("{} has no row for the index {oid}", PgIndex::NAME)
-}
-
-/// `indkey`: the number of each column at `positions`, and 0 for an
-/// expression, which has no position.
-pub(crate) fn indkey(positions: impl Iterator<Item = Option<usize>>) -> Vec<i64> {
-    positions
-        .map(|position| position.map_or(0, |position| position as i64 + 1))
-        .collect()
 }
 
 /// Each key's collation and default btree opclass (`ResolveOpClass`).
@@ -343,12 +318,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indkey_has_the_number_of_each_column_and_0_for_an_expression() {
-        assert_eq!(indkey([Some(2), None, Some(0)].into_iter()), [3, 0, 1]);
-        assert!(indkey(std::iter::empty()).is_empty());
-    }
-
-    #[test]
     fn an_invalid_row_is_corruption() {
         let row = |index: i64, table: Value, primary: i64, indkey: Value| {
             vec![
@@ -362,7 +331,7 @@ mod tests {
         let valid = row(16390, Value::from_i64(16384), 1, indkey());
         let key = IndexKey {
             primary: true,
-            positions: vec![Some(1), None],
+            numbers: vec![AttrNumber::from_stored(2), None],
         };
         assert_eq!(index_table_and_key(&valid).unwrap(), (16390, 16384, key));
         for invalid in [

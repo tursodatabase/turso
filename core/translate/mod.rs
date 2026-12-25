@@ -231,7 +231,11 @@ pub(crate) fn create_table_if_not_exists_is_noop(
     connection: &Arc<Connection>,
     tbl_name: &ast::QualifiedName,
 ) -> Result<bool> {
-    check_query_only(connection)?;
+    // The Transaction instruction of a real CREATE TABLE refuses query_only.
+    // The skip starts no transaction, so it checks here.
+    if connection.get_query_only() {
+        return Err(crate::LimboError::ReadOnly);
+    }
     check_tx_read_only(connection)?;
     let schema = connection.schema.read().clone();
     let syms = connection.syms.read();
@@ -672,16 +676,6 @@ fn analyze_statement(
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
     );
-    let is_vacuum = matches!(*stmt, ast::Stmt::Vacuum { .. });
-
-    if is_vacuum && connection.get_query_only() {
-        bail_parse_error!("Cannot execute VACUUM in query_only mode")
-    }
-
-    if is_write {
-        check_query_only(connection)?;
-    }
-
     if matches!(
         *stmt,
         ast::Stmt::Select(_)
@@ -692,7 +686,7 @@ fn analyze_statement(
         return bind_statement(stmt, resolver, binder, connection, root).map(Statement::Query);
     }
     let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
-    if resolver.catalog.dialect.binds_names_at_create() {
+    if resolver.facts().schema.binds_names_at_create {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
         }
@@ -785,14 +779,6 @@ fn translate_statement(
         check_tx_read_only(connection)?;
     }
 
-    Ok(())
-}
-
-/// Refuses a write statement on a connection in query_only mode.
-fn check_query_only(connection: &Connection) -> Result<()> {
-    if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode")
-    }
     Ok(())
 }
 

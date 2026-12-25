@@ -184,6 +184,30 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// (`SearchSysCache1(ENUMOID)` and the enum of the row). None when no
     /// row has the oid.
     fn enum_type_of_label(&self, label: Oid) -> Option<Arc<EnumType>>;
+
+    /// The columns of the relation `relid` in the order of `attnum`: the
+    /// rows of pg_attribute with `attnum` > 0, as the tuple descriptor of
+    /// `relation_open(relid)` has them. The functions of
+    /// [crate::functions::lsyscache] ask the session only for the oid of a
+    /// relation that a user created: a built-in oid names the same rows in
+    /// every database. A relation that does not exist is the error of
+    /// `relation_open`.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>>;
+
+    /// `lookup_rowtype_tupdesc_internal` of `typcache.c` for the type
+    /// `record`: the columns of the anonymous row type that
+    /// `assign_record_type_typmod` gave the type modifier `typmod` in this
+    /// session. None when it gave no row type that modifier.
+    fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>>;
+}
+
+/// A column of a relation: the columns of its row of pg_attribute that the
+/// ports read ([CatalogLookup::relation_attributes]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Attribute {
+    pub(crate) attname: String,
+    pub(crate) atttypid: Oid,
+    pub(crate) attisdropped: bool,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of
@@ -544,6 +568,14 @@ impl CatalogLookup for FixedSession {
 
     fn get_user_name_from_id(&self, _roleid: Oid) -> Result<Option<String>> {
         Err(no_catalog())
+    }
+
+    fn relation_attributes(&self, _relid: Oid) -> Result<Vec<Attribute>> {
+        Err(no_catalog())
+    }
+
+    fn record_type_attributes(&self, _typmod: i32) -> Option<Arc<[Attribute]>> {
+        None
     }
 }
 

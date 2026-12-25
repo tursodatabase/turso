@@ -1,10 +1,11 @@
+use std::num::NonZeroUsize;
+
 use crate::alloc::TursoVecExt;
 use crate::ast;
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
     function::{AccumulatorFunc, AggFunc},
-    schema::Table,
     sync::Arc,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -22,6 +23,7 @@ use super::{
         walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
+    main_loop::emit_null_rows,
     plan::{
         Aggregate, Distinctness, EvalAt, NonFromClauseSubquery, SelectPlan, SubqueryEvalPhase,
         SubqueryOrigin, SubqueryState, TableReferences,
@@ -141,28 +143,11 @@ pub(super) fn emit_ungrouped_aggregation<'a>(
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
-            let (table_cursor_id, index_cursor_id) =
-                table_ref.resolve_cursors(program, OperationMode::SELECT)?;
-            for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
-                program.emit_insn(Insn::NullRow { cursor_id });
-            }
-            if let Table::FromClauseSubquery(subquery) = &table_ref.table {
-                if let Some(start_reg) = subquery.result_columns_start_reg {
-                    let num_cols = subquery.columns.len();
-                    if num_cols > 0 {
-                        program.emit_insn(Insn::Null {
-                            dest: start_reg,
-                            dest_end: if num_cols > 1 {
-                                Some(start_reg + num_cols - 1)
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        emit_null_rows(
+            program,
+            plan.table_references.joined_tables(),
+            &OperationMode::SELECT,
+        )?;
         // A result column subquery that runs inside the loop last ran for a
         // row that never reached the aggregate. Run it again so that it reads
         // the NULL row too.
@@ -501,6 +486,9 @@ pub(super) fn emit_aggregate_step(
     for i in 0..aggregate.args.len() {
         let src_reg = if aggregate.distinct_uses_order_key() {
             start
+        } else if aggregate.direct_arguments().is_some() {
+            // The WITHIN GROUP keys are the sorted arguments, and the row already computed them.
+            start + i
         } else {
             source.translate(program, tables, resolver, i)?
         };
@@ -612,10 +600,24 @@ pub(super) fn emit_aggregate_final(
         }
         _ => None,
     };
+    // PostgreSQL computes the direct arguments once per group, after the last row, also for a
+    // group with no rows. Example: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with
+    // 22003 in `SELECT ... FROM t WHERE false` too.
+    let direct_args = aggregate.direct_arguments().unwrap_or_default();
+    let direct_args_reg = if direct_args.is_empty() {
+        None
+    } else {
+        let first = program.alloc_registers(direct_args.len());
+        for (i, arg) in direct_args.iter().enumerate() {
+            translate_expr(program, Some(tables), arg, first + i, resolver)?;
+        }
+        Some(NonZeroUsize::new(first).expect("the first register of a program is 1"))
+    };
     program.emit_insn(Insn::AggFinal {
         register: target_register,
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
         collation,
+        direct_args_reg,
     });
     Ok(())
 }
@@ -712,7 +714,7 @@ pub(super) fn translate_aggregation_step(
         AggFunc::Dialect(aggregate) => {
             crate::turso_assert_eq!(
                 num_args,
-                aggregate.site.arguments.len(),
+                aggregate.row_arguments(),
                 "the call site of an aggregate has the type of each argument"
             );
             let expr_reg = contiguous_arguments(

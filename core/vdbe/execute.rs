@@ -3358,7 +3358,7 @@ fn build_constraint_violation_error(
         violation.kind = info.kind;
         violation.table_name = Some(info.table_name.as_str().to_string());
         violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index_name.clone_from(&info.index_name);
+        violation.index.clone_from(&info.index);
         violation.column_names = info
             .column_names
             .iter()
@@ -3368,7 +3368,7 @@ fn build_constraint_violation_error(
             violation.values = info
                 .violation_regs
                 .iter()
-                .map(|&reg| state.registers[reg].get_value().clone())
+                .map(|&reg| state.registers[reg as usize].get_value().clone())
                 .collect();
             violation.row_values = info.row_values;
         }
@@ -4121,8 +4121,14 @@ fn op_transaction_inner(
             OpTransactionState::Start => {
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
-                if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
-                {
+                // query_only refuses a statement that writes and a statement
+                // that starts a write transaction. COMMIT with change data
+                // capture does neither: it adds its commit record to the write
+                // transaction that is open.
+                let refused_by_query_only = conn.is_query_only()
+                    && (statement_writes_db
+                        || !matches!(conn.get_tx_state(), TransactionState::Write { .. }));
+                if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
@@ -5635,6 +5641,33 @@ pub(super) fn op_program(
                                 saved_last_insert_rowid,
                                 saved_last_changes_value,
                             );
+                            if !is_trigger
+                                && state.kept_fk_restrict_comes_first()
+                                && err.is_raised_by_statement()
+                            {
+                                // FIXME(pg-triggers): PostgreSQL queues the
+                                // RESTRICT checks and the actions of the keys
+                                // as trigger events, and runs them in queue
+                                // order at the end of the statement. The
+                                // events of a cascaded update go to the end
+                                // of the queue. So a RESTRICT violation that
+                                // a program at this depth or a smaller depth
+                                // kept, for an earlier row, comes before the
+                                // failure of this action. A RESTRICT violation
+                                // that this action kept comes after it. For
+                                // the keys of the same row, PostgreSQL fires
+                                // the triggers in the order in which the
+                                // constraints were created, so a CASCADE key
+                                // that was created before a RESTRICT key fails
+                                // first. This code checks the RESTRICT key
+                                // first and reports its violation. A queue of
+                                // trigger events for each statement would
+                                // replace this.
+                                let fk_error = state.immediate_foreign_key_error().expect(
+                                    "a kept RESTRICT violation always gives a pending FK error",
+                                );
+                                return Err(fk_error.into());
+                            }
                             return Err(err.into());
                         }
                     }
@@ -5790,7 +5823,7 @@ pub(super) fn op_real(
     let value = Double::non_nan(*value).unwrap_or_else(|| {
         // Only a dialect whose floats have NaN can have a NaN constant.
         turso_assert!(
-            connection.dialect_ref().nan_is_a_value(),
+            connection.dialect_ref().facts().values.nan_is_a_value,
             "f64 passed to op_real should be a valid Double"
         );
         Double::new(*value)
@@ -8966,7 +8999,7 @@ fn op_agg_step_dialect(
         }
         other => unreachable!("{other:?} is not a dialect aggregate's state"),
     };
-    let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
+    let args = &state.registers[data.col..data.col + aggregate.row_arguments()];
     group.0.step(&context, args)?;
     *state.registers.write(data.acc_reg) = Register::Aggregate(AggContext::Dialect(group));
     state.pc += 1;
@@ -9203,18 +9236,19 @@ pub(super) fn op_agg_final(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    let (acc_reg, dest_reg, func, collation) = match insn {
+    let (acc_reg, dest_reg, func, collation, direct_args_reg) = match insn {
         Insn::AggFinal {
             register,
             func,
             collation,
-        } => (*register, *register, func, collation),
+            direct_args_reg,
+        } => (*register, *register, func, collation, *direct_args_reg),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, collation),
+        } => (*acc_reg, *dest_reg, func, collation, None),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -9239,12 +9273,24 @@ pub(super) fn op_agg_final(
             &mut *state.registers.write(acc_reg),
             Register::Value(Value::Null),
         );
-        let value = match accumulator {
-            Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
+        let mut group = match accumulator {
+            Register::Aggregate(AggContext::Dialect(group)) => group.0,
             // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
+            Register::Value(Value::Null) => aggregate.func.start(&context)?,
             other => unreachable!("{other:?} is not a dialect aggregate's state"),
         };
+        let direct_args = match direct_args_reg {
+            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+            None => {
+                crate::turso_assert_eq!(
+                    aggregate.direct_count,
+                    0,
+                    "the direct arguments of an aggregate have registers"
+                );
+                &[]
+            }
+        };
+        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;
@@ -10303,7 +10349,8 @@ pub(super) fn op_function(
                     };
                     let rename_to =
                         normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces = connection.dialect().supports_namespaces();
+                    let supports_namespaces =
+                        connection.dialect().facts().schema.supports_namespaces;
                     let row_namespace =
                         crate::namespace::demangle_name(supports_namespaces, &name).0;
 
@@ -17069,11 +17116,7 @@ pub(super) fn op_alter_column(
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     // Use the connection's search order, as the statement did when it checked the column.
-    let search_order: Vec<_> = conn
-        .search_order()
-        .into_iter()
-        .map(|qualifier| qualifier.target)
-        .collect();
+    let search_order = conn.search_order_with_catalog();
     let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -17327,7 +17370,7 @@ pub(super) fn op_alter_column(
                     btree.replace_column_foreign_keys(
                         &new_name,
                         &definition.constraints,
-                        conn.dialect().supports_namespaces(),
+                        conn.dialect().facts().schema.supports_namespaces,
                     )?;
                 }
 
@@ -17633,13 +17676,16 @@ pub(super) fn op_dialect_array_open(
     let elements = array
         .ops
         .elements(&context, state.registers[*array_reg].get_value())?;
-    state.dialect_array_loops.insert(
-        *loop_reg,
-        DialectArrayLoop {
-            elements: elements.into_iter(),
-            kept: Vec::new(),
-        },
-    );
+    state
+        .dialect_array_loops
+        .get_or_insert_with(Box::default)
+        .insert(
+            *loop_reg,
+            DialectArrayLoop {
+                elements: elements.into_iter(),
+                kept: Vec::new(),
+            },
+        );
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -17661,7 +17707,8 @@ pub(super) fn op_dialect_array_next(
     );
     let array_loop = state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     match array_loop.elements.next() {
         Some(element) => {
@@ -17690,7 +17737,8 @@ pub(super) fn op_dialect_array_push(
     let value = state.registers[*value_reg].get_value().clone();
     state
         .dialect_array_loops
-        .get_mut(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.get_mut(loop_reg))
         .expect("DialectArrayOpen starts the loop")
         .kept
         .push(value);
@@ -17716,7 +17764,8 @@ pub(super) fn op_dialect_array_close(
     );
     let array_loop = state
         .dialect_array_loops
-        .remove(loop_reg)
+        .as_deref_mut()
+        .and_then(|loops| loops.remove(loop_reg))
         .expect("DialectArrayOpen starts the loop");
     let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
@@ -17900,6 +17949,12 @@ pub(super) fn op_fk_restrict(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(FkRestrict { constraint_info }, insn);
+    // The statement reports only the RESTRICT violation that PostgreSQL
+    // checks first, so do not build the error of one that comes later.
+    if state.kept_fk_restrict_comes_first() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let error = build_constraint_violation_error(
         program,
         state,
@@ -17909,17 +17964,15 @@ pub(super) fn op_fk_restrict(
     );
     // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
     // actions fires during row execution, while PostgreSQL checks every key
-    // at the end of the statement in its trigger queue. When no counted
-    // violation or pending action is open, fail immediately; otherwise record
-    // this RESTRICT violation so earlier actions and later repairs finish
-    // before statement end picks the earliest surviving violation. PostgreSQL
-    // also lets a later step of the statement remove the referencing row: it
-    // accepts `DELETE FROM t` when t references itself ON DELETE RESTRICT and
-    // the statement deletes the child row too, which fails here. A queue of
-    // trigger events for each statement would replace this.
-    if state.get_fk_immediate_violations_during_stmt() == 0 {
-        return Err(error.into());
-    }
+    // in its trigger queue at the end of the statement. So a unique or NOT
+    // NULL violation of a later row, or of the same row of ON CONFLICT DO
+    // UPDATE, comes first in PostgreSQL. Keep this RESTRICT violation, and
+    // let the end of the statement pick the earliest violation that is still
+    // open. PostgreSQL also lets a later step of the statement remove the
+    // referencing row: it accepts `DELETE FROM t` when t references itself ON
+    // DELETE RESTRICT and the statement deletes the child row too, which
+    // fails here. A queue of trigger events for each statement would replace
+    // this.
     state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -19737,6 +19790,12 @@ fn op_vacuum_into_inner(
                         ))
                         .into());
                     }
+                }
+
+                // SQLite refuses VACUUM INTO in query_only mode, because the copy
+                // needs a write transaction on the connection.
+                if connection.is_query_only() {
+                    return Err(LimboError::ReadOnly.into());
                 }
 
                 // Pin source metadata before building the output database. The

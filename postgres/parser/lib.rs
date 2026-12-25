@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cmdtag;
 pub mod copy;
@@ -6,6 +6,19 @@ mod create_function;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
+// A copy of the crate pg_query: see pg_query/VENDORED.md. The copy keeps the
+// upstream code. Thus rustfmt does not format it, and clippy allows the lints
+// that the upstream code breaks. The copy calls the C functions of
+// libpg_query, so it needs unsafe code.
+#[allow(unsafe_code)]
+#[allow(
+    clippy::clone_on_copy,
+    clippy::len_zero,
+    clippy::mem_replace_option_with_some,
+    clippy::redundant_field_names
+)]
+#[rustfmt::skip]
+pub mod pg_query;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
@@ -23,6 +36,8 @@ pub mod type_stmt;
 pub use pg_query_error::PgQueryError;
 
 mod pg_query_error {
+    use crate::pg_query;
+
     /// An error of pg_query, such as SQL that PostgreSQL's grammar refuses.
     /// It is built only from a `pg_query::Error`, so an error of the
     /// translator cannot take this form and lose its SQLSTATE.
@@ -354,7 +369,7 @@ fn sequence_name_text(parts: &[&str]) -> String {
 }
 
 /// The unqualified type names (byte offset and name) of a CREATE TABLE, ALTER TABLE, CREATE
-/// POLICY, CREATE INDEX or SELECT statement. These statements store their text. Empty for
+/// POLICY, CREATE INDEX or CREATE DOMAIN statement. These statements store their text. Empty for
 /// other statements.
 pub fn unqualified_type_names_of_table_statement(
     parse_result: &ParseResult,
@@ -369,8 +384,7 @@ pub fn unqualified_type_names_of_table_statement(
         Some(Node::AlterTableStmt(alter)) => serde_json::to_value(alter),
         Some(Node::CreatePolicyStmt(policy)) => serde_json::to_value(policy),
         Some(Node::IndexStmt(index)) => serde_json::to_value(index),
-        // A domain's CHECK condition, stored as the condition of a SELECT.
-        Some(Node::SelectStmt(select)) => serde_json::to_value(select),
+        Some(Node::CreateDomainStmt(domain)) => serde_json::to_value(domain),
         _ => return Vec::new(),
     }
     .expect("a parse tree serializes");
@@ -900,7 +914,8 @@ pub struct StringArgument {
 }
 
 /// The string constant arguments of the function calls in the stored expressions of a
-/// CREATE TABLE, ALTER TABLE, CREATE POLICY or CREATE INDEX statement. None for others.
+/// CREATE TABLE, ALTER TABLE, CREATE POLICY, CREATE INDEX or CREATE DOMAIN statement. None for
+/// others.
 pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<StringArgument> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -908,7 +923,8 @@ pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<St
             node @ (NodeEnum::CreateStmt(_)
             | NodeEnum::AlterTableStmt(_)
             | NodeEnum::CreatePolicyStmt(_)
-            | NodeEnum::IndexStmt(_)),
+            | NodeEnum::IndexStmt(_)
+            | NodeEnum::CreateDomainStmt(_)),
         ) = stmt.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
         {
             collect_stored_expressions(node, &mut stored);
@@ -1064,6 +1080,10 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         NodeEnum::ColumnDef(column) => {
             collect_default_constants(column.type_name.as_ref(), &column.constraints, stored);
             nodes(&column.constraints, stored);
+        }
+        NodeEnum::CreateDomainStmt(domain) => {
+            collect_default_constants(domain.type_name.as_ref(), &domain.constraints, stored);
+            nodes(&domain.constraints, stored);
         }
         NodeEnum::Constraint(constraint) => {
             if let Some(expr) = constraint.raw_expr.as_deref().and_then(|e| e.node.as_ref()) {
@@ -1466,7 +1486,14 @@ mod tests {
             constants(alter),
             [(alter.find("'t'").unwrap(), "t".to_string())]
         );
-        assert!(constants("CREATE DOMAIN d AS regclass DEFAULT 't'").is_empty());
+        let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (VALUE <> 'u'::regclass)";
+        assert_eq!(
+            constants(domain),
+            [
+                (domain.find("'t'").unwrap(), "t".to_string()),
+                (domain.find("'u'").unwrap(), "u".to_string()),
+            ]
+        );
         let default = "CREATE TABLE r (c regclass DEFAULT 't', d text DEFAULT 'u')";
         assert_eq!(
             constants(default),

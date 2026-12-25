@@ -8,6 +8,7 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
+use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
@@ -70,7 +71,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     }
     match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
         Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"))
+            return Err(ParseError::not_supported("a RETURN function body"));
         }
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
@@ -354,16 +355,16 @@ fn check_parameter_name(
 fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
-            return Err(ParseError::not_supported("an OUT parameter"))
+            return Err(ParseError::not_supported("an OUT parameter"));
         }
         FunctionParameterMode::FuncParamInout => {
-            return Err(ParseError::not_supported("an INOUT parameter"))
+            return Err(ParseError::not_supported("an INOUT parameter"));
         }
         FunctionParameterMode::FuncParamVariadic => {
-            return Err(ParseError::not_supported("a VARIADIC parameter"))
+            return Err(ParseError::not_supported("a VARIADIC parameter"));
         }
         FunctionParameterMode::FuncParamTable => {
-            return Err(ParseError::not_supported("RETURNS TABLE"))
+            return Err(ParseError::not_supported("RETURNS TABLE"));
         }
         FunctionParameterMode::FuncParamIn
         | FunctionParameterMode::FuncParamDefault

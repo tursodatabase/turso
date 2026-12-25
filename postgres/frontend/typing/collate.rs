@@ -192,10 +192,27 @@ impl ParseState<'_> {
                         loccontext.collation2,
                     );
                 }
-                Typed::Row { args, .. } => {
+                Typed::Row { args, .. } | Typed::WholeRow { fields: args, .. } => {
                     // A row has no collation, and its fields do not affect the node around it.
                     for arg in args {
                         self.assign_expr_collations(arg)?;
+                    }
+                    return Ok(());
+                }
+                Typed::RowCompare {
+                    left,
+                    right,
+                    input_collations,
+                    ..
+                } => {
+                    // Each pair gets the common collation of its two fields, or none when two
+                    // implicit collations conflict. The boolean result has no collation.
+                    input_collations.clear();
+                    for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+                        let mut pair = CollationState::new();
+                        self.merge_expr_collation(left, &mut pair)?;
+                        self.merge_expr_collation(right, &mut pair)?;
+                        input_collations.push(CollationId(pair.common_collation(self, true)?));
                     }
                     return Ok(());
                 }
@@ -561,9 +578,13 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::CaseTest { .. }
         | Typed::CoerceToDomainValue { .. }
         | Typed::Row { .. }
+        | Typed::WholeRow { .. }
         | Typed::BooleanTest { .. }
         | Typed::RowNullTest { .. }
         | Typed::SqlValueFunction { .. }
         | Typed::InlinableCall { .. } => {}
+        Typed::RowCompare { .. } => {
+            unreachable!("assign_collations_walker gives a row comparison its collations")
+        }
     }
 }

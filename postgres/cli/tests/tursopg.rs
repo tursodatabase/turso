@@ -1236,9 +1236,10 @@ impl PgTestClient {
         let mut all_bytes = Vec::new();
         loop {
             let mut tag = [0u8; 1];
-            if self.stream.read_exact(&mut tag).is_err() {
-                break;
-            }
+            // The server sends no ReadyForQuery if the test forgot a Sync.
+            self.stream
+                .read_exact(&mut tag)
+                .expect("the server must send ReadyForQuery");
             let mut len_buf = [0u8; 4];
             self.stream.read_exact(&mut len_buf).unwrap();
             let len = i32::from_be_bytes(len_buf) as usize;
@@ -1795,6 +1796,9 @@ fn wire_conditions_of_every_kind_report_bool() {
             let text = c.query_single_text(sql);
             assert!(text == "t" || text == "f", "{sql} printed {text}");
             c.send_extended(sql, true);
+            // Without a Sync the server sends no ReadyForQuery, and the read waits
+            // for its 5 second timeout.
+            c.send_message(b'S', &[]);
             let response = c.read_until_ready();
             assert_eq!(
                 extract_row_description_oids(&response),

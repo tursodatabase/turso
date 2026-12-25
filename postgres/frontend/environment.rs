@@ -73,6 +73,15 @@ impl PgEnvironment {
 }
 
 impl Environment for PgEnvironment {
+    fn searching(&self, path: &SearchPath) -> Arc<dyn Environment> {
+        Arc::new(Self::new(
+            &self.catalog,
+            path.clone(),
+            self.usage.clone(),
+            self.clock.clone(),
+        ))
+    }
+
     fn input(&self, input_function: Oid, text: &str, ioparam: Oid, typmod: i32) -> Result<Datum> {
         let call = |clock_shift: i64| {
             let session = ShiftedClock {
@@ -360,8 +369,10 @@ mod tests {
         let catalog = PgCatalog::default();
         // count(*) runs int8inc from the initial value 0. Both have ports.
         assert!(has_implementation(&catalog, 2803));
-        // percentile_disc is an ordered-set aggregate.
-        assert!(!has_implementation(&catalog, 3972));
+        // The ordered-set aggregate percentile_disc(float8) has ports.
+        assert!(has_implementation(&catalog, 3972));
+        // The hypothetical-set aggregate rank("any").
+        assert!(!has_implementation(&catalog, 3986));
     }
 
     #[test]

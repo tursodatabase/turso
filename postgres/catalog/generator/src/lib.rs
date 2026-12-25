@@ -55,10 +55,27 @@
 //! built-in rows gets an empty table. A catalog gets a lookup by oid when
 //! a unique index of the file is on its first column alone.
 //!
-//! The struct of `pg_type` has a type parameter for its texts, so that the
-//! frontend keeps the rows that statements store as `PgType<String>`. Its
-//! `write_values` writes such a row in the form of the built-in rows, and
-//! `from_values` reads it back from these values.
+//! # A row that a statement stores
+//!
+//! The struct of each catalog also makes the rows that statements store.
+//! The generator writes the same code for each catalog, and only the
+//! columns of the catalog decide what it writes:
+//!
+//! - A catalog with a text column gets a struct with a type parameter for
+//!   its texts: `PgClass<S = &'static str>`. `PgClass` is a built-in row,
+//!   and `PgClass<String>` is a row that owns its texts. A text column is a
+//!   `name`, `text` or `pg_node_tree` column, or a column of a type that the
+//!   generator does not read, such as `timestamptz`. A catalog without a
+//!   text column, such as `pg_depend`, gets a struct without a parameter,
+//!   which is both forms.
+//! - The owning form implements `StoredRow` of `turso_pg_catalog`.
+//!   `write_values` writes the row in the form of the built-in rows,
+//!   `from_values` reads the row back from these values, and `as_ref` gives
+//!   the row with its texts borrowed: `PgClass<&str>`.
+//!
+//! A list field (a vector or an array) holds the static elements of a
+//! built-in row in each form. An owning row thus cannot hold a new list,
+//! and `from_values` gives None for a row with a list that is not NULL.
 //!
 //! # The catalog as a SQLite table
 //!
