@@ -210,6 +210,7 @@ pub fn sync_database_file_paths(main_db_path: &str) -> Vec<String> {
         create_revert_db_wal_path(main_db_path),
         create_meta_path(main_db_path),
         create_changes_path(main_db_path),
+        create_bootstrap_marker_path(main_db_path),
         // MVCC may be selected only after the remote protocol is known.
         create_main_db_log_path(main_db_path),
         create_replace_base_marker_path(main_db_path),
@@ -237,6 +238,9 @@ fn create_meta_path(main_db_path: &str) -> String {
 }
 fn create_changes_path(main_db_path: &str) -> String {
     format!("{main_db_path}-changes")
+}
+fn create_bootstrap_marker_path(main_db_path: &str) -> String {
+    format!("{main_db_path}-bootstrap")
 }
 fn create_replace_base_marker_path(main_db_path: &str) -> String {
     format!("{main_db_path}-replace-base-apply")
@@ -1188,6 +1192,44 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
     ) -> Result<DatabaseMetadata> {
         tracing::info!("bootstrap_db(path={}): opts={:?}", main_db_path, opts);
         let local_crypto = opts.local_encryption_context()?;
+        let nonempty = meta.is_none()
+            && io
+                .try_open(main_db_path)?
+                .map(|file| file.size())
+                .transpose()?
+                .is_some_and(|size| size != 0);
+        // While the initial download is incomplete even sqlite_schema may
+        // have missing pages. Only a full bootstrap can retry that download.
+        const DOWNLOADING: &[u8] = b"turso-bootstrap-v1";
+        let marker = (!is_memory(main_db_path)).then(|| create_bootstrap_marker_path(main_db_path));
+        let retry_download = if let Some(marker) = &marker {
+            match full_read(
+                coro,
+                Some(io.clone()),
+                sync_engine_io.io.clone(),
+                marker,
+                true,
+            )
+            .await?
+            .as_deref()
+            {
+                None | Some([]) => false,
+                // Either metadata was published or no pages arrived.
+                Some(DOWNLOADING) if meta.is_some() || !nonempty => {
+                    remove_file_if_present(coro, &io, marker).await?;
+                    false
+                }
+                Some(DOWNLOADING) if opts.bootstrap_if_empty => true,
+                _ if meta.is_some() => false,
+                _ => {
+                    return Err(Error::DatabaseSyncEngineError(format!(
+                        "cannot open unfinished bootstrap: {marker}"
+                    )))
+                }
+            }
+        } else {
+            false
+        };
         if local_crypto.is_some() && meta.is_none() {
             if !opts.bootstrap_if_empty
                 || opts
@@ -1241,36 +1283,40 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 }
             }
         }
-        if meta.is_none() {
-            let nonempty = io
-                .try_open(main_db_path)?
-                .map(|file| file.size())
-                .transpose()?
-                .is_some_and(|size| size != 0);
-            if nonempty {
-                // Omitting the local key must not let bootstrap overwrite encrypted data.
-                let plaintext_magic = DatabaseHeader::default().magic;
-                let header = Arc::new(Buffer::new_temporary(plaintext_magic.len()));
-                let file = io.open_file(main_db_path, OpenFlags::ReadOnly, false)?;
-                let read_file = file.clone();
-                let completion = file.pread(
-                    0,
-                    Completion::new_read(header.clone(), move |result| {
-                        let _keep_alive = &read_file;
-                        if let Ok((buffer, length)) = result {
-                            if length as usize != buffer.len() {
-                                buffer.as_mut_slice().fill(0);
-                            }
+        let marker = marker.filter(|_| local_crypto.is_none());
+        if nonempty {
+            // Omitting the local key must not let bootstrap overwrite encrypted data.
+            let plaintext_magic = DatabaseHeader::default().magic;
+            let header = Arc::new(Buffer::new_temporary(plaintext_magic.len()));
+            let file = io.open_file(main_db_path, OpenFlags::ReadOnly, false)?;
+            let read_file = file.clone();
+            let completion = file.pread(
+                0,
+                Completion::new_read(header.clone(), move |result| {
+                    let _keep_alive = &read_file;
+                    if let Ok((buffer, length)) = result {
+                        if length as usize != buffer.len() {
+                            buffer.as_mut_slice().fill(0);
                         }
-                        None
-                    }),
-                )?;
-                wait_file_completion(coro, &completion).await?;
-                if header.as_slice() != plaintext_magic
-                    && (!opts.bootstrap_if_empty || !bootstrap_file_is_zeroed(coro, &file).await?)
-                {
-                    return Err(LimboError::NotADB.into());
-                }
+                    }
+                    None
+                }),
+            )?;
+            wait_file_completion(coro, &completion).await?;
+            if header.as_slice() == plaintext_magic {
+                Self::check_for_existing_replica(
+                    coro,
+                    &io,
+                    main_db_path,
+                    file,
+                    opts,
+                    retry_download,
+                )
+                .await?;
+            } else if !opts.bootstrap_if_empty
+                || !bootstrap_range_is_zeroed(coro, &file, 0..file.size()?).await?
+            {
+                return Err(LimboError::NotADB.into());
             }
         }
         let meta_path = create_meta_path(main_db_path);
@@ -1330,6 +1376,19 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             }
             None if opts.bootstrap_if_empty => {
                 let client_unique_id = format!("{}-{}", opts.client_name, uuid::Uuid::new_v4());
+                if let Some(marker) = marker.as_ref().filter(|_| !retry_download) {
+                    full_write(
+                        coro,
+                        io.clone(),
+                        sync_engine_io.io.clone(),
+                        marker,
+                        true,
+                        DOWNLOADING.to_vec(),
+                    )
+                    .await?;
+                    sync_path_if_present(coro, &io, marker).await?;
+                    sync_parent_dir(marker)?;
+                }
                 let (revision, detected_protocol) = bootstrap_db_file(
                     &SyncOperationCtx::new(
                         coro,
@@ -1384,6 +1443,10 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     meta.dump_with_encryption(local_crypto.as_ref())?,
                 )
                 .await?;
+                if let Some(marker) = &marker {
+                    // Clear the marker durably before this replica can record local edits.
+                    remove_file_if_present(coro, &io, marker).await?;
+                }
                 // todo: what happen if we will actually update the metadata on disk but fail and so in memory state will not be updated
                 meta
             }
@@ -1451,6 +1514,97 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         }
 
         Ok(meta)
+    }
+
+    // A failed initial download can leave a database without metadata. Once
+    // capture starts, a new client ID could resend previously pushed changes.
+    async fn check_for_existing_replica<Ctx>(
+        coro: &Coro<Ctx>,
+        io: &Arc<dyn turso_core::IO>,
+        path: &str,
+        file: Arc<dyn turso_core::File>,
+        opts: &DatabaseSyncEngineOpts,
+        retry_download: bool,
+    ) -> Result<()> {
+        use turso_core::mvcc::persistent_storage::{DurableStorage, Storage};
+        use turso_core::storage::database::DatabaseFile;
+
+        let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .storage(Arc::new(DatabaseFile::new(file.clone())))
+            .flags(OpenFlags::ReadOnly)
+            .db_opts(opts.db_opts);
+        let db = match Self::open_unregistered(coro, io, path, &options).await {
+            // A downloaded MVCC database has no local log yet. Inspect its
+            // schema with an empty log without changing files on disk.
+            Err(Error::TursoError(LimboError::CompletionError(
+                turso_core::CompletionError::IOError(std::io::ErrorKind::NotFound, _),
+            ))) if io.try_open(&create_main_db_log_path(path))?.is_none() => {
+                let memory: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+                let log = memory.create("bootstrap-log")?;
+                let storage: Arc<dyn DurableStorage> = Arc::new(Storage::new(log, memory, None));
+                Self::open_unregistered(coro, io, path, &options.durable_storage(storage)).await
+            }
+            result => result,
+        };
+        let db = match db {
+            // Legacy exports can stop after the SQLite magic but before the
+            // page size or the rest of a page. A partial schema can also
+            // contain incomplete SQL or refer to a missing page.
+            Err(
+                err @ Error::TursoError(
+                    LimboError::Corrupt(_)
+                    | LimboError::LexerError(_)
+                    | LimboError::ParseError(_)
+                    | LimboError::NotADB
+                    | LimboError::CompletionError(
+                        turso_core::CompletionError::ShortRead { .. }
+                        | turso_core::CompletionError::ChecksumMismatch { .. }
+                        | turso_core::CompletionError::IOError(std::io::ErrorKind::UnexpectedEof, _),
+                    ),
+                ),
+            ) => {
+                if !retry_download {
+                    return Err(Error::DatabaseSyncEngineError(format!(
+                        "cannot read the schema of {path} without sync metadata. Preserve the files for recovery and sync to a new path. {err}"
+                    )));
+                }
+                // Checksums are verified before short reads are reported.
+                // Only a partial page or a zero placeholder indicates a missing page.
+                if let Error::TursoError(LimboError::CompletionError(
+                    turso_core::CompletionError::ChecksumMismatch { page_id, .. },
+                )) = &err
+                {
+                    let end = *page_id as u64 * PAGE_SIZE as u64;
+                    if file.size()? >= end
+                        && !bootstrap_range_is_zeroed(coro, &file, end - PAGE_SIZE as u64..end)
+                            .await?
+                    {
+                        return Err(err);
+                    }
+                }
+                // The initial download writes only the main file. A journal
+                // can contain local edits even when the schema is unreadable.
+                for journal in [create_main_db_wal_path(path), create_main_db_log_path(path)] {
+                    if let Some(file) = io.try_open(&journal)? {
+                        if file.size()? != 0 {
+                            return Err(err);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            result => result?,
+        };
+        if db
+            .clone_schema()
+            .has_table(turso_core::NamespaceId::ROOT, "turso_cdc")
+        {
+            return Err(Error::DatabaseSyncEngineError(format!(
+                "missing or empty sync metadata for existing replica: {}",
+                create_meta_path(path)
+            )));
+        }
+        Ok(())
     }
 
     pub fn init_db_storage(
@@ -1683,34 +1837,40 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         &self,
         coro: &Coro<Ctx>,
     ) -> Result<Arc<turso_core::Connection>> {
-        let db = {
-            let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
-                .storage(self.db_file.clone())
-                .wal_path(self.revert_db_wal_path.clone())
-                .flags(OpenFlags::Create)
-                .db_opts(self.opts.db_opts)
-                .encryption(self.opts.local_options());
-            let mut state = OpenDbAsyncState::new();
-            loop {
-                match turso_core::Database::do_open_async(
-                    &mut state,
-                    self.io.clone(),
-                    &self.main_db_path,
-                    &options,
-                )? {
-                    turso_core::IOResult::Done(db) => break db,
-                    turso_core::IOResult::IO(io_completion) => {
-                        while !io_completion.finished() {
-                            coro.yield_(SyncEngineIoResult::IO).await?;
-                        }
-                        continue;
-                    }
-                }
-            }
-        };
+        let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .storage(self.db_file.clone())
+            .wal_path(self.revert_db_wal_path.clone())
+            .flags(OpenFlags::Create)
+            .db_opts(self.opts.db_opts)
+            .encryption(self.opts.local_options());
+        let db = Self::open_unregistered(coro, &self.io, &self.main_db_path, &options).await?;
         let conn = db.connect(self.opts.connect_options())?;
         conn.wal_auto_actions_disable();
         Ok(conn)
+    }
+
+    // Neither the read-only schema check nor the revert WAL should be
+    // visible to other connections through the database registry.
+    async fn open_unregistered<Ctx>(
+        coro: &Coro<Ctx>,
+        io: &Arc<dyn turso_core::IO>,
+        path: &str,
+        options: &turso_core::OpenOptions,
+    ) -> Result<Arc<turso_core::Database>> {
+        let mut state = OpenDbAsyncState::new();
+        loop {
+            match turso_core::Database::do_open_async(&mut state, io.clone(), path, options)? {
+                turso_core::IOResult::Done(db) => return Ok(db),
+                turso_core::IOResult::IO(completion) => {
+                    while !completion.finished() {
+                        coro.yield_(SyncEngineIoResult::IO).await?;
+                    }
+                    if let Some(err) = completion.get_error() {
+                        return Err(LimboError::from(err).into());
+                    }
+                }
+            }
+        }
     }
 
     async fn checkpoint_passive<Ctx>(&self, coro: &Coro<Ctx>) -> Result<SyncedWalCheckpoint> {
@@ -3793,16 +3953,17 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
 
 // Bootstrap resizes the file before receiving its first page. A retry may
 // overwrite that zero placeholder, but must preserve any nonzero contents.
-async fn bootstrap_file_is_zeroed<Ctx>(
+async fn bootstrap_range_is_zeroed<Ctx>(
     coro: &Coro<Ctx>,
     file: &Arc<dyn turso_core::File>,
+    mut range: std::ops::Range<u64>,
 ) -> Result<bool> {
-    let buffer = Arc::new(Buffer::new_temporary(64 * 1024));
+    let size = (range.end - range.start).min(64 * 1024) as usize;
+    let buffer = Arc::new(Buffer::new_temporary(size));
     let read_len = Arc::new(AtomicUsize::new(0));
-    let mut offset = 0;
-    loop {
+    while !range.is_empty() {
         let completion = file.pread(
-            offset,
+            range.start,
             Completion::new_read(buffer.clone(), {
                 let read_len = read_len.clone();
                 let read_file = file.clone();
@@ -3821,14 +3982,12 @@ async fn bootstrap_file_is_zeroed<Ctx>(
             .as_slice()
             .get(..length)
             .ok_or_else(|| Error::IoError("invalid bootstrap file read length".into()))?;
-        if bytes.iter().any(|byte| *byte != 0) {
+        if length == 0 || bytes.iter().any(|byte| *byte != 0) {
             return Ok(false);
         }
-        if length == 0 {
-            return Ok(true);
-        }
-        offset += length as u64;
+        range.start += length as u64;
     }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3889,6 +4048,7 @@ mod tests {
                 "replica.sqlite-wal-revert",
                 "replica.sqlite-info",
                 "replica.sqlite-changes",
+                "replica.sqlite-bootstrap",
                 "replica.db-log",
                 "replica.sqlite-replace-base-apply",
                 "replica.sqlite-replace-base-apply-main-db.backup",

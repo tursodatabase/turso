@@ -1308,6 +1308,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_can_start_offline_after_download_failed_before_first_page() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local.db");
+        let builder = || super::Builder::new_remote(path.to_str().unwrap());
+        // No URL is available for the initial download.
+        assert!(builder().build().await.is_err());
+        assert!(dir.path().join("local.db-bootstrap").exists());
+        builder().bootstrap_if_empty(false).build().await.unwrap();
+        assert!(!dir.path().join("local.db-bootstrap").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_metadata_loss_does_not_assign_a_new_client_id() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local.db");
+        let info = dir.path().join("local.db-info");
+        let builder = || {
+            super::Builder::new_remote(path.to_str().unwrap())
+                .with_remote_url("http://localhost:1")
+                .bootstrap_if_empty(false)
+        };
+        let db = builder().build().await.unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute("CREATE TABLE t(x)", ()).await.unwrap();
+        conn.execute("INSERT INTO t VALUES (42)", ()).await.unwrap();
+        drop((conn, db));
+        let original = std::fs::read(&info).unwrap();
+
+        for empty in [true, false] {
+            if empty {
+                std::fs::write(&info, []).unwrap();
+            } else {
+                std::fs::remove_file(&info).unwrap();
+            }
+            let Err(err) = builder().build().await else {
+                panic!("reopened a replica with a new sync identity");
+            };
+            assert!(
+                err.to_string().contains("missing or empty sync metadata"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read(&info).ok(), empty.then(Vec::new));
+        }
+        std::fs::write(&info, original).unwrap();
+        let db = builder().build().await.unwrap();
+        let conn = db.connect().await.unwrap();
+        let rows = conn.query("SELECT x FROM t", ()).await.unwrap();
+        assert_eq!(
+            all_rows(rows).await.unwrap(),
+            vec![vec![Value::Integer(42)]]
+        );
+    }
+
+    #[tokio::test]
     async fn local_encryption_requires_a_shared_cipher_before_io() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("missing-cipher.db");
