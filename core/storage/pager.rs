@@ -6513,7 +6513,7 @@ impl Pager {
     /// Makes the next statement write page 1 again if its allocation did not
     /// finish. The write can have failed, or a checkpoint can truncate the file
     /// before the next statement runs.
-    fn reset_page1_allocation(&self) {
+    pub(crate) fn reset_page1_allocation(&self) {
         let mut state = self.allocate_page1_state.write();
         if !matches!(*state, AllocatePage1State::Done) {
             *state = AllocatePage1State::Start;
