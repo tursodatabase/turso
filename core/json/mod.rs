@@ -20,8 +20,8 @@ use cache::CachedJsonPath;
 pub use cache::JsonCacheCell;
 pub use jsonb::PathOperationMode;
 use jsonb::{
-    find_path_element, jsonb_error_position, unescape_string, utf8_lossy, validate_jsonb,
-    ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget,
+    find_path_element, json_text_may_nest_too_deep, jsonb_error_position, unescape_string,
+    utf8_lossy, validate_jsonb, ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget,
 };
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -48,7 +48,14 @@ pub enum OutputVariant {
 
 pub(crate) fn get_json(json_value: &Value, indent: Option<&str>) -> crate::Result<Value> {
     match json_value {
-        Value::Text(ref t) if t.subtype == TextSubtype::Json && indent.is_none() => {
+        // json_array(), json_object() and json_group_array() can return text
+        // that is nested deeper than the limit. SQLite parses that text again
+        // and fails, so such text is not returned as it is.
+        Value::Text(ref t)
+            if t.subtype == TextSubtype::Json
+                && indent.is_none()
+                && !json_text_may_nest_too_deep(t.as_str().as_bytes()) =>
+        {
             // optimization: once we know the subtype is a valid JSON, we do not have
             // to go through parsing JSON and serializing it back to string
             Ok(json_value.to_owned())
