@@ -2533,6 +2533,7 @@ impl Connection {
         // and cleans up pager checkpoint state if we bail out mid-flight.
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
         if let Some(mv_store) = self.mv_store().as_ref() {
+            mv_store.check_bootstrapped()?;
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(
                     matches!(

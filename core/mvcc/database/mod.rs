@@ -4832,6 +4832,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     exclusive_tx: AtomicU64,
     commit_coordinator: Arc<CommitCoordinator>,
     global_header: Arc<RwLock<Option<DatabaseHeader>>>,
+    /// Whether [`MvStore::bootstrap_nonblock`] has finished. `PRAGMA journal_mode`
+    /// installs the store before that, so other connections can see it unfinished.
+    bootstrapped: AtomicBool,
     /// Held by checkpoints only during the brief in-memory publish phase; the I/O-heavy
     /// MvStore → WAL write-out runs unlocked, so concurrent `BEGIN CONCURRENT`s aren't
     /// blocked. Phases: (unlocked) snapshot + collect + write + commit pager txn;
@@ -5050,6 +5053,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             exclusive_tx: AtomicU64::new(NO_EXCLUSIVE_TX),
             commit_coordinator: Arc::new(CommitCoordinator::new()),
             global_header: Arc::new(RwLock::new(None)),
+            bootstrapped: AtomicBool::new(false),
             backfill_floor: Arc::new(RwLock::new(WalPos::ORIGIN)),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
@@ -5695,9 +5699,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         let header = return_if_io!(pager.with_header(|header| *header));
                         self.global_header.write().replace(header);
                     }
+                    self.bootstrapped.store(true, Ordering::Release);
                     return Ok(IOResult::Done(()));
                 }
             }
+        }
+    }
+
+    pub(crate) fn is_bootstrapped(&self) -> bool {
+        self.bootstrapped.load(Ordering::Acquire)
+    }
+
+    /// Returns `Busy` while `PRAGMA journal_mode` sets up this store.
+    pub(crate) fn check_bootstrapped(&self) -> Result<()> {
+        if self.is_bootstrapped() {
+            Ok(())
+        } else {
+            Err(LimboError::Busy)
         }
     }
 
@@ -7313,9 +7331,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         } else {
             let header = self.global_header.read();
             tracing::debug!("with_header read: header={:?}", header);
-            Ok(f(header.as_ref().ok_or_else(|| {
-                LimboError::InternalError("global_header not initialized".to_string())
-            })?))
+            // The header is missing only while the store is set up.
+            Ok(f(header.as_ref().ok_or(LimboError::Busy)?))
         }
     }
 
