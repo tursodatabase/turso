@@ -4786,8 +4786,7 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
-                let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
+                let mut visible_columns = check.command_table_visible_columns(tbl_name);
                 if let Some(from_clause) = from {
                     if let Some(bad) = check.joined_tables(from_clause, &visible_columns)? {
                         return Ok(Some(bad));
@@ -4825,10 +4824,9 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
                 if let Some(ref where_expr) = where_clause {
                     if let Some(bad) =
-                        check.expr(where_expr, cmd_table_cols.as_deref().unwrap_or(&[]))?
+                        check.expr(where_expr, &check.command_table_visible_columns(tbl_name))?
                     {
                         return Ok(Some(bad));
                     }
@@ -5381,10 +5379,7 @@ impl DropColumnCheck<'_> {
                             || normalize_ident(rules, qualified_name.name.as_str()),
                             |alias| normalize_ident(rules, alias.name().as_str()),
                         );
-                        let mut visible = columns.clone();
-                        visible
-                            .extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
-                        visible
+                        with_qualified_names(columns, &qualifier)
                     }
                     None => self.qualified_table_visible_columns(qualified_name, alias.as_ref()),
                 }
@@ -5392,9 +5387,24 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::Select { .. } => self
-                .select_table_column_names(select_table)
-                .unwrap_or_default(),
+            // As in SQLite, the alias of a subquery names its columns, also
+            // when the alias is the name of a table, as `t` in `SELECT t.c
+            // FROM (SELECT c FROM u) AS t`.
+            ast::SelectTable::Select { alias, .. } => {
+                let columns = self
+                    .select_table_column_names(select_table)
+                    .unwrap_or_default();
+                match alias {
+                    Some(alias) => with_qualified_names(
+                        columns,
+                        &normalize_ident(
+                            self.resolver.schema().ident_rules(),
+                            alias.name().as_str(),
+                        ),
+                    ),
+                    None => columns,
+                }
+            }
             ast::SelectTable::Sub(from_clause, _) => self.columns_visible_in_from(from_clause),
         }
     }
@@ -5419,8 +5429,7 @@ impl DropColumnCheck<'_> {
             },
             |alias| normalize_ident(self.resolver.schema().ident_rules(), alias.name().as_str()),
         );
-        let mut visible = columns.clone();
-        visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+        let mut visible = with_qualified_names(columns.clone(), &qualifier);
         if alias.is_none() {
             if let Some(db_name) = &qualified_name.namespace {
                 let database =
@@ -5543,6 +5552,22 @@ impl DropColumnCheck<'_> {
         None
     }
 
+    /// The names that read the columns of `tbl_name`, the table of an UPDATE
+    /// or DELETE of the trigger, as `a` and `t.a`. As in SQLite's
+    /// lookupName, a name such as `t.a` in a subquery names the column of
+    /// the table also when a FROM item of the subquery is named `t` and has
+    /// no column `a`.
+    fn command_table_visible_columns(&self, tbl_name: &ast::Name) -> Vec<String> {
+        self.table_columns(tbl_name.as_str(), None)
+            .map(|columns| {
+                with_qualified_names(
+                    columns,
+                    &normalize_ident(self.resolver.schema().ident_rules(), tbl_name.as_str()),
+                )
+            })
+            .unwrap_or_default()
+    }
+
     /// Gets the column names of a table or view, from the post-drop table if
     /// it is the altered table, also in the bodies of views.
     fn table_columns(
@@ -5610,6 +5635,18 @@ impl DropColumnCheck<'_> {
             })
         })
     }
+}
+
+/// `columns`, the names of the columns of a FROM item, and each of them with
+/// the qualifier `qualifier`, as `t.a`: the names that read these columns.
+fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
+    let qualified: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{qualifier}.{column}"))
+        .collect();
+    let mut names = columns;
+    names.extend(qualified);
+    names
 }
 
 fn trigger_table_namespace(
