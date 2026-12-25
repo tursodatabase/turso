@@ -3321,6 +3321,12 @@ impl Program {
                         };
                     }
                     let result = match insn {
+                        // An unoptimized build gives the locals of each inlined
+                        // opcode their own stack space, and each level of nested
+                        // programs has a frame of this loop on the stack.
+                        _ if cfg!(debug_assertions) => {
+                            insn.to_function()(program, state, insn, connection, pager)
+                        }
                         Insn::Next { .. } => step_inline!(execute::op_next),
                         Insn::ResultRow { .. } => step_inline!(execute::op_result_row),
                         Insn::Column { .. } => step_inline!(execute::op_column),
