@@ -1333,55 +1333,64 @@ fn invalid_integer(serial_type: u8) -> Result<i64> {
     }
 }
 
+/// Scatters the low 56 bits of `x` into the low 7 bits of each of the 8 bytes.
+#[inline(always)]
+const fn scatter56(x: u64) -> u64 {
+    let a = ((x & 0x00FF_FFFF_F000_0000) << 4) | (x & 0x0000_0000_0FFF_FFFF);
+    let b = ((a & 0x0FFF_C000_0FFF_C000) << 2) | (a & 0x0000_3FFF_0000_3FFF);
+    ((b & 0x3F80_3F80_3F80_3F80) << 1) | (b & 0x007F_007F_007F_007F)
+}
+
+/// Gathers the low 7 bits of each of the 8 bytes of `w` into the low 56 bits.
+#[inline(always)]
+const fn gather56(w: u64) -> u64 {
+    let x = w & 0x7F7F_7F7F_7F7F_7F7F;
+    let a = ((x & 0x7F00_7F00_7F00_7F00) >> 1) | (x & 0x007F_007F_007F_007F);
+    let b = ((a & 0x3FFF_0000_3FFF_0000) >> 2) | (a & 0x0000_3FFF_0000_3FFF);
+    ((b & 0x0FFF_FFFF_0000_0000) >> 4) | (b & 0x0000_0000_0FFF_FFFF)
+}
+
 /// Reads varint integer from the buffer.
 /// This function is similar to `sqlite3GetVarint32`
 #[inline(always)]
 pub fn read_varint(buf: &[u8]) -> Result<(u64, usize)> {
-    match buf {
-        [b0, ..] if *b0 < 0x80 => return Ok((*b0 as u64, 1)),
-        [b0, b1, ..] if *b1 < 0x80 => {
-            return Ok(((((*b0 & 0x7f) as u64) << 7) | *b1 as u64, 2));
-        }
-        [b0, b1, b2, ..] if *b2 < 0x80 => {
-            return Ok((
-                (((*b0 & 0x7f) as u64) << 14) | (((*b1 & 0x7f) as u64) << 7) | *b2 as u64,
-                3,
-            ));
-        }
-        _ => {}
+    let Some(&b0) = buf.first() else {
+        mark_unlikely();
+        crate::bail_corrupt_error!("Invalid varint");
+    };
+    if b0 < 0x80 {
+        return Ok((b0 as u64, 1));
     }
-    let mut v: u64 = 0;
-    for i in 0..8 {
-        match buf.get(i) {
-            Some(c) => {
-                v = (v << 7) + (c & 0x7f) as u64;
-                if (c & 0x80) == 0 {
-                    return Ok((v, i + 1));
-                }
-            }
-            None => {
-                mark_unlikely();
-                crate::bail_corrupt_error!("Invalid varint");
-            }
+    if buf.len() >= 9 {
+        let w = u64::from_be_bytes(buf[..8].try_into().unwrap());
+        let term = (!w) & 0x8080_8080_8080_8080;
+        if term != 0 {
+            let len = (term.leading_zeros() as usize >> 3) + 1;
+            let v = gather56(w >> ((8 - len) << 3));
+            return Ok((v, len));
         }
-    }
-    match buf.get(8) {
-        Some(&c) => {
-            // Values requiring 9 bytes must have non-zero in the top 8 bits (value >= 1<<56).
-            // Since the final value is `(v<<8) + c`, the top 8 bits (v >> 48) must not be 0.
-            // If those are zero, this should be treated as corrupt.
-            // Perf? the comparison + branching happens only in parsing 9-byte varint which is rare.
-            if unlikely((v >> 48) == 0) {
-                bail_corrupt_error!("Invalid varint");
-            }
-            v = (v << 8) + c as u64;
-            Ok((v, 9))
-        }
-        None => {
-            mark_unlikely();
+        let v = gather56(w);
+        // Values requiring 9 bytes must have non-zero in the top 8 bits (value >= 1<<56).
+        // Since the final value is `(v<<8) + c`, the top 8 bits (v >> 48) must not be 0.
+        // If those are zero, this should be treated as corrupt.
+        if unlikely((v >> 48) == 0) {
             bail_corrupt_error!("Invalid varint");
         }
+        return Ok(((v << 8) | buf[8] as u64, 9));
     }
+    read_varint_short(buf)
+}
+
+#[cold]
+fn read_varint_short(buf: &[u8]) -> Result<(u64, usize)> {
+    let mut v: u64 = 0;
+    for (i, &c) in buf.iter().enumerate() {
+        v = (v << 7) | (c & 0x7f) as u64;
+        if (c & 0x80) == 0 {
+            return Ok((v, i + 1));
+        }
+    }
+    bail_corrupt_error!("Invalid varint");
 }
 
 #[inline(always)]
@@ -1435,6 +1444,12 @@ pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
     Ok(Some((v, 9)))
 }
 
+#[inline(always)]
+const fn varint_len_raw(value: u64) -> usize {
+    let msb = 63 - (value | 1).leading_zeros();
+    ((msb * 9 + 72) >> 6) as usize
+}
+
 /// Compute the length of a varint encoding for a given u64 value.
 ///
 /// SQLite varint: bytes 1-8 each carry 7 payload bits (56 total).
@@ -1443,20 +1458,13 @@ pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
 #[inline(always)]
 #[turso_macros::spec(ensures: |out| *out == write_varint(&mut [0u8; 9], value))]
 pub(crate) fn varint_len(value: u64) -> usize {
-    if value <= 0x7f {
-        1
-    } else if value > (1u64 << 56) - 1 {
-        9
-    } else {
-        let bits = 64 - value.leading_zeros() as usize;
-        bits.div_ceil(7)
-    }
+    varint_len_raw(value)
 }
 
 #[inline]
 pub fn write_varint(buf: &mut [u8], value: u64) -> usize {
     if value <= 0x7f {
-        buf[0] = (value & 0x7f) as u8;
+        buf[0] = value as u8;
         return 1;
     }
 
@@ -1466,30 +1474,42 @@ pub fn write_varint(buf: &mut [u8], value: u64) -> usize {
         return 2;
     }
 
-    let mut value = value;
-    if (value & ((0xff000000_u64) << 32)) > 0 {
+    if value > 0x00ff_ffff_ffff_ffff {
+        let hi = scatter56(value >> 8) | 0x8080_8080_8080_8080;
+        buf[..8].copy_from_slice(&hi.to_be_bytes());
         buf[8] = value as u8;
-        value >>= 8;
-        for i in (0..8).rev() {
-            buf[i] = ((value & 0x7f) | 0x80) as u8;
-            value >>= 7;
-        }
         return 9;
     }
 
-    let mut encoded: [u8; 9] = [0; 9];
-    let mut bytes = value;
-    let mut n = 0;
-    while bytes != 0 {
-        let v = 0x80 | (bytes & 0x7f);
-        encoded[n] = v as u8;
-        bytes >>= 7;
-        n += 1;
+    let n = varint_len_raw(value);
+    let packed = (scatter56(value) | 0x8080_8080_8080_8000).to_be_bytes();
+    buf[..n].copy_from_slice(&packed[8 - n..]);
+    n
+}
+
+#[inline(always)]
+fn write_varint9(buf: &mut [u8; 9], value: u64) -> usize {
+    if value <= 0x7f {
+        buf[0] = value as u8;
+        return 1;
     }
-    encoded[0] &= 0x7f;
-    for i in 0..n {
-        buf[i] = encoded[n - 1 - i];
+
+    if value <= 0x3fff {
+        buf[0] = (((value >> 7) & 0x7f) | 0x80) as u8;
+        buf[1] = (value & 0x7f) as u8;
+        return 2;
     }
+
+    if value > 0x00ff_ffff_ffff_ffff {
+        let hi = scatter56(value >> 8) | 0x8080_8080_8080_8080;
+        buf[..8].copy_from_slice(&hi.to_be_bytes());
+        buf[8] = value as u8;
+        return 9;
+    }
+
+    let n = varint_len_raw(value);
+    let packed = (scatter56(value) | 0x8080_8080_8080_8000) << ((8 - n) << 3);
+    buf[..8].copy_from_slice(&packed.to_be_bytes());
     n
 }
 
@@ -1504,8 +1524,8 @@ pub fn write_varint_to_vec(value: u64, payload: &mut Vec<u8>) {
         return;
     }
     let mut varint = [0u8; 9];
-    let n = write_varint(&mut varint, value);
-    payload.extend_from_slice(&varint[0..n]);
+    let n = write_varint9(&mut varint, value);
+    payload.extend_from_slice(&varint[..n]);
 }
 
 /// Stream through frames in chunks, building frame_cache incrementally
@@ -2840,6 +2860,149 @@ mod tests {
             write_varint_to_vec(value, &mut appended);
             assert_eq!(appended[0], 0xab, "value {value}");
             assert_eq!(&appended[1..], &expected[..len], "value {value}");
+        }
+    }
+
+    fn reference_write_varint(buf: &mut [u8], value: u64) -> usize {
+        if value <= 0x7f {
+            buf[0] = value as u8;
+            return 1;
+        }
+        if value > 0x00ff_ffff_ffff_ffff {
+            buf[8] = value as u8;
+            let mut v = value >> 8;
+            for i in (0..8).rev() {
+                buf[i] = ((v & 0x7f) | 0x80) as u8;
+                v >>= 7;
+            }
+            return 9;
+        }
+        let mut encoded = [0u8; 9];
+        let mut v = value;
+        let mut n = 0;
+        while v != 0 {
+            encoded[n] = ((v & 0x7f) | 0x80) as u8;
+            v >>= 7;
+            n += 1;
+        }
+        encoded[0] &= 0x7f;
+        for i in 0..n {
+            buf[i] = encoded[n - 1 - i];
+        }
+        n
+    }
+
+    fn reference_read_varint(buf: &[u8]) -> Option<(u64, usize)> {
+        let mut v: u64 = 0;
+        for i in 0..8 {
+            let &c = buf.get(i)?;
+            v = (v << 7) | (c & 0x7f) as u64;
+            if (c & 0x80) == 0 {
+                return Some((v, i + 1));
+            }
+        }
+        let &c = buf.get(8)?;
+        if (v >> 48) == 0 {
+            return None;
+        }
+        Some(((v << 8) | c as u64, 9))
+    }
+
+    #[test]
+    fn swar_varint_matches_reference_at_all_boundaries() {
+        let mut values = std::vec![
+            0u64,
+            1,
+            0x7f,
+            0x80,
+            0x3fff,
+            0x4000,
+            (1u64 << 56) - 1,
+            1u64 << 56,
+            u64::MAX,
+        ];
+        for k in 0..64 {
+            let p = 1u64 << k;
+            values.push(p.saturating_sub(1));
+            values.push(p);
+            values.push(p.saturating_add(1));
+        }
+
+        for value in values {
+            let mut ref_buf = [0u8; 9];
+            let ref_len = reference_write_varint(&mut ref_buf, value);
+            assert_eq!(varint_len(value), ref_len, "varint_len({value:#x})");
+
+            // Exact-sized slice write verifies write_varint never writes past buf[..n].
+            let mut exact_buf = std::vec![0xAAu8; ref_len];
+            let got_len = write_varint(&mut exact_buf, value);
+            assert_eq!(got_len, ref_len, "write_varint len for {value:#x}");
+            assert_eq!(&exact_buf[..], &ref_buf[..ref_len], "bytes for {value:#x}");
+
+            // write_varint_to_vec matches reference bytes.
+            let mut vec_buf = Vec::new();
+            write_varint_to_vec(value, &mut vec_buf);
+            assert_eq!(
+                &vec_buf[..],
+                &ref_buf[..ref_len],
+                "vec bytes for {value:#x}"
+            );
+
+            // Short-buffer path (exact length, which is < 9 for 1..=8 byte varints).
+            assert_eq!(
+                read_varint(&exact_buf).ok(),
+                Some((value, ref_len)),
+                "read_varint short for {value:#x}"
+            );
+
+            // Fast SWAR path (len >= 9) with non-zero trailing garbage bytes.
+            for pad in [0x00u8, 0x7fu8, 0x80u8, 0xffu8] {
+                let mut padded = [pad; 16];
+                padded[..ref_len].copy_from_slice(&ref_buf[..ref_len]);
+                assert_eq!(
+                    read_varint(&padded).ok(),
+                    reference_read_varint(&padded),
+                    "read_varint padded ({pad:#x}) for {value:#x}"
+                );
+            }
+
+            // Truncated slices must fail just like reference.
+            for trunc in 0..ref_len {
+                assert_eq!(
+                    read_varint(&ref_buf[..trunc]).ok(),
+                    reference_read_varint(&ref_buf[..trunc]),
+                    "truncated len {trunc} for {value:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_read_varint_corrupt_overlong_and_short_buffers() {
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0x80],
+            &[0x80, 0x80],
+            &[0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            &[0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            // Corrupt overlong 9-byte varints (top 8 bits of decoded value are zero).
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xff],
+            &[0x80, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            // Smallest valid 9-byte varint: (1 << 56), top 8 bits = 0x01.
+            &[0x80, 0xc0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+            // Non-canonical short varints (valid in SQLite format, decoded identically).
+            &[0x80, 0x00],
+            &[0x80, 0x80, 0x01],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0xff],
+        ];
+        for &buf in cases {
+            assert_eq!(
+                read_varint(buf).ok(),
+                reference_read_varint(buf),
+                "buf={buf:02x?}"
+            );
         }
     }
 }
