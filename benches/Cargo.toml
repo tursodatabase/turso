@@ -13,6 +13,7 @@ autobenches = false
 path = "lib.rs"
 
 [dependencies]
+turso = { path = "../bindings/rust", default-features = false, features = ["mimalloc"] }
 turso_core = { workspace = true }
 turso_sqlite = { workspace = true }
 turso_macros = { workspace = true }
@@ -32,14 +33,18 @@ rusqlite = { workspace = true, features = ["series"] }
 tempfile = { workspace = true }
 asserting = { workspace = true }
 regex = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
 rustc-hash = "2.0"
+tokio = { workspace = true, features = ["rt"] }
+tpchgen = "4.0.0"
 
 [features]
 default = ["fts"]
 bench = ["turso_core/bench"]
 nanosecond-bench = ["bench", "turso_core/nanosecond-bench"]
 codspeed = ["bench", "turso_core/codspeed"]
-fts = ["turso_core/fts"]
+fts = ["turso/fts", "turso_core/fts"]
 test_helper = ["turso_core/test_helper"]
 
 [[bench]]
@@ -87,6 +92,11 @@ required-features = ["bench"]
 [[bench]]
 name = "json_benchmark"
 path = "json_benchmark.rs"
+harness = false
+
+[[bench]]
+name = "tpc_c_benchmark"
+path = "tpc_c_benchmark.rs"
 harness = false
 
 [[bench]]

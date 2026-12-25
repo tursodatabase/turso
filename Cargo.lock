@@ -7003,6 +7003,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
+name = "tpchgen"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc60dc766636c350180e7df4f430673b6ebd95ad4bc2ce298315e6f9eac73bcc"
+
+[[package]]
 name = "tracing"
 version = "0.1.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7190,10 +7196,15 @@ dependencies = [
  "codspeed-divan-compat",
  "criterion",
  "mimalloc",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
  "regex",
  "rusqlite",
  "rustc-hash 2.1.1",
  "tempfile",
+ "tokio",
+ "tpchgen",
+ "turso",
  "turso_core",
  "turso_macros",
  "turso_sqlite",
