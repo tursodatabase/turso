@@ -57,8 +57,8 @@ use tantivy::{
         TextFieldIndexing, TextOptions,
     },
     tokenizer::{
-        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer, Token,
-        TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer,
+        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, Token, TokenFilter,
+        TokenStream, Tokenizer, WhitespaceTokenizer,
     },
     DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
     TantivyDocument, Term, TERMINATED,
@@ -68,6 +68,7 @@ use uncased::UncasedStr;
 mod directory;
 mod format;
 mod rows;
+mod stemming;
 
 use directory::{BuildDirectory, FileBytes, SnapshotDirectory};
 use format::{
@@ -969,7 +970,7 @@ impl FtsIndexAttachment {
             let field = if is_json {
                 let options = JsonObjectOptions::default()
                     .set_indexing_options(indexing)
-                    .set_fast(None);
+                    .set_fast(tantivy::tokenizer::RAW_TOKENIZER_NAME);
                 schema_builder.add_json_field(&col.name, options)
             } else {
                 schema_builder.add_text_field(
@@ -1598,17 +1599,11 @@ impl FtsCursor {
     /// Register custom tokenizers with a Tantivy index.
     fn register_tokenizers(&self, index: &Index) {
         let tokenizers = index.tokenizers();
+        tokenizers.register("en_stem", stemming::english());
+        tokenizers.register("ru_stem", stemming::russian());
         tokenizers.register("raw", RawTokenizer::default());
         tokenizers.register("simple", SimpleTokenizer::default());
         tokenizers.register("whitespace", WhitespaceTokenizer::default());
-        let russian_stemmer = TextAnalyzer::builder(SimpleTokenizer::default())
-            .filter(tantivy::tokenizer::LowerCaser)
-            .filter(RussianYoToYeFilter)
-            .filter(Stemmer::new(Language::Russian))
-            .build();
-        // Do not add en_stem's 40-byte RemoveLongFilter here: long Russian
-        // words can exceed 40 UTF-8 bytes because Cyrillic letters use two bytes.
-        tokenizers.register("ru_stem", russian_stemmer);
         // Full n-grams for substring matching (not prefix-only). The window
         // comes from the WITH clause `min_gram`/`max_gram` keys and was
         // validated at CREATE INDEX time, so construction cannot fail here.
