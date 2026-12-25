@@ -25,7 +25,7 @@ use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
-use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
+use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -34,6 +34,7 @@ use crate::sync::{Mutex, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
+use crate::types::first_integer;
 use crate::types::try_cmp_in_column;
 use crate::types::validate_utf8;
 use crate::types::IOCompletions;
@@ -267,7 +268,7 @@ impl SortableIndexKey {
     fn first_integer_and_order(&self) -> Option<(i64, SortOrder)> {
         // The value comes before the metadata: for a key whose first value is not an
         // integer, as in an index on a TEXT column, this returns after a few instructions.
-        let value = Self::first_integer(self.key.get_payload())?;
+        let value = first_integer(self.key.get_payload())?;
         let key_info = self.metadata.key_info.first()?;
         if self.metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
             return None;
@@ -282,7 +283,7 @@ impl SortableIndexKey {
         (lhs, sort_order): (i64, SortOrder),
         other: &Self,
     ) -> Option<std::cmp::Ordering> {
-        let rhs = Self::first_integer(other.key.get_payload())?;
+        let rhs = first_integer(other.key.get_payload())?;
         if other.metadata.num_cols == 0 {
             return None;
         }
@@ -293,26 +294,6 @@ impl SortableIndexKey {
                 SortOrder::Desc => ordering.reverse(),
             }),
         }
-    }
-
-    /// The first value of a record if it is an integer, and the header size
-    /// and the first serial type take one byte each, as in most index keys.
-    /// Else None, also for a record that is not valid: the general
-    /// comparison then gives the order or the error. This function makes no
-    /// error value, because an error value adds code to each inlined copy
-    /// of [Self::compare].
-    #[inline(always)]
-    fn first_integer(payload: &[u8]) -> Option<i64> {
-        let &[header_size, serial_type, ..] = payload else {
-            return None;
-        };
-        // A header size of 0x80 or more takes more than one byte, and a
-        // header of fewer than two bytes has no serial type.
-        if !(2..0x80).contains(&header_size) {
-            return None;
-        }
-        let data = payload.get(usize::from(header_size)..)?;
-        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     #[inline(never)]

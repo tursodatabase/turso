@@ -1770,7 +1770,9 @@ mod immutable_record {
     /// The last value of a record if it is an integer. This function reads the
     /// ends of the header and of the data, without a walk over the other
     /// columns, as sqlite3VdbeIdxRowid does.
-    fn integer_at_end(payload: &[u8]) -> Option<i64> {
+    // The loops of an index search call this function for each entry with an equal first column.
+    #[inline(always)]
+    pub(crate) fn integer_at_end(payload: &[u8]) -> Option<i64> {
         let (header_size, _) = read_varint(payload).ok()?;
         let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
         // The serial type of an integer is one byte. The last byte of the
@@ -1784,6 +1786,26 @@ mod immutable_record {
         let size = get_serial_type_size(u64::from(serial_type)).ok()?;
         let value = &data[data.len().checked_sub(size)?..];
         try_read_integer(value, serial_type).map(|(value, _)| value)
+    }
+
+    /// The first value of a record if it is an integer, and the header size
+    /// and the first serial type take one byte each, as in most index keys.
+    /// Else None, also for a record that is not valid: the general
+    /// comparison then gives the order or the error. This function makes no
+    /// error value, because an error value adds code to each inlined copy
+    /// of the comparison.
+    #[inline(always)]
+    pub(crate) fn first_integer(payload: &[u8]) -> Option<i64> {
+        let &[header_size, serial_type, ..] = payload else {
+            return None;
+        };
+        // A header size of 0x80 or more takes more than one byte, and a
+        // header of fewer than two bytes has no serial type.
+        if !(2..0x80).contains(&header_size) {
+            return None;
+        }
+        let data = payload.get(usize::from(header_size)..)?;
+        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
@@ -2225,7 +2247,7 @@ mod immutable_record {
     }
 }
 
-pub(crate) use immutable_record::index_rowid;
+pub(crate) use immutable_record::{first_integer, index_rowid, integer_at_end};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -3042,6 +3064,16 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
     }
 }
 
+/// Returns true if a cell with this order goes after the position of the seek.
+#[inline(always)]
+pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) -> bool {
+    match seek_op.iteration_direction() {
+        // An index can have several cells that are equal to the key.
+        IterationDirection::Forwards => cell_vs_key.is_ge(),
+        IterationDirection::Backwards => cell_vs_key.is_gt(),
+    }
+}
+
 /// Optimized integer-first record comparison function.
 ///
 /// This function is an optimized version of `compare_payload_generic()` for the
@@ -3275,7 +3307,10 @@ where
 /// Thus this function does not need the code of the full UTF-8 validation and
 /// of the errors, and [compare_payload_string] keeps a small stack frame.
 #[inline(always)]
-fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_first_text_binary(
+    left_packed: &[u8],
+    rhs: &[u8],
+) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
     if serial_type < 13 || serial_type & 1 == 0 {
