@@ -1899,13 +1899,13 @@ fn parenthesized_join_output_columns(
             Table::Virtual(_) => true,
             Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
         };
-        // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.has_typer() {
+        if !has_rowid {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
-        if let Some(rowid_name) = ["_ROWID_", "ROWID", "OID"]
-            .into_iter()
+        let row_id_names = resolver.facts().names.row_id_names;
+        if let Some(rowid_name) = row_id_names
+            .iter()
             .find(|name| source_table.table.get_column_by_name(name).is_none())
         {
             result_columns.push(parenthesized_join_result_column(
@@ -1919,6 +1919,7 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
+                    names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
             });
@@ -1940,7 +1941,14 @@ fn parenthesized_join_output_columns(
 
     let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
+    let names_row_ids = resolver.facts().names.parenthesized_join_names_row_ids;
     for column_index in 0..columns.len() {
+        if join_columns[column_index].source.is_rowid() && !names_row_ids {
+            // USING cannot find a column with no name, and NATURAL JOIN skips a hidden one.
+            columns[column_index].name = String::new();
+            columns[column_index].set_hidden(true);
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;

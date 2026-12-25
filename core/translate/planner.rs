@@ -1344,7 +1344,12 @@ where
 {
     if names_row_id(dialect, column_name) {
         if fn_check() {
-            crate::bail_parse_error!("ROWID is ambiguous");
+            return Err(
+                dialect.refusal_error(crate::dialect::Refusal::AmbiguousColumn {
+                    table: None,
+                    column: column_name,
+                }),
+            );
         }
 
         return Ok(Some(Expr::RowId {
@@ -1362,7 +1367,7 @@ pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
         .names
         .row_id_names
         .iter()
-        .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
+        .any(|row_id_name| crate::schema::ident::same(dialect.ident_rules(), row_id_name, name))
 }
 
 #[allow(clippy::type_complexity)]

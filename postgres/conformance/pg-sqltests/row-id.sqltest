@@ -1,0 +1,1306 @@
+# Each row of a table has a row id, which a statement reads as __turso_rowid. It names the row in
+# predicates and in RETURNING, also in a table without a primary key. PostgreSQL has no such name.
+
+@skip-file-if postgres "PostgreSQL has no __turso_rowid"
+@database :memory:
+
+# Two rows are equal in every column, so only the row id tells them apart. The user column rowid
+# is ordinary data.
+setup duplicates {
+    CREATE TABLE d (a int, rowid int);
+    INSERT INTO d VALUES (1, 7), (1, 7), (2, 7);
+}
+
+setup two-tables {
+    CREATE TABLE p (id int PRIMARY KEY, v int);
+    INSERT INTO p VALUES (1, 10), (2, 20);
+    CREATE TABLE q (id int, w int);
+    INSERT INTO q VALUES (1, 5);
+}
+
+@setup duplicates
+test select {
+    SELECT __turso_rowid, d.__turso_rowid, public.d.__turso_rowid, a, rowid FROM d;
+}
+expect {
+    1|1|1|1|7
+    2|2|2|1|7
+    3|3|3|2|7
+}
+
+@setup duplicates
+test is-not-in-star {
+    SELECT * FROM d WHERE __turso_rowid = 3;
+}
+expect {
+    2|7
+}
+
+@setup duplicates
+test type-and-casts {
+    SELECT pg_typeof(__turso_rowid), __turso_rowid::text, __turso_rowid::text::bigint = __turso_rowid FROM d WHERE a = 2;
+}
+expect {
+    bigint|3|t
+}
+
+@setup duplicates
+test delete-one-of-two-equal-rows {
+    DELETE FROM d WHERE __turso_rowid = 2 RETURNING __turso_rowid, a, rowid;
+    SELECT __turso_rowid, a, rowid FROM d;
+}
+expect {
+    2|1|7
+    1|1|7
+    3|2|7
+}
+
+@setup duplicates
+test update-one-of-two-equal-rows {
+    UPDATE d SET a = 9 WHERE __turso_rowid = 1 RETURNING __turso_rowid IS NOT NULL, a;
+    SELECT a, rowid FROM d ORDER BY a;
+}
+expect {
+    t|9
+    1|7
+    2|7
+    9|7
+}
+
+@setup two-tables
+test upsert-returning {
+    INSERT INTO p VALUES (1, 11), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE p.__turso_rowid IS NOT NULL RETURNING __turso_rowid IS NOT NULL, id, v;
+}
+expect {
+    t|1|11
+    t|3|30
+}
+
+@setup duplicates
+test keep-one-of-each-duplicate {
+    DELETE FROM d WHERE __turso_rowid <> (SELECT min(o.__turso_rowid) FROM d o WHERE o.a = d.a);
+    SELECT __turso_rowid, a FROM d;
+}
+expect {
+    1|1
+    3|2
+}
+
+@setup duplicates
+test delete-by-a-list-of-rows {
+    DELETE FROM d WHERE __turso_rowid = ANY(ARRAY(SELECT __turso_rowid FROM d WHERE a = 1)) RETURNING __turso_rowid;
+    SELECT count(*) FROM d;
+}
+expect {
+    1
+    2
+    1
+}
+
+@setup duplicates
+test row-id-of-a-subquery-column {
+    SELECT s.__turso_rowid, s.a FROM (SELECT __turso_rowid, a FROM d) s WHERE s.__turso_rowid > 1;
+}
+expect {
+    2|1
+    3|2
+}
+
+@setup duplicates
+test self-join {
+    SELECT count(*) FROM d x JOIN d y ON x.__turso_rowid = y.__turso_rowid;
+}
+expect {
+    3
+}
+
+@setup two-tables
+test left-join-gives-null {
+    SELECT p.__turso_rowid, q.__turso_rowid FROM p LEFT JOIN q ON p.id = q.id ORDER BY p.id;
+}
+expect {
+    1|1
+    2|
+}
+
+# The scan reads only the index, which also has the row id.
+test covering-index {
+    CREATE TABLE i (a int, b int);
+    CREATE INDEX i_a ON i (a);
+    INSERT INTO i VALUES (3, 0), (2, 0), (1, 0);
+    SELECT __turso_rowid, a FROM i WHERE a > 1 ORDER BY a;
+}
+expect {
+    2|2
+    1|3
+}
+
+test group-by-row-id {
+    CREATE TABLE g (a int);
+    INSERT INTO g VALUES (1), (1);
+    SELECT __turso_rowid, count(*) FROM g GROUP BY __turso_rowid ORDER BY __turso_rowid;
+}
+expect {
+    1|1
+    2|1
+}
+
+# A subquery reads the row id that the outer query groups by.
+@setup two-tables
+test subquery-compares-a-grouped-row-id {
+    SELECT __turso_rowid, (SELECT count(*) FROM p b WHERE b.__turso_rowid = p.__turso_rowid) FROM p GROUP BY __turso_rowid ORDER BY __turso_rowid;
+    SELECT (SELECT 1 WHERE p.__turso_rowid = 1) FROM p GROUP BY __turso_rowid ORDER BY __turso_rowid;
+    SELECT __turso_rowid FROM p GROUP BY __turso_rowid HAVING __turso_rowid = 1;
+}
+expect {
+    1|1
+    2|1
+    1
+
+    1
+}
+
+# Every row id of an int4 key is its key, also a negative one.
+test negative-keys {
+    CREATE TABLE neg (id int PRIMARY KEY);
+    INSERT INTO neg VALUES (-2147483648), (-1), (0), (1), (2147483647);
+    SELECT count(DISTINCT __turso_rowid) FROM neg;
+    SELECT x.id FROM neg x JOIN neg y ON x.__turso_rowid = y.__turso_rowid ORDER BY x.id;
+}
+expect {
+    5
+    -2147483648
+    -1
+    0
+    1
+    2147483647
+}
+
+# With two FROM items, the table must be named. A subquery does not find the bare name in the
+# enclosing query.
+@setup two-tables
+test qualified-name-with-several-from-items {
+    SELECT q.__turso_rowid, p.__turso_rowid FROM q, p ORDER BY 1, 2;
+    SELECT q.__turso_rowid FROM q, (SELECT 1 AS x) s;
+    SELECT (SELECT q.__turso_rowid FROM (SELECT 1 AS x) s) FROM q;
+}
+expect {
+    1|1
+    1|2
+    1
+    1
+}
+
+@setup two-tables
+test ambiguous-in-a-join {
+    SELECT __turso_rowid FROM p, q;
+}
+@sqlstate 42702
+expect error {
+    column reference "__turso_rowid" is ambiguous
+}
+
+@setup two-tables
+test ambiguous-with-a-subquery {
+    SELECT __turso_rowid FROM p, (SELECT 1 AS x) s;
+}
+@sqlstate 42702
+expect error {
+    column reference "__turso_rowid" is ambiguous
+}
+
+@setup two-tables
+test bare-name-is-not-found-in-an-enclosing-query {
+    SELECT (SELECT __turso_rowid FROM (SELECT 1 AS x) s) FROM p;
+}
+@sqlstate 42703
+expect error {
+    column "__turso_rowid" does not exist
+}
+
+# A join in parentheses can be the first item of FROM.
+@setup two-tables
+test name-inside-a-nested-join-on-the-left-of-a-join {
+    SELECT z.id, q.__turso_rowid = q.id FROM (q JOIN p z ON q.id = z.id) JOIN p ON p.id = q.id ORDER BY z.id;
+}
+expect {
+    1|t
+}
+
+@setup two-tables
+test name-inside-a-nested-join-on-the-right-of-a-join {
+    SELECT p.id, q.__turso_rowid = q.id, pg_typeof(q.__turso_rowid) FROM p LEFT JOIN (q JOIN p z ON q.id = z.id) ON p.id = q.id ORDER BY p.id;
+}
+expect {
+    1|t|bigint
+    2||bigint
+}
+
+# The join in parentheses has a column for each row id, and * does not show it.
+@setup two-tables
+test star-of-a-nested-join-on-the-right-of-a-join {
+    SELECT * FROM p JOIN (q JOIN p z ON q.id = z.id) ON q.__turso_rowid = p.__turso_rowid;
+}
+expect {
+    1|10|1|5|1|10
+}
+
+@setup two-tables
+test bare-name-with-a-nested-join-on-the-right-of-a-join {
+    SELECT __turso_rowid FROM p JOIN (q JOIN p z ON true) ON true;
+}
+@sqlstate 42702
+expect error {
+    column reference "__turso_rowid" is ambiguous
+}
+
+# A column with the name wins over the row id of a table in the join, here and in a subquery.
+@setup two-tables
+test column-with-the-name-next-to-a-nested-join {
+    SELECT __turso_rowid FROM (SELECT 5 AS __turso_rowid) s JOIN (q JOIN p z ON q.id = z.id) ON true;
+    SELECT (SELECT __turso_rowid) FROM (SELECT 5 AS __turso_rowid) s JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+expect {
+    5
+    5
+}
+
+# The row id of a table in two pairs of join parentheses is not found.
+@setup two-tables
+test name-inside-two-nested-joins-on-the-right-of-a-join {
+    SELECT q.__turso_rowid FROM p JOIN (p y JOIN (q JOIN p z ON true) ON true) ON true;
+}
+@sqlstate 42703
+expect error {
+    column q.__turso_rowid does not exist
+}
+
+@setup two-tables
+test subquery-has-no-row-id {
+    SELECT s.__turso_rowid FROM (SELECT id FROM p) s;
+}
+@sqlstate 42703
+expect error {
+    column s.__turso_rowid does not exist
+}
+
+@setup duplicates
+test rowid-and-oid-are-not-row-id-names {
+    SELECT rowid FROM d WHERE __turso_rowid = 1;
+    SELECT count(*) FROM information_schema.columns WHERE column_name = '__turso_rowid';
+    SELECT count(*) FROM pg_attribute WHERE attname = '__turso_rowid';
+}
+expect {
+    7
+    0
+    0
+}
+
+@setup two-tables
+test quoted-name-in-upper-case {
+    SELECT "__TURSO_ROWID" FROM p;
+}
+@sqlstate 42703
+expect error {
+    column "__TURSO_ROWID" does not exist
+}
+
+# The row that the INSERT proposes has the row id that it would get.
+@setup two-tables
+test excluded-row-id {
+    INSERT INTO p VALUES (2, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.__turso_rowid + 100 RETURNING id, v;
+}
+expect {
+    2|102
+}
+
+@setup two-tables
+test insert-cannot-write-the-row-id {
+    INSERT INTO p (__turso_rowid, id) VALUES (5, 5);
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test update-cannot-write-the-row-id {
+    UPDATE p SET __turso_rowid = 5;
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test update-of-several-columns-cannot-write-the-row-id {
+    UPDATE p SET (v, __turso_rowid) = (1, 5);
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test upsert-cannot-write-the-row-id {
+    INSERT INTO p VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET __turso_rowid = 5;
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+test create-table-cannot-use-the-name {
+    CREATE TABLE c (__turso_rowid int);
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test create-table-as-cannot-use-the-name {
+    CREATE TABLE c AS SELECT __turso_rowid FROM p;
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test add-column-cannot-use-the-name {
+    ALTER TABLE p ADD COLUMN __turso_rowid int;
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+@setup two-tables
+test rename-column-cannot-use-the-name {
+    ALTER TABLE p RENAME COLUMN v TO __turso_rowid;
+}
+@sqlstate 0A000
+expect error {
+    __turso_rowid as a column to create or to write is not supported
+}
+
+test check-cannot-read-the-row-id {
+    CREATE TABLE c (a int CHECK (__turso_rowid IS NOT NULL));
+}
+@sqlstate 0A000
+expect error {
+    the row id of a table in a stored expression is not supported
+}
+
+@setup two-tables
+test index-expression-cannot-read-the-row-id {
+    CREATE INDEX ON q ((__turso_rowid + 1));
+}
+@sqlstate 42703
+expect error {
+    column "__turso_rowid" does not exist
+}
+
+@setup two-tables
+test policy-cannot-read-the-row-id {
+    CREATE POLICY pol ON q USING (__turso_rowid = 1);
+}
+@sqlstate 42703
+expect error {
+    column "__turso_rowid" does not exist
+}
+
+@setup two-tables
+test index-predicate-cannot-read-the-row-id {
+    CREATE INDEX ON q (w) WHERE __turso_rowid IS NOT NULL;
+}
+@sqlstate 0A000
+expect error {
+    the row id of a table in a stored expression is not supported
+}
+
+# SELECT on one column does not let a role read the row id.
+@setup two-tables
+test column-privilege-does-not-cover-row-id {
+    CREATE ROLE rowid_reader;
+    GRANT SELECT (v) ON p TO rowid_reader;
+    SET ROLE rowid_reader;
+    SELECT v FROM p WHERE __turso_rowid IS NOT NULL;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+setup reader-of-columns {
+    CREATE ROLE column_reader;
+    GRANT SELECT (id, v) ON p TO column_reader;
+    GRANT SELECT ON q TO column_reader;
+    SET ROLE column_reader;
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-lets-a-role-read-a-nested-join {
+    SELECT z.v, q.__turso_rowid = q.id FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+    SELECT * FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+expect {
+    10|t
+    1|5|1|5|1|10
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-does-not-cover-row-id-in-a-nested-join {
+    SELECT z.__turso_rowid FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-does-not-cover-row-id-in-a-nested-join-of-the-outer-query {
+    SELECT (SELECT z.__turso_rowid) FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+# A client can write rows, keep their row ids, and then read or delete the same rows with an array
+# of these row ids. The array is a parameter, as text.
+
+setup clients-and-projects {
+    CREATE TABLE clients (id bigint PRIMARY KEY, name text NOT NULL);
+    CREATE TABLE projects (id bigint PRIMARY KEY, name text, client_id bigint REFERENCES clients (id));
+    INSERT INTO clients VALUES (1, 'Microsoft'), (2, 'Apple');
+    INSERT INTO projects VALUES (1, 'Windows', 1), (2, 'Office', 1), (3, 'macOS', 2);
+    PREPARE read_ids AS SELECT json_build_object('id', "projects"."id") FROM "public"."projects" AS "projects", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".__turso_rowid ORDER BY "ids".key;
+    PREPARE read_back AS SELECT json_build_object('id', "projects"."id", 'name', "projects"."name", 'clients', (SELECT json_build_object('name', "clients_1"."name") FROM "public"."clients" AS "clients_1" WHERE "clients_1"."id" = "projects"."client_id" LIMIT 1)) FROM "public"."projects" AS "projects", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".__turso_rowid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."projects" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+}
+
+@setup clients-and-projects
+test insert-several-rows-and-read-them-back-in-order {
+    BEGIN;
+    INSERT INTO "public"."projects" ("id", "name", "client_id") VALUES (4, 'iOS', 2), (5, 'Azure', 1) RETURNING __turso_rowid;
+    EXECUTE read_back('{4,5}');
+    COMMIT;
+}
+expect {
+    4
+    5
+    {"id" : 4, "name" : "iOS", "clients" : {"name" : "Apple"}}
+    {"id" : 5, "name" : "Azure", "clients" : {"name" : "Microsoft"}}
+}
+
+@setup clients-and-projects
+test read-back-order-follows-the-array {
+    EXECUTE read_ids('{3,1,2}');
+}
+expect {
+    {"id" : 3}
+    {"id" : 1}
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test read-back-gives-a-row-for-each-time-that-the-array-names-it {
+    EXECUTE read_ids('{2,1,2}');
+}
+expect {
+    {"id" : 2}
+    {"id" : 1}
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test read-back-skips-null-and-a-row-id-of-no-row {
+    EXECUTE read_ids('{NULL,2,99,9223372036854775807}');
+    EXECUTE read_ids('{}');
+    EXECUTE read_ids(NULL);
+}
+expect {
+    {"id" : 2}
+}
+
+@setup clients-and-projects
+test find-rows-then-read-them-back-then-delete-them {
+    BEGIN;
+    SELECT "projects".__turso_rowid FROM "public"."projects" AS "projects" WHERE "projects"."client_id" = 1;
+    EXECUTE read_ids('{1,2}');
+    EXECUTE delete_rows('{1,2}');
+    COMMIT;
+    SELECT id FROM projects;
+}
+expect {
+    1
+    2
+    {"id" : 1}
+    {"id" : 2}
+    3
+}
+
+@setup clients-and-projects
+test delete-with-an-array-that-names-a-row-twice {
+    EXECUTE delete_rows('{2,NULL,2,99}');
+    SELECT id FROM projects ORDER BY id;
+}
+expect {
+    1
+    3
+}
+
+@setup clients-and-projects
+test update-with-a-filter-and-read-the-rows-back {
+    BEGIN;
+    UPDATE "public"."projects" AS "projects" SET "name" = 'x' WHERE "projects"."client_id" = 1 AND "projects"."id" < 3 RETURNING __turso_rowid IS NOT NULL;
+    EXECUTE read_back('{1,2,4,5}');
+    COMMIT;
+}
+expect {
+    t
+    t
+    {"id" : 1, "name" : "x", "clients" : {"name" : "Microsoft"}}
+    {"id" : 2, "name" : "x", "clients" : {"name" : "Microsoft"}}
+}
+
+@setup clients-and-projects
+test upsert-that-updates-and-inserts-then-read-the-rows-back {
+    PREPARE read_clients AS SELECT json_build_object('id', "clients"."id", 'name', "clients"."name") FROM "public"."clients" AS "clients", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "clients".__turso_rowid ORDER BY "ids".key;
+    BEGIN;
+    INSERT INTO "public"."clients" ("id", "name") VALUES (1, 'a') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "name" = excluded."name" RETURNING __turso_rowid IS NOT NULL;
+    INSERT INTO "public"."clients" ("id", "name") VALUES (4, 'b') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "name" = excluded."name" RETURNING __turso_rowid;
+    EXECUTE read_clients('{1,3,4}');
+    COMMIT;
+    SELECT id, name FROM clients ORDER BY id;
+}
+expect {
+    t
+    4
+    {"id" : 1, "name" : "a"}
+    {"id" : 4, "name" : "b"}
+    1|a
+    2|Apple
+    4|b
+}
+
+@setup clients-and-projects
+test upsert-that-ignores-a-row-returns-no-row-id-for-it {
+    BEGIN;
+    INSERT INTO "public"."projects" ("id", "name") VALUES (1, 'a') ON CONFLICT ("id") DO NOTHING RETURNING __turso_rowid;
+    INSERT INTO "public"."projects" ("id") VALUES (4) ON CONFLICT ("id") DO NOTHING RETURNING __turso_rowid;
+    EXECUTE read_back('{4}');
+    COMMIT;
+    SELECT id, name FROM projects ORDER BY id;
+}
+expect {
+    4
+    {"id" : 4, "name" : null, "clients" : null}
+    1|Windows
+    2|Office
+    3|macOS
+    4|
+}
+
+test booleans-keep-their-type-in-the-rows-that-are-read-back {
+    CREATE TABLE todos (id bigint PRIMARY KEY, title text, done boolean);
+    INSERT INTO todos VALUES (1, 'a', true), (2, 'b', false), (3, 'c', NULL);
+    PREPARE read_back AS SELECT json_build_object('id', "todos"."id", 'done', "todos"."done") FROM "public"."todos" AS "todos", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "todos".__turso_rowid ORDER BY "ids".key;
+    INSERT INTO "public"."todos" ("id", "title", "done") VALUES (4, 'p', false), (5, 'q', true) RETURNING __turso_rowid;
+    EXECUTE read_back('{4,5}');
+    SELECT id, done FROM todos WHERE id >= 4 ORDER BY id;
+}
+expect {
+    4
+    5
+    {"id" : 4, "done" : false}
+    {"id" : 5, "done" : true}
+    4|f
+    5|t
+}
+
+# The rows are equal and the user column rowid holds duplicates, so only the row id tells the rows
+# apart.
+@setup duplicates
+test write-and-read-back-rows-of-a-table-with-no-primary-key {
+    PREPARE read_back AS SELECT json_build_object('a', "d"."a", 'rowid', "d"."rowid") FROM "public"."d" AS "d", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "d".__turso_rowid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."d" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+    BEGIN;
+    INSERT INTO "public"."d" ("a", "rowid") VALUES (4, 7), (4, 7) RETURNING __turso_rowid;
+    EXECUTE read_back('{5,4}');
+    SELECT "d".__turso_rowid FROM "public"."d" AS "d" WHERE "d"."a" = 1;
+    EXECUTE read_back('{1,2}');
+    EXECUTE delete_rows('{1,5}');
+    COMMIT;
+    SELECT __turso_rowid, a, rowid FROM d;
+}
+expect {
+    4
+    5
+    {"a" : 4, "rowid" : 7}
+    {"a" : 4, "rowid" : 7}
+    1
+    2
+    {"a" : 1, "rowid" : 7}
+    {"a" : 1, "rowid" : 7}
+    2|1|7
+    3|2|7
+    4|4|7
+}
+
+@setup duplicates
+test update-and-read-back-rows-of-a-table-with-no-primary-key {
+    PREPARE read_back AS SELECT json_build_object('a', "d"."a", 'rowid', "d"."rowid") FROM "public"."d" AS "d", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "d".__turso_rowid ORDER BY "ids".key;
+    UPDATE "public"."d" AS "d" SET "a" = 9 WHERE "d"."a" = 1 RETURNING __turso_rowid IS NOT NULL;
+    EXECUTE read_back('{1,2,4,5}');
+    SELECT a, rowid FROM d ORDER BY a;
+}
+expect {
+    t
+    t
+    {"a" : 9, "rowid" : 7}
+    {"a" : 9, "rowid" : 7}
+    2|7
+    9|7
+    9|7
+}
+
+# Row-level security applies to each write, and to the read of the written rows by row id.
+
+setup notes {
+    CREATE ROLE app;
+    CREATE FUNCTION account() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT current_setting('app.account', true)::uuid $$;
+    SET app.account = '00000000-0000-0000-0000-00000000000b';
+    CREATE TABLE notes (id bigint PRIMARY KEY, user_id uuid DEFAULT account(), body text, status text DEFAULT 'open');
+    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON notes FOR SELECT TO app USING (user_id = account());
+    CREATE POLICY ins ON notes FOR INSERT TO app WITH CHECK (user_id = account());
+    CREATE POLICY upd ON notes FOR UPDATE TO app USING (user_id = account()) WITH CHECK (user_id = account() AND status <> 'locked');
+    CREATE POLICY del ON notes FOR DELETE TO app USING (user_id = account());
+    INSERT INTO notes (id, user_id, body) VALUES (1, '00000000-0000-0000-0000-00000000000a', 'a'), (2, '00000000-0000-0000-0000-00000000000b', 'b');
+    GRANT ALL ON notes TO app;
+}
+
+@setup notes
+test upsert-cannot-take-a-row-of-another-account {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000b', 'hijack') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "user_id" = excluded."user_id", "body" = excluded."body" RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "notes"
+}
+
+@setup notes
+test upsert-with-a-default-account-cannot-take-a-row-of-another-account {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "body") VALUES (1, 'hijack') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "body" = excluded."body" RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "notes"
+}
+
+@setup notes
+test upsert-checks-the-updated-row {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "status") VALUES (2, 'locked') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "status" = excluded."status" RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+@setup notes
+test upsert-checks-the-proposed-row-also-when-it-conflicts {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (2, '00000000-0000-0000-0000-00000000000a', 'b2') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "user_id" = excluded."user_id", "body" = excluded."body" RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+@setup notes
+test upsert-that-ignores-duplicates-checks-the-proposed-row {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000a', 'x') ON CONFLICT ("id") DO NOTHING RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+@setup notes
+# The row 1 belongs to another account, so the role does not see it.
+test upsert-of-an-own-row-and-read-it-back {
+    SET ROLE app;
+    PREPARE read_back AS SELECT json_build_object('id', "notes"."id", 'user_id', "notes"."user_id", 'body', "notes"."body") FROM "public"."notes" AS "notes", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "notes".__turso_rowid ORDER BY "ids".key;
+    INSERT INTO "public"."notes" ("id", "body") VALUES (2, 'b2') ON CONFLICT ("id") DO UPDATE SET "id" = excluded."id", "body" = excluded."body" RETURNING __turso_rowid IS NOT NULL;
+    EXECUTE read_back('{1,2,3}');
+    RESET ROLE;
+    SELECT id, body FROM notes ORDER BY id;
+}
+expect {
+    t
+    {"id" : 2, "user_id" : "00000000-0000-0000-0000-00000000000b", "body" : "b2"}
+    1|a
+    2|b2
+}
+
+@setup notes
+test upsert-that-ignores-a-row-of-another-account {
+    SET ROLE app;
+    INSERT INTO "public"."notes" ("id", "user_id", "body") VALUES (1, '00000000-0000-0000-0000-00000000000b', 'x') ON CONFLICT ("id") DO NOTHING RETURNING __turso_rowid;
+    RESET ROLE;
+    SELECT id, body FROM notes ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+}
+
+@setup notes
+test update-checks-the-whole-new-row {
+    UPDATE notes SET status = 'locked' WHERE id = 2;
+    SET ROLE app;
+    UPDATE "public"."notes" AS "notes" SET "body" = 'x' WHERE "notes"."id" = 2 RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "notes"
+}
+
+@setup notes
+test update-of-no-row-checks-no-row {
+    SET ROLE app;
+    UPDATE "public"."notes" AS "notes" SET "status" = 'locked' WHERE "notes"."id" = 999 RETURNING __turso_rowid;
+    SELECT id, status FROM notes;
+}
+expect {
+    2|open
+}
+
+@setup notes
+test read-back-and-delete-skip-a-row-that-a-policy-hides {
+    SET ROLE app;
+    PREPARE read_back AS SELECT json_build_object('id', "notes"."id") FROM "public"."notes" AS "notes", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "notes".__turso_rowid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."notes" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+    EXECUTE read_back('{1,2}');
+    SELECT id FROM notes WHERE __turso_rowid = 1;
+    UPDATE notes SET body = 'x' WHERE __turso_rowid = 1 RETURNING id;
+    EXECUTE delete_rows('{1,2}');
+    RESET ROLE;
+    SELECT id, body FROM notes;
+}
+expect {
+    {"id" : 2}
+    1|a
+}
+
+setup items {
+    CREATE ROLE app;
+    CREATE TABLE items (id bigint PRIMARY KEY, owner text, status text DEFAULT 'open');
+    ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON items FOR SELECT TO app USING (true);
+    CREATE POLICY ins ON items FOR INSERT TO app WITH CHECK (owner = current_user AND status = 'open');
+    GRANT ALL ON items TO app;
+}
+
+@setup items
+test insert-checks-the-stored-row-with-its-defaults {
+    SET ROLE app;
+    PREPARE read_back AS SELECT json_build_object('id', "items"."id", 'status', "items"."status") FROM "public"."items" AS "items", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "items".__turso_rowid ORDER BY "ids".key;
+    INSERT INTO "public"."items" ("id", "owner") VALUES (1, 'app') RETURNING __turso_rowid;
+    EXECUTE read_back('{1}');
+}
+expect {
+    1
+    {"id" : 1, "status" : "open"}
+}
+
+@setup items
+test insert-without-the-checked-column-fails {
+    SET ROLE app;
+    INSERT INTO "public"."items" ("id") VALUES (2) RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "items"
+}
+
+setup drafts {
+    CREATE ROLE app;
+    CREATE TABLE drafts (id bigint PRIMARY KEY, body text);
+    ALTER TABLE drafts ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY ins ON drafts FOR INSERT TO app WITH CHECK (true);
+    CREATE POLICY upd ON drafts FOR UPDATE TO app USING (true);
+    CREATE POLICY del ON drafts FOR DELETE TO app USING (true);
+    INSERT INTO drafts VALUES (1, 'a'), (2, 'b');
+    GRANT ALL ON drafts TO app;
+}
+
+@setup drafts
+test returning-row-id-needs-a-select-policy-for-the-new-row {
+    SET ROLE app;
+    INSERT INTO "public"."drafts" ("id") VALUES (4) RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "drafts"
+}
+
+@setup drafts
+test without-a-select-policy-row-id-finds-no-row {
+    SET ROLE app;
+    PREPARE read_back AS SELECT json_build_object('id', "drafts"."id") FROM "public"."drafts" AS "drafts", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "drafts".__turso_rowid ORDER BY "ids".key;
+    PREPARE delete_rows AS DELETE FROM "public"."drafts" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+    INSERT INTO "public"."drafts" ("id") VALUES (3);
+    SELECT "drafts".__turso_rowid FROM "public"."drafts" AS "drafts" WHERE "drafts"."id" = 1;
+    UPDATE "public"."drafts" AS "drafts" SET "body" = 'x' WHERE "drafts"."id" = 1 RETURNING __turso_rowid;
+    EXECUTE read_back('{1}');
+    EXECUTE delete_rows('{1}');
+    RESET ROLE;
+    SELECT id, body FROM drafts ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+    3|
+}
+
+test update-that-returns-row-id-checks-the-select-policy-on-the-new-row {
+    CREATE ROLE app;
+    CREATE TABLE cards (id bigint PRIMARY KEY, v text);
+    ALTER TABLE cards ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY sel ON cards FOR SELECT TO app USING (v <> 'hidden');
+    CREATE POLICY upd ON cards FOR UPDATE TO app USING (true) WITH CHECK (true);
+    INSERT INTO cards VALUES (1, 'shown');
+    GRANT ALL ON cards TO app;
+    SET ROLE app;
+    UPDATE "public"."cards" AS "cards" SET "v" = 'hidden' WHERE "cards"."id" = 1 RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "cards"
+}
+
+test insert-of-several-rows-names-the-restrictive-policy-that-fails {
+    CREATE ROLE app;
+    CREATE TABLE t (id bigint PRIMARY KEY, v text);
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t FOR ALL TO app USING (true) WITH CHECK (true);
+    CREATE POLICY r ON t AS RESTRICTIVE FOR INSERT TO app WITH CHECK (v <> 'bad');
+    GRANT ALL ON t TO app;
+    SET ROLE app;
+    INSERT INTO "public"."t" ("id", "v") VALUES (1, 'ok'), (2, 'bad') RETURNING __turso_rowid;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy "r" for table "t"
+}
+
+test read-back-with-a-subquery-applies-the-select-policy-of-the-other-table {
+    CREATE ROLE app;
+    CREATE TABLE parents (id bigint PRIMARY KEY, name text);
+    CREATE TABLE secrets (id bigint PRIMARY KEY, parent_id bigint REFERENCES parents (id), owner text, value text);
+    ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON secrets FOR SELECT TO app USING (owner = current_user);
+    INSERT INTO parents VALUES (1, 'p1'), (2, 'p2');
+    INSERT INTO secrets VALUES (10, 1, 'other', 'a-secret'), (11, 2, 'app', 'b-secret');
+    GRANT ALL ON parents, secrets TO app;
+    SET ROLE app;
+    PREPARE read_back AS SELECT json_build_object('id', "parents"."id", 'secrets', (SELECT coalesce(json_agg("s"."j"), '[]') FROM (SELECT json_build_object('value', "secrets_1"."value") AS "j" FROM "public"."secrets" AS "secrets_1" WHERE "secrets_1"."parent_id" = "parents"."id") AS "s")) FROM "public"."parents" AS "parents", unnest($1::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "parents".__turso_rowid ORDER BY "ids".key;
+    UPDATE "public"."parents" AS "parents" SET "name" = 'y' WHERE "parents"."id" = 1 RETURNING __turso_rowid IS NOT NULL;
+    EXECUTE read_back('{1,3,2}');
+    RESET ROLE;
+    EXECUTE read_back('{1,3}');
+}
+expect {
+    t
+    {"id" : 1, "secrets" : []}
+    {"id" : 2, "secrets" : [{"value" : "b-secret"}]}
+    {"id" : 1, "secrets" : [{"value" : "a-secret"}]}
+}
+
+# A term that compares the row id for equality finds each row directly. It does not read the table.
+
+@setup clients-and-projects
+test plan-of-a-join-with-an-array-of-row-id-values-searches-the-table {
+    EXPLAIN SELECT "projects"."id" FROM "public"."projects" AS "projects", unnest('{2,1}'::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".__turso_rowid ORDER BY "ids".key;
+    EXPLAIN DELETE FROM "public"."projects" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest('{2,1}'::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+}
+expect {
+    1|0|0|SCAN ids
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    14|0|0|USE SORTER FOR ORDER BY
+    2|0|0|LIST SUBQUERY 1
+    5|2|0|SCAN ids
+    12|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@setup clients-and-projects
+test plan-of-each-equality-with-row-id-searches-the-table {
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid = 2;
+    EXPLAIN SELECT id FROM projects WHERE 2 = __turso_rowid;
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid IN (2, 1);
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid = ANY(ARRAY[2::bigint, 1]);
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid IN (SELECT 2::bigint);
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid = 1 OR __turso_rowid = 2;
+    EXPLAIN UPDATE projects SET name = 'x' WHERE __turso_rowid = 2;
+    EXPLAIN DELETE FROM projects WHERE __turso_rowid = 2;
+    EXPLAIN SELECT y.id FROM projects x JOIN projects y ON x.__turso_rowid = y.__turso_rowid;
+}
+expect {
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN CONSTANT ROW
+    9|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|MULTI-INDEX OR projects (PRIMARY KEY, PRIMARY KEY)
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SCAN projects AS x
+    2|0|0|SEARCH y USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@setup clients-and-projects
+test plan-of-an-order-comparison-with-row-id-searches-the-table {
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid > 1;
+}
+expect {
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid>?)
+}
+
+# The planner has no search for the elements of an array, for any column.
+@setup clients-and-projects
+test plan-of-row-id-in-an-array-value-reads-the-table {
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid = ANY('{2}');
+    EXPLAIN SELECT id FROM projects WHERE id = ANY('{2}');
+}
+expect {
+    1|0|0|SCAN projects
+    1|0|0|SCAN projects
+}
+
+@setup clients-and-projects
+test plan-of-row-id-with-row-security-searches-the-table {
+    CREATE ROLE app;
+    ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON projects USING (client_id = 1);
+    GRANT ALL ON projects TO app;
+    SET ROLE app;
+    EXPLAIN SELECT id FROM projects WHERE __turso_rowid = 3;
+    EXPLAIN SELECT "projects"."id" FROM "public"."projects" AS "projects", unnest('{2,1}'::bigint[]) WITH ORDINALITY AS "ids"(value, key) WHERE "ids".value = "projects".__turso_rowid ORDER BY "ids".key;
+    EXPLAIN DELETE FROM "public"."projects" WHERE __turso_rowid IN (SELECT "ids".value FROM unnest('{2,1}'::bigint[]) WITH ORDINALITY AS "ids"(value, key));
+}
+expect {
+    1|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    1|0|0|SCAN ids
+    2|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+    20|0|0|USE SORTER FOR ORDER BY
+    2|0|0|LIST SUBQUERY 1
+    5|2|0|SCAN ids
+    12|0|0|SEARCH projects USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+# The results of a search by row id.
+
+@setup clients-and-projects
+test row-id-equal-to-a-list-gives-each-row-one-time {
+    SELECT id FROM projects WHERE __turso_rowid IN (2, 1, 2, NULL, 99) ORDER BY id;
+    SELECT id FROM projects WHERE __turso_rowid = ANY('{2,NULL,2}');
+    SELECT id FROM projects WHERE __turso_rowid = ANY('{ {1,2}, {3,1} }') ORDER BY id;
+    SELECT id FROM projects WHERE __turso_rowid = ANY(NULL::bigint[]);
+    SELECT id FROM projects WHERE __turso_rowid = NULL;
+    SELECT id FROM projects WHERE __turso_rowid = 99;
+    SELECT id FROM projects WHERE __turso_rowid = 1 OR __turso_rowid IN (1, 3) OR __turso_rowid = ANY('{3}') ORDER BY id;
+}
+expect {
+    1
+    2
+    2
+    1
+    2
+    3
+    1
+    3
+}
+
+@setup clients-and-projects
+test row-id-and-another-term-must-both-be-true {
+    SELECT id FROM projects WHERE __turso_rowid = 1 AND id = 1;
+    SELECT id FROM projects WHERE __turso_rowid = 1 AND id = 2;
+    SELECT id FROM projects WHERE __turso_rowid = 2 AND id > 1 AND name = 'Office';
+    SELECT id FROM projects WHERE __turso_rowid = 2 AND __turso_rowid > 2;
+}
+expect {
+    1
+    2
+}
+
+@setup clients-and-projects
+test join-with-row-id-values-in-a-table {
+    CREATE TABLE saved (k int, one bigint, many bigint[]);
+    INSERT INTO saved VALUES (1, 3, '{2,1,NULL,2}'), (2, NULL, NULL), (3, 99, '{}'), (4, 1, '{3}');
+    SELECT k, id FROM saved LEFT JOIN projects ON projects.__turso_rowid = one ORDER BY k;
+    SELECT k, id FROM saved LEFT JOIN projects ON projects.__turso_rowid = ANY(many) ORDER BY k, id;
+    SELECT k, (SELECT name FROM projects WHERE __turso_rowid = saved.one) FROM saved ORDER BY k;
+}
+expect {
+    1|3
+    2|
+    3|
+    4|1
+    1|1
+    1|2
+    2|
+    3|
+    4|3
+    1|macOS
+    2|
+    3|
+    4|Windows
+}
+
+test write-to-the-rows-that-a-subquery-on-the-same-table-finds {
+    CREATE TABLE w (id int PRIMARY KEY, n int);
+    INSERT INTO w SELECT g, g FROM generate_series(1, 300) g;
+    UPDATE w SET n = n + 1000 WHERE __turso_rowid IN (SELECT __turso_rowid FROM w WHERE n > 100);
+    SELECT count(*), min(n), max(n) FROM w WHERE n > 1000;
+    UPDATE w SET id = id + 1000 WHERE __turso_rowid = ANY(ARRAY(SELECT __turso_rowid FROM w WHERE id > 200));
+    SELECT count(*), min(id), max(id) FROM w WHERE id > 1000;
+    DELETE FROM w WHERE __turso_rowid IN (SELECT __turso_rowid FROM w WHERE id > 1000);
+    SELECT count(*), max(id) FROM w;
+}
+expect {
+    200|1101|1300
+    100|1201|1300
+    200|200
+}
+
+# How the value depends on the key of the table.
+
+# An UPDATE of the key changes the row id only when the key is one smallint, integer or bigint
+# column. Each table gets rows 1 to 3 and loses row 1, row 2 gets the key 12, and row 4 is new.
+# The last query gives, for each key: the row ids and values, the value of row id 3, and the value
+# of the row whose key changed.
+test row-id-with-each-type-of-key {
+    CREATE TABLE kn (id int, v int);
+    INSERT INTO kn VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM kn WHERE __turso_rowid = 1;
+    UPDATE kn SET id = '12' WHERE __turso_rowid = 2 RETURNING 'no key', 'update', __turso_rowid;
+    INSERT INTO kn VALUES ('4', 4) RETURNING 'no key', 'insert', __turso_rowid;
+    CREATE TABLE ks (id smallint PRIMARY KEY, v int);
+    INSERT INTO ks VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM ks WHERE __turso_rowid = 1;
+    UPDATE ks SET id = '12' WHERE __turso_rowid = 2 RETURNING 'smallint', 'update', __turso_rowid;
+    INSERT INTO ks VALUES ('20', 4) RETURNING 'smallint', 'insert', __turso_rowid;
+    CREATE TABLE ki (id integer PRIMARY KEY, v int);
+    INSERT INTO ki VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM ki WHERE __turso_rowid = 1;
+    UPDATE ki SET id = '12' WHERE __turso_rowid = 2 RETURNING 'integer', 'update', __turso_rowid;
+    INSERT INTO ki VALUES ('20', 4) RETURNING 'integer', 'insert', __turso_rowid;
+    CREATE TABLE kb (id bigint PRIMARY KEY, v int);
+    INSERT INTO kb VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM kb WHERE __turso_rowid = 1;
+    UPDATE kb SET id = '12' WHERE __turso_rowid = 2 RETURNING 'bigint', 'update', __turso_rowid;
+    INSERT INTO kb VALUES ('20', 4) RETURNING 'bigint', 'insert', __turso_rowid;
+    CREATE TABLE kt (id text PRIMARY KEY, v int);
+    INSERT INTO kt VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM kt WHERE __turso_rowid = 1;
+    UPDATE kt SET id = '12' WHERE __turso_rowid = 2 RETURNING 'text', 'update', __turso_rowid;
+    INSERT INTO kt VALUES ('4', 4) RETURNING 'text', 'insert', __turso_rowid;
+    CREATE TABLE ku (id uuid PRIMARY KEY, v int);
+    INSERT INTO ku VALUES ('00000000-0000-0000-0000-000000000001', 1), ('00000000-0000-0000-0000-000000000002', 2), ('00000000-0000-0000-0000-000000000003', 3);
+    DELETE FROM ku WHERE __turso_rowid = 1;
+    UPDATE ku SET id = '00000000-0000-0000-0000-000000000012' WHERE __turso_rowid = 2 RETURNING 'uuid', 'update', __turso_rowid;
+    INSERT INTO ku VALUES ('00000000-0000-0000-0000-000000000004', 4) RETURNING 'uuid', 'insert', __turso_rowid;
+    CREATE TABLE k2 (id int, v int, PRIMARY KEY (id, v));
+    INSERT INTO k2 VALUES ('1', 1), ('2', 2), ('3', 3);
+    DELETE FROM k2 WHERE __turso_rowid = 1;
+    UPDATE k2 SET id = '12' WHERE __turso_rowid = 2 RETURNING 'two columns', 'update', __turso_rowid;
+    INSERT INTO k2 VALUES ('4', 4) RETURNING 'two columns', 'insert', __turso_rowid;
+    SELECT 'no key', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM kn WHERE __turso_rowid = 3), (SELECT v FROM kn WHERE __turso_rowid = (SELECT __turso_rowid FROM kn WHERE id = '12')) FROM kn
+    UNION ALL SELECT 'smallint', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM ks WHERE __turso_rowid = 3), (SELECT v FROM ks WHERE __turso_rowid = (SELECT __turso_rowid FROM ks WHERE id = '12')) FROM ks
+    UNION ALL SELECT 'integer', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM ki WHERE __turso_rowid = 3), (SELECT v FROM ki WHERE __turso_rowid = (SELECT __turso_rowid FROM ki WHERE id = '12')) FROM ki
+    UNION ALL SELECT 'bigint', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM kb WHERE __turso_rowid = 3), (SELECT v FROM kb WHERE __turso_rowid = (SELECT __turso_rowid FROM kb WHERE id = '12')) FROM kb
+    UNION ALL SELECT 'text', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM kt WHERE __turso_rowid = 3), (SELECT v FROM kt WHERE __turso_rowid = (SELECT __turso_rowid FROM kt WHERE id = '12')) FROM kt
+    UNION ALL SELECT 'uuid', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM ku WHERE __turso_rowid = 3), (SELECT v FROM ku WHERE __turso_rowid = (SELECT __turso_rowid FROM ku WHERE id = '00000000-0000-0000-0000-000000000012')) FROM ku
+    UNION ALL SELECT 'two columns', string_agg(__turso_rowid || ':' || v, ' ' ORDER BY v), (SELECT v FROM k2 WHERE __turso_rowid = 3), (SELECT v FROM k2 WHERE __turso_rowid = (SELECT __turso_rowid FROM k2 WHERE id = '12')) FROM k2;
+}
+expect {
+    no key|update|2
+    no key|insert|4
+    smallint|update|12
+    smallint|insert|20
+    integer|update|12
+    integer|insert|20
+    bigint|update|12
+    bigint|insert|20
+    text|update|2
+    text|insert|4
+    uuid|update|2
+    uuid|insert|4
+    two columns|update|2
+    two columns|insert|4
+    no key|2:2 3:3 4:4|3|2
+    smallint|12:2 3:3 20:4|3|2
+    integer|12:2 3:3 20:4|3|2
+    bigint|12:2 3:3 20:4|3|2
+    text|2:2 3:3 4:4|3|2
+    uuid|2:2 3:3 4:4|3|2
+    two columns|2:2 3:3 4:4|3|2
+}
+
+test large-key-in-another-row-does-not-stop-a-search {
+    CREATE TABLE big (id bigint PRIMARY KEY);
+    INSERT INTO big VALUES (1), (9223372036854775807);
+    SELECT id FROM big WHERE __turso_rowid = 1;
+    DELETE FROM big WHERE __turso_rowid = ANY('{1}') RETURNING id;
+}
+expect {
+    1
+    1
+}
+
+# With an integer key, a saved row id can name another row later.
+test saved-row-id-names-another-row {
+    CREATE TABLE s (id int PRIMARY KEY, v text);
+    INSERT INTO s VALUES (1, 'first') RETURNING __turso_rowid;
+    UPDATE s SET id = 11 WHERE id = 1;
+    INSERT INTO s VALUES (1, 'second');
+    SELECT v FROM s WHERE __turso_rowid = 1;
+}
+expect {
+    1
+    second
+}
+
+test row-id-of-the-largest-and-smallest-key {
+    CREATE TABLE big (id bigint PRIMARY KEY);
+    INSERT INTO big VALUES (9223372036854775807), (-9223372036854775808) RETURNING __turso_rowid;
+    DELETE FROM big WHERE __turso_rowid = 9223372036854775807 RETURNING id;
+}
+expect {
+    9223372036854775807
+    -9223372036854775808
+    9223372036854775807
+}
+
+test new-row-does-not-get-the-row-id-of-a-deleted-row {
+    CREATE TABLE d (a int);
+    INSERT INTO d VALUES (1), (2);
+    DELETE FROM d WHERE __turso_rowid = 2;
+    INSERT INTO d VALUES (3) RETURNING __turso_rowid;
+    DELETE FROM d;
+    INSERT INTO d VALUES (4) RETURNING __turso_rowid;
+}
+expect {
+    3
+    4
+}
+
+# The same `id` has another row id in each table.
+setup natural {
+    CREATE TABLE one (n int);
+    CREATE TABLE a (id int, v int);
+    CREATE TABLE q (id int, w int);
+    INSERT INTO one VALUES (0);
+    INSERT INTO a VALUES (1, 10), (7, 70);
+    INSERT INTO q VALUES (99, 0), (1, 5), (7, 6);
+}
+
+@setup natural
+test natural-join-of-joins-in-parentheses-does-not-compare-row-ids {
+    SELECT id, v, w FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+    SELECT v, w FROM one JOIN (a JOIN one x ON true) ON true NATURAL LEFT JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+}
+expect {
+    1|10|5
+    7|70|6
+    10|5
+    70|6
+}
+
+@setup natural
+test natural-join-does-not-compare-a-row-id-with-a-column {
+    SELECT v, s.__turso_rowid FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (SELECT 8 AS __turso_rowid) s ORDER BY v;
+    SELECT v, s.__turso_rowid FROM (SELECT 8 AS __turso_rowid) s NATURAL JOIN (a JOIN one x ON true) ORDER BY v;
+}
+expect {
+    10|8
+    70|8
+    10|8
+    70|8
+}
+
+@setup natural
+test row-id-of-a-table-in-a-natural-join-of-joins {
+    SELECT v, a.__turso_rowid, q.__turso_rowid FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+}
+expect {
+    10|1|2
+    70|2|3
+}
+
+@setup natural
+test update-from-a-natural-join-of-joins {
+    CREATE TABLE t (id int, r int);
+    INSERT INTO t VALUES (1, 0), (7, 0);
+    UPDATE t SET r = w FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) WHERE t.id = a.id;
+    SELECT id, r FROM t ORDER BY id;
+}
+expect {
+    1|5
+    7|6
+}
+
+# A subquery can have a column with the name. The row id of a table next to it in the parentheses
+# does not take its place.
+setup column-with-the-name {
+    CREATE TABLE q (id int);
+    INSERT INTO q VALUES (1), (7);
+}
+
+@setup column-with-the-name
+test using-finds-the-column-with-the-name-and-not-the-row-id {
+    SELECT * FROM (SELECT 6::bigint AS __turso_rowid) c JOIN (q JOIN (SELECT 6::bigint AS __turso_rowid) s ON true) USING (__turso_rowid) ORDER BY id;
+    SELECT * FROM (SELECT 6::bigint AS __turso_rowid) c NATURAL JOIN (q JOIN (SELECT 6::bigint AS __turso_rowid) s ON true) ORDER BY id;
+    SELECT count(*) FROM (SELECT 6::bigint AS __turso_rowid) c NATURAL JOIN (q JOIN (SELECT 5::bigint AS __turso_rowid) s ON true);
+}
+expect {
+    6|1
+    6|7
+    6|1
+    6|7
+    0
+}
+
+@setup column-with-the-name
+test using-does-not-find-a-row-id {
+    SELECT id FROM (SELECT 1::bigint AS __turso_rowid) c JOIN (q JOIN q z ON true) USING (__turso_rowid);
+}
+@sqlstate 42703
+expect error {
+    cannot join using column __turso_rowid - column not present in both tables
+}
+
+@setup column-with-the-name
+test star-keeps-the-name-of-a-column-next-to-a-row-id {
+    SELECT t.__turso_rowid FROM (SELECT * FROM (SELECT 1 AS k) c JOIN (q JOIN (SELECT 6 AS __turso_rowid) s ON true) ON true) t;
+    SELECT s.__turso_rowid, q.__turso_rowid FROM (SELECT 1 AS k) c JOIN (q JOIN (SELECT 6 AS __turso_rowid) s ON true) ON true ORDER BY 2;
+}
+expect {
+    6
+    6
+    6|1
+    6|2
+}

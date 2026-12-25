@@ -711,11 +711,49 @@ a constraint, the error shows the values of the row or the key only to a role
 with `SELECT` on the table. PostgreSQL also shows the values of the columns
 that the role has `SELECT` on.
 
-tursopg lets a statement name the rowid of a table, as `rowid`, which
-PostgreSQL does not have. No privilege on a column covers the rowid. A
-statement that reads the rowid needs `SELECT` on the table. A statement that
-gives the rowid a value needs `INSERT` or `UPDATE` on the table, or on the
-integer primary key column when the table has one.
+Each row of a table has a row id of type `bigint`, which a statement reads as
+`__turso_rowid`. PostgreSQL does not have this name. The row id names the row
+in predicates and in `RETURNING`, also in a table without a primary key:
+
+```sql
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (1);
+DELETE FROM t WHERE __turso_rowid = 2 RETURNING __turso_rowid, a;   -- 2 | 1
+```
+
+A search by row id finds the row directly, as a search by primary key does.
+Examples: `__turso_rowid = $1`, `__turso_rowid IN (SELECT ..)`, and a join on
+`t.__turso_rowid`. Only `__turso_rowid = ANY ($1)` reads the whole table. For
+an array, use `__turso_rowid IN (SELECT unnest($1::bigint[]))`.
+
+- `SELECT *` and the catalogs do not show the row id.
+- A statement cannot write it, and no column can have its name (0A000).
+- A CHECK constraint, an index and a policy cannot read it.
+- When FROM has more than one item, write the table: `t.__turso_rowid`. A
+  subquery writes the table too when it reads the row id of an outer query.
+- `USING (__turso_rowid)` fails with 42703. Use `ON a.__turso_rowid = ..`.
+- In `p JOIN (y JOIN (q JOIN z ON ..) ON ..) ON ..`, `q.__turso_rowid` fails
+  with 42703. With one pair of parentheses it works.
+- No privilege on a column covers it, so a statement that reads it needs
+  `SELECT` on the table.
+
+In a table with a primary key of one `smallint`, `integer` or `bigint` column,
+the row id is the key, so an `UPDATE` of the key changes it. After such an
+`UPDATE`, use the row id that `RETURNING` gives. The old row id can name
+another row later:
+
+```sql
+CREATE TABLE s (id int PRIMARY KEY, v text);
+INSERT INTO s VALUES (1, 'first') RETURNING __turso_rowid;   -- 1
+UPDATE s SET id = 11 WHERE id = 1 RETURNING __turso_rowid;   -- 11
+INSERT INTO s VALUES (1, 'second');
+SELECT v FROM s WHERE __turso_rowid = 1;                     -- second
+```
+
+In a table without such a key, an `UPDATE` keeps the row id, and a new row does
+not get the row id of a deleted row.
+
+The system columns of PostgreSQL, such as `ctid` and `xmin`, do not exist.
 
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`

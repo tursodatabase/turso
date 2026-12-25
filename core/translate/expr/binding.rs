@@ -1231,14 +1231,12 @@ fn bind_name(
             check_column_has_type(*table, *column, binding.tables.as_deref())?;
         }
         Expr::Literal(_) => {}
-        Expr::RowId {
-            database: _database,
-            table: _table,
-        } => {
+        Expr::RowId { .. } if scope.self_reference.is_some() => {
             return Err(LimboError::NotSupported(
-                "the row id of a table has no type in this dialect".to_string(),
+                "the row id of a table in a stored expression is not supported".to_string(),
             ));
         }
+        Expr::RowId { .. } => {}
         // FIXME(pg-typer-hooks): see typed_using_equality. The merged
         // column of a FULL or RIGHT JOIN needs a typed COALESCE.
         Expr::MergedColumn(_) => {
@@ -4259,9 +4257,6 @@ fn resolve_unqualified_outer_name(
     resolver: &Resolver<'_>,
 ) -> Result<Option<(ResolvedColumn, Option<usize>)>> {
     let outer_refs = table_references.outer_query_refs();
-    let is_rowid_name = crate::translate::planner::ROWID_STRS
-        .iter()
-        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -4274,7 +4269,10 @@ fn resolve_unqualified_outer_name(
             .iter()
             .filter(|outer_ref| outer_ref.scope_depth == scope_depth)
             .collect();
-        let has_declared_column = is_rowid_name
+        // A declared column wins over the row id of a table in a parenthesized join.
+        let has_declared_column = tables
+            .iter()
+            .any(|outer_ref| outer_ref.table.parenthesized_join_columns().is_some())
             && tables.iter().any(|outer_ref| {
                 !matches!(
                     lookup_unqualified_column(&outer_ref.table, column_name, false),

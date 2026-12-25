@@ -240,7 +240,7 @@ impl ParseState<'_> {
                 _ => {}
             }
         }
-        let is_leaf = matches!(node, Expr::Column { .. })
+        let is_leaf = matches!(node, Expr::Column { .. } | Expr::RowId { .. })
             || matches!(
                 as_typed(node),
                 Some(

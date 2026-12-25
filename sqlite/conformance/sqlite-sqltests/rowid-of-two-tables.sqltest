@@ -1,0 +1,27 @@
+@database :memory:
+
+test bare-rowid-of-two-tables-is-ambiguous {
+    CREATE TABLE t (a);
+    CREATE TABLE u (b);
+    SELECT rowid FROM t, u;
+}
+expect error {
+    ambiguous column name: rowid
+}
+
+# The column has the first of the names _ROWID_, ROWID and OID that the table does not declare.
+test name-of-the-rowid-of-a-table-in-a-parenthesized-join {
+    CREATE TABLE a (x);
+    CREATE TABLE b (y);
+    CREATE TABLE c (_rowid_, y);
+    CREATE TABLE d (_rowid_, rowid, y);
+    CREATE TABLE of_b AS SELECT b.rowid FROM a JOIN (b JOIN a z);
+    CREATE TABLE of_c AS SELECT c.rowid FROM a JOIN (c JOIN a z);
+    CREATE TABLE of_d AS SELECT d.oid FROM a JOIN (d JOIN a z);
+    SELECT sql FROM sqlite_schema WHERE name LIKE 'of%' ORDER BY name;
+}
+expect {
+    CREATE TABLE of_b(_ROWID_ INT)
+    CREATE TABLE of_c(ROWID INT)
+    CREATE TABLE of_d(OID INT)
+}

@@ -1008,6 +1008,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
     match node {
         Expr::Typed(_)
         | Expr::Column { .. }
+        | Expr::RowId { .. }
         | Expr::IsNull(_)
         | Expr::NotNull(_)
         | Expr::SubqueryResult { .. }
