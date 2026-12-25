@@ -3645,7 +3645,12 @@ impl Connection {
         if let Some(local_schema) = schemas.remove(&database_id) {
             let attached_dbs = self.attached_databases.read();
             if let Some(entry) = attached_dbs.index_to_data.get(&database_id) {
-                *entry.db.schema.lock() = local_schema;
+                let mut schema = entry.db.schema.lock();
+                if entry.db.mvcc_enabled() {
+                    entry.db.install_mvcc_schema(&mut schema, local_schema);
+                } else {
+                    *schema = local_schema;
+                }
             }
             self.bump_prepare_context_generation();
         }
