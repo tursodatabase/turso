@@ -390,6 +390,9 @@ pub(crate) fn exec_alter_table_function(
                         } else {
                             trigger_tbl_name
                         };
+                        // With two equal flags, no column name keeps the
+                        // old name while the table of its command gets the
+                        // new name, so the result is always None.
                         rewrite_trigger_table_refs(
                             connection.ident_rules(),
                             when_clause.as_deref_mut(),

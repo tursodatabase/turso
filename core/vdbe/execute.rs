@@ -15691,6 +15691,9 @@ fn rewrite_trigger_for_table_rename(
     let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
+    // ALTER TABLE refuses a rename that makes a column name of a TEMP trigger
+    // name no table, before this program runs, see
+    // rewrite_trigger_sql_for_table_rename. So the result is not needed here.
     rewrite_trigger_table_refs(
         conn.ident_rules(),
         trigger.when_clause.as_mut(),
