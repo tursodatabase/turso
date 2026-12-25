@@ -266,6 +266,7 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
             VectorAllocationSite::SparseConstruction => 20,
             VectorAllocationSite::Float8Construction => 21,
             VectorAllocationSite::IndexPayloadCopy => 22,
+            VectorAllocationSite::Normalize => 47,
         },
     }
 }
@@ -314,6 +315,7 @@ mod tests {
             VectorAllocationSite::SparseConstruction,
             VectorAllocationSite::Float8Construction,
             VectorAllocationSite::IndexPayloadCopy,
+            VectorAllocationSite::Normalize,
         ];
         let ids = sites.map(|site| allocation_site_id(AllocationSite::Vector(site)));
         for (index, id) in ids.iter().enumerate() {

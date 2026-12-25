@@ -63,8 +63,9 @@ use crate::vdbe::{
     OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
-    vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
-    vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
+    vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_dims,
+    vector_distance_cos, vector_distance_dot, vector_distance_jaccard, vector_distance_l1,
+    vector_distance_l2, vector_extract, vector_norm, vector_normalize, vector_slice,
 };
 use crate::{
     connection::Row,
@@ -10217,12 +10218,28 @@ pub(super) fn op_function(
                     let result = vector_distance_dot(args)?;
                     state.registers.set_value(*dest, result);
                 }
+                VectorFunc::VectorDistanceL1 => {
+                    let result = vector_distance_l1(args)?;
+                    state.registers.set_value(*dest, result);
+                }
                 VectorFunc::VectorDistanceL2 => {
                     let result = vector_distance_l2(args)?;
                     state.registers.set_value(*dest, result);
                 }
                 VectorFunc::VectorDistanceJaccard => {
                     let result = vector_distance_jaccard(args)?;
+                    state.registers.set_value(*dest, result);
+                }
+                VectorFunc::VectorDims => {
+                    let result = vector_dims(args)?;
+                    state.registers.set_value(*dest, result);
+                }
+                VectorFunc::VectorNorm => {
+                    let result = vector_norm(args)?;
+                    state.registers.set_value(*dest, result);
+                }
+                VectorFunc::VectorNormalize => {
+                    let result = vector_normalize(args)?;
                     state.registers.set_value(*dest, result);
                 }
                 VectorFunc::VectorConcat => {
