@@ -10,12 +10,13 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
+use crate::storage::encryption::{encryption_pragma_refused, EncryptionSetting};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
     },
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
@@ -713,9 +714,17 @@ pub struct Connection {
     /// while it runs (see `op_program`), but other triggers on the same table
     /// fire.
     pub executing_triggers: TriggerStack,
-    /// Boxed, because only the connections of an encrypted database have a
-    /// key, and inline it takes 33 bytes.
-    pub(crate) encryption_key: Option<Box<EncryptionKey>>,
+    /// The key of the main database. It is set when the connection is
+    /// created, or one time by `PRAGMA cipher` and `PRAGMA hexkey`. Boxed,
+    /// because only the connections of an encrypted database have a key,
+    /// and inline it takes 33 bytes.
+    pub(crate) encryption_key: OnceLock<Box<EncryptionKey>>,
+    /// The value that `PRAGMA cipher` or `PRAGMA hexkey` accepted while the
+    /// other value is not known yet.
+    pending_encryption: Mutex<Option<EncryptionSetting>>,
+    /// True while `pending_encryption` holds a value. Lets each statement
+    /// check for an incomplete encryption setup without taking the lock.
+    encryption_setup_pending: AtomicBool,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
     data_sync_retry: AtomicBool,
@@ -973,7 +982,10 @@ impl Connection {
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
             executing_triggers: crate::connection::TriggerStack::new(),
-            encryption_key: encryption_key.map(Box::new),
+            encryption_key: encryption_key
+                .map_or_else(OnceLock::new, |key| OnceLock::from(Box::new(key))),
+            pending_encryption: Mutex::new(None),
+            encryption_setup_pending: AtomicBool::new(false),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -2421,6 +2433,8 @@ impl Connection {
     /// Start WAL session by initiating read+write transaction for this connection
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_begin(&self) -> Result<()> {
+        // WAL frames are written without SQL, so this API needs its own check.
+        self.check_encryption_setup_complete()?;
         let pager = self.pager.load();
         pager.begin_read_tx()?;
         // Sync-engine drives WAL maintenance explicitly: any auto-restart of
@@ -2788,7 +2802,9 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.as_deref().cloned();
+        // The restored frames come without SQL, so this API needs its own check.
+        self.check_encryption_setup_complete()?;
+        let encryption_key = self.encryption_key.get().map(Box::as_ref).cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
@@ -3000,6 +3016,9 @@ impl Connection {
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
     /// `VACUUM INTO` uses it for the output database even in WAL mode.
     pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
+        // A statement cannot set the page size while an encryption value
+        // waits, so this API cannot either.
+        self.check_encryption_setup_complete()?;
         if self
             .get_pager_from_database_index(&database_id)?
             .encryption_cipher()
@@ -5019,28 +5038,134 @@ impl Connection {
         Arc::as_ptr(&self.db) as usize
     }
 
+    /// Always returns an error. Give the key in [ConnectOpts] and the cipher
+    /// in the open options, or use `PRAGMA cipher` and `PRAGMA hexkey` on a
+    /// new, empty database.
     pub fn set_encryption_key(&self, _key: EncryptionKey) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
     }
 
+    /// Always returns an error. See [Connection::set_encryption_key].
     pub fn set_encryption_cipher(&self, _cipher_mode: CipherMode) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
     }
 
-    pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
-        let pager = self.pager.load();
-        if pager.encryption_cipher() != CipherMode::None {
-            if reserved_bytes as usize == pager.encryption_cipher().metadata_size() {
-                return Ok(());
-            }
-            return Err(LimboError::InvalidArgument(
-                "encrypted database reserved bytes are fixed when opening the database".into(),
+    /// Checks an assignment to `PRAGMA cipher` or `PRAGMA hexkey` when it is
+    /// prepared, so that a refused assignment fails before it runs.
+    /// [Connection::set_encryption_pragma] checks again when it runs.
+    pub(crate) fn check_encryption_pragma(&self, database_id: usize) -> Result<()> {
+        if database_id != MAIN_DB_ID {
+            return Err(encryption_pragma_refused(
+                "an attached database takes its key from the ATTACH URI",
             ));
         }
+        self.check_new_database_encryption(false)
+    }
+
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database. The value waits until the other value is known. Then the
+    /// new, empty database becomes encrypted and the connection gets the key.
+    ///
+    /// While only one value is known, the connection refuses other statements
+    /// (see [Connection::check_encryption_setup_complete]), so it cannot write
+    /// a plaintext database that the user wanted encrypted. A refused value
+    /// changes nothing: a value that was accepted before stays.
+    pub(crate) fn set_encryption_pragma(&self, setting: EncryptionSetting) -> Result<()> {
+        self.check_new_database_encryption(true)?;
+        let mut pending = self.pending_encryption.lock();
+        match (pending.as_ref(), &setting) {
+            (Some(EncryptionSetting::Cipher(cipher)), EncryptionSetting::Key(key))
+            | (Some(EncryptionSetting::Key(key)), EncryptionSetting::Cipher(cipher)) => {
+                let (cipher, key) = (*cipher, key.clone());
+                self.pager.load().encrypt_new_database(cipher, &key)?;
+                // The database was plaintext, and a connection to a plaintext
+                // database has no key.
+                let stored = self.encryption_key.set(Box::new(key));
+                turso_assert!(
+                    stored.is_ok(),
+                    "connection to a plaintext database had a key"
+                );
+                *pending = None;
+            }
+            // The first value, or a value that replaces the waiting one.
+            _ => *pending = Some(setting),
+        }
+        self.encryption_setup_pending
+            .store(pending.is_some(), Ordering::Release);
+        // Statements prepared before this one must be prepared again, because
+        // they were prepared for the plaintext page layout and before the check
+        // for an incomplete setup.
+        self.bump_prepare_context_generation();
+        Ok(())
+    }
+
+    /// Checks that the main database can become encrypted through this
+    /// connection. `running` is true when the PRAGMA runs. Only then are the
+    /// active statements checked: the running PRAGMA is one of them, and a
+    /// PRAGMA that is prepared again when it starts to run is one as well.
+    fn check_new_database_encryption(&self, running: bool) -> Result<()> {
+        let pager = self.pager.load();
+        if !pager.is_encryption_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        if pager.encryption_cipher() != CipherMode::None {
+            return Err(encryption_pragma_refused(
+                "the database is already encrypted",
+            ));
+        }
+        if self.mvcc_enabled() {
+            return Err(encryption_pragma_refused("MVCC is enabled"));
+        }
+        // Other processes can use the same new database file.
+        if self.db.opts.enable_multiprocess_wal {
+            return Err(encryption_pragma_refused("multiprocess WAL is enabled"));
+        }
+        if !self.get_auto_commit() || self.get_tx_state() != TransactionState::None {
+            return Err(encryption_pragma_refused("a transaction is open"));
+        }
+        if running && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
+            return Err(encryption_pragma_refused("another statement is running"));
+        }
+        pager.check_can_encrypt_new_database()
+    }
+
+    /// Refuses a statement while `PRAGMA cipher` or `PRAGMA hexkey` waits for
+    /// the other value, because the statement could write the database as
+    /// plaintext. Callers do not call it for the encryption PRAGMAs, which
+    /// give the value that is missing.
+    pub(crate) fn check_encryption_setup_complete(&self) -> Result<()> {
+        if !self.encryption_setup_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let missing = match *self.pending_encryption.lock() {
+            None => return Ok(()),
+            Some(EncryptionSetting::Key(_)) => "PRAGMA cipher",
+            Some(EncryptionSetting::Cipher(_)) => "PRAGMA hexkey",
+        };
+        // Another connection can write the database while a value waits.
+        // Then the setup can never finish, so do not ask for the other value.
+        let pager = self.pager.load();
+        if pager.db_initialized() || pager.encryption_cipher() != CipherMode::None {
+            return Err(LimboError::InvalidArgument(
+                "encryption setup is incomplete and cannot finish, because the database is no longer new and empty; close the connection".into(),
+            ));
+        }
+        Err(LimboError::InvalidArgument(format!(
+            "encryption setup is incomplete: set {missing} before other statements, or close the connection"
+        )))
+    }
+
+    pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
+        // The encryption PRAGMAs set the reserved bytes, so this API waits
+        // for them as a statement does.
+        self.check_encryption_setup_complete()?;
+        let pager = self.pager.load();
         if let Some(codec) = pager.page_codec_external() {
             let required_reserved_bytes = codec.required_reserved_bytes();
             if reserved_bytes != required_reserved_bytes {
@@ -5049,7 +5174,7 @@ impl Connection {
                 )));
             }
         }
-        pager.set_reserved_space_bytes(reserved_bytes);
+        pager.set_reserved_space_bytes(reserved_bytes)?;
         if reserved_bytes != CHECKSUM_REQUIRED_RESERVED_BYTES {
             pager.reset_checksum_context();
         }
@@ -6136,6 +6261,117 @@ mod shuttle_encryption_tests {
             );
             assert_eq!(db.clone_schema().schema_version, 1);
             assert_single_binding(&db, CipherMode::Aegis256, 1);
+        });
+    }
+
+    /// A keyless connect that races `PRAGMA cipher` and `PRAGMA hexkey` on
+    /// the only connection of a new database: exactly one of them succeeds,
+    /// so no plaintext pager exists next to the encrypted database.
+    #[test]
+    fn seeded_encryption_pragma_races_keyless_connect() {
+        seeded("encryption PRAGMA races a keyless connect", || {
+            let db = Database::open(
+                Arc::new(crate::MemoryIO::new()),
+                ":memory:",
+                crate::OpenOptions::new(Arc::new(
+                    crate::dialect::cannot_parse::DialectThatCannotParse,
+                ))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+            )
+            .unwrap();
+            let owner = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let peer_db = db.clone();
+            // Each thread returns its connection, so both stay open until the check.
+            let owner = thread::spawn(move || {
+                let encrypted = owner
+                    .set_encryption_pragma(EncryptionSetting::Cipher(CipherMode::Aegis256))
+                    .is_ok()
+                    && owner
+                        .set_encryption_pragma(EncryptionSetting::Key(key(1)))
+                        .is_ok();
+                (owner, encrypted)
+            });
+            let peer = thread::spawn(move || {
+                peer_db
+                    .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                    .ok()
+            });
+            let (_owner, encrypted) = owner.join().unwrap();
+            let peer = peer.join().unwrap();
+            assert_ne!(encrypted, peer.is_some());
+            if let Some(peer) = peer {
+                assert_eq!(peer.get_encryption_cipher_mode(), None);
+                assert_eq!(db.encryption_cipher(), CipherMode::None);
+            } else {
+                assert_single_binding(&db, CipherMode::Aegis256, 1);
+            }
+        });
+    }
+
+    /// While `PRAGMA hexkey` makes the database encrypted, another thread of
+    /// the same connection sees the plaintext database, or the encrypted
+    /// database with its codec. It never sees an encrypted database that the
+    /// pager cannot read yet. The scheduler can run that thread just after the
+    /// cipher shows, at the labelled point in `SharedPagerState::set_encryption`.
+    #[test]
+    fn seeded_encryption_pragma_publishes_the_cipher_last() {
+        seeded("encryption PRAGMA publishes the cipher last", || {
+            let db = Database::open(
+                Arc::new(crate::MemoryIO::new()),
+                ":memory:",
+                crate::OpenOptions::new(Arc::new(
+                    crate::dialect::cannot_parse::DialectThatCannotParse,
+                ))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+            )
+            .unwrap();
+            let owner = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            owner
+                .set_encryption_pragma(EncryptionSetting::Cipher(CipherMode::Aegis256))
+                .unwrap();
+            let pager = owner.get_pager();
+            let done = Arc::new(crate::sync::atomic::AtomicBool::new(false));
+            let observer = {
+                let done = done.clone();
+                thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        if pager.encryption_cipher() != CipherMode::None {
+                            assert!(
+                                pager.is_authenticated(),
+                                "the database was encrypted before its pager was verified"
+                            );
+                            assert!(
+                                pager.is_encryption_ctx_set(),
+                                "the database was encrypted before its pager had the codec"
+                            );
+                            assert_eq!(
+                                pager.get_reserved_space(),
+                                Some(CipherMode::Aegis256.metadata_size() as u8),
+                                "the database was encrypted before its pager had the reserved space"
+                            );
+                        }
+                        // A shared-state access, where the scheduler can run the other thread.
+                        pager.db_initialized();
+                    }
+                })
+            };
+            let owner = thread::spawn(move || {
+                owner
+                    .set_encryption_pragma(EncryptionSetting::Key(key(1)))
+                    .unwrap();
+                done.store(true, Ordering::Release);
+                owner
+            });
+            let owner = owner.join().unwrap();
+            observer.join().unwrap();
+            assert_eq!(
+                owner.get_encryption_cipher_mode(),
+                Some(CipherMode::Aegis256)
+            );
         });
     }
 

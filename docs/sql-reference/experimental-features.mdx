@@ -13,7 +13,7 @@ Some Turso features are still experimental and must be explicitly enabled before
 | Feature | Flag | Description |
 |---------|------|-------------|
 | Views | `views` | [CREATE VIEW](/docs/sql-reference/statements/create-view) and [CREATE MATERIALIZED VIEW](/docs/sql-reference/statements/create-materialized-view) |
-| Encryption | `encryption` | At-rest encryption using [open-time cipher/key options](/docs/sql-reference/pragmas#encryption) |
+| Encryption | `encryption` | At-rest encryption using open-time cipher/key options or [PRAGMA cipher / hexkey](/docs/sql-reference/pragmas#encryption) on a new database |
 | Sync Encryption | `sync_encryption` | Local encryption of synced replicas; also enables `encryption`. See [encrypted sync configuration](https://github.com/tursodatabase/turso/blob/main/sync/ENCRYPTION.md). |
 | Index Methods | `index_method` | [CREATE INDEX ... USING](/docs/sql-reference/statements/create-index#using-clause) for FTS and custom index types |
 | Autovacuum | `autovacuum` | Automatic database file compaction |
@@ -50,7 +50,7 @@ tursodb \
   database.db
 ```
 
-The encryption flag enables the feature; it does not configure encryption. Supply both cipher and key in the database URI or binding open options. A database's encryption identity and encrypted page layout cannot change after open. Encryption PRAGMA assignments are rejected. Key-bearing CLI URIs can expose credentials through process arguments and shell history.
+The encryption flag enables the feature; it does not configure encryption. Supply both cipher and key in the database URI or binding open options, or run `PRAGMA cipher` and `PRAGMA hexkey` on a new, empty database. A database's encryption identity and encrypted page layout cannot change after that. Key-bearing CLI URIs can expose credentials through process arguments and shell history.
 
 ## Rust SDK
 
