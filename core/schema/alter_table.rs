@@ -1304,46 +1304,6 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
     }
 }
 
-/// Collect the names by which each result column of a single SELECT arm can be
-/// referenced from ORDER BY. Mirrors the set of identifiers SQLite would
-/// consider when resolving a bare ORDER BY identifier against that arm's
-/// output column list.
-pub(crate) fn output_column_aliases(
-    rules: &dyn IdentRules,
-    one_select: &ast::OneSelect,
-) -> Vec<String> {
-    let ast::OneSelect::Select { columns, .. } = one_select else {
-        return Vec::new();
-    };
-    columns
-        .iter()
-        .filter_map(|col| output_column_name(rules, col))
-        .collect()
-}
-
-/// The name of a result column, normalized: its alias, or the name of the
-/// column that it reads. A `*` and an expression without an alias have none.
-pub(crate) fn output_column_name(
-    rules: &dyn IdentRules,
-    column: &ast::ResultColumn,
-) -> Option<String> {
-    match column {
-        ast::ResultColumn::Expr(_, Some(alias)) => {
-            Some(normalize_ident(rules, alias.name().as_str()))
-        }
-        ast::ResultColumn::Expr(expr, None) => match expr.as_ref() {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                Some(normalize_ident(rules, name.as_str()))
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                Some(normalize_ident(rules, col.as_str()))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// How SQLite decides an ORDER BY term that reads the renamed column, see
 /// [resolve_order_by_term].
 pub(crate) enum OrderByTerm {
