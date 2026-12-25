@@ -6,8 +6,8 @@ use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    create_seek_range, ChainView, IndexChainPrune, IndexKeyProbe, MVTableId, MvStore,
+    MvccReadSnapshot, Row, RowID, RowKey, RowVersions, SortableIndexKey, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -1382,14 +1382,22 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     // An index scan has no bound and a B-tree head. The loop compares each
                     // key with the probe of the B-tree key only, so that it does not check
                     // the bound and the B-tree key of the other cases for each entry.
-                    (None, Some(probe)) => {
-                        Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
-                            probe.cmp(key) == btree_after
-                        })?
-                    }
-                    _ => Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
-                        comes_first(EntryKey::Index(key))
-                    })?,
+                    (None, Some(probe)) => Self::skip_hidden_index_entries(
+                        db,
+                        iter,
+                        snapshot,
+                        table_id,
+                        work,
+                        |key| probe.cmp(key) == btree_after,
+                    )?,
+                    _ => Self::skip_hidden_index_entries(
+                        db,
+                        iter,
+                        snapshot,
+                        table_id,
+                        work,
+                        |key| comes_first(EntryKey::Index(key)),
+                    )?,
                 }
             }
         };
@@ -1461,17 +1469,21 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         db: &MvStore<Clock, A>,
         iter: &mut MvccIterator<'static, Arc<SortableIndexKey>, A>,
         snapshot: MvccReadSnapshot,
+        index_id: MVTableId,
         work: CursorWorkRef<'_>,
         comes_first: impl Fn(&SortableIndexKey) -> bool,
     ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+        let mut prune = IndexChainPrune::new(index_id);
         for entry in iter {
             let key = entry.key();
             let row = if comes_first(key) {
                 work.visibility_check();
-                if db
+                let hidden = db
                     .find_visible_version(snapshot, &entry.value().read())?
-                    .is_none()
-                {
+                    .is_none();
+                if hidden {
+                    // The walk steps past this entry, so it never becomes the MvStore head.
+                    db.prune_dead_index_chain(&mut prune, &entry);
                     continue;
                 }
                 Some(None)

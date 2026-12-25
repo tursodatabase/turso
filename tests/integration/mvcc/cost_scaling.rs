@@ -1972,6 +1972,30 @@ fn pull_cell_name(table: PullTable, change: PullChange, order: Order, prior: Pri
 /// [`query_cell_name`], [`replay_cell_name`] and [`pull_cell_name`].
 const KNOWN_SUPER_LINEAR: &[(&str, &[&str])] = &[];
 
+/// Cells of deleted index entries. An index cursor removes a dead index chain when it
+/// steps over it and no open snapshot can see the chain, so in a plain run these cells keep
+/// their own class. When another transaction holds the low-water mark, the chains stay and
+/// the work is linear in them, as for [`HIDDEN_AT_EDGE`]. So the environment tests check
+/// these cells as [`Class::Linear`].
+const PRUNED_WHEN_UNPINNED: &[&str] = &[
+    "DeletedMvRows/Before/probes-in-Btree/MinIndex",
+    "DeletedMvRows/Before/probes-in-Btree/LimitIndexAsc",
+    "DeletedMvRows/Before/probes-in-MvStore/MinIndex",
+    "DeletedMvRows/Before/probes-in-MvStore/LimitIndexAsc",
+    "DeletedMvRows/After/probes-in-Btree/MaxIndex",
+    "DeletedMvRows/After/probes-in-Btree/LimitIndexDesc",
+    "DeletedMvRows/After/probes-in-MvStore/MaxIndex",
+    "DeletedMvRows/After/probes-in-MvStore/LimitIndexDesc",
+    "DeletedMvRows/Around/probes-in-Btree/MaxIndex",
+    "DeletedMvRows/Around/probes-in-Btree/MinIndex",
+    "DeletedMvRows/Around/probes-in-Btree/LimitIndexAsc",
+    "DeletedMvRows/Around/probes-in-Btree/LimitIndexDesc",
+    "DeletedMvRows/Around/probes-in-MvStore/MaxIndex",
+    "DeletedMvRows/Around/probes-in-MvStore/MinIndex",
+    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexAsc",
+    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexDesc",
+];
+
 /// Cells whose work is linear in the hidden entries of the state, by design. To find the
 /// first visible entry from one end of a table or index (max(), min(), ORDER BY .. LIMIT
 /// 1, and the first rowid allocation of a table, which reads the largest visible rowid), a
@@ -2015,33 +2039,17 @@ const HIDDEN_AT_EDGE: &[&str] = &[
     "Tombstones/Around/probes-in-MvStore/LimitIndexAsc",
     "Tombstones/Around/probes-in-MvStore/LimitIndexDesc",
     "DeletedMvRows/Before/probes-in-Btree/MinRowid",
-    "DeletedMvRows/Before/probes-in-Btree/MinIndex",
-    "DeletedMvRows/Before/probes-in-Btree/LimitIndexAsc",
     "DeletedMvRows/Before/probes-in-MvStore/MinRowid",
-    "DeletedMvRows/Before/probes-in-MvStore/MinIndex",
-    "DeletedMvRows/Before/probes-in-MvStore/LimitIndexAsc",
     "DeletedMvRows/After/probes-in-Btree/MaxRowid",
-    "DeletedMvRows/After/probes-in-Btree/MaxIndex",
     "DeletedMvRows/After/probes-in-Btree/LimitRowidDesc",
-    "DeletedMvRows/After/probes-in-Btree/LimitIndexDesc",
     "DeletedMvRows/After/probes-in-MvStore/MaxRowid",
-    "DeletedMvRows/After/probes-in-MvStore/MaxIndex",
     "DeletedMvRows/After/probes-in-MvStore/LimitRowidDesc",
-    "DeletedMvRows/After/probes-in-MvStore/LimitIndexDesc",
     "DeletedMvRows/Around/probes-in-Btree/MaxRowid",
     "DeletedMvRows/Around/probes-in-Btree/MinRowid",
-    "DeletedMvRows/Around/probes-in-Btree/MaxIndex",
-    "DeletedMvRows/Around/probes-in-Btree/MinIndex",
     "DeletedMvRows/Around/probes-in-Btree/LimitRowidDesc",
-    "DeletedMvRows/Around/probes-in-Btree/LimitIndexAsc",
-    "DeletedMvRows/Around/probes-in-Btree/LimitIndexDesc",
     "DeletedMvRows/Around/probes-in-MvStore/MaxRowid",
     "DeletedMvRows/Around/probes-in-MvStore/MinRowid",
-    "DeletedMvRows/Around/probes-in-MvStore/MaxIndex",
-    "DeletedMvRows/Around/probes-in-MvStore/MinIndex",
     "DeletedMvRows/Around/probes-in-MvStore/LimitRowidDesc",
-    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexAsc",
-    "DeletedMvRows/Around/probes-in-MvStore/LimitIndexDesc",
     "UpdatedIndexKeys/Before/probes-in-Btree/MinIndex",
     "UpdatedIndexKeys/Before/probes-in-Btree/LimitIndexAsc",
     "UpdatedIndexKeys/Before/probes-in-MvStore/MinIndex",
@@ -2345,7 +2353,7 @@ fn check_environment_cell(
 ) {
     let [small, large] = work;
     // The plain test checks that a cell of HIDDEN_AT_EDGE grows faster than its class.
-    let class = if HIDDEN_AT_EDGE.contains(&name) {
+    let class = if HIDDEN_AT_EDGE.contains(&name) || PRUNED_WHEN_UNPINNED.contains(&name) {
         Class::Linear
     } else {
         class
