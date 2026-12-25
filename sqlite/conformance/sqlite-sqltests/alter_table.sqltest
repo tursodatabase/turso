@@ -3940,3 +3940,115 @@ expect {
     A
     b
 }
+
+# DROP COLUMN reads the columns of a view that a trigger reads, as in SQLite.
+# So a name of a column of the view resolves, and a name of no column of the
+# view stops the drop.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (7);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT c FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-no-column-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM u;
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.d FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: v.d
+}
+
+# The check reads a view with the columns of the table after the drop, also
+# through another view, a subquery or a TEMP view, as in SQLite. So a name of
+# the dropped column through a `*` stops the drop, and a name of another
+# column does not.
+test alter-table-drop-column-refuses-trigger-that-reads-the-column-through-a-star-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT b FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-the-column-through-a-view-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM (SELECT * FROM v);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT b FROM w; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-refuses-temp-trigger-that-reads-the-column-through-a-temp-view {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW tv AS SELECT * FROM main.t;
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT b FROM tv; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-keeps-trigger-that-reads-another-column-through-a-star-of-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT a FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+# A view of VALUES has the columns column1, column2 and so on, which its
+# column list renames, as in SQLite.
+test alter-table-drop-column-keeps-trigger-that-reads-a-column-of-a-view-of-values {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v(p) AS VALUES (7);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.p FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# A view column that reads the rowid has the name of the INTEGER PRIMARY KEY,
+# as in SQLite, so a trigger can read it by that name.
+test alter-table-drop-column-keeps-trigger-that-reads-a-rowid-column-of-a-view {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    INSERT INTO k VALUES (5, 1);
+    CREATE VIEW v AS SELECT rowid FROM k;
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT v.id FROM v; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    5
+}

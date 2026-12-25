@@ -16,7 +16,8 @@ use crate::util::{
 };
 use crate::vdbe::affinity::Affinity;
 use crate::{
-    schema::{Column, Schema, Table, View},
+    schema::{BTreeTable, Column, Schema, Table, View},
+    sync::Arc,
     LimboError, Result,
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -123,6 +124,21 @@ pub(crate) struct SourceSchemas<'a> {
     /// SELECT finds a table or view without a database name in temp, else
     /// in main, and one named `main.t` in main.
     main: Option<MainOfTemp<'a>>,
+    /// The table of an ALTER TABLE, with its columns after the change, see
+    /// [SourceSchemas::with_altered_table].
+    altered: Option<AlteredTable<'a>>,
+}
+
+/// A table of an ALTER TABLE that the view column code reads with its
+/// columns after the change, while the schema still has the table before it.
+#[derive(Clone, Copy)]
+struct AlteredTable<'a> {
+    /// The table in its schema.
+    table: &'a BTreeTable,
+    /// The columns of the table after the change.
+    columns: &'a [Column],
+    /// The columns of the views that the code reads from their bodies.
+    views: &'a ViewBodyColumns,
 }
 
 /// Main for a SELECT of a TEMP view or trigger, see [SourceSchemas::main].
@@ -130,27 +146,32 @@ pub(crate) struct SourceSchemas<'a> {
 struct MainOfTemp<'a> {
     schema: &'a Schema,
     /// The columns of the views of temp that the view column code read from
-    /// their bodies, see [SourceSchemas::temp_view_columns].
-    temp_views: &'a TempViewColumns,
+    /// their bodies, see [SourceSchemas::view_body_columns].
+    temp_views: &'a ViewBodyColumns,
 }
 
-/// The columns of the views of temp that the view column code reads from
-/// their bodies, for the SELECTs that read temp, then main. The code reads
-/// each view one time, also when a view reads another view many times.
+/// The columns of the views that the view column code reads from their
+/// bodies: the views of temp for the SELECTs that read temp, then main, and
+/// all views for the columns after an ALTER TABLE. The code reads each view
+/// one time, also when a view reads another view many times.
 #[derive(Default)]
-pub(crate) struct TempViewColumns {
-    views: RefCell<ColumnsOfTempViews>,
+pub(crate) struct ViewBodyColumns {
+    views: RefCell<ColumnsOfViews>,
 }
 
-/// The columns of each view of temp, by namespace and normalized name. None
-/// while the code reads the view, so that a view that is defined through
-/// itself stops there, and for a view whose columns the code cannot find.
-type ColumnsOfTempViews = HashMap<(NamespaceId, String), Option<crate::alloc::Vec<Column>>>;
+/// The columns of each view, by the address of the view. None while the
+/// code reads the view, so that a view that is defined through itself stops
+/// there, and for a view whose columns the code cannot find.
+type ColumnsOfViews = HashMap<*const View, Option<crate::alloc::Vec<Column>>>;
 
 impl<'a> SourceSchemas<'a> {
     /// The schemas of a SELECT that reads only its own database.
     pub(crate) fn of(schema: &'a Schema) -> Self {
-        Self { schema, main: None }
+        Self {
+            schema,
+            main: None,
+            altered: None,
+        }
     }
 
     /// The schemas of a SELECT of a TEMP view or trigger. `temp_views` keeps
@@ -158,7 +179,7 @@ impl<'a> SourceSchemas<'a> {
     pub(crate) fn temp_then_main(
         temp: &'a Schema,
         main: &'a Schema,
-        temp_views: &'a TempViewColumns,
+        temp_views: &'a ViewBodyColumns,
     ) -> Self {
         Self {
             schema: temp,
@@ -166,32 +187,68 @@ impl<'a> SourceSchemas<'a> {
                 schema: main,
                 temp_views,
             }),
+            altered: None,
         }
     }
 
-    /// The columns of `view`, the view `name` of temp in `namespace`, that a
-    /// SELECT with these schemas reads, from the body of the view: the body
-    /// finds its tables and views in temp, then in main. [View::columns] of a
-    /// view of temp has only the columns that temp gave when the view was
-    /// built, so a TEMP view that reads a table of main has none of them
-    /// there. None without main, for a view whose body is being read, as in
-    /// a view that is defined through itself, and for a view whose columns
-    /// cannot be found.
-    fn temp_view_columns(
+    /// These schemas, where the view column code reads `table`, a table of
+    /// the schemas, with `columns`, its columns after an ALTER TABLE. The
+    /// code then reads each view from its body, so that a view that reads
+    /// the table through other views also gets these columns. `views` keeps
+    /// the columns of the views. The code finds `table` by its address, so
+    /// it must be the object that the schema holds: a copy of it matches no
+    /// table, and each view keeps the columns from before the change.
+    pub(crate) fn with_altered_table(
+        self,
+        table: &'a BTreeTable,
+        columns: &'a [Column],
+        views: &'a ViewBodyColumns,
+    ) -> Self {
+        Self {
+            altered: Some(AlteredTable {
+                table,
+                columns,
+                views,
+            }),
+            ..self
+        }
+    }
+
+    /// The columns after the ALTER TABLE of these schemas, when `table` is
+    /// its table.
+    fn altered_columns(&self, table: Option<&Table>) -> Option<&'a [Column]> {
+        let altered = self.altered?;
+        let table = table?.btree()?;
+        std::ptr::eq(Arc::as_ptr(&table), altered.table).then_some(altered.columns)
+    }
+
+    /// The columns of `view`, a view in `namespace`, that a SELECT with these
+    /// schemas reads, from the body of the view: the body finds its tables
+    /// and views in these schemas. [View::columns] of a view of temp has
+    /// only the columns that temp gave when the view was built, so a TEMP
+    /// view that reads a table of main has none of them there, and no view
+    /// has there the columns after an ALTER TABLE. None for schemas that
+    /// read neither main from temp nor a table of an ALTER TABLE, for a view
+    /// whose body is being read, as in a view that is defined through
+    /// itself, and for a view whose columns cannot be found.
+    fn view_body_columns(
         &self,
         namespace: NamespaceId,
-        name: &str,
         view: &View,
     ) -> Option<crate::alloc::Vec<Column>> {
-        let temp_views = self.main?.temp_views;
-        let key = (namespace, name.to_string());
-        let read = temp_views.views.borrow().get(&key).cloned();
+        let body_columns = match (self.altered, self.main) {
+            (Some(altered), _) => altered.views,
+            (None, Some(main)) => main.temp_views,
+            (None, None) => return None,
+        };
+        let key = std::ptr::from_ref(view);
+        let read = body_columns.views.borrow().get(&key).cloned();
         if let Some(columns) = read {
             return columns;
         }
-        temp_views.views.borrow_mut().insert(key.clone(), None);
+        body_columns.views.borrow_mut().insert(key, None);
         let columns = columns_of_view(namespace, view, *self).ok();
-        temp_views.views.borrow_mut().insert(key, columns.clone());
+        body_columns.views.borrow_mut().insert(key, columns.clone());
         columns
     }
 
@@ -232,7 +289,11 @@ impl<'a> SourceSchemas<'a> {
                 }
             };
             if in_main {
-                return (Self::of(main.schema), NamespaceId::ROOT);
+                let schemas = Self {
+                    altered: self.altered,
+                    ..Self::of(main.schema)
+                };
+                return (schemas, NamespaceId::ROOT);
             }
         }
         (
@@ -321,14 +382,16 @@ fn view_source_from_select_table(
                     view = None;
                 }
             }
-            let body_columns = view.as_ref().and_then(|view| {
-                table_schemas.temp_view_columns(table_namespace, &table_name, view)
-            });
-            let source_columns: &[Column] = match (&table, &view, &body_columns) {
-                (Some(table), _, _) => table.columns(),
-                (None, Some(_), Some(columns)) => columns,
-                (None, Some(view), None) => &view.columns,
-                (None, None, _) => &[],
+            let body_columns = view
+                .as_ref()
+                .and_then(|view| table_schemas.view_body_columns(table_namespace, view));
+            let altered_columns = table_schemas.altered_columns(table.as_deref());
+            let source_columns: &[Column] = match (altered_columns, &table, &view, &body_columns) {
+                (Some(columns), ..) => columns,
+                (None, Some(table), _, _) => table.columns(),
+                (None, None, Some(_), Some(columns)) => columns,
+                (None, None, Some(view), None) => &view.columns,
+                (None, None, None, _) => &[],
             };
             let columns = source_columns
                 .iter()
