@@ -182,6 +182,11 @@ impl<'a> DomainChecks<'a> {
 
     /// See [SessionState::check_domain_value].
     pub(crate) fn check(&self, domain: Oid, value: &Value) -> Result<()> {
+        // The cast below refuses a built-in domain with a CHECK. A NULL needs no cast: the
+        // constraints `VALUE >= 0` and `VALUE = ANY (..)` of these domains accept it.
+        if PgType::by_oid(domain).is_some() && matches!(value, Value::Null) {
+            return Ok(());
+        }
         let state = crate::session::session_state(self.connection)?;
         // FIXME(pg-fmgr-sql): a constraint that reads a value of its own domain, through a
         // function that was replaced after CREATE DOMAIN, would call this without an end.

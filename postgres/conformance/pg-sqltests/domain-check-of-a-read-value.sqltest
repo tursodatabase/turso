@@ -229,3 +229,30 @@ expect error {
 expect @tursopg error {
     a check of a domain that reads a value of the same domain is not supported
 }
+
+# tursopg cannot run the CHECK of a built-in domain, so it refuses the value.
+@compat-gap "function:domain_in"
+test array-of-a-built-in-domain-with-a-wrong-value {
+    SELECT '{5,-5}'::information_schema.cardinal_number[];
+}
+@sqlstate 23514
+expect error {
+    value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a value of the domain cardinal_number is not supported
+}
+
+@compat-gap "function:json_to_record"
+test record-column-of-a-built-in-domain-with-a-wrong-value {
+    SELECT * FROM json_to_record('{"a":-5}') AS x(a information_schema.cardinal_number);
+}
+@sqlstate 23514
+expect error {
+    value for domain information_schema.cardinal_number violates check constraint "cardinal_number_domain_check"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a value of the domain cardinal_number is not supported
+}
