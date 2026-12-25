@@ -2051,11 +2051,13 @@ enum AllocatePage1State {
     Start,
     Writing {
         page: PageRef,
+        completion: Completion,
     },
     /// Fsyncing the freshly written page 1 to the main database file, so a
     /// WAL can never exist next to an empty (0-byte on disk) database file.
     Syncing {
         page: PageRef,
+        completion: Completion,
     },
     Done,
 }
@@ -6058,6 +6060,18 @@ impl Pager {
             "page allocation requires an authenticated pager"
         );
         let state = self.allocate_page1_state.read().clone();
+        if let AllocatePage1State::Writing { completion, .. }
+        | AllocatePage1State::Syncing { completion, .. } = &state
+        {
+            // Another statement of this connection can have started this request.
+            if let Some(err) = completion.get_error() {
+                *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                return Err(err.into());
+            }
+            if !completion.finished() {
+                io_yield_one!(completion.clone());
+            }
+        }
         match state {
             AllocatePage1State::Start => {
                 turso_assert!(!self.db_initialized());
@@ -6117,10 +6131,13 @@ impl Pager {
 
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
-                *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
+                *self.allocate_page1_state.write() = AllocatePage1State::Writing {
+                    page: page1,
+                    completion: c.clone(),
+                };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } => {
+            AllocatePage1State::Writing { page, .. } => {
                 turso_assert!(page.is_loaded(), "page should be loaded");
                 tracing::trace!("allocate_page1(Writing done)");
                 if self.wal.is_some() {
@@ -6138,12 +6155,15 @@ impl Pager {
                         self.syncing.clone(),
                         self.get_sync_type(),
                     )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
+                        page,
+                        completion: c.clone(),
+                    };
                     io_yield_one!(c);
                 }
                 self.finish_allocate_page1(page)
             }
-            AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Syncing { page, .. } => {
                 tracing::trace!("allocate_page1(Syncing done)");
                 self.finish_allocate_page1(page)
             }
