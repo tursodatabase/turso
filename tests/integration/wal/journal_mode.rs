@@ -314,6 +314,27 @@ fn create_table_writes_page1_again_after_a_failed_write() {
     }
 }
 
+/// The checkpoint of the switch gives the table its root page. A connection that
+/// used the table in MVCC mode must load it.
+#[test]
+fn other_connection_can_write_after_a_switch_to_wal() {
+    let file = TestFile::new("other-after-switch", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+    for sql in MVCC_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    let mut insert = other.prepare("INSERT INTO t VALUES (2)").unwrap();
+    insert.run_collect_rows().unwrap();
+    insert.reset().unwrap();
+
+    conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
+    insert.run_collect_rows().unwrap();
+    other.execute("INSERT INTO t VALUES (3)").unwrap();
+    assert_healthy(&conn, vec![row![1], row![2], row![2], row![3]]);
+}
+
 /// Two statements of one connection need page 1 of a new database. The second
 /// one must not continue while the write that the first one started can fail.
 #[test]

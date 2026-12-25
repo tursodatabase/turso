@@ -37,7 +37,7 @@ use crate::storage::page_cache::PageCache;
 use crate::storage::pager::{
     default_page1, CreateBTreeFlags, HeaderRefMut, SavepointResult, SharedPagerState,
 };
-use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
+use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, Version};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
@@ -19088,6 +19088,20 @@ impl OpJournalModeState {
                 "mvcc: abandoned journal-mode checkpoint".to_string(),
             ))
     }
+
+    /// Makes the open database use WAL mode after the write of page 1.
+    fn use_wal_mode(&self, connection: &Connection) -> Result<()> {
+        if connection.db.initialized() {
+            let header = self.header_ref.as_ref().expect("page 1 was written");
+            let schema_cookie = header.borrow_mut().schema_cookie.get();
+            connection.db.with_schema_mut(|schema| {
+                schema.schema_version = schema_cookie;
+                Ok(())
+            })?;
+        }
+        connection.db.mv_store.store(None);
+        Ok(())
+    }
 }
 
 /// Restores in-memory MVCC state if a `PRAGMA journal_mode=mvcc` bootstrap is
@@ -19399,6 +19413,13 @@ fn op_journal_mode_inner(
                 let header = header_ref.borrow_mut();
                 header.read_version = RawVersion::from(new_version);
                 header.write_version = RawVersion::from(new_version);
+                if new_version == Version::Wal && pager.db_initialized() {
+                    // The MVCC checkpoint gives tables their root pages without a new
+                    // schema cookie. In WAL mode, only a new cookie makes the other
+                    // connections load these root pages.
+                    let schema_cookie = header.schema_cookie.get().wrapping_add(1);
+                    header.schema_cookie = schema_cookie.into();
+                }
 
                 let completion = begin_write_btree_page(pager, header_ref.page(), None)?;
                 journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
@@ -19450,7 +19471,10 @@ fn op_journal_mode_inner(
                 }
 
                 if matches!(new_mode, journal_mode::JournalMode::Wal) {
-                    connection.db.mv_store.store(None);
+                    state
+                        .active_op_state
+                        .journal_mode()
+                        .use_wal_mode(connection)?;
                 }
 
                 // Return result
