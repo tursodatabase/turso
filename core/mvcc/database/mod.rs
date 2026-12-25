@@ -47,6 +47,7 @@ use crate::vdbe::metrics::CursorWorkRef;
 use crate::Completion;
 use crate::File;
 use crate::IOExt;
+use crate::IsolationLevel;
 use crate::LimboError;
 use crate::PageSize;
 use crate::Result;
@@ -1323,6 +1324,8 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
+    /// The isolation level that this transaction runs at. It is fixed when the transaction begins.
+    isolation: IsolationLevel,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
 }
@@ -1358,6 +1361,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         header: DatabaseHeader,
         read_mark: WalPos,
         portable_logical_changes: bool,
+        isolation: IsolationLevel,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1365,6 +1369,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             begin_ts,
             read_mark,
             portable_logical_changes,
+            isolation,
             write_set: Mutex::new(WriteSet::new()),
             header: RwLock::new(header),
             header_dirty: AtomicBool::new(false),
@@ -6781,7 +6786,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .read()
                     .expect("global_header initialized above");
                 self.insert_new_tx(tx_id, ts, || {
-                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                    Transaction::new(
+                        tx_id,
+                        ts,
+                        header,
+                        read_mark,
+                        portable_logical_changes,
+                        // The exclusive transaction is the only writer.
+                        IsolationLevel::Serializable,
+                    )
                 });
             });
             if schema_stale {
@@ -6936,6 +6949,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             expected_schema_generation,
             CheckpointReadLockState::NotHeld,
             false,
+            IsolationLevel::Snapshot,
         )
     }
 
@@ -6955,6 +6969,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         expected_schema_generation: Option<u64>,
         checkpoint_read_guard: CheckpointReadLockState,
         portable_logical_changes: bool,
+        isolation: IsolationLevel,
     ) -> Result<TxID> {
         turso_assert!(
             !checkpoint_read_guard.is_held() || !self.experimental_mvcc_passive_checkpoint,
@@ -7020,7 +7035,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 return;
             }
             self.insert_new_tx(tx_id, ts, || {
-                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                Transaction::new(
+                    tx_id,
+                    ts,
+                    header,
+                    read_mark,
+                    portable_logical_changes,
+                    isolation,
+                )
             });
         });
         if schema_stale || schema_change_unpublished {
@@ -9163,6 +9185,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
+    }
+
+    pub(crate) fn tx_isolation(&self, tx_id: TxID) -> Result<IsolationLevel> {
+        self.txs
+            .get(&tx_id)
+            .map(|tx| tx.value().isolation)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
     /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
