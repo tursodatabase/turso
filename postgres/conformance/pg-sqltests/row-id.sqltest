@@ -254,6 +254,17 @@ expect error {
     column reference "__turso_rowid" is ambiguous
 }
 
+# A column with the name wins over the row id of a table in the join, here and in a subquery.
+@setup two-tables
+test column-with-the-name-next-to-a-nested-join {
+    SELECT __turso_rowid FROM (SELECT 5 AS __turso_rowid) s JOIN (q JOIN p z ON q.id = z.id) ON true;
+    SELECT (SELECT __turso_rowid) FROM (SELECT 5 AS __turso_rowid) s JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+expect {
+    5
+    5
+}
+
 # The row id of a table in two pairs of join parentheses is not found.
 @setup two-tables
 test name-inside-two-nested-joins-on-the-right-of-a-join {
@@ -416,6 +427,44 @@ test column-privilege-does-not-cover-row-id {
     GRANT SELECT (v) ON p TO rowid_reader;
     SET ROLE rowid_reader;
     SELECT v FROM p WHERE __turso_rowid IS NOT NULL;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+setup reader-of-columns {
+    CREATE ROLE column_reader;
+    GRANT SELECT (id, v) ON p TO column_reader;
+    GRANT SELECT ON q TO column_reader;
+    SET ROLE column_reader;
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-lets-a-role-read-a-nested-join {
+    SELECT z.v, q.__turso_rowid = q.id FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+    SELECT * FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+expect {
+    10|t
+    1|5|1|5|1|10
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-does-not-cover-row-id-in-a-nested-join {
+    SELECT z.__turso_rowid FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table p
+}
+
+@setup two-tables
+@setup reader-of-columns
+test column-privilege-does-not-cover-row-id-in-a-nested-join-of-the-outer-query {
+    SELECT (SELECT z.__turso_rowid) FROM q y JOIN (q JOIN p z ON q.id = z.id) ON true;
 }
 @sqlstate 42501
 expect error {

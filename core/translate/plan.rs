@@ -1753,15 +1753,13 @@ pub(super) fn resolve_unqualified_column_except(
         }
         lookup_unqualified_column(&table.table, column_name, include_rowid_names)
     };
-    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
-        crate::schema::ident::same(
-            crate::translate::plan::rules_of_tables(tables),
-            name,
-            column_name,
-        )
-    }) && tables
+    // A declared column wins over the row id of a table in a parenthesized join.
+    let has_declared_column = tables
         .iter()
-        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
+        .any(|table| table.table.parenthesized_join_columns().is_some())
+        && tables
+            .iter()
+            .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
     let found = unqualified_column_sources(
         rules_of_tables(tables),
         tables,
@@ -2708,6 +2706,18 @@ impl TableReferences {
 /// Records in `permissions` that the statement reads the column at `column`
 /// of `table`, or its rowid when `column` is None.
 fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    // The column of a parenthesized join can be the rowid of a table in the join.
+    if let (Table::FromClauseSubquery(join), Some(column)) = (table, column) {
+        let is_rowid = table
+            .parenthesized_join_columns()
+            .is_some_and(|columns| columns[column].source.is_rowid());
+        if let (true, Plan::Select(plan)) = (is_rowid, join.plan.as_ref()) {
+            let Expr::RowId { table, .. } = plan.result_columns[column].expr else {
+                unreachable!("a rowid column of a parenthesized join reads a rowid");
+            };
+            plan.table_references.select_rowid(table);
+        }
+    }
     let Some(permissions) = permissions else {
         return;
     };
