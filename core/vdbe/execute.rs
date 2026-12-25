@@ -10692,6 +10692,9 @@ pub(super) fn op_function(
                                 } else {
                                     trigger_tbl_name
                                 };
+                                // With two equal flags, no column name keeps the
+                                // old name while the table of its command gets the
+                                // new name, so the result is always None.
                                 rewrite_trigger_table_refs(
                                     connection.ident_rules(),
                                     when_clause.as_deref_mut(),
@@ -16489,6 +16492,9 @@ fn rewrite_trigger_for_table_rename(
     let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
+    // ALTER TABLE refuses a rename that makes a column name of a TEMP trigger
+    // name no table, before this program runs, see
+    // rewrite_trigger_sql_for_table_rename. So the result is not needed here.
     rewrite_trigger_table_refs(
         conn.ident_rules(),
         trigger.when_clause.as_mut(),
