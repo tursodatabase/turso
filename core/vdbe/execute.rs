@@ -19052,6 +19052,9 @@ pub enum OpJournalModeSubState {
     ReadPage,
     /// Set the new version in the copy of page 1 and write it to disk
     WritePage,
+    /// Fsync page 1. After a power loss, the database must not open in the old mode with
+    /// commits that were made in the new mode.
+    SyncPage,
     /// Finalize - clear cache and setup new mode
     Finalize,
     /// Bootstrap the MV store after switching to MVCC mode
@@ -19511,8 +19514,23 @@ fn op_journal_mode_inner(
 
                 let completion = begin_write_btree_page(pager, header_ref.page(), None)?;
                 journal_mode_state.version_write = Some(completion.clone());
-                journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
+                journal_mode_state.sub_state = OpJournalModeSubState::SyncPage;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
+            }
+
+            OpJournalModeSubState::SyncPage => {
+                let journal_mode_state = state.active_op_state.journal_mode();
+                if journal_mode_state.new_mode == Some(journal_mode::JournalMode::Wal) {
+                    // The file says WAL now, also if the sync fails.
+                    journal_mode_state.use_wal_mode(connection)?;
+                }
+                journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
+                if connection.get_sync_mode() != crate::SyncMode::Off {
+                    let completion = pager
+                        .db_file
+                        .sync(Completion::new_sync(|_| {}), pager.get_sync_type())?;
+                    return Ok(state.suspend_on_io(IOCompletions(completion)));
+                }
             }
 
             OpJournalModeSubState::Finalize => {
@@ -19560,13 +19578,6 @@ fn op_journal_mode_inner(
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::BootstrapMvStore;
                     continue;
-                }
-
-                if matches!(new_mode, journal_mode::JournalMode::Wal) {
-                    state
-                        .active_op_state
-                        .journal_mode()
-                        .use_wal_mode(connection)?;
                 }
 
                 // Return result
