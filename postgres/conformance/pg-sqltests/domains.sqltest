@@ -750,7 +750,6 @@ expect @tursopg error {
     a domain over an array type is not supported
 }
 
-@compat-gap "syntax:create-domain"
 test create-domain-with-collate {
     CREATE DOMAIN cd AS text COLLATE "C";
     SELECT 'a'::cd;
@@ -758,9 +757,62 @@ test create-domain-with-collate {
 expect {
     a
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with COLLATE is not supported
+
+test create-domain-with-collate-stores-the-collation {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE TABLE t (a cd);
+    SELECT c.collname FROM pg_type t JOIN pg_collation c ON c.oid = t.typcollation WHERE t.typname = 'cd'
+    UNION ALL
+    SELECT c.collname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
+    WHERE a.attrelid = 't'::regclass AND a.attname = 'a';
+}
+expect {
+    C
+    C
+}
+
+test create-domain-with-collate-of-a-type-with-no-collation {
+    CREATE DOMAIN cd AS int COLLATE "C";
+}
+@sqlstate 42804
+expect error {
+    collations are not supported by type integer
+}
+
+# A value converted to a domain with a COLLATE clause takes the collation of
+# the domain, whatever collation the input has (T_CoerceToDomain in
+# assign_collations_walker). Here it conflicts with the POSIX column.
+test a-value-of-a-domain-has-the-collation-of-the-domain {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE TABLE t (a text COLLATE "POSIX");
+    INSERT INTO t VALUES ('a');
+    SELECT a::cd < a FROM t;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+test a-domain-over-a-domain-takes-the-collation-of-its-base {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    CREATE DOMAIN dd AS cd;
+    CREATE DOMAIN pd AS text COLLATE "POSIX";
+    SELECT 'a'::dd < 'b'::pd;
+}
+@sqlstate 42P22
+expect error {
+    could not determine which collation to use for string comparison
+}
+
+# VALUE in a CHECK of a domain has the collation of the base type
+# (domainAddCheckConstraint), so the POSIX collation of pd wins over it.
+test value-in-a-check-has-the-collation-of-the-base-type {
+    CREATE DOMAIN pd AS text COLLATE "POSIX";
+    CREATE DOMAIN cd AS text COLLATE "C" CHECK (VALUE < 'z'::pd);
+    SELECT 'a'::cd;
+}
+expect {
+    a
 }
 
 test pg-get-constraintdef-of-a-domain-check {
@@ -797,6 +849,79 @@ expect {
     positive_check|pg_type|positive|a
     positive_not_null|pg_type|positive|a
     0
+}
+
+# A domain over a domain has the constraints of each domain of the chain, as
+# load_domaintype_info collects them: the checks of the base domain run first.
+test domain-over-a-domain-accepts-a-value-that-passes-both-checks {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    SELECT 5::d2, pg_typeof(5::d2);
+}
+expect {
+    5|d2
+}
+
+test domain-over-a-domain-runs-the-check-of-the-base-domain-first {
+    CREATE DOMAIN d1 AS int CONSTRAINT z_low CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CONSTRAINT a_high CHECK (VALUE < 10);
+    SELECT (-20)::d2;
+}
+@sqlstate 23514
+expect error {
+    value for domain d2 violates check constraint "z_low"
+}
+
+test domain-over-a-domain-runs-its-own-check {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE TABLE t (a d2);
+    INSERT INTO t VALUES (11);
+}
+@sqlstate 23514
+expect error {
+    value for domain d2 violates check constraint "d2_check"
+}
+
+test domain-over-a-domain-takes-not-null-of-the-base-domain {
+    CREATE DOMAIN d1 AS int NOT NULL;
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    SELECT NULL::d2;
+}
+@sqlstate 23502
+expect error {
+    domain d2 does not allow null values
+}
+
+test domain-over-a-domain-takes-the-modifier-of-the-base-domain {
+    CREATE DOMAIN d1 AS varchar(3);
+    CREATE DOMAIN d2 AS d1;
+    SELECT 'abcdef'::d2, typbasetype::regtype, typtypmod FROM pg_type WHERE typname = 'd2';
+}
+expect {
+    abc|d1|-1
+}
+
+test domain-over-a-domain-over-a-domain-runs-each-check {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE DOMAIN d3 AS d2 CHECK (VALUE <> 5);
+    SELECT 4::d3;
+    SELECT 5::d3;
+}
+@sqlstate 23514
+expect error {
+    value for domain d3 violates check constraint "d3_check"
+}
+
+test drop-domain-under-a-domain-fails {
+    CREATE DOMAIN d1 AS int;
+    CREATE DOMAIN d2 AS d1;
+    DROP DOMAIN d1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d1 because other objects depend on it
 }
 
 # PostgreSQL reads a DEFAULT or a CHECK only when the parts before it have no error.
@@ -910,4 +1035,64 @@ test create-table-default-with-text-after-the-type-of-a-regtype-constant {
 @sqlstate 42601
 expect error {
     syntax error at or near "garbage"
+}
+
+# DefineDomain: a domain takes the DEFAULT of the domain under it.
+test domain-over-a-domain-takes-the-default-of-the-base-domain {
+    CREATE DOMAIN b1 AS int DEFAULT 7;
+    CREATE DOMAIN b2 AS b1;
+    CREATE DOMAIN b3 AS b1 DEFAULT NULL;
+    CREATE DOMAIN b4 AS b1 DEFAULT 9;
+    CREATE DOMAIN b5 AS b2;
+    SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type
+        WHERE typname IN ('b1', 'b2', 'b3', 'b4', 'b5') ORDER BY typname;
+    CREATE TABLE t (k int, a b2, b b3, c b4, d b5);
+    INSERT INTO t (k) VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    b1|7|7
+    b2|7|7
+    b3|NULL::integer|NULL::integer
+    b4|9|9
+    b5|7|7
+    1|7||9|7
+}
+
+test domain-over-a-domain-checks-the-default-of-the-base-domain {
+    CREATE DOMAIN d1 AS int DEFAULT 7;
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 5);
+    CREATE TABLE t (k int, a d2);
+    INSERT INTO t (k) VALUES (1);
+}
+@sqlstate 23514
+expect error {
+    value for domain d2 violates check constraint "d2_check"
+}
+
+test domain-over-a-domain-depends-on-the-sequence-of-the-default-of-the-base-domain {
+    CREATE SEQUENCE s;
+    CREATE DOMAIN d1 AS bigint DEFAULT nextval('s');
+    CREATE DOMAIN d2 AS d1;
+    SELECT objid::regtype, deptype FROM pg_depend
+        WHERE refobjid = 's'::regclass AND classid = 'pg_type'::regclass ORDER BY 1::text;
+    CREATE TABLE t (k int, a d2);
+    INSERT INTO t (k) VALUES (1), (2);
+    SELECT * FROM t ORDER BY k;
+}
+expect {
+    d1|n
+    d2|n
+    1|1
+    2|2
+}
+
+test domain-over-a-domain-with-a-default-and-a-collation {
+    CREATE DOMAIN d1 AS text COLLATE "C" DEFAULT 'x';
+    CREATE DOMAIN d2 AS d1;
+    SELECT t.typdefault, c.collname FROM pg_type t JOIN pg_collation c ON c.oid = t.typcollation
+        WHERE t.typname = 'd2';
+}
+expect {
+    'x'::text|C
 }

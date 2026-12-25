@@ -522,7 +522,6 @@ expect {
     t|f
 }
 
-@compat-gap "syntax:create-domain"
 test select-cast-integer-to-domain-over-boolean {
     CREATE DOMAIN db AS boolean;
     CREATE DOMAIN true_db AS db CHECK (VALUE);
@@ -535,10 +534,6 @@ test select-cast-integer-to-domain-over-boolean {
 }
 expect {
     t|f|t|t|null|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
 }
 
 test select-cast-text-that-is-not-a-boolean-to-domain-over-boolean-errors {

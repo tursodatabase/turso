@@ -80,7 +80,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
+    DROP TYPE s.d of a type that other objects may depend on is not supported
 }
 
 test drop-enum-of-a-column-default {
@@ -154,4 +154,88 @@ test drop-enum-of-a-function-body {
 }
 expect {
     0
+}
+
+# DROP ... CASCADE drops the domains over the type, with their array types and
+# their constraints, and each domain over them.
+test drop-enum-cascade-drops-the-domain-over-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e CHECK (VALUE <> 'a');
+    DROP TYPE e CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', '_e', 'd', '_d')
+    UNION ALL
+    SELECT count(*) FROM pg_constraint WHERE conname = 'd_check';
+}
+expect {
+    0
+    0
+}
+
+test drop-domain-cascade-drops-each-domain-of-a-chain {
+    CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10);
+    CREATE DOMAIN d3 AS d2;
+    DROP DOMAIN d1 CASCADE;
+    CREATE DOMAIN d2 AS text;
+    SELECT 'x'::d2, count(*) FROM pg_type WHERE typname IN ('d1', 'd3', '_d1', '_d3');
+}
+expect {
+    x|0
+}
+
+# PostgreSQL also drops the column. Turso drops no column in a CASCADE.
+@compat-gap "syntax:drop-type"
+test drop-domain-cascade-drops-a-column-of-the-domain-over-it {
+    CREATE DOMAIN d1 AS int;
+    CREATE DOMAIN d2 AS d1;
+    CREATE TABLE t (k int, c d2);
+    DROP DOMAIN d1 CASCADE;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TYPE d1 of a type that other objects may depend on is not supported
+}
+
+# PostgreSQL also drops the constraint. Turso drops no constraint of another
+# domain in a CASCADE.
+@compat-gap "syntax:drop-type"
+test drop-enum-cascade-drops-a-domain-check-that-names-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS text CHECK (VALUE::e <> 'a');
+    DROP TYPE e CASCADE;
+    SELECT 'a'::d;
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TYPE e of a type that other objects may depend on is not supported
+}
+
+# PostgreSQL looks for the dependent objects of all the types of the statement
+# at once, so a domain that the statement also drops does not stop it.
+test drop-type-of-an-enum-and-the-domain-over-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', 'd');
+}
+expect {
+    0
+}
+
+test drop-type-of-two-types-names-no-type-in-its-error {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TYPE f AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, f;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
 }

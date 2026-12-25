@@ -379,7 +379,7 @@ impl TyperState {
                     size: None,
                     array_dimensions: 0,
                 };
-                let Some((typtup, _)) = self.lookup_type_name(&type_name)? else {
+                let Some((typtup, _)) = self.lookup_type_name(&type_name, false)? else {
                     return Ok(INVALID_OID);
                 };
                 typtup

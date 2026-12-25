@@ -280,7 +280,6 @@ expect error {
     schema "main" does not exist
 }
 
-@compat-gap "syntax:create-domain"
 test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
     CREATE SCHEMA s;
     CREATE DOMAIN s.a AS int;
@@ -291,10 +290,48 @@ test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a domain over another domain is not supported
+
+# `sch_num` is not the base type of `sch_num_text`, and only the CHECK of `sch_num_text` uses it.
+test dropping-a-schema-drops-a-type-that-the-check-of-a-domain-uses {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.sch_num AS int;
+    CREATE DOMAIN s.sch_num_text AS text CHECK (VALUE::s.sch_num > 0);
+    CREATE TYPE s.sch_label AS ENUM ('x');
+    CREATE DOMAIN s."Sch 1" AS text CHECK (VALUE::s.sch_label = 'x');
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('sch_num', 'sch_num_text', 'sch_label', 'Sch 1');
 }
+expect {
+    0
+}
+
+test dropping-a-schema-drops-a-domain-of-another-schema-over-its-type {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.sch_base AS int CHECK (VALUE > 0);
+    CREATE DOMAIN public.sch_over AS s.sch_base;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('sch_base', 'sch_over');
+}
+expect {
+    0
+}
+
+# PostgreSQL drops the column x and keeps the table.
+@compat-gap "syntax:drop-schema"
+test dropping-a-schema-keeps-a-table-of-another-schema-that-uses-its-type {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.sch_base AS int;
+    CREATE DOMAIN public.sch_over AS s.sch_base;
+    CREATE TABLE public.sch_t (x sch_over, y int);
+    INSERT INTO public.sch_t VALUES (1, 2);
+    DROP SCHEMA s CASCADE;
+    SELECT * FROM public.sch_t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 @compat-gap "syntax:create-view"
 test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {
