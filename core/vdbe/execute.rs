@@ -303,6 +303,11 @@ pub(super) fn op_add(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Add { lhs, rhs, dest }, insn);
+    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
+        state.registers.set_int(*dest, result);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_add(r)) {
         state.registers.set_numeric(*dest, result);
         state.pc += 1;
@@ -319,6 +324,11 @@ pub(super) fn op_subtract(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Subtract { lhs, rhs, dest }, insn);
+    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
+        state.registers.set_int(*dest, result);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_sub(r)) {
         state.registers.set_numeric(*dest, result);
         state.pc += 1;
@@ -335,6 +345,11 @@ pub(super) fn op_multiply(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Multiply { lhs, rhs, dest }, insn);
+    if let Some(result) = integer_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
+        state.registers.set_int(*dest, result);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     if let Some(result) = numeric_operands(state, *lhs, *rhs).and_then(|(l, r)| l.checked_mul(r)) {
         state.registers.set_numeric(*dest, result);
         state.pc += 1;
