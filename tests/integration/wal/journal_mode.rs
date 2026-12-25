@@ -169,6 +169,11 @@ fn switch_dropped_during_the_mvcc_setup_can_run_again() {
             file.step_to_request(&mut stmt, target);
             drop(stmt);
 
+            // The connections use WAL mode, and no lock is left.
+            conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
+            other.execute("INSERT INTO t VALUES (2)").unwrap();
+            conn.execute("DELETE FROM t WHERE a = 2").unwrap();
+
             if let Err(error) = conn.execute("PRAGMA journal_mode = 'mvcc'") {
                 assert!(
                     matches!(&error, LimboError::Corrupt(message)
