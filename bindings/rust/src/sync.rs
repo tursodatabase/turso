@@ -956,7 +956,7 @@ impl IoWorker {
                         path,
                         content,
                     } => {
-                        IoWorker::process_full_write(&path, &content, completion, &sync).await;
+                        IoWorker::process_full_write(path, content, completion, &sync).await;
                     }
                 }
             }
@@ -1111,24 +1111,68 @@ impl IoWorker {
     }
 
     async fn process_full_write(
-        path: &str,
-        content: &Vec<u8>,
+        path: String,
+        content: Vec<u8>,
         completion: turso_sync_sdk_kit::sync_engine_io::SyncEngineIoCompletion<Bytes>,
         sync: &turso_sync_sdk_kit::rsapi::TursoDatabaseSync<Bytes>,
     ) {
-        // Write the whole content in one go (non-chunked)
-        match tokio::fs::write(path, content).await {
-            Ok(_) => {
-                // For full write there is no data to stream back; just finish.
-                completion.done();
-            }
-            Err(err) => {
-                completion.poison(format!("full write failed for {path}: {err}"));
-            }
+        let result = tokio::task::spawn_blocking(move || {
+            write_atomic(std::path::Path::new(&path), &content)
+                .map_err(|err| format!("full write failed for {path}: {err}"))
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => completion.done(),
+            Ok(Err(err)) => completion.poison(err),
+            Err(err) => completion.poison(format!("full write task failed: {err}")),
         }
         // Step callbacks after progress.
         sync.step_io_callbacks();
     }
+}
+
+fn write_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // A crash must leave either the old or the new client identity and sync position.
+    #[cfg(unix)]
+    let mut tmp = {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A rename replaces the inode. Preserve existing access bits, or
+        // let the umask apply as it did for a new file created with open().
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                let tmp = tempfile::NamedTempFile::new_in(parent)?;
+                let mode = metadata.permissions().mode() & 0o777;
+                tmp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(mode))?;
+                tmp
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o666))
+                .tempfile_in(parent)?,
+            Err(err) => return Err(err),
+        }
+    };
+    #[cfg(not(unix))]
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().sync_all()?;
+    // On Windows, keep clears FILE_ATTRIBUTE_TEMPORARY and Rust's rename
+    // can replace a file while a reader has it open with delete sharing.
+    let source = tmp.into_temp_path().keep()?;
+    if let Err(err) = std::fs::rename(&source, path) {
+        let _ = std::fs::remove_file(source);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn sync_tls_config() -> std::io::Result<rustls::ClientConfig> {
@@ -1217,6 +1261,51 @@ mod tests {
 
     const ADMIN_URL: &str = "http://localhost:8081";
     const USER_URL: &str = "http://localhost:8080";
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_metadata_preserves_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let info = dir.path().join("local.db-info");
+        let control = dir.path().join("control");
+        std::fs::write(&control, []).unwrap();
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        super::write_atomic(&info, b"first").unwrap();
+        assert_eq!(mode(&info), mode(&control));
+        std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o640)).unwrap();
+        super::write_atomic(&info, b"second").unwrap();
+        assert_eq!(mode(&info), 0o640);
+    }
+
+    #[tokio::test]
+    async fn sync_metadata_update_preserves_open_readers() {
+        use std::io::Read;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local.db");
+        let info = dir.path().join("local.db-info");
+        let builder =
+            || super::Builder::new_remote(path.to_str().unwrap()).bootstrap_if_empty(false);
+        drop(builder().build().await.unwrap());
+        let original = std::fs::read_to_string(&info).unwrap();
+        let mut reader = std::fs::File::open(&info).unwrap();
+
+        // Changing the URL rewrites the metadata without contacting a server.
+        drop(
+            builder()
+                .with_remote_url("http://localhost:1")
+                .build()
+                .await
+                .unwrap(),
+        );
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, original);
+        let updated = std::fs::read_to_string(&info).unwrap();
+        assert_ne!(original, updated);
+    }
 
     #[tokio::test]
     async fn local_encryption_requires_a_shared_cipher_before_io() {

@@ -8,6 +8,11 @@ Please visit our GitHub for more information:
 Dependencies
 ============
 
+This project depends on tempfile, distributed by the tempfile authors:
+
+* License: licenses/bindings/rust/tempfile-mit-license.md (MIT License)
+* Homepage: https://github.com/Stebalien/tempfile
+
 This project depends on rustls, rustls-native-certs, and tokio-rustls, distributed by the rustls project:
 
 * License: licenses/bindings/rust/rustls-mit-license.md (MIT License)
