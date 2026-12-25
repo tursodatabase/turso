@@ -1422,19 +1422,21 @@ impl BTreeCursor {
 
     /// The key of a WITHOUT ROWID table: its primary key columns.
     fn without_rowid_index_info(table: &BTreeTable) -> Arc<IndexInfo> {
-        let key_info = table.primary_key_columns.iter().map(|(col_name, order)| {
-            let (_, column) = table
-                .get_column(col_name)
-                .expect("WITHOUT ROWID primary key column should exist");
-            crate::types::KeyInfo {
-                sort_order: *order,
-                collation: column.collation(),
+        let key_info = table
+            .primary_key_key_positions()
+            .map(|position| crate::types::KeyInfo {
+                sort_order: table.primary_key_columns[position].1,
+                // The cursor has no typer. Column::key_collation then returns
+                // the column collation, and asserts for a typed column, as
+                // Column::collation does.
+                collation: table
+                    .primary_key_collation(position, None)
+                    .expect("an untyped column has a key collation"),
                 nulls_order: None,
-            }
-        });
+            });
+        let num_cols = table.primary_key_key_positions().count();
         Arc::new(
-            IndexInfo::new(key_info, false, table.primary_key_columns.len(), true)
-                .expect(crate::alloc::ALLOC_ERR_MSG),
+            IndexInfo::new(key_info, false, num_cols, true).expect(crate::alloc::ALLOC_ERR_MSG),
         )
     }
 

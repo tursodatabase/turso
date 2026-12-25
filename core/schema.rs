@@ -5513,12 +5513,18 @@ impl BTreeTable {
                 .name
                 .as_str()
                 .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-            && index.columns.len() == self.primary_key_columns.len()
-            && index.columns.iter().zip(&self.primary_key_columns).all(
-                |(index_col, (pk_col, _))| {
-                    crate::schema::ident::same(self.name.rules(), &index_col.name, pk_col)
-                },
-            )
+            && index.columns.len() == self.primary_key_key_positions().count()
+            && index
+                .columns
+                .iter()
+                .zip(self.primary_key_key_positions())
+                .all(|(index_col, position)| {
+                    crate::schema::ident::same(
+                        self.name.rules(),
+                        &index_col.name,
+                        &self.primary_key_columns[position].0,
+                    )
+                })
     }
 
     pub(crate) fn has_virtual_columns(&self) -> bool {
@@ -5652,9 +5658,7 @@ impl BTreeTable {
             && self
                 .get_column(&self.primary_key_columns[0].0)
                 .is_some_and(|(_, col)| col.primary_key())
-            && self
-                .primary_key_constraint_collation(&self.primary_key_columns[0].0)
-                .is_none();
+            && self.primary_key_constraint_collation(0).is_none();
         let mut rendered_column_fks = 0;
         // Add columns
         for (i, column) in self.columns.iter().enumerate() {
@@ -5762,7 +5766,7 @@ impl BTreeTable {
                     sql.push_str(", ");
                 }
                 sql.push_str(&quote_ident(&col.0));
-                push_collation(sql, self.primary_key_constraint_collation(&col.0));
+                push_collation(sql, self.primary_key_constraint_collation(i));
                 if col.1 == SortOrder::Desc {
                     sql.push_str(" DESC");
                 }
@@ -5910,16 +5914,89 @@ impl BTreeTable {
             })
     }
 
-    fn primary_key_constraint_collation(&self, column_name: &str) -> Option<TextCollation> {
+    /// The collation that the primary key compares the column at `position`
+    /// of `primary_key_columns` with: the COLLATE written in PRIMARY KEY(...),
+    /// else the key collation of the column (see [Column::key_collation]).
+    /// The B-tree key of a WITHOUT ROWID table and the primary key index both
+    /// use it, so they agree.
+    pub(crate) fn primary_key_collation(
+        &self,
+        position: usize,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
+    ) -> Result<CollationSeq> {
+        match self.primary_key_constraint_collation(position) {
+            Some(collation) => Ok(CollationSeq::Text(collation)),
+            None => self
+                .primary_key_column(position)
+                .key_collation(typer, crate::dialect::KeyRequirement::Order),
+        }
+    }
+
+    fn primary_key_column(&self, position: usize) -> &Column {
+        let (_, column) = self
+            .get_column(&self.primary_key_columns[position].0)
+            .expect("primary key column should exist");
+        column
+    }
+
+    /// The positions in `primary_key_columns` of the entries that make the key.
+    /// As in SQLite (`isDupColumn` in `build.c`), a WITHOUT ROWID table leaves
+    /// out an entry that names a column again with the same collation: SQLite
+    /// stores no record field for it, so the key has one entry for each record
+    /// field that it compares. A rowid table keeps every entry.
+    pub(crate) fn primary_key_key_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.primary_key_columns.len())
+            .filter(|&position| self.has_rowid || !self.primary_key_repeats_column(position, true))
+    }
+
+    /// True when PRIMARY KEY(...) names a column again with a collation that is
+    /// different from the collation of an earlier entry for that column.
+    pub(crate) fn primary_key_repeats_column_with_other_collation(&self) -> bool {
+        (0..self.primary_key_columns.len())
+            .any(|position| self.primary_key_repeats_column(position, false))
+    }
+
+    /// True when an earlier entry of PRIMARY KEY(...) names the column of the
+    /// entry at `position`, with the same collation if `same_collation` is
+    /// true, else with a different collation.
+    /// Both entries name the same column, so the part of
+    /// [Self::primary_key_collation] that comes from the column is the same
+    /// for both, and the text collations decide. This needs no typer.
+    fn primary_key_repeats_column(&self, position: usize, same_collation: bool) -> bool {
+        let rules = self.name.rules();
+        let name = &self.primary_key_columns[position].0;
+        let column = self.primary_key_column(position);
+        // An entry without COLLATE compares with the order of the column. That
+        // is BINARY when the column has no COLLATE, as SQLite's isDupColumn
+        // finds, so PRIMARY KEY(a, a COLLATE binary) repeats `a` with the same
+        // collation. The order of a typed column is not a text collation (None).
+        let column_collation = (column.value_type.is_none() && column.type_ordering.is_none())
+            .then(|| column.text_collation().unwrap_or(TextCollation::Binary));
+        let collation = self
+            .primary_key_constraint_collation(position)
+            .or(column_collation);
+        self.primary_key_columns[..position]
+            .iter()
+            .enumerate()
+            .any(|(earlier, (other, _))| {
+                crate::schema::ident::same(rules, name, other)
+                    && (self
+                        .primary_key_constraint_collation(earlier)
+                        .or(column_collation)
+                        == collation)
+                        == same_collation
+            })
+    }
+
+    /// The COLLATE written in PRIMARY KEY(...) for the column at `position` of
+    /// `primary_key_columns`. The lookup is by position and not by name,
+    /// because PRIMARY KEY(a COLLATE nocase, b, a) names a column twice with
+    /// a different collation each time.
+    fn primary_key_constraint_collation(&self, position: usize) -> Option<TextCollation> {
         self.unique_sets
             .iter()
             .find(|unique_set| unique_set.is_primary_key)
-            .and_then(|unique_set| {
-                unique_set
-                    .columns
-                    .iter()
-                    .find(|column| column.name == column_name)
-            })
+            .and_then(|unique_set| unique_set.columns.get(position))
             .and_then(|column| column.collation)
     }
 
@@ -8734,7 +8811,8 @@ impl Index {
         let (index_name, root_page) = auto_index;
 
         let mut primary_keys = Vec::try_with_capacity_ext(column_count)?;
-        for (i, (col_name, order)) in table.primary_key_columns.iter().enumerate() {
+        for i in table.primary_key_key_positions() {
+            let (col_name, order) = &table.primary_key_columns[i];
             let Some((pos_in_table, _)) = table.get_column(col_name) else {
                 return Err(crate::LimboError::UndefinedColumn(format!(
                     "Column {} not found in table {}",
@@ -8743,11 +8821,8 @@ impl Index {
                 )));
             };
             let (_, column) = table.get_column(col_name).unwrap();
-            let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
-            let collation = match explicit_collation {
-                Some(collation) => CollationSeq::Text(collation),
-                None => column.key_collation(typer, crate::dialect::KeyRequirement::Order)?,
-            };
+            let explicit_collation = table.primary_key_constraint_collation(i);
+            let collation = table.primary_key_collation(i, typer)?;
             primary_keys
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col_name),
@@ -8763,7 +8838,7 @@ impl Index {
                 .expect("primary key index columns vector was preallocated");
         }
 
-        assert!(primary_keys.len() == column_count);
+        assert!(primary_keys.len() <= column_count);
 
         Ok(Index {
             name: Ident::with_rules(

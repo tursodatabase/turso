@@ -3425,19 +3425,24 @@ fn emit_pk_uniqueness_check(
     preflight: &mut PreflightCtx,
 ) -> Result<()> {
     if !ctx.table.has_rowid {
-        let pk_regs = program.alloc_registers(ctx.table.primary_key_columns.len());
-        let pk_affinities = ctx
-            .table
-            .primary_key_columns
-            .iter()
-            .map(|(name, _)| {
+        // The key leaves out an entry that repeats a column with the same
+        // collation, so compare only the entries of the key.
+        let pk_names = || {
+            ctx.table
+                .primary_key_key_positions()
+                .map(|position| ctx.table.primary_key_columns[position].0.as_str())
+        };
+        let pk_count = pk_names().count();
+        let pk_regs = program.alloc_registers(pk_count);
+        let pk_affinities = pk_names()
+            .map(|name| {
                 let col = insertion
                     .get_col_mapping_by_name(ctx.table.name.rules(), name)
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
             .collect::<CompactString>();
-        for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
+        for (i, name) in pk_names().enumerate() {
             let src_reg = insertion
                 .get_col_mapping_by_name(ctx.table.name.rules(), name)
                 .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"))
@@ -3450,7 +3455,7 @@ fn emit_pk_uniqueness_check(
         }
         program.emit_insn(Insn::Affinity {
             start_reg: pk_regs,
-            count: NonZeroUsize::new(ctx.table.primary_key_columns.len())
+            count: NonZeroUsize::new(pk_count)
                 .expect("WITHOUT ROWID tables must have a primary key"),
             affinities: pk_affinities,
         });
@@ -3459,7 +3464,7 @@ fn emit_pk_uniqueness_check(
             cursor_id: ctx.cursor_id,
             target_pc: no_conflict,
             record_reg: pk_regs,
-            num_regs: ctx.table.primary_key_columns.len(),
+            num_regs: pk_count,
         });
         if let Some(position) = position.or(upsert_catch_all) {
             program.emit_insn(Insn::Goto {
@@ -3470,22 +3475,13 @@ fn emit_pk_uniqueness_check(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let raw_desc = qualified_column_names(
-                ctx.table.name.as_str(),
-                ctx.table
-                    .primary_key_columns
-                    .iter()
-                    .map(|(name, _)| name.as_str()),
-            );
+            let raw_desc = qualified_column_names(ctx.table.name.as_str(), pk_names());
             let mut constraint_info = ConstraintInfo::primary_key(
                 ctx.namespace.id,
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
-                ctx.table
-                    .primary_key_columns
-                    .iter()
-                    .map(|(n, _)| n.as_str()),
-                pk_regs..pk_regs + ctx.table.primary_key_columns.len(),
+                pk_names(),
+                pk_regs..pk_regs + pk_count,
             );
             emit_typed_constraint_values_output(
                 program,
