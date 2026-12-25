@@ -101,6 +101,25 @@ impl HeaderRefMut {
         Ok(IOResult::Done(Self(page)))
     }
 
+    /// Copies page 1 to memory that no other statement uses. If there is a
+    /// completion, the header can be used when it is done. Page 1 of a new
+    /// database is only in memory, so its copy needs no read.
+    pub(crate) fn private_copy(pager: &Pager) -> Result<(Self, Option<Completion>)> {
+        if let Some(page) = pager.shared.initial_page_1() {
+            let contents = page.get_contents().as_ptr();
+            let buffer = Buffer::new_temporary(contents.len());
+            buffer.as_mut_slice().copy_from_slice(contents);
+            let copy = Self(new_loaded_page(DatabaseHeader::PAGE_ID as i64, buffer));
+            // The page in memory has size 0. With that size in the file, the
+            // next open allocates page 1 again and panics.
+            copy.borrow_mut().database_size = 1.into();
+            return Ok((copy, None));
+        }
+        let (page, completion) =
+            pager.read_page_no_cache(DatabaseHeader::PAGE_ID as i64, None, false, None)?;
+        Ok((Self(page), Some(completion)))
+    }
+
     pub(crate) fn borrow_mut(&self) -> &mut DatabaseHeader {
         let content = self.0.get_contents();
         bytemuck::from_bytes_mut::<DatabaseHeader>(&mut content.as_ptr()[0..DatabaseHeader::SIZE])
