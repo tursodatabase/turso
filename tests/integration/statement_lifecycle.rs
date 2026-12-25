@@ -2011,7 +2011,7 @@ fn test_attached_only_returning_writer_defers_shared_auto_txn_commit() {
         DatabaseOpts::new().with_attach(true),
     );
     let aux_dir = tempfile::TempDir::new().unwrap();
-    let aux_path = aux_dir.path().join("aux.db");
+    let aux_path = aux_dir.path().join("attached.db");
     let aux_path = aux_path.to_str().unwrap();
 
     let conn = db

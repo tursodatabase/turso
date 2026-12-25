@@ -202,7 +202,7 @@ fn test_a_database_that_does_not_store_namespaces_keeps_names_that_look_stored()
 #[test]
 fn test_named_memory_parent_can_attach_real_file_database() {
     let temp_dir = TempDir::new().unwrap();
-    let aux_path = temp_dir.path().join("aux.db");
+    let aux_path = temp_dir.path().join("attached.db");
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file_with_flags(
         io,

@@ -6048,7 +6048,7 @@ mod tests {
     fn test_attach_database_with_config_overrides_reserved_space_before_initialization() {
         let temp_dir = TempDir::new().unwrap();
         let main_path = temp_dir.path().join("main.db");
-        let aux_path = temp_dir.path().join("aux.db");
+        let aux_path = temp_dir.path().join("attached.db");
         let conn = open_connection(&main_path);
 
         drive_attach_with_config(&conn, aux_path.to_str().unwrap(), "aux", Some(48)).unwrap();
@@ -6064,7 +6064,7 @@ mod tests {
     fn test_attach_database_with_config_rejects_reserved_space_below_minimum() {
         let temp_dir = TempDir::new().unwrap();
         let main_path = temp_dir.path().join("main.db");
-        let aux_path = temp_dir.path().join("aux.db");
+        let aux_path = temp_dir.path().join("attached.db");
         let conn = open_connection(&main_path);
 
         let err = drive_attach_with_config(&conn, aux_path.to_str().unwrap(), "aux", Some(0))
