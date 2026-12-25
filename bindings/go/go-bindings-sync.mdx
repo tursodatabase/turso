@@ -89,6 +89,7 @@ func turso_sync_database_new(...) ... { ... }
     * public types MUST be used ONLY in Go bindings methods (`turso_sync_.*`) and have fields with native safe go types (string, slice, etc)
     * public types MUST NOT use low level types explicitly (e.g. unintptr) - they must be either replaced with wrapper public type or native alternative must be used instead (e.g. int instead of uinptrt if this is size_t)
     * private types MUST be used ONLY in C wrapper functions (`c_turso_sync_.*`) and have fields with low-level C-compatible go types (uintptr, numbers, etc)
+    * pointers in private types MUST be uintptr only if they point to memory of the library. A pointer to Go memory (e.g. to a zero-terminated copy of a string) MUST be a Go pointer (e.g. `*byte`). With uintptr, Go can keep that memory on the goroutine stack and move it before the library reads it
 - Document generated methods with docstrings
 - Replace `turso_status_code_t` and out error parameter with proper native golang `error`
 - Convert C-strings back and forth appropriately
