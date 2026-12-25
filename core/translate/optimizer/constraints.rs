@@ -1352,6 +1352,7 @@ pub(super) fn table_constraints_from_where_clause(
                                 || partial_index_predicate_terms(
                                     index,
                                     table_reference,
+                                    table_references,
                                     where_clause,
                                 )
                                 .is_some())
@@ -1380,7 +1381,13 @@ pub(super) fn table_constraints_from_where_clause(
         if let Some(idx) = &c.index {
             if idx.where_clause.is_some()
                 && c.refs.is_empty()
-                && partial_index_predicate_terms(idx, table_reference, where_clause).is_none()
+                && partial_index_predicate_terms(
+                    idx,
+                    table_reference,
+                    table_references,
+                    where_clause,
+                )
+                .is_none()
             {
                 // A partial index with no column constraints can still drive a
                 // scan, but only if every conjunct of its WHERE clause is implied
@@ -2042,16 +2049,16 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
 pub(super) fn partial_index_predicate_terms(
     index: &Index,
     table_reference: &JoinedTable,
+    table_references: &TableReferences,
     query_where_clause: &[WhereTerm],
 ) -> Option<SmallVec<[usize; 4]>> {
     let index_where = index
         .bound_where_clause()
         .expect("partial_index_predicate_terms requires a partial index");
     let usable_terms = || {
-        query_where_clause
-            .iter()
-            .enumerate()
-            .filter(|(_, term)| table_reference.where_term_can_prove_partial_index(term))
+        query_where_clause.iter().enumerate().filter(|(_, term)| {
+            table_reference.where_term_can_prove_partial_index(term, table_references)
+        })
     };
     // Bind the index WHERE expression's column references to this query's
     // table reference so it can be compared symmetrically against bound query
@@ -2668,6 +2675,7 @@ impl AccessMethodSearch<'_, '_> {
                     && partial_index_predicate_terms(
                         index.as_ref(),
                         table_reference,
+                        self.planning_context.table_references,
                         query_where_clause,
                     )
                     .is_none()

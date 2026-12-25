@@ -16,8 +16,8 @@ use crate::{
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
-            comparison_of, expr_data_type, get_expr_affinity, lookup_unqualified_column,
-            Comparison, HashUse, StorageClassMask,
+            comparison_of, expr_data_type, get_expr_affinity, lookup_unqualified_column, walk_expr,
+            Comparison, HashUse, StorageClassMask, WalkControl,
         },
         expr_context::{ExprContext, TableMetadata},
         expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
@@ -2446,7 +2446,7 @@ impl TableReferences {
             return;
         };
         let proves_partial_index =
-            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term));
+            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term, self));
         if columns_mask.is_empty() {
             return;
         }
@@ -2719,6 +2719,36 @@ fn any_right_or_full_join(tables: &[JoinedTable]) -> bool {
     tables
         .iter()
         .any(|t| t.join_info.as_ref().is_some_and(JoinInfo::keeps_right_rows))
+}
+
+fn term_references_other_anti_joined_table(
+    expr: &ast::Expr,
+    table_id: TableInternalId,
+    table_references: &TableReferences,
+) -> bool {
+    let has_other_anti_table = table_references
+        .joined_tables()
+        .iter()
+        .any(|t| t.internal_id != table_id && t.join_info.as_ref().is_some_and(JoinInfo::is_anti));
+    if !has_other_anti_table {
+        return false;
+    }
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = e {
+            if *table != table_id
+                && table_references
+                    .find_joined_table_by_internal_id(*table)
+                    .and_then(|t| t.join_info.as_ref())
+                    .is_some_and(JoinInfo::is_anti)
+            {
+                found = true;
+                return Ok(WalkControl::SkipChildren);
+            }
+        }
+        Ok(WalkControl::Continue)
+    });
+    found
 }
 
 /// Tracks which columns are used in a query.
@@ -4109,17 +4139,28 @@ impl JoinedTable {
 
     /// Returns true if `term` can prove the predicate of a partial index on
     /// this table. A term can prove it only if it filters this table's rows.
-    pub(super) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
-        let Some(join_info) = &self.join_info else {
-            return !term.origin.is_outer_join();
-        };
-        if join_info.is_full_outer() {
+    pub(super) fn where_term_can_prove_partial_index(
+        &self,
+        term: &WhereTerm,
+        table_references: &TableReferences,
+    ) -> bool {
+        if table_references.is_left_of_right_or_full_join(self.internal_id) {
             return false;
         }
-        if join_info.is_outer() {
-            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+        if let Some(join_info) = &self.join_info {
+            if join_info.is_full_outer() {
+                return false;
+            }
+            if join_info.is_outer() {
+                return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+            }
         }
-        true
+        !term.origin.is_outer_join()
+            && !term_references_other_anti_joined_table(
+                &term.expr,
+                self.internal_id,
+                table_references,
+            )
     }
 
     /// Provided an index that may contain expression keys, remove any

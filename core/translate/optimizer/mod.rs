@@ -2836,6 +2836,7 @@ fn enforce_indexed_by_hints(
                         || partial_index_predicate_terms(
                             forced_index.as_ref(),
                             table_ref,
+                            table_references,
                             where_clause,
                         )
                         .is_none());
@@ -3389,6 +3390,7 @@ fn plan_unmatched_right_rows(
                     partial_index_predicate_terms(
                         index,
                         unmatched_table,
+                        &tables_for_unmatched_rows,
                         &where_clause_for_unmatched_rows,
                     )
                     .is_none()
@@ -3458,6 +3460,7 @@ fn plan_unmatched_right_rows(
         let operation = operation_for_unmatched_right_rows(
             resolver,
             table_references,
+            &tables_for_unmatched_rows,
             unmatched_table,
             where_clause,
             &mut where_clause_for_unmatched_rows,
@@ -3483,9 +3486,11 @@ fn plan_unmatched_right_rows(
 ///
 /// B-tree metadata refers to the original clause. A table function uses the
 /// constraints that SQLite creates again for its one-table read.
+#[expect(clippy::too_many_arguments)]
 fn operation_for_unmatched_right_rows(
     resolver: &Resolver,
     table_references: &TableReferences,
+    tables_for_unmatched_rows: &TableReferences,
     unmatched_table: &JoinedTable,
     original_where_clause: &[WhereTerm],
     where_clause_for_unmatched_rows: &mut [WhereTerm],
@@ -3509,6 +3514,7 @@ fn operation_for_unmatched_right_rows(
                 mark_partial_index_predicate_terms_consumed(
                     index,
                     unmatched_table,
+                    tables_for_unmatched_rows,
                     where_clause_for_unmatched_rows,
                     false,
                 );
@@ -3821,6 +3827,7 @@ fn apply_table_access_plan(
                         mark_partial_index_predicate_terms_consumed(
                             index,
                             &table_references.joined_tables()[table_idx],
+                            table_references,
                             where_clause,
                             is_outer_join,
                         );
@@ -3841,6 +3848,7 @@ fn apply_table_access_plan(
                         mark_partial_index_predicate_terms_consumed(
                             index,
                             &table_references.joined_tables()[table_idx],
+                            table_references,
                             where_clause,
                             is_outer_join,
                         );
@@ -3999,6 +4007,7 @@ fn apply_table_access_plan(
                     mark_partial_index_predicate_terms_consumed(
                         index,
                         &table_references.joined_tables()[table_idx],
+                        table_references,
                         where_clause,
                         is_outer_join,
                     );
@@ -4360,14 +4369,53 @@ fn mark_seek_constraints_consumed(
     }
 }
 
-pub(super) fn mark_partial_index_predicate_terms_consumed(
+fn mark_partial_index_predicate_terms_consumed(
     index: &Index,
+    table_reference: &JoinedTable,
+    table_references: &TableReferences,
+    where_clause: &mut [WhereTerm],
+    is_outer_join: bool,
+) {
+    let predicate_terms =
+        partial_index_predicate_terms(index, table_reference, table_references, where_clause)
+            .expect("selected partial index predicate must be implied by query");
+    consume_partial_index_predicate_term_indices(
+        predicate_terms,
+        table_reference,
+        where_clause,
+        is_outer_join,
+    );
+}
+
+pub(super) fn mark_partial_index_predicate_terms_consumed_from_source(
+    index: &Index,
+    table_reference: &JoinedTable,
+    table_references: &TableReferences,
+    source_where_clause: &[WhereTerm],
+    target_where_clause: &mut [WhereTerm],
+    is_outer_join: bool,
+) {
+    let predicate_terms = partial_index_predicate_terms(
+        index,
+        table_reference,
+        table_references,
+        source_where_clause,
+    )
+    .expect("selected partial index predicate must be implied by query");
+    consume_partial_index_predicate_term_indices(
+        predicate_terms,
+        table_reference,
+        target_where_clause,
+        is_outer_join,
+    );
+}
+
+fn consume_partial_index_predicate_term_indices(
+    predicate_terms: impl IntoIterator<Item = usize>,
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
 ) {
-    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
-        .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
