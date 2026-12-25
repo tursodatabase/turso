@@ -96,6 +96,13 @@ A column rename fails if:
 - The new column name conflicts with an existing column in the same table.
 - A trigger's WHEN clause names the column without `NEW.` or `OLD.`, and no FROM item of a subquery around that name has the column. SQLite also refuses such a name, because it refers to no column.
 - A view or a trigger reads the column through a view, a subquery or a CTE that already has another column with the new name. A name of the renamed column would then read that other column. SQLite refuses this rename too, because it does not change a name that reads the column through a view or a subquery.
+- A view or a trigger names the column through a view, a subquery or a CTE, and with the new name, that name would read another column. This occurs when:
+  - A NATURAL join joins that item on the column, which it would no longer do, or on the new name, which it did not do before.
+  - Another FROM item comes first in the lookup of the new name, as `w` with a column `c` in `(SELECT max(d) FROM w WHERE c > a)` when `a` is renamed to `c`.
+  - Two FROM items would have the new name.
+
+  SQLite does not change such a name, so it refuses most of these renames too. But SQLite accepts the rename when the name has no qualifier and the other side of the NATURAL join has a column with the old name. The name then reads that column, as `a` in `SELECT a FROM v NATURAL JOIN u` when `u` has a column `a`.
+- The new name makes a name of the column ambiguous, as `a` in `SELECT a FROM t, w` when `w` has a column with the new name. SQLite refuses this rename too.
 - A USING clause of a view or a trigger names the column, and a side of the join reads it from the table, or from a view, a subquery or a CTE whose column takes the new name. As in SQLite, the rename does not change the names of a USING clause, so that side would not have the column after the rename. Unlike SQLite, the rename also fails for such a USING clause in a CTE that no SELECT reads. SQLite does not read that CTE, so it renames the column.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).

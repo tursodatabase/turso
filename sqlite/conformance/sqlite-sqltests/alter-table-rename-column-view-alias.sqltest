@@ -667,7 +667,7 @@ test rename-column-refuses-a-name-through-a-subquery-that-has-the-new-name {
     ALTER TABLE t RENAME COLUMN a TO q;
 }
 expect error {
-    no such column: a
+    error in view v after rename: no such column: a
 }
 
 test rename-column-refuses-a-qualified-name-through-a-view-that-has-the-new-name {
@@ -677,7 +677,7 @@ test rename-column-refuses-a-qualified-name-through-a-view-that-has-the-new-name
     ALTER TABLE t RENAME COLUMN a TO q;
 }
 expect error {
-    no such column: w.a
+    error in view v after rename: no such column: w.a
 }
 
 test rename-column-refuses-a-trigger-name-through-a-subquery-that-has-the-new-name {
@@ -1839,6 +1839,157 @@ test rename-column-refuses-a-column-that-a-using-clause-of-a-trigger-names {
 }
 expect error {
     trigger tr after rename.*cannot join using column a - column not present in both tables
+}
+
+# After the rename, a NATURAL join no longer joins on the renamed column. A
+# name of the column through a view, a subquery or a CTE that the join joins
+# on it would read another column, so the rename refuses it. SQLite does not
+# change such a name, so it refuses the rename too.
+test rename-column-refuses-a-name-through-a-view-that-a-natural-join-joins-on {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TABLE s(x);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN DELETE FROM t WHERE b IN (SELECT v.b FROM v NATURAL JOIN u WHERE v.a > 0); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+test rename-column-refuses-a-view-name-through-a-view-that-a-natural-join-joins-on {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW z AS SELECT v.b FROM v NATURAL JOIN u WHERE v.a > 0;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    error in view z after rename: no such column: v.a
+}
+
+# Without such a name, the rename changes nothing in the trigger, and the join
+# no longer joins on the column, as in SQLite.
+test rename-column-keeps-a-natural-join-through-a-view-without-a-name-of-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TABLE s(x);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO u VALUES (1, 100);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN DELETE FROM t WHERE b IN (SELECT v.b FROM v NATURAL JOIN u); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO s VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# The rename looks a name up again with the new name, as SQLite does after
+# its rename. A name of the column through a view that another FROM item then
+# hides, as `c` of `w` in a subquery, or that two items then have, would read
+# another column, so the rename refuses it, as SQLite does.
+test rename-column-refuses-a-name-through-a-view-that-another-item-hides {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT (SELECT max(d) FROM w WHERE c > a) FROM v; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g after rename: no such column: a
+}
+
+test rename-column-refuses-a-view-name-through-a-view-that-another-item-hides {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW z AS SELECT (SELECT max(d) FROM w WHERE c > a) AS m FROM v;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in view z after rename: no such column: a
+}
+
+test rename-column-refuses-a-name-through-a-view-that-another-item-shares {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT a FROM v, w; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g after rename: no such column: a
+}
+
+# A name of the renamed table itself that the new name makes ambiguous stops
+# the rename, as in SQLite. A NATURAL join that then joins on the new name
+# merges the two columns, so the name is not ambiguous.
+test rename-column-refuses-a-name-that-the-new-name-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT a FROM t, w; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g after rename: ambiguous column name: c
+}
+
+test rename-column-refuses-a-view-name-that-the-new-name-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE VIEW z AS SELECT a FROM t, w;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in view z after rename: ambiguous column name: c
+}
+
+test rename-column-keeps-a-name-that-a-natural-join-then-merges {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO w VALUES (1, 3);
+    CREATE VIEW z AS SELECT a, d FROM t NATURAL JOIN w;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT * FROM z;
+}
+expect {
+    1|3
+}
+
+# A NATURAL join that joins a view on the new name after the rename joins it
+# on another column. So the rename refuses a name of the column through that
+# view, as SQLite does: it does not change the name, which then names no
+# column.
+test rename-column-refuses-a-name-through-a-view-that-a-natural-join-then-joins-on-the-new-name {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE s(x);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN DELETE FROM t WHERE a NOT IN (SELECT v.a FROM v NATURAL JOIN u); END;
+    ALTER TABLE t RENAME COLUMN a TO d;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+test rename-column-refuses-a-view-name-through-a-view-that-a-natural-join-then-joins-on-the-new-name {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW z AS SELECT v.a FROM v NATURAL JOIN u;
+    ALTER TABLE t RENAME COLUMN a TO d;
+}
+expect error {
+    error in view z after rename: no such column: v.a
 }
 
 # A side of the join that reads the column from a subquery stops the rename

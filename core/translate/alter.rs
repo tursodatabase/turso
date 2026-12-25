@@ -22,8 +22,9 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        find_from_item, item_qualifier, rename_identifiers, rewrite_check_expr_table_refs,
-        rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas, FoundFromItem, RenameFromItem,
+        check_renamed_name, find_from_item, item_qualifier, rename_identifiers,
+        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
+        FoundFromItem, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1689,18 +1690,22 @@ pub(super) fn translate_alter_table(
                             }
                         }
                         Err(LimboError::UndefinedColumn(message)) => {
-                            let error =
-                                if let Some(column) = message.strip_prefix("no such column: ") {
-                                    format!(
-                                        "error in trigger {} after rename: no such column: {}",
-                                        trigger_entry.trigger.name, column
-                                    )
-                                } else {
-                                    format!(
-                                        "error in trigger {} after rename column: {}",
-                                        trigger_entry.trigger.name, message
-                                    )
-                                };
+                            // As in SQLite, a name that the rename leaves
+                            // without a column, or makes ambiguous, is an
+                            // error "after rename".
+                            let error = if message.starts_with("no such column: ")
+                                || message.starts_with("ambiguous column name: ")
+                            {
+                                format!(
+                                    "error in trigger {} after rename: {message}",
+                                    trigger_entry.trigger.name
+                                )
+                            } else {
+                                format!(
+                                    "error in trigger {} after rename column: {}",
+                                    trigger_entry.trigger.name, message
+                                )
+                            };
                             return Err(LimboError::UndefinedColumn(error));
                         }
                         Err(LimboError::UndefinedTable(message)) => {
@@ -3453,13 +3458,13 @@ impl TargetQualifiers {
         qualifier: Option<&str>,
         column: &str,
     ) -> FoundFromItem<'_> {
-        find_from_item(
-            rules,
-            self.scopes.iter().rev().map(Vec::as_slice),
-            database,
-            qualifier,
-            column,
-        )
+        find_from_item(rules, self.lookup_scopes(), database, qualifier, column)
+    }
+
+    /// The FROM items in scope in the order of a lookup: the items of the
+    /// innermost SELECT first.
+    fn lookup_scopes(&self) -> Vec<&[RenameFromItem]> {
+        self.scopes.iter().rev().map(Vec::as_slice).collect()
     }
 
     /// Whether `qualifier`, with the database qualifier `database`, names a
@@ -3787,6 +3792,8 @@ impl TriggerColumnRename<'_> {
             databases: self.database_names(found.as_ref().map(|(namespace, _)| *namespace)),
             columns: found.map(|(_, columns)| self.normalized_names(&columns)),
             renames_column: self.names_renamed_table(self.database_id, tbl_name, None),
+            renames_through_query: false,
+            natural: false,
             join_info: None,
         };
         TargetQualifiers {
@@ -3982,6 +3989,11 @@ impl TriggerColumnRename<'_> {
                     (None, alias)
                 }
             };
+            let renames_column = self.renames_column_of(select_table, ctes)?;
+            // Whether the item is the renamed table itself, and not a view, a
+            // subquery or a CTE that reads it.
+            let reads_renamed_table = schema_table_of(select_table, ctes, rules)
+                .is_some_and(|name| self.is_renamed_table(name));
             let mut item = RenameFromItem {
                 qualifier: item_qualifier(
                     rules,
@@ -3991,7 +4003,9 @@ impl TriggerColumnRename<'_> {
                 ),
                 databases,
                 columns: columns.map(|columns| self.normalized_names(&columns)),
-                renames_column: self.renames_column_of(select_table, ctes)?,
+                renames_column,
+                renames_through_query: renames_column && !reads_renamed_table,
+                natural: false,
                 join_info: None,
             };
             if let Some(join) = join {
@@ -4394,9 +4408,18 @@ impl TriggerColumnRename<'_> {
                     FoundFromItem::Item(item) => {
                         if item.renames_column {
                             if let Some(new_col_norm) = mode.rewritten_name() {
-                                if item.renames_into_used_name(old_col_norm, new_col_norm) {
-                                    return Err(no_such_column_error(&error_column_ref));
-                                }
+                                check_renamed_name(
+                                    rules,
+                                    &from_target_qualifiers.lookup_scopes(),
+                                    item,
+                                    &RenamedName {
+                                        database: database.as_deref(),
+                                        qualifier: Some(&ns_norm),
+                                        written: &error_column_ref,
+                                    },
+                                    old_col_norm,
+                                    new_col_norm,
+                                )?;
                                 *col = ast::Name::from_string(new_col_norm);
                             } else {
                                 return Err(no_such_column_error(&error_column_ref));
@@ -4479,14 +4502,23 @@ impl TriggerColumnRename<'_> {
                 // name that no FROM item has can name a column of the table
                 // of the trigger, see names_without_item_read_trigger_table.
                 let renames = match from_target_qualifiers.find(rules, None, None, old_col_norm) {
-                    FoundFromItem::Item(item)
-                        if mode.rewritten_name().is_some_and(|new_col_norm| {
-                            item.renames_into_used_name(old_col_norm, new_col_norm)
-                        }) =>
-                    {
-                        return Err(no_such_column_error(old_col_norm));
+                    FoundFromItem::Item(item) => {
+                        if let Some(new_col_norm) = mode.rewritten_name() {
+                            check_renamed_name(
+                                rules,
+                                &from_target_qualifiers.lookup_scopes(),
+                                item,
+                                &RenamedName {
+                                    database: None,
+                                    qualifier: None,
+                                    written: col.as_str(),
+                                },
+                                old_col_norm,
+                                new_col_norm,
+                            )?;
+                        }
+                        item.renames_column
                     }
-                    FoundFromItem::Item(item) => item.renames_column,
                     FoundFromItem::Ambiguous => false,
                     FoundFromItem::NotFound => {
                         names_without_item_read_trigger_table
