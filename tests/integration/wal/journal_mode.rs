@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use asserting::prelude::*;
+use turso_core::storage::database::DatabaseFile;
 use turso_core::{
     CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts,
-    LimboError, OpenFlags, OpenOptions, SessionRole, Statement, StepResult, IO,
+    IOResult, LimboError, OpenDbAsyncState, OpenFlags, OpenOptions, SessionRole, Statement,
+    StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -133,21 +135,18 @@ fn dropped_switch_can_run_again() {
     }
 }
 
-/// Drops the switch to MVCC at each I/O request after the sync of the new
-/// version, while it sets up the MV store. The switch then runs again in the
-/// same open database.
-///
-/// The setup creates its metadata table and inserts the row in two commits. A
-/// drop between them leaves the table without the row, which recovery treats as
-/// corruption (`docs/internals/mvcc/RECOVERY_SEMANTICS.md`).
+/// Stops the switch to MVCC at each I/O request after the sync of the new
+/// version, while it sets up the MV store: the statement is dropped, or the
+/// request fails. The connections then use WAL mode, and keep their commits in
+/// the same open database and after a new open.
 #[test]
-fn switch_dropped_during_the_mvcc_setup_can_run_again() {
+fn switch_stopped_during_the_mvcc_setup_can_run_again() {
     for (name, encrypted, setup) in [
         ("new", false, NEW_DATABASE),
         ("new-encrypted", true, NEW_DATABASE),
         ("wal", false, WAL_DATABASE),
     ] {
-        let file = TestFile::new(format!("drop-setup-{name}"), encrypted);
+        let file = TestFile::new(format!("stop-setup-{name}"), encrypted);
         let conn = file.connect(&file.open());
         for sql in setup {
             conn.execute(*sql).unwrap();
@@ -155,39 +154,93 @@ fn switch_dropped_during_the_mvcc_setup_can_run_again() {
         let start = file.io.records().len();
         let last_sync = file.requests_before_last_sync(&conn, "mvcc");
         let requests = file.io.records().len() - start;
-        let mut without_row = 0;
         for target in last_sync + 1..requests {
-            let file = TestFile::new(format!("drop-setup-{name}-{target}"), encrypted);
-            let db = file.open();
-            let conn = file.connect(&db);
-            let other = file.connect(&db);
-            for sql in setup {
-                conn.execute(*sql).unwrap();
-            }
-
-            let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
-            file.step_to_request(&mut stmt, target);
-            drop(stmt);
-
-            // The connections use WAL mode, and no lock is left.
-            conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
-            other.execute("INSERT INTO t VALUES (2)").unwrap();
-            conn.execute("DELETE FROM t WHERE a = 2").unwrap();
-
-            if let Err(error) = conn.execute("PRAGMA journal_mode = 'mvcc'") {
-                assert!(
-                    matches!(&error, LimboError::Corrupt(message)
-                        if message.starts_with("Missing MVCC metadata row")),
-                    "{}: {error}",
-                    file.path
+            for (fail, open_again) in [(false, false), (false, true), (true, false), (true, true)] {
+                let file = TestFile::new(
+                    format!("stop-setup-{name}-{target}-{fail}-{open_again}"),
+                    encrypted,
                 );
-                without_row += 1;
-                continue;
+                let mut db = file.open();
+                let mut conn = file.connect(&db);
+                let mut other = file.connect(&db);
+                for sql in setup {
+                    conn.execute(*sql).unwrap();
+                }
+
+                // Without this, a failed sync of the WAL panics.
+                conn.execute("PRAGMA data_sync_retry = 1").unwrap();
+                let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+                file.step_to_request(&mut stmt, target);
+                if fail {
+                    let request = &file.io.pending_events()[0].id;
+                    file.io.step_request(request, true).unwrap();
+                    let error = stmt.run_collect_rows().unwrap_err().to_string();
+                    assert!(
+                        error.contains("I/O error (queued_io)"),
+                        "{}: {error}",
+                        file.path
+                    );
+                }
+                drop(stmt);
+
+                // The connections use WAL mode, and no lock is left.
+                assert!(conn.get_auto_commit(), "{}", file.path);
+                conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
+                other.execute("INSERT INTO t VALUES (2)").unwrap();
+                conn.execute("INSERT INTO t VALUES (3)").unwrap();
+                let mut rows = vec![row![2], row![3]];
+                if !setup.is_empty() {
+                    rows.insert(0, row![1]);
+                }
+                assert_healthy(&other, rows.clone());
+
+                if open_again {
+                    drop((conn, other, db));
+                    db = file.open();
+                    conn = file.connect(&db);
+                    other = file.connect(&db);
+                    assert_healthy(&conn, rows);
+                }
+                assert_switch_works(&file, db, conn, other, "mvcc");
             }
-            assert_switch_works(&file, db, conn, other, "mvcc");
         }
-        // The write and the sync of the commit that inserts the row.
-        assert_eq!(without_row, 2, "{name}");
+    }
+}
+
+/// The process stops after the switch wrote the new version, so the next open
+/// sets up the MV store. That open is dropped at each of its I/O requests, and
+/// the open after it must finish the setup.
+#[test]
+fn open_dropped_during_the_mvcc_setup_can_run_again() {
+    let probe = TestFile::new("drop-open-probe", false);
+    let conn = probe.connect(&probe.open());
+    for sql in WAL_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    let last_sync = probe.requests_before_last_sync(&conn, "mvcc");
+
+    let mut target = 0;
+    loop {
+        let file = TestFile::new(format!("drop-open-{target}"), false);
+        let conn = file.connect(&file.open());
+        for sql in WAL_DATABASE {
+            conn.execute(*sql).unwrap();
+        }
+        let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+        file.step_to_request(&mut stmt, last_sync + 1);
+        drop((stmt, conn));
+
+        let finished = file.open_for_requests(target);
+        let conn = file.connect(&file.open());
+        assert_eq!(journal_mode(&conn), "mvcc", "{}", file.path);
+        conn.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert_healthy(&conn, vec![row![1], row![2]]);
+        drop(conn);
+        assert_healthy(&file.connect(&file.open()), vec![row![1], row![2]]);
+        if finished {
+            break;
+        }
+        target += 1;
     }
 }
 
@@ -958,6 +1011,29 @@ impl TestFile {
                 });
         }
         Database::open(self.io.clone(), &self.path, options).unwrap()
+    }
+
+    /// Completes `count` requests of an open of the file and drops it at the next
+    /// one. Returns whether the open finished before that.
+    fn open_for_requests(&self, count: usize) -> bool {
+        let storage = self.io.open_file(&self.path, OpenFlags::Create, true);
+        let options = OpenOptions::new(Arc::new(SqliteDialect))
+            .storage(Arc::new(DatabaseFile::new(storage.unwrap())));
+        let mut state = OpenDbAsyncState::new();
+        let start = self.io.records().len();
+        loop {
+            let opened = Database::open_async(&mut state, self.io.clone(), &self.path, &options);
+            let IOResult::IO(io) = opened.unwrap() else {
+                return true;
+            };
+            while !io.finished() {
+                // A part of the open can wait for its own requests, so `count` can be passed.
+                if self.io.records().len() - start >= count {
+                    return false;
+                }
+                self.io.step_one().unwrap();
+            }
+        }
     }
 
     /// Completes `count` requests of the statement and stops at the next one.
