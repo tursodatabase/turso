@@ -19037,7 +19037,8 @@ pub enum OpJournalModeSubState {
     /// not open while its logical log has frames, so the truncation must be durable before
     /// the header says WAL.
     SyncLogicalLog,
-    /// Update the header with new version and get page reference
+    /// Open the logical log for a switch to MVCC, then update the header with new version and
+    /// get page reference
     UpdateHeader,
     /// Write page 1 to disk
     WritePage,
@@ -19061,6 +19062,9 @@ pub struct OpJournalModeState {
     bootstrap_state: BootstrapState,
     /// Page reference for writing header
     page_ref: Option<PageRef>,
+    /// The store for the WAL→MVCC switch. Opened before the header is written, so that a
+    /// logical log that does not open leaves the database in its current mode.
+    mv_store: Option<Arc<MvStore>>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
@@ -19339,14 +19343,30 @@ fn op_journal_mode_inner(
             }
 
             OpJournalModeSubState::UpdateHeader => {
-                if pager.encryption_cipher() != CipherMode::None {
-                    return_if_io!(state, pager.maybe_allocate_page1());
-                }
                 let new_mode = state
                     .active_op_state
                     .journal_mode()
                     .new_mode
                     .expect("new_mode should be set");
+                if matches!(new_mode, journal_mode::JournalMode::Mvcc)
+                    && state.active_op_state.journal_mode().mv_store.is_none()
+                {
+                    let db_path = connection.get_database_canonical_path();
+                    let enc_ctx = pager.io_ctx.read().encryption_context().cloned();
+                    let mv_store = journal_mode::open_mv_store(
+                        pager.io.clone(),
+                        &db_path,
+                        connection.db.open_flags,
+                        connection.db.durable_storage.clone(),
+                        enc_ctx,
+                        connection.db.allocators.mv_store.clone(),
+                        connection.db.experimental_mvcc_passive_checkpoint_enabled(),
+                    )?;
+                    state.active_op_state.journal_mode().mv_store = Some(mv_store);
+                }
+                if pager.encryption_cipher() != CipherMode::None {
+                    return_if_io!(state, pager.maybe_allocate_page1());
+                }
                 let new_version = new_mode
                     .as_version()
                     .expect("Should be a supported Journal Mode");
@@ -19397,17 +19417,12 @@ fn op_journal_mode_inner(
 
                 // Setup new mode
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc) {
-                    let db_path = connection.get_database_canonical_path();
-                    let enc_ctx = pager.io_ctx.read().encryption_context().cloned();
-                    let mv_store = journal_mode::open_mv_store(
-                        pager.io.clone(),
-                        &db_path,
-                        connection.db.open_flags,
-                        connection.db.durable_storage.clone(),
-                        enc_ctx,
-                        connection.db.allocators.mv_store.clone(),
-                        connection.db.experimental_mvcc_passive_checkpoint_enabled(),
-                    )?;
+                    let mv_store = state
+                        .active_op_state
+                        .journal_mode()
+                        .mv_store
+                        .take()
+                        .expect("UpdateHeader opened the MV store");
                     // Arm the abandonment guard *before* the irreversible
                     // store install + demote so a reset/drop at any subsequent
                     // bootstrap yield restores in-memory state.
