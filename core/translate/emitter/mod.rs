@@ -190,7 +190,7 @@ pub struct Resolver<'a> {
     pub(super) row_security_role: RoleId,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
-    origin: StatementOrigin,
+    pub(super) origin: StatementOrigin,
     /// The statement's typer. Forks share it, because they compile parts of the same statement.
     pub(super) typing: crate::translate::typing::TyperHandle,
 }

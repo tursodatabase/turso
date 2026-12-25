@@ -28,6 +28,45 @@ fn session_runs_as_the_role_it_was_opened_as() {
 }
 
 #[test]
+fn mvcc_receipts_follow_the_current_postgres_role() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE receipt_reader").unwrap();
+    let core = conn.inner();
+    core.pragma_update("journal_mode", "'mvcc'").unwrap();
+    conn.execute("BEGIN").unwrap();
+    core.stage_mvcc_commit_receipt(7, [17; 16]).unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        core.prepare_sqlite("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        [[turso_core::Value::build_text("ok")]]
+    );
+    conn.execute("SET search_path TO pg_catalog").unwrap();
+    assert_eq!(core.mvcc_commit_receipt(7).unwrap(), Some([17; 16]));
+    assert_eq!(
+        core.latest_mvcc_commit_receipt().unwrap(),
+        Some((7, [17; 16]))
+    );
+
+    conn.execute("SET ROLE receipt_reader").unwrap();
+    conn.execute("BEGIN").unwrap();
+    assert!(matches!(
+        core.stage_mvcc_commit_receipt(8, [18; 16]),
+        Err(turso_core::LimboError::PermissionDenied(_))
+    ));
+    conn.execute("ROLLBACK").unwrap();
+    assert!(matches!(
+        core.mvcc_commit_receipt(7),
+        Err(turso_core::LimboError::PermissionDenied(_))
+    ));
+    conn.execute("RESET ROLE").unwrap();
+    assert_eq!(core.mvcc_commit_receipt(7).unwrap(), Some([17; 16]));
+}
+
+#[test]
 fn connecting_as_a_role_that_does_not_exist_fails() {
     let db = TempDatabase::builder().build();
 
