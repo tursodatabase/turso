@@ -2322,6 +2322,44 @@ fn c_and_native_tables_share_cursor_dispatch() {
     );
 }
 
+/// As in SQLite, RENAME TO of a virtual table changes the TEMP views that
+/// read it, in the rows of temp and in the schema in memory. The view then
+/// reads the renamed table, and a later DROP COLUMN of another table still
+/// works.
+#[test]
+fn virtual_table_rename_changes_temp_views() {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
+    let api = unsafe { conn._build_turso_ext() };
+    let code = unsafe { CStoreModule::register_CStoreModule(&api) };
+    unsafe { conn._free_extension_ctx(api) };
+    assert_eq!(code, ResultCode::OK);
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("CREATE TABLE t(a, b)").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE kv USING c_store_module")
+        .unwrap();
+    conn.execute("CREATE TEMP VIEW v AS SELECT value FROM kv")
+        .unwrap();
+    conn.execute("ALTER TABLE kv RENAME TO r").unwrap();
+    assert_eq!(
+        values("SELECT sql FROM sqlite_temp_schema WHERE name = 'v'"),
+        vec![vec![Value::build_text(
+            "CREATE VIEW v AS SELECT value FROM r"
+        )]]
+    );
+    conn.execute("INSERT INTO r VALUES (1)").unwrap();
+    assert_eq!(
+        values("SELECT value FROM v"),
+        vec![vec![Value::from_i64(1)]]
+    );
+
+    conn.execute("ALTER TABLE t DROP COLUMN b").unwrap();
+    assert_eq!(
+        values("SELECT name FROM pragma_table_info('t')"),
+        vec![vec![Value::build_text("a")]]
+    );
+}
+
 fn connection(options: OpenOptions) -> Arc<Connection> {
     Database::open(Arc::new(MemoryIO::new()), ":memory:", options)
         .unwrap()

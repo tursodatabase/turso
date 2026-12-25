@@ -18,10 +18,10 @@ use crate::schema::alter_table::{
     on_clause_names_renamed_table, rename_identifiers, rewrite_check_expr_table_refs,
     rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
     rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
-    rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_trigger_table_refs, rewrite_views_in_schemas, RewrittenView,
+    rewrite_inline_col_fk_target_if_needed, rewrite_trigger_table_refs,
+    rewrite_view_for_table_rename, rewrite_views_in_schemas, RewrittenView,
 };
-use crate::schema::ident::{Ident, IdentRules};
+use crate::schema::ident::Ident;
 use crate::schema::view::{SourceSchemas, ViewBodyColumns};
 use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
@@ -16785,39 +16785,14 @@ pub(super) fn op_rename_table(
             }
         }
 
-        let mut view_rewrites = Vec::new();
-        let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
-        for view_namespace in view_namespaces {
-            for (view_name, view) in schema.views(view_namespace) {
-                if !sql_might_reference_identifier(&view.sql, &normalized_from) {
-                    continue;
-                }
-                let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
-                    continue;
-                };
-                if let Some(rewrite) = rewrite_view_for_table_rename(
-                    connection.ident_rules(),
-                    stmt,
-                    &normalized_from,
-                    to,
-                    view_namespace == *namespace,
-                    qualifiers.as_deref(),
-                ) {
-                    view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
-                }
-            }
-        }
-        for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
-            let view = Arc::make_mut(
-                schema
-                    .view_mut(view_namespace, &view_name)
-                    .expect("view being rewritten should be in schema"),
-            );
-            view.sql = new_sql;
-            view.select_stmt = new_select;
-        }
-
-        Ok(())
+        rename_table_in_views(
+            &conn,
+            schema,
+            &normalized_from,
+            to,
+            &|view_namespace| view_namespace == *namespace,
+            qualifiers.as_deref(),
+        )
     })??;
 
     if *db != crate::TEMP_DB_ID && conn.temp.database.read().is_some() {
@@ -16885,7 +16860,18 @@ pub(super) fn op_rename_table(
                     temp_qualifiers.as_deref(),
                 );
             }
-            Ok(())
+
+            // As in SQLite, a TEMP view that reads the table reads it with
+            // the new name. The statement writes the same text to the rows
+            // of temp.
+            rename_table_in_views(
+                &conn,
+                schema,
+                &normalized_from,
+                to,
+                &|_| *unqualified_temp_names_table,
+                temp_qualifiers.as_deref(),
+            )
         })??;
     }
 
@@ -16893,49 +16879,50 @@ pub(super) fn op_rename_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Renames the table `normalized_from` to `to` in a view.
-/// `unqualified_names_table` says whether a name without a qualifier names
-/// the table, and `table_qualifiers` are the qualifiers that name the
-/// table's database or namespace, see [table_qualifiers].
-fn rewrite_view_for_table_rename(
-    rules: &dyn IdentRules,
-    view: ast::Stmt,
+/// Renames the table `normalized_from` to `to` in the views of `schema` that
+/// name it. A view of the namespace `n` names the table without a qualifier
+/// when `unqualified_names_table(n)`, and `table_qualifiers` are the
+/// qualifiers that name the table, see [table_qualifiers].
+fn rename_table_in_views(
+    conn: &Connection,
+    schema: &mut Schema,
     normalized_from: &str,
     to: &str,
-    unqualified_names_table: bool,
+    unqualified_names_table: &dyn Fn(NamespaceId) -> bool,
     table_qualifiers: Option<&[String]>,
-) -> Option<(String, ast::Select)> {
-    let ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        mut select,
-    } = view
-    else {
-        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
-    };
-    let old_select = select.clone();
-    rewrite_select_namespace_table_refs(
-        rules,
-        &mut select,
-        normalized_from,
-        to,
-        unqualified_names_table,
-        table_qualifiers,
-    );
-    if select == old_select {
-        return None;
+) -> crate::Result<()> {
+    let mut view_rewrites = Vec::new();
+    let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
+    for view_namespace in view_namespaces {
+        for (view_name, view) in schema.views(view_namespace) {
+            if !sql_might_reference_identifier(&view.sql, normalized_from) {
+                continue;
+            }
+            let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
+                continue;
+            };
+            if let Some(rewrite) = rewrite_view_for_table_rename(
+                conn.ident_rules(),
+                stmt,
+                normalized_from,
+                to,
+                unqualified_names_table(view_namespace),
+                table_qualifiers,
+            ) {
+                view_rewrites.push((view_namespace, view_name.to_string(), rewrite));
+            }
+        }
     }
-    let new_sql = ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        select: select.clone(),
+    for (view_namespace, view_name, (new_sql, new_select)) in view_rewrites {
+        let view = Arc::make_mut(
+            schema
+                .view_mut(view_namespace, &view_name)
+                .expect("view being rewritten should be in schema"),
+        );
+        view.sql = new_sql;
+        view.select_stmt = new_select;
     }
-    .to_string();
-    Some((new_sql, select))
+    Ok(())
 }
 
 /// The qualifiers that name the renamed table in the ON clause of a trigger

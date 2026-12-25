@@ -2347,13 +2347,59 @@ pub(crate) fn rename_order_by_name(term: &mut ast::Expr, new_name: ast::Name) {
     }
 }
 
+/// The new text and the new SELECT of the view `view` after the table
+/// `normalized_from` gets the name `to`, or None when the view does not
+/// name the table. `unqualified_names_table` says whether a name without a
+/// qualifier names the table, and `table_qualifiers` are the qualifiers
+/// that name the table's database or namespace, or None for any qualifier.
+pub(crate) fn rewrite_view_for_table_rename(
+    rules: &dyn IdentRules,
+    view: ast::Stmt,
+    normalized_from: &str,
+    to: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
+) -> Option<(String, ast::Select)> {
+    let ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        mut select,
+    } = view
+    else {
+        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
+    };
+    let old_select = select.clone();
+    rewrite_select_namespace_table_refs(
+        rules,
+        &mut select,
+        normalized_from,
+        to,
+        unqualified_names_table,
+        table_qualifiers,
+    );
+    if select == old_select {
+        return None;
+    }
+    let new_sql = ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        select: select.clone(),
+    }
+    .to_string();
+    Some((new_sql, select))
+}
+
 /// Renames the table `old_tbl` of a namespace to `new_tbl` in `select`, the
 /// body of a view. A name written without a qualifier is the table only when
 /// `unqualified_names_table`, that is, when the view is in the table's
 /// namespace; a qualified name is the table only when its qualifier is one
 /// of `table_qualifiers`, the names of the table's database or namespace,
 /// or for any qualifier when `table_qualifiers` is None.
-pub(crate) fn rewrite_select_namespace_table_refs(
+fn rewrite_select_namespace_table_refs(
     rules: &dyn IdentRules,
     select: &mut ast::Select,
     old_tbl: &str,
