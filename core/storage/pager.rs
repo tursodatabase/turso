@@ -5232,7 +5232,7 @@ impl Pager {
     fn reset_checkpoint_state(&self) {
         self.clear_checkpoint_state();
         self.commit_info.write().state = CommitState::PrepareWal;
-        *self.header_ref_state.write() = HeaderRefState::Start;
+        self.reset_header_read();
     }
 
     /// Reset checkpoint state machine to initial state.
@@ -6507,7 +6507,7 @@ impl Pager {
             vacuum_state.btree_create_vacuum_full_state = BtreeCreateVacuumFullState::Start;
         }
 
-        *self.header_ref_state.write() = HeaderRefState::Start;
+        self.reset_header_read();
     }
 
     /// Makes the next statement write page 1 again if its allocation did not
@@ -6518,6 +6518,12 @@ impl Pager {
         if !matches!(*state, AllocatePage1State::Done) {
             *state = AllocatePage1State::Start;
         }
+    }
+
+    /// Makes the next statement read the header again. The caller that waited for
+    /// the page can be gone, and the page can since have changed or been unloaded.
+    pub(crate) fn reset_header_read(&self) {
+        *self.header_ref_state.write() = HeaderRefState::Start;
     }
 
     pub fn with_header<T>(&self, f: impl Fn(&DatabaseHeader) -> T) -> IOResultOr<T> {
