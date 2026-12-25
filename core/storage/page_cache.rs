@@ -97,8 +97,8 @@ pub enum SpillResult {
 ///
 /// The ring is circular. `clock_hand` points at the tail (LRU).
 /// Sweep order follows next: tail (LRU) -> head (MRU) -> .. -> tail
-/// New pages are inserted after the clock hand in the `next` direction,
-/// which places them at head (MRU) (i.e. `tail.next` is the head).
+/// New pages are inserted just behind the clock hand, which places them at head (MRU)
+/// (i.e. `tail.prev` is the head): the sweep visits all the older pages before them.
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
 pub struct PageCache {
     /// Capacity in pages
@@ -182,7 +182,7 @@ impl PageCache {
 
     /// Advances the clock hand to the next entry in the circular queue.
     /// Follows the "next" direction: from tail/LRU through the list back to tail.
-    /// With our insertion-after-hand strategy, this moves through entries in age order.
+    /// As pages are inserted behind the hand, this moves through entries in age order.
     fn advance_clock_hand(&mut self) {
         if self.clock_hand.is_null() {
             return;
@@ -338,12 +338,12 @@ impl PageCache {
             self.map.insert(key, entry_ptr);
             self.clock_hand = entry_ptr;
         } else {
-            // Insert after clock hand (in circular list semantics, this makes it the new head/MRU)
+            // Insert just behind the clock hand, so the sweep reaches the new page last
             unsafe {
                 let mut cursor = self.queue.cursor_mut_from_ptr(self.clock_hand);
-                cursor.insert_after(entry);
-                // The inserted entry is now at the next position after clock hand
-                cursor.move_next();
+                cursor.insert_before(entry);
+                // The inserted entry is now at the position before the clock hand
+                cursor.move_prev();
                 let entry_ptr = cursor.get().ok_or_else(|| {
                     CacheError::InternalError("Failed to get inserted entry pointer".into())
                 })? as *const PageCacheEntry as *mut PageCacheEntry;
@@ -1480,11 +1480,11 @@ mod tests {
         assert!(cache.get(&key1).unwrap().is_some());
         let key4 = insert_page(&mut cache, 4);
         assert!(cache.get(&key1).unwrap().is_some(), "key1 should survive");
-        assert!(cache.get(&key2).unwrap().is_some(), "key2 remains");
+        assert!(cache.get(&key3).unwrap().is_some(), "key3 remains");
         assert!(cache.get(&key4).unwrap().is_some(), "key4 inserted");
         assert!(
-            cache.get(&key3).unwrap().is_none(),
-            "key3 (next after tail) evicted"
+            cache.get(&key2).unwrap().is_none(),
+            "key2 (next after tail) evicted"
         );
         assert_eq!(cache.len(), 3);
         cache.verify_cache_integrity();
@@ -2168,20 +2168,40 @@ mod tests {
         let key4 = insert_page(&mut cache, 4);
         // CLOCK sweep from hand:
         // - key1 marked -> decrement, continue
-        // - key3 (MRU) unmarked -> evict
+        // - key2 (next oldest) unmarked -> evict
         assert!(
             cache.get(&key1).unwrap().is_some(),
             "key1 had ref bit set, got second chance"
         );
         assert!(
-            cache.get(&key3).unwrap().is_none(),
-            "key3 (MRU) should be evicted"
+            cache.get(&key2).unwrap().is_none(),
+            "key2 (next oldest) should be evicted"
         );
         assert!(cache.get(&key4).unwrap().is_some(), "key4 just inserted");
         assert!(
-            cache.get(&key2).unwrap().is_some(),
-            "key2 (middle) should remain"
+            cache.get(&key3).unwrap().is_some(),
+            "key3 (MRU) should remain"
         );
+        cache.verify_cache_integrity();
+    }
+
+    #[test]
+    fn newly_read_pages_outlive_the_older_pages() {
+        let mut cache = PageCache::new(10);
+        for id in 2..12 {
+            insert_page(&mut cache, id);
+        }
+
+        // These pages take up half of the cache, so reading them again must not miss.
+        for id in 20..25 {
+            insert_page(&mut cache, id);
+        }
+        for id in 20..25 {
+            assert!(
+                cache.contains_key(&create_key(id)),
+                "page {id} was evicted before older, unreferenced pages"
+            );
+        }
         cache.verify_cache_integrity();
     }
 
