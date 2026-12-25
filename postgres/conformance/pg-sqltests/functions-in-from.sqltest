@@ -137,6 +137,30 @@ expect {
 }
 
 @setup aggregate_of_an_outer_query
+test aggregate-with-a-subquery-of-the-outer-query-in-a-function-argument {
+    SELECT (SELECT max(x) FROM unnest(array_agg((SELECT t.id))) AS u(x)) FROM agg_t t;
+    SELECT (SELECT max(x) FROM generate_series(1, max(t.id) FILTER (WHERE EXISTS (SELECT 1 FROM agg_w w WHERE w.a = t.id + 6))) AS u(x)) FROM agg_t t;
+    SELECT (SELECT max(x) FROM unnest(array_agg(t.id ORDER BY (SELECT -t.id))) AS u(x)) FROM agg_t t;
+}
+expect {
+    2
+    2
+    2
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-with-a-subquery-of-the-outer-query-in-a-condition {
+    SELECT (SELECT count(*) FROM agg_w w WHERE w.a > max((SELECT t.id + 6))) FROM agg_t t;
+    SELECT (SELECT count(*) FROM agg_w w JOIN agg_w w2 ON w2.a = w.a AND w.a > max((SELECT t.id + 6))) FROM agg_t t;
+    SELECT (SELECT count(*) FROM agg_w w LEFT JOIN agg_w w2 ON w2.a = max((SELECT t.id + 6)) WHERE w2.a = 8) FROM agg_t t;
+}
+expect {
+    1
+    1
+    3
+}
+
+@setup aggregate_of_an_outer_query
 test aggregate-of-its-own-query-in-a-function-argument {
     SELECT (SELECT max(x) FROM agg_w w, unnest(array_agg(w.a + t.id)) AS u(x)) FROM agg_t t;
 }
