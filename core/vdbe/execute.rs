@@ -19451,6 +19451,9 @@ fn op_journal_mode_inner(
                     journal_mode_state.sub_state = OpJournalModeSubState::Checkpoint;
                     continue;
                 }
+                // The write of page 1 does not go through the WAL. Another connection
+                // that read page 1 after the checkpoint would keep the old page.
+                ExclusiveWalLock::wal(pager).restart_empty_log()?;
                 journal_mode_state.wal_lock = Some(wal_lock);
                 journal_mode_state.sub_state = OpJournalModeSubState::ReadPage;
             }
