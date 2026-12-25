@@ -21,7 +21,7 @@ fn postgres_cannot_attach_a_sqlite_database() {
     let db = Database::open(
         Arc::new(turso_core::MemoryIO::new()),
         ":memory:",
-        OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .db_opts(DatabaseOpts::new().with_attach(true)),
     )
     .unwrap();
@@ -257,7 +257,7 @@ fn postgres_has_no_table_module_of_the_engine() {
     let db = Database::open(
         Arc::new(turso_core::MemoryIO::new()),
         ":memory:",
-        OpenOptions::new(Arc::new(turso_pg::PostgresDialect)),
+        OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default())),
     )
     .unwrap();
     let conn = db

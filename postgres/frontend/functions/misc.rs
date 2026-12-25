@@ -14,7 +14,9 @@ use turso_pg_catalog::{Oid, PgProc};
 use crate::functions::arrayfuncs::getarg_arraytype;
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
-use crate::functions::error::{SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
+use crate::functions::error::{
+    SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
+};
 use crate::functions::lsyscache::get_type_input_info;
 use crate::functions::regproc::soft_input_function;
 use crate::functions::{ports, Port};
@@ -149,12 +151,19 @@ fn input_function_call_safe(
         // (ereport). A port returns both as an `Err`. A port whose input
         // function has an error that PostgreSQL raises in spite of the
         // context has a soft form (soft_input_function). For every other
-        // port, every error is soft, except SQLSTATE 0A000, which is the
+        // port, every error is soft, except SQLSTATE 55P04 of
+        // `check_safe_enum_use`, and SQLSTATE 0A000, which is the
         // refusal of a port. So the one soft 0A000 error of a built-in
         // input function, "input of anonymous composite types is not
         // implemented" of record_in, is raised here, where PostgreSQL gives
         // false. A severity in the error of a port replaces this.
-        Err(LimboError::Dialect(error)) if error.code != ERRCODE_FEATURE_NOT_SUPPORTED => {
+        Err(LimboError::Dialect(error))
+            if ![
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
+            ]
+            .contains(&error.code) =>
+        {
             Ok(Err(LimboError::Dialect(error)))
         }
         Err(error) => Err(error),

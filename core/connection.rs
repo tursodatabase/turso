@@ -2670,6 +2670,7 @@ impl Connection {
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
         let schema = self.schema.read().clone();
+        self.db.dialect_ref().schema_committed(&schema);
         self.db.update_schema_if_newer(schema);
     }
 

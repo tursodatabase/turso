@@ -1,0 +1,250 @@
+@database :memory:
+
+# ALTER TYPE ... ADD VALUE inside a transaction block. The block cannot use the
+# new label. After COMMIT every statement can, and after ROLLBACK it is gone.
+
+setup moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE t (id int, m mood);
+    CREATE INDEX t_m ON t (m);
+    INSERT INTO t VALUES (1, 'ok'), (2, 'sad');
+}
+
+@setup moods
+test label-added-in-a-transaction-is-used-after-the-commit {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (3, 'sad'), (4, 'ok');
+    COMMIT;
+    INSERT INTO t VALUES (5, 'meh');
+    SELECT id, m FROM t WHERE m >= 'sad' ORDER BY m, id;
+}
+expect {
+    2|sad
+    3|sad
+    5|meh
+    1|ok
+    4|ok
+}
+
+@setup moods
+test label-added-in-a-rolled-back-transaction-is-gone {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    ROLLBACK;
+    INSERT INTO t VALUES (3, 'meh');
+}
+@sqlstate 22P02
+expect error {
+    (?-i)invalid input value for enum mood: "meh"
+}
+
+# The second label can get the oid of the first one.
+@setup moods
+test label-after-a-rolled-back-label-has-its-own-place {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    ROLLBACK;
+    ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad';
+    INSERT INTO t VALUES (3, 'awful');
+    SELECT id, m FROM t ORDER BY m;
+}
+expect {
+    3|awful
+    2|sad
+    1|ok
+}
+
+@setup moods
+test label-after-a-label-of-a-rolled-back-savepoint-has-its-own-place {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    SAVEPOINT s;
+    ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad';
+    ROLLBACK TO SAVEPOINT s;
+    ALTER TYPE mood ADD VALUE 'fine' AFTER 'meh';
+    COMMIT;
+    INSERT INTO t VALUES (3, 'meh'), (4, 'fine');
+    SELECT id, m FROM t ORDER BY m;
+    SELECT enum_range(NULL::mood);
+}
+expect {
+    2|sad
+    3|meh
+    4|fine
+    1|ok
+    {sad,meh,fine,ok}
+}
+
+@setup moods
+test insert-of-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (3, 'meh');
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@setup moods
+test cast-of-a-computed-text-to-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    SELECT ('m' || lower('EH'))::mood;
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@setup moods
+test default-with-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    CREATE TABLE u (m mood DEFAULT 'meh');
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@setup moods
+test enum-range-with-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    SELECT enum_range(NULL::mood);
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@setup moods
+test enum-last-with-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh';
+    SELECT enum_last(NULL::mood);
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@setup moods
+test enum-functions-that-do-not-return-the-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    SELECT enum_first(NULL::mood), enum_last(NULL::mood), enum_range(NULL, 'sad'::mood);
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder;
+    COMMIT;
+}
+expect {
+    sad|ok|{sad}
+    sad
+    meh
+    ok
+}
+
+@setup moods
+test pg-input-is-valid-of-a-label-that-the-transaction-added {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    SELECT pg_input_is_valid('meh', 'mood');
+}
+@sqlstate 55P04
+expect error {
+    (?-i)unsafe use of new value "meh" of enum type mood
+}
+
+@compat-gap "syntax:alter-type"
+test label-added-to-a-type-of-the-same-transaction-can-be-used {
+    BEGIN;
+    CREATE TYPE size AS ENUM ('s', 'l');
+    ALTER TYPE size ADD VALUE 'm' BEFORE 'l';
+    CREATE TABLE u (z size PRIMARY KEY);
+    INSERT INTO u VALUES ('l'), ('m');
+    COMMIT;
+    SELECT z FROM u ORDER BY z;
+}
+expect {
+    m
+    l
+}
+@sqlstate 0A000
+expect @tursopg error {
+    (?-i)use of the new value "m" of enum type size before the commit is not supported
+}
+
+test label-added-to-a-type-of-the-same-transaction-can-be-used-after-the-commit {
+    BEGIN;
+    CREATE TYPE size AS ENUM ('s', 'l');
+    ALTER TYPE size ADD VALUE 'm' BEFORE 'l';
+    ALTER TYPE size ADD VALUE 'xl';
+    CREATE TABLE u (z size PRIMARY KEY);
+    INSERT INTO u VALUES ('l'), ('s');
+    COMMIT;
+    INSERT INTO u VALUES ('xl'), ('m');
+    SELECT z FROM u ORDER BY z;
+}
+expect {
+    s
+    m
+    l
+    xl
+}
+
+# The label after the ROLLBACK TO can get the oid of the label before it.
+test label-added-to-a-type-of-the-same-transaction-after-a-rollback-to-savepoint {
+    BEGIN;
+    CREATE TYPE size AS ENUM ('s', 'l');
+    CREATE TABLE u (z size PRIMARY KEY);
+    INSERT INTO u VALUES ('l'), ('s');
+    SAVEPOINT a;
+    ALTER TYPE size ADD VALUE 'm' BEFORE 'l';
+    ROLLBACK TO a;
+    ALTER TYPE size ADD VALUE 'xs' BEFORE 's';
+    COMMIT;
+    INSERT INTO u VALUES ('xs');
+    SELECT z FROM u ORDER BY z;
+    SELECT z FROM u WHERE z < 'l' ORDER BY z DESC;
+}
+expect {
+    xs
+    s
+    l
+    s
+    xs
+}
+
+@setup moods
+test label-of-a-rolled-back-savepoint-does-not-mark-the-next-label {
+    BEGIN;
+    SAVEPOINT a;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    ROLLBACK TO a;
+    CREATE TYPE size AS ENUM ('s', 'l', 'xl');
+    SELECT enum_range(NULL::size), enum_range(NULL::mood);
+    COMMIT;
+}
+expect {
+    {s,l,xl}|{sad,ok}
+}
+
+test labels-of-a-type-of-the-same-transaction-can-be-used {
+    BEGIN;
+    CREATE TYPE size AS ENUM ('s', 'l');
+    CREATE TABLE u (z size PRIMARY KEY);
+    INSERT INTO u VALUES ('l'), ('s');
+    SELECT enum_range(NULL::size);
+    COMMIT;
+    ALTER TYPE size ADD VALUE 'm' BEFORE 'l';
+    INSERT INTO u VALUES ('m');
+    SELECT z FROM u ORDER BY z;
+}
+expect {
+    {s,l}
+    s
+    m
+    l
+}

@@ -3632,8 +3632,7 @@ impl Pager {
 
                     tracing::debug!("commit_tx: schema_did_change={schema_did_change}");
                     if schema_did_change {
-                        let schema = connection.schema.read().clone();
-                        connection.db.update_schema_if_newer(schema);
+                        connection.publish_schema_if_newer();
                     }
 
                     if self.commit_info.read().state != CommitState::AutoCheckpoint {

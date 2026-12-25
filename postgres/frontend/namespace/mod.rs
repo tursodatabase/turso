@@ -105,7 +105,7 @@ impl LoadStep for NamespaceRows {
             return Ok(Some(LoadQuery::engine_metadata_read(query)));
         }
         load.schema_mut()?
-            .load_namespace_names(&PostgresDialect, &[], &[])?;
+            .load_namespace_names(&PostgresDialect::default(), &[], &[])?;
         Ok(None)
     }
 
@@ -127,8 +127,11 @@ impl LoadStep for NamespaceRows {
     }
 
     fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?
-            .load_namespace_names(&PostgresDialect, &self.dropped, &self.rows)
+        load.schema_mut()?.load_namespace_names(
+            &PostgresDialect::default(),
+            &self.dropped,
+            &self.rows,
+        )
     }
 }
 

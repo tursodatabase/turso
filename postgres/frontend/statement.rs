@@ -666,7 +666,12 @@ impl Statement {
             return Ok(None);
         };
         match types.get(index.get() - 1) {
-            Some(ty) => Ok(Some(*ty)),
+            Some(ty) => {
+                // The input function reads the connection's schema. Example: another connection
+                // added the enum label that the value names after this statement was prepared.
+                self.connection().maybe_update_schema();
+                Ok(Some(*ty))
+            }
             None => Err(crate::error::sqlstate_error(
                 turso_pg_catalog::errcodes::ERRCODE_PROTOCOL_VIOLATION,
                 format!(

@@ -96,7 +96,7 @@ fn cancelled_catalog_initialization_can_be_reopened_at_every_io_boundary() {
         let file = io
             .open_file(path, turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -184,7 +184,7 @@ fn open_like_server_with_io(path: &str, io: Arc<dyn turso_core::IO>) -> Arc<turs
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -564,7 +564,7 @@ fn open_without_catalog(path: &str) -> Arc<turso_core::Database> {
     turso_core::Database::open(
         io,
         path,
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(db_file)
             .flags(turso_core::OpenFlags::default())
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(true)),
@@ -1871,8 +1871,9 @@ fn enum_labels_get_distinct_oids_in_every_connection_in_the_order_they_were_made
     assert_eq!(relations.len(), 2, "{relation_oids:?}");
 }
 
-/// Two connections write enum index keys, and each reads them in label order. `meh` has an
-/// odd oid, so comparing it reads the sort orders. The second connection has an old schema.
+/// Two connections write enum index keys, and each reads them in label order. A label gets its
+/// place between keys that the index has, and the other connection has a prepared statement and
+/// a schema from before that.
 #[turso_macros::test(mvcc)]
 fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabase) {
     use super::cross_schema_foreign_keys::rows;
@@ -1887,15 +1888,23 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
     run(&first, "CREATE INDEX t_m ON t (m)");
     run(&second, "INSERT INTO t VALUES (3, 'meh'), (4, 'ok')");
     run(&first, "INSERT INTO t VALUES (5, 'meh'), (6, 'happy')");
-    let error = second
-        .execute("ALTER TYPE mood ADD VALUE 'joy'")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "0A000", "{}", error.message);
+    let ids_by_mood = "SELECT id FROM t WHERE m > 'sad' ORDER BY m, id";
+    let mut prepared = second.prepare(ids_by_mood).unwrap();
+    assert_eq!(prepared.run_collect_rows().unwrap().len(), 5);
+    prepared.reset().unwrap();
+    run(&first, "ALTER TYPE mood ADD VALUE 'fine' AFTER 'ok'");
+    run(&first, "INSERT INTO t VALUES (7, 'fine')");
+    run(&first, "ALTER TYPE mood ADD VALUE 'joy'");
+    run(&second, "INSERT INTO t VALUES (8, 'joy')");
+    let ids: Vec<i64> = prepared
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect();
+    assert_eq!(ids, [3, 5, 4, 7, 1, 6, 8]);
     for conn in [&first, &second] {
-        assert_eq!(
-            rows(conn, "SELECT id FROM t WHERE m > 'sad' ORDER BY m, id"),
-            "3 ; 5 ; 4 ; 1 ; 6"
-        );
+        assert_eq!(rows(conn, ids_by_mood), "3 ; 5 ; 4 ; 7 ; 1 ; 6 ; 8");
         assert_eq!(
             rows(conn, "SELECT id FROM t WHERE m = 'meh' ORDER BY id"),
             "3 ; 5"
@@ -1916,6 +1925,109 @@ fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabas
                 "SELECT z::text AS label FROM u WHERE z >= 'm' ORDER BY z"
             ),
             "m ; l"
+        );
+    }
+}
+
+/// The second connection has a snapshot from before the label that gives all labels new sort
+/// orders. It compares keys of that snapshot while the numbers are uncommitted, after the commit
+/// and after a rollback.
+#[turso_macros::test(mvcc)]
+fn new_sort_orders_of_an_enum_keep_the_order_of_an_older_snapshot(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    let run = |conn: &turso_pg::PgConnection, sql: &str| conn.execute(sql).unwrap();
+    let by_mood = "SELECT m::text AS label FROM t WHERE m > 'a' ORDER BY m";
+
+    run(&first, "CREATE TYPE mood AS ENUM ('a', 'b')");
+    run(&first, "CREATE TABLE t (m mood PRIMARY KEY)");
+    for n in 1..=23 {
+        run(
+            &first,
+            &format!("ALTER TYPE mood ADD VALUE 'x{n}' AFTER 'a'"),
+        );
+    }
+    run(&first, "INSERT INTO t VALUES ('b'), ('x23'), ('a'), ('x1')");
+
+    for end in ["ROLLBACK", "COMMIT"] {
+        run(&second, "BEGIN");
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&first, "BEGIN");
+        run(&first, "ALTER TYPE mood ADD VALUE 'x24' AFTER 'a'");
+        assert_eq!(rows(&first, by_mood), "x23 ; x1 ; b");
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&first, end);
+        assert_eq!(rows(&second, by_mood), "x23 ; x1 ; b");
+        run(&second, "COMMIT");
+    }
+    run(&second, "INSERT INTO t VALUES ('x24'), ('x12')");
+    for conn in [&first, &second] {
+        assert_eq!(rows(conn, by_mood), "x24 ; x23 ; x12 ; x1 ; b");
+    }
+}
+
+/// The statement was prepared, and its connection last ran a statement, before the label.
+#[turso_macros::test(mvcc)]
+fn a_bound_value_can_be_a_label_that_another_connection_added(db: TempDatabase) {
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    first
+        .execute("CREATE TABLE t (m mood PRIMARY KEY)")
+        .unwrap();
+    let mut insert = second.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    first
+        .execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'")
+        .unwrap();
+
+    insert
+        .bind_at(1.try_into().unwrap(), Value::build_text("meh"))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(
+        super::cross_schema_foreign_keys::rows(&second, "SELECT m::text FROM t WHERE m < 'ok'"),
+        "meh"
+    );
+}
+
+/// No connection can use a label before the transaction that adds it commits. After that every
+/// connection can.
+#[turso_macros::test(mvcc)]
+fn a_label_that_a_transaction_adds_is_used_by_each_connection_after_the_commit(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    let run = |conn: &turso_pg::PgConnection, sql: &str| conn.execute(sql).unwrap();
+    let insert_meh = "INSERT INTO t VALUES ('meh')";
+    let sqlstate = |conn: &turso_pg::PgConnection| conn.execute(insert_meh).unwrap_err().sqlstate;
+
+    run(&first, "CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    run(&first, "CREATE TABLE t (m mood)");
+    run(&first, "CREATE INDEX t_m ON t (m)");
+    run(&first, "INSERT INTO t VALUES ('ok'), ('sad')");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    assert_eq!(sqlstate(&second), "22P02");
+    assert_eq!(sqlstate(&first), "55P04");
+    run(&first, "ROLLBACK");
+    assert_eq!(sqlstate(&first), "22P02");
+    assert_eq!(sqlstate(&second), "22P02");
+
+    run(&first, "BEGIN");
+    run(&first, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    run(&first, "COMMIT");
+    run(&second, "BEGIN");
+    run(&second, insert_meh);
+    run(&second, "COMMIT");
+    run(&first, insert_meh);
+    for conn in [&first, &second] {
+        assert_eq!(
+            rows(conn, "SELECT m::text AS label FROM t ORDER BY m"),
+            "sad ; meh ; meh ; ok"
         );
     }
 }
@@ -2203,4 +2315,58 @@ fn generated_array_column_keeps_its_element_and_dimensions_after_reopen() {
     let rows = pg.query("SELECT atttypid = 'mood[]'::regtype::oid FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'items'")
         .unwrap().unwrap().run_collect_rows().unwrap();
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
+/// Another connection can use a new enum label as soon as it can see it, also when the
+/// connection that added the label has not finished its COMMIT.
+#[turso_macros::test(mvcc)]
+fn a_label_can_be_used_while_its_transaction_finishes_the_commit(db: TempDatabase) {
+    use super::cross_schema_foreign_keys::rows;
+    use turso_core::mvcc::database::CommitYieldPoint;
+    use turso_core::mvcc::yield_hooks::YieldPointMarker;
+    use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+    use turso_core::StepResult;
+
+    /// Pauses a commit after other connections can read what it wrote.
+    #[derive(Debug, Default)]
+    struct PauseBeforeEndOfCommit(std::sync::atomic::AtomicBool);
+
+    impl YieldInjector for PauseBeforeEndOfCommit {
+        fn should_yield(&self, _instance: u64, _key: u64, point: YieldPoint) -> bool {
+            point == CommitYieldPoint::BeforeFinishCommittedTx.point()
+                && !self.0.swap(true, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    let labels = "SELECT enum_range(NULL::mood)::text";
+    assert_eq!(rows(&second, labels), "{sad,ok}");
+
+    let pause = Arc::new(PauseBeforeEndOfCommit::default());
+    let mut add_label = first.prepare("ALTER TYPE mood ADD VALUE 'happy'").unwrap();
+    first.inner().set_yield_injector(Some(pause.clone()));
+    let mut labels_during_commit = None;
+    loop {
+        match add_label.step().unwrap() {
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                let paused = pause.0.load(std::sync::atomic::Ordering::Relaxed);
+                if paused && labels_during_commit.is_none() {
+                    labels_during_commit = Some(rows(&second, labels));
+                }
+                db.io.step().unwrap();
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    first.inner().set_yield_injector(None);
+    // Only a commit in MVCC mode has the pause.
+    if first.inner().mvcc_enabled() {
+        assert_eq!(labels_during_commit.as_deref(), Some("{sad,ok,happy}"));
+    }
+    assert_eq!(rows(&second, labels), "{sad,ok,happy}");
 }

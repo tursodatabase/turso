@@ -3,11 +3,6 @@
 //! An enum value is the oid of its pg_enum row. The ports read the rows of
 //! pg_enum through [Session::enum_type] and [Session::enum_type_of_label].
 //!
-//! Not here:
-//! - `check_safe_enum_use`: a label is unsafe to use when ALTER TYPE ... ADD
-//!   VALUE added it in the running transaction. tursopg refuses ALTER TYPE,
-//!   so every label is safe.
-//!
 //! [Session::enum_type]: crate::functions::session::Session::enum_type
 //! [Session::enum_type_of_label]: crate::functions::session::Session::enum_type_of_label
 
@@ -21,12 +16,13 @@ use crate::functions::arrayfuncs::construct_array;
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
 use crate::functions::error::{
-    ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_BINARY_REPRESENTATION,
-    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ereport, Report, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
 };
 use crate::functions::lsyscache::format_type_be;
 use crate::functions::pqformat::pq_getmsgtext;
-use crate::functions::session::{EnumType, Session};
+use crate::functions::session::{EnumLabel, EnumType, Session};
 use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
@@ -85,7 +81,7 @@ fn label_oid(call: &Call<'_>, enumtypoid: Oid, name: &str) -> Result<Value> {
             .flatten()
     });
     match label {
-        Some(label) => Ok(datum::oid(label.oid)),
+        Some(label) => safe_label(call, enum_type.as_deref().expect("it has the label"), label),
         None => Err(ereport(
             ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!(
@@ -140,34 +136,17 @@ fn enum_cmp_internal(call: &Call<'_>, arg1: Oid, arg2: Oid) -> Result<Ordering> 
     if arg1 & 1 == 0 && arg2 & 1 == 0 {
         return Ok(arg1.cmp(&arg2));
     }
-    let enum_type = call
-        .session()
-        .enum_type_of_label(arg1)
-        .ok_or_else(|| invalid_internal_value(arg1))?;
-    compare_values_of_enum(&enum_type, arg1, arg2)
+    compare_values_of_enum(call.session(), arg1, arg2)
 }
 
-/// `compare_values_of_enum` of `typcache.c`: the order of the sort orders
-/// of the two labels.
-fn compare_values_of_enum(enum_type: &EnumType, arg1: Oid, arg2: Oid) -> Result<Ordering> {
-    let sort_order = |arg: Oid| {
-        enum_type
-            .label_by_oid(arg)
-            .map(|label| label.sort_order)
-            .ok_or_else(|| {
-                ereport(
-                    crate::functions::error::ERRCODE_INTERNAL_ERROR,
-                    format!(
-                        "enum value {arg} not found in cache for enum {}",
-                        enum_type.name
-                    ),
-                )
-            })
-    };
-    let (order1, order2) = (sort_order(arg1)?, sort_order(arg2)?);
-    Ok(order1
-        .partial_cmp(&order2)
-        .expect("the sort order of an enum label is a number"))
+/// `compare_values_of_enum` of `typcache.c`.
+fn compare_values_of_enum(session: &dyn Session, arg1: Oid, arg2: Oid) -> Result<Ordering> {
+    session.compare_enum_labels(arg1, arg2).ok_or_else(|| {
+        ereport(
+            ERRCODE_INTERNAL_ERROR,
+            format!("enum value {arg1} or {arg2} not found in cache"),
+        )
+    })
 }
 
 fn enum_lt(call: &Call<'_>) -> Result<Value> {
@@ -244,7 +223,7 @@ fn enum_of_argument(call: &Call<'_>) -> Result<Arc<EnumType>> {
 fn enum_first(call: &Call<'_>) -> Result<Value> {
     let enum_type = enum_of_argument(call)?;
     match enum_type.labels.first() {
-        Some(label) => Ok(datum::oid(label.oid)),
+        Some(label) => safe_label(call, &enum_type, label),
         None => Err(contains_no_values(&enum_type)),
     }
 }
@@ -252,7 +231,7 @@ fn enum_first(call: &Call<'_>) -> Result<Value> {
 fn enum_last(call: &Call<'_>) -> Result<Value> {
     let enum_type = enum_of_argument(call)?;
     match enum_type.labels.last() {
-        Some(label) => Ok(datum::oid(label.oid)),
+        Some(label) => safe_label(call, &enum_type, label),
         None => Err(contains_no_values(&enum_type)),
     }
 }
@@ -278,18 +257,23 @@ fn enum_range_bounds(call: &Call<'_>) -> Result<Value> {
         call.oid(1)
     };
     let enum_type = enum_of_argument(call)?;
-    enum_range_internal(&enum_type, lower, upper)
+    enum_range_internal(call, &enum_type, lower, upper)
 }
 
 /// The one-argument `enum_range`.
 fn enum_range_all(call: &Call<'_>) -> Result<Value> {
     let enum_type = enum_of_argument(call)?;
-    enum_range_internal(&enum_type, INVALID_OID, INVALID_OID)
+    enum_range_internal(call, &enum_type, INVALID_OID, INVALID_OID)
 }
 
 /// `enum_range_internal`: the labels from `lower` to `upper` in the order
 /// of their sort orders. An invalid oid is no bound.
-fn enum_range_internal(enum_type: &EnumType, lower: Oid, upper: Oid) -> Result<Value> {
+fn enum_range_internal(
+    call: &Call<'_>,
+    enum_type: &EnumType,
+    lower: Oid,
+    upper: Oid,
+) -> Result<Value> {
     let mut elems = Vec::new();
     let mut left_found = lower == INVALID_OID;
     for label in &enum_type.labels {
@@ -297,13 +281,45 @@ fn enum_range_internal(enum_type: &EnumType, lower: Oid, upper: Oid) -> Result<V
             left_found = true;
         }
         if left_found {
-            elems.push(datum::oid(label.oid));
+            elems.push(safe_label(call, enum_type, label)?);
         }
         if upper != INVALID_OID && upper == label.oid {
             break;
         }
     }
     construct_array(&elems, enum_type.oid)
+}
+
+/// The value of `label`, after `check_safe_enum_use`: a label that the running transaction
+/// added cannot be used before the commit, because a rollback would leave index keys whose
+/// label has no row.
+fn safe_label(call: &Call<'_>, enum_type: &EnumType, label: &EnumLabel) -> Result<Value> {
+    if call.session().enum_row_is_uncommitted(label.oid) {
+        // FIXME(pg-oid-counter): PostgreSQL accepts this, because a rollback removes the enum too.
+        // Here ROLLBACK TO SAVEPOINT gives the oid of the label to the next label, which can have
+        // another place. A deleted index key can still have that oid, and would then change its
+        // place in the index. An oid counter that a rollback does not set back replaces this.
+        if call.session().enum_row_is_uncommitted(enum_type.oid) {
+            return Err(ereport(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "use of the new value \"{}\" of enum type {} before the commit is not \
+                     supported",
+                    label.label, enum_type.name
+                ),
+            ));
+        }
+        return Err(Report::new(
+            ERRCODE_UNSAFE_NEW_ENUM_VALUE_USAGE,
+            format!(
+                "unsafe use of new value \"{}\" of enum type {}",
+                label.label, enum_type.name
+            ),
+        )
+        .hint("New enum values must be committed before they can be used.")
+        .into());
+    }
+    Ok(datum::oid(label.oid))
 }
 
 #[cfg(test)]

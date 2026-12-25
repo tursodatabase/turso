@@ -273,7 +273,6 @@ expect error {
 }
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
     BEGIN;
     ALTER TYPE mood ADD VALUE 'meh';
@@ -283,10 +282,6 @@ test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
 @sqlstate 55P04
 expect error {
     unsafe use of new value "meh" of enum type mood
-}
-@sqlstate 0A000
-expect @tursopg error {
-    ALTER TYPE ... ADD VALUE inside a transaction block is not supported
 }
 
 test alter-type-rename-value-of-an-empty-label {
@@ -751,7 +746,6 @@ expect {
 # A label added between two labels gets the midpoint of their sort orders.
 # When the midpoint is one of the two (float4 has no room left), PostgreSQL
 # gives every label a new sort order (RenumberEnumType) and goes on.
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-that-needs-new-sort-orders {
     CREATE TYPE e AS ENUM ('a', 'b');
     ALTER TYPE e ADD VALUE 'x1' AFTER 'a';
@@ -782,10 +776,6 @@ test alter-type-add-value-that-needs-new-sort-orders {
 }
 expect {
     t|t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported
 }
 
 # A new type with the name of the array type that PostgreSQL made for
