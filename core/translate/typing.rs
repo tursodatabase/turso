@@ -155,9 +155,12 @@ impl TyperHandle {
         &self,
         set: &mut ast::Set,
         tables: &TableReferences,
+        dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => crate::translate::update::assign_set_values(set, tables, typing),
+            Some(typing) => {
+                crate::translate::update::assign_set_values(set, tables, typing, dialect)
+            }
             None => Ok(()),
         }
     }

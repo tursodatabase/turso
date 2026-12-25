@@ -1,0 +1,478 @@
+@database :memory:
+
+# `UPDATE t SET (a, b) = (SELECT x, y ..)` sets several columns from one
+# subquery. Each column of the subquery is converted to the type of its
+# target column.
+
+setup targets_and_sources {
+    CREATE TABLE t (id int, a int, b text);
+    CREATE TABLE src (id int, x int, y text);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c');
+    INSERT INTO src VALUES (1, 10, 'x'), (2, 20, 'y');
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery {
+    UPDATE t SET (a, b) = (SELECT 7, 'z');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|7|z
+    2|7|z
+    3|7|z
+}
+
+# A correlated subquery runs for each row, and a subquery with no row sets
+# the columns to NULL.
+@setup targets_and_sources
+test set-columns-from-a-correlated-subquery {
+    UPDATE t SET (a, b) = (SELECT x, y FROM src WHERE src.id = t.id);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10|x
+    2|20|y
+    3||
+}
+
+# PostgreSQL runs a subquery that reads no column of the updated row once,
+# and a correlated one for each row.
+test set-columns-runs-a-subquery-once-or-for-each-row {
+    CREATE TABLE t (id int, a int, b text);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c');
+    CREATE SEQUENCE s;
+    UPDATE t SET (a, b) = (SELECT nextval('s'), 'q');
+    SELECT * FROM t ORDER BY id;
+    UPDATE t SET (a, b) = (SELECT nextval('s') + 0 * t.id, 'q');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|1|q
+    2|1|q
+    3|1|q
+    1|2|q
+    2|3|q
+    3|4|q
+}
+
+@setup targets_and_sources
+test set-columns-with-other-assignments-and-returning {
+    UPDATE t SET id = id + 100, (a, b) = (SELECT x * 2, y || y FROM src WHERE src.id = t.id)
+        WHERE id < 3 RETURNING *;
+}
+expect {
+    101|20|xx
+    102|40|yy
+}
+
+test set-columns-updates-an-index-on-the-columns {
+    CREATE TABLE t (id int, a int, b text);
+    CREATE INDEX t_a_b ON t (a, b);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b');
+    UPDATE t SET (a, b) = (SELECT 9, 'i') WHERE id = 2;
+    SELECT id FROM t WHERE a = 9 AND b = 'i';
+    SELECT id FROM t WHERE a = 2 AND b = 'b';
+}
+expect {
+    2
+}
+
+@setup targets_and_sources
+test set-columns-converts-each-value-to-its-column {
+    UPDATE t SET (a, b) = (SELECT 1.6, 42) WHERE id = 1;
+    SELECT * FROM t WHERE id = 1;
+}
+expect {
+    1|2|42
+}
+
+@setup targets_and_sources
+test set-columns-with-update-from {
+    UPDATE t SET (a, b) = (SELECT src.x + 1, 'f') FROM src WHERE src.id = t.id;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|11|f
+    2|21|f
+    3|3|c
+}
+
+@setup targets_and_sources
+test set-columns-from-row-and-default {
+    UPDATE t SET (a, b) = ROW(5, 'r') WHERE id = 1;
+    UPDATE t SET (a, b) = (6, 's') WHERE id = 2;
+    UPDATE t SET (a, b) = (DEFAULT, 'd') WHERE id = 3;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|5|r
+    2|6|s
+    3||d
+}
+
+test set-one-column-from-row-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT 7);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    UPDATE t SET (a) = ROW(DEFAULT) WHERE id = 1;
+    INSERT INTO t VALUES (2, 3) ON CONFLICT (id) DO UPDATE SET (a) = ROW(DEFAULT);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|7
+    2|7
+}
+
+test set-columns-in-on-conflict-do-update {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 1, 'a');
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id)
+        DO UPDATE SET (a, b) = (SELECT excluded.a + 5, t.b || excluded.b);
+    SELECT * FROM t;
+}
+expect {
+    1|5|az
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-two-rows {
+    UPDATE t SET (a, b) = (SELECT x, y FROM src);
+}
+@sqlstate 21000
+expect error {
+    more than one row returned by a subquery used as an expression
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-too-many-columns {
+    UPDATE t SET (a, b) = (SELECT 1, 'a', 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-too-few-columns {
+    UPDATE t SET (a, b) = (SELECT 1);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-row-of-too-many-values {
+    UPDATE t SET (a, b) = (1, 'a', 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-two-columns-from-row-default {
+    UPDATE t SET (a, b) = ROW(DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-two-columns-from-row-default-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = ROW(DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-columns-in-on-conflict-with-too-many-columns {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT 1, 2, 3);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-columns-from-a-subquery-of-the-wrong-type {
+    UPDATE t SET (a, b) = (SELECT 'x', 'q');
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but expression is of type text
+}
+
+test set-columns-in-on-conflict-from-a-correlated-subquery {
+    CREATE TABLE ct (id int PRIMARY KEY, a int, b text);
+    CREATE TABLE cu (k int, x bigint, y text);
+    INSERT INTO ct VALUES (1, 0, 'z');
+    INSERT INTO cu VALUES (1, 10, 'p'), (2, 20, 'q');
+    INSERT INTO ct VALUES (1, 5, 'n') ON CONFLICT (id)
+        DO UPDATE SET (a, b) = (SELECT x + excluded.a, y || ct.b FROM cu WHERE cu.k = ct.id)
+        RETURNING id, a, b;
+}
+expect {
+    1|15|pz
+}
+
+# A subquery in ROW(..) is one value, so it has one column.
+@setup targets_and_sources
+test set-columns-from-a-row-of-one-subquery-with-two-columns {
+    UPDATE t SET (a, b) = ROW((SELECT 1, 'z'));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-columns-from-a-row-of-one-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = ROW((SELECT 1, 'z'));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-listed-column-from-a-row-of-one-subquery-with-two-columns {
+    UPDATE t SET (a) = ROW((SELECT 1, 2));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-one-listed-column-from-a-row-of-one-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a) = ROW((SELECT 1, 2));
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-column-from-a-subquery-with-two-columns {
+    UPDATE t SET a = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+test set-one-column-from-a-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET a = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup targets_and_sources
+test set-one-listed-column-from-a-subquery-with-two-columns {
+    UPDATE t SET (a) = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-one-listed-column-from-a-subquery-with-two-columns-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a) = (SELECT 1, 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-columns-from-a-subquery-in-two-pairs-of-parentheses {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'a');
+    UPDATE t SET (a, b) = ((SELECT 1, 'z'));
+    SELECT * FROM t;
+    INSERT INTO t VALUES (1, 0, 'a') ON CONFLICT (id) DO UPDATE SET (a, b) = ((SELECT 2, 'y'));
+    SELECT * FROM t;
+    UPDATE t SET a = (SELECT 3), (b) = ROW((SELECT 'x'));
+    SELECT * FROM t;
+}
+expect {
+    1|1|z
+    1|2|y
+    1|3|x
+}
+
+# In PostgreSQL the subquery reads the rows as they were before the statement.
+@compat-gap "syntax:scalar-subquery"
+@setup targets_and_sources
+test set-columns-from-other-rows-of-the-updated-table {
+    UPDATE t SET (a, b) = (SELECT u.a, u.b FROM t u WHERE u.id = t.id - 1);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1||
+    2|1|a
+    3|2|b
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+@setup targets_and_sources
+test set-columns-from-other-rows-read-through-a-cte-and-a-nested-subquery {
+    UPDATE t SET (a, b) = (WITH w AS (SELECT * FROM t)
+        SELECT (SELECT w.a FROM w WHERE w.id = t.id - 1), 'n');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1||n
+    2|1|n
+    3|2|n
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test set-columns-from-a-child-table-that-the-update-changes {
+    CREATE TABLE p (id int PRIMARY KEY, a int, b int);
+    CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO c VALUES (1), (2);
+    UPDATE p SET id = p.id + 10, (a, b) = (SELECT count(*), p.id FROM c WHERE c.pid < 10);
+    SELECT * FROM p ORDER BY id;
+}
+expect {
+    11|2|1
+    12|2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test set-columns-from-a-table-that-a-second-cascade-changes {
+    CREATE TABLE p (id int PRIMARY KEY, a int, b int);
+    CREATE TABLE c (id int PRIMARY KEY REFERENCES p ON UPDATE CASCADE);
+    CREATE TABLE d (cid int REFERENCES c ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO c VALUES (1), (2);
+    INSERT INTO d VALUES (1), (2);
+    UPDATE p SET id = p.id + 10, (a, b) = (SELECT count(*), p.id FROM d WHERE d.cid < 10);
+    SELECT * FROM p ORDER BY id;
+}
+expect {
+    11|2|1
+    12|2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test set-columns-in-on-conflict-from-a-child-table-that-the-update-changes {
+    CREATE TABLE p (id int PRIMARY KEY, a int, b int);
+    CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO c VALUES (1), (2);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0) ON CONFLICT (id) DO UPDATE
+        SET id = p.id + 10, (a, b) = (SELECT count(*), p.id FROM c WHERE c.pid < 10);
+    SELECT * FROM p ORDER BY id;
+}
+expect {
+    11|2|1
+    12|2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+@compat-gap "syntax:scalar-subquery"
+test set-columns-in-on-conflict-from-the-target-table {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b int);
+    INSERT INTO t VALUES (1, 1, 1);
+    INSERT INTO t VALUES (2, 2, 2), (1, 0, 0) ON CONFLICT (id)
+        DO UPDATE SET (a, b) = (SELECT count(*), max(id) FROM t);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|1|1
+    2|2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SET of several columns to a subquery that reads a table that the statement changes is not supported
+}
+
+# These read the updated table before the first write.
+@setup targets_and_sources
+test set-columns-from-the-updated-table-before-the-first-write {
+    UPDATE t SET (a, b) = (SELECT sum(a), max(b) FROM t);
+    SELECT * FROM t ORDER BY id;
+    UPDATE t SET (a, b) = (SELECT u.id, t.b || u.id) FROM t u WHERE u.id = t.id - 1;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|6|c
+    2|6|c
+    3|6|c
+    1|6|c
+    2|1|c1
+    3|2|c2
+}
+
+test set-columns-from-a-child-table-that-the-update-does-not-change {
+    CREATE TABLE p (id int PRIMARY KEY, a int, b int);
+    CREATE TABLE c (pid int REFERENCES p, x int);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO c VALUES (1, 5), (1, 6), (2, 7);
+    UPDATE p SET (a, b) = (SELECT count(*), sum(x) FROM c WHERE c.pid = p.id);
+    SELECT * FROM p ORDER BY id;
+}
+expect {
+    1|2|11
+    2|1|7
+}
+
+# The UPDATE does not change the key, so no cascade runs.
+test set-columns-from-a-child-table-when-the-key-does-not-change {
+    CREATE TABLE p (id int PRIMARY KEY, a int, b int);
+    CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE, x int);
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO c VALUES (1, 5), (1, 6), (2, 7);
+    UPDATE p SET (a, b) = (SELECT count(*), sum(x) FROM c WHERE c.pid = p.id);
+    SELECT * FROM p ORDER BY id;
+    INSERT INTO p VALUES (1, 0, 0), (2, 0, 0) ON CONFLICT (id) DO UPDATE
+        SET (a, b) = (SELECT sum(x), count(*) FROM c WHERE c.pid = p.id);
+    SELECT * FROM p ORDER BY id;
+}
+expect {
+    1|2|11
+    2|1|7
+    1|11|2
+    2|7|1
+}
+
+test set-columns-from-another-table-in-a-table-that-refers-to-itself {
+    CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON UPDATE CASCADE, a int);
+    CREATE TABLE src (id int, x int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0);
+    INSERT INTO src VALUES (1, 11), (2, 12);
+    UPDATE t SET (id, a) = (SELECT x, x * 2 FROM src WHERE src.id = t.id);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    11||22
+    12|11|24
+}

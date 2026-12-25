@@ -38,7 +38,10 @@ use crate::translate::trigger_exec::{
     FiringTriggers, UpdatedColumns,
 };
 use crate::translate::typing::TyperHandle;
-use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
+use crate::translate::update::{
+    bind_set_expr, rowid_name_column_index, set_row_subqueries_read_changed_rows, set_row_subquery,
+    split_update_set_values,
+};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
@@ -463,6 +466,7 @@ pub(super) fn bind_do_update(
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
+    let mut row_subqueries = Vec::new();
     for set in sets.iter_mut() {
         bind_set_expr(&mut set.expr, &mut |expr| {
             bind_names_and_subqueries(
@@ -474,8 +478,28 @@ pub(super) fn bind_do_update(
                 connection,
             )
         })?;
-        resolver.typing.assign_set_values(set, &tables)?;
+        row_subqueries.extend(set_row_subquery(set));
+        resolver
+            .typing
+            .assign_set_values(set, &tables, &*resolver.catalog.dialect)?;
     }
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_set_row_subquery(&|| {
+            set_row_subqueries_read_changed_rows(
+                query
+                    .subqueries
+                    .borrow()
+                    .iter()
+                    .filter(|s| row_subqueries.contains(&s.internal_id)),
+                &tables.joined_tables()[0],
+                sets,
+                false,
+                resolver,
+            )
+        })?;
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
         completion: crate::translate::expr::FinishMode::Place(
@@ -1730,7 +1754,11 @@ fn collect_set_clauses_for_upsert(
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
 
     for set in set_items {
-        let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
+        let values = split_update_set_values(
+            set.expr.clone(),
+            set.col_names.len(),
+            &*resolver.catalog.dialect,
+        )?;
         for (cn, mut e) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {

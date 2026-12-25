@@ -1588,3 +1588,21 @@ expect {
     1|5
     2|0
 }
+
+test update-set-columns-with-too-many-values {
+    CREATE TABLE t (a, b);
+    INSERT INTO t VALUES (1, 2);
+    UPDATE t SET (a, b) = (1, 2, 3);
+}
+expect error {
+    2 columns assigned 3 values
+}
+
+test update-set-columns-with-one-value {
+    CREATE TABLE t (a, b);
+    INSERT INTO t VALUES (1, 2);
+    UPDATE t SET (a, b) = 1;
+}
+expect error {
+    2 columns assigned 1 values
+}

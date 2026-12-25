@@ -4966,9 +4966,15 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
 
         let Some(Node::MultiAssignRef(multi_assign)) = &val.node else {
+            let mut expr = self.translate_expr(val)?;
+            // `SET a = (SELECT ..)` takes one value, as `SET (a) = ROW((SELECT ..))` does.
+            // Without the parentheses, the subquery gives the values of a column list.
+            if matches!(expr, ast::Expr::Subquery(_)) {
+                expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+            }
             sets.push(ast::Set {
                 col_names: vec![col_name],
-                expr: Box::new(self.translate_expr(val)?),
+                expr: Box::new(expr),
             });
             return Ok(());
         };
@@ -4985,7 +4991,12 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("MultiAssignRef missing source"))?;
         let expr = match &source.node {
-            Some(Node::RowExpr(row)) => self.translate_row(row)?,
+            Some(Node::RowExpr(row)) => match row.args.as_slice() {
+                // `SET (a) = ROW(DEFAULT)` sets the default, as `SET a = DEFAULT` does.
+                // `SET (a, b) = ROW(DEFAULT)` fails later, where the values are counted.
+                [value] if matches!(value.node, Some(Node::SetToDefault(_))) => ast::Expr::Default,
+                _ => self.translate_row(row)?,
+            },
             Some(Node::SubLink(_)) => self.translate_expr(source)?,
             _ => return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,

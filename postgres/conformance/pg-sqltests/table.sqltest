@@ -53,7 +53,6 @@ expect {
 }
 
 @setup users
-@compat-gap "syntax:update-set-row"
 test table-update-column-list-from-subquery {
     UPDATE users SET (name, age) = (SELECT name, age FROM users WHERE id = 3) WHERE id = 1;
     SELECT name, age FROM users ORDER BY id;
@@ -62,10 +61,6 @@ expect {
     carol|35
     bob|25
     carol|35
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a SET of several columns to one row value yet
 }
 
 @setup users
