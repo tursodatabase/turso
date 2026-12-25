@@ -1680,11 +1680,14 @@ pub struct SharedPagerState {
     /// Encrypted sample for checking keys before the first write and on cached opens.
     encryption_verifier: Option<Box<[u8]>>,
     page_size: AtomicU32,
+    /// Other processes share the database file through the multiprocess WAL. One of them can
+    /// create the database after this process opened the empty file.
+    multiprocess_wal: bool,
 }
 
 impl SharedPagerState {
     pub fn new(init_page_1: Option<PageRef>) -> Self {
-        Self::with_encryption(init_page_1, CipherMode::None, None)
+        Self::with_encryption(init_page_1, CipherMode::None, None, false)
             .expect("plaintext pager initialization is infallible")
     }
 
@@ -1692,6 +1695,7 @@ impl SharedPagerState {
         init_page_1: Option<PageRef>,
         cipher: CipherMode,
         key: Option<&EncryptionKey>,
+        multiprocess_wal: bool,
     ) -> Result<Self> {
         let page_size = init_page_1.as_ref().map_or(0, |page| {
             let contents = page.get_contents();
@@ -1721,6 +1725,7 @@ impl SharedPagerState {
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
+            multiprocess_wal,
         })
     }
 
@@ -2184,6 +2189,11 @@ impl Pager {
                     if let Some(page1) = self.shared.initial_page_1() {
                         return Ok(IOResult::Done(page1));
                     }
+                    // With the checksum feature, a read of page 1 with the wrong page size fails
+                    // as a checksum mismatch, so check the page size of the WAL before the read.
+                    if let Some(wal) = self.wal.as_ref().filter(|_| self.shared.multiprocess_wal) {
+                        self.check_storage_page_size(wal.page_size())?;
+                    }
 
                     // On spill `return_if_io!` propagates IO up unchanged so
                     // re-entry resumes here via the pager's `pending_reads`
@@ -2211,10 +2221,34 @@ impl Pager {
                         "incorrect header page id"
                     );
                     *self.header_ref_state.write() = HeaderRefState::Start;
+                    if completion.is_some() {
+                        self.check_storage_page_size(
+                            HeaderRef(page.clone()).borrow().page_size.get(),
+                        )?;
+                    }
                     return Ok(IOResult::Done(page));
                 }
             }
         }
+    }
+
+    /// With a multiprocess WAL, fail when the database in storage has a valid page size that
+    /// differs from the page size of this pager.
+    ///
+    /// With a multiprocess WAL, a process that opened an empty database file keeps the page
+    /// size it chose for it. Another process can create the database with a different page
+    /// size. With the old page size, reads return wrong bytes and writes go to wrong offsets.
+    pub(super) fn check_storage_page_size(&self, storage_page_size: u32) -> Result<()> {
+        let page_size = self.get_page_size_unchecked().get();
+        if !self.shared.multiprocess_wal
+            || storage_page_size == page_size
+            || PageSize::new(storage_page_size).is_none()
+        {
+            return Ok(());
+        }
+        Err(LimboError::NotSupported(format!(
+            "the database page size is {storage_page_size}, but this connection uses page size {page_size}; open the database again"
+        )))
     }
 
     /// Set whether cache spilling is enabled.
@@ -3239,6 +3273,8 @@ impl Pager {
                 "encrypted database page size is fixed when opening the database".into(),
             ));
         }
+        // A database that another process created keeps its page size.
+        self.drop_initial_page_1_if_db_file_has_pages();
         let _lock = self.shared.init_lock.lock();
         if self.db_initialized() {
             return Ok(());
@@ -3460,8 +3496,30 @@ impl Pager {
             self.clear_page_cache(false);
             // Invalidate cached schema cookie to force re-read on next access
             self.set_schema_cookie(None);
+            self.drop_initial_page_1_if_db_file_has_pages();
         }
         Ok(())
+    }
+
+    /// Drop the in-memory page 1 of an empty database when another process created the database.
+    ///
+    /// With a multiprocess WAL, another process can create the database after this process
+    /// opened the empty file. The in-memory page 1 then has a database size of 0, and a
+    /// TRUNCATE checkpoint would truncate the database file to 0 bytes. That process syncs
+    /// page 1 to the database file before its first WAL commit, so a non-empty file shows that
+    /// page 1 must be read from storage. `PRAGMA journal_mode` also writes the in-memory page 1
+    /// to the file, but it refuses to change the journal mode of a multiprocess WAL database.
+    /// If the size is not available, keep the in-memory page.
+    fn drop_initial_page_1_if_db_file_has_pages(&self) {
+        if !self.shared.multiprocess_wal
+            || self.db_initialized()
+            || !self.db_file.size().is_ok_and(|size| size > 0)
+        {
+            return;
+        }
+        // `set_initial_page_size` replaces the in-memory page 1 while it holds this lock.
+        let _lock = self.shared.init_lock.lock();
+        self.shared.set_initial_page_1(None);
     }
 
     /// MVCC-only: refresh connection-private WAL change counters without starting a read tx and invalidate cache if needed.
@@ -5421,6 +5479,7 @@ impl Pager {
                     if !page1_invalidated {
                         let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
                         self.page_cache.write().delete(page1_key)?;
+                        self.drop_initial_page_1_if_db_file_has_pages();
                         let mut state = self.checkpoint_state.write();
                         state.phase = CheckpointPhase::TruncateDbFile {
                             sync_mode,

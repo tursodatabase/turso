@@ -796,6 +796,8 @@ pub trait Wal: Debug + Send + Sync {
     fn is_dirty(&self) -> bool;
     fn get_max_frame_in_wal(&self) -> u64;
     fn get_checkpoint_seq(&self) -> u32;
+    /// The page size in the WAL header.
+    fn page_size(&self) -> u32;
     /// The epoch that pages read from this WAL are tagged with, see `Page::set_wal_tag`.
     fn checkpoint_epoch(&self) -> u32;
     fn get_max_frame(&self) -> u64;
@@ -4537,6 +4539,10 @@ impl Wal for WalFile {
         self.load_coordination_snapshot().checkpoint_seq
     }
 
+    fn page_size(&self) -> u32 {
+        self.coordination.wal_header().page_size
+    }
+
     fn checkpoint_epoch(&self) -> u32 {
         self.coordination.checkpoint_epoch()
     }
@@ -5480,10 +5486,6 @@ impl WalFile {
         func(&guard)
     }
 
-    fn page_size(&self) -> u32 {
-        self.coordination.wal_header().page_size
-    }
-
     fn frame_offset(&self, frame_id: u64) -> u64 {
         turso_assert_greater_than!(frame_id, 0, "Frame ID must be 1-based");
         let page_offset = (frame_id - 1) * (self.page_size() + WAL_FRAME_HEADER_SIZE as u32) as u64;
@@ -5676,6 +5678,10 @@ impl WalFile {
                         self.coordination
                             .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
                     };
+                    if !to_checkpoint.is_empty() {
+                        // The backfill writes each frame at an offset that the pager page size gives.
+                        pager.check_storage_page_size(self.page_size())?;
+                    }
                     // sort by frame_id for read locality
                     to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                     // Every frame we are about to backfill must be durable in
