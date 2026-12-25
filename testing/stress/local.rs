@@ -273,4 +273,28 @@ mod tests {
             );
         }
     }
+
+    /// Antithesis runs a command only if the `stress` template has a script
+    /// for it. Without this test, a command that only the local mode runs
+    /// passes all the tests.
+    #[test]
+    fn each_scheduled_command_has_a_script_in_the_stress_template() {
+        let template = concat!(env!("CARGO_MANIFEST_DIR"), "/../antithesis/stress");
+        for (prefix, commands) in [
+            ("parallel_driver", PARALLEL_COMMANDS),
+            ("serial_driver", SERIAL_COMMANDS),
+        ] {
+            for (command, _) in commands {
+                let name = command.name();
+                let path = format!("{template}/{prefix}_{}.sh", name.replace('-', "_"));
+                let script = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                    panic!("the `{name}` command needs the script {path}: {error}")
+                });
+                assert!(
+                    script.contains(&format!("turso_stress client {name}")),
+                    "{path} must run the `{name}` command"
+                );
+            }
+        }
+    }
 }
