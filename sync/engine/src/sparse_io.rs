@@ -5,7 +5,7 @@ use std::{
 
 use tracing::{instrument, Level};
 use turso_core::{
-    io::{clock::DefaultClock, FileSyncType},
+    io::{clock::DefaultClock, FileSyncType, LockableFile},
     io_error, Buffer, Clock, Completion, File, MonotonicInstant, OpenFlags, Result,
     WallClockInstant, IO,
 };
@@ -21,17 +21,8 @@ impl SparseLinuxIo {
 impl IO for SparseLinuxIo {
     #[instrument(skip_all, level = Level::TRACE)]
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
-        let mut file = std::fs::File::options();
-        file.read(true);
-
-        if !flags.contains(OpenFlags::ReadOnly) {
-            file.write(true);
-            file.create(flags.contains(OpenFlags::Create));
-        }
-
-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
         Ok(Arc::new(SparseLinuxFile {
-            file: RwLock::new(file),
+            file: RwLock::new(LockableFile::open(path, flags)?),
         }))
     }
 
@@ -58,7 +49,7 @@ impl Clock for SparseLinuxIo {
 }
 
 struct SparseLinuxFile {
-    file: RwLock<std::fs::File>,
+    file: RwLock<LockableFile>,
 }
 
 #[allow(clippy::readonly_write_lock)]
@@ -192,7 +183,7 @@ fn read_at_until_end_of_file(file: &std::fs::File, pos: u64, buf: &mut [u8]) -> 
 mod tests {
     use std::sync::Arc;
 
-    use turso_core::{Buffer, Completion, OpenFlags, IO};
+    use turso_core::{io::SharedWalLockKind, Buffer, Completion, OpenFlags, PlatformIO, IO};
 
     use crate::sparse_io::SparseLinuxIo;
 
@@ -271,5 +262,41 @@ mod tests {
                 "32 byte read of a {file_len} byte file"
             );
         }
+    }
+
+    /// `SparseLinuxIo` takes no locks, but it must not remove the lock of a database that the same
+    /// process has open through the default backend. The probe uses an OFD lock, which conflicts
+    /// with a POSIX lock of the same process.
+    #[test]
+    fn drop_of_a_sparse_file_keeps_the_lock_of_the_default_backend() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let platform_io = PlatformIO::new().unwrap();
+        let sparse_io = SparseLinuxIo::new().unwrap();
+        let probe = platform_io
+            .open_file(path, OpenFlags::NoLock, false)
+            .unwrap();
+        let is_locked = || {
+            !probe
+                .shared_wal_probe_exclusive_byte(0, SharedWalLockKind::LinuxOfd)
+                .unwrap()
+        };
+        let open_sparse = |flags| sparse_io.open_file(path, flags, false).unwrap();
+
+        let opened_before_the_lock = open_sparse(OpenFlags::default());
+        let first = platform_io
+            .open_file(path, OpenFlags::default(), false)
+            .unwrap();
+        assert!(is_locked());
+
+        drop(opened_before_the_lock);
+        assert!(is_locked());
+        for flags in [OpenFlags::default(), OpenFlags::ReadOnly, OpenFlags::NoLock] {
+            drop(open_sparse(flags));
+            assert!(is_locked(), "{flags:?}");
+        }
+
+        drop(first);
+        assert!(!is_locked());
     }
 }
