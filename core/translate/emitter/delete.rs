@@ -1044,22 +1044,25 @@ fn emit_delete_insns_when_triggers_present(
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
 ) -> Result<()> {
-    // Seek to the rowid and delete it
-    let skip_not_found_label = program.allocate_label();
-
-    // Skip if row with rowid pulled from the rowset does not exist in the table.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
-    });
-
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
         .virtual_table()
         .is_some_and(|t| t.readonly())
     {
         return Err(crate::LimboError::ReadOnly);
+    }
+
+    // Seek to the rowid and delete it. Virtual table cursors are already closed
+    // before the RowSet loop because VUpdate resolves the table from cursor_ref
+    // and NotExists only accepts B-tree cursors.
+    let skip_not_found_label = program.allocate_label();
+    if table_reference.virtual_table().is_none() {
+        // Skip if row with rowid pulled from the rowset does not exist in the table.
+        program.emit_insn(Insn::NotExists {
+            cursor: main_table_cursor_id,
+            rowid_reg,
+            target_pc: skip_not_found_label,
+        });
     }
     let btree_table = table_reference.btree();
     let namespace = table_reference.namespace;
