@@ -1768,3 +1768,62 @@ test rename-column-refuses-a-column-that-a-using-clause-of-a-view-names {
 expect error {
     cannot join using column a - column not present in both tables
 }
+
+# The rename changes `NEW.a` and `OLD.a` in the subqueries of a WHEN clause,
+# and the names of the FROM items of these subqueries, as in SQLite.
+test rename-column-renames-names-in-subqueries-of-a-when-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (1);
+    CREATE TRIGGER g AFTER UPDATE ON t WHEN new.a IN (SELECT a FROM u WHERE u.a = old.a) BEGIN INSERT INTO log VALUES (new.a); END;
+    CREATE TRIGGER h AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM t AS s WHERE s.a = new.a) BEGIN INSERT INTO log VALUES (new.a + 10); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name;
+    INSERT INTO t VALUES (1, 2);
+    UPDATE t SET b = 3;
+    SELECT x FROM log ORDER BY x;
+}
+expect {
+    CREATE TRIGGER g AFTER UPDATE ON t WHEN new.q IN (SELECT a FROM u WHERE u.a = old.q) BEGIN INSERT INTO log VALUES (new.q); END
+    CREATE TRIGGER h AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM t AS s WHERE s.q = new.q) BEGIN INSERT INTO log VALUES (new.q + 10); END
+    1
+    11
+}
+
+test rename-column-of-another-table-renames-it-in-a-subquery-of-a-when-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (1);
+    CREATE TRIGGER g AFTER INSERT ON t WHEN (SELECT c FROM u WHERE c = new.a) BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE u RENAME COLUMN c TO d;
+    INSERT INTO t VALUES (1, 2);
+    SELECT x FROM log;
+}
+expect {
+    1
+}
+
+# In a WHEN clause, as in SQLite, only `NEW.a` and `OLD.a` name a column of the
+# table of the trigger. A subquery there that names the column in another way,
+# and has no FROM item with the column, names no column, so the rename fails.
+test rename-column-refuses-a-name-of-no-column-in-a-subquery-of-a-when-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TRIGGER g AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM u WHERE c = a) BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: a
+}
+
+test rename-column-refuses-a-name-of-the-trigger-table-in-a-subquery-of-a-when-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TRIGGER g AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM u WHERE t.a = 1) BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: t.a
+}

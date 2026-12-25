@@ -3244,55 +3244,23 @@ fn rewrite_trigger_sql_for_column_rename(
         event
     };
 
-    // Rewrite WHEN clause column references if present.
-    // In WHEN clauses, only NEW.col / OLD.col qualified references are valid;
-    // bare column names are not valid in trigger WHEN clauses per SQLite semantics,
-    // so we only rewrite qualified NEW/OLD references here.
-    let new_when_clause = when_clause
-        .map(|e| {
-            let mut expr = *e;
-            walk_expr_mut(
-                &mut expr,
-                &mut |ex: &mut ast::Expr| -> Result<WalkControl> {
-                    if let ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) =
-                        ex
-                    {
-                        let rules = resolver.schema().ident_rules();
-                        if (crate::schema::ident::same(rules, ns.as_str(), "new")
-                            || crate::schema::ident::same(rules, ns.as_str(), "old"))
-                            && crate::schema::ident::same(rules, col.as_str(), &old_col_norm)
-                            && is_renaming_trigger_table
-                            && trigger_table.get_column(col.as_str()).is_some()
-                        {
-                            *col = ast::Name::from_string(&*new_col_norm);
-                        }
-                    }
-                    Ok(WalkControl::Continue)
-                },
-            )?;
-            Ok::<Box<ast::Expr>, LimboError>(Box::new(expr))
-        })
-        .transpose()?;
-
-    // Validate: if the WHEN clause still contains a bare reference to the old column,
-    // SQLite would error with "no such column". We must do the same.
-    if let Some(ref when_expr) = new_when_clause {
+    // As in SQLite, a name outside the subqueries of a WHEN clause needs the
+    // qualifier NEW or OLD. A bare name of the old column names no column,
+    // so the rename fails.
+    if let Some(when_expr) = &when_clause {
         let mut has_bare_old_col = false;
-        let _ = walk_expr_mut(
-            &mut when_expr.clone(),
-            &mut |ex: &mut ast::Expr| -> Result<WalkControl> {
-                if let ast::Expr::Id(ref name) | ast::Expr::Name(ref name) = ex {
-                    if crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        name.as_str(),
-                        &old_col_norm,
-                    ) {
-                        has_bare_old_col = true;
-                    }
+        walk_expr(when_expr, &mut |ex: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::Id(name) | ast::Expr::Name(name) = ex {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    &old_col_norm,
+                ) {
+                    has_bare_old_col = true;
                 }
-                Ok(WalkControl::Continue)
-            },
-        );
+            }
+            Ok(WalkControl::Continue)
+        })?;
         if has_bare_old_col {
             return Err(LimboError::UndefinedColumn(format!(
                 "error in trigger {}: no such column: {}",
@@ -3309,12 +3277,27 @@ fn rewrite_trigger_sql_for_column_rename(
         trigger_table: &trigger_table,
         trigger_table_name: trigger_table_name_raw,
         is_renaming_trigger_table,
+        names_without_item_read_trigger_table: true,
         target_table_name: &target_table_name,
         target_database_id,
         old_col_norm: &old_col_norm,
         database_id: trigger_database_id,
         resolver,
     };
+    // The rename changes `NEW.a` and `OLD.a` in the WHEN clause, also in
+    // its subqueries, and the names of the FROM items of its subqueries.
+    // Another name of the column names no column, so the rename keeps it, and
+    // validate_trigger refuses it, as SQLite refuses the rename.
+    let when_rename = TriggerColumnRename {
+        names_without_item_read_trigger_table: false,
+        ..rename
+    };
+    let new_when_clause = when_clause
+        .map(|mut when_expr| {
+            when_rename.expr(&mut when_expr, None, &TargetQualifiers::default())?;
+            Ok::<_, LimboError>(when_expr)
+        })
+        .transpose()?;
     let mut new_commands = Vec::new();
     for mut cmd in commands {
         rename.trigger_cmd(&mut cmd)?;
@@ -3539,6 +3522,11 @@ struct TriggerColumnRename<'a> {
     trigger_table: &'a BTreeTable,
     trigger_table_name: &'a str,
     is_renaming_trigger_table: bool,
+    /// Whether a name that no FROM item has names a column of the table of
+    /// the trigger: `a`, or `t.a` for the table `t` of the trigger. The
+    /// rename reads the statements of a trigger so, as main does. In a WHEN
+    /// clause only `NEW.a` and `OLD.a` name such a column, as in SQLite.
+    names_without_item_read_trigger_table: bool,
     target_table_name: &'a str,
     /// The database of the table whose column the rename changes.
     target_database_id: usize,
@@ -4352,6 +4340,7 @@ impl TriggerColumnRename<'_> {
             trigger_table,
             trigger_table_name,
             is_renaming_trigger_table,
+            names_without_item_read_trigger_table,
             old_col_norm,
             ..
         } = *self;
@@ -4430,7 +4419,8 @@ impl TriggerColumnRename<'_> {
                     } else {
                         return Err(no_such_column_error(&error_column_ref));
                     }
-                } else if is_renaming_trigger_table
+                } else if names_without_item_read_trigger_table
+                    && is_renaming_trigger_table
                     && crate::schema::ident::same(rules, &ns_norm, trigger_table_name)
                     && trigger_table.get_column(col.as_str()).is_some()
                 {
@@ -4483,13 +4473,14 @@ impl TriggerColumnRename<'_> {
                 // lookupName finds a name. A name that two FROM items of one
                 // SELECT have names neither, so it keeps its name, unless a
                 // USING clause or a NATURAL join merges the two columns. A
-                // name that no FROM item has names a column of the table of
-                // the trigger.
+                // name that no FROM item has can name a column of the table
+                // of the trigger, see names_without_item_read_trigger_table.
                 let renames = match from_target_qualifiers.find(rules, None, None, old_col_norm) {
                     FoundFromItem::Item(item) => item.renames_column,
                     FoundFromItem::Ambiguous => false,
                     FoundFromItem::NotFound => {
-                        is_renaming_trigger_table
+                        names_without_item_read_trigger_table
+                            && is_renaming_trigger_table
                             && trigger_table.get_column(col.as_str()).is_some()
                     }
                 };
