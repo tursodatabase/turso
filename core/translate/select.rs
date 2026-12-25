@@ -2700,9 +2700,11 @@ fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
 /// builds both with no argument list (sqlite3ExprFunction). So `count()` is
 /// `count(*)`. The parser also builds `a NOT IN (1)`, `a NOT BETWEEN 1 AND 2`
 /// and `a NOT LIKE p` as NOT over the test without NOT, so `a NOT IN (1)` is
-/// `NOT (a IN (1))`. An integer literal that fits in 32 bits is its value
-/// (EP_IntValue in sqlite3ExprAlloc), so `0x2` is `2`. Any other number is
-/// its text without digit separators (sqlite3DequoteNumber).
+/// `NOT (a IN (1))`. It builds `a LIKE p ESCAPE e` as the call
+/// `like(p, a, e)`, and GLOB, MATCH and REGEXP in the same way, so
+/// `a LIKE '1'` is `like('1', a)`. An integer literal that fits in 32 bits is
+/// its value (EP_IntValue in sqlite3ExprAlloc), so `0x2` is `2`. Any other
+/// number is its text without digit separators (sqlite3DequoteNumber).
 fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         match node {
@@ -2712,6 +2714,34 @@ fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
                 *not = false;
                 let test = std::mem::replace(node, Expr::Literal(ast::Literal::Null));
                 *node = Expr::Unary(ast::UnaryOperator::Not, Box::new(test));
+            }
+            Expr::Like {
+                lhs,
+                not: false,
+                op,
+                rhs,
+                escape,
+            } => {
+                let name = match op {
+                    ast::LikeOperator::Like => "like",
+                    ast::LikeOperator::Glob => "glob",
+                    ast::LikeOperator::Match => "match",
+                    ast::LikeOperator::Regexp => "regexp",
+                };
+                let mut args = vec![rhs.clone(), lhs.clone()];
+                args.extend(escape.clone());
+                *node = Expr::FunctionCall {
+                    name: ast::Name::exact(name.to_string()),
+                    distinctness: None,
+                    args,
+                    order_by: Vec::new(),
+                    within_group: Vec::new(),
+                    filter_over: ast::FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: ast::SchemaExprCall::default(),
+                };
             }
             Expr::Literal(ast::Literal::Numeric(text)) => {
                 *text = match int32_literal(text) {

@@ -1578,6 +1578,40 @@ expect error {
     1st ORDER BY term does not match any column in the result set
 }
 
+# SQLite's parser builds `a LIKE p ESCAPE e` as the call `like(p, a, e)`, and
+# GLOB, MATCH and REGEXP in the same way. So a term with the call matches a
+# result column with the operator, and the other way around.
+test compound-order-by-like-matches-the-call-of-like {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES ('1'), ('2');
+    SELECT a LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY like('1', a);
+    SELECT like('1', a) FROM t UNION ALL SELECT 5 ORDER BY a LIKE '1';
+    SELECT a NOT GLOB '1' FROM t UNION ALL SELECT 5 ORDER BY NOT glob('1', a);
+    SELECT a LIKE '1' ESCAPE 'x' FROM t UNION ALL SELECT 5 ORDER BY like('1', a, 'x');
+}
+expect {
+    0
+    1
+    5
+    0
+    1
+    5
+    0
+    1
+    5
+    0
+    1
+    5
+}
+
+test compound-order-by-like-does-not-match-a-call-with-other-arguments {
+    CREATE TABLE t(a);
+    SELECT a LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY like(a, '1');
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 test compound-order-by-float-literal-matches-no-integer-literal {
     CREATE TABLE t(a);
     SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+2.0;
