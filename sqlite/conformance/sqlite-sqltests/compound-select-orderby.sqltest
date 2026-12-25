@@ -1715,6 +1715,35 @@ expect error {
     1st ORDER BY term does not match any column in the result set
 }
 
+# As in SQLite's sqlite3ExprCompare, a number that is no integer of 32 bits,
+# a blob and the type of a CAST match only with the same text. So each term
+# sorts by the second column, which has its spelling. The sums are no whole
+# numbers, because the JS backend prints a REAL 2.0 as 2.
+test compound-order-by-number-blob-and-cast-type-match-only-the-same-text {
+    SELECT a+1.5, a+1.50 FROM (SELECT 1 AS a) UNION ALL SELECT 9, 0 ORDER BY a+1.50;
+    SELECT a+2.5e-1, a+0.25 FROM (SELECT 1 AS a) UNION ALL SELECT 99, 0 ORDER BY a+0.25;
+    SELECT CAST(a AS TEXT), CAST(a AS text) FROM (SELECT 1 AS a) UNION ALL SELECT 'z', '0' ORDER BY CAST(a AS text);
+    SELECT hex(x'ab'), hex(x'AB') UNION ALL SELECT '0', 'Z' ORDER BY hex(x'AB');
+}
+expect {
+    9|0
+    2.5|2.5
+    99|0
+    1.25|1.25
+    z|0
+    1|1
+    AB|AB
+    0|Z
+}
+
+# The size of the type of a CAST is part of its text too.
+test compound-order-by-cast-type-with-another-size-matches-no-column {
+    SELECT CAST(a AS VARCHAR(5)) FROM (SELECT 1 AS a) UNION ALL SELECT 'z' ORDER BY CAST(a AS VARCHAR(6));
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 # As in SQLite's resolveOrderByTermToExprList, a term names only the tables of
 # its SELECT. In a subquery, a column of the enclosing query matches no result
 # column, also inside an aggregate call.

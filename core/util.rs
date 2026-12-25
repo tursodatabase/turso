@@ -303,10 +303,10 @@ fn check_ident_equivalency(ident1: &str, ident2: &str) -> bool {
     strip_quotes(ident1).eq_ignore_ascii_case(strip_quotes(ident2))
 }
 
-/// Whether two literals are the same value. The spelling of TRUE and FALSE
-/// counts only with `spelling_counts`, as in SQLite's sqlite3ExprCompare,
-/// where `TRUE` is not `true` and FALSE is not 0. Elsewhere it does not
-/// count, so that an upsert target can match an index of a file from main:
+/// Whether two literals are the same value. The spelling of TRUE and FALSE,
+/// of a number and of a blob counts only with `spelling_counts`, as in
+/// SQLite's sqlite3ExprCompare, where `TRUE` is not `true`, FALSE is not 0,
+/// and `1.0` is not `1.00`. Elsewhere it does not count, so that an upsert target can match an index of a file from main:
 /// main wrote `true` as `TRUE` in the schema, and `x IN ()` and
 /// `x NOT IN ()` as the numbers 0 and 1. FALSE and TRUE have the values 0
 /// and 1. Only as a truth test, on the right of IS, do they differ from
@@ -319,10 +319,20 @@ fn check_literal_equivalency(lhs: &Literal, rhs: &Literal, spelling_counts: bool
         (Literal::True(_), Literal::Numeric(n)) | (Literal::Numeric(n), Literal::True(_)) => {
             !spelling_counts && n == "1"
         }
-        (Literal::Numeric(n1), Literal::Numeric(n2)) => cmp_numeric_strings(n1, n2),
+        (Literal::Numeric(n1), Literal::Numeric(n2)) => {
+            if spelling_counts {
+                n1 == n2
+            } else {
+                cmp_numeric_strings(n1, n2)
+            }
+        }
         (Literal::String(s1), Literal::String(s2)) => s1 == s2,
         (Literal::Blob(b1), Literal::Blob(b2)) => {
-            ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            if spelling_counts {
+                b1 == b2
+            } else {
+                ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            }
         }
         (Literal::Keyword(k1), Literal::Keyword(k2)) => check_ident_equivalency(k1, k2),
         (Literal::Null, Literal::Null) => true,
@@ -610,8 +620,10 @@ pub(crate) fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> boo
     exprs_match(expr1, expr2, false, None, false)
 }
 
-/// Like [exprs_are_equivalent_as_written], but the spelling of TRUE and FALSE
-/// counts too, as in SQLite's sqlite3ExprCompare: `TRUE` is not `true`.
+/// Like [exprs_are_equivalent_as_written], but the spelling of TRUE and
+/// FALSE, of numbers, of blobs and of the type of a CAST counts too, as in
+/// SQLite's sqlite3ExprCompare: `TRUE` is not `true`, `1.0` is not `1.00`,
+/// and `CAST(a AS text)` is not `CAST(a AS TEXT)`.
 pub(crate) fn exprs_are_same_as_written(expr1: &Expr, expr2: &Expr) -> bool {
     exprs_match(expr1, expr2, false, None, true)
 }
@@ -720,6 +732,9 @@ fn exprs_match(
         ) => {
             exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
                 && match (type1, type2) {
+                    // sqlite3ExprCompare compares the text of the type, so
+                    // its size counts too.
+                    (Some(t1), Some(t2)) if spelling_counts => t1 == t2,
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
                 }
