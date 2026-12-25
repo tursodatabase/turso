@@ -914,7 +914,7 @@ impl ActiveOpStateSlot {
                 // nothing back and does not reset the pager.
                 pager.reset_page1_allocation();
                 pager.reset_header_read();
-                state.cleanup_checkpoint()
+                state.cleanup()
             }
             _ => Ok(()),
         }
