@@ -8,7 +8,7 @@ use asserting::prelude::*;
 use rusqlite::StatementStatus;
 use turso_core::StatementStatusCounter;
 use turso_core::{vdbe::StepResult, SessionRole};
-use turso_core::{ConnectOpts, Database, LimboError};
+use turso_core::{ConnectOpts, Database, LimboError, IO};
 
 /// Helper: step a statement through IO until it returns Row or Done.
 fn step_blocking(stmt: &mut turso_core::Statement) -> turso_core::Result<StepResult> {
@@ -397,6 +397,65 @@ fn dropping_explicit_commit_waiting_on_io_rolls_back_transaction() -> anyhow::Re
         Ok(())
     })?;
     assert_eq!(values, vec![2]);
+    Ok(())
+}
+
+/// A statement can be dropped while it waits for the read of the database
+/// header page, for example in SorterOpen. In MVCC mode the reset of the
+/// statement must not keep that header read for the next statement: the page
+/// cache can be cleared before the next statement reads the header, and the
+/// kept page is then not loaded.
+#[test]
+fn dropping_mvcc_statement_waiting_on_header_read() -> anyhow::Result<()> {
+    for target_io in 1.. {
+        let io = Arc::new(QueuedIo::new());
+        let db = Database::open_file(
+            io.clone(),
+            &format!("queued-header-read-drop-{target_io}.db"),
+            Arc::new(SqliteDialect),
+        )?;
+        let writer = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        writer.execute("PRAGMA journal_mode = 'mvcc'")?;
+        writer.execute("CREATE TABLE t(x INTEGER)")?;
+        let reader = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        // The checkpoint changes the WAL, so the next read transaction of the
+        // reader clears its page cache and reads the header page again.
+        writer.execute("INSERT INTO t VALUES (3), (1), (2)")?;
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+        let sql = "SELECT x FROM t ORDER BY x";
+        let mut stmt = reader.prepare(sql)?;
+        let mut io_count = 0;
+        let abandoned = loop {
+            match stmt.step()? {
+                StepResult::IO => {
+                    io_count += 1;
+                    if io_count == target_io {
+                        break true;
+                    }
+                    io.step()?;
+                }
+                StepResult::Yield => {}
+                StepResult::Row | StepResult::Done => break false,
+                other => panic!("target_io={target_io}: unexpected step result {other:?}"),
+            }
+        };
+        drop(stmt);
+
+        writer.execute("INSERT INTO t VALUES (4)")?;
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let mut stmt = reader.prepare(sql)?;
+        let mut values = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            values.push(row.get::<i64>(0)?);
+            Ok(())
+        })?;
+        assert_eq!(values, vec![1, 2, 3, 4], "target_io={target_io}");
+        if !abandoned {
+            assert!(target_io > 1, "the SELECT waited for no I/O");
+            break;
+        }
+    }
     Ok(())
 }
 
