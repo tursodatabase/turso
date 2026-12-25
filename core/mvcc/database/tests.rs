@@ -4098,6 +4098,288 @@ fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
     mv_store.blocking_checkpoint_lock.unlock();
 }
 
+mod count_checkpoint_hooks {
+    use super::*;
+    use crate::io::FileSyncType;
+    use crate::mvcc::database::{LogRecord, RowVersion};
+    use crate::mvcc::persistent_storage::logical_log::{LogHeader, OnSerializationComplete};
+    use crate::mvcc::persistent_storage::DurableStorage;
+    use crate::storage::encryption::EncryptionContext;
+    use crate::{CheckpointResult, File, InitState, Result};
+    use std::sync::atomic::AtomicUsize;
+
+    pub(super) struct CountCheckpointHooks {
+        inner: Arc<dyn DurableStorage>,
+        pub(super) starts: AtomicUsize,
+        pub(super) ends: AtomicUsize,
+        /// `on_checkpoint_start` opens a connection on this database with a blocking
+        /// `connect()`, then starts a second open and leaves it in progress.
+        pub(super) connect_in_hook: Mutex<Option<Arc<Database>>>,
+        /// The result of the blocking `connect()` that `on_checkpoint_start` made.
+        pub(super) connect_in_hook_result: Mutex<Option<Result<Arc<Connection>>>>,
+        /// The open that `on_checkpoint_start` left in progress.
+        pub(super) open_in_hook: Mutex<Option<InitState>>,
+    }
+
+    impl CountCheckpointHooks {
+        pub(super) fn new(inner: Arc<dyn DurableStorage>) -> Self {
+            Self {
+                inner,
+                starts: AtomicUsize::new(0),
+                ends: AtomicUsize::new(0),
+                connect_in_hook: Mutex::new(None),
+                connect_in_hook_result: Mutex::new(None),
+                open_in_hook: Mutex::new(None),
+            }
+        }
+    }
+
+    impl std::fmt::Debug for CountCheckpointHooks {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CountCheckpointHooks")
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl DurableStorage for CountCheckpointHooks {
+        fn serialize_row_version(
+            &self,
+            log_record: &mut LogRecord,
+            row_id: &RowID,
+            row_version: &RowVersion,
+            portable_extension: Option<&[u8]>,
+        ) -> Result<()> {
+            self.inner
+                .serialize_row_version(log_record, row_id, row_version, portable_extension)
+        }
+        fn serialize_database_header(
+            &self,
+            log_record: &mut LogRecord,
+            header: &DatabaseHeader,
+        ) -> Result<()> {
+            self.inner.serialize_database_header(log_record, header)
+        }
+        fn log_tx(
+            &self,
+            m: LogRecord,
+            c: OnSerializationComplete<'_>,
+        ) -> Result<(Completion, u64)> {
+            self.inner.log_tx(m, c)
+        }
+        fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
+            self.inner.upgrade_header_for_log_tx(m)
+        }
+        fn sync(&self, t: FileSyncType) -> Result<Completion> {
+            self.inner.sync(t)
+        }
+        fn on_log_write_complete(&self) -> Result<Completion> {
+            self.inner.on_log_write_complete()
+        }
+        fn update_header(&self) -> Result<Completion> {
+            self.inner.update_header()
+        }
+        fn truncate(
+            &self,
+            checkpointed_through_ts: u64,
+        ) -> Result<(
+            Completion,
+            crate::mvcc::persistent_storage::LogicalLogTruncateOutcome,
+        )> {
+            self.inner.truncate(checkpointed_through_ts)
+        }
+        fn finish_truncate(&self) {
+            self.inner.finish_truncate()
+        }
+        fn reset_to_fresh_header(&self) -> Result<Completion> {
+            self.inner.reset_to_fresh_header()
+        }
+        fn get_logical_log_file(&self) -> Arc<dyn File> {
+            self.inner.get_logical_log_file()
+        }
+        fn logical_log_offset(&self) -> u64 {
+            self.inner.logical_log_offset()
+        }
+        fn should_checkpoint(&self) -> bool {
+            self.inner.should_checkpoint()
+        }
+        fn set_checkpoint_threshold(&self, t: i64) {
+            self.inner.set_checkpoint_threshold(t)
+        }
+        fn checkpoint_threshold(&self) -> i64 {
+            self.inner.checkpoint_threshold()
+        }
+        fn advance_logical_log_offset_after_success(&self, b: u64) -> Result<()> {
+            self.inner.advance_logical_log_offset_after_success(b)
+        }
+        fn discard_pending_log_write(&self) -> Result<()> {
+            self.inner.discard_pending_log_write()
+        }
+        fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
+            self.inner.restore_logical_log_state_after_recovery(o, c)
+        }
+        fn set_header(&self, h: LogHeader) {
+            self.inner.set_header(h)
+        }
+        fn on_checkpoint_start(&self) -> Result<()> {
+            self.starts.fetch_add(1, Ordering::AcqRel);
+            if let Some(db) = self.connect_in_hook.lock().take() {
+                let opened = db.connect(ConnectOpts::new(SessionRole::Superuser));
+                *self.connect_in_hook_result.lock() = Some(opened);
+                // Start a second open and stop at its first IO wait. An open that
+                // reads page 1 holds a WAL read mark at that point.
+                let mut open = InitState::default();
+                let _ = db._init_nonblock(&mut open, None, None);
+                *self.open_in_hook.lock() = Some(open);
+            }
+            self.inner.on_checkpoint_start()
+        }
+        fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
+            self.ends.fetch_add(1, Ordering::AcqRel);
+            self.inner.on_checkpoint_end(r)
+        }
+        fn encryption_ctx(&self) -> Option<EncryptionContext> {
+            self.inner.encryption_ctx()
+        }
+    }
+}
+use count_checkpoint_hooks::CountCheckpointHooks;
+
+/// What this test checks: a TRUNCATE MVCC checkpoint that meets a reader on WAL read
+/// mark 0 fails with Busy before it calls `on_checkpoint_start`.
+/// Why this matters: a connection holds read mark 0 while it reads page 1 during open.
+/// A Busy after `on_checkpoint_start` tells durable storage that a started checkpoint
+/// failed, and a storage implementation can then mark the database inconsistent.
+#[test]
+fn truncate_checkpoint_busy_on_wal_reader_comes_before_on_checkpoint_start() {
+    use crate::mvcc;
+    use crate::mvcc::persistent_storage::DurableStorage;
+    use crate::storage::wal::CheckpointMode;
+    use crate::{LimboError, IO};
+
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let log_file = io
+        .open_file("test.db-log", OpenFlags::default(), false)
+        .unwrap();
+    let hooks = Arc::new(CountCheckpointHooks::new(Arc::new(
+        mvcc::persistent_storage::Storage::new(log_file, io.clone(), None),
+    )));
+    let db = Database::open(
+        io,
+        ":memory:",
+        crate::OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .db_opts(DatabaseOpts::new().with_mvcc(true))
+            .durable_storage(hooks.clone() as Arc<dyn DurableStorage>),
+    )
+    .unwrap();
+    let mv_store = db.get_mv_store().clone().unwrap();
+
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let tx_id = mv_store
+        .begin_exclusive_tx(conn.pager.load().clone(), None, &conn, None)
+        .unwrap();
+    mv_store
+        .with_header_mut(|header| header.user_version = 1.into(), Some(&tx_id))
+        .unwrap();
+    commit_tx(mv_store, &conn, tx_id).unwrap();
+
+    // Hold a WAL read lock outside an MVCC transaction, as a connection open does while
+    // it reads page 1. The WAL is empty, so the lock is read mark 0.
+    let opener = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let opener_pager = opener.pager.load().clone();
+    opener_pager.begin_read_tx().unwrap();
+
+    let truncate = CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    };
+    let err = conn.checkpoint(truncate).unwrap_err();
+    assert!(matches!(err, LimboError::Busy), "unexpected error: {err:?}");
+    assert_eq!(
+        hooks.starts.load(Ordering::Acquire),
+        0,
+        "Busy from a WAL reader must come before on_checkpoint_start"
+    );
+
+    opener_pager.end_read_tx();
+    conn.checkpoint(truncate).unwrap();
+    assert_eq!(hooks.starts.load(Ordering::Acquire), 1);
+    assert_eq!(hooks.ends.load(Ordering::Acquire), 2);
+}
+
+/// What this test checks: a blocking `connect()` succeeds while a TRUNCATE MVCC
+/// checkpoint of another connection is in `on_checkpoint_start`, on the thread that
+/// drives the checkpoint. The checkpoint then succeeds, also with a second open that
+/// is in progress.
+/// Why this matters: an open that reads page 1 holds a WAL read mark across its IO
+/// waits. That read mark makes the WAL restart of the checkpoint fail with Busy after
+/// `on_checkpoint_start`, and a storage implementation can then mark the database
+/// inconsistent. An open that waits for the checkpoint cannot finish on a single thread.
+#[test]
+fn connection_open_succeeds_during_truncate_checkpoint() {
+    use crate::mvcc;
+    use crate::mvcc::persistent_storage::DurableStorage;
+    use crate::storage::wal::CheckpointMode;
+    use crate::IO;
+
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let log_file = io
+        .open_file("test.db-log", OpenFlags::default(), false)
+        .unwrap();
+    let hooks = Arc::new(CountCheckpointHooks::new(Arc::new(
+        mvcc::persistent_storage::Storage::new(log_file, io.clone(), None),
+    )));
+    let db = Database::open(
+        io,
+        ":memory:",
+        crate::OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .db_opts(DatabaseOpts::new().with_mvcc(true))
+            .durable_storage(hooks.clone() as Arc<dyn DurableStorage>),
+    )
+    .unwrap();
+    let mv_store = db.get_mv_store().clone().unwrap();
+
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let tx_id = mv_store
+        .begin_exclusive_tx(conn.pager.load().clone(), None, &conn, None)
+        .unwrap();
+    mv_store
+        .with_header_mut(|header| header.user_version = 1.into(), Some(&tx_id))
+        .unwrap();
+    commit_tx(mv_store, &conn, tx_id).unwrap();
+
+    *hooks.connect_in_hook.lock() = Some(db.clone());
+    let truncate = CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    };
+    let result = conn.checkpoint(truncate);
+    let open_in_hook = hooks.connect_in_hook_result.lock().take();
+    // Finish the open that the hook left in progress.
+    let mut open = hooks.open_in_hook.lock().take().unwrap();
+    let open_result = db.io.block(|| db._init_nonblock(&mut open, None, None));
+
+    let opened = match open_in_hook {
+        Some(Ok(opened)) => opened,
+        other => panic!(
+            "connect() failed while the checkpoint ran: {:?}",
+            other.map(|r| r.err())
+        ),
+    };
+    assert!(
+        result.is_ok(),
+        "checkpoint failed after on_checkpoint_start: {result:?}"
+    );
+    assert_eq!(hooks.starts.load(Ordering::Acquire), 1);
+    assert_eq!(hooks.ends.load(Ordering::Acquire), 1);
+    assert!(!opened.pager.load().holds_read_lock());
+    let open_pager = open_result.unwrap();
+    assert!(!open_pager.holds_read_lock());
+}
+
 /// What this test checks: commit-time conflict validation reports a
 /// write-write conflict, instead of panicking, when it meets an in-flight
 /// B-tree tombstone whose writer has already been evicted from the live
