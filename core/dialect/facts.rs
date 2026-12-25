@@ -57,8 +57,8 @@ pub struct NameFacts {
     /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
     /// `__turso_rowid`, so there it fails with 42703.
     ///
-    /// The order is the order in which SQLite looks for a name that no column of a table in a
-    /// parenthesized join has.
+    /// SQLite names the rowid column of a table in a parenthesized join with the first one that
+    /// the table does not declare, spelled as here.
     pub row_id_names: &'static [&'static str],
 
     /// Whether NATURAL JOIN of two joins in parentheses also compares the row ids of their
@@ -256,7 +256,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
-        row_id_names: &["_rowid_", "rowid", "oid"],
+        row_id_names: &["_ROWID_", "ROWID", "OID"],
         natural_join_compares_row_ids: true,
         binding_stops_at_first_error: false,
     },
