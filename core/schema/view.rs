@@ -10,6 +10,7 @@ use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl
 use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
+use crate::translate::planner::ROWID_STRS;
 use crate::util::{
     extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,
 };
@@ -104,6 +105,10 @@ impl ViewColumnSchema {
 struct ViewSource {
     qualifiers: Vec<String>,
     columns: Vec<ViewColumn>,
+    /// The column that a name of the rowid reads in this source, for a table
+    /// that has a rowid: its INTEGER PRIMARY KEY, or a column `rowid`. None
+    /// for a source without a rowid, such as a view or a subquery.
+    rowid: Option<ViewColumn>,
     /// The join that added this source. The first source has no join.
     join_info: Option<JoinInfo>,
     rules: &'static dyn IdentRules,
@@ -279,6 +284,7 @@ fn view_source_from_select_table(
                         rules,
                         qualifiers,
                         columns: append_view_column_schema(cte.clone(), tables),
+                        rowid: None,
                         join_info: None,
                     });
                 }
@@ -333,10 +339,36 @@ fn view_source_from_select_table(
                     named_by_source: true,
                 })
                 .collect();
+            // As sqlite3ColumnsFromExprList names it, a name of the rowid
+            // reads the INTEGER PRIMARY KEY of the table, else a column
+            // `rowid` of type INTEGER.
+            let rowid = table
+                .as_deref()
+                .and_then(Table::btree)
+                .filter(|btree| btree.has_rowid)
+                .map(
+                    |_| match source_columns.iter().find(|c| c.is_rowid_alias()) {
+                        Some(column) => ViewColumn {
+                            table_index,
+                            column: column.clone(),
+                            named_by_source: true,
+                        },
+                        None => ViewColumn {
+                            table_index,
+                            column: Column::new_default_integer(
+                                ROWID_STRS[0].to_string(),
+                                "INTEGER".to_string(),
+                                None,
+                            ),
+                            named_by_source: false,
+                        },
+                    },
+                );
             Ok(ViewSource {
                 rules,
                 qualifiers,
                 columns,
+                rowid,
                 join_info: None,
             })
         }
@@ -349,6 +381,7 @@ fn view_source_from_select_table(
                     .map(|a| vec![normalize_ident(rules, a.name().as_str())])
                     .unwrap_or_default(),
                 columns: append_view_column_schema(derived, tables),
+                rowid: None,
                 join_info: None,
             })
         }
@@ -374,6 +407,7 @@ fn view_source_from_select_table(
                     .map(|a| vec![normalize_ident(rules, a.name().as_str())])
                     .unwrap_or_default(),
                 columns: expand_view_star(&sources),
+                rowid: None,
                 join_info: None,
             })
         }
@@ -414,6 +448,7 @@ fn view_source_from_select_table(
                 rules,
                 qualifiers,
                 columns,
+                rowid: None,
                 join_info: None,
             })
         }
@@ -975,6 +1010,9 @@ fn view_column_reference_name(
     sources: &[ViewSource],
 ) -> Option<String> {
     let reference = skip_parens_and_collate(expr);
+    if let Some(rowid) = view_rowid_column(reference, sources) {
+        return Some(rowid.column.name);
+    }
     if let ast::Expr::Id(name) = reference {
         if view_referenced_column(reference, sources).is_none() {
             let all_sources_found = sources.iter().all(|source| !source.columns.is_empty());
@@ -1021,7 +1059,8 @@ fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<Vi
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             view_referenced_column(&exprs[0], sources)
         }
-        ast::Expr::Id(column_name) => resolve_view_column(sources, column_name.as_str()),
+        ast::Expr::Id(column_name) => resolve_view_column(sources, column_name.as_str())
+            .or_else(|| view_rowid_column(expr, sources)),
         ast::Expr::Qualified(qualifier, column_name) => sources
             .iter()
             .find(|source| {
@@ -1036,9 +1075,58 @@ fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<Vi
                     .iter()
                     .find(|column| same(source.rules, &column.column.name, column_name.as_str()))
             })
-            .map(view_output_column),
+            .map(view_output_column)
+            .or_else(|| view_rowid_column(expr, sources)),
         _ => None,
     }
+}
+
+/// The column that `expr` reads when it is a name of the rowid, `rowid`,
+/// `oid` or `_rowid_`, that no column of the sources has, as SQLite's
+/// lookupName finds it: the rowid of the source that the qualifier names, or
+/// without a qualifier, of the only source that has a rowid.
+fn view_rowid_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<ViewColumn> {
+    let names_rowid = |name: &ast::Name| {
+        ROWID_STRS
+            .iter()
+            .any(|rowid| name.as_str().eq_ignore_ascii_case(rowid))
+    };
+    let has_column = |source: &ViewSource, name: &ast::Name| {
+        source
+            .columns
+            .iter()
+            .any(|column| same(source.rules, &column.column.name, name.as_str()))
+    };
+    let rowid = match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            return view_rowid_column(&exprs[0], sources)
+        }
+        ast::Expr::Id(name) if names_rowid(name) => {
+            if sources.iter().any(|source| has_column(source, name)) {
+                return None;
+            }
+            let mut rowids = sources.iter().filter_map(|source| source.rowid.as_ref());
+            let rowid = rowids.next()?;
+            if rowids.next().is_some() {
+                return None;
+            }
+            rowid
+        }
+        ast::Expr::Qualified(qualifier, name) if names_rowid(name) => {
+            let source = sources.iter().find(|source| {
+                source
+                    .qualifiers
+                    .iter()
+                    .any(|candidate| same(source.rules, candidate, qualifier.as_str()))
+            })?;
+            if has_column(source, name) {
+                return None;
+            }
+            source.rowid.as_ref()?
+        }
+        _ => return None,
+    };
+    Some(view_output_column(rowid))
 }
 
 fn view_expression_affinity(expr: &ast::Expr, sources: &[ViewSource]) -> Affinity {
