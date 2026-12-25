@@ -23,9 +23,10 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_name_of_new_column, check_renamed_name, find_from_item, item_qualifier,
-        on_clause_names_renamed_table, order_by_term_looks_up_names, rename_identifiers,
-        result_alias_item, rewrite_trigger_table_refs, rewrite_views_in_schemas, FoundFromItem,
-        NewNameChecks, RenameFromItem, RenamedName,
+        names_trigger_row, on_clause_names_renamed_table, order_by_term_looks_up_names,
+        rename_identifiers, result_alias_item, rewrite_trigger_table_refs,
+        rewrite_views_in_schemas, FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
+        TriggerRowColumns,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -3143,6 +3144,14 @@ fn temp_triggers_of_renamed_table(
     let renamed_db_name = resolver
         .namespace_name(namespace.database_id)
         .unwrap_or_else(|| "main".to_string());
+    // A qualifier `new` or `old` of a trigger can name the renamed table or
+    // the row of the trigger, see [TriggerRowColumns].
+    let rules = dialect.ident_rules();
+    let renamed_columns = if names_trigger_row(rules, table_name) {
+        table_or_view_columns(resolver, namespace, &normalize_ident(rules, table_name))
+    } else {
+        None
+    };
     let mut rewritten = Vec::new();
     for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
         if trigger_entry.namespace.database_id != crate::TEMP_DB_ID {
@@ -3150,11 +3159,13 @@ fn temp_triggers_of_renamed_table(
         }
         let (sql, is_on_the_table) = rewrite_trigger_sql_for_table_rename(
             dialect,
+            resolver,
             &trigger_entry.trigger.sql,
             table_name,
             new_name,
             &renamed_db_name,
             unqualified_names_table,
+            renamed_columns.as_deref(),
         )?;
         if sql != trigger_entry.trigger.sql {
             rewritten.push(TempTriggerOfRenamedTable {
@@ -3228,15 +3239,20 @@ fn temp_views_of_renamed_table(
 /// changes only when `unqualified_names_table`: when the search of such a
 /// name, in temp, then in main, then in the attached databases, finds the
 /// renamed table. As in SQLite, the table that a command changes is an
-/// exception: it changes when it has the old name. Also returns whether the
-/// ON clause names the renamed table.
+/// exception: it changes when it has the old name. `renamed_columns` are the
+/// columns of the renamed table when its name is `new` or `old`, see
+/// [TriggerRowColumns]. Also returns whether the ON clause names the renamed
+/// table.
+#[expect(clippy::too_many_arguments)]
 fn rewrite_trigger_sql_for_table_rename(
     dialect: &dyn crate::dialect::Dialect,
+    resolver: &Resolver,
     trigger_sql: &str,
     old_table_name: &str,
     new_table_name: &str,
     renamed_db_name: &str,
     unqualified_names_table: bool,
+    renamed_columns: Option<&[String]>,
 ) -> Result<(String, bool)> {
     let cmd = crate::dialect::parse_statement(dialect, trigger_sql)
         .map_err(|e| LimboError::ParseError(format!("failed to parse trigger SQL: {e}")))?;
@@ -3258,6 +3274,19 @@ fn rewrite_trigger_sql_for_table_rename(
     };
 
     let table_qualifiers = [normalize_ident(dialect.ident_rules(), renamed_db_name)];
+    let trigger_table_columns = renamed_columns.and_then(|_| {
+        let table_name = normalize_ident(dialect.ident_rules(), tbl_name.name.as_str());
+        let namespace = trigger_table_namespace(
+            resolver,
+            crate::TEMP_DB_ID,
+            &table_name,
+            tbl_name
+                .namespace
+                .as_ref()
+                .map(|database| database.as_str()),
+        )?;
+        table_or_view_columns(resolver, namespace, &table_name)
+    });
     // The change of the schema in memory decides with the same rule.
     let on_the_table = on_clause_names_renamed_table(
         dialect.ident_rules(),
@@ -3290,6 +3319,11 @@ fn rewrite_trigger_sql_for_table_rename(
         unqualified_names_table,
         true,
         Some(&table_qualifiers),
+        renamed_columns.map(|table| TriggerRowColumns {
+            event: &event,
+            table,
+            trigger_table: trigger_table_columns.as_deref(),
+        }),
     ) {
         return Err(LimboError::UndefinedColumn(format!(
             "error in trigger {} after rename: no such column: {column}",
@@ -3310,6 +3344,32 @@ fn rewrite_trigger_sql_for_table_rename(
     }
     .to_string();
     Ok((new_sql, on_the_table))
+}
+
+/// The normalized names of the columns of the table or view `name` of
+/// `namespace`.
+fn table_or_view_columns(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+) -> Option<Vec<String>> {
+    let rules = resolver.schema().ident_rules();
+    let names = |columns: &[Column]| {
+        columns
+            .iter()
+            .map(|column| normalize_ident(rules, &column.name))
+            .collect()
+    };
+    resolver.with_schema(namespace.database_id, |schema| {
+        schema
+            .get_table(namespace.id, name)
+            .map(|table| names(table.columns()))
+            .or_else(|| {
+                schema
+                    .get_view(namespace.id, name)
+                    .map(|view| names(&view.columns))
+            })
+    })
 }
 
 /// Check if a trigger contains qualified references to a specific column in its owning table.

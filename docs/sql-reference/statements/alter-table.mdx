@@ -49,6 +49,8 @@ As in SQLite, the views include the TEMP views that read the table. A view or tr
 
 A TEMP trigger on a table of another database with the same name, such as `ON main.t`, keeps its table when a table of temp gets a new name. SQLite refuses this rename with `error in trigger ... after rename`.
 
+A qualifier `new` or `old` of a trigger names the row of the trigger, also when the renamed table has that name, as in SQLite. It names the table only where a FROM item or the table of a command has that name and the table has the column, as `new.x` in `UPDATE new SET x = new.x + 1`. In a SELECT inside such an item, the row of the trigger comes first: `new.a` in `(SELECT new.a) FROM new` names the row when the row has a column `a`.
+
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
 </Info>

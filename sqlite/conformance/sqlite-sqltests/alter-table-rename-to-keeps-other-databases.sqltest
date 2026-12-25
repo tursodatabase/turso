@@ -515,3 +515,140 @@ expect {
     1
     1
 }
+
+# As SQLite's lookupName finds it, a qualifier `new` or `old` of a trigger
+# that names no FROM item and no table of the command names the row of the
+# trigger. So RENAME TO of a table with such a name keeps the qualifier, and
+# renames it only where it names the table.
+test rename-table-named-new-keeps-new-of-a-trigger {
+    CREATE TABLE new(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    INSERT INTO new VALUES (3);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES (new.a);
+        INSERT INTO log SELECT new.x + new.x FROM new;
+        INSERT INTO log SELECT (SELECT max(new.a) FROM t);
+        INSERT INTO new VALUES (new.a);
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+    SELECT x FROM u ORDER BY x;
+}
+expect {
+    5
+    6
+    5
+    3
+    5
+}
+
+test rename-table-named-old-keeps-old-of-a-temp-trigger {
+    CREATE TABLE old(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    CREATE TEMP TRIGGER g AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO t VALUES (7);
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# As SQLite's lookupName finds it, a FROM item or the table of a command
+# named `new` or `old` has only its own columns. In each SELECT, the row of
+# the trigger comes after the items of that SELECT, and before the items of
+# the SELECTs around it. So RENAME TO of such a table keeps `new.a` where the
+# table has no column `a`, and where a SELECT without such an item reads a
+# column that the row has. The rows of sqlite_schema keep it too.
+test rename-table-named-new-keeps-new-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE new SET x = new.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x FROM u;
+    SELECT instr(sql, 'new.a') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    6
+    1
+}
+
+test rename-table-named-new-keeps-new-of-the-row-in-a-select-inside {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+        INSERT INTO log SELECT new.x FROM new;
+        INSERT INTO log SELECT (SELECT new.x FROM l AS q) FROM new;
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT instr(sql, '(SELECT new.a)') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    11|10
+    5
+    11
+    11
+    1
+}
+
+test rename-table-named-old-keeps-old-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE old(x);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER UPDATE ON l BEGIN
+        UPDATE old SET x = old.a + new.a;
+        INSERT INTO log SELECT old.x + old.a FROM old;
+    END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 7;
+    SELECT x FROM u;
+    SELECT v FROM log;
+}
+expect {
+    12
+    17
+}
+
+test rename-table-named-new-keeps-new-of-temp-triggers {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TEMP TABLE old(y);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+    END;
+    CREATE TEMP TRIGGER h AFTER UPDATE ON l BEGIN UPDATE old SET y = old.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    ALTER TABLE temp.old RENAME TO w;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 6;
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT y FROM temp.w;
+    SELECT name, instr(sql, 'new.a') > 0, instr(sql, 'old.a') > 0 FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    11|10
+    5
+    6
+    g|1|0
+    h|0|1
+}
