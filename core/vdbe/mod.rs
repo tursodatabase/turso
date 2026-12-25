@@ -20,6 +20,7 @@
 pub(crate) mod registers;
 
 use crate::alloc::{TryReserveError, TursoFromIterator};
+use crate::connection::ActiveCommit;
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
 use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
@@ -1245,6 +1246,8 @@ pub struct ProgramState {
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
     pub parameters: Vec<Value>,
     commit_state: CommitState,
+    /// Held while the commit of this statement waits for I/O.
+    active_commit: Option<ActiveCommit>,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
     /// entry and drives it one step per opcode call, yielding
@@ -1367,8 +1370,13 @@ pub struct ProgramState {
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
     uses_subjournal: bool,
-    /// Whether this statement is an active write inside an explicit transaction.
+    /// Whether this statement has passed a write `Transaction` instruction,
+    /// so it can have written something.
     pub(crate) is_active_write: bool,
+    /// Whether this statement is counted in `Connection::n_active_writes`.
+    /// Set when a write `Transaction` instruction starts, so before
+    /// `is_active_write`. BEGIN IMMEDIATE only sets this flag.
+    is_counted_as_writer: bool,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
     is_active_read: bool,
@@ -1473,6 +1481,7 @@ impl ProgramState {
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
             commit_state: CommitState::Ready,
+            active_commit: None,
             sequence_inner_commit: None,
             sequence_inner_tx_pending: None,
             sequence_inner_retry_count: 0,
@@ -1499,6 +1508,7 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
+            is_counted_as_writer: false,
             is_active_read: false,
             is_active_destroy: false,
             tx_read_only_at_start: false,
@@ -1632,20 +1642,19 @@ impl ProgramState {
         }
     }
 
-    /// Whether this statement is stepping an MVCC commit state machine: its
-    /// own commit, or the commit of the transaction `nextval()` opens.
-    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+    /// Whether a commit in progress can belong to this statement: its own
+    /// commit, the commit of the transaction `nextval()` opens, or the commit
+    /// of a statement that `PRAGMA journal_mode` runs to set up MVCC.
+    pub(crate) fn has_active_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
-            || matches!(
-                self.commit_state,
-                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
-            )
+            || !matches!(self.commit_state, CommitState::Ready)
+            || matches!(self.active_op_state.state, ActiveOpState::JournalMode(_))
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
-            !self.is_active_read && !self.is_active_destroy,
-            "resetting a statement still counted as an active reader"
+            !self.is_active_read && !self.is_active_destroy && !self.is_counted_as_writer,
+            "resetting a statement still counted as an active reader or writer"
         );
         turso_assert!(
             self.caller.is_none(),
@@ -1723,6 +1732,7 @@ impl ProgramState {
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
+        self.active_commit = None;
         // Drop any in-flight sequence inner-tx commit-state-machine. If
         // it was mid-step the inner mv_tx has already been swapped back
         // (we handle that on every code path inside
@@ -1870,6 +1880,19 @@ impl ProgramState {
         }
     }
 
+    /// Removes this statement from the connection's count of write statements.
+    pub(crate) fn stop_counting_as_writer(&mut self, connection: &Connection) {
+        if self.is_counted_as_writer {
+            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
+            turso_assert!(
+                previous == 1,
+                "ending a writer with {previous} active writer(s)"
+            );
+            self.is_counted_as_writer = false;
+        }
+        self.is_active_write = false;
+    }
+
     fn record_statement_change(&self) {
         bump_change_count(&self.n_change);
         bump_change_count(&self.n_total_change);
@@ -1898,6 +1921,12 @@ impl ProgramState {
         let is_already_committing = !matches!(self.commit_state, CommitState::Ready);
         if is_already_committing {
             return true;
+        }
+        if connection.n_active_commits.load(Ordering::SeqCst) > 0 {
+            // Another statement is committing the transaction. It is not
+            // counted in `n_active_writes` any more. This statement cannot
+            // step now, but the caller can reset or drop it.
+            return false;
         }
         let active_writers = connection.n_active_writes.load(Ordering::SeqCst);
         turso_assert!(
@@ -1953,14 +1982,19 @@ impl ProgramState {
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
-        // an attached transaction a deferring sibling left behind — SQLite's
+        // a transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
-        // even by a statement that never started a transaction itself.
+        // even by a statement that never started a transaction itself. While
+        // the schema is reloaded, an open main transaction is not a leftover:
+        // the reload keeps it open for its next statement.
         if active_writers != 0 {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-            || (connection.get_auto_commit() && attached_txn_open())
+            || (connection.get_auto_commit()
+                && ((!connection.get_tx_state().no_btree_tx_open()
+                    && !connection.schema_reparse_in_progress())
+                    || attached_txn_open()))
     }
 
     /// The MvStore this statement runs against: the same answer as
@@ -2201,14 +2235,7 @@ impl ProgramState {
         end_statement: EndStatement,
     ) -> Result<()> {
         let ends_write_statement = self.is_active_write;
-        if self.is_active_write {
-            let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "ending a writer with {previous} active writer(s)"
-            );
-            self.is_active_write = false;
-        }
+        self.stop_counting_as_writer(connection);
         // A write statement that keeps its changes must have applied them to
         // the materialized views first (see
         // `Program::maintain_views_for_kept_changes`). Everything left in the
@@ -3840,7 +3867,10 @@ impl Program {
             self.commit_txn_mvcc(connection, pager, program_state, mv_store, rollback)
         } else {
             self.commit_txn_wal(connection, pager, program_state, rollback)
-        }?;
+        };
+        program_state.active_commit =
+            matches!(res, Ok(IOResult::IO(_))).then(|| ActiveCommit::new(connection.clone()));
+        let res = res?;
         if !res.is_io() {
             if self.change_cnt_on {
                 connection.set_changes(program_state.n_change.load(Ordering::SeqCst));
@@ -4458,6 +4488,11 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            if !state.is_active_write {
+                // The statement ended before it could write. It is no sibling
+                // writer that must keep the transaction.
+                state.stop_counting_as_writer(connection);
+            }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
@@ -4730,6 +4765,19 @@ impl Program {
                     }
                 },
             }
+            // The statement ended while it waited for its write transaction
+            // (see `op_transaction_inner`), and its transaction stays open.
+            // Nothing else changes the state back, and no COMMIT can run in
+            // it. Only the read transaction is open.
+            if matches!(
+                state.active_op_state.state,
+                ActiveOpState::Transaction(OpTransactionState::Start)
+            ) && matches!(
+                connection.get_tx_state(),
+                TransactionState::PendingUpgrade { .. }
+            ) {
+                connection.set_tx_state(TransactionState::Read);
+            }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes
                 && connection.get_auto_commit()
@@ -4748,6 +4796,10 @@ impl Program {
             state.uses_subjournal = false;
         }
         state.auto_txn_cleanup = TxnCleanup::None;
+        // A statement that failed in its commit is not reset yet, and the
+        // other statements of the connection must not wait for its reset.
+        state.commit_state = CommitState::Ready;
+        state.active_commit = None;
         if let Some(err) = abort_error {
             return Err(err);
         }

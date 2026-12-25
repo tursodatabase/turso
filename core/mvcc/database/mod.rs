@@ -3,7 +3,7 @@ use crate::alloc::{
     ALLOC_ERR_MSG,
 };
 use crate::ast::SortOrder;
-use crate::connection::DeferredFkViolations;
+use crate::connection::{ActiveCommit, DeferredFkViolations};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
@@ -1985,6 +1985,12 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     tx_entry: Option<TxEntry<'static, A>>,
     mvcc_store: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
+    /// The commit stays counted while the auto-checkpoint runs: the
+    /// checkpoint runs on this connection and its pager, which a statement
+    /// run then would use too, and the COMMIT may still have to commit the
+    /// transactions of attached databases, which such a statement would join
+    /// or roll back.
+    _active_commit: ActiveCommit,
     /// Database index this commit is for (`MAIN_DB_ID` or an attached-db id).
     /// Threaded through so that `finish_committed_tx` can clear the matching
     /// connection-level mv_tx slot atomically with `remove_tx`.
@@ -2015,16 +2021,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitStateMachine<C
 impl<Clock: LogicalClock, A: ConcurrentAllocator> Drop for CommitStateMachine<Clock, A> {
     fn drop(&mut self) {
         self.cleanup_unfinished_commit();
-        // `new` counted this commit in `n_active_mvcc_commits`. The count
-        // stays up while the auto-checkpoint runs: the checkpoint runs on
-        // this connection and its pager, which a statement run then would use
-        // too, and the COMMIT may still have to commit the transactions of
-        // attached databases, which such a statement would join or roll back.
-        let previous = self
-            .connection
-            .n_active_mvcc_commits
-            .fetch_sub(1, Ordering::SeqCst);
-        turso_assert!(previous > 0, "n_active_mvcc_commits went below 0");
     }
 }
 
@@ -2109,9 +2105,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let tx_entry = mvcc_store.txs.get(&tx_id).map(|entry| unsafe {
             std::mem::transmute::<TxEntry<'_, A>, TxEntry<'static, A>>(entry)
         });
-        connection
-            .n_active_mvcc_commits
-            .fetch_add(1, Ordering::SeqCst);
         Ok(Box::write(
             Box::new_uninit(),
             Self {
@@ -2123,6 +2116,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 tx_id,
                 tx_entry,
                 mvcc_store,
+                _active_commit: ActiveCommit::new(connection.clone()),
                 connection,
                 db_id,
                 commit_coordinator,

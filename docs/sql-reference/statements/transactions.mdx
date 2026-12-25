@@ -47,6 +47,10 @@ BEGIN IMMEDIATE;
 BEGIN IMMEDIATE TRANSACTION;
 ```
 
+<Info>
+`BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` return `SQLITE_BUSY` while a write statement on the same connection is still in progress, for example an `INSERT ... RETURNING` that has more rows to return. While one of them waits for I/O or for a lock, a write statement on the same connection returns `SQLITE_BUSY` too.
+</Info>
+
 ## COMMIT / END
 
 The COMMIT statement (or its alias END) finalizes the transaction and writes all changes to the database. Once committed, changes are durable and visible to other connections.
@@ -67,7 +71,7 @@ END;
 ```
 
 <Info>
-In MVCC mode a commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
+A commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
 </Info>
 
 ## ROLLBACK

@@ -323,6 +323,24 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
+/// One commit in progress on a connection, counted in
+/// [`Connection::n_active_commits`] until it is dropped.
+pub(crate) struct ActiveCommit(Arc<Connection>);
+
+impl ActiveCommit {
+    pub(crate) fn new(connection: Arc<Connection>) -> Self {
+        connection.n_active_commits.fetch_add(1, Ordering::SeqCst);
+        Self(connection)
+    }
+}
+
+impl Drop for ActiveCommit {
+    fn drop(&mut self) {
+        let previous = self.0.n_active_commits.fetch_sub(1, Ordering::SeqCst);
+        turso_assert!(previous > 0, "n_active_commits went below 0");
+    }
+}
+
 /// How much storage the main database uses, read by
 /// [`Connection::storage_stats`].
 ///
@@ -754,7 +772,11 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
-    /// Number of active top-level write statements on this connection.
+    /// Number of active top-level write statements on this connection,
+    /// including BEGIN IMMEDIATE, which opens a write transaction. A
+    /// statement counts from the start of its first write `Transaction`
+    /// instruction, which can wait for I/O before the write transaction is
+    /// open.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
     /// second same-connection writer to start.
@@ -779,10 +801,10 @@ pub struct Connection {
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
-    /// How many MVCC commit state machines of this connection exist, from
-    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
-    /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
+    /// How many [`ActiveCommit`]s of this connection exist. While it is above
+    /// 0, only the statement stepping the commit may step (see
+    /// `Statement::_step`).
+    pub(crate) n_active_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -1001,7 +1023,7 @@ impl Connection {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
+            n_active_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -2579,14 +2601,15 @@ impl Connection {
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
-    /// while an MVCC commit of this connection is in progress.
+    /// while a commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
         }
-        // Rolling back a transaction whose commit has built its log record
-        // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+        // Rolling back a transaction whose commit has written its log record
+        // or its WAL frames would remove its rows in memory while recovery
+        // still replays them.
+        if self.n_active_commits.load(Ordering::SeqCst) > 0 {
             return Err(LimboError::StatementsInProgress(
                 "cannot close a connection while a commit is in progress",
             ));

@@ -1543,6 +1543,26 @@ fn test_busy_second_returning_writer_does_not_block_first_reset_commit() {
 }
 
 #[test]
+fn test_wal_begin_immediate_is_busy_while_returning_writer_is_active() {
+    let env = SameConnectionWal::new(":memory:wal-begin-immediate-returning-writer");
+    env.setup_rows_table();
+
+    let mut returning = prepare_insert_returning(&env.conn, 1, "one");
+    assert_eq!(step_returning_id(&mut returning), 1);
+    expect_busy(
+        env.conn.execute("BEGIN IMMEDIATE"),
+        "BEGIN IMMEDIATE while RETURNING is active",
+    );
+
+    finish_without_rows(&mut returning);
+    assert_eq!(
+        ids_from_query(&env.observer, "SELECT id FROM rows ORDER BY id"),
+        vec![1],
+        "the rejected BEGIN IMMEDIATE must not keep the writer from committing"
+    );
+}
+
+#[test]
 fn test_plain_insert_done_does_not_commit_while_returning_writer_active() {
     let env = SameConnectionMvcc::new(":memory:plain-insert-waits-for-returning");
     env.setup_rows_table();

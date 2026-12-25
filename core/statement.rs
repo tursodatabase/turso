@@ -567,15 +567,18 @@ impl Statement {
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         // An MVCC commit that yielded has taken its transaction out of the
-        // `Active` state and may have built its log record. Another statement
-        // of this connection that read, wrote, rolled back or ended that
-        // transaction now would change rows the commit is publishing, so it
-        // must wait until the commit has removed the transaction. Checked on
-        // every step, since a statement started before the commit can be
-        // stepped again too.
-        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+        // `Active` state and may have built its log record. A WAL commit that
+        // yielded has written some of its frames, and its transaction is
+        // still open on the connection. Another statement of this connection
+        // that read, wrote, rolled back or ended that transaction now would
+        // change rows the commit is publishing or commit it a second time,
+        // and a BEGIN would make the statement stop before its commit is
+        // done. So the other statement must wait until the commit has
+        // finished. Checked on every step, since a statement started before
+        // the commit can be stepped again too.
+        if self.connection.n_active_commits.load(Ordering::SeqCst) > 0
             && self.origin.is_top_level()
-            && !self.state.has_active_mvcc_commit()
+            && !self.state.has_active_commit()
         {
             return Err(LimboError::StatementsInProgress(
                 "cannot run a statement while a commit is in progress",
@@ -875,17 +878,11 @@ impl Statement {
             let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
             self.rollback_pending_fresh_tx_if_needed();
             if had_pending_tx {
-                // reset(None, None) will set is_active_write = false, but the
-                // connection-level n_active_writes counter needs to be
-                // decremented first or the retry will see a spurious "writer
-                // already active" error at Insn::Transaction.
-                if self.state.is_active_write {
-                    let prev = self
-                        .connection
-                        .n_active_writes
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    debug_assert_eq!(prev, 1, "writer count mismatch before statement restart");
-                }
+                // reset(None, None) does not change the counts of the
+                // connection. If this statement stayed counted as the writer,
+                // the retry would see a spurious "writer already active"
+                // error at Insn::Transaction.
+                self.state.stop_counting_as_writer(&self.connection);
                 self.state.stop_counting_as_reader(&self.connection);
                 self.state.reset(None, None);
             }
@@ -1883,17 +1880,7 @@ impl Statement {
         // Safety net: if end_statement wasn't reached (e.g. statement dropped
         // mid-execution), ensure n_active_writes is decremented before reset
         // clears the flag.
-        if self.state.is_active_write {
-            let previous = self
-                .connection
-                .n_active_writes
-                .fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "resetting a writer with {previous} active writer(s)"
-            );
-            self.state.is_active_write = false;
-        }
+        self.state.stop_counting_as_writer(&self.connection);
         if self.counted_as_active_root && !preserve_active_root_count {
             self.release_active_root_if_counted(statement_failed);
         }

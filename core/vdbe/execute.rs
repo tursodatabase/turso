@@ -3824,6 +3824,17 @@ pub(super) fn op_transaction(
         Err(err) => {
             state.active_op_state.clear();
             state.stop_counting_as_reader(connection);
+            // Once an earlier Transaction instruction has opened a write
+            // transaction, the statement keeps it while it is busy here,
+            // so no other statement may write. In autocommit mode an open
+            // write transaction belongs to the one writer. BEGIN IMMEDIATE
+            // has no other sign that it opened one.
+            let keeps_write_tx = state.is_active_write
+                || (connection.get_auto_commit()
+                    && matches!(connection.get_tx_state(), TransactionState::Write { .. }));
+            if !keeps_write_tx {
+                state.stop_counting_as_writer(connection);
+            }
             Err(err)
         }
     }
@@ -4092,9 +4103,9 @@ fn op_transaction_inner(
         TransactionMode::Write | TransactionMode::Concurrent
     );
     // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT need write-capable transaction
-    // access, but they are not themselves write statements. Only statements in
-    // `write_databases` count for same-connection writer blocking and
-    // active-writer cleanup.
+    // access, but they are not themselves write statements. They count for
+    // same-connection writer blocking until they end, but only statements in
+    // `write_databases` need active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
@@ -4145,14 +4156,20 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
-                if statement_writes_db
-                    && !conn.is_nested_stmt()
-                    && !state.is_active_write
-                    && active_writers > 0
-                {
-                    return Err(
-                        LimboError::StatementsInProgress("cannot start a write statement").into(),
-                    );
+                //
+                // The statement counts from here, because opening the write
+                // transaction can already suspend: the first write to a new
+                // database creates page 1. The count is released if this
+                // instruction fails or returns busy.
+                if write && !conn.is_nested_stmt() && !state.is_counted_as_writer {
+                    if active_writers > 0 {
+                        return Err(LimboError::StatementsInProgress(
+                            "cannot start a write statement",
+                        )
+                        .into());
+                    }
+                    conn.n_active_writes.fetch_add(1, Ordering::SeqCst);
+                    state.is_counted_as_writer = true;
                 }
                 // Like SQLite's OP_Destroy, refuse to free a b-tree while another
                 // statement on this connection reads a database: its cursors
@@ -4221,18 +4238,15 @@ fn op_transaction_inner(
                     match (current_state, write) {
                         // pending state means that we tried beginning a tx and the method returned IO.
                         // instead of ending the read tx, just update the state to pending.
-                        (TransactionState::PendingUpgrade { .. }, write) => {
-                            turso_assert!(
-                                write,
-                                "pending upgrade should only be set for write transactions"
-                            );
-                            (
-                                TransactionState::Write {
-                                    schema_did_change: false,
-                                },
-                                true,
-                            )
-                        }
+                        (TransactionState::PendingUpgrade { .. }, true) => (
+                            TransactionState::Write {
+                                schema_did_change: false,
+                            },
+                            true,
+                        ),
+                        // Another statement waits for its write transaction.
+                        // It has opened the read transaction already.
+                        (TransactionState::PendingUpgrade { .. }, false) => (current_state, false),
                         (TransactionState::Write { schema_did_change }, true) => {
                             (TransactionState::Write { schema_did_change }, false)
                         }
@@ -4673,13 +4687,8 @@ fn op_transaction_inner(
                 }
 
                 let is_top_level_statement = !connection.is_nested_stmt();
-                if statement_writes_db && is_top_level_statement {
+                if statement_writes_db && state.is_counted_as_writer {
                     if !state.is_active_write {
-                        let previous = connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
-                        turso_assert!(
-                            previous == 0,
-                            "starting a writer while {previous} writer(s) are already active"
-                        );
                         turso_assert!(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
@@ -4704,16 +4713,18 @@ fn op_transaction_inner(
                     && is_main_db
                     && auto_commit
                     && state.auto_txn_cleanup == TxnCleanup::None
+                    && !connection.schema_reparse_in_progress()
                 {
-                    let active_root_statements =
-                        connection.n_active_root_statements.load(Ordering::SeqCst);
-                    if active_root_statements > 1 {
-                        // A sibling statement opened the implicit transaction
-                        // before this statement joined it. Mark this statement
-                        // so the last remaining sibling can close the
-                        // transaction.
-                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-                    }
+                    // A sibling statement opened the implicit transaction
+                    // before this statement joined it. Mark this statement so
+                    // the last remaining sibling can close the transaction.
+                    // The sibling can have ended already, while this
+                    // instruction waited for I/O.
+                    //
+                    // A SELECT of a schema reload does not end a transaction
+                    // that it joined: the next SELECT of the reload must read
+                    // the same version of the database.
+                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 }
                 state.pc += 1;
                 state.active_op_state.clear();
@@ -4835,9 +4846,10 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        // A COMMIT that records captured data changes is itself counted.
+        let other_writers =
+            conn.n_active_writes.load(Ordering::SeqCst) - i32::from(state.is_counted_as_writer);
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && other_writers > 0 {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4845,6 +4857,9 @@ pub(super) fn op_auto_commit(
             })
             .into());
         }
+        // A finished BEGIN IMMEDIATE must not block the writes of its
+        // transaction until the caller resets it.
+        state.stop_counting_as_writer(&conn);
 
         match tx_op {
             TxOp::Rollback => {
