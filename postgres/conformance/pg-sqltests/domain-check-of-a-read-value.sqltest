@@ -283,13 +283,18 @@ setup above-limit {
     SELECT '{5}'::above[];
 }
 
+# PostgreSQL keeps the check with the old function in the type cache of the session.
 @setup above-limit
+@compat-gap "function:domain_in"
 test check-after-its-function-is-replaced {
     CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS integer LANGUAGE sql AS 'SELECT 10';
     SELECT '{5}'::above[];
 }
+expect {
+    {5}
+}
 @sqlstate 23514
-expect error {
+expect @tursopg error {
     value for domain above violates check constraint "above_check"
 }
 
