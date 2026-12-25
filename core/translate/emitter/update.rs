@@ -1,5 +1,7 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor};
-use super::new_values::{emit_generated_column_type_check, emit_input_conversion, StatementValues};
+use super::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_row_affinity, StatementValues,
+};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
@@ -21,7 +23,7 @@ use crate::{
         emitter::{
             delete::emit_replace_delete, emit_cdc_autocommit_commit, emit_cdc_full_record,
             emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
-            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
+            emit_index_column_value_new_image, emit_index_column_value_old_image,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -53,7 +55,6 @@ use crate::{
     },
     util::normalize_ident,
     vdbe::{
-        affinity::Affinity,
         builder::{CursorKey, DmlColumnContext},
         insn::{
             to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
@@ -64,7 +65,6 @@ use crate::{
     CaptureDataChangesExt, Connection, HashSet, Result, MAIN_DB_ID,
 };
 use compact_str::CompactString;
-use std::num::NonZeroUsize;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert, turso_assert_eq};
 
@@ -1310,22 +1310,7 @@ fn emit_update_insns<'a>(
     // use the converted values.
     if let Some(btree_table) = target_table.table.btree() {
         if !btree_table.is_strict {
-            let affinity = btree_table
-                .columns()
-                .iter()
-                .filter(|c| !c.is_virtual_generated())
-                .map(|c| c.affinity());
-
-            // Only emit Affinity if there's meaningful affinity to apply
-            if affinity.clone().any(|a| a != Affinity::Blob) {
-                if let Ok(count) = NonZeroUsize::try_from(layout.num_non_virtual_cols()) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: start,
-                        count,
-                        affinities: affinity.map(|a| a.aff_mask()).collect(),
-                    });
-                }
-            }
+            emit_row_affinity(program, &btree_table, start, &layout);
         }
     }
 
@@ -1493,6 +1478,10 @@ fn emit_update_insns<'a>(
             t_ctx,
             |column| !column.is_generated(),
         )?;
+        // OR REPLACE can put a DEFAULT in place of a NULL.
+        if let Some(btree_table) = target_table.table.btree().filter(|btree| !btree.is_strict) {
+            emit_row_affinity(program, &btree_table, start, &layout);
+        }
     }
 
     // Populate register-to-affinity map for expression index evaluation.
@@ -1787,14 +1776,16 @@ fn emit_update_insns<'a>(
     match &target_table.table {
         Table::BTree(ref table) => {
             let record_reg = program.alloc_register();
-            emit_make_record(
-                program,
-                target_table.table.columns().iter(),
-                start,
-                record_reg,
-            );
+            // The values already have the affinity of their columns.
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(start),
+                count: to_u32(layout.num_non_virtual_cols()),
+                dest_reg: to_u32(record_reg),
+                index_name: None,
+                affinity_str: None,
+            });
 
-            if not_exists_check_required {
+            if updates_rowid {
                 program.emit_insn(Insn::NotExists {
                     cursor: target_table_cursor_id,
                     rowid_reg: beg,
@@ -1835,10 +1826,11 @@ fn emit_update_insns<'a>(
 
             // If we are updating the rowid, we cannot rely on overwrite on the
             // Insert instruction to update the cell. We need to first delete the current cell
-            // and later insert the updated record.
+            // and later insert the updated record. Otherwise the table cursor is still on
+            // the row under update, and the Insert overwrites it in place.
             // In MVCC mode, we also need DELETE+INSERT to properly version the row (Hekaton model).
-            let needs_delete = not_exists_check_required
-                || connection.mv_store_for_db(update_database_id).is_some();
+            let needs_delete =
+                updates_rowid || connection.mv_store_for_db(update_database_id).is_some();
             // Like SQLite, only an unchanged-column read for the new record counts:
             // other table-column reads, such as the old value for a partial index,
             // can sit in a branch that some rows skip.
@@ -1859,7 +1851,7 @@ fn emit_update_insns<'a>(
                 cursor: target_table_cursor_id,
                 key_reg: effective_rowid_reg,
                 record_reg,
-                flag: if not_exists_check_required {
+                flag: if updates_rowid {
                     // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
                     // so to insert a new user-provided rowid, we need to seek to the correct place.
                     InsertFlags::new().require_seek().update_rowid_change()
@@ -2323,28 +2315,6 @@ fn emit_update_index_and_fk_checks(
             src_reg: rowid_reg,
             dst_reg: idx_start_reg + num_cols,
             extra_amount: 0,
-        });
-
-        // Apply affinity BEFORE MakeRecord so the index record has correctly converted values.
-        // This is needed for all indexes (not just unique) because the index should store
-        // values with proper affinity conversion.
-        let aff = index
-            .columns
-            .iter()
-            .map(|ic| {
-                if ic.pos_in_table == EXPR_INDEX_SENTINEL {
-                    Affinity::Blob.aff_mask()
-                } else {
-                    target_table.table.columns()[ic.pos_in_table]
-                        .affinity()
-                        .aff_mask()
-                }
-            })
-            .collect::<CompactString>();
-        program.emit_insn(Insn::Affinity {
-            start_reg: idx_start_reg,
-            count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
-            affinities: aff,
         });
 
         program.emit_insn(Insn::MakeRecord {

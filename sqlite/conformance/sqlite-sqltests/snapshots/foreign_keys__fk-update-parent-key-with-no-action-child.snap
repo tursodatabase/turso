@@ -14,12 +14,12 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4        p5  comment
-   0  Init            0  55   0             0  Start at 55
+   0  Init            0  54   0             0  Start at 54
    1  OpenWrite       0   2   0             0  root=2; iDb=0
    2  OpenWrite       1   3   0             0  root=3; iDb=0
-   3  SeekRowid       0   2  54             0  if (r[2]!=cursor 0 for table parent.rowid) goto 54
+   3  SeekRowid       0   2  53             0  if (r[2]!=cursor 0 for table parent.rowid) goto 53
    4  RowId           0   3   0             0  r[3]=parent.rowid
-   5  IsNull          3  54   0             0  if (r[3]==NULL) goto 54
+   5  IsNull          3  53   0             0  if (r[3]==NULL) goto 53
    6  Null            0   4   0             0  r[4]=NULL
    7  Column          0   1   7             0  r[7]=parent.k
    8  Add             7   8   5             0  r[5]=r[7]+r[8]
@@ -27,49 +27,48 @@ addr  opcode         p1  p2  p3  p4        p5  comment
   10  Affinity        4   3   0             0  r[4..7] = D, D, D
   11  Copy            5   9   0             0  r[9]=r[5]
   12  Copy            3  10   0             0  r[10]=r[3]
-  13  Affinity        9   1   0             0  r[9..10] = D
-  14  MakeRecord      9   2   1             0  r[1]=mkrec(r[9..10]); for sqlite_autoindex_parent_1
-  15  NoConflict      1  19   9  1          0  key=r[9..9]
-  16  IdxRowId        1  11   0             0  r[11]=cursor 1.rowid
-  17  Eq              3  11  19  Binary     0  if r[3]==r[11] goto 19
-  18  Halt         2067   0   0  parent.k   0  ABORT
-  19  Column          0   1  12             0  r[12]=parent.k
-  20  Copy            5  13   0             0  r[13]=r[5]
-  21  Eq             12  13  33  Binary     0  if r[12]==r[13] goto 33
-  22  Goto            0  23   0             0
-  23  IsNull         12  33   0             0  if (r[12]==NULL) goto 33
-  24  OpenRead        2   4   0  k(2,B,B)   0  =child, root=4, iDb=0
-  25  Rewind          2  32   0             0  Rewind  child
-  26    Column        2   1  14             0  r[14]=child.pk
-  27    IsNull       14  31   0             0  if (r[14]==NULL) goto 31
-  28    Eq           14  12  30  Binary     0  if r[14]==r[12] goto 30
-  29    Goto          0  31   0             0
-  30    FkCounter     1   0   0             0
-  31  Next            2  26   0             0
-  32  Close           2   0   0             0
-  33  FkIfZero       48   0   0             0
-  34  Eq             12  13  48  Binary     0  if r[12]==r[13] goto 48
-  35  Goto            0  36   0             0
-  36  FkIfZero       48   0   0             0
-  37  IsNull         13  48   0             0  if (r[13]==NULL) goto 48
-  38  OpenRead        3   4   0  k(2,B,B)   0  =child, root=4, iDb=0
-  39  Rewind          3  47   0             0  Rewind  child
-  40    Column        3   1  15             0  r[15]=child.pk
-  41    IsNull       15  46   0             0  if (r[15]==NULL) goto 46
-  42    Eq           15  13  44  Binary     0  if r[15]==r[13] goto 44
-  43    Goto          0  46   0             0
-  44    FkIfZero     46   0   0             0
-  45    FkCounter    -1   0   0             0
-  46  Next            3  40   0             0
-  47  Close           3   0   0             0
-  48  Column          0   1  16             0  r[16]=parent.k
-  49  RowId           0  17   0             0  r[17]=parent.rowid
-  50  IdxDelete       1  16   2             1
-  51  IdxInsert       1   1   9             2  key=r[1]
-  52  MakeRecord      4   3  18             0  r[18]=mkrec(r[4..6])
-  53  Insert          0  18   3  parent     0  intkey=r[3] data=r[18]
-  54  Halt            0   0   0             0
-  55  Transaction     0   2   2             0  iDb=0 tx_mode=Write
-  56  Integer         1   2   0             0  r[2]=1
-  57  Integer         1   8   0             0  r[8]=1
-  58  Goto            0   1   0             0
+  13  MakeRecord      9   2   1             0  r[1]=mkrec(r[9..10]); for sqlite_autoindex_parent_1
+  14  NoConflict      1  18   9  1          0  key=r[9..9]
+  15  IdxRowId        1  11   0             0  r[11]=cursor 1.rowid
+  16  Eq              3  11  18  Binary     0  if r[3]==r[11] goto 18
+  17  Halt         2067   0   0  parent.k   0  ABORT
+  18  Column          0   1  12             0  r[12]=parent.k
+  19  Copy            5  13   0             0  r[13]=r[5]
+  20  Eq             12  13  32  Binary     0  if r[12]==r[13] goto 32
+  21  Goto            0  22   0             0
+  22  IsNull         12  32   0             0  if (r[12]==NULL) goto 32
+  23  OpenRead        2   4   0  k(2,B,B)   0  =child, root=4, iDb=0
+  24  Rewind          2  31   0             0  Rewind  child
+  25    Column        2   1  14             0  r[14]=child.pk
+  26    IsNull       14  30   0             0  if (r[14]==NULL) goto 30
+  27    Eq           14  12  29  Binary     0  if r[14]==r[12] goto 29
+  28    Goto          0  30   0             0
+  29    FkCounter     1   0   0             0
+  30  Next            2  25   0             0
+  31  Close           2   0   0             0
+  32  FkIfZero       47   0   0             0
+  33  Eq             12  13  47  Binary     0  if r[12]==r[13] goto 47
+  34  Goto            0  35   0             0
+  35  FkIfZero       47   0   0             0
+  36  IsNull         13  47   0             0  if (r[13]==NULL) goto 47
+  37  OpenRead        3   4   0  k(2,B,B)   0  =child, root=4, iDb=0
+  38  Rewind          3  46   0             0  Rewind  child
+  39    Column        3   1  15             0  r[15]=child.pk
+  40    IsNull       15  45   0             0  if (r[15]==NULL) goto 45
+  41    Eq           15  13  43  Binary     0  if r[15]==r[13] goto 43
+  42    Goto          0  45   0             0
+  43    FkIfZero     45   0   0             0
+  44    FkCounter    -1   0   0             0
+  45  Next            3  39   0             0
+  46  Close           3   0   0             0
+  47  Column          0   1  16             0  r[16]=parent.k
+  48  RowId           0  17   0             0  r[17]=parent.rowid
+  49  IdxDelete       1  16   2             1
+  50  IdxInsert       1   1   9             2  key=r[1]
+  51  MakeRecord      4   3  18             0  r[18]=mkrec(r[4..6])
+  52  Insert          0  18   3  parent     0  intkey=r[3] data=r[18]
+  53  Halt            0   0   0             0
+  54  Transaction     0   2   2             0  iDb=0 tx_mode=Write
+  55  Integer         1   2   0             0  r[2]=1
+  56  Integer         1   8   0             0  r[8]=1
+  57  Goto            0   1   0             0
