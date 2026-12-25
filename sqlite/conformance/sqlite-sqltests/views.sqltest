@@ -613,3 +613,46 @@ expect {
     x|INTEGER
     z|REAL
 }
+
+# As sqlite3ColumnsFromExprList names it, a view column that reads the rowid
+# has the name of the INTEGER PRIMARY KEY of the table, else `rowid`, and the
+# type INTEGER. A column with the name of the rowid is that column.
+test view-names-a-rowid-column-as-sqlite-does {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE r(x);
+    CREATE TABLE c(rowid TEXT, z);
+    INSERT INTO k VALUES (5, 'a');
+    INSERT INTO r VALUES ('b');
+    CREATE VIEW v1 AS SELECT rowid FROM k;
+    CREATE VIEW v2 AS SELECT rowid, r.oid FROM r;
+    CREATE VIEW v3 AS SELECT k.rowid, r._rowid_ FROM k, r;
+    CREATE VIEW v4 AS SELECT rowid FROM c;
+    SELECT name, type FROM pragma_table_info('v1');
+    SELECT name, type FROM pragma_table_info('v2');
+    SELECT name, type FROM pragma_table_info('v3');
+    SELECT name, type FROM pragma_table_info('v4');
+    SELECT * FROM v3;
+}
+expect {
+    id|INTEGER
+    rowid|INTEGER
+    rowid:1|INTEGER
+    id|INTEGER
+    rowid|INTEGER
+    rowid|TEXT
+    5|1
+}
+
+# RENAME COLUMN of the INTEGER PRIMARY KEY renames such a view column too.
+test view-rowid-column-takes-the-new-name-of-the-integer-primary-key {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x);
+    INSERT INTO k VALUES (5, 'a');
+    CREATE VIEW v AS SELECT rowid FROM k;
+    ALTER TABLE k RENAME COLUMN id TO kid;
+    SELECT name, type FROM pragma_table_info('v');
+    SELECT * FROM v;
+}
+expect {
+    kid|INTEGER
+    5
+}
