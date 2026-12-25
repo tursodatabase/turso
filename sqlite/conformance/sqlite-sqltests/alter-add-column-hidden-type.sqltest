@@ -1,0 +1,25 @@
+# HIDDEN in a column type marks the column hidden only in a virtual table. In
+# a regular table it is part of the declared type, also for ALTER TABLE ADD
+# COLUMN.
+
+@database :memory:
+
+test alter-add-column-hidden-type-is-not-hidden {
+    CREATE TABLE t(a);
+    ALTER TABLE t ADD COLUMN b INT HIDDEN;
+    INSERT INTO t VALUES (1, 2);
+    SELECT * FROM t;
+}
+expect {
+    1|2
+}
+
+test alter-add-column-hidden-type-in-table-xinfo {
+    CREATE TABLE t(a);
+    ALTER TABLE t ADD COLUMN b INT HIDDEN;
+    SELECT name, type, hidden FROM pragma_table_xinfo('t');
+}
+expect {
+    a||0
+    b|INT HIDDEN|0
+}

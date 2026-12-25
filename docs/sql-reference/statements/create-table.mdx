@@ -128,6 +128,8 @@ The PostgreSQL catalogs report `INTEGER PRIMARY KEY` columns as non-nullable, al
 
 Prevents the column from containing NULL values. Any INSERT or UPDATE that would set the column to NULL raises a constraint error.
 
+A `NULL` column constraint is accepted, as in SQLite, and has no effect. It does not remove a `NOT NULL` constraint of the same column.
+
 ```sql
 CREATE TABLE products (
     id INTEGER PRIMARY KEY,
