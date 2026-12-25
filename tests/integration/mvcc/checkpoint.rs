@@ -30,7 +30,7 @@ use turso_core::sync::Mutex;
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
     CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, StatementStatusCounter, StepResult, Value,
+    SessionRole, Statement, StatementStatusCounter, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -907,6 +907,72 @@ fn test_prepared_index_lookup_reprepares_after_checkpoint_root_publish() {
     assert_eq!(rows[0][0].as_int().unwrap(), 2);
     assert_eq!(&rows[0][1].to_string(), "two");
     assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+}
+
+/// A passive checkpoint can give a table new root pages, with the same schema cookie, while a
+/// transaction reads the table. After DROP TABLE, it can also give these pages to a new table. A
+/// statement that goes stale in the transaction must still read the rows of its snapshot.
+#[test]
+fn test_stale_statement_reads_its_snapshot_after_passive_checkpoint_changes_roots() {
+    for checkpointed_before_begin in [false, true] {
+        let db = MvccTestDbNoConn::new_with_random_db_passive();
+        let writer = db.connect();
+        writer.execute("CREATE TABLE t(a)").unwrap();
+        writer.execute("CREATE INDEX t_a ON t(a)").unwrap();
+        writer.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        if checkpointed_before_begin {
+            writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        }
+
+        let reader = db.connect();
+        let mut selects = [
+            "SELECT a FROM t NOT INDEXED",
+            "SELECT a FROM t INDEXED BY t_a WHERE a > 0",
+        ]
+        .map(|sql| reader.prepare(sql).unwrap());
+        reader.execute("BEGIN").unwrap();
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+
+        writer.execute("INSERT INTO t VALUES (3)").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        let roots_of_t = root_pages(&writer, "t");
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+
+        writer.execute("DROP TABLE t").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        writer.execute("CREATE TABLE u(b)").unwrap();
+        writer.execute("CREATE INDEX u_b ON u(b)").unwrap();
+        writer.execute("INSERT INTO u VALUES (98), (99)").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            root_pages(&writer, "u"),
+            roots_of_t,
+            "u must use the root pages of t again"
+        );
+        assert_stale_selects_read_the_snapshot(&reader, &mut selects);
+    }
+
+    fn assert_stale_selects_read_the_snapshot(reader: &Arc<Connection>, selects: &mut [Statement]) {
+        reader.execute("PRAGMA busy_timeout = 100").unwrap();
+        for select in selects {
+            let reprepares = select.stmt_status(StatementStatusCounter::Reprepare);
+            select.reset().unwrap();
+            assert_eq!(select.run_collect_rows().unwrap(), vec![row![1], row![2]]);
+            assert_eq!(
+                select.stmt_status(StatementStatusCounter::Reprepare),
+                reprepares + 1
+            );
+        }
+    }
+
+    fn root_pages(conn: &Arc<Connection>, table: &str) -> Vec<Vec<Value>> {
+        get_rows(
+            conn,
+            &format!(
+                "SELECT rootpage FROM sqlite_schema WHERE tbl_name = '{table}' ORDER BY rootpage"
+            ),
+        )
+    }
 }
 
 /// Concurrent checkpoint + WWC abort stress; oracle is `integrity_check` only.

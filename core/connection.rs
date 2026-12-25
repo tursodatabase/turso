@@ -2200,14 +2200,18 @@ impl Connection {
     }
 
     pub(crate) fn refresh_schema_for_reprepare(self: &Arc<Self>) -> Result<()> {
-        let in_snapshot_without_ddl = matches!(
-            self.get_tx_state(),
-            TransactionState::Read
-                | TransactionState::Write {
-                    schema_did_change: false
-                }
-        );
-        if self.mv_store().is_none() && in_snapshot_without_ddl {
+        // In MVCC mode, the snapshot starts with the MVCC transaction. The transaction state can
+        // be set before that, as in `maybe_reparse_schema` and `wal_insert_begin`.
+        let has_snapshot = self.mv_store().is_none() || self.get_mv_tx().is_some();
+        let in_snapshot_without_ddl = has_snapshot
+            && matches!(
+                self.get_tx_state(),
+                TransactionState::Read
+                    | TransactionState::Write {
+                        schema_did_change: false
+                    }
+            );
+        if in_snapshot_without_ddl {
             // Compile against the schema cookie in this connection's read snapshot. The schema
             // cache shared by all connections can be older (a writer's commit is visible before
             // it calls `publish_schema_if_newer`) or newer (another connection committed after
@@ -2218,6 +2222,8 @@ impl Connection {
                 Err(LimboError::Page1NotAlloc) => 0,
                 Err(err) => return Err(err),
             };
+            // An MVCC checkpoint can give the shared schema new btree roots with the same cookie.
+            // The roots in the connection's schema stay valid for this snapshot.
             if self.schema.read().schema_version == cookie {
                 return Ok(());
             }

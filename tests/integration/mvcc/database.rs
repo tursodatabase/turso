@@ -10582,6 +10582,73 @@ fn test_create_index_succeeds_while_concurrent_writer_aborts_at_commit() {
     assert_eq!(rows[0][0].to_string(), "ok");
 }
 
+/// A statement that goes stale in a BEGIN CONCURRENT transaction compiles against the schema of
+/// the transaction, also after another connection changes the schema. The writes of the
+/// transaction then have the old schema, so its COMMIT must still fail.
+#[test]
+fn test_stale_statement_keeps_schema_while_concurrent_writer_aborts_at_commit() {
+    for make_stale in [
+        "PRAGMA busy_timeout = 100",
+        "SAVEPOINT s; ROLLBACK TO s",
+        "CREATE TEMP TABLE temp_t(x)",
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let ddl = db.connect();
+        ddl.execute("CREATE TABLE t(a)").unwrap();
+        ddl.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        let writer = db.connect();
+        let mut insert = writer.prepare("INSERT INTO t VALUES (2)").unwrap();
+        writer.execute("BEGIN CONCURRENT").unwrap();
+        insert.run_ignore_rows().unwrap();
+
+        ddl.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7").unwrap();
+        writer.prepare_execute_batch(make_stale).unwrap();
+        insert.reset().unwrap();
+        insert.run_ignore_rows().unwrap();
+        assert_eq!(
+            get_rows(&writer, "SELECT * FROM t"),
+            vec![row![1], row![2], row![2]],
+            "{make_stale}"
+        );
+
+        let commit_err = writer
+            .execute("COMMIT")
+            .expect_err("writer snapshot predates committed schema change");
+        assert!(matches!(commit_err, LimboError::SchemaConflict));
+        assert_eq!(get_rows(&writer, "SELECT * FROM t"), vec![row![1, 7]]);
+    }
+}
+
+/// Another connection changes the schema before and after a transaction takes its snapshot. Then
+/// neither the schema of the connection nor the shared schema matches the snapshot. A stale
+/// statement must read the schema from the snapshot.
+#[test]
+fn test_stale_statement_reads_schema_that_only_its_snapshot_has() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let ddl = db.connect();
+    ddl.execute("CREATE TABLE t(a)").unwrap();
+    ddl.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let conn = db.connect();
+    let mut select = conn.prepare("SELECT * FROM t").unwrap();
+    // SAVEPOINT starts a transaction and does not compare the schema with the snapshot.
+    conn.set_yield_injector(Some(FixedYieldInjector::new([
+        TransactionYieldPoint::BeforeMvccBegin.point(),
+    ])));
+    let mut savepoint = conn.prepare("SAVEPOINT s").unwrap();
+    assert!(matches!(savepoint.step().unwrap(), StepResult::Yield));
+    ddl.execute("ALTER TABLE t ADD COLUMN b DEFAULT 7").unwrap();
+    savepoint.run_ignore_rows().unwrap();
+    ddl.execute("ALTER TABLE t ADD COLUMN c DEFAULT 8").unwrap();
+
+    assert_eq!(select.run_collect_rows().unwrap(), vec![row![1, 7]]);
+    assert_eq!(get_rows(&conn, "SELECT * FROM t"), vec![row![1, 7]]);
+
+    conn.execute("RELEASE s").unwrap();
+    assert_eq!(get_rows(&conn, "SELECT * FROM t"), vec![row![1, 7, 8]]);
+}
+
 #[test]
 fn test_schema_row_insert_does_not_count_as_statement_change() {
     let db = MvccTestDbNoConn::new_with_random_db();
