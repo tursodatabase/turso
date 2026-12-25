@@ -706,6 +706,79 @@ func TestSyncCheckpoint(t *testing.T) {
 	require.Equal(t, rows, [][]any{{fmt.Sprintf("%v", 1024*1023/2)}})
 }
 
+// A query whose context ends while a page is loaded from the remote must return
+// and leave the connection usable.
+// This test wraps package-level C function pointers and must not run in parallel.
+func TestSyncPartialQueryCanceledDuringIo(t *testing.T) {
+	server, err := NewTursoServer()
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	_, err = server.DbSql("CREATE TABLE t(x)")
+	require.NoError(t, err)
+	_, err = server.DbSql("INSERT INTO t SELECT randomblob(1024) FROM generate_series(1, 1024)")
+	require.NoError(t, err)
+
+	origStep := c_turso_statement_step
+	t.Cleanup(func() { c_turso_statement_step = origStep })
+
+	const query = "SELECT SUM(LENGTH(x)) FROM t"
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
+			syncDb, err := NewTursoSyncDb(context.Background(), TursoSyncDbConfig{
+				Path:       ":memory:",
+				ClientName: "turso-sync-go",
+				RemoteUrl:  server.DbUrl,
+				PartialSyncExperimental: TursoPartialSyncConfig{
+					BootstrapStrategyPrefix: 128 * 1024,
+				},
+			})
+			require.NoError(t, err)
+			db, err := syncDb.Connect(context.Background())
+			require.NoError(t, err)
+			db.SetMaxOpenConns(1)
+			stmt, err := db.Prepare(query)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var ios atomic.Int64
+			c_turso_statement_step = func(self TursoStatement, errorOptOut **byte) turso_status_code_t {
+				status := origStep(self, errorOptOut)
+				if status == turso_status_code_t(TURSO_IO) {
+					ios.Add(1)
+					cancel()
+				}
+				return status
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				// The query can finish before database/sql sees the canceled
+				// context, so its result is not fixed.
+				var sum int
+				if prepared {
+					_ = stmt.QueryRowContext(ctx).Scan(&sum)
+				} else {
+					_ = db.QueryRowContext(ctx, query).Scan(&sum)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("canceled query did not return")
+			}
+			c_turso_statement_step = origStep
+			require.Positive(t, ios.Load())
+
+			var sum int
+			require.NoError(t, db.QueryRow(query).Scan(&sum))
+			require.Equal(t, 1024*1024, sum)
+			require.NoError(t, stmt.Close())
+			require.NoError(t, db.Close())
+		})
+	}
+}
+
 func TestSyncPartial(t *testing.T) {
 	server, err := NewTursoServer()
 	require.Nil(t, err)
