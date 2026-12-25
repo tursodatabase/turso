@@ -391,6 +391,29 @@ expect {
     2|1
 }
 
+# As in SQLite, the columns of VALUES are named column1, column2 and so on,
+# also through a subquery or another view, and the first row gives their
+# types.
+@cross-check-integrity
+test view-of-values-names-the-columns-as-sqlite-does {
+    CREATE VIEW v_val AS VALUES (1, 'x');
+    CREATE VIEW v_val_sub AS SELECT * FROM (VALUES (2, 'y'));
+    CREATE VIEW v_val_view AS SELECT * FROM v_val;
+    CREATE VIEW v_val_type AS VALUES (CAST(1 AS INTEGER), 'a');
+    SELECT group_concat(name) FROM pragma_table_info('v_val');
+    SELECT group_concat(name) FROM pragma_table_info('v_val_sub');
+    SELECT group_concat(name) FROM pragma_table_info('v_val_view');
+    SELECT group_concat(type) FROM pragma_table_info('v_val_type');
+    SELECT column2 FROM v_val_view;
+}
+expect {
+    column1,column2
+    column1,column2
+    column1,column2
+    INT,
+    x
+}
+
 @cross-check-integrity
 test view-column-list-renames-compound {
     CREATE TABLE t_vc(x INTEGER);
