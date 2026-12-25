@@ -72,6 +72,7 @@ fn dropped_switch_can_run_again() {
         ("wal", false, WAL_DATABASE, "mvcc", false),
         ("wal-write", false, WAL_DATABASE, "mvcc", true),
         ("mvcc", false, MVCC_DATABASE, "wal", false),
+        ("mvcc-write", false, MVCC_DATABASE, "wal", true),
     ] {
         let file = TestFile::new(format!("drop-{name}"), encrypted);
         let conn = file.connect(&file.open());
@@ -98,7 +99,7 @@ fn dropped_switch_can_run_again() {
                 conn.execute("INSERT INTO t VALUES (2)").unwrap();
                 other.execute("INSERT INTO t VALUES (3)").unwrap();
                 let mut rows = vec![row![2], row![3]];
-                if setup == WAL_DATABASE {
+                if !setup.is_empty() {
                     rows.insert(0, row![1]);
                 }
                 assert_healthy(&conn, rows.clone());
