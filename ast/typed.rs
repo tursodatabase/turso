@@ -383,18 +383,10 @@ pub enum Unresolved {
     Row(Vec<Expr>),
     /// `ARRAY[a, b]`. In `ARRAY[[1, 2], [3, 4]]` each inner array is an element.
     Array(Vec<Expr>),
-    /// The row of table `table` of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
+    /// The row of a table of the query as one value: `t` or `t.*` in `SELECT to_json(t) FROM t`.
     /// No parser writes it. Name binding writes it when the dialect accepts the name
     /// (`DialectChecks::check_whole_row_reference`).
-    /// - `stored`: the table that `table` reads. None for a subquery, a CTE or a virtual table.
-    /// - `row_id`: the bound row id of the table, when it has one.
-    /// - `fields`: the bound columns, in the order of `SELECT t.*`.
-    WholeRow {
-        table: TableInternalId,
-        stored: Option<StoredTable>,
-        row_id: Option<Expr>,
-        fields: Vec<Expr>,
-    },
+    WholeRow(WholeRow),
     /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions.
@@ -407,11 +399,45 @@ pub enum Unresolved {
         base: Expr,
         indices: Vec<SubscriptIndex>,
     },
+    /// `(base).field`.
+    FieldSelect { base: Expr, field: String },
     /// `ARRAY(subquery)`.
     ArraySubLink(Box<Select>),
     /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
     /// node gets [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
     SqlSyntaxCall(Expr),
+}
+
+/// The row of a table of the query ([Unresolved::WholeRow]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WholeRow {
+    pub table: TableInternalId,
+    /// The name that the query gives the table.
+    pub refname: String,
+    pub source: RowSource,
+    /// The bound row id of the table, when it has one.
+    pub row_id: Option<Expr>,
+    /// The bound columns, in the order of `SELECT t.*`.
+    pub fields: Vec<Expr>,
+    /// The name of each field in the query. Two fields can have one name, as in
+    /// `SELECT to_json(s) FROM (SELECT 1 AS a, 2 AS a) s`.
+    pub colnames: Vec<String>,
+}
+
+/// What a table of the query reads, for the row of the table ([WholeRow]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RowSource {
+    Stored(StoredTable),
+    /// One function call, with the type that the call returns. Example:
+    /// `generate_series(1, 3) AS g(n)`.
+    Function(TypeId),
+    /// A subquery, a CTE, VALUES or a function WITH ORDINALITY: no catalog has a type of its rows.
+    Query,
+    /// A virtual table that is not a function call, by its name. Example: `pg_class` in the
+    /// PostgreSQL frontend.
+    Virtual(String),
 }
 
 /// A table that a database stores.
@@ -600,10 +626,13 @@ pub enum Typed {
     /// The row of table `table` of the query as one value of type `ty` (a Var with attribute
     /// number 0). The value is the row of `fields`. It is NULL when an outer join left the row
     /// out, which the engine sees as a NULL `row_id`.
+    /// - `colnames`: the names of the fields when `ty` does not have them, as PostgreSQL's
+    ///   `record` does not.
     WholeRow {
         table: TableInternalId,
         row_id: Option<Expr>,
         fields: Vec<Expr>,
+        colnames: Option<Vec<String>>,
         ty: TypeId,
     },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
@@ -1114,15 +1143,23 @@ impl Typed {
                     table: r1,
                     row_id: i1,
                     fields: f1,
+                    colnames: n1,
                     ty: t1,
                 },
                 WholeRow {
                     table: r2,
                     row_id: i2,
                     fields: f2,
+                    colnames: n2,
                     ty: t2,
                 },
-            ) => r1 == r2 && i1.is_some() == i2.is_some() && f1.len() == f2.len() && t1 == t2,
+            ) => {
+                r1 == r2
+                    && i1.is_some() == i2.is_some()
+                    && f1.len() == f2.len()
+                    && n1 == n2
+                    && t1 == t2
+            }
             (
                 Coalesce {
                     ty: t1,
@@ -1506,12 +1543,14 @@ impl Unresolved {
                 visit(left);
                 visit(right);
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg),
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg),
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
             | Unresolved::Array(args) => args.iter().for_each(visit),
-            Unresolved::WholeRow { row_id, fields, .. } => {
+            Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 row_id.iter().chain(fields).for_each(visit)
             }
             Unresolved::BetweenSymmetric {
@@ -1555,7 +1594,9 @@ impl Unresolved {
                 visit(left)?;
                 visit(right)?;
             }
-            Unresolved::BooleanTest { arg, .. } | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
+            Unresolved::BooleanTest { arg, .. }
+            | Unresolved::FieldSelect { base: arg, .. }
+            | Unresolved::SqlSyntaxCall(arg) => visit(arg)?,
             Unresolved::Coalesce(args)
             | Unresolved::MinMax { args, .. }
             | Unresolved::Row(args)
@@ -1564,7 +1605,7 @@ impl Unresolved {
                     visit(arg)?;
                 }
             }
-            Unresolved::WholeRow { row_id, fields, .. } => {
+            Unresolved::WholeRow(WholeRow { row_id, fields, .. }) => {
                 for arg in row_id.iter_mut().chain(fields) {
                     visit(arg)?;
                 }
@@ -1622,7 +1663,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1694,12 +1735,14 @@ mod tests {
             (Unresolved::Row(vec![m(1), m(2)]), 2),
             (Unresolved::Array(vec![m(1), m(2)]), 2),
             (
-                Unresolved::WholeRow {
+                Unresolved::WholeRow(WholeRow {
                     table: TableInternalId::from(0),
-                    stored: None,
+                    refname: "t".into(),
+                    source: RowSource::Query,
                     row_id: Some(m(1)),
                     fields: vec![m(2), m(3)],
-                },
+                    colnames: vec!["a".into(), "b".into()],
+                }),
                 3,
             ),
             (Unresolved::BitString("b0101".into()), 0),
@@ -1729,6 +1772,13 @@ mod tests {
                 },
                 4,
             ),
+            (
+                Unresolved::FieldSelect {
+                    base: m(1),
+                    field: "a".into(),
+                },
+                1,
+            ),
             (Unresolved::ArraySubLink(Box::new(subquery)), 0),
             (Unresolved::SqlSyntaxCall(m(1)), 1),
         ]
@@ -1747,10 +1797,11 @@ mod tests {
             Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
             Unresolved::Row(_) => "Row",
             Unresolved::Array(_) => "Array",
-            Unresolved::WholeRow { .. } => "WholeRow",
+            Unresolved::WholeRow(_) => "WholeRow",
             Unresolved::BitString(_) => "BitString",
             Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
             Unresolved::Subscript { .. } => "Subscript",
+            Unresolved::FieldSelect { .. } => "FieldSelect",
             Unresolved::ArraySubLink(_) => "ArraySubLink",
             Unresolved::SqlSyntaxCall(_) => "SqlSyntaxCall",
         }

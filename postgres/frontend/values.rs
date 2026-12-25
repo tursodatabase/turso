@@ -114,11 +114,11 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
         // not dropped, as a client reads them from pg_attribute.
         TYPTYPE_COMPOSITE => {
             let fields = lookup_rowtype_tupdesc(session, oid, -1)?
-                .into_iter()
+                .iter()
                 .filter(|attribute| !attribute.attisdropped)
                 .map(|attribute| {
                     let ty = client_type_of(session, attribute.atttypid)?;
-                    Ok(postgres_types::Field::new(attribute.attname, ty))
+                    Ok(postgres_types::Field::new(attribute.attname.clone(), ty))
                 })
                 .collect::<Result<_>>()?;
             Kind::Composite(fields)

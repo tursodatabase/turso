@@ -516,6 +516,7 @@ pub(super) fn emit_table_read_start(
                             unreachable!("Subquery table with unexpected query destination")
                         }
                     }
+                    emit_subquery_is_on_a_row(program, table);
                 }
                 (Scan::RecursiveCteInput, Table::RecursiveCteInput(_)) => {
                     program.preassign_label_to_next_insn(loop_start);
@@ -727,6 +728,7 @@ pub(super) fn emit_table_read_start(
                                     table_cursor_id,
                                     None,
                                 );
+                                emit_subquery_is_on_a_row(program, table);
                             }
                             // Expressions read direct index columns when they need them.
                             // Copying all columns here would only write unused registers.
@@ -800,6 +802,17 @@ pub(super) fn emit_table_read_start(
         }
     }
     Ok(())
+}
+
+/// Records that the loop of the FROM subquery `table` is on a row, when an expression reads the
+/// row as one value.
+fn emit_subquery_is_on_a_row(program: &mut ProgramBuilder, table: &JoinedTable) {
+    if let Some(row_register) = program.subquery_row_register(table.internal_id) {
+        program.emit_insn(Insn::Integer {
+            value: 1,
+            dest: row_register,
+        });
+    }
 }
 
 /// Record one matched right-side row in the exact set and its bloom filter.

@@ -2546,7 +2546,8 @@ mod typing {
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeOp::Row { ty } => {
+                NodeOp::Row { ty, ref colnames } => {
+                    assert_eq!(*colnames, None);
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -3195,7 +3196,7 @@ mod typing {
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::Row { ty, .. } => ty == RECORD,
                         NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
@@ -3893,16 +3894,12 @@ mod typing {
                         right,
                     } => *node = self.operator(&name.name, left, right, context)?,
                     // The row of each table has the type record.
-                    ast::Unresolved::WholeRow {
-                        table,
-                        stored: _stored,
-                        row_id,
-                        fields,
-                    } => {
+                    ast::Unresolved::WholeRow(row) => {
                         *node = typed(Typed::WholeRow {
-                            table,
-                            row_id,
-                            fields,
+                            table: row.table,
+                            row_id: row.row_id,
+                            fields: row.fields,
+                            colnames: None,
                             ty: RECORD,
                         });
                     }
@@ -4409,6 +4406,7 @@ mod typing {
             name: &str,
             alias: Option<&str>,
             columns: Option<&turso_core::ast::TableCallColumns>,
+            _clause: ExprClauseKind,
             context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
             if columns.is_some() {
@@ -6497,16 +6495,21 @@ fn typer_reads_the_row_of_a_table() {
         "SELECT t.a, count(u), list(CAST(u AS TEXT)) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a",
         &["1|1|'(1,one)'", "2|0|NULL", "3|1|'(3,three)'"],
     );
-    // A subquery in FROM has a row too, and no row id. The engine cannot tell a row of it that
-    // an outer join left out from a row of NULLs, and refuses the read.
+    // A subquery in FROM has a row too. A row that the outer join left out is NULL, and a row of
+    // NULLs that the subquery returned is a row.
     check(
         "SELECT CAST(s AS TEXT) FROM (SELECT a, c FROM u WHERE a = 1) AS s",
         &["'(1,one)'"],
     );
-    assert_not_supported(
-        &conn,
+    dialect.reset_calls();
+    check(
         "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
-        "the row of a table without a row id that an outer join can leave out",
+        &["'(1,one)'", "NULL", "'(3,three)'"],
+    );
+    assert_eq!(dialect.calls("row"), 2);
+    check(
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT NULL AS n) AS s ON t.a = 1",
+        &["'()'", "NULL", "NULL"],
     );
     // A result column that is the row of a table has the name of the table in the query.
     for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {

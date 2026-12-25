@@ -19,6 +19,7 @@ use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::typing::{is_typed_node, StatementTypingState};
 use crate::util::dequote;
+use crate::vtab::VirtualTableType;
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -1145,50 +1146,20 @@ fn bind_and_type(
     ) {
         return bind_typed_call(binding, expr, scope, resolver, typing);
     }
-    let is_name = matches!(
-        expr,
-        Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
-    );
+    if is_name(expr) {
+        if bind_name(binding, expr, scope, resolver)? {
+            typing.type_node(expr, binding.tables.as_deref())?;
+        }
+        return Ok(());
+    }
     let control = bind_node(binding, expr, scope, resolver)?;
-    if is_name {
-        count_column_reads(expr, binding.tables.as_deref(), scope)?;
-        match expr {
-            Expr::Column {
-                database: _database,
-                table,
-                column,
-                is_rowid_alias: _is_rowid_alias,
-            } => {
-                check_column_has_type(*table, *column, binding.tables.as_deref())?;
-            }
-            Expr::Literal(_) => {}
-            Expr::RowId {
-                database: _database,
-                table: _table,
-            } => {
-                return Err(LimboError::NotSupported(
-                    "the row id of a table has no type in this dialect".to_string(),
-                ));
-            }
-            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
-            Expr::MergedColumn(_) => {
-                return Err(crate::dialect::typer::typer_gap_error(
-                    "a column that JOIN USING merges from several tables",
-                ));
-            }
-            // A result column alias, already replaced with a copy of the column's typed value:
-            // `SELECT m IS NULL AS g FROM t ORDER BY g`.
-            other if is_typed_node(other) => return Ok(()),
-            // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
-            // columns, and the typer types the row below.
-            Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow { .. }) => {}
-            other => {
-                let node: &'static str = (&*other).into();
-                return Err(crate::dialect::typer::typer_gap_error(&format!(
-                    "a name that stands for a {node} node"
-                )));
-            }
+    if let (WalkControl::Continue, Some(base)) = (&control, field_selection_base(expr)) {
+        // `(t).a` reads one column of the row of `t`. The typer finds it in the untyped row.
+        if is_name(base) {
+            bind_name(binding, base, scope, resolver)?;
+        }
+        if !is_whole_row(base) {
+            bind_and_type(binding, base, scope, resolver, typing)?;
         }
     } else if let (WalkControl::Continue, Expr::Cast { expr: arg, .. }) = (&control, &mut *expr) {
         if let Some(elements) = array_literal_elements(arg) {
@@ -1227,6 +1198,79 @@ fn bind_and_type(
     typing.type_node(expr, binding.tables.as_deref())?;
     // The operator is not written with a schema prefix, so `written_with_schema` is false.
     wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
+}
+
+fn is_name(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
+    )
+}
+
+/// The row of a table that the typer did not type yet: `t` in `SELECT to_json(t) FROM t`.
+fn is_whole_row(expr: &Expr) -> bool {
+    matches!(expr, Expr::Unresolved(node) if matches!(**node, ast::Unresolved::WholeRow(_)))
+}
+
+/// Binds the name `expr` for [bind_and_type]. Returns whether the typer must type the result.
+fn bind_name(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    bind_node(binding, expr, scope, resolver)?;
+    count_column_reads(expr, binding.tables.as_deref(), scope)?;
+    match expr {
+        Expr::Column {
+            database: _database,
+            table,
+            column,
+            is_rowid_alias: _is_rowid_alias,
+        } => {
+            check_column_has_type(*table, *column, binding.tables.as_deref())?;
+        }
+        Expr::Literal(_) => {}
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => {
+            return Err(LimboError::NotSupported(
+                "the row id of a table has no type in this dialect".to_string(),
+            ));
+        }
+        // FIXME(pg-typer-hooks): see typed_using_equality. The merged
+        // column of a FULL or RIGHT JOIN needs a typed COALESCE.
+        Expr::MergedColumn(_) => {
+            return Err(crate::dialect::typer::typer_gap_error(
+                "a column that JOIN USING merges from several tables",
+            ));
+        }
+        // A result column alias, already replaced with a copy of the column's typed value:
+        // `SELECT m IS NULL AS g FROM t ORDER BY g`.
+        other if is_typed_node(other) => return Ok(false),
+        // The row of a table: `t` in `SELECT to_json(t) FROM t`. Its fields are bound
+        // columns, and the typer types the row below.
+        other if is_whole_row(other) => {}
+        other => {
+            let node: &'static str = (&*other).into();
+            return Err(crate::dialect::typer::typer_gap_error(&format!(
+                "a name that stands for a {node} node"
+            )));
+        }
+    }
+    Ok(true)
+}
+
+/// The `base` of the field selection `(base).field`.
+fn field_selection_base(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::Unresolved(node) => match &mut **node {
+            ast::Unresolved::FieldSelect { base, .. } => Some(base),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Replaces a call of a SQL function, or of an operator that one implements, with an
@@ -1973,6 +2017,7 @@ fn bind_set_returning_call(
         &name,
         None,
         None,
+        crate::dialect::ExprClauseKind::Result,
         resolver,
         binder,
         tables,
@@ -2231,10 +2276,7 @@ fn bind_expr(
             bind_call(binding, node, scope, resolver)?;
             return Ok(WalkControl::SkipChildren);
         }
-        let is_name = matches!(
-            node,
-            Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
-        );
+        let is_name = is_name(node);
         let is_subquery = is_subquery_expr(node);
         let is_parentheses = matches!(node, Expr::Parenthesized(exprs) if exprs.len() == 1);
         if binding.error.is_some() && !is_name && !is_subquery && !is_parentheses {
@@ -3017,7 +3059,8 @@ fn whole_row(
     // Each field is the column of this table, also when JOIN USING merges the column with one of
     // another table. Example: `t` of `t FULL JOIN u USING (a)` has `t.a`, not `a`.
     let mut fields = Vec::new();
-    let mut read_columns = Vec::new();
+    let mut colnames = Vec::new();
+    let mut columns = Vec::new();
     for (index, column) in table.columns().iter().enumerate() {
         if column.hidden() {
             continue;
@@ -3029,15 +3072,22 @@ fn whole_row(
             column: index,
             is_rowid_alias: column.is_rowid_alias(),
         });
-        read_columns.push(index);
+        colnames.push(table.column_name_in_query(index).to_string());
+        columns.push(index);
     }
-    let stored = stored_table(table, namespace);
-    let has_rowid = table.btree().is_some_and(|table| table.has_rowid);
-    for index in read_columns {
+    let source = row_source(table, namespace);
+    let has_rowid = match table {
+        Table::BTree(table) => table.has_rowid,
+        Table::Virtual(_) | Table::FromClauseSubquery(_) => true,
+        Table::RecursiveCteInput(_) => false,
+    };
+    for &index in &columns {
         tables.mark_column_used(table_id, index);
     }
+    resolver.typing.typer().add_whole_row(table_id, columns);
     // The code of the row reads the row id to see a row that an outer join left out. The read
-    // is a child of the node, so that each walk of the expression sees it.
+    // is a child of the node, so that each walk of the expression sees it. For a subquery, the
+    // read gives a mark that the loop of the subquery keeps in place of a row id.
     let row_id = has_rowid.then(|| {
         tables.mark_rowid_referenced(table_id);
         Expr::RowId {
@@ -3045,14 +3095,16 @@ fn whole_row(
             table: table_id,
         }
     });
-    Ok(Some(Expr::Unresolved(Box::new(
-        ast::Unresolved::WholeRow {
+    Ok(Some(Expr::Unresolved(Box::new(ast::Unresolved::WholeRow(
+        ast::WholeRow {
             table: table_id,
-            stored,
+            refname: name.to_string(),
+            source,
             row_id,
             fields,
+            colnames,
         },
-    ))))
+    )))))
 }
 
 /// The FROM items of the query, except `excluded`, that `name` names. A join in parentheses is
@@ -3099,15 +3151,22 @@ fn has_name_in_query(identifier: &str, table: &Table, name: &str) -> bool {
         })
 }
 
-/// `table` of `namespace` as a table that a database stores, or None.
-fn stored_table(table: &Table, namespace: NamespaceRef) -> Option<ast::StoredTable> {
+/// What `table` reads. `namespace` is the namespace of a table that a database stores.
+fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
     match table {
-        Table::BTree(btree) => Some(ast::StoredTable {
+        Table::BTree(btree) => ast::RowSource::Stored(ast::StoredTable {
             database: namespace.database_id,
             namespace: namespace.id.as_u32(),
             name: btree.name.as_str().to_string(),
         }),
-        Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+        Table::Virtual(table) => match &table.vtab_type {
+            VirtualTableType::Function(scan) if scan.ordinality => ast::RowSource::Query,
+            VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
+            VirtualTableType::Pragma(_)
+            | VirtualTableType::External(_)
+            | VirtualTableType::Internal(_) => ast::RowSource::Virtual(table.name.clone()),
+        },
+        Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => ast::RowSource::Query,
     }
 }
 

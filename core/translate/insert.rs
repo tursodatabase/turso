@@ -376,6 +376,7 @@ pub(super) fn bind_insert_statement(
         connection,
     )?;
     let returning_reads = roles::columns_read_of(
+        &resolver.typing,
         table_references.joined_tables()[0].internal_id,
         returning.columns.iter().map(|column| &column.expr),
         &returning.subqueries,
@@ -471,7 +472,7 @@ pub(super) fn bind_insert_statement(
             where_clause.as_deref_mut(),
             returning_as_written.clone(),
         )?;
-        let read = do_update.columns_read(sets, where_clause.as_deref())?;
+        let read = do_update.columns_read(sets, where_clause.as_deref(), &resolver.typing)?;
         require_target_reads(&table_references, &read, resolver);
         do_updates.push(Some(do_update));
     }

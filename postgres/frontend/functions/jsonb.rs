@@ -1528,12 +1528,12 @@ mod tests {
         );
     }
 
-    /// PostgreSQL stores a value of the type `record`, and uses the cast
-    /// to `json` of a type that a user created.
+    /// The session has no columns for a `record` with this type modifier.
+    /// PostgreSQL uses the cast to `json` of a type that a user created.
     #[test]
     fn to_jsonb_refuses_the_types_whose_form_is_not_here() {
         let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
-        assert_eq!(error_typed("to_jsonb", &[(RECORD, record)]).code, "0A000");
+        assert_eq!(error_typed("to_jsonb", &[(RECORD, record)]).code, "42809");
         assert_eq!(error_typed("to_jsonb", &[(16384, i(0))]).code, "0A000");
         let error = error_typed("to_jsonb", &[(INVALID_OID, i(0))]);
         assert_eq!(

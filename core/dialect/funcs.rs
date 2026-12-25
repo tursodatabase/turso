@@ -151,8 +151,12 @@ pub enum NodeOp {
         upper: Vec<bool>,
         lower: Vec<bool>,
     },
-    /// [ast::Typed::Row] and [ast::Typed::WholeRow]: builds a row from its fields.
-    Row { ty: ast::TypeId },
+    /// [ast::Typed::Row] and [ast::Typed::WholeRow]: builds a row from its fields. `colnames`
+    /// has the names of the fields when `ty` does not have them ([ast::Typed::WholeRow]).
+    Row {
+        ty: ast::TypeId,
+        colnames: Option<Vec<String>>,
+    },
     /// [ast::Typed::RowNullTest]: IS NULL or IS NOT NULL on a row.
     RowNullTest { is_null: bool },
     /// [ast::Typed::SqlValueFunction]. No arguments.

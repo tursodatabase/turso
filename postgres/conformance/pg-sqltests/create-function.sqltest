@@ -368,7 +368,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 test enum-parameter {
@@ -1046,7 +1046,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 # Functions that tursopg defines and inlines where they are called.

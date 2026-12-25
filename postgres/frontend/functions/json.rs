@@ -1358,15 +1358,15 @@ pub(super) mod tests {
         );
     }
 
-    /// PostgreSQL writes a value of the type `record`, and uses the cast
-    /// to `json` of a type that a user created.
+    /// The session has no columns for a `record` with this type modifier.
+    /// PostgreSQL uses the cast to `json` of a type that a user created.
     #[test]
     fn to_json_refuses_the_types_whose_form_is_not_here() {
         let record = heap_form_tuple(RECORD, -1, [i(0)].iter());
         let error = error_typed("to_json", &[(RECORD, record)]);
         assert_eq!(
             (error.code, error.message.as_str()),
-            ("0A000", "a value of the type record is not supported")
+            ("42809", "record type has not been registered")
         );
         // A type that is not built-in.
         assert_eq!(error_typed("to_json", &[(16384, i(0))]).code, "0A000");

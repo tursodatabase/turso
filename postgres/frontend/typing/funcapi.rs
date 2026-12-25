@@ -18,6 +18,7 @@ use crate::typing::catalog::{Oid, ProcRow};
 use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
 use crate::typing::typer::StatementTyperState;
+use turso_core::dialect::ExprClauseKind;
 use turso_core::Result;
 
 /// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
@@ -39,12 +40,14 @@ impl StatementTyperState {
     /// The table name and columns of a function call in FROM.
     /// - `call`: the typed call node, with its collations.
     /// - `name`: the function name as written.
+    /// - `clause`: where the statement has the call, in FROM or in a select list.
     pub(crate) fn function_columns(
         &self,
         call: &Expr,
         name: &str,
         alias: Option<&str>,
         columns: Option<&TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ColumnTypes,
     ) -> Result<(String, Vec<(String, ValueType)>)> {
         let Some(Typed::Func { function, .. }) = as_typed(call) else {
@@ -68,6 +71,15 @@ impl StatementTyperState {
 
         if !coldeflist.is_empty() {
             match functypclass {
+                // FIXME(pg-composite): the scan reads one value from each element of the array.
+                // PostgreSQL returns the columns of the row that the element holds, as in
+                // `FROM unnest(ARRAY[s]) AS u(a int)` for a subquery `s`.
+                TypeFuncClass::Record if procform.prorettype != RECORDOID => {
+                    return Err(Report::unsupported(format!(
+                        "the columns of the rows that {funcname} returns are not supported"
+                    ))
+                    .into());
+                }
                 TypeFuncClass::Record => {}
                 TypeFuncClass::Composite(_) => {
                     let message = if procform.prorettype == RECORDOID {
@@ -85,6 +97,15 @@ impl StatementTyperState {
                 }
             }
         } else if matches!(functypclass, TypeFuncClass::Record) {
+            // A select list has no place for a column definition list.
+            if clause == ExprClauseKind::Result {
+                // FIXME(pg-composite): PostgreSQL returns the rows of `SELECT unnest(ARRAY[s])`.
+                // The scan has no column that holds a row.
+                return Err(Report::unsupported(format!(
+                    "a call of {funcname} that returns rows in a select list is not supported"
+                ))
+                .into());
+            }
             return Err(Report::new(
                 errcodes::ERRCODE_SYNTAX_ERROR,
                 "a column definition list is required for functions returning \"record\"",
