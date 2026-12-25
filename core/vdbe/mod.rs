@@ -913,6 +913,7 @@ impl ActiveOpStateSlot {
                 // The statement has no transaction, so dropping it rolls
                 // nothing back and does not reset the pager.
                 pager.reset_page1_allocation();
+                pager.reset_header_read();
                 state.cleanup_checkpoint()
             }
             _ => Ok(()),
