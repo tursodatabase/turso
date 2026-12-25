@@ -160,14 +160,14 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
 }
 
 // D-57: child row inserted after another transaction deleted its parent
-// tursopg: the INSERT and the COMMIT succeed, so profile 20 references
-// user 2, which no longer exists (#5955). The check of the INSERT reads
-// user 2 in the snapshot of its transaction, and COMMIT does not find the
-// conflict with the DELETE.
-// PostgreSQL (REPEATABLE READ): the INSERT fails with SQLSTATE 40001
-// (serialization_failure), because its check locks user 2 with FOR KEY
-// SHARE, and a transaction that committed after the snapshot deleted that
-// row. No profile references a missing user.
+// tursopg: the INSERT succeeds, and the COMMIT fails with SQLSTATE 40001
+// (serialization_failure). The check of the INSERT reads user 2 in the
+// snapshot of its transaction, and COMMIT finds that another transaction
+// deleted user 2 after that snapshot.
+// PostgreSQL (REPEATABLE READ): the INSERT fails with SQLSTATE 40001,
+// because its check locks user 2 with FOR KEY SHARE, and a transaction that
+// committed after the snapshot deleted that row. In both, no profile
+// references a missing user.
 #[turso_macros::test]
 fn gap_d_57_tursopg_returns_wrong_result_child_insert_after_a_concurrent_parent_delete(
     db: TempDatabase,
@@ -185,20 +185,21 @@ fn gap_d_57_tursopg_returns_wrong_result_child_insert_after_a_concurrent_parent_
     second
         .execute("INSERT INTO profiles VALUES (20, 2)")
         .unwrap();
-    second.execute("COMMIT").unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
 
-    // THEN: profile 20 references a user that does not exist.
-    assert_eq!(orphan_profiles(&first), "20|2");
+    // THEN: the COMMIT fails, and no profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(orphan_profiles(&first), "");
 }
 
 // D-58: parent row deleted after another transaction inserted its child
-// tursopg: the DELETE and the COMMIT succeed, so profile 20 references
-// user 2, which no longer exists (#5955). The check of the DELETE looks for
-// profiles in the snapshot of its transaction, which does not have profile
-// 20.
+// tursopg: the DELETE succeeds, and the COMMIT fails with SQLSTATE 40001
+// (serialization_failure). The check of the DELETE looks for profiles in
+// the snapshot of its transaction, which does not have profile 20. COMMIT
+// finds that another transaction inserted profile 20 after that snapshot.
 // PostgreSQL (REPEATABLE READ): the DELETE fails with SQLSTATE 23503,
 // because its check also reads the rows that other transactions committed
-// after the snapshot. No profile references a missing user.
+// after the snapshot. In both, no profile references a missing user.
 #[turso_macros::test]
 fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_insert(
     db: TempDatabase,
@@ -215,10 +216,174 @@ fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_
     second
         .execute("DELETE FROM auth.users WHERE id = 2")
         .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the COMMIT fails, and no profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// D-59: child row inserted while the delete of its parent is open
+// tursopg: the INSERT succeeds at once, because no statement waits for
+// another transaction. Then the COMMIT of the DELETE fails with SQLSTATE
+// 40001 (serialization_failure): of two transactions that conflict, the
+// one that commits second fails.
+// PostgreSQL (REPEATABLE READ): the INSERT waits for the transaction of the
+// DELETE. After its COMMIT, the INSERT fails with SQLSTATE 40001, so the
+// transaction that deleted first wins. In both, no profile references a
+// missing user.
+#[turso_macros::test]
+fn gap_d_59_tursopg_returns_wrong_result_child_insert_while_a_parent_delete_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that deleted user 2.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+
+    // WHEN: the first connection inserts a profile of user 2. Then the
+    // transaction of the second connection commits.
+    first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the profile is stored, the COMMIT of the DELETE fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT count(*) FROM profiles WHERE id = 20"),
+        "1"
+    );
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// D-60: parent row deleted while the insert of its child is open
+// tursopg: the DELETE succeeds and commits, because no statement waits for
+// another transaction. Then the COMMIT of the INSERT fails with SQLSTATE
+// 40001 (serialization_failure): of two transactions that conflict, the
+// one that commits second fails.
+// PostgreSQL (REPEATABLE READ): the DELETE waits for the transaction of the
+// INSERT. After its COMMIT, the DELETE fails with SQLSTATE 23503, so the
+// transaction that locked first wins. In both, no profile references a
+// missing user.
+#[turso_macros::test]
+fn gap_d_60_tursopg_returns_wrong_result_parent_delete_while_a_child_insert_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that inserted a
+    // profile of user 2.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+
+    // WHEN: the first connection deletes user 2. Then the transaction of
+    // the second connection commits.
+    first
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: user 2 is deleted, the COMMIT of the INSERT fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT count(*) FROM auth.users WHERE id = 2"),
+        "0"
+    );
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// D-61: child row inserted while a TRUNCATE of its parent table is open
+// tursopg: the INSERT succeeds at once, because no statement waits for
+// another transaction. Then the COMMIT of the TRUNCATE fails with SQLSTATE
+// 40001 (serialization_failure): of two transactions that conflict, the one
+// that commits second fails.
+// PostgreSQL: TRUNCATE takes an ACCESS EXCLUSIVE lock on both tables, so the
+// INSERT waits for its transaction. After the COMMIT, the INSERT fails with
+// SQLSTATE 23503. In both, no profile references a missing user.
+#[turso_macros::test]
+fn gap_d_61_tursopg_returns_wrong_result_child_insert_while_a_truncate_is_open(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and an open transaction of a second connection that truncated both
+    // tables.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+    second.execute("TRUNCATE auth.users, profiles").unwrap();
+
+    // WHEN: the first connection inserts a profile of user 2. Then the
+    // transaction of the second connection commits.
+    first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the profile is stored, the COMMIT of the TRUNCATE fails, and no
+    // profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT id, user_id FROM profiles ORDER BY id"),
+        "10|1 ; 20|2"
+    );
+    assert_eq!(orphan_profiles(&first), "");
+}
+
+// The same gap as D-61, for a table that references itself.
+#[turso_macros::test]
+fn gap_d_61_tursopg_returns_wrong_result_insert_while_a_truncate_of_the_same_table_is_open(
+    db: TempDatabase,
+) {
+    // GIVEN: employee 1, and an open transaction of a second connection that
+    // truncated `employees`.
+    switch_to_mvcc_journal_mode(&db);
+    let first = db.connect_postgres();
+    first
+        .execute(
+            "CREATE TABLE employees (id int PRIMARY KEY, boss int REFERENCES employees (id));
+             INSERT INTO employees VALUES (1, NULL);",
+        )
+        .unwrap();
+    let second = db.connect_postgres();
+    second.execute("BEGIN; TRUNCATE employees;").unwrap();
+
+    // WHEN: the first connection inserts an employee whose boss is employee
+    // 1. Then the transaction of the second connection commits.
+    first
+        .execute("INSERT INTO employees VALUES (2, 1)")
+        .unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
+
+    // THEN: the COMMIT of the TRUNCATE fails, and employee 2 has a boss.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(
+        rows(&first, "SELECT id, boss FROM employees ORDER BY id"),
+        "1|NULL ; 2|1"
+    );
+}
+
+#[turso_macros::test]
+fn truncate_of_a_parent_table_commits_when_no_child_row_was_added(db: TempDatabase) {
+    // GIVEN: a table `notes`, and an open transaction of a second connection
+    // that truncated `auth.users` and `profiles`.
+    switch_to_mvcc_journal_mode(&db);
+    let first = connect_to_users_and_profiles(&db);
+    first.execute("CREATE TABLE notes (id int)").unwrap();
+    let second = db.connect_postgres();
+    second
+        .execute("BEGIN; TRUNCATE auth.users, profiles;")
+        .unwrap();
+
+    // WHEN: the first connection writes `notes`, and the transaction of the
+    // second connection commits.
+    first.execute("INSERT INTO notes VALUES (1)").unwrap();
     second.execute("COMMIT").unwrap();
 
-    // THEN: profile 20 references a user that does not exist.
-    assert_eq!(orphan_profiles(&first), "20|2");
+    // THEN: `auth.users` and `profiles` are empty.
+    assert_eq!(rows(&first, "SELECT count(*) FROM auth.users"), "0");
+    assert_eq!(rows(&first, "SELECT count(*) FROM profiles"), "0");
 }
 
 /// Two connections to a database in the MVCC journal mode, with users 1

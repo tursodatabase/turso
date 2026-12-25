@@ -8,6 +8,7 @@ use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
+use crate::mvcc::database::read_set::ReadTracking;
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -42,7 +43,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, SeekResult, Text,
+    ImmutableRecord, SeekPurpose, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -1354,6 +1355,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         index,
                         btree_cursor,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                     None => MvCursor::new(
                         mv_store,
@@ -1362,6 +1364,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         MvccCursorType::Table,
                         btree_cursor,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                 };
                 Ok(OpenedBTree::Mvcc(Box::new(
@@ -3852,6 +3855,7 @@ fn begin_mvcc_tx(
                 expected_schema_generation,
                 checkpoint_read_guard,
                 connection.portable_logical_changes_enabled(),
+                ReadTracking::at_begin(*mode),
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -4268,20 +4272,24 @@ fn op_transaction_inner(
 
                         let current_mv_tx = conn.get_mv_tx_for_db(*db);
                         if current_mv_tx.is_none() {
-                            // Use the same tx_mode as the main DB's active
-                            // transaction when available, so BEGIN CONCURRENT
-                            // applies to all databases uniformly — including
-                            // when the main DB has not materialized its
+                            // BEGIN CONCURRENT applies to all databases,
+                            // also when the main DB has not materialized its
                             // transaction yet and only the BEGIN CONCURRENT
-                            // flag records the intent.
-                            let effective_mode =
-                                conn.get_mv_tx().map(|(_, mode)| mode).unwrap_or_else(|| {
-                                    if conn.begin_concurrent_is_pending() {
-                                        TransactionMode::Concurrent
-                                    } else {
-                                        *tx_mode
-                                    }
-                                });
+                            // flag records the intent. Without it, each
+                            // database has the mode that the statement needs,
+                            // as the main DB does. The mode of the main DB
+                            // can be Read when this statement writes, and a
+                            // write in a Read transaction would run without
+                            // the exclusive lock on an old snapshot.
+                            let is_concurrent = match conn.get_mv_tx() {
+                                Some((_, mode)) => mode == TransactionMode::Concurrent,
+                                None => conn.begin_concurrent_is_pending(),
+                            };
+                            let effective_mode = if is_concurrent {
+                                TransactionMode::Concurrent
+                            } else {
+                                *tx_mode
+                            };
                             #[cfg(any(test, injected_yields))]
                             {
                                 if let Some(IOResult::IO(io)) =
@@ -4783,8 +4791,8 @@ pub(super) fn op_auto_commit(
 
     // Drive any multi-step commit/rollback that's already in progress.
     // This handles main DB commits (Committing), attached DB commits
-    // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
-    // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
+    // (CommittingAttached) and the MVCC commits of all databases
+    // (CommittingMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
         let res = program.commit_txn(
             connection,
@@ -6293,6 +6301,7 @@ pub(super) fn op_seek(
         *cursor_id,
         is_index,
         op,
+        SeekPurpose::Read,
     ) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
@@ -6336,6 +6345,7 @@ pub(super) enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
+/// - `purpose`: whether the statement reads from the position of the seek
 #[expect(clippy::too_many_arguments)]
 fn seek_internal(
     program: &Program,
@@ -6346,6 +6356,7 @@ fn seek_internal(
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
+    purpose: SeekPurpose,
 ) -> Result<SeekInternalResult> {
     let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
@@ -6358,6 +6369,7 @@ fn seek_internal(
         cursor_id: usize,
         is_index: bool,
         op: SeekOp,
+        purpose: SeekPurpose,
     ) -> Result<SeekInternalResult> {
         loop {
             match &state.seek_state {
@@ -6507,7 +6519,8 @@ fn seek_internal(
                     let seek_result = match key {
                         OpSeekKey::TableRowId(rowid) => {
                             let cursor = get_cursor!(state, cursor_id).as_btree_mut();
-                            match cursor.seek(SeekKey::TableRowId(*rowid), *op)? {
+
+                            match cursor.seek_for(SeekKey::TableRowId(*rowid), *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -6528,7 +6541,9 @@ fn seek_internal(
                                 };
                                 (cursor, record)
                             };
-                            match cursor.seek(SeekKey::IndexKey(record.as_record_ref()), *op)? {
+                            let key = SeekKey::IndexKey(record.as_record_ref());
+
+                            match cursor.seek_for(key, *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -6541,7 +6556,8 @@ fn seek_internal(
                             let num_regs = *num_regs;
                             let cursor = get_cursor!(state, cursor_id).as_btree_mut();
                             let registers = &state.registers[start_reg..start_reg + num_regs];
-                            match cursor.seek_unpacked(registers, *op)? {
+
+                            match cursor.seek_unpacked(registers, *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -6643,6 +6659,7 @@ fn seek_internal(
         cursor_id,
         is_index,
         op,
+        purpose,
     );
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
@@ -11659,6 +11676,7 @@ pub(super) fn op_insert(
                     *cursor_id,
                     is_without_rowid,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Write,
                 )? {
                     return Ok(state.suspend_on_io(io));
                 }
@@ -12251,6 +12269,7 @@ pub(super) fn op_idx_delete(
                     *cursor_id,
                     true,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Write,
                 ) {
                     Ok(SeekInternalResult::Found) => true,
                     Ok(SeekInternalResult::NotFound) => false,
@@ -12404,6 +12423,7 @@ pub(super) fn op_idx_insert(
                 cursor_id,
                 true,
                 SeekOp::GE { eq_only: true },
+                SeekPurpose::Write,
             )? {
                 SeekInternalResult::Found => {
                     *state.active_op_state.idx_insert() = if index_meta.unique {
@@ -12950,6 +12970,7 @@ pub(super) fn op_no_conflict(
                     *cursor_id,
                     true,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Read,
                 )? {
                     SeekInternalResult::Found => {
                         state.pc += 1;
@@ -13150,6 +13171,7 @@ pub(super) fn op_open_write(
                             root_page,
                             index,
                             btree_cursor,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                         None => MvCursor::new(
                             mv_store,
@@ -13158,6 +13180,7 @@ pub(super) fn op_open_write(
                             root_page,
                             MvccCursorType::Table,
                             btree_cursor,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                     };
                     Ok(OpenedBTree::Mvcc(Box::new(
@@ -14258,6 +14281,8 @@ pub(super) fn op_sequence_begin_inner_tx(
         None,
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
+        // A separate internal transaction, not the user's.
+        ReadTracking::Off,
     )?;
     conn.set_mv_tx_for_db(
         *db,
@@ -15936,6 +15961,9 @@ pub(super) fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
+                            // The copy reads for the same purpose as the cursor
+                            // it copies.
+                            program.fk_reads.get(*original_cursor_id),
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))
@@ -16062,6 +16090,7 @@ pub(super) fn op_found(
         *cursor_id,
         true,
         SeekOp::GE { eq_only: true },
+        SeekPurpose::Read,
     ) {
         Ok(SeekInternalResult::Found) => SeekResult::Found,
         Ok(SeekInternalResult::NotFound) => SeekResult::NotFound,
@@ -17780,6 +17809,43 @@ pub(super) fn op_dialect_array_close(
     )?;
     value.check_length_limit()?;
     state.registers.set_value(*dest, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_fk_key_scan(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        FkKeyScan {
+            cursor_id,
+            key_start_reg,
+            columns,
+        },
+        insn
+    );
+    // Only an MVCC cursor of a transaction that checks its reads at COMMIT
+    // records the scan.
+    let cursor = get_cursor!(state, *cursor_id).as_btree_mut() as &mut dyn Any;
+
+    if let Some(cursor) = cursor
+        .downcast_mut::<MvCursor>()
+        .filter(|cursor| cursor.records_foreign_key_reads())
+    {
+        let mut key = Vec::new();
+        key.try_reserve_exact(columns.len())?;
+
+        for reg in *key_start_reg..*key_start_reg + columns.len() {
+            key.push(state.registers[reg].get_value().try_clone()?);
+        }
+
+        cursor.record_key_scan(columns, key.into_boxed_slice());
+    }
+
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

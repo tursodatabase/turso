@@ -80,6 +80,12 @@ pub fn run_worker(
         connections[0].execute("PRAGMA journal_mode = 'mvcc'")?;
     }
 
+    // The foreign key workload needs enforced foreign keys. No other table has
+    // one.
+    for connection in &connections {
+        connection.set_foreign_keys_enabled(true);
+    }
+
     let telemetry = worker_startup_telemetry(&db)?;
 
     // Signal ready
@@ -388,6 +394,7 @@ fn execute_sql_inner(conn: &Arc<Connection>, sql: &str) -> WorkerResponse {
                         turso_core::LimboError::Busy
                             | turso_core::LimboError::BusySnapshot
                             | turso_core::LimboError::WriteWriteConflict
+                            | turso_core::LimboError::ReadWriteConflict
                             | turso_core::LimboError::CommitDependencyAborted
                             | turso_core::LimboError::OutOfMemory
                     ) {

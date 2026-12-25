@@ -2482,6 +2482,23 @@ pub enum Insn {
         source_reg: usize,
         dest: usize,
     },
+
+    /// Record that the transaction reads the rows of the table of `cursor_id`
+    /// whose foreign key columns `columns` are equal to the key in the
+    /// registers from `key_start_reg`: the child rows of a parent key, for the
+    /// check of a write to the parent row. The instruction itself reads no row.
+    /// COMMIT then fails with a read-write conflict when another transaction
+    /// added such a row (see `KeyScan` in `mvcc::database::read_set`). The
+    /// translator emits the instruction only for a database in the MVCC journal
+    /// mode, when the child table has no index on the columns. It does nothing
+    /// for a cursor whose transaction does not record the reads of foreign key
+    /// checks. With no `columns`, each row has the key: the TRUNCATE of a
+    /// parent table records that it relies on all child rows.
+    FkKeyScan {
+        cursor_id: CursorID,
+        key_start_reg: usize,
+        columns: Box<[crate::mvcc::database::read_set::KeyScanColumn]>,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2725,6 +2742,7 @@ impl InsnVariants {
             InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
             InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
             InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
+            InsnVariants::FkKeyScan => execute::op_fk_key_scan,
         }
     }
 }

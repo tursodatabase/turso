@@ -744,6 +744,8 @@ fn promote_to_mvcc_cursor(
         root_page,
         cursor_type,
         cursor,
+        // An index method does not read for a foreign key check.
+        None,
     )?))
 }
 

@@ -128,6 +128,10 @@ enum OpenParent<'a> {
 /// row breaks a foreign key when its key has no NULL and no parent row has that
 /// key. `on_violation` gets the foreign key, the registers of the columns of
 /// the row and the register of its rowid.
+///
+/// The cursors are not marked as foreign key reads. PRAGMA foreign_key_check
+/// checks no write, and ALTER TABLE takes the exclusive lock, which it does not
+/// get when another transaction committed after its snapshot.
 pub(super) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -141,7 +145,7 @@ pub(super) fn emit_check_of_child(
         usize,
     ) -> Result<()>,
 ) -> Result<()> {
-    let child_cursor_id = open_read_table(program, table, database_id);
+    let child_cursor_id = open_read_table(program, table, database_id, None)?;
     let mut parents: Vec<OpenParent> = Vec::try_with_capacity_ext(items.len())?;
 
     for item in items {
@@ -151,7 +155,7 @@ pub(super) fn emit_check_of_child(
                 parent_tbl,
                 columns,
             } => OpenParent::Rowid {
-                cursor_id: open_read_table(program, parent_tbl, database_id),
+                cursor_id: open_read_table(program, parent_tbl, database_id, None)?,
                 columns,
             },
             FkCheckParent::Index {
@@ -159,7 +163,7 @@ pub(super) fn emit_check_of_child(
                 index,
                 columns,
             } => OpenParent::Index {
-                cursor_id: open_read_index(program, index, database_id),
+                cursor_id: open_read_index(program, index, database_id, None)?,
                 parent_tbl,
                 index,
                 columns,

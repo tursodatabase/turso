@@ -185,27 +185,15 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 - If there is no conflict, the transaction commits successfully.
 - If a write-write conflict is detected, the COMMIT fails and the transaction must be rolled back and retried.
+- With `PRAGMA foreign_keys = ON`, COMMIT also checks the reads of foreign key checks. See [Foreign Keys](#foreign-keys).
+
+A transaction that uses [attached databases](/docs/sql-reference/statements/attach-database#transactions) passes these checks in all of its databases, or it is rolled back in all of them.
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
-Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks only read, so this applies to them when `PRAGMA foreign_keys = ON`:
+Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks are the exception when `PRAGMA foreign_keys = ON`: COMMIT checks their reads again, so a child row does not lose its parent row. See [Foreign Keys](#foreign-keys).
 
-- Transaction A deletes a parent row, or changes its key.
-- Transaction B inserts a child row of it, or changes a child row to point to it.
-- Both pass their foreign key checks and commit.
-
-Only one of the two must use `BEGIN CONCURRENT`. The other can be a `BEGIN` transaction or a single statement. The child row then references a parent key that does not exist. `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions have the same problem. `PRAGMA foreign_key_check` reports such rows.
-
-To make the two transactions conflict, write the parent row in each transaction that writes a child row. A single `INSERT` or `UPDATE` on the child table must also go in a transaction with this parent write:
-
-```sql
-BEGIN CONCURRENT;
-UPDATE parent SET id = id WHERE id = 2;  -- puts the parent row in the write set of this transaction
-INSERT INTO child VALUES (1, 2);
-COMMIT;
-```
-
-If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, and it can add the orphan row. Retry the whole transaction. Two transactions that write the same parent row this way also conflict with each other.
+If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, without the statements before it. Retry the whole transaction.
 
 ### Example
 
@@ -239,6 +227,38 @@ COMMIT;  -- fails: write-write conflict detected
 ROLLBACK;
 -- Retry the transaction from BEGIN CONCURRENT
 ```
+
+### Foreign Keys
+
+With `PRAGMA foreign_keys = ON`, a foreign key check in a BEGIN CONCURRENT transaction reads the parent or the child rows in the snapshot of the transaction. COMMIT checks these reads again. If another transaction made a change after the snapshot that changes the result of a check, and that transaction started its COMMIT first, COMMIT fails with `could not serialize access due to read/write dependencies among transactions` and the transaction is rolled back. Retry it from BEGIN CONCURRENT.
+
+```sql
+-- Connection 1
+BEGIN CONCURRENT;
+INSERT INTO orders (id, customer_id) VALUES (10, 2);  -- customer 2 is in the snapshot
+
+-- Connection 2
+DELETE FROM customers WHERE id = 2;  -- succeeds: no committed order has customer 2
+
+-- Connection 1
+COMMIT;  -- fails: customer 2 is gone. The transaction is rolled back
+-- Retry the transaction from BEGIN CONCURRENT
+```
+
+Without this check, both transactions commit and the order has no customer. The same applies in the other order: a transaction that deleted customer 2 fails at COMMIT when another transaction committed an order of customer 2 after its snapshot. The other transaction can also be a `BEGIN` transaction or a single statement. It then commits first, and the BEGIN CONCURRENT transaction fails.
+
+The C API returns `SQLITE_BUSY`, with `SQLITE_BUSY_SNAPSHOT` as the extended result code. The JavaScript SDK reports the code `SQLITE_BUSY_SNAPSHOT`, and the Rust and Python SDKs report a `BusySnapshot` error. The PostgreSQL frontend returns SQLSTATE `40001`.
+
+COMMIT fails only when a child row would lose its parent row:
+
+- A child row needs only that its parent key exists at COMMIT. An update of other columns of the parent row does not make a child insert fail, and two transactions that insert child rows of the same parent row both commit.
+- A delete of a parent row, or an update of its key, conflicts only with a child row of that key that another transaction added and that is still there at COMMIT. A child row of another parent row does not conflict.
+
+In these cases COMMIT can also fail when no child row would lose its parent row. The failure is safe. Retry the transaction as after each other conflict.
+
+- The child table has no index on the columns of the foreign key. A delete of a parent row, or an update of its key, then scans the child table, and COMMIT compares each child row that other transactions added with the key. The comparison is exact when the child row and the key both have an INTEGER, REAL, BLOB or TEXT value of the type of the column. For a virtual generated column or a custom collation, a write of another transaction to the child table can make COMMIT fail, also when its child row has another parent row. When one transaction removes more than 1,024 different parent keys that the child table references, each child row that another transaction adds makes COMMIT fail. A delete of a parent row removes one key for each such foreign key of the child table. Create an index on the columns of the foreign key in the child table, as SQLite also advises. COMMIT then looks up the key in the index.
+- `INSERT OR REPLACE` replaces a parent row. It removes the old row and adds the new one, so COMMIT sees a delete of the parent row, also when the new row has the same key.
+- A statement failed, or `ROLLBACK TO` undid it. The reads of its foreign key checks still count at COMMIT.
 
 ## See Also
 

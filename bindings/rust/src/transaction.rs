@@ -202,13 +202,12 @@ impl Transaction<'_> {
             return Ok(());
         }
         match self.drop_behavior() {
-            DropBehavior::Commit => {
-                if (self._commit().await).is_err() {
-                    self._rollback().await
-                } else {
-                    Ok(())
-                }
-            }
+            DropBehavior::Commit => match self._commit().await {
+                Ok(()) => Ok(()),
+                // A conflict has already rolled the transaction back.
+                Err(error) if self.conn.is_autocommit()? => Err(error),
+                Err(_) => self._rollback().await,
+            },
             DropBehavior::Rollback => self._rollback().await,
             DropBehavior::Ignore => Ok(()),
             DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),

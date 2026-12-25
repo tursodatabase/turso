@@ -129,9 +129,9 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   28    FkIfZero           30   0   0                      0
   29    FkCounter          -1   0   0                      0
   30    IsNull              8  39   0                      0  if (r[8]==NULL) goto 39
-  31    OpenRead            3   2   0  k(2,B,B)            0  =p_rowid, root=2, iDb=0
-  32    Copy                8  11   0                      0  r[11]=r[8]
-  33    MustBeInt          11  37   0                      0
+  31    Copy                8  11   0                      0  r[11]=r[8]
+  32    MustBeInt          11  38   0                      0
+  33    OpenRead            3   2   0  k(2,B,B)            0  =p_rowid, root=2, iDb=0
   34    NotExists           3  37  11                      0
   35    Close               3   0   0                      0
   36    Goto                0  39   0                      0

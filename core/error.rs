@@ -394,6 +394,11 @@ pub enum LimboError {
     TxTerminated,
     #[error("Write-write conflict")]
     WriteWriteConflict,
+    /// A foreign key check read a key range that another transaction changed
+    /// after the snapshot. The text is the PostgreSQL text of a read-write
+    /// conflict.
+    #[error("could not serialize access due to read/write dependencies among transactions")]
+    ReadWriteConflict,
     #[error("Commit dependency aborted")]
     CommitDependencyAborted,
     #[error("No such transaction ID: {0}")]
@@ -483,7 +488,10 @@ impl LimboError {
         match self {
             Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
             error if error.is_constraint_failure() => 19,
-            Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
+            Self::Busy
+            | Self::BusySnapshot
+            | Self::ReadWriteConflict
+            | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
             Self::Interrupt => 9,
@@ -502,11 +510,13 @@ impl LimboError {
 
     /// The extended SQLite result code for this error, e.g. what
     /// sqlite3_extended_errcode reports. Only constraint violations of a
-    /// known kind have a code more specific than the primary one.
+    /// known kind and read-write conflicts have a code more specific than the
+    /// primary one.
     pub fn sqlite_extended_result_code(&self) -> i32 {
         let code = match self {
             Self::ConstraintViolation(violation) => violation.kind.sqlite_extended_result_code(),
             Self::ForeignKeyConstraint(_) => SQLITE_CONSTRAINT_FOREIGNKEY,
+            Self::ReadWriteConflict => SQLITE_BUSY_SNAPSHOT,
             Self::Raise(_, error) => return error.sqlite_extended_result_code(),
             _ => return self.sqlite_result_code(),
         };
@@ -741,8 +751,8 @@ pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
 // code, but halt()'s constraint catch-all mis-wrapped it; Busy is now
 // returned directly via Err(LimboError::Busy) from
 // op_sequence_commit_inner_tx.
-#[allow(dead_code)]
 const SQLITE_BUSY: usize = 5;
+const SQLITE_BUSY_SNAPSHOT: usize = SQLITE_BUSY | (2 << 8);
 
 impl LimboError {
     pub fn into_sqlite_error(self) -> Self {
@@ -873,6 +883,7 @@ impl LimboError {
             | Self::Page1NotAlloc
             | Self::TxTerminated
             | Self::WriteWriteConflict
+            | Self::ReadWriteConflict
             | Self::CommitDependencyAborted
             | Self::NoSuchTransactionID(..)
             | Self::NullValue
@@ -977,6 +988,7 @@ impl LimboError {
             | Self::Page1NotAlloc
             | Self::TxTerminated
             | Self::WriteWriteConflict
+            | Self::ReadWriteConflict
             | Self::CommitDependencyAborted
             | Self::NoSuchTransactionID(..)
             | Self::InvalidColumnType

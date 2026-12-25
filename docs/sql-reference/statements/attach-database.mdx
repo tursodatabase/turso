@@ -71,6 +71,12 @@ ATTACH 'file:encrypted.db?cipher=aegis256&hexkey=YOUR_HEX_KEY' AS encrypted;
 
 Non-NULL `ATTACH ... KEY` values are rejected before the target is opened. Use the URI parameters above to configure encryption. `KEY NULL` is accepted.
 
+## Transactions
+
+A transaction can write the main database and attached databases. When COMMIT fails because of a conflict with another transaction, the transaction is rolled back in all of them.
+
+Each database has its own log, and COMMIT writes the logs one after the other. So a crash or an I/O error during COMMIT can leave the transaction committed in some of the databases only, as in the WAL mode of SQLite. The same applies when the application drops the COMMIT statement before it is done.
+
 ## See Also
 
 - [DETACH DATABASE](/docs/sql-reference/statements/detach-database) for removing an attached database

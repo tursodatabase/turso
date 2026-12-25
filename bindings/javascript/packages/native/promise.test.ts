@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { expect, test } from 'vitest'
 import { Database, connect, SqliteError, Transaction } from './promise.js'
 import { sql } from 'drizzle-orm';
@@ -606,6 +606,43 @@ test('transactionAsync.concurrent uses BEGIN CONCURRENT', async () => {
     }
 })
 
+// A COMMIT that conflicts has already rolled the transaction back. The caller
+// must see the conflict, not the error of a second rollback, and must be able
+// to run the transaction again.
+test.each(['transaction', 'transactionAsync'])('%s can run again after its COMMIT conflicts', async (kind) => {
+    const path = `test-${randomUUID()}.db`;
+    const db = await connect(path);
+    const other = await connect(path);
+    try {
+        await db.exec("PRAGMA journal_mode = 'mvcc'");
+        await db.exec("PRAGMA foreign_keys = ON");
+        await db.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+        await db.exec("CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))");
+        await db.exec("INSERT INTO parent VALUES (1), (2)");
+
+        const insertChild = async (conn: { exec(sql: string): Promise<unknown> }, parent: number) => {
+            await conn.exec(`INSERT INTO child VALUES (10, ${parent})`);
+            if (parent === 1) {
+                await other.exec("DELETE FROM parent WHERE id = 1");
+            }
+        };
+        const run = kind === 'transaction'
+            ? db.transaction(async (parent: number) => insertChild(db, parent)).concurrent
+            : db.transactionAsync(async (txn, parent: number) => insertChild(txn, parent)).concurrent;
+
+        await expect(run(1)).rejects.toMatchObject({ code: 'SQLITE_BUSY_SNAPSHOT' });
+        expect(db.inTransaction).toBe(false);
+        await run(2);
+        expect(await db.all("SELECT id, parent_id FROM child")).toEqual([{ id: 10, parent_id: 2 }]);
+    } finally {
+        await db.close();
+        await other.close();
+        for (const suffix of ['', '-wal', '-log']) {
+            rmSync(`${path}${suffix}`, { force: true });
+        }
+    }
+})
+
 // A callback that declares no parameters cannot be using the Transaction
 // handle - it is the pre-0.8 shape whose statements would deadlock against
 // the transaction's own lock, so it is rejected upfront.
@@ -799,6 +836,42 @@ test('atomic batch attaches a rollback failure to the primary error', async () =
     expect(error.message).toMatch(/no_such_batch_table/);
     expect(error.rollbackError).toBeInstanceOf(Error);
     expect(error.rollbackError.message).toBe("rollback failed");
+})
+
+// The other transaction holds the row, so the UPDATE of the batch conflicts and
+// rolls the batch back. No second rollback may run: its error would tell the
+// caller that the statements of the batch were not rolled back.
+test('atomic batch reports only the conflict and can run again', async () => {
+    const path = `test-${randomUUID()}.db`;
+    const db = await connect(path);
+    const other = await connect(path);
+    try {
+        await db.exec("PRAGMA journal_mode = 'mvcc'");
+        await db.exec("CREATE TABLE counter(id INTEGER PRIMARY KEY, n INTEGER)");
+        await db.exec("INSERT INTO counter VALUES (1, 0), (2, 0)");
+        await other.exec("BEGIN CONCURRENT");
+        await other.exec("UPDATE counter SET n = 10 WHERE id = 1");
+
+        const incrementBoth = () => db.batch([
+            "UPDATE counter SET n = n + 1 WHERE id = 2",
+            "UPDATE counter SET n = n + 1 WHERE id = 1",
+        ], "concurrent");
+        const conflict = incrementBoth();
+
+        await expect(conflict).rejects.toMatchObject({ message: expect.stringMatching(/conflict/), batchIndex: 1 });
+        await expect(conflict).rejects.not.toMatchObject({ rollbackError: expect.any(Error) });
+        expect(db.inTransaction).toBe(false);
+
+        await other.exec("ROLLBACK");
+        await incrementBoth();
+        expect(await db.all("SELECT n FROM counter")).toEqual([{ n: 1 }, { n: 1 }]);
+    } finally {
+        await db.close();
+        await other.close();
+        for (const suffix of ['', '-wal', '-log']) {
+            rmSync(`${path}${suffix}`, { force: true });
+        }
+    }
 })
 
 test('a whole number binds as INTEGER only inside the int64 range', async () => {

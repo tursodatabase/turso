@@ -584,3 +584,42 @@ fn test_mvcc_checkpointed_upsert_changing_ipk() {
     }
     whopper.finalize_properties().expect("finalize properties");
 }
+
+/// Concurrent foreign key writes in MVCC (#5955): a transaction that writes a
+/// child row and a transaction that deletes its parent row or changes the
+/// parent key must not both commit. COMMIT checks again what the foreign key
+/// checks of its transaction read, so one of them fails with
+/// `ReadWriteConflict`, and no child row is left without a parent row.
+#[test]
+fn test_mvcc_foreign_key_writes_leave_no_orphan_child_rows() {
+    use turso_whopper::properties::{ChildRowsHaveParents, Property};
+    use turso_whopper::workloads::{fk_sim_schema, fk_sim_workloads};
+    use turso_whopper::{Whopper, WhopperOpts};
+
+    let properties: Vec<Box<dyn Property>> = vec![Box::new(ChildRowsHaveParents::default())];
+    // Without the check at COMMIT, the run with this seed leaves a child row
+    // without a parent row. Not every seed has such a pair of transactions in
+    // 20,000 steps.
+    let opts = WhopperOpts::foreign_keys()
+        .with_seed(1)
+        .with_max_steps(20_000)
+        .with_max_connections(4)
+        .with_enable_mvcc(true)
+        .with_allocation_fault_probability(0.0)
+        .with_elle_tables(fk_sim_schema())
+        .with_workloads(fk_sim_workloads())
+        .with_properties(properties);
+
+    let mut whopper = Whopper::new(opts).expect("create whopper");
+    whopper
+        .run()
+        .expect("foreign key writes must leave no orphan child rows");
+    assert!(
+        whopper.stats.fk_checks > 0,
+        "the run checked no foreign keys"
+    );
+    assert!(
+        whopper.stats.read_write_conflicts > 0,
+        "no COMMIT failed its check of foreign key reads, so the run did not test the check"
+    );
+}
