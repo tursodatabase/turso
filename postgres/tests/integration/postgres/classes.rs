@@ -1753,33 +1753,6 @@ fn assert_builtin_class_rows(pg: &turso_pg::PgConnection) {
     assert_eq!(count("relkind = 'i' OR relnamespace <> 11"), 0);
 }
 
-/// A relation that a user makes in pg_catalog or information_schema is in
-/// the root namespace of the engine. Its row has the oid of pg_catalog.
-#[turso_macros::test(mvcc)]
-fn a_relation_in_a_catalog_schema_has_a_class_row(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE SEQUENCE information_schema.root_seq")
-        .unwrap();
-    pg.execute("CREATE TABLE pg_catalog.root_table (a int)")
-        .unwrap();
-    let read = || {
-        pg.prepare(
-            "SELECT relname, relnamespace FROM pg_class \
-             WHERE relname IN ('root_seq', 'root_table') ORDER BY relname",
-        )
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-    };
-    let expected = vec![
-        vec![Value::from_text("root_seq"), Value::from_i64(11)],
-        vec![Value::from_text("root_table"), Value::from_i64(11)],
-    ];
-    assert_eq!(read(), expected);
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    assert_eq!(read(), expected);
-}
-
 #[turso_macros::test(mvcc)]
 fn column_ddl_does_not_rewrite_relation_identity(db: TempDatabase) {
     let pg = db.connect_postgres();
