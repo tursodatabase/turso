@@ -1612,6 +1612,93 @@ expect error {
     1st ORDER BY term does not match any column in the result set
 }
 
+# SQLite's parser builds `x IN (c)` for one constant `c` as `x = +c`, and
+# `x NOT IN (c)` as `NOT (x = +c)`. So a term with one form matches a result
+# column with the other.
+test compound-order-by-in-list-of-one-constant-matches-an-equality {
+    SELECT a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +1;
+    SELECT a = +1, 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a IN (1);
+    SELECT a NOT IN (1), 5 FROM (SELECT 2 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY NOT (a = +1);
+    SELECT a IN (abs(-1)), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +abs(-1);
+}
+expect {
+    0|9
+    1|5
+    0|9
+    1|5
+    0|9
+    1|5
+    0|9
+    1|5
+}
+
+# The parser builds the term as written, before an alias takes the place of
+# its name. So `a IN (p)` stays an IN list when `p` is the alias of a constant
+# result column, and does not match a column `a IN (1)` of that SELECT. It
+# matches the column `a IN (p)` of the next SELECT.
+test compound-order-by-in-list-of-an-alias-of-a-constant-stays-a-list {
+    SELECT 1 AS p, a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 1, 9, a IN (p) FROM (SELECT 1 AS a, 0 AS p) ORDER BY a IN (p);
+}
+expect {
+    1|9|0
+    1|1|5
+}
+
+test compound-order-by-in-list-of-a-call-that-is-not-constant-matches-no-equality {
+    SELECT a IN (random()), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +random();
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-in-list-of-one-constant-matches-no-equality-without-plus {
+    SELECT a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = 1;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds the result columns as written. A name in double
+# quotes is a name there, which is no constant for the IN rule, also when the
+# binder makes it a string because no column has the name. So `b IN ("x")`
+# stays an IN list in the result column and in the term, and they match, but
+# `b IN ('x')` is an equality and matches neither of them.
+setup dqs_dml_on {
+    .dbconfig dqs_dml on
+}
+
+@backend cli
+@setup dqs_dml_on
+test compound-order-by-in-list-of-a-name-in-double-quotes-stays-a-list {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    SELECT b IN ("x") FROM t UNION ALL SELECT -7 ORDER BY b IN ("x");
+    CREATE VIEW v AS SELECT b IN ("x") AS k FROM t UNION ALL SELECT -7 ORDER BY b IN ("x");
+    SELECT * FROM v;
+    SELECT 'x' AS p, b IN ("x") FROM t UNION ALL SELECT 1, 9 ORDER BY b IN (p);
+}
+expect {
+    -7
+    0
+    1
+    -7
+    0
+    1
+    x|0
+    x|1
+    1|9
+}
+
+@backend cli
+@setup dqs_dml_on
+test compound-order-by-in-list-of-a-name-in-double-quotes-matches-no-equality {
+    CREATE TABLE t(a, b);
+    SELECT b IN ("x") FROM t UNION ALL SELECT -7 ORDER BY b IN ('x');
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
 test compound-order-by-float-literal-matches-no-integer-literal {
     CREATE TABLE t(a);
     SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+2.0;
