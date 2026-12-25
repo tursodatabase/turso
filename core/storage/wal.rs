@@ -856,6 +856,13 @@ pub trait Wal: Debug + Send + Sync {
     /// normal reader or writer can enter.
     fn begin_vacuum_blocking_tx(&self) -> Result<()>;
 
+    /// Start a new generation of an empty WAL. The next read transaction of each
+    /// other connection then drops its page cache. A caller that changes the
+    /// database file without a WAL commit needs this.
+    ///
+    /// The caller holds the lock of `begin_vacuum_blocking_tx`.
+    fn restart_empty_log(&self) -> Result<()>;
+
     /// Checkpoint using a checkpoint lock already held by the caller. The
     /// method consumes that raw checkpoint-lock ownership: on success the guard
     /// is held by the checkpoint state machine, and on early failure it is
@@ -4710,6 +4717,27 @@ impl Wal for WalFile {
         }
         self.install_vacuum_lock_guard(vacuum_lock_guard);
         Ok(())
+    }
+
+    fn restart_empty_log(&self) -> Result<()> {
+        turso_assert!(
+            self.holds_write_lock(),
+            "restart_empty_log: must hold the write lock"
+        );
+        turso_assert!(
+            self.load_coordination_snapshot().max_frame == 0,
+            "restart_empty_log: the WAL must not have frames"
+        );
+        turso_assert!(
+            self.with_shared(|shared| shared.runtime.read_locks[0].write()),
+            "restart_empty_log: read lock held after VACUUM lock acquired"
+        );
+        let result = self.restart_log();
+        if result.is_ok() {
+            self.coordination.end_restart();
+        }
+        self.with_shared(|shared| shared.runtime.read_locks[0].unlock());
+        result
     }
 
     fn release_vacuum_lock(&self) {

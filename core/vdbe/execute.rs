@@ -35,9 +35,9 @@ use crate::storage::encryption::CipherMode;
 use crate::storage::journal_mode;
 use crate::storage::page_cache::PageCache;
 use crate::storage::pager::{
-    default_page1, CreateBTreeFlags, PageRef, SavepointResult, SharedPagerState,
+    default_page1, CreateBTreeFlags, HeaderRefMut, SavepointResult, SharedPagerState,
 };
-use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
+use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, Version};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
@@ -574,6 +574,7 @@ pub(super) fn op_checkpoint(
     let mv_store = connection.mv_store_for_db(*database);
     if let Some(mv_store) = mv_store.as_ref() {
         use crate::state_machine::{StateTransition, TransitionResult};
+        mv_store.check_bootstrapped()?;
         // MVCC honors the requested checkpoint mode: Truncate/Restart reset the WAL
         // file, Passive/Full backfill and leave it (relying on restart-on-write).
         let mut ckpt_sm = CheckpointStateMachine::new(
@@ -4180,6 +4181,14 @@ fn op_transaction_inner(
                         conn.n_active_destroy_statements
                             .fetch_add(1, Ordering::SeqCst);
                         state.is_active_destroy = true;
+                    }
+                }
+
+                // `PRAGMA journal_mode` installs the MV store before its setup is
+                // done. The setup runs its own statements as nested statements.
+                if let Some(mv_store) = mv_store.as_ref() {
+                    if !conn.is_nested_stmt() {
+                        mv_store.check_bootstrapped()?;
                     }
                 }
 
@@ -19037,10 +19046,15 @@ pub enum OpJournalModeSubState {
     /// not open while its logical log has frames, so the truncation must be durable before
     /// the header says WAL.
     SyncLogicalLog,
-    /// Update the header with new version and get page reference
-    UpdateHeader,
-    /// Write page 1 to disk
+    /// Block the other transactions until the switch is done
+    LockWal,
+    /// Copy page 1 to memory that only this statement uses
+    ReadPage,
+    /// Set the new version in the copy of page 1 and write it to disk
     WritePage,
+    /// Fsync page 1. After a power loss, the database must not open in the old mode with
+    /// commits that were made in the new mode.
+    SyncPage,
     /// Finalize - clear cache and setup new mode
     Finalize,
     /// Bootstrap the MV store after switching to MVCC mode
@@ -19055,12 +19069,18 @@ pub struct OpJournalModeState {
     pub prev_mode: Option<journal_mode::JournalMode>,
     /// The new journal mode we're changing to
     new_mode: Option<journal_mode::JournalMode>,
+    /// The MV store of the database when the switch started
+    prev_mv_store: Option<Arc<MvStore>>,
     /// Checkpoint state machine for MVCC mode
     checkpoint_sm: Option<StateMachine<Box<MvccCheckpointStateMachine>>>,
     /// Bootstrap state machine when switching into MVCC mode
     bootstrap_state: BootstrapState,
-    /// Page reference for writing header
-    page_ref: Option<PageRef>,
+    /// The copy of page 1 to write
+    header_ref: Option<HeaderRefMut>,
+    /// The write of `header_ref`, until the open database uses the new mode
+    version_write: Option<Completion>,
+    /// Held from before the read of page 1 until the open database uses the new mode
+    wal_lock: Option<ExclusiveWalLock>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
@@ -19069,7 +19089,17 @@ pub struct OpJournalModeState {
 }
 
 impl OpJournalModeState {
-    pub(super) fn cleanup_checkpoint(&mut self) -> Result<()> {
+    pub(super) fn cleanup(&mut self, connection: &Connection) -> Result<()> {
+        // The file already says WAL, so the next open ignores the logical log. If the
+        // open database stayed in MVCC mode, it would lose its next commits.
+        let version_written = self
+            .version_write
+            .as_ref()
+            .is_some_and(|completion| completion.succeeded());
+        if version_written && self.new_mode == Some(journal_mode::JournalMode::Wal) {
+            self.use_wal_mode(connection)?;
+        }
+        self.wal_lock = None;
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
         };
@@ -19078,6 +19108,63 @@ impl OpJournalModeState {
             .cleanup_after_external_io_error(LimboError::InternalError(
                 "mvcc: abandoned journal-mode checkpoint".to_string(),
             ))
+    }
+
+    /// Makes the open database use WAL mode after the write of page 1.
+    fn use_wal_mode(&mut self, connection: &Connection) -> Result<()> {
+        self.version_write = None;
+        if connection.db.initialized() {
+            let header = self.header_ref.as_ref().expect("page 1 was written");
+            let schema_cookie = header.borrow_mut().schema_cookie.get();
+            connection.db.with_schema_mut(|schema| {
+                schema.schema_version = schema_cookie;
+                Ok(())
+            })?;
+        }
+        connection.db.mv_store.store(None);
+        Ok(())
+    }
+}
+
+/// Blocks all other transactions and checkpoints, as VACUUM does. Without this
+/// lock, another connection can commit after the checkpoint of the switch. The
+/// switch then writes an old page 1, and the next open ignores the commit.
+struct ExclusiveWalLock {
+    pager: Arc<Pager>,
+}
+
+impl ExclusiveWalLock {
+    /// Returns `Busy` if a transaction is open or a checkpoint runs.
+    fn acquire(pager: &Arc<Pager>) -> Result<Self> {
+        // A checkpoint holds WAL locks without a transaction, so the lock that
+        // blocks transactions does not block a checkpoint.
+        let wal = Self::wal(pager);
+        wal.try_begin_vacuum_checkpoint_lock()?;
+        if let Err(error) = pager.begin_vacuum_blocking_tx() {
+            wal.release_vacuum_checkpoint_lock();
+            return Err(error);
+        }
+        Ok(Self {
+            pager: pager.clone(),
+        })
+    }
+
+    fn wal(pager: &Pager) -> &Arc<dyn crate::Wal> {
+        pager
+            .wal
+            .as_ref()
+            .expect("the checkpoint of the switch needs a WAL")
+    }
+}
+
+impl Drop for ExclusiveWalLock {
+    fn drop(&mut self) {
+        // The cache can have a page 1 from before the write of the new version.
+        self.pager.clear_page_cache(false);
+        self.pager.end_write_tx();
+        let wal = Self::wal(&self.pager);
+        wal.release_vacuum_lock();
+        wal.release_vacuum_checkpoint_lock();
     }
 }
 
@@ -19113,6 +19200,11 @@ impl Drop for MvccBootstrapGuard {
         if self.completed {
             return;
         }
+        // The bootstrap checkpoints the WAL without the checkpoint state of the
+        // pager, so the locks of that checkpoint are released here.
+        if let Some(wal) = self.connection.pager.load().wal.as_ref() {
+            wal.abort_checkpoint();
+        }
         // Bootstrap did not finish: re-promote the connection if it is still
         // demoted (bootstrap promotes itself only at `Recover`) and uninstall
         // the un-bootstrapped store so neither this connection nor others on
@@ -19137,12 +19229,14 @@ pub(super) fn op_journal_mode(
         Ok(result) => {
             if !matches!(result, InsnFunctionStepResult::IO) {
                 // Reset state if we are done with this instruction
+                state.explicit_checkpoint_guard = None;
                 state.active_op_state.clear();
             }
             Ok(result)
         }
         Err(err) => {
             // Reset state on error
+            state.explicit_checkpoint_guard = None;
             state.active_op_state.clear();
             Err(err)
         }
@@ -19165,20 +19259,23 @@ fn op_journal_mode_inner(
     loop {
         match state.active_op_state.journal_mode().sub_state {
             OpJournalModeSubState::Start => {
-                // Read header to get current mode
+                // The MV store decides how statements run, so it decides the mode.
+                // Page 1 can name another mode if an earlier switch did not finish.
                 let mv_store = connection.mv_store_for_db(*db);
-                let header_result =
-                    with_header(pager, mv_store.as_ref(), connection, *db, |header| {
-                        header.read_version
-                    });
-
-                let prev_mode_raw = return_if_io!(state, header_result);
-
-                let prev_mode_version = prev_mode_raw
-                    .to_version()
-                    .map_err(|val| LimboError::Corrupt(format!("Invalid read_version: {val}")))?;
-
-                let prev_mode = journal_mode::JournalMode::from(prev_mode_version);
+                let prev_mode = if mv_store.is_some() {
+                    journal_mode::JournalMode::Mvcc
+                } else if connection.is_readonly(*db) {
+                    // A read-only open does not change a rollback-journal database to WAL.
+                    let version =
+                        return_if_io!(state, pager.with_header(|header| header.read_version))
+                            .to_version()
+                            .map_err(|val| {
+                                LimboError::Corrupt(format!("Invalid read_version: {val}"))
+                            })?;
+                    journal_mode::JournalMode::from(version)
+                } else {
+                    journal_mode::JournalMode::Wal
+                };
                 state.active_op_state.journal_mode().prev_mode = Some(prev_mode);
 
                 // If no new mode specified, just return current mode
@@ -19200,6 +19297,12 @@ fn op_journal_mode_inner(
                         return Ok(InsnFunctionStepResult::Step);
                     }
                 };
+
+                // The setup of the MV store does not hold the locks of the switch. A
+                // switch to WAL would remove the store that the setup still uses.
+                if let Some(mv_store) = mv_store.as_ref() {
+                    mv_store.check_bootstrapped()?;
+                }
 
                 // If same mode, just return
                 if prev_mode == new_mode {
@@ -19277,20 +19380,33 @@ fn op_journal_mode_inner(
                     .into());
                 }
 
-                state.active_op_state.journal_mode().new_mode = Some(new_mode);
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Checkpoint;
+                // SQLite also refuses to change the mode while another statement of
+                // the connection is active. An open blob handle holds a read lock,
+                // but the guard does not count it.
+                if pager.holds_read_lock() {
+                    return Err(LimboError::StatementsInProgress(
+                        "cannot change the journal mode while another statement is active",
+                    )
+                    .into());
+                }
+                state.explicit_checkpoint_guard =
+                    Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
+                let journal_mode_state = state.active_op_state.journal_mode();
+                journal_mode_state.new_mode = Some(new_mode);
+                journal_mode_state.prev_mv_store = mv_store;
+                journal_mode_state.sub_state = OpJournalModeSubState::Checkpoint;
             }
 
             OpJournalModeSubState::Checkpoint => {
                 // Checkpoint WAL or MVCC before changing mode
-                let mv_store = connection.mv_store_for_db(*db);
-                if let Some(mv_store) = mv_store.as_ref() {
+                let mv_store = state.active_op_state.journal_mode().prev_mv_store.clone();
+                if let Some(mv_store) = mv_store {
                     // MVCC checkpoint using state machine
                     if state.active_op_state.journal_mode().checkpoint_sm.is_none() {
                         state.active_op_state.journal_mode().checkpoint_sm =
                             Some(StateMachine::new(Box::new(CheckpointStateMachine::new(
                                 pager.clone(),
-                                mv_store.clone(),
+                                mv_store,
                                 connection.clone(),
                                 true,
                                 connection.get_sync_mode(),
@@ -19322,67 +19438,104 @@ fn op_journal_mode_inner(
                         false, // Don't clear cache yet, we'll do it in Finalize
                     );
                     return_if_io!(state, checkpoint_result);
-                    state.active_op_state.journal_mode().sub_state =
-                        OpJournalModeSubState::UpdateHeader;
+                    state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::LockWal;
                 }
             }
 
             OpJournalModeSubState::SyncLogicalLog => {
-                state.active_op_state.journal_mode().sub_state =
-                    OpJournalModeSubState::UpdateHeader;
-                let mv_store = connection
-                    .mv_store_for_db(*db)
-                    .expect("the MVCC checkpoint ran, so the database has an MV store");
+                let journal_mode_state = state.active_op_state.journal_mode();
+                journal_mode_state.sub_state = OpJournalModeSubState::LockWal;
+                let mv_store = journal_mode_state
+                    .prev_mv_store
+                    .as_ref()
+                    .expect("the MVCC checkpoint ran, so the database had an MV store");
                 if let Some(completion) = mv_store.sync_logical_log(connection)? {
                     return Ok(state.suspend_on_io(IOCompletions(completion)));
                 }
             }
 
-            OpJournalModeSubState::UpdateHeader => {
+            OpJournalModeSubState::LockWal => {
+                let wal_lock = ExclusiveWalLock::acquire(pager)?;
+                let journal_mode_state = state.active_op_state.journal_mode();
+                let mv_store = journal_mode_state.prev_mv_store.as_ref();
+                // Another connection can switch the mode before this one has the lock.
+                if connection.mv_store_for_db(*db).as_ref().map(Arc::as_ptr)
+                    != mv_store.map(Arc::as_ptr)
+                {
+                    return Err(LimboError::Busy.into());
+                }
+                let committed_after_checkpoint =
+                    ExclusiveWalLock::wal(pager).get_max_frame_in_wal() > 0
+                        || mv_store.is_some_and(|mv_store| mv_store.has_uncheckpointed_log());
+                if committed_after_checkpoint {
+                    journal_mode_state.sub_state = OpJournalModeSubState::Checkpoint;
+                    continue;
+                }
+                // The write of page 1 does not go through the WAL. Another connection
+                // that read page 1 after the checkpoint would keep the old page.
+                ExclusiveWalLock::wal(pager).restart_empty_log()?;
+                journal_mode_state.wal_lock = Some(wal_lock);
+                journal_mode_state.sub_state = OpJournalModeSubState::ReadPage;
+            }
+
+            OpJournalModeSubState::ReadPage => {
+                // Other new databases keep page 1 in memory until the first write
+                // transaction, so that `PRAGMA page_size` still works.
                 if pager.encryption_cipher() != CipherMode::None {
                     return_if_io!(state, pager.maybe_allocate_page1());
                 }
-                let new_mode = state
-                    .active_op_state
-                    .journal_mode()
-                    .new_mode
-                    .expect("new_mode should be set");
-                let new_version = new_mode
-                    .as_version()
-                    .expect("Should be a supported Journal Mode");
-                let raw_version = RawVersion::from(new_version);
-
-                // Get the header page reference (handles both initialized and uninitialized databases)
-                // This uses the pager's cache and won't fail for empty database files
-                let header_ref = return_if_io!(
-                    state,
-                    crate::storage::pager::HeaderRefMut::from_pager(pager)
-                );
-
-                // Update the header version
-                {
-                    let header = header_ref.borrow_mut();
-                    header.read_version = raw_version;
-                    header.write_version = raw_version;
+                // Page 1 in the page cache can be older than the database file, and
+                // a change to it stays in memory when the write fails.
+                let (header_ref, completion) = HeaderRefMut::private_copy(pager)?;
+                let journal_mode_state = state.active_op_state.journal_mode();
+                journal_mode_state.header_ref = Some(header_ref);
+                journal_mode_state.sub_state = OpJournalModeSubState::WritePage;
+                if let Some(completion) = completion {
+                    return Ok(state.suspend_on_io(IOCompletions(completion)));
                 }
-
-                // Save the page reference for writing
-                state.active_op_state.journal_mode().page_ref = Some(header_ref.page().clone());
-                // Skip ReadPage and go directly to WritePage
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::WritePage;
             }
 
             OpJournalModeSubState::WritePage => {
-                // Write page 1 to disk to flush the header
-                let page = state
-                    .active_op_state
-                    .journal_mode()
-                    .page_ref
+                let journal_mode_state = state.active_op_state.journal_mode();
+                let new_version = journal_mode_state
+                    .new_mode
+                    .expect("new_mode should be set")
+                    .as_version()
+                    .expect("Should be a supported Journal Mode");
+                let header_ref = journal_mode_state
+                    .header_ref
                     .as_ref()
-                    .expect("page_ref should be set");
-                let completion = begin_write_btree_page(pager, page, None)?;
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
+                    .expect("header_ref should be set");
+                let header = header_ref.borrow_mut();
+                header.read_version = RawVersion::from(new_version);
+                header.write_version = RawVersion::from(new_version);
+                if new_version == Version::Wal && pager.db_initialized() {
+                    // The MVCC checkpoint gives tables their root pages without a new
+                    // schema cookie. In WAL mode, only a new cookie makes the other
+                    // connections load these root pages.
+                    let schema_cookie = header.schema_cookie.get().wrapping_add(1);
+                    header.schema_cookie = schema_cookie.into();
+                }
+
+                let completion = begin_write_btree_page(pager, header_ref.page(), None)?;
+                journal_mode_state.version_write = Some(completion.clone());
+                journal_mode_state.sub_state = OpJournalModeSubState::SyncPage;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
+            }
+
+            OpJournalModeSubState::SyncPage => {
+                let journal_mode_state = state.active_op_state.journal_mode();
+                if journal_mode_state.new_mode == Some(journal_mode::JournalMode::Wal) {
+                    // The file says WAL now, also if the sync fails.
+                    journal_mode_state.use_wal_mode(connection)?;
+                }
+                journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
+                if connection.get_sync_mode() != crate::SyncMode::Off {
+                    let completion = pager
+                        .db_file
+                        .sync(Completion::new_sync(|_| {}), pager.get_sync_type())?;
+                    return Ok(state.suspend_on_io(IOCompletions(completion)));
+                }
             }
 
             OpJournalModeSubState::Finalize => {
@@ -19391,6 +19544,13 @@ fn op_journal_mode_inner(
                     .journal_mode()
                     .new_mode
                     .expect("new_mode should be set");
+
+                if !pager.db_initialized() {
+                    let new_version = new_mode
+                        .as_version()
+                        .expect("Should be a supported Journal Mode");
+                    pager.set_initial_journal_version(new_version)?;
+                }
 
                 // Clear page cache
                 pager.clear_page_cache(true);
@@ -19414,16 +19574,15 @@ fn op_journal_mode_inner(
                     let guard = MvccBootstrapGuard::new(connection.clone());
                     connection.db.mv_store.store(Some(mv_store.clone()));
                     connection.demote_to_mvcc_connection();
+                    // The bootstrap runs its own transactions. The checkpoint guard
+                    // stays, so that the user cannot start a statement meanwhile.
+                    state.active_op_state.journal_mode().wal_lock = None;
                     state.active_op_state.journal_mode().bootstrap_guard = Some(guard);
                     state.active_op_state.journal_mode().bootstrap_state =
                         BootstrapState::default();
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::BootstrapMvStore;
                     continue;
-                }
-
-                if matches!(new_mode, journal_mode::JournalMode::Wal) {
-                    connection.db.mv_store.store(None);
                 }
 
                 // Return result

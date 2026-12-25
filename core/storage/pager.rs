@@ -101,6 +101,25 @@ impl HeaderRefMut {
         Ok(IOResult::Done(Self(page)))
     }
 
+    /// Copies page 1 to memory that no other statement uses. If there is a
+    /// completion, the header can be used when it is done. Page 1 of a new
+    /// database is only in memory, so its copy needs no read.
+    pub(crate) fn private_copy(pager: &Pager) -> Result<(Self, Option<Completion>)> {
+        if let Some(page) = pager.shared.initial_page_1() {
+            let contents = page.get_contents().as_ptr();
+            let buffer = Buffer::new_temporary(contents.len());
+            buffer.as_mut_slice().copy_from_slice(contents);
+            let copy = Self(new_loaded_page(DatabaseHeader::PAGE_ID as i64, buffer));
+            // The page in memory has size 0. With that size in the file, the
+            // next open allocates page 1 again and panics.
+            copy.borrow_mut().database_size = 1.into();
+            return Ok((copy, None));
+        }
+        let (page, completion) =
+            pager.read_page_no_cache(DatabaseHeader::PAGE_ID as i64, None, false, None)?;
+        Ok((Self(page), Some(completion)))
+    }
+
     pub(crate) fn borrow_mut(&self) -> &mut DatabaseHeader {
         let content = self.0.get_contents();
         bytemuck::from_bytes_mut::<DatabaseHeader>(&mut content.as_ptr()[0..DatabaseHeader::SIZE])
@@ -1977,11 +1996,13 @@ enum AllocatePage1State {
     Start,
     Writing {
         page: PageRef,
+        completion: Completion,
     },
     /// Fsyncing the freshly written page 1 to the main database file, so a
     /// WAL can never exist next to an empty (0-byte on disk) database file.
     Syncing {
         page: PageRef,
+        completion: Completion,
     },
     Done,
 }
@@ -3539,14 +3560,8 @@ impl Pager {
     ///
     /// This is a blocking alternative to normal `begin_read_tx`.
     ///
-    /// VACUUM runs on an existing database, so page 1 must already be allocated
-    /// and a WAL must be present.
-    pub(crate) fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
-        if !self.db_initialized() {
-            return Err(LimboError::InternalError(
-                "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
-            ).into());
-        }
+    /// A WAL must be present.
+    pub(crate) fn begin_vacuum_blocking_tx(&self) -> Result<()> {
         let wal = self.wal.as_ref().ok_or_else(|| {
             LimboError::InternalError("begin_vacuum_blocking_tx requires WAL mode".into())
         })?;
@@ -3555,7 +3570,7 @@ impl Pager {
         // todo: clear cache only if we detect that new writes have occurred like `begin_read_tx`
         self.clear_page_cache(false);
         self.set_schema_cookie(None);
-        Ok(IOResult::Done(()))
+        Ok(())
     }
 
     /// commit dirty pages from current transaction in WAL mode if this is not nested statement (for nested statements, parent will do the commit)
@@ -5230,7 +5245,7 @@ impl Pager {
     fn reset_checkpoint_state(&self) {
         self.clear_checkpoint_state();
         self.commit_info.write().state = CommitState::PrepareWal;
-        *self.header_ref_state.write() = HeaderRefState::Start;
+        self.reset_header_read();
     }
 
     /// Reset checkpoint state machine to initial state.
@@ -5978,6 +5993,18 @@ impl Pager {
             "page allocation requires an authenticated pager"
         );
         let state = self.allocate_page1_state.read().clone();
+        if let AllocatePage1State::Writing { completion, .. }
+        | AllocatePage1State::Syncing { completion, .. } = &state
+        {
+            // Another statement of this connection can have started this request.
+            if let Some(err) = completion.get_error() {
+                *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                return Err(err.into());
+            }
+            if !completion.finished() {
+                io_yield_one!(completion.clone());
+            }
+        }
         match state {
             AllocatePage1State::Start => {
                 turso_assert!(!self.db_initialized());
@@ -6037,10 +6064,13 @@ impl Pager {
 
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
-                *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
+                *self.allocate_page1_state.write() = AllocatePage1State::Writing {
+                    page: page1,
+                    completion: c.clone(),
+                };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } => {
+            AllocatePage1State::Writing { page, .. } => {
                 turso_assert!(page.is_loaded(), "page should be loaded");
                 tracing::trace!("allocate_page1(Writing done)");
                 if self.wal.is_some() {
@@ -6058,12 +6088,15 @@ impl Pager {
                         self.syncing.clone(),
                         self.get_sync_type(),
                     )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
+                        page,
+                        completion: c.clone(),
+                    };
                     io_yield_one!(c);
                 }
                 self.finish_allocate_page1(page)
             }
-            AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Syncing { page, .. } => {
                 tracing::trace!("allocate_page1(Syncing done)");
                 self.finish_allocate_page1(page)
             }
@@ -6477,6 +6510,7 @@ impl Pager {
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
+        self.reset_page1_allocation();
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = None;
         #[cfg(feature = "autovacuum")]
@@ -6486,6 +6520,22 @@ impl Pager {
             vacuum_state.btree_create_vacuum_full_state = BtreeCreateVacuumFullState::Start;
         }
 
+        self.reset_header_read();
+    }
+
+    /// Makes the next statement write page 1 again if its allocation did not
+    /// finish. The write can have failed, or a checkpoint can truncate the file
+    /// before the next statement runs.
+    pub(crate) fn reset_page1_allocation(&self) {
+        let mut state = self.allocate_page1_state.write();
+        if !matches!(*state, AllocatePage1State::Done) {
+            *state = AllocatePage1State::Start;
+        }
+    }
+
+    /// Makes the next statement read the header again. The caller that waited for
+    /// the page can be gone, and the page can since have changed or been unloaded.
+    pub(crate) fn reset_header_read(&self) {
         *self.header_ref_state.write() = HeaderRefState::Start;
     }
 
