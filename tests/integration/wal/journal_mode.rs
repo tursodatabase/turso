@@ -7,13 +7,92 @@ use std::sync::Arc;
 use asserting::prelude::*;
 use turso_core::{
     CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts,
-    OpenFlags, OpenOptions, SessionRole, Statement, StepResult, IO,
+    LimboError, OpenFlags, OpenOptions, SessionRole, Statement, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
 use crate::common::limbo_exec_rows;
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::row;
+
+const WAL_DATABASE: &[&str] = &["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"];
+
+/// The MV store is installed but not ready at each I/O request of the MVCC setup.
+/// Statements of other connections must be refused, and the setup must still
+/// succeed. The connection that is new has not prepared a statement before the setup.
+#[test]
+fn statements_are_refused_during_the_mvcc_setup() {
+    let probe = TestFile::new("refused-probe", false);
+    let conn = probe.connect(&probe.open());
+    for sql in WAL_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    let start = probe.io.records().len();
+    let new_version = probe.requests_before_new_version(&conn, "mvcc");
+    let requests = probe.io.records().len() - start;
+
+    for target in new_version + 1..requests {
+        for (index, sql) in [
+            "SELECT a FROM t",
+            "INSERT INTO t VALUES (2)",
+            "CREATE TABLE u(a)",
+            "BEGIN IMMEDIATE",
+            "PRAGMA user_version = 5",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            "VACUUM",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = TestFile::new(format!("refused-{target}-{index}"), false);
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in WAL_DATABASE {
+                conn.execute(*sql).unwrap();
+            }
+            limbo_exec_rows(&other, "SELECT a FROM t");
+            let attached = TestFile {
+                io: file.io.clone(),
+                path: format!("{}-attached", file.path),
+                encrypted: false,
+            };
+            let attached = attached.connect(&attached.open());
+            attached
+                .execute(format!("ATTACH '{}' AS x", file.path))
+                .unwrap();
+            limbo_exec_rows(&attached, "SELECT a FROM x.t");
+
+            let mut switch = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+            file.step_to_request(&mut switch, target);
+            let new = file.connect(&db);
+            for conn in [&other, &new] {
+                let result = conn.execute(sql);
+                assert!(
+                    matches!(result, Err(LimboError::Busy)),
+                    "{} {sql}: {result:?}",
+                    file.path
+                );
+            }
+            let result = attached.execute("INSERT INTO x.t VALUES (2)");
+            assert!(
+                matches!(result, Err(LimboError::Busy)),
+                "{} attached: {result:?}",
+                file.path
+            );
+            assert_eq!(switch.run_collect_rows().unwrap()[0][0].to_string(), "mvcc");
+            drop(switch);
+
+            conn.execute("INSERT INTO t VALUES (2)").unwrap();
+            other.execute("INSERT INTO t VALUES (3)").unwrap();
+            new.execute("INSERT INTO t VALUES (4)").unwrap();
+            let rows = vec![row![1], row![2], row![3], row![4]];
+            assert_healthy(&other, rows.clone());
+            drop((conn, other, new, attached, db));
+            assert_healthy(&file.connect(&file.open()), rows);
+        }
+    }
+}
 
 #[test]
 fn create_table_writes_page1_again_after_a_failed_write() {
@@ -77,16 +156,50 @@ impl TestFile {
     }
 
     fn open(&self) -> Arc<Database> {
-        let mut options = OpenOptions::new(Arc::new(SqliteDialect));
+        let db_opts = DatabaseOpts::new().with_vacuum(true).with_attach(true);
+        let mut options = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(db_opts);
         if self.encrypted {
             options = options
-                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .db_opts(db_opts.with_encryption(true))
                 .encryption(EncryptionOpts {
                     cipher: CipherMode::Aegis256.to_string(),
                     hexkey: "01".repeat(32),
                 });
         }
         Database::open(self.io.clone(), &self.path, options).unwrap()
+    }
+
+    /// Completes `count` requests of the statement and stops at the next one.
+    fn step_to_request(&self, stmt: &mut Statement, count: usize) {
+        for request in 0..=count {
+            while self.io.pending_events().is_empty() {
+                assert!(matches!(stmt.step().unwrap(), StepResult::IO));
+            }
+            if request < count {
+                self.io.step_one().unwrap();
+            }
+        }
+    }
+
+    /// Runs the switch and returns how many requests it completes before the
+    /// write of the new version. That is its last write of page 1 before it
+    /// sets up the MV store, which starts with the logical log.
+    fn requests_before_new_version(&self, conn: &Arc<Connection>, new_mode: &str) -> usize {
+        let start = self.io.records().len();
+        conn.execute(format!("PRAGMA journal_mode = '{new_mode}'"))
+            .unwrap();
+        let records = &self.io.records()[start..];
+        let setup = records
+            .iter()
+            .position(|record| new_mode == "mvcc" && record.event.path.ends_with("-log"))
+            .unwrap_or(records.len());
+        records[..setup]
+            .iter()
+            .rposition(|record| {
+                let event = &record.event;
+                event.path == self.path && event.kind == QueuedIoOpKind::Pwrite && event.offset == 0
+            })
+            .unwrap()
     }
 
     /// Steps the statement until its next I/O request is a `Pwrite`, which stays pending.

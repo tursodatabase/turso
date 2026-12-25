@@ -1818,6 +1818,7 @@ fn vacuum_in_place_step(
                             "MVCC database missing MV store during VACUUM".to_string(),
                         )
                     })?;
+                    mv_store.check_bootstrapped()?;
                     // acquire the exclusive lock on the mvcc
                     let mut guard = MvccVacuumGuard::acquire(connection.clone(), mv_store.clone())?;
                     if mv_store.has_uncheckpointed_log() {

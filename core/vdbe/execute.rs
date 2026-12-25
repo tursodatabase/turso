@@ -574,6 +574,7 @@ pub(super) fn op_checkpoint(
     let mv_store = connection.mv_store_for_db(*database);
     if let Some(mv_store) = mv_store.as_ref() {
         use crate::state_machine::{StateTransition, TransitionResult};
+        mv_store.check_bootstrapped()?;
         // MVCC honors the requested checkpoint mode: Truncate/Restart reset the WAL
         // file, Passive/Full backfill and leave it (relying on restart-on-write).
         let mut ckpt_sm = CheckpointStateMachine::new(
@@ -4163,6 +4164,14 @@ fn op_transaction_inner(
                 // readers.
                 if !conn.is_nested_stmt() && state.reading.is_none() {
                     state.reading = Some(conn.begin_read(program.destroys_btree)?);
+                }
+
+                // `PRAGMA journal_mode` installs the MV store before its setup is
+                // done. The setup runs its own statements as nested statements.
+                if let Some(mv_store) = mv_store.as_ref() {
+                    if !conn.is_nested_stmt() {
+                        mv_store.check_bootstrapped()?;
+                    }
                 }
 
                 // Fast path: if checkpoint root publication already replaced the
@@ -19183,6 +19192,12 @@ fn op_journal_mode_inner(
                         return Ok(InsnFunctionStepResult::Step);
                     }
                 };
+
+                // The setup of the MV store does not hold the locks of the switch. A
+                // switch to WAL would remove the store that the setup still uses.
+                if let Some(mv_store) = mv_store.as_ref() {
+                    mv_store.check_bootstrapped()?;
+                }
 
                 // If same mode, just return
                 if prev_mode == new_mode {
