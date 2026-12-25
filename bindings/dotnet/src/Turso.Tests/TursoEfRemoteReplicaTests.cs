@@ -415,6 +415,7 @@ public sealed class TursoEfRemoteReplicaTests
             replicaPath + "-wal-revert",
             replicaPath + "-info",
             replicaPath + "-changes",
+            replicaPath + "-bootstrap",
             replicaPath + "-replace-base-apply",
             replicaPath + "-replace-base-apply-test.backup",
         };

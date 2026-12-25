@@ -264,6 +264,7 @@ public class TursoSqliteDatabaseCreator(
         File.Delete(fullPath + "-wal-revert");
         File.Delete(fullPath + "-info");
         File.Delete(fullPath + "-changes");
+        File.Delete(fullPath + "-bootstrap");
         File.Delete(fullPath + "-replace-base-apply");
 
         var directory = Path.GetDirectoryName(fullPath);
