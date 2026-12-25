@@ -380,7 +380,7 @@ fn parse_object_field(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction)
 /// An object is a sequence of object fields between braces, with commas
 /// between the fields. It can be empty.
 fn parse_object(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     sem.object_start(lex)?;
 
@@ -433,7 +433,7 @@ fn parse_array_element(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction
 /// An array is a sequence of array elements between brackets, with commas
 /// between the elements. It can be empty.
 fn parse_array(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     sem.array_start(lex)?;
 
@@ -887,37 +887,55 @@ pub(in crate::functions) fn json_errdetail(
 const STACK_DEPTH_LIMIT: usize = 1024 * 1024;
 
 thread_local! {
-    /// The address of the stack at the call of [check_stack_depth] that
-    /// was least deep, on this thread.
-    static STACK_BASE: Cell<usize> = const { Cell::new(0) };
+    /// The address of the stack at the outermost call of [check_stack_depth]
+    /// whose [StackDepthGuard] is alive. None when there is no such guard.
+    static STACK_BASE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// A function that called [check_stack_depth] keeps this until it returns.
+/// The guard of the outermost function clears [STACK_BASE], because the next
+/// call on the thread can run on a different stack. The stack does not change
+/// while a guard is alive, because a port does no I/O: it runs to its end.
+#[must_use = "the depth is measured from the outermost function that keeps its guard"]
+pub(in crate::functions) struct StackDepthGuard {
+    outermost: bool,
+}
+
+impl Drop for StackDepthGuard {
+    fn drop(&mut self) {
+        if self.outermost {
+            STACK_BASE.set(None);
+        }
+    }
 }
 
 /// `check_stack_depth` of `src/backend/utils/misc/stack_depth.c`: fails
 /// when the stack is too deep. A function that calls itself for each level
 /// of a JSON value calls it, so that a value with very many levels gives an
-/// error and does not end the process.
+/// error and does not end the process. The function keeps the guard until it
+/// returns: `let _depth = check_stack_depth()?;`.
 // FIXME(pg-stack-depth): PostgreSQL compares the depth of the stack of the
 // process with the setting `max_stack_depth` (2MB when the server starts).
 // A port cannot read where the stack of its thread starts nor how large it
 // is, and a thread of the engine can have a stack of only 2MB. So the depth
-// here is from the least deep call of this function on the thread, and the
-// limit is 1MB, half of PostgreSQL's 2MB. PostgreSQL parses about 16000
-// levels of JSON arrays. The number of levels here is smaller and is not the
+// here is from the outermost function that keeps its guard, and the limit is
+// 1MB, half of PostgreSQL's 2MB. The stack that the engine used before that
+// function does not count. PostgreSQL parses about 16000 levels of JSON
+// arrays. The number of levels here is smaller and is not the
 // same in each build: a frame of a build without optimization is larger, so
 // that build reaches the limit at fewer levels (a debug build fails at 1000
 // levels, which PostgreSQL parses). A function of the engine that gives the
 // stack that is left, with the setting, replaces this.
-pub(in crate::functions) fn check_stack_depth() -> Result<()> {
+pub(in crate::functions) fn check_stack_depth() -> Result<StackDepthGuard> {
     let marker = 0u8;
     let here = std::ptr::from_ref(&marker).addr();
-    let depth = STACK_BASE.with(|base| {
-        // The stack grows to lower addresses.
-        if here > base.get() {
-            base.set(here);
-        }
-        base.get() - here
-    });
-    if depth > STACK_DEPTH_LIMIT {
+    let Some(base) = STACK_BASE.get() else {
+        STACK_BASE.set(Some(here));
+        return Ok(StackDepthGuard { outermost: true });
+    };
+    // The stack grows to lower addresses. Two calls that the compiler puts in
+    // one frame can have their markers in the other order.
+    if base.saturating_sub(here) > STACK_DEPTH_LIMIT {
         return Err(
             Report::new(ERRCODE_STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
                 .hint(format!(
@@ -928,7 +946,7 @@ pub(in crate::functions) fn check_stack_depth() -> Result<()> {
                 .into(),
         );
     }
-    Ok(())
+    Ok(StackDepthGuard { outermost: false })
 }
 
 #[cfg(test)]
@@ -944,5 +962,54 @@ mod tests {
             // The lexer did not move.
             assert_eq!(lex.token_type, JsonTokenType::ArrayStart);
         }
+    }
+
+    /// An embedder can run the statements of one thread on several stacks.
+    /// Each stack is far from the other one, but no value here is deep.
+    /// The first stack runs again at the end, because the new stack can be
+    /// at a higher or at a lower address.
+    #[test]
+    fn the_depth_is_that_of_the_stack_that_runs() {
+        let (_io, db) = crate::open_database(
+            ":memory:",
+            None,
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = crate::Connection::connect(&db).unwrap();
+        let query = |sql: &str| {
+            let rows = conn.prepare(sql)?.run_collect_rows()?;
+            Ok::<_, crate::Error>(rows[0][0].to_string())
+        };
+        let check = |stack: &str| {
+            for (sql, expected) in [
+                (
+                    "SELECT row_to_json(t)::text FROM (SELECT 1 AS a) t",
+                    r#"{"a":1}"#,
+                ),
+                (
+                    "SELECT json_agg(a)::text FROM (VALUES (1), (2)) AS t(a)",
+                    "[1, 2]",
+                ),
+                ("SELECT '[[1]]'::json::text", "[[1]]"),
+                ("SELECT to_jsonb(ARRAY[1])::text", "[1]"),
+                (
+                    r#"SELECT jsonb_set('{"a":{"b":1}}', '{a,b}', '2')::text"#,
+                    r#"{"a": {"b": 2}}"#,
+                ),
+                (
+                    r#"SELECT ('{"a":[1]}'::jsonb @> '{"a":[1]}'::jsonb)::text"#,
+                    "true",
+                ),
+            ] {
+                assert_eq!(query(sql).unwrap(), expected, "{stack}: {sql}");
+            }
+            let sql = "SELECT (repeat('[', 100000) || repeat(']', 100000))::json";
+            assert_eq!(query(sql).unwrap_err().sqlstate, "54001", "{stack}");
+        };
+        check("the stack of the thread");
+        stacker::grow(8 * STACK_DEPTH_LIMIT, || check("a second stack"));
+        check("the stack of the thread, again");
     }
 }

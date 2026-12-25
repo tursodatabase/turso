@@ -41,6 +41,7 @@ turso_ast = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+stacker = "0.1"
 turso_pg_client = { workspace = true }
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
 

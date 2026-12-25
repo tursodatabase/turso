@@ -112,7 +112,7 @@ expect {
 # PostgreSQL. PostgreSQL fails when the stack of the process is deeper than
 # max_stack_depth (2MB), and parses this value. check_stack_depth in
 # postgres/frontend/functions/json/jsonapi.rs fails when the stack is 1MB deeper
-# than the first call of it on the thread. The number of levels that 1MB
+# than the outermost call of it that still runs. The number of levels that 1MB
 # holds depends on the build: a debug build fails at less than 1000 levels
 # and a release build at less than 4000. Each build fails at 10000 levels.
 @compat-gap "type:json"

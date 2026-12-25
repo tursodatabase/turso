@@ -7403,6 +7403,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+ "stacker",
  "strum",
  "tempfile",
  "tracing",

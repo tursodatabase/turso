@@ -623,7 +623,7 @@ fn datum_to_json_internal(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    jsonapi::check_stack_depth()?;
+    let _depth = jsonapi::check_stack_depth()?;
 
     // A caller does not give a NULL key.
     assert!(!(key_scalar && val.is_null()));

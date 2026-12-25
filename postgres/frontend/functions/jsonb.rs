@@ -674,7 +674,7 @@ fn datum_to_jsonb_internal<'a>(
     outfuncoid: Oid,
     key_scalar: bool,
 ) -> Result<()> {
-    check_stack_depth()?;
+    let _depth = check_stack_depth()?;
 
     let output = |function: Oid| -> Result<Value> {
         call.oid_function_call(function, INVALID_OID, &[val.to_value()])
