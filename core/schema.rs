@@ -2247,6 +2247,7 @@ impl Schema {
                         &table_name,
                         root_page,
                         sql,
+                        crate::MAIN_DB_ID,
                         syms,
                         unbuilt,
                         &|_| None,
@@ -3489,6 +3490,8 @@ impl Schema {
         table_name: &str,
         root_page: i64,
         maybe_sql: Option<&str>,
+        // The database of this schema on the connection that owns `syms`.
+        database_id: usize,
         syms: &SymbolTable,
         unbuilt: &mut UnbuiltViewsAndIndexes,
         // Resolves an attached database name (case-insensitive) to its
@@ -3524,7 +3527,8 @@ impl Schema {
                     // a virtual table is found in the sqlite_schema, but it's no
                     // longer in the in-memory schema. We need to recreate it if
                     // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(name) {
+                    let vtab = if let Some(vtab) = syms.vtabs.get(&(database_id, name.to_string()))
+                    {
                         vtab.clone()
                     } else {
                         // Like SQLite, the module receives the argument text exactly

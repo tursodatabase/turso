@@ -332,6 +332,7 @@ impl LoadStep for SchemaRows {
             table_name,
             root_page,
             sql,
+            crate::MAIN_DB_ID,
             &self.conn.syms.read(),
             unbuilt,
             &attached_database_id,

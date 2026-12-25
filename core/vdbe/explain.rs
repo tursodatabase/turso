@@ -544,6 +544,7 @@ fn insn_to_row(
                 table_name,
                 module_name,
                 args_reg,
+                db,
             } => (
                 "VCreate",
                 *table_name as i64,
@@ -551,7 +552,7 @@ fn insn_to_row(
                 args_reg.unwrap_or(0) as i64,
                 Value::build_text(""),
                 0,
-                format!("table={table_name}, module={module_name}"),
+                format!("db={db}, table={table_name}, module={module_name}"),
             ),
             Insn::VFilter {
                 cursor_id,

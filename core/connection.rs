@@ -563,6 +563,9 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// Virtual tables keyed by their id.
+type VirtualTablesById = HashMap<u64, Arc<VirtualTable>>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -788,10 +791,10 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// Track when each virtual table instance is currently in transaction.
+    /// The virtual tables that are in the current transaction, by table id.
     /// None until the first virtual table transaction, because most
     /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    pub(crate) vtab_txn_states: RwLock<Option<Box<VirtualTablesById>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -3184,6 +3187,7 @@ impl Connection {
                     table_name,
                     *root_page,
                     sql.as_deref(),
+                    crate::MAIN_DB_ID,
                     &syms,
                     &mut unbuilt,
                     &attached_resolver,
@@ -5800,7 +5804,10 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    /// The virtual tables that CREATE VIRTUAL TABLE made on this connection,
+    /// by database id and table name. Tables of the same name in different
+    /// databases are different tables.
+    pub(crate) vtabs: Arc<HashMap<(usize, String), Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
