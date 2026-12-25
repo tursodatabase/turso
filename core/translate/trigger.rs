@@ -167,7 +167,6 @@ pub(super) fn translate_create_trigger(
     }
 
     program.begin_write_on_database(database_id, resolver)?;
-    program.begin_write_operation()?;
 
     // Temp-backed triggers follow SQLite's looser name-resolution rules and may
     // access objects across schemas. Ordinary triggers stay schema-local.
@@ -602,7 +601,6 @@ pub(super) fn translate_drop_trigger(
     let namespace = resolver.resolve_existing_trigger(trigger_name)?;
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
-    program.begin_write_operation()?;
     let normalized_trigger_name =
         normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
 

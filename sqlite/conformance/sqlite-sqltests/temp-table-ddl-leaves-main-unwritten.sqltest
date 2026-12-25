@@ -1,0 +1,17 @@
+@database :memory:
+
+# DDL on the temp database must not begin a write transaction on main.
+# Before the fix, CREATE TEMP TABLE wrote page 1 of the empty main database,
+# so the page size of main could no longer change.
+# MVCC creates main when it begins the read transaction on main, so the page
+# size of main is already fixed when PRAGMA page_size runs (#13156).
+@skip-if mvcc "a read transaction on main creates main in MVCC mode (#13156)"
+test create-temp-table-leaves-main-page-size-open {
+    CREATE TEMP TABLE t(x);
+    PRAGMA page_size = 8192;
+    CREATE TABLE m(x);
+    PRAGMA page_size;
+}
+expect {
+    8192
+}
