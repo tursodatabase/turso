@@ -203,3 +203,22 @@ expect { 1 }
 
 test glob-unenclosed-4 { SELECT glob('a]b', 'a[b'); }
 expect { 0 }
+
+# ASCII text and other text have different matchers, but a set has the same rules in both.
+test glob-set-rules-in-ascii-and-other-text {
+    WITH s(p, t) AS (VALUES
+        ('[z-a]', 'z'), ('[z-a]', 'm'), ('[a-c-e]', '-'), ('[a-c-e]', 'd'),
+        ('[]-a]', '-'), ('[^]a]', ']'), ('[^]a]', 'b'), ('[^^]', '^'), ('[a-c', 'b'))
+    SELECT p, t, t GLOB p, 'é' || t GLOB 'é' || p FROM s;
+}
+expect {
+    [z-a]|z|1|1
+    [z-a]|m|0|0
+    [a-c-e]|-|1|1
+    [a-c-e]|d|0|0
+    []-a]|-|1|1
+    [^]a]|]|0|0
+    [^]a]|b|1|1
+    [^^]|^|0|0
+    [a-c|b|0|0
+}
