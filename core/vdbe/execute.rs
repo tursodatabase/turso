@@ -19146,12 +19146,14 @@ pub(super) fn op_journal_mode(
         Ok(result) => {
             if !matches!(result, InsnFunctionStepResult::IO) {
                 // Reset state if we are done with this instruction
+                state.explicit_checkpoint_guard = None;
                 state.active_op_state.clear();
             }
             Ok(result)
         }
         Err(err) => {
             // Reset state on error
+            state.explicit_checkpoint_guard = None;
             state.active_op_state.clear();
             Err(err)
         }
@@ -19295,6 +19297,17 @@ fn op_journal_mode_inner(
                     .into());
                 }
 
+                // SQLite also refuses to change the mode while another statement of
+                // the connection is active. An open blob handle holds a read lock,
+                // but the guard does not count it.
+                if pager.holds_read_lock() {
+                    return Err(LimboError::StatementsInProgress(
+                        "cannot change the journal mode while another statement is active",
+                    )
+                    .into());
+                }
+                state.explicit_checkpoint_guard =
+                    Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
                 state.active_op_state.journal_mode().new_mode = Some(new_mode);
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Checkpoint;
             }

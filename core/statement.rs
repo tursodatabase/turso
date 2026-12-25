@@ -658,7 +658,7 @@ impl Statement {
     #[inline(never)]
     fn prepare_step(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         if !self.counted_as_active_root && self.origin.is_top_level() {
-            self.connection.start_root_statement()?;
+            self.connection.start_root_statement(self.origin)?;
             self.counted_as_active_root = true;
             // After the root count, so the checkpoint guard's subtraction
             // can only read stale-high (see release_active_root_if_counted).

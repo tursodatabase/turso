@@ -16,10 +16,15 @@ use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::row;
 
 const WAL_DATABASE: &[&str] = &["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"];
+const MVCC_DATABASE: &[&str] = &[
+    "PRAGMA journal_mode = 'mvcc'",
+    "CREATE TABLE t(a)",
+    "INSERT INTO t VALUES (1)",
+];
 
 /// The MV store is installed but not ready at each I/O request of the MVCC setup.
-/// Statements of other connections must be refused, and the setup must still
-/// succeed. The connection that is new has not prepared a statement before the setup.
+/// Other statements must be refused, and the setup must still succeed. The other
+/// connection that is new has not prepared a statement before the setup.
 #[test]
 fn statements_are_refused_during_the_mvcc_setup() {
     let probe = TestFile::new("refused-probe", false);
@@ -80,6 +85,12 @@ fn statements_are_refused_during_the_mvcc_setup() {
                 "{} attached: {result:?}",
                 file.path
             );
+            let result = conn.execute(sql);
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{} {sql}: {result:?}",
+                file.path
+            );
             assert_eq!(switch.run_collect_rows().unwrap()[0][0].to_string(), "mvcc");
             drop(switch);
 
@@ -92,6 +103,101 @@ fn statements_are_refused_during_the_mvcc_setup() {
             assert_healthy(&file.connect(&file.open()), rows);
         }
     }
+}
+
+/// A switch that is busy must not change the mode of the next checkpoint. The
+/// passive checkpoint succeeds while there is a reader, but the `TRUNCATE`
+/// checkpoint of the switch does not.
+#[test]
+fn checkpoint_after_a_busy_switch_uses_its_own_mode() {
+    let file = TestFile::new("busy-checkpoint", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+    for sql in WAL_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    other.execute("BEGIN").unwrap();
+    assert_that!(limbo_exec_rows(&other, "SELECT a FROM t")).is_equal_to(vec![row![1]]);
+
+    let error = conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap_err();
+    assert!(matches!(error, LimboError::Busy), "{error}");
+    let mut stmt = conn.prepare("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "0");
+}
+
+/// SQLite also refuses the switch while another statement is active.
+#[test]
+fn switch_is_refused_while_another_statement_of_the_connection_is_active() {
+    for (name, setup, new_mode) in [
+        ("wal", WAL_DATABASE, "mvcc"),
+        ("mvcc", MVCC_DATABASE, "wal"),
+    ] {
+        for in_checkpoint in [false, true] {
+            let file = TestFile::new(format!("active-{name}-{in_checkpoint}"), false);
+            let db = file.open();
+            let conn = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+            if name == "mvcc" {
+                conn.execute("PRAGMA mvcc_checkpoint_threshold = 1")
+                    .unwrap();
+            }
+
+            let sql = if in_checkpoint {
+                "INSERT INTO t VALUES (zeroblob(6000000))"
+            } else {
+                "INSERT INTO t VALUES (2)"
+            };
+            let mut insert = conn.prepare(sql).unwrap();
+            assert!(matches!(insert.step().unwrap(), StepResult::IO));
+            // Only the checkpoint writes to the database file.
+            while in_checkpoint
+                && !file.io.pending_events().iter().any(|event| {
+                    event.path == file.path
+                        && matches!(event.kind, QueuedIoOpKind::Pwrite | QueuedIoOpKind::Pwritev)
+                })
+            {
+                file.io.step_one().unwrap();
+                assert!(matches!(insert.step().unwrap(), StepResult::IO));
+            }
+
+            let mut switch = conn
+                .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+                .unwrap();
+            let result = switch.step();
+            drop(switch);
+            insert.run_collect_rows().unwrap();
+            drop(insert);
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{}: {result:?}",
+                file.path
+            );
+
+            assert_switch_works(&file, db, conn.clone(), conn, new_mode);
+        }
+    }
+}
+
+#[test]
+fn switch_is_refused_while_a_blob_of_the_connection_is_open() {
+    let file = TestFile::new("open-blob", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (x'0102')").unwrap();
+
+    let blob = conn.blob_open("t", "a", 1, false).unwrap();
+    let error = conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap_err();
+    assert!(
+        matches!(error, LimboError::StatementsInProgress(_)),
+        "{error}"
+    );
+    drop(blob);
+
+    assert_switch_works(&file, db, conn.clone(), conn, "mvcc");
 }
 
 #[test]
@@ -148,6 +254,29 @@ fn statements_of_one_connection_wait_for_the_same_write_of_page1() {
     assert_healthy(&file.connect(&db), vec![]);
     drop((conn, db));
     assert_healthy(&file.connect(&file.open()), vec![]);
+}
+
+/// Runs the switch, then uses and opens the database again.
+fn assert_switch_works(
+    file: &TestFile,
+    db: Arc<Database>,
+    conn: Arc<Connection>,
+    other: Arc<Connection>,
+    new_mode: &str,
+) {
+    conn.execute(format!("PRAGMA journal_mode = '{new_mode}'"))
+        .unwrap();
+    assert_eq!(journal_mode(&conn), new_mode, "{}", file.path);
+    conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
+    conn.execute("DELETE FROM t").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(journal_mode(&other), new_mode, "{}", file.path);
+    assert_healthy(&other, vec![row![2]]);
+    drop((conn, other, db));
+
+    let conn = file.connect(&file.open());
+    assert_eq!(journal_mode(&conn), new_mode, "{}", file.path);
+    assert_healthy(&conn, vec![row![2]]);
 }
 
 fn assert_healthy(conn: &Arc<Connection>, rows: Vec<Vec<crate::assertions::Cell>>) {

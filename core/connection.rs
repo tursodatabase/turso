@@ -5152,9 +5152,16 @@ impl Connection {
         }
     }
 
-    pub(crate) fn start_root_statement(&self) -> Result<()> {
+    pub(crate) fn start_root_statement(&self, origin: StatementOrigin) -> Result<()> {
         let activity = self.statement_activity.lock();
-        if activity.explicit_checkpoint_active {
+        // `PRAGMA journal_mode` keeps its checkpoint guard while it sets up the MV
+        // store. The setup runs statements of the engine on this connection.
+        let is_mvcc_setup = || {
+            origin.is_engine()
+                && (self.db.get_mv_store().as_ref())
+                    .is_some_and(|mv_store| !mv_store.is_bootstrapped())
+        };
+        if activity.explicit_checkpoint_active && !is_mvcc_setup() {
             return Err(LimboError::StatementsInProgress(
                 "cannot start a statement while a checkpoint is active",
             ));

@@ -316,6 +316,8 @@ PRAGMA journal_mode = wal;
 
 Turso supports WAL (Write-Ahead Logging) mode. Rollback journal modes (DELETE, TRUNCATE, PERSIST, MEMORY) are not supported.
 
+A change of the mode returns an error if another statement of the same connection is active.
+
 <Info>
 **Turso Extension**: Turso supports an MVCC journal mode for concurrent writes. MVCC is production ready:
 
