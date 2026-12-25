@@ -786,7 +786,8 @@ The CDC table contains the following columns:
 |--------|------|-------------|
 | change_id | INTEGER | Auto-incrementing unique identifier |
 | change_time | INTEGER | Unix epoch timestamp |
-| change_type | INTEGER | 1 (INSERT), 0 (UPDATE), -1 (DELETE) |
+| change_txn_id | INTEGER | Identifier that all records of one transaction share |
+| change_type | INTEGER | 1 (INSERT), 0 (UPDATE), -1 (DELETE), 2 (COMMIT) |
 | table_name | TEXT | Name of the changed table |
 | id | varies | Primary key/rowid of the changed row |
 | before | BLOB | Row data before the change (modes: before, full) |
@@ -806,7 +807,7 @@ UPDATE users SET name = 'Alicia' WHERE id = 1;
 DELETE FROM users WHERE id = 1;
 
 -- Query the changes
-SELECT change_type, table_name, id FROM turso_cdc;
+SELECT change_type, table_name, id FROM turso_cdc WHERE table_name = 'users';
 -- 1  | users | 1    (INSERT)
 -- 0  | users | 1    (UPDATE)
 -- -1 | users | 1    (DELETE)
@@ -819,6 +820,8 @@ PRAGMA capture_data_changes_conn('off');
 ```
 
 CDC respects transaction boundaries. Changes are only recorded when a transaction commits. If a transaction rolls back, no CDC entries are created.
+
+A transaction that captured changes ends with one COMMIT record (`change_type = 2`). This includes a transaction that starts with `SAVEPOINT` and commits with the `RELEASE` of that savepoint. A `COMMIT` or `RELEASE` that fails and leaves the transaction open writes no COMMIT record. Inside a transaction that captured changes, a statement that turns off CDC, uses another CDC table, or renames the CDC table returns an error, and the transaction stays open. If the transaction drops the CDC table, it no longer has captured changes, unless a `ROLLBACK TO` can still bring them back.
 
 ## Encryption
 

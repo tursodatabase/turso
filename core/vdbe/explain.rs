@@ -2260,6 +2260,18 @@ fn insn_to_row(
                     format!("auto_commit={auto_commit}, rollback={rollback}")
                 },
             ),
+            Insn::BeginCommitRecord {
+                savepoint,
+                target_pc,
+            } => (
+                "BeginCommitRecord",
+                0,
+                target_pc.as_debug_int() as i64,
+                0,
+                Value::build_text(savepoint.clone().unwrap_or_default()),
+                0,
+                format!("begin COMMIT record; if no commit goto {}", target_pc.as_debug_int()),
+            ),
             Insn::Savepoint { op, name } => (
                 "Savepoint",
                 0,

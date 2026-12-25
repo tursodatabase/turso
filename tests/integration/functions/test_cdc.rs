@@ -1,8 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rusqlite::types::Value;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::types::ImmutableRecord;
-use turso_core::CDC_VERSION_CURRENT;
+use turso_core::vdbe::execute::TransactionYieldPoint;
+use turso_core::{StepResult, CDC_VERSION_CURRENT};
 
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, limbo_exec_rows_fallible, TempDatabase};
@@ -1868,7 +1872,7 @@ fn test_cdc_v2_commit_record_fields(db: TempDatabase) {
     assert_eq!(commit[8], Value::Null);
 }
 
-// Note: is_autocommit() and conn_txn_id() are internal functions and cannot be
+// Note: is_autocommit(), conn_txn_id() and take_conn_txn_id() are internal functions and cannot be
 // called from user SQL. They are tested indirectly through the CDC record tests.
 
 #[turso_macros::test]
@@ -2008,6 +2012,295 @@ fn test_cdc_v2_no_change_commit_then_rollback(db: TempDatabase) {
         .has_length(2)
         .column(0)
         .does_not_contain(Cell::from(-1));
+}
+
+/// A failed statement leaves no CDC rows in the open transaction. The
+/// transaction captured nothing else, so its COMMIT writes no record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_failed_statement_then_commit_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y UNIQUE)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, 1)")
+        .expect_err("the second row violates the UNIQUE constraint");
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(cdc_row_count(&conn), 0);
+}
+
+/// In MVCC mode the commit of an autocommit write waits for an open reader. The
+/// write has its own COMMIT record already, so the next statement or transaction
+/// starts with no captured change.
+#[turso_macros::test(mvcc)]
+fn test_cdc_write_with_open_reader_is_its_own_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (50), (51)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    for sql in [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+        "BEGIN",
+        "COMMIT",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "SAVEPOINT s",
+        "INSERT INTO t VALUES (3)",
+        "ROLLBACK TO s",
+        "RELEASE s",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(reader);
+
+    let row = |values: [Option<i64>; 4]| -> Vec<Value> {
+        values
+            .map(|value| value.map_or(Value::Null, Value::Integer))
+            .to_vec()
+    };
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT change_id, change_txn_id, change_type, id FROM turso_cdc ORDER BY change_id"
+        ),
+        vec![
+            row([Some(1), Some(1), Some(1), Some(1)]),
+            row([Some(2), Some(1), Some(2), None]),
+            row([Some(3), Some(3), Some(1), Some(2)]),
+            row([Some(4), Some(3), Some(2), None]),
+        ]
+    );
+}
+
+/// An autocommit `INSERT ... RETURNING` writes its COMMIT record before it returns
+/// its rows. A transaction that starts while rows are left captured nothing.
+#[turso_macros::test(mvcc)]
+fn test_cdc_begin_before_last_returning_row_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut writer = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+        .unwrap();
+    assert!(matches!(writer.step().unwrap(), StepResult::Row));
+    conn.execute("BEGIN").unwrap();
+    writer.run_ignore_rows().unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+        vec![
+            v2_row(1, "t", 1, None, None, None),
+            v2_row(1, "t", 2, None, None, None),
+            v2_commit(),
+        ]
+    );
+}
+
+/// A COMMIT that fails on a deferred foreign key leaves the transaction open.
+/// Only the COMMIT that succeeds writes a COMMIT record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_refused_by_foreign_key_writes_no_record(db: TempDatabase) {
+    assert_only_successful_commit_writes_record(&db, "BEGIN", "COMMIT");
+}
+
+/// A RELEASE of the savepoint that started the transaction commits it, so it
+/// follows the same rule as COMMIT.
+#[turso_macros::test(mvcc)]
+fn test_cdc_release_refused_by_foreign_key_writes_no_record(db: TempDatabase) {
+    assert_only_successful_commit_writes_record(&db, "SAVEPOINT s1", "RELEASE s1");
+}
+
+/// Runs `commit` twice in one transaction. The first one fails, because a
+/// deferred foreign key has no parent row.
+fn assert_only_successful_commit_writes_record(db: &TempDatabase, begin: &str, commit: &str) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c (x INTEGER PRIMARY KEY, \
+         y REFERENCES p(x) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let child = v2_row(1, "c", 1, None, None, None);
+    let parent = v2_row(1, "p", 5, None, None, None);
+    let cdc_rows =
+        || normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1"));
+
+    conn.execute(begin).unwrap();
+    conn.execute("INSERT INTO c VALUES (1, 5)").unwrap();
+    conn.execute(commit)
+        .expect_err("the child row has no parent row");
+    assert_eq!(cdc_rows(), vec![child.clone()]);
+
+    conn.execute("INSERT INTO p VALUES (5)").unwrap();
+    conn.execute(commit).unwrap();
+    assert_eq!(cdc_rows(), vec![child, parent, v2_commit()]);
+}
+
+/// A COMMIT that is refused because a write statement still runs leaves the
+/// transaction open, and must leave no COMMIT record in it.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_refused_by_running_write_writes_no_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let cdc_rows =
+        || normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1"));
+
+    conn.execute("BEGIN").unwrap();
+    let mut writer = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+        .unwrap();
+    assert!(matches!(writer.step().unwrap(), StepResult::Row));
+    conn.execute("COMMIT")
+        .expect_err("a write statement is still running");
+    while !matches!(writer.step().unwrap(), StepResult::Done) {}
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        cdc_rows(),
+        vec![
+            v2_row(1, "t", 1, None, None, None),
+            v2_row(1, "t", 2, None, None, None),
+            v2_commit(),
+        ]
+    );
+}
+
+/// A COMMIT that was compiled while the CDC table was missing writes its record
+/// after another connection created the table again.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_prepared_without_cdc_table_writes_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    let create_cdc_table = limbo_exec_rows(
+        &conn,
+        "SELECT sql FROM sqlite_schema WHERE name = 'turso_cdc'",
+    );
+    let Value::Text(create_cdc_table) = &create_cdc_table[0][0] else {
+        panic!("expected SQL text, got {create_cdc_table:?}");
+    };
+    conn.execute("DROP TABLE turso_cdc").unwrap();
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    db.connect_limbo().execute(create_cdc_table).unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    commit.run_ignore_rows().unwrap();
+
+    assert_eq!(
+        normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+        vec![v2_row(1, "t", 1, None, None, None), v2_commit()]
+    );
+}
+
+/// COMMIT writes its record to the current CDC table. A transaction that
+/// captured changes must thus refuse a statement that turns off CDC or that
+/// changes or renames the table. The statements are compiled before the
+/// transaction starts, so the check must run with the statement.
+#[turso_macros::test(mvcc)]
+fn test_cdc_table_change_refused_after_captured_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    for (begin, commit) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        for change in [
+            "PRAGMA capture_data_changes_conn('off')",
+            "PRAGMA capture_data_changes_conn('id,other_cdc')",
+            "ALTER TABLE turso_cdc RENAME TO other_cdc",
+        ] {
+            let mut change_stmt = conn.prepare(change).unwrap();
+            conn.execute(begin).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let err = change_stmt.run_ignore_rows().expect_err(change).to_string();
+            assert!(
+                err.contains("in a transaction that captured changes"),
+                "{change}: {err}"
+            );
+            // The transaction stays open, and CDC stays on.
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute(commit).unwrap();
+
+            assert_eq!(
+                normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+                vec![
+                    v2_row(1, "t", 1, None, None, None),
+                    v2_row(-1, "t", 1, None, None, None),
+                    v2_commit(),
+                ],
+                "{begin}; {change}; {commit}"
+            );
+            conn.execute("DELETE FROM turso_cdc").unwrap();
+        }
+    }
+}
+
+/// An autocommit statement wrote its own COMMIT record, so an open reader does
+/// not stop a later statement that turns off CDC.
+#[turso_macros::test(mvcc)]
+fn test_cdc_turned_off_while_reader_is_open(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('off')")
+        .unwrap();
+    drop(reader);
+
+    assert!(conn.get_capture_data_changes_info().is_none());
+}
+
+/// The COMMIT record of an autocommit write closed its changes, also while an open
+/// reader delays its commit. So a new transaction can turn off CDC.
+#[turso_macros::test(mvcc)]
+fn test_cdc_turned_off_in_transaction_after_write_with_open_reader(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (50), (51)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('off')")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    drop(reader);
+
+    assert!(conn.get_capture_data_changes_info().is_none());
 }
 
 #[turso_macros::test]
@@ -3239,5 +3532,150 @@ fn test_cdc_order_upsert_do_update_rowid_change_fk_cascade_parent_before_child(d
             (1, "parent".to_string(), 2),
             (0, "child".to_string(), 10),
         ]
+    );
+}
+
+/// Yields once, at the start of the first `Transaction` instruction.
+#[derive(Debug, Default)]
+struct YieldAtTransaction(AtomicBool);
+
+impl YieldInjector for YieldAtTransaction {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == TransactionYieldPoint::BeforeStart.point() && !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// A COMMIT or RELEASE can wait for I/O while it writes its record. No other
+/// write can start then, because it would make the commit fail after the record
+/// is written. When the waiting statement is dropped, the transaction stays
+/// open, and the next one writes the only record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_commit_that_waits_writes_one_record(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    for (begin, end) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        for drop_waiting in [false, true] {
+            conn.execute(begin).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            let mut waiting = conn.prepare(end).unwrap();
+            conn.set_yield_injector(Some(Arc::new(YieldAtTransaction::default())));
+            assert!(matches!(waiting.step().unwrap(), StepResult::Yield));
+            conn.set_yield_injector(None);
+
+            conn.execute("INSERT INTO t VALUES (2)")
+                .expect_err("the commit is still writing its record");
+            if drop_waiting {
+                drop(waiting);
+                conn.execute(end).unwrap();
+            } else {
+                waiting.run_ignore_rows().unwrap();
+            }
+
+            assert!(conn.get_auto_commit());
+            assert_eq!(
+                normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc ORDER BY 1")),
+                vec![v2_row(1, "t", 1, None, None, None), v2_commit()],
+                "{end}, drop_waiting = {drop_waiting}"
+            );
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute("DELETE FROM turso_cdc").unwrap();
+        }
+    }
+}
+
+/// A COMMIT whose change id conflicts with another connection takes a new change
+/// id, and still writes its record.
+#[test]
+fn test_cdc_commit_that_retries_its_change_id_writes_one_record() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let setup = db.connect_limbo();
+    setup
+        .execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let mut retries = 0;
+    for commit_after_steps in 1..60 {
+        let [conn, other] = [1, 2].map(|id| {
+            let conn = db.connect_limbo();
+            conn.execute("PRAGMA capture_data_changes_conn('id')")
+                .unwrap();
+            conn.execute("BEGIN CONCURRENT").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES ({id})"))
+                .unwrap();
+            conn
+        });
+        // With a row for the CDC table in sqlite_sequence, the conflict is an
+        // error of COMMIT, not a retry.
+        setup.execute("DELETE FROM sqlite_sequence").unwrap();
+
+        let other_commit = other.clone();
+        let committed = AtomicBool::new(false);
+        conn.set_progress_handler(
+            commit_after_steps,
+            Some(Box::new(move || {
+                if !committed.swap(true, Ordering::SeqCst) {
+                    other_commit.execute("COMMIT").unwrap();
+                }
+                false
+            })),
+        );
+        let commit = conn.execute("COMMIT");
+        conn.set_progress_handler(0, None);
+        if !other.get_auto_commit() {
+            other.execute("COMMIT").unwrap();
+        }
+        retries += conn.sequence_inner_retries();
+
+        let count = |id: i64| {
+            limbo_exec_rows(
+                &setup,
+                &format!(
+                    "SELECT count(*) FROM turso_cdc WHERE change_type = 2 AND change_txn_id =
+                     (SELECT change_txn_id FROM turso_cdc WHERE id = {id})"
+                ),
+            )
+        };
+        if commit.is_ok() {
+            assert_eq!(
+                [count(1), count(2)],
+                [1, 1].map(|n| vec![vec![Value::Integer(n)]]),
+                "the other COMMIT ran after {commit_after_steps} steps"
+            );
+        } else {
+            conn.execute("ROLLBACK").unwrap();
+        }
+        setup.execute("DELETE FROM t").unwrap();
+        setup.execute("DELETE FROM turso_cdc").unwrap();
+    }
+    assert!(retries > 0, "no COMMIT retried its change id");
+}
+
+/// The COMMIT record also reaches a materialized view that reads the CDC table.
+#[turso_macros::test(views)]
+fn test_cdc_commit_record_updates_materialized_view(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+    conn.execute(
+        "CREATE MATERIALIZED VIEW commits AS SELECT change_id FROM turso_cdc WHERE change_type = 2",
+    )
+    .unwrap();
+    conn.execute("DELETE FROM turso_cdc").unwrap();
+
+    for (begin, end) in [("BEGIN", "COMMIT"), ("SAVEPOINT s1", "RELEASE s1")] {
+        conn.execute(begin).unwrap();
+        conn.execute("INSERT INTO t VALUES (NULL)").unwrap();
+        conn.execute(end).unwrap();
+    }
+
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT count(*) FROM commits"),
+        vec![vec![Value::Integer(2)]]
     );
 }

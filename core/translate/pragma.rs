@@ -22,7 +22,7 @@ use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
 use crate::storage::sqlite3_ondisk::CacheSize;
 use crate::storage::wal::CheckpointMode;
-use crate::translate::emitter::{Resolver, TransactionMode};
+use crate::translate::emitter::{emit_check_can_change_cdc_table, Resolver, TransactionMode};
 use crate::translate::plan::BitSet;
 use crate::util::{
     normalize_ident, parse_signed_number, parse_string, IOExt as _,
@@ -605,6 +605,19 @@ fn update_pragma(
                 .as_ref()
                 .map(|i| i.table.to_string())
                 .unwrap_or_default();
+            if connection
+                .get_capture_data_changes_info()
+                .as_ref()
+                .is_some_and(|current| {
+                    !crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &current.table,
+                        &cdc_table_name,
+                    )
+                })
+            {
+                emit_check_can_change_cdc_table(program);
+            }
             program.emit_insn(Insn::InitCdcVersion {
                 cdc_table_name,
                 version: CDC_VERSION_CURRENT,

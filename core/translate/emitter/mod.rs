@@ -1737,7 +1737,7 @@ fn emit_cdc_commit_insns(
     resolver: &Resolver,
     cdc_cursor_id: usize,
 ) -> Result<()> {
-    // v2 COMMIT record: (NULL, unixepoch(), conn_txn_id(-1), 2, NULL, NULL, NULL, NULL, NULL)
+    // v2 COMMIT record: (NULL, unixepoch(), take_conn_txn_id(), 2, NULL, NULL, NULL, NULL, NULL)
     let regs = program.alloc_registers(9);
     // reg+0: NULL (change_id, autoincrement)
     program.emit_insn(Insn::Null {
@@ -1756,17 +1756,15 @@ fn emit_cdc_commit_insns(
         func: unixepoch_fn_ctx,
     });
 
-    // reg+2: change_txn_id = conn_txn_id(-1)
-    // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
-    let minus_one_reg = program.alloc_register();
-    program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx =
-        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
+    // reg+2: change_txn_id = take_conn_txn_id(), which is -1 when nothing was captured.
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        start_reg: 0,
         dest: crate::vdbe::insn::to_u32(regs + 2),
-        func: conn_txn_id_fn_ctx,
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::TakeConnTxnId),
+            0,
+        ),
     });
 
     // reg+3: change_type = 2 (COMMIT)
@@ -1826,15 +1824,7 @@ pub(super) fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx =
-        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
-    let autocommit_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: crate::vdbe::insn::to_u32(autocommit_reg),
-        func: is_autocommit_fn_ctx,
-    });
+    let autocommit_reg = emit_is_autocommit(program);
 
     // IfNot jumps when reg == 0 (not autocommit). Skip the COMMIT in that case.
     let skip_label = program.allocate_label();
@@ -1849,25 +1839,7 @@ pub(super) fn emit_cdc_autocommit_commit(
         None => {
             // A trigger or FK action fired during this statement may have captured a row
             // elsewhere. Only write the COMMIT record when something was actually captured.
-            let minus_one_reg = program.alloc_register();
-            program.emit_int(-1, minus_one_reg);
-            let txn_id_reg = program.alloc_register();
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-                dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx::new(
-                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    1,
-                ),
-            });
-            program.emit_insn(Insn::Eq {
-                lhs: txn_id_reg,
-                rhs: minus_one_reg,
-                target_pc: skip_label,
-                flags: crate::vdbe::insn::CmpInsFlags::default(),
-                collation: CollationSeq::BINARY,
-            });
+            emit_jump_if_nothing_captured(program, skip_label);
             let (cursor_id, _) =
                 prepare_cdc_if_necessary(program, resolver.schema(), crate::MAIN_DB_ID, None)?
                     .expect("CDC is active, so prepare_cdc_if_necessary must return a cursor");
@@ -1882,8 +1854,9 @@ pub(super) fn emit_cdc_autocommit_commit(
     Ok(())
 }
 
-/// Emit the CDC COMMIT record for an explicit `COMMIT` statement, gated on the transaction
-/// having actually captured a change.
+/// Emit the CDC COMMIT record (v2 only) for a statement that ends an explicit transaction:
+/// `COMMIT`, or the `RELEASE` of `released_savepoint`. It is gated on the transaction having
+/// actually captured a change, and on the statement committing the transaction.
 ///
 /// Data-modifying statements always establish a write transaction before reaching their CDC
 /// emission, but an explicit `COMMIT` does not: for an empty or read-only transaction the
@@ -1902,7 +1875,95 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     program: &mut ProgramBuilder,
     schema: &Schema,
     resolver: &Resolver,
+    released_savepoint: Option<&str>,
 ) -> Result<()> {
+    let cdc_info = program.capture_data_changes_info().as_ref();
+    if !cdc_info.is_some_and(|info| info.cdc_version().has_commit_record()) {
+        return Ok(());
+    }
+
+    // Skip the whole record (including the CDC OpenWrite) when no change was captured.
+    let skip_label = program.allocate_label();
+    emit_jump_if_nothing_captured(program, skip_label);
+
+    // A COMMIT or RELEASE that fails can leave the transaction open, and then
+    // the record would stay in it.
+    program.emit_insn(Insn::BeginCommitRecord {
+        savepoint: released_savepoint.map(str::to_string),
+        target_pc: skip_label,
+    });
+
+    // The CDC record write needs a transaction; joins the open one (keeping its mode) if any.
+    program.emit_insn(Insn::Transaction {
+        db: crate::MAIN_DB_ID,
+        tx_mode: TransactionMode::Write,
+        schema_cookie: schema.schema_version,
+    });
+
+    // The transaction can drop the CDC table, and the captured changes with it. Then there is
+    // nothing to close. The Transaction above still checks the schema cookie, so a prepared
+    // statement is compiled again when the table is back.
+    let has_cdc_table = program
+        .capture_data_changes_info()
+        .table()
+        .is_some_and(|table| schema.get_table(NamespaceId::ROOT, table).is_some());
+    if has_cdc_table {
+        // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
+        if let Some((cdc_cursor_id, _)) =
+            prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
+        {
+            emit_cdc_commit_insns(program, resolver, cdc_cursor_id)?;
+        }
+    }
+
+    program.preassign_label_to_next_insn(skip_label);
+    Ok(())
+}
+
+/// Emits an error for a statement that turns off CDC, or changes or renames its table, when the
+/// open transaction captured changes. `emit_cdc_explicit_commit_insns` writes the COMMIT record to
+/// the table that the capture setting names at COMMIT, so that must still be the table that has the
+/// changes.
+///
+/// Emit this before the statement writes anything.
+pub(super) fn emit_check_can_change_cdc_table(program: &mut ProgramBuilder) {
+    let ok_label = program.allocate_label();
+    let autocommit_reg = emit_is_autocommit(program);
+    program.emit_insn(Insn::If {
+        reg: autocommit_reg,
+        target_pc: ok_label,
+        jump_if_null: false,
+    });
+    emit_jump_if_nothing_captured(program, ok_label);
+    program.emit_insn(Insn::Halt {
+        constraint_info: None,
+        err_code: crate::error::SQLITE_ERROR,
+        description: CompactString::const_new(
+            "cannot turn off CDC or change its table in a transaction that captured changes",
+        ),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
+        description_reg: None,
+    });
+    program.preassign_label_to_next_insn(ok_label);
+}
+
+/// Returns the register of a flag that is 1 outside an explicit transaction, and 0 inside one.
+fn emit_is_autocommit(program: &mut ProgramBuilder) -> usize {
+    let autocommit_reg = program.alloc_register();
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: 0,
+        dest: crate::vdbe::insn::to_u32(autocommit_reg),
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
+            0,
+        ),
+    });
+    autocommit_reg
+}
+
+/// Emits a jump to `target_pc` when the current transaction captured no change.
+fn emit_jump_if_nothing_captured(program: &mut ProgramBuilder, target_pc: BranchOffset) {
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
     let txn_id_reg = program.alloc_register();
@@ -1915,35 +1976,13 @@ pub(super) fn emit_cdc_explicit_commit_insns(
             1,
         ),
     });
-
-    // Skip the whole record (including the CDC OpenWrite) when no change was captured.
-    // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the
-    // opcode is an idempotent get-or-set, the second call returns the same value we gated on.
-    let skip_label = program.allocate_label();
     program.emit_insn(Insn::Eq {
         lhs: txn_id_reg,
         rhs: minus_one_reg,
-        target_pc: skip_label,
-        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        target_pc,
+        flags: CmpInsFlags::default(),
         collation: CollationSeq::BINARY,
     });
-
-    // The CDC record write needs a transaction; joins the open one (keeping its mode) if any.
-    program.emit_insn(Insn::Transaction {
-        db: crate::MAIN_DB_ID,
-        tx_mode: TransactionMode::Write,
-        schema_cookie: schema.schema_version,
-    });
-
-    // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
-    if let Some((cdc_cursor_id, _)) =
-        prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
-    {
-        emit_cdc_commit_insns(program, resolver, cdc_cursor_id)?;
-    }
-
-    program.preassign_label_to_next_insn(skip_label);
-    Ok(())
 }
 
 /// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.

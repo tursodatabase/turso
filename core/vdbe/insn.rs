@@ -1226,6 +1226,20 @@ pub enum Insn {
         read_only: bool,
     },
 
+    /// Start the write of the CDC COMMIT record of the COMMIT, or of the RELEASE
+    /// of `savepoint`, that follows. Until that instruction, this statement is
+    /// the active writer. So no other statement can make the commit fail after
+    /// the record is written, and an error or a reset removes the record.
+    ///
+    /// Jump to `target_pc` if that instruction would not commit now: no
+    /// transaction is open, its state does not allow the commit, or `savepoint`
+    /// did not start it. This instruction reports no error, because the
+    /// instruction that commits reports it.
+    BeginCommitRecord {
+        savepoint: Option<String>, // P4
+        target_pc: BranchOffset,   // P2
+    },
+
     /// Execute a named savepoint operation.
     Savepoint {
         op: SavepointOp,
@@ -2569,6 +2583,7 @@ impl InsnVariants {
             InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
+            InsnVariants::BeginCommitRecord => execute::op_begin_commit_record,
             InsnVariants::Savepoint => execute::op_savepoint,
             InsnVariants::Goto => execute::op_goto,
             InsnVariants::Gosub => execute::op_gosub,

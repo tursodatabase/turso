@@ -3940,7 +3940,7 @@ fn open_named_savepoint_frames_on_wal_pager(
             frame.name.clone(),
             db_size,
             frame.starts_transaction,
-            frame.deferred_fk_violations,
+            frame.rollback_values.deferred_fk_violations,
         )?;
     }
     Ok(IOResult::Done(()))
@@ -3965,7 +3965,7 @@ fn open_connection_named_savepoints_for_db(
                     tx_id,
                     frame.name.clone(),
                     frame.starts_transaction,
-                    frame.deferred_fk_violations,
+                    frame.rollback_values.deferred_fk_violations,
                 );
             }
             Ok(IOResult::Done(()))
@@ -4013,7 +4013,7 @@ fn mirror_named_savepoint_to_active_non_main_databases(
                             tx_id,
                             frame.name.clone(),
                             frame.starts_transaction,
-                            frame.deferred_fk_violations,
+                            frame.rollback_values.deferred_fk_violations,
                         );
                     }
                     SavepointMirror::Release(name) => {
@@ -4643,11 +4643,8 @@ fn op_transaction_inner(
                             return Ok(state.suspend_on_io(io));
                         }
                     } else if statement_writes_db && in_explicit_txn {
-                        if !state.has_stmt_transaction {
-                            state.has_stmt_transaction = true;
-                            state.fk_deferred_violations_when_stmt_started =
-                                connection.deferred_fk_violations();
-                            state.clear_fk_immediate_violations();
+                        if state.stmt_rollback_values.is_none() {
+                            state.start_stmt_transaction(connection);
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
                             // Attached MVCC DB: open an MvStore savepoint.
@@ -4696,7 +4693,7 @@ fn op_transaction_inner(
                     // such as SQLITE_FULL that error_forces_txn_rollback lists
                     // would roll back the whole transaction instead of only
                     // this statement.
-                    if in_explicit_txn && state.has_stmt_transaction {
+                    if in_explicit_txn && state.stmt_rollback_values.is_some() {
                         state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
                     }
                 }
@@ -4774,6 +4771,8 @@ pub(super) fn op_auto_commit(
         insn
     );
 
+    return_if_io!(state, end_commit_record(program, state, connection, pager));
+
     // Main DB's MvStore drives the commit/rollback routing.  The attach-time
     // journal-mode compatibility check ensures all attached DBs match, so
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
@@ -4835,19 +4834,13 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
-            return Err(LimboError::StatementsInProgress(match tx_op {
-                TxOp::Commit => "cannot commit transaction",
-                TxOp::Rollback => "cannot rollback transaction",
-                TxOp::Begin => unreachable!("guard only matches Commit | Rollback"),
-            })
-            .into());
-        }
-
         match tx_op {
             TxOp::Rollback => {
+                if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+                    return Err(
+                        LimboError::StatementsInProgress("cannot rollback transaction").into(),
+                    );
+                }
                 if let Some(mv_store) = mv_store.as_ref() {
                     if let Some(tx_id) = conn.get_mv_tx_id() {
                         mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
@@ -4870,21 +4863,16 @@ pub(super) fn op_auto_commit(
                 conn.set_cdc_transaction_id(-1);
             }
             TxOp::Commit => {
-                if conn.tx_is_poisoned() {
-                    // A write statement inside BEGIN was reset/dropped before
-                    // it reached Done, and there was no statement savepoint to
-                    // undo only that statement. Letting COMMIT proceed would
-                    // persist a partial statement, so COMMIT rolls back the
-                    // whole transaction and reports the abandoned write.
-                    conn.rollback_manual_txn_cleanup(pager, true);
-                    vtab_rollback_all(&conn)?;
-                    return Err(LimboError::TxError(
-                        "cannot commit - an unfinished write statement was abandoned".to_string(),
-                    )
-                    .into());
+                if let Err(err) = check_can_commit(&conn) {
+                    if matches!(err, LimboError::TxError(_)) {
+                        // An abandoned write cannot be undone alone, so COMMIT
+                        // rolls back the whole transaction. The other errors
+                        // leave it open.
+                        conn.rollback_manual_txn_cleanup(pager, true);
+                        vtab_rollback_all(&conn)?;
+                    }
+                    return Err(err.into());
                 }
-                // Pre-check deferred FKs; leave tx open and do NOT clear violations
-                check_deferred_fk_on_commit(&conn)?;
                 vtab_commit_all(&conn)?;
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_tx_read_only(false);
@@ -4962,6 +4950,41 @@ pub(super) fn op_auto_commit(
     Ok(res)
 }
 
+pub(super) fn op_begin_commit_record(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        BeginCommitRecord {
+            savepoint,
+            target_pc
+        },
+        insn
+    );
+    turso_assert!(
+        !state.is_active_write,
+        "a statement starts its COMMIT record only once"
+    );
+    let commits = !connection.get_auto_commit()
+        && savepoint
+            .as_deref()
+            .is_none_or(|name| connection.release_commits_transaction(name))
+        && check_can_commit(connection).is_ok();
+    if !commits {
+        state.pc = target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    return_if_io!(state, state.begin_statement(connection, pager, true));
+    connection.n_active_writes.fetch_add(1, Ordering::SeqCst);
+    state.is_active_write = true;
+    state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub(super) fn op_savepoint(
     program: &Program,
     state: &mut ProgramState,
@@ -4970,6 +4993,7 @@ pub(super) fn op_savepoint(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Savepoint { op, name }, insn);
+    return_if_io!(state, end_commit_record(program, state, connection, pager));
     let conn = connection.clone();
     let mv_store = conn.mv_store();
 
@@ -5026,7 +5050,7 @@ pub(super) fn op_savepoint(
             conn.with_savepoint_schema_snapshot(
                 |main_schema_snapshot, temp_schema_snapshot, staged_schema_snapshot| {
                     let starts_transaction = conn.auto_commit.load(Ordering::SeqCst);
-                    let deferred_fk_violations = conn.deferred_fk_violations();
+                    let rollback_values = conn.rollback_values();
 
                     if let Some(mv_store) = mv_store.as_ref() {
                         let tx_id = if let Some(tx_id) = conn.get_mv_tx_id() {
@@ -5053,7 +5077,7 @@ pub(super) fn op_savepoint(
                             tx_id,
                             name.clone(),
                             starts_transaction,
-                            deferred_fk_violations,
+                            rollback_values.deferred_fk_violations,
                         );
                     } else {
                         // TODO: SQLite's SAVEPOINT takes no locks and no
@@ -5079,13 +5103,13 @@ pub(super) fn op_savepoint(
                             name.clone(),
                             db_size,
                             starts_transaction,
-                            deferred_fk_violations,
+                            rollback_values.deferred_fk_violations,
                         )?;
                     }
                     let frame = crate::connection::NamedSavepointFrame {
                         name: name.clone(),
                         starts_transaction,
-                        deferred_fk_violations,
+                        rollback_values,
                         main_schema_snapshot,
                         temp_schema_snapshot,
                         staged_schema_snapshot,
@@ -5143,6 +5167,12 @@ pub(super) fn op_savepoint(
             if !matches!(state.commit_state, CommitState::Ready) {
                 return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
             }
+            if conn.release_commits_transaction(name) {
+                // The savepoints stay until the commit succeeds, because a commit
+                // that fails, for example on a deferred foreign key, leaves the
+                // transaction open.
+                return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+            }
             let release_result = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
                     Some(tx_id) => mv_store.release_named_savepoint(tx_id, name)?,
@@ -5160,26 +5190,14 @@ pub(super) fn op_savepoint(
                     .into());
                 }
                 SavepointResult::Release => {
-                    let _ = conn.release_named_savepoint_frame(name);
+                    conn.release_named_savepoint_frame(name);
                     mirror_named_savepoint_to_active_non_main_databases(
                         &conn,
                         SavepointMirror::Release(name),
                     )?;
                 }
                 SavepointResult::Commit => {
-                    let _ = conn.release_named_savepoint_frame(name);
-                    mirror_named_savepoint_to_active_non_main_databases(
-                        &conn,
-                        SavepointMirror::Release(name),
-                    )?;
-                    // This means that releasing the savepoint caused the transaction to commit, so we need to auto-commit here.
-                    return op_auto_commit(
-                        program,
-                        state,
-                        &release_commit_insn(),
-                        connection,
-                        pager,
-                    );
+                    unreachable!("RELEASE {name} commits in the storage but not in the connection")
                 }
             }
 
@@ -5187,7 +5205,7 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
         SavepointOp::RollbackTo => {
-            let deferred_fk_snapshot = if let Some(mv_store) = mv_store.as_ref() {
+            let rolled_back = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
                     Some(tx_id) => mv_store.rollback_to_named_savepoint(tx_id, name)?,
                     None => None,
@@ -5196,19 +5214,18 @@ pub(super) fn op_savepoint(
                 pager.rollback_to_named_savepoint(name)?
             };
 
-            let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
+            if rolled_back.is_none() {
                 mark_unlikely();
                 return Err(LimboError::UndefinedSavepoint {
                     name: name.to_string(),
                 }
                 .into());
-            };
+            }
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
                 &conn,
                 SavepointMirror::Rollback(name),
             )?;
-            conn.restore_deferred_fk_violations(deferred_fk_snapshot);
 
             // Restore all in-memory schemas (main, temp, attached) from the
             // frame's snapshot. The mirror call above rolled back on-disk
@@ -5259,6 +5276,22 @@ pub(super) fn op_savepoint(
     }
 }
 
+/// Ends the write that `Insn::BeginCommitRecord` started. Does nothing when the
+/// statement wrote no COMMIT record.
+fn end_commit_record(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> IOResultOr<()> {
+    if state.is_active_write {
+        // A materialized view can read the CDC table.
+        crate::return_if_io!(program.maintain_views_for_kept_changes(state, connection, pager));
+        state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+    }
+    Ok(IOResult::Done(()))
+}
+
 fn release_commit_insn() -> Insn {
     Insn::AutoCommit {
         auto_commit: true,
@@ -5268,11 +5301,23 @@ fn release_commit_insn() -> Insn {
     }
 }
 
-fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
-    if !conn.foreign_keys_enabled() {
-        return Ok(());
+/// Returns the error of a COMMIT that the state of the open transaction does not
+/// allow. Changes no state.
+fn check_can_commit(conn: &Connection) -> Result<()> {
+    if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+        return Err(LimboError::StatementsInProgress(
+            "cannot commit transaction",
+        ));
     }
-    if conn.deferred_fk_violations().total() > 0 {
+    if conn.tx_is_poisoned() {
+        // A write statement inside BEGIN was reset/dropped before it reached
+        // Done, and there was no statement savepoint to undo only that
+        // statement. Letting COMMIT proceed would persist a partial statement.
+        return Err(LimboError::TxError(
+            "cannot commit - an unfinished write statement was abandoned".to_string(),
+        ));
+    }
+    if conn.foreign_keys_enabled() && conn.deferred_fk_violations().total() > 0 {
         return Err(LimboError::ForeignKeyConstraint(
             "FOREIGN KEY constraint failed".into(),
         ));
@@ -13646,6 +13691,7 @@ pub(super) fn op_drop_table(
             schema.remove_triggers_for_table(*namespace, table_name);
             schema.remove_table(*namespace, table_name);
         })?;
+        conn.forget_cdc_changes_of_dropped_table();
         // SQLite also removes temp triggers that target the dropped table.
         // Only needed when dropping from a non-temp database. We must
         // scope the removal to triggers whose `target_database_id`

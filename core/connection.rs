@@ -10,7 +10,7 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
-use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
+use crate::storage::checksum::CHECKSUM_REQUIRED_RESERVED_BYTES;
 use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
@@ -35,7 +35,7 @@ use crate::{
     translate,
     translate::collate::TextCollation,
     util::IOExt,
-    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
+    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback, CaptureDataChangesExt,
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
     EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
@@ -169,11 +169,21 @@ impl DeferredFkViolations {
     }
 }
 
+/// The values of a connection that a savepoint or a statement saves when it
+/// starts, and gives back when it rolls back.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RollbackValues {
+    pub(crate) deferred_fk_violations: DeferredFkViolations,
+    /// The rollback also removes the CDC rows written since the save, so the
+    /// CDC transaction id must not stay set by one of them.
+    cdc_transaction_id: i64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: DeferredFkViolations,
+    pub(crate) rollback_values: RollbackValues,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -2069,13 +2079,20 @@ impl Connection {
         }
     }
 
-    /// Gives back the violations that a savepoint or a statement saved when
-    /// it started.
-    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
+    pub(crate) fn rollback_values(&self) -> RollbackValues {
+        RollbackValues {
+            deferred_fk_violations: self.deferred_fk_violations(),
+            cdc_transaction_id: self.get_cdc_transaction_id(),
+        }
+    }
+
+    pub(crate) fn restore_rollback_values(&self, values: RollbackValues) {
+        let violations = values.deferred_fk_violations;
         self.fk_deferred_violations_of_deferred_keys
             .store(violations.deferred_keys, Ordering::Release);
         self.fk_deferred_violations_of_immediate_keys
             .store(violations.immediate_keys, Ordering::Release);
+        self.set_cdc_transaction_id(values.cdc_transaction_id);
     }
 
     /// Forgets the violations that COMMIT checks, and returns them.
@@ -2946,6 +2963,34 @@ impl Connection {
     pub(crate) fn set_cdc_transaction_id(&self, id: i64) {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
+
+    /// Forgets the captured changes of the transaction when it dropped the CDC
+    /// table that has them. An open savepoint that started after a captured
+    /// change can bring the table back, and then its changes still need a
+    /// COMMIT record.
+    pub(crate) fn forget_cdc_changes_of_dropped_table(&self) {
+        if self.get_cdc_transaction_id() == -1 {
+            return;
+        }
+        let has_cdc_table = self
+            .get_capture_data_changes_info()
+            .table()
+            .is_some_and(|cdc_table| {
+                self.schema
+                    .read()
+                    .get_table(NamespaceId::ROOT, cdc_table)
+                    .is_some()
+            });
+        let can_come_back = self.with_named_savepoints(|savepoints| {
+            savepoints
+                .iter()
+                .any(|savepoint| savepoint.rollback_values.cdc_transaction_id != -1)
+        });
+        if !has_cdc_table && !can_come_back {
+            self.set_cdc_transaction_id(-1);
+        }
+    }
+
     pub fn get_page_size(&self) -> PageSize {
         self.pager.load().get_page_size_unchecked()
     }
@@ -5397,19 +5442,29 @@ impl Connection {
         )
     }
 
-    pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
+    /// Whether RELEASE of the newest savepoint `name` commits the transaction:
+    /// it is the outermost savepoint, and it started the transaction.
+    pub(crate) fn release_commits_transaction(&self, name: &str) -> bool {
+        self.with_named_savepoints(|savepoints| {
+            savepoints
+                .iter()
+                .rposition(|savepoint| savepoint.name == name)
+                == Some(0)
+                && savepoints[0].starts_transaction
+        })
+    }
+
+    /// Removes the newest savepoint `name` and the savepoints inside it.
+    pub(crate) fn release_named_savepoint_frame(&self, name: &str) {
         let mut savepoints = self.named_savepoints.write();
-        let Some(target_idx) = savepoints
+        let target_idx = savepoints
             .iter()
             .rposition(|savepoint| savepoint.name == name)
-        else {
-            return SavepointResult::NotFound;
-        };
-        if savepoints[target_idx].starts_transaction && target_idx == 0 {
-            return SavepointResult::Commit;
-        }
+            .expect("a savepoint of the storage is a savepoint of the connection");
         savepoints.truncate(target_idx);
-        SavepointResult::Release
+        drop(savepoints);
+        // A released savepoint can no longer bring back a dropped CDC table.
+        self.forget_cdc_changes_of_dropped_table();
     }
 
     pub(crate) fn rollback_named_savepoint_frame(&self, name: &str) -> Option<RollbackFrameInfo> {
@@ -5418,6 +5473,7 @@ impl Connection {
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.restore_rollback_values(frame.rollback_values);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
