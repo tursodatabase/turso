@@ -508,6 +508,91 @@ fn switch_keeps_the_commits_of_other_connections() {
     }
 }
 
+/// The switch and an `INSERT` of another connection, which also runs an automatic
+/// checkpoint, pause at each pair of their I/O requests. The switch then
+/// continues first. A checkpoint must block the switch, because it holds WAL
+/// locks without a transaction. A switch to MVCC has no such pause between its
+/// own checkpoint and its lock.
+#[test]
+fn switch_to_wal_and_automatic_checkpoint_of_another_connection_can_interleave() {
+    let file = TestFile::new("interleave", false);
+    let conn = file.connect(&file.open());
+    for sql in MVCC_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    let last = file.requests_before_new_version(&conn, "wal");
+    let mut busy_in_checkpoint = 0;
+    for switch_requests in 0..=last {
+        for insert_requests in 0.. {
+            let file = TestFile::new(
+                format!("interleave-{switch_requests}-{insert_requests}"),
+                false,
+            );
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in MVCC_DATABASE {
+                conn.execute(*sql).unwrap();
+            }
+            other
+                .execute("PRAGMA mvcc_checkpoint_threshold = 1")
+                .unwrap();
+
+            let mut switch = conn.prepare("PRAGMA journal_mode = 'wal'").unwrap();
+            file.step_to_request(&mut switch, switch_requests);
+            let mut insert = other.prepare("INSERT INTO t VALUES (2)").unwrap();
+            let first_record = file.io.records().len();
+            let paused = file.step_insert(&mut insert, insert_requests);
+            // Only the checkpoint writes to the database file.
+            let in_checkpoint = file.io.records()[first_record..].iter().any(|record| {
+                record.event.path == file.path
+                    && matches!(
+                        record.event.kind,
+                        QueuedIoOpKind::Pwrite | QueuedIoOpKind::Pwritev
+                    )
+            });
+
+            let mode = match switch.run_collect_rows() {
+                Ok(rows) => rows[0][0].to_string(),
+                Err(LimboError::Busy) => {
+                    busy_in_checkpoint += (paused == Ok(true) && in_checkpoint) as usize;
+                    "mvcc".to_string()
+                }
+                Err(error) => panic!("{}: {error}", file.path),
+            };
+            drop(switch);
+            let inserted = match paused {
+                Ok(true) => match insert.run_collect_rows() {
+                    Ok(_) => true,
+                    Err(LimboError::Busy) => false,
+                    Err(error) => panic!("{}: {error}", file.path),
+                },
+                Ok(false) => true,
+                Err(Busy) => false,
+            };
+            drop(insert);
+
+            let mut rows = vec![row![1]];
+            if inserted {
+                rows.push(row![2]);
+            }
+            assert_eq!(journal_mode(&other), mode, "{}", file.path);
+            assert_healthy(&other, rows.clone());
+            conn.execute("INSERT INTO t VALUES (3)").unwrap();
+            rows.push(row![3]);
+            drop((conn, other, db));
+            let conn = file.connect(&file.open());
+            assert_eq!(journal_mode(&conn), mode, "{}", file.path);
+            assert_healthy(&conn, rows);
+
+            if paused != Ok(true) {
+                break;
+            }
+        }
+    }
+    assert!(busy_in_checkpoint > 0);
+}
+
 /// SQLite also refuses the switch while another statement is active.
 #[test]
 fn switch_is_refused_while_another_statement_of_the_connection_is_active() {
@@ -659,6 +744,52 @@ fn other_connection_can_write_after_a_switch_to_wal() {
     assert_healthy(&conn, vec![row![1], row![2], row![2], row![3]]);
 }
 
+/// Another connection reads page 1 at each I/O request of the switch. It must
+/// load the new page 1 after the switch, and must not write its old page 1.
+#[test]
+fn switch_replaces_a_page1_that_another_connection_read() {
+    for (name, setup, new_mode) in [
+        ("wal", WAL_DATABASE, "mvcc"),
+        ("mvcc", MVCC_DATABASE, "wal"),
+    ] {
+        let file = TestFile::new(format!("read-{name}"), false);
+        let conn = file.connect(&file.open());
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        for target in 0..=file.requests_before_new_version(&conn, new_mode) {
+            let file = TestFile::new(format!("read-{name}-{target}"), false);
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+
+            let mut switch = conn
+                .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+                .unwrap();
+            file.step_to_request(&mut switch, target);
+            match other.execute("SELECT * FROM t") {
+                Ok(_) | Err(LimboError::Busy) => {}
+                Err(error) => panic!("{}: {error}", file.path),
+            }
+            assert_eq!(
+                switch.run_collect_rows().unwrap()[0][0].to_string(),
+                new_mode
+            );
+            drop(switch);
+
+            other.execute("CREATE TABLE u(a)").unwrap();
+            assert_healthy(&other, vec![row![1]]);
+            drop((conn, other, db));
+            let conn = file.connect(&file.open());
+            assert_eq!(journal_mode(&conn), new_mode, "{}", file.path);
+            assert_healthy(&conn, vec![row![1]]);
+        }
+    }
+}
+
 /// Two statements of one connection need page 1 of a new database. The second
 /// one must not continue while the write that the first one started can fail.
 #[test]
@@ -723,6 +854,9 @@ fn journal_mode(conn: &Arc<Connection>) -> String {
     stmt.run_collect_rows().unwrap()[0][0].to_string()
 }
 
+#[derive(Debug, PartialEq)]
+struct Busy;
+
 struct TestFile {
     io: Arc<QueuedIo>,
     path: String,
@@ -762,6 +896,26 @@ impl TestFile {
                 self.io.step_one().unwrap();
             }
         }
+    }
+
+    /// Completes up to `count` requests of the `INSERT` and those that are
+    /// pending before them. Returns whether the statement still runs.
+    fn step_insert(&self, insert: &mut Statement, count: usize) -> Result<bool, Busy> {
+        for request in 0..=count {
+            loop {
+                match insert.step() {
+                    Ok(StepResult::IO) if self.io.pending_events().is_empty() => {}
+                    Ok(StepResult::IO) => break,
+                    Ok(StepResult::Done) => return Ok(false),
+                    Ok(StepResult::Busy) | Err(LimboError::Busy) => return Err(Busy),
+                    result => panic!("{}: {result:?}", self.path),
+                }
+            }
+            if request < count {
+                self.io.step_one().unwrap();
+            }
+        }
+        Ok(true)
     }
 
     /// Runs the switch and returns how many requests it completes before the
