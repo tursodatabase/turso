@@ -26,6 +26,8 @@ ATTACH opens the database file at `filename` and makes its tables accessible thr
 | `filename` | A string expression that evaluates to the path of the database file to attach. Use `':memory:'` to attach an in-memory database. |
 | `schema-name` | The name used to qualify table references from the attached database. This name must be unique among all attached databases on the connection. |
 
+If another process holds the lock on the database file, ATTACH waits up to [`busy_timeout`](/docs/sql-reference/pragmas#busy_timeout) and then fails with a busy error.
+
 Every connection has a built-in schema named `main` for its primary database. The names `main` and `temp` are reserved and cannot be used as schema names for attached databases.
 
 <Info>

@@ -904,10 +904,7 @@ impl File for WindowsFile {
 
         match self.lock_range(0, u64::MAX, exclusive_access, true) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(LimboError::LockingError(
-                "The process cannot access the file because another process has locked a portion of the file."
-                    .into(),
-            )),
+            Ok(false) => Err(LimboError::Busy),
             Err(err) => Err(err),
         }
     }
