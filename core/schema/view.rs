@@ -90,6 +90,17 @@ impl ViewColumnSchema {
             .collect()
     }
 
+    /// Makes the names of the columns unique, as a FROM subquery makes them
+    /// unique.
+    pub(super) fn make_names_unique(&mut self, rules: &dyn IdentRules) {
+        crate::translate::plan::make_column_names_unique(
+            rules,
+            self.columns
+                .iter_mut()
+                .map(|column| &mut column.column.name),
+        );
+    }
+
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`,
     /// or of a CTE `c(x, y)`.
     pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
@@ -769,7 +780,23 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
-pub(super) fn extract_view_columns_inner(
+fn extract_view_columns_inner(
+    namespace: NamespaceId,
+    select_stmt: &ast::Select,
+    schemas: SourceSchemas,
+    outer_ctes: &HashMap<String, ViewColumnSchema>,
+) -> Result<ViewColumnSchema> {
+    let mut view_columns =
+        extract_view_columns_with_source_names(namespace, select_stmt, schemas, outer_ctes)?;
+    view_columns.make_names_unique(schemas.ident_rules());
+    Ok(view_columns)
+}
+
+/// [extract_view_columns_inner] before it makes the names of the columns
+/// unique. So two columns can have the same name, as the columns `a` of
+/// `SELECT * FROM (SELECT b AS a FROM t) x, t`. RENAME COLUMN finds the
+/// columns that take the new name by these names.
+pub(super) fn extract_view_columns_with_source_names(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
     schemas: SourceSchemas,
@@ -845,12 +872,6 @@ pub(super) fn extract_view_columns_inner(
             }
         }
     }
-
-    // The names are made unique as a FROM subquery makes them unique.
-    crate::translate::plan::make_column_names_unique(
-        rules,
-        columns.iter_mut().map(|column| &mut column.column.name),
-    );
 
     Ok(ViewColumnSchema { tables, columns })
 }

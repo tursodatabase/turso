@@ -1992,6 +1992,21 @@ expect error {
     error in view z after rename: no such column: v.a
 }
 
+# The rename gives a column of a view the new name before the names of the
+# columns are made unique, as SQLite names the columns of the view again
+# after its rename.
+test rename-column-names-a-view-column-before-the-names-are-made-unique {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM (SELECT b AS a FROM t) x, t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    q
+    b
+}
+
 # A side of the join that reads the column from a subquery stops the rename
 # too, as in SQLite.
 test rename-column-refuses-a-column-that-a-using-clause-of-a-view-names {
