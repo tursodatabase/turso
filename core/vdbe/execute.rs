@@ -7,7 +7,7 @@ use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
-use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
+use crate::mvcc::cursor::{MvccCursorType, NextRowidResult, UnopenedBTree};
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -23,7 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
-use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
+use crate::schema::{ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -55,7 +55,7 @@ use crate::vdbe::hash_table::{
 use crate::vdbe::insn::{
     AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
 };
-use crate::vdbe::metrics::HashJoinMetrics;
+use crate::vdbe::metrics::{CursorWorkHandle, HashJoinMetrics};
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
@@ -133,13 +133,6 @@ impl OpenedBTree {
         match self {
             Self::Plain(cursor) => Cursor::new_btree(cursor),
             Self::Mvcc(cursor) => Cursor::new_btree_dyn(cursor),
-        }
-    }
-
-    fn into_dyn(self) -> Box<dyn CursorTrait> {
-        match self {
-            Self::Plain(cursor) => cursor,
-            Self::Mvcc(cursor) => cursor,
         }
     }
 }
@@ -1327,6 +1320,7 @@ pub(super) fn op_open_read(
             "root page should be non negative when we are not in a MVCC transaction"
         );
     }
+    let idle = state.take_idle_mvcc_cursor(*cursor_id);
     let cursors = &mut state.cursors;
     let num_columns = match cursor_type {
         CursorType::BTreeTable(table_rc) => table_rc.columns().len(),
@@ -1336,41 +1330,16 @@ pub(super) fn op_open_read(
         _ => unreachable!("This should not have happened"),
     };
 
-    let cursor_work = state.cursor_work.clone();
-    // `index` is the index of an index cursor, and None for a table cursor.
-    let maybe_promote_to_mvcc_cursor =
-        |btree_cursor: Box<BTreeCursor>, index: Option<&Index>| -> Result<OpenedBTree> {
-            // Without an MvStore there is no MVCC transaction to look up.
-            let Some(mv_store) = mv_store.as_ref() else {
-                return Ok(OpenedBTree::Plain(btree_cursor));
-            };
-            if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                let mv_store = mv_store.clone();
-                let cursor = match index {
-                    Some(index) => MvCursor::new_on_index(
-                        mv_store,
-                        connection,
-                        tx_id,
-                        *root_page,
-                        index,
-                        btree_cursor,
-                    )?,
-                    None => MvCursor::new(
-                        mv_store,
-                        connection,
-                        tx_id,
-                        *root_page,
-                        MvccCursorType::Table,
-                        btree_cursor,
-                    )?,
-                };
-                Ok(OpenedBTree::Mvcc(Box::new(
-                    cursor.with_work_counters(cursor_work.clone()),
-                )))
-            } else {
-                Ok(OpenedBTree::Plain(btree_cursor))
-            }
-        };
+    // Without an MvStore there is no MVCC transaction to look up.
+    let mvcc = mv_store.as_ref().and_then(|mv_store| {
+        Some(MvccCursorOpener {
+            mv_store,
+            connection,
+            tx_id: connection.get_mv_tx_id_for_db(*db)?,
+            idle,
+            cursor_work: state.cursor_work.clone(),
+        })
+    });
 
     match cursor_type {
         CursorType::ViewDelta { view_name, table } => {
@@ -1399,17 +1368,21 @@ pub(super) fn op_open_read(
             // This is a materialized view with storage
             // Create btree cursor for reading the persistent data
 
-            let btree_cursor = BTreeCursor::new_table_boxed(
-                pager.clone(),
-                maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                num_columns,
-            );
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
+            let cursor: Box<dyn CursorTrait> = match mvcc {
+                Some(mvcc) => mvcc.open(UnopenedBTree {
+                    pager: pager.clone(),
+                    root_page: *root_page,
+                    num_columns,
+                    index: None,
+                    can_yield: false,
+                })?,
+                None => BTreeCursor::new_table_boxed(pager.clone(), *root_page, num_columns),
+            };
 
             // The cursor observes the transaction-wide change-log generation
             // for read-your-own-writes.
             let view_cursor = crate::incremental::cursor::MaterializedViewCursor::new(
-                cursor.into_dyn(),
+                cursor,
                 pager,
                 connection.clone(),
             );
@@ -1427,34 +1400,45 @@ pub(super) fn op_open_read(
                 )
                 .into());
             }
-            let btree_cursor: Box<BTreeCursor> = if table.has_rowid {
-                BTreeCursor::new_table_boxed(
+            let cursor = match mvcc {
+                Some(mvcc) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
                     pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                    root_page: *root_page,
                     num_columns,
-                )
-            } else {
-                BTreeCursor::new_without_rowid_table_boxed(
+                    index: None,
+                    can_yield: false,
+                })?),
+                None if table.has_rowid => {
+                    OpenedBTree::Plain(BTreeCursor::new_table_boxed(pager, *root_page, num_columns))
+                }
+                None => OpenedBTree::Plain(BTreeCursor::new_without_rowid_table_boxed(
                     pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                    *root_page,
                     table.as_ref(),
                     num_columns,
-                )
+                )),
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         }
         CursorType::BTreeIndex(index) => {
-            let btree_cursor = BTreeCursor::new_index_boxed(
-                pager,
-                maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                index.as_ref(),
-                num_columns,
-            )?;
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, Some(index.as_ref()))?;
+            let cursor = match mvcc {
+                Some(mvcc) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
+                    pager,
+                    root_page: *root_page,
+                    num_columns,
+                    index: Some(index.clone()),
+                    can_yield: false,
+                })?),
+                None => OpenedBTree::Plain(BTreeCursor::new_index_boxed(
+                    pager,
+                    *root_page,
+                    index.as_ref(),
+                    num_columns,
+                )?),
+            };
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -13122,74 +13106,59 @@ pub(super) fn op_open_write(
         .cursor_ref
         .get(*cursor_id)
         .expect("cursor_id should exist in cursor_ref");
-    let cursors = &mut state.cursors;
     let maybe_index = match cursor_type {
         CursorType::BTreeIndex(index) => Some(index),
         _ => None,
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor =
-        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
+    let can_reuse_cursor = is_btree_cursor_on_root_page(
+        state.cursors.get(*cursor_id).and_then(Option::as_ref),
+        root_page,
+    );
 
     if !can_reuse_cursor {
-        let cursor_work = state.cursor_work.clone();
-        // `index` is the index of an index cursor, and None for a table cursor.
-        let maybe_promote_to_mvcc_cursor =
-            |btree_cursor: Box<BTreeCursor>, index: Option<&Index>| -> Result<OpenedBTree> {
-                if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                    let mv_store = mv_store
-                        .as_ref()
-                        .expect("mv_store should be Some when MVCC transaction is active")
-                        .clone();
-                    let cursor = match index {
-                        Some(index) => MvCursor::new_on_index(
-                            mv_store,
-                            connection,
-                            tx_id,
-                            root_page,
-                            index,
-                            btree_cursor,
-                        )?,
-                        None => MvCursor::new(
-                            mv_store,
-                            connection,
-                            tx_id,
-                            root_page,
-                            MvccCursorType::Table,
-                            btree_cursor,
-                        )?,
-                    };
-                    Ok(OpenedBTree::Mvcc(Box::new(
-                        cursor.with_work_counters(cursor_work.clone()),
-                    )))
-                } else if mv_store.is_some() {
-                    Err(LimboError::InternalError(
-                        "OpenWrite requires an active MVCC transaction".to_string(),
-                    ))
-                } else {
-                    Ok(OpenedBTree::Plain(btree_cursor))
-                }
-            };
+        let idle = state.take_idle_mvcc_cursor(*cursor_id);
+        let cursors = &mut state.cursors;
+        let mvcc = match (mv_store.as_ref(), connection.get_mv_tx_id_for_db(*db)) {
+            (Some(mv_store), Some(tx_id)) => Some(MvccCursorOpener {
+                mv_store,
+                connection,
+                tx_id,
+                idle,
+                cursor_work: state.cursor_work.clone(),
+            }),
+            (Some(_), None) => {
+                return Err(LimboError::InternalError(
+                    "OpenWrite requires an active MVCC transaction".to_string(),
+                )
+                .into());
+            }
+            (None, Some(_)) => unreachable!("an MVCC transaction needs an MvStore"),
+            (None, None) => None,
+        };
         if let Some(index) = maybe_index {
             let num_columns = index.columns.len();
-            let btree_cursor = btree_cursor_with_yield_context(
-                BTreeCursor::new_index_boxed(
+            let cursor = match mvcc {
+                Some(mvcc) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
                     pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                    index.as_ref(),
+                    root_page,
                     num_columns,
-                )?,
-                connection,
-            );
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, Some(index.as_ref()))?;
+                    index: Some(index.clone()),
+                    can_yield: true,
+                })?),
+                None => OpenedBTree::Plain(btree_cursor_with_yield_context(
+                    BTreeCursor::new_index_boxed(pager, root_page, index.as_ref(), num_columns)?,
+                    connection,
+                )),
+            };
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         } else {
             if matches!(cursor_type, CursorType::BTreeTable(table_rc) if !table_rc.has_rowid)
-                && connection.get_mv_tx_id_for_db(*db).is_some()
+                && mvcc.is_some()
             {
                 return Err(LimboError::ParseError(
                     "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
@@ -13204,28 +13173,30 @@ pub(super) fn op_open_write(
                 ),
             };
 
-            let btree_cursor: Box<BTreeCursor> = match cursor_type {
-                CursorType::BTreeTable(table_rc) if !table_rc.has_rowid => {
-                    btree_cursor_with_yield_context(
+            let cursor = match (mvcc, cursor_type) {
+                (Some(mvcc), _) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
+                    pager,
+                    root_page,
+                    num_columns,
+                    index: None,
+                    can_yield: true,
+                })?),
+                (None, CursorType::BTreeTable(table_rc)) if !table_rc.has_rowid => {
+                    OpenedBTree::Plain(btree_cursor_with_yield_context(
                         BTreeCursor::new_without_rowid_table_boxed(
                             pager,
-                            maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                            root_page,
                             table_rc.as_ref(),
                             num_columns,
                         ),
                         connection,
-                    )
+                    ))
                 }
-                _ => btree_cursor_with_yield_context(
-                    BTreeCursor::new_table_boxed(
-                        pager,
-                        maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                        num_columns,
-                    ),
+                (None, _) => OpenedBTree::Plain(btree_cursor_with_yield_context(
+                    BTreeCursor::new_table_boxed(pager, root_page, num_columns),
                     connection,
-                ),
+                )),
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -13234,6 +13205,33 @@ pub(super) fn op_open_write(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Opens a cursor on a table or index for an MVCC transaction.
+struct MvccCursorOpener<'a> {
+    mv_store: &'a Arc<MvStore>,
+    connection: &'a Arc<Connection>,
+    tx_id: u64,
+    /// The cursor that the last run of the statement left.
+    idle: Option<Box<MvCursor>>,
+    cursor_work: CursorWorkHandle,
+}
+
+impl MvccCursorOpener<'_> {
+    fn open(self, btree: UnopenedBTree) -> Result<Box<dyn CursorTrait>> {
+        if let Some(mut cursor) = self
+            .idle
+            .filter(|idle| idle.can_restart_on(self.mv_store, &btree))
+        {
+            cursor.restart(self.connection, self.tx_id, btree)?;
+            cursor.set_work_counters(self.cursor_work);
+            return Ok(cursor);
+        }
+        let cursor =
+            MvCursor::new_unopened(self.mv_store.clone(), self.connection, self.tx_id, btree)?
+                .with_work_counters(self.cursor_work);
+        Ok(Box::new(cursor))
+    }
 }
 
 /// Whether `cursor` is a b-tree cursor on `root_page`: a [Cursor::BTree], or a cursor behind a
@@ -14519,11 +14517,9 @@ pub(super) fn op_close(
             .closed_cursors
             .push((cursor, context));
     }
-    let cursors = &mut state.cursors;
-    cursors
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid")
-        .take();
+    if let Some(Cursor::Dyn(cursor, ..)) = state.cursors[*cursor_id].take() {
+        state.keep_idle_mvcc_cursor(*cursor_id, cursor);
+    }
     state.cursor_databases[*cursor_id] = None;
     if let Some(deferred_seek) = state.deferred_seeks.get_mut(*cursor_id) {
         deferred_seek.take();
@@ -14944,7 +14940,7 @@ pub(super) fn op_init_cdc_version(
         cdc_table_name,
         &escaped_cdc_table_name,
     );
-    // Any error tears down the parked state machine so a subsequent step on the
+    // Any error tears down the idle state machine so a subsequent step on the
     // same ProgramState (without an explicit reset) starts fresh instead of
     // resuming from a dangling sub-statement.
     if res.is_err() {
@@ -15055,7 +15051,7 @@ fn drive_init_cdc_version(
                 }
             },
             // Interrupt/Busy fall through to the caller, which clears the
-            // parked state machine on error.
+            // idle state machine on error.
             StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
             StepResult::Busy => return Err(LimboError::Busy.into()),
         }
@@ -15074,7 +15070,7 @@ pub(super) fn op_populate_materialized_views(
     let conn = connection.clone();
 
     // Each view is populated by its maintenance program compiled with the
-    // base table as input (every row weight +1); the statement is parked in
+    // base table as input (every row weight +1); the statement is idle in
     // ProgramState across I/O yields. The write cursor opened by the CREATE
     // program is only used to learn the view btree's root page — the
     // population program opens its own cursor.
@@ -19063,7 +19059,7 @@ pub struct OpJournalModeState {
     page_ref: Option<PageRef>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
-    /// successful bootstrap. If the statement is reset/dropped while parked at a
+    /// successful bootstrap. If the statement is reset/dropped while idle at a
     /// bootstrap yield, dropping this guard restores in-memory state.
     bootstrap_guard: Option<MvccBootstrapGuard>,
 }

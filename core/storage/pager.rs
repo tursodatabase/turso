@@ -2144,6 +2144,12 @@ impl Pager {
         self.cursors.record_pool_capacities()
     }
 
+    /// The number of b-tree cursor allocations that later cursors on this pager can reuse.
+    #[cfg(feature = "test_helper")]
+    pub fn cursor_pool_len(&self) -> usize {
+        self.cursors.cursor_pool_len()
+    }
+
     /// Get the sync type setting.
     /// On non-Apple platforms, always returns Fsync (compile-time constant).
     #[cfg(target_vendor = "apple")]
