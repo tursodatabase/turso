@@ -282,7 +282,7 @@ fn lookup_relation<'a>(
             check_schema_usage(conn, schema_name)?;
         }
         // pg_class has no rows for the catalogs, so the callers tell them by name.
-        None if crate::session::finds_catalog_relation(conn, name) => return Ok(None),
+        None if crate::session::finds_catalog_relation_of_any_kind(conn, name) => return Ok(None),
         None => {}
     }
     let classes = class_catalog(schema);
