@@ -5256,10 +5256,7 @@ impl DropColumnCheck<'_> {
                             || normalize_ident(rules, qualified_name.name.as_str()),
                             |alias| normalize_ident(rules, alias.name().as_str()),
                         );
-                        let mut visible = columns.clone();
-                        visible
-                            .extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
-                        visible
+                        with_qualified_names(columns, &qualifier)
                     }
                     None => self.qualified_table_visible_columns(qualified_name, alias.as_ref()),
                 }
@@ -5267,9 +5264,24 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::Select { .. } => self
-                .select_table_column_names(select_table)
-                .unwrap_or_default(),
+            // As in SQLite, the alias of a subquery names its columns, also
+            // when the alias is the name of a table, as `t` in `SELECT t.c
+            // FROM (SELECT c FROM u) AS t`.
+            ast::SelectTable::Select { alias, .. } => {
+                let columns = self
+                    .select_table_column_names(select_table)
+                    .unwrap_or_default();
+                match alias {
+                    Some(alias) => with_qualified_names(
+                        columns,
+                        &normalize_ident(
+                            self.resolver.schema().ident_rules(),
+                            alias.name().as_str(),
+                        ),
+                    ),
+                    None => columns,
+                }
+            }
             ast::SelectTable::Sub(from_clause, _) => self.columns_visible_in_from(from_clause),
         }
     }
@@ -5294,8 +5306,7 @@ impl DropColumnCheck<'_> {
             },
             |alias| normalize_ident(self.resolver.schema().ident_rules(), alias.name().as_str()),
         );
-        let mut visible = columns.clone();
-        visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+        let mut visible = with_qualified_names(columns.clone(), &qualifier);
         if alias.is_none() {
             if let Some(db_name) = &qualified_name.namespace {
                 let database =
@@ -5485,6 +5496,18 @@ impl DropColumnCheck<'_> {
             })
         })
     }
+}
+
+/// `columns`, the names of the columns of a FROM item, and each of them with
+/// the qualifier `qualifier`, as `t.a`: the names that read these columns.
+fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
+    let qualified: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{qualifier}.{column}"))
+        .collect();
+    let mut names = columns;
+    names.extend(qualified);
+    names
 }
 
 fn trigger_table_namespace(

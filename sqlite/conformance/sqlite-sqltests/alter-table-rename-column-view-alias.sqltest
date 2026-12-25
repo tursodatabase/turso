@@ -1735,6 +1735,37 @@ expect {
     9
 }
 
+# The alias of a FROM subquery names its columns, also when the alias is the
+# name of the altered table. So `t.c` and `t.b` read the subquery, and the
+# drop keeps the trigger, as in SQLite. A name of a column that the subquery
+# does not have stops the drop.
+test drop-column-keeps-trigger-that-reads-a-subquery-with-the-alias-of-the-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (5);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT t.c FROM (SELECT c FROM u) AS t; END;
+    CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log SELECT t.b FROM (SELECT c + 1 AS b FROM u) AS t; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    5
+    6
+}
+
+test drop-column-refuses-trigger-that-reads-no-column-of-a-subquery-with-the-alias-of-the-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT t.b FROM (SELECT c FROM u) AS t; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger tr: no such column: t.b
+}
+
 # A column of a FROM subquery in a trigger can take its name from a name that
 # the rename changes, as `new.a` or a column of an outer SELECT. A name of the
 # old column through that subquery then names no column, so the rename fails,
