@@ -54,7 +54,7 @@ SELECT 1;    -- true
 SELECT 0;    -- false
 ```
 
-The PostgreSQL frontend has a `boolean` type, and supports `TRUE` and `FALSE` literals. Every condition is a boolean there: a comparison, `AND`, `OR`, `NOT`, `IS NULL` and the other `IS` tests, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, the regular expression operators (`~`, `~*`, `!~`, `!~*`, `SIMILAR TO`), the array operators `@>`, `<@` and `&&`, and `= ANY(array)`. A boolean is sent to PostgreSQL clients as a boolean (`t` or `f` in text format), also when it comes from a `CASE`, a subquery, a view or a `VALUES` list.
+The PostgreSQL frontend has a `boolean` type, and supports `TRUE` and `FALSE` literals. Every condition is a boolean there: a comparison, `AND`, `OR`, `NOT`, `IS NULL` and the other `IS` tests, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, the regular expression operators (`~`, `~*`, `!~`, `!~*`, `SIMILAR TO`), the array operators `@>`, `<@` and `&&`, and a comparison with `ANY` or `ALL` of an array or a subquery (`x < ANY (SELECT ...)`). A boolean is sent to PostgreSQL clients as a boolean (`t` or `f` in text format), also when it comes from a `CASE`, a subquery, a view or a `VALUES` list.
 
 As in PostgreSQL, a boolean has no arithmetic operators: `(1 < 2) + 1` fails with `operator does not exist: boolean + integer`. Cast it to an integer first: `(1 < 2)::int + 1`.
 

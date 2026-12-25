@@ -432,14 +432,10 @@ expect {
     t|f
 }
 
-@compat-gap "syntax:any-subquery"
+# `<> ALL` is NOT IN.
 test row-not-equals-all-of-a-subquery {
     SELECT (1, 2) <> ALL (SELECT 1, 3);
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a comparison with ANY or ALL of a subquery is not supported
 }

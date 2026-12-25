@@ -156,6 +156,10 @@ impl ColumnTypes for Cx {
     fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
         Vec::new()
     }
+
+    fn subquery_calls_volatile_function(&self, _subquery_id: TableInternalId) -> bool {
+        false
+    }
 }
 
 static CX: Cx = Cx {
@@ -687,9 +691,12 @@ fn render(expr: &Expr) -> String {
         Expr::NotNull(arg) => format!("(notnull {})", render(arg)),
         Expr::SubqueryResult {
             lhs: Some(lhs),
-            query_type: SubqueryType::In { tests, .. },
+            query_type: SubqueryType::In {
+                tests, row_test, ..
+            },
             ..
         } => {
+            let kind = if row_test.match_false { "all" } else { "in" };
             let pair = |test: &ast::InSubqueryColumnTest, left: &Expr| {
                 format!(
                     "{} {} {} {}",
@@ -707,16 +714,18 @@ fn render(expr: &Expr) -> String {
                 _ => None,
             };
             match (tests.as_slice(), row_fields) {
-                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`,
+                // or the OR of one `<>` per field.
                 (_, Some(args)) => {
                     let pairs: String = tests
                         .iter()
                         .zip(args)
                         .map(|(test, left)| format!(" ({})", pair(test, left)))
                         .collect();
-                    format!("(in_sublink_row{pairs})")
+                    let boolop = if row_test.any_column { "or" } else { "and" };
+                    format!("({kind}_sublink_row {boolop}{pairs})")
                 }
-                ([test], _) => format!("(in_sublink {})", pair(test, lhs)),
+                ([test], _) => format!("({kind}_sublink {})", pair(test, lhs)),
                 _ => unreachable!("a left side that is not a row has one column test"),
             }
         }
@@ -1380,6 +1389,28 @@ impl T {
 
     /// `SELECT 1 FROM t WHERE sql`, where `sql` is `left IN (SELECT columns FROM t)`.
     pub(super) fn sublink(&self, sql: &str, left: Expr, columns: &[&str]) {
+        self.sublink_case(sql, in_subquery(left), columns);
+    }
+
+    /// `SELECT 1 FROM t WHERE sql`, where `sql` is `left name ANY (SELECT columns FROM t)`, or ALL.
+    pub(super) fn quantified_sublink(
+        &self,
+        sql: &str,
+        name: &str,
+        all: bool,
+        left: Expr,
+        columns: &[&str],
+    ) {
+        let expr = unresolved(Unresolved::QuantifiedSubLink {
+            name: OperatorName::unqualified(name),
+            all,
+            left,
+            subquery: row_value_subquery(),
+        });
+        self.sublink_case(sql, expr, columns);
+    }
+
+    fn sublink_case(&self, sql: &str, mut expr: Expr, columns: &[&str]) {
         let cx = Cx {
             subquery: columns
                 .iter()
@@ -1387,7 +1418,6 @@ impl T {
                 .collect(),
         };
         let mut typer = self.typer.statement();
-        let mut expr = in_subquery(left);
         let result = (|| {
             bind(&mut typer, &mut expr, &cx)?;
             typer.finish_expr(
@@ -1792,6 +1822,21 @@ fn column_index(name: &str) -> usize {
         .unwrap_or_else(|| panic!("the table t has no column {name}"))
 }
 
+/// The subquery of `x < ANY (SELECT ..)`: name binding binds it as a row value.
+fn row_value_subquery() -> Expr {
+    Expr::SubqueryResult {
+        subquery_id: TableInternalId::default(),
+        lhs: None,
+        not_in: false,
+        query_type: SubqueryType::RowValue {
+            result_reg_start: 0,
+            num_regs: 1,
+            column: 0,
+            row_count_reg: None,
+        },
+    }
+}
+
 /// `left IN (SELECT ..)` as the binder hands it to the typer: the subquery's columns come from
 /// [Cx::subquery_columns].
 fn in_subquery(left: Expr) -> Expr {
@@ -1804,6 +1849,7 @@ fn in_subquery(left: Expr) -> Expr {
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
             scan: false,
+            row_test: Default::default(),
         },
     }
 }

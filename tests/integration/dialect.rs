@@ -4020,6 +4020,7 @@ mod typing {
                             affinity_str,
                             tests: _tests,
                             scan,
+                            row_test,
                         },
                 } => {
                     let [column] = context.subquery_columns(subquery_id)[..] else {
@@ -4060,6 +4061,7 @@ mod typing {
                                 value,
                             }],
                             scan,
+                            row_test,
                         },
                     };
                 }

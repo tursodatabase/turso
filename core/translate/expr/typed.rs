@@ -1147,16 +1147,19 @@ pub(crate) fn with_case_test<T>(
 }
 
 /// Emits a typed `lhs IN (subquery)`, or NOT IN, that calls the function of each test on the left
-/// side and each row in the ephemeral index `cursor_id`. A row with all tests true decides the
-/// result. Without such a row, a row with a NULL test and no false test makes the result NULL.
+/// side and each row in the ephemeral index `cursor_id`. The first row whose test matches decides
+/// the result. Without such a row, a row whose test is NULL makes the result NULL.
 /// Example: `1.5::float8 IN (SELECT 1.5::float4)` calls `float84eq`, which no index search can run.
+/// `row_test` says how the column tests make the test of a row, and which value of it matches:
+/// `1 < ALL (SELECT y ..)` is false when `1 < y` is false for a row.
 ///
 /// As in PostgreSQL's hashed subplan, the left side is computed once, before the first test, and
 /// not at all when the subquery has no row. Example: `nextval('s') IN (SELECT float4_col ..)`
 /// takes one value from the sequence.
 // FIXME(pg-opfamily): SLOW. This reads the rows of the subquery again for each left value, so
 // 3000 rows against 3000 values is up to 9 million calls. Search the temporary index with
-// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`.
+// PostgreSQL's comparison function for the two types instead, such as `btfloat84cmp`. That works
+// for IN, `= ANY` and `<> ALL`. The other operators with ANY and ALL need this loop.
 // See https://github.com/tursodatabase/turso/issues/14119
 pub(super) fn emit_in_subquery_scan(
     program: &mut ProgramBuilder,
@@ -1164,11 +1167,39 @@ pub(super) fn emit_in_subquery_scan(
     resolver: &Resolver,
     lhs: &ast::Expr,
     not_in: bool,
-    (cursor_id, tests): (CursorID, &[ast::InSubqueryColumnTest]),
+    (cursor_id, tests, row_test): (CursorID, &[ast::InSubqueryColumnTest], ast::SubqueryRowTest),
     target_register: usize,
 ) -> Result<usize> {
     let [row_result, test_result] = [program.alloc_register(), program.alloc_register()];
     let [next_row, found, done] = std::array::from_fn(|_| program.allocate_label());
+    let jump_when = |value: bool, reg: usize, target_pc: BranchOffset| {
+        let jump_if_null = false;
+        if value {
+            Insn::If {
+                reg,
+                target_pc,
+                jump_if_null,
+            }
+        } else {
+            Insn::IfNot {
+                reg,
+                target_pc,
+                jump_if_null,
+            }
+        }
+    };
+    // A column whose test is `decides` gives the row the same value: false for AND, true for OR.
+    let ast::SubqueryRowTest {
+        any_column: decides,
+        match_false,
+    } = row_test;
+    let next_or_found = |row_value: bool| {
+        if row_value == match_false {
+            next_row
+        } else {
+            found
+        }
+    };
     program.emit_int(i64::from(not_in), target_register);
     program.emit_insn(Insn::Rewind {
         cursor_id,
@@ -1208,24 +1239,17 @@ pub(super) fn emit_in_subquery_scan(
         )?;
         let result = if column == 0 { row_result } else { test_result };
         emit_call(program, call, args, result);
-        program.emit_insn(Insn::IfNot {
-            reg: result,
-            target_pc: next_row,
-            jump_if_null: false,
-        });
+        program.emit_insn(jump_when(decides, result, next_or_found(decides)));
         if column > 0 {
-            program.emit_insn(Insn::And {
-                lhs: row_result,
-                rhs: test_result,
-                dest: row_result,
+            let (lhs, rhs, dest) = (row_result, test_result, row_result);
+            program.emit_insn(if decides {
+                Insn::Or { lhs, rhs, dest }
+            } else {
+                Insn::And { lhs, rhs, dest }
             });
         }
     }
-    program.emit_insn(Insn::If {
-        reg: row_result,
-        target_pc: found,
-        jump_if_null: false,
-    });
+    program.emit_insn(jump_when(!decides, row_result, next_or_found(!decides)));
     program.emit_null(target_register, None);
     program.preassign_label_to_next_insn(next_row);
     program.emit_insn(Insn::Next {

@@ -4576,11 +4576,11 @@ impl PostgreSQLTranslator {
                 })
             }
             SubLinkType::AnySublink | SubLinkType::AllSublink => {
-                Ok(unresolved(ast::Unresolved::Quantified {
+                Ok(unresolved(ast::Unresolved::QuantifiedSubLink {
                     name: operator_name(&sub_link.oper_name)?,
                     all: sub_link.sub_link_type() == SubLinkType::AllSublink,
                     left: test_expr()?,
-                    right: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
+                    subquery: ast::Expr::Subquery(Box::new(self.translate_select(select_stmt)?)),
                 }))
             }
             other => Err(ParseError::internal_error(format!(
@@ -5205,6 +5205,7 @@ impl PostgreSQLTranslator {
                 **unresolved,
                 ast::Unresolved::Operator { .. }
                     | ast::Unresolved::Quantified { .. }
+                    | ast::Unresolved::QuantifiedSubLink { .. }
                     | ast::Unresolved::BooleanTest { .. }
                     | ast::Unresolved::BetweenSymmetric { .. }
             ),

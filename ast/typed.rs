@@ -356,12 +356,22 @@ pub enum Unresolved {
         left: Option<Expr>,
         right: Expr,
     },
-    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array or a subquery.
+    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array.
+    /// It can be an array that a subquery returns: `1 = ANY ((SELECT nums FROM t)::int[])`.
     Quantified {
         name: OperatorName,
         all: bool,
         left: Expr,
         right: Expr,
+    },
+    /// `left name ANY (SELECT ..)` or `left name ALL (SELECT ..)`.
+    /// It compares `left` with each row of `subquery`. In the condition of a policy, the value of
+    /// `(SELECT value)` replaces the subquery before the typer runs.
+    QuantifiedSubLink {
+        name: OperatorName,
+        all: bool,
+        left: Expr,
+        subquery: Expr,
     },
     /// `arg IS [NOT] TRUE | FALSE | UNKNOWN`.
     BooleanTest { arg: Expr, test: BooleanTest },
@@ -1502,7 +1512,13 @@ impl Unresolved {
                 }
                 visit(right);
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left);
                 visit(right);
             }
@@ -1551,7 +1567,13 @@ impl Unresolved {
                 }
                 visit(right)?;
             }
-            Unresolved::Quantified { left, right, .. } | Unresolved::NullIf { left, right } => {
+            Unresolved::Quantified { left, right, .. }
+            | Unresolved::QuantifiedSubLink {
+                left,
+                subquery: right,
+                ..
+            }
+            | Unresolved::NullIf { left, right } => {
                 visit(left)?;
                 visit(right)?;
             }
@@ -1622,7 +1644,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "each variant needs a sample: {names:?}");
+        assert_eq!(names.len(), 16, "each variant needs a sample: {names:?}");
     }
 
     /// One value of each variant, with the number of its children. The children are
@@ -1666,6 +1688,15 @@ mod tests {
                     test: BooleanTest::IsTrue,
                 },
                 1,
+            ),
+            (
+                Unresolved::QuantifiedSubLink {
+                    name: OperatorName::unqualified("="),
+                    all: false,
+                    left: m(1),
+                    subquery: m(2),
+                },
+                2,
             ),
             (
                 Unresolved::NullIf {
@@ -1740,6 +1771,7 @@ mod tests {
         match unresolved {
             Unresolved::Operator { .. } => "Operator",
             Unresolved::Quantified { .. } => "Quantified",
+            Unresolved::QuantifiedSubLink { .. } => "QuantifiedSubLink",
             Unresolved::BooleanTest { .. } => "BooleanTest",
             Unresolved::NullIf { .. } => "NullIf",
             Unresolved::Coalesce(_) => "Coalesce",

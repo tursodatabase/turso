@@ -44,7 +44,7 @@ ONE_TEXT = {
 }
 NOT_CASES = {"done", "typer", "typer_only", "sql_body", "strict_body"}
 # The methods of T that run a case of another kind.
-SAME_KIND = {"expr_differs": "expr"}
+SAME_KIND = {"expr_differs": "expr", "quantified_sublink": "sublink"}
 
 # The user types of ../foreign_keys.rs.
 USER_TYPES = [
@@ -220,11 +220,12 @@ class Renderer:
             assert node["paramid"] == str(self.sublink_column), node["@"]
             return f"(casetest {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
         if tag == "SUBLINK":
-            # The port types only `x IN (subquery)`, an ANY sublink of `=`. The NOT of
-            # NOT IN and the sublink itself are syntax, which core keeps.
-            assert node["subLinkType"] == "2", node["@"]
+            # subLinkType is 1 for ALL and 2 for ANY, which IN is too. The NOT of NOT IN and the
+            # sublink itself are syntax, which core keeps.
+            kind = {"1": "all", "2": "in"}[node["subLinkType"]]
             test = node["testexpr"]
-            # A row's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+            # A row's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`, or the OR
+            # of one `<>` per field.
             row = test[""] == "BOOLEXPR"
             tests = test["args"] if row else [test]
             pairs = []
@@ -233,9 +234,8 @@ class Renderer:
                 self.sublink_column = column
                 pairs.append(f"{op['opno']} {op['inputcollid']}{self.render_list(op['args'])}")
             if row:
-                assert test["boolop"] == "and", node["@"]
-                return "(in_sublink_row" + "".join(f" ({pair})" for pair in pairs) + ")"
-            return f"(in_sublink {pairs[0]})"
+                return f"({kind}_sublink_row {test['boolop']}" + "".join(f" ({pair})" for pair in pairs) + ")"
+            return f"({kind}_sublink {pairs[0]})"
         if tag == "PARAM":
             return f"(param {node['paramid']} {node['paramtype']} {node['paramtypmod']} {node['paramcollid']})"
         if tag == "FUNCEXPR":
