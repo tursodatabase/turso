@@ -890,6 +890,100 @@ impl LimboError {
         }
     }
 
+    /// Whether a value that the statement read can cause the error, for example a
+    /// constraint, a row security policy, a type or a function that refuses the value,
+    /// or a RAISE of a trigger that a row fired. The match names every kind, so that a
+    /// new kind needs a decision. The kinds that `is_parse_error` names, other than
+    /// `UndefinedColumn`, were a `ParseError` before they got their own type, and they
+    /// keep the answer of `ParseError`.
+    pub(crate) fn can_come_from_a_value(&self) -> bool {
+        match self {
+            Self::SqlError(_)
+            | Self::DatabaseFull
+            | Self::SequenceExhausted(_)
+            | Self::ParseError(_)
+            | Self::UndefinedTable(_)
+            | Self::UndefinedSequence { .. }
+            | Self::UndefinedFunction(_)
+            | Self::UndefinedParameter(_)
+            | Self::UndefinedDatabase { .. }
+            | Self::UndefinedIndex { .. }
+            | Self::UndefinedSavepoint { .. }
+            | Self::AmbiguousColumn(_)
+            | Self::DuplicateTable(_)
+            | Self::DuplicateColumn(_)
+            | Self::DuplicateSchema(_)
+            | Self::DuplicateObject(_)
+            | Self::NoSchemaToCreateIn
+            | Self::MisusedAggregate(_)
+            | Self::MisusedWindowFunction(_)
+            | Self::InvalidColumnReference(_)
+            | Self::MalformedJson
+            | Self::ConversionError(_)
+            | Self::ParseIntError(_)
+            | Self::ParseFloatError(_)
+            | Self::InvalidDate(_)
+            | Self::InvalidTime(_)
+            | Self::InvalidModifier(_)
+            | Self::InvalidArgument(_)
+            | Self::InvalidFormatter(_)
+            | Self::Constraint(_)
+            | Self::DatatypeMismatch
+            | Self::ConstraintViolation(_)
+            | Self::ForeignKeyConstraint(_)
+            | Self::Raise(..)
+            | Self::ExtensionError(_)
+            | Self::IntegerOverflow
+            | Self::DivisionByZero
+            | Self::InvalidTextRepresentation(_)
+            | Self::NumberOutOfRange(_)
+            | Self::TooBig
+            | Self::NullValue
+            | Self::InvalidColumnType
+            | Self::InvalidBlobSize(_)
+            | Self::PermissionDenied(_)
+            | Self::Dialect(_) => true,
+            Self::Corrupt(_)
+            | Self::NotADB
+            | Self::InternalError(_)
+            | Self::IoBackendUnavailable(_)
+            | Self::CacheError(_)
+            | Self::UndefinedColumn(_)
+            | Self::NotSupported(_)
+            | Self::InvalidFunctionType { .. }
+            | Self::LexerError(_)
+            | Self::EnvVarError(_)
+            | Self::TxError(_)
+            | Self::NoActiveTransaction { .. }
+            | Self::TransactionAlreadyActive
+            | Self::CompletionError(_)
+            | Self::LockingError(_)
+            | Self::RaiseIgnore
+            | Self::TableLocked
+            | Self::ReadOnly
+            | Self::Busy
+            | Self::StatementsInProgress(_)
+            | Self::Interrupt
+            | Self::BusySnapshot
+            | Self::Conflict(_)
+            | Self::SchemaUpdated
+            | Self::SchemaConflict
+            | Self::Page1NotAlloc
+            | Self::TxTerminated
+            | Self::WriteWriteConflict
+            | Self::CommitDependencyAborted
+            | Self::NoSuchTransactionID(_)
+            | Self::BlobHandleExpired
+            | Self::PlanningError(_)
+            | Self::CheckpointFailed(_)
+            | Self::UnsupportedEncoding(_)
+            | Self::OutOfMemory
+            | Self::DependentObjects(_)
+            | Self::UndefinedObject { .. }
+            | Self::WrongObjectType(_) => false,
+        }
+    }
+
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {
         match self {
             Self::ForeignKeyConstraint(_) => true,
