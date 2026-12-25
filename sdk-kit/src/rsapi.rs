@@ -1,3 +1,4 @@
+use hashlink::LruCache;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
@@ -1152,6 +1153,7 @@ impl TursoDatabase {
     }
 }
 
+#[derive(Clone)]
 struct CachedStatement {
     program: Arc<turso_core::PreparedProgram>,
     query_mode: QueryMode,
@@ -1172,7 +1174,7 @@ struct ConnectionShared {
     /// Guards against concurrent use of the connection. All statements of the
     /// connection use it, because they all change the state of one `Connection`.
     concurrent_guard: ConcurrentGuard,
-    cached_statements: Mutex<HashMap<String, Arc<CachedStatement>>>,
+    cached_statements: Mutex<LruCache<String, CachedStatement>>,
     /// Weak refs to every statement handle created by this connection, keyed
     /// by a monotonic ID. Statements remove themselves on drop, so this map
     /// only ever contains live entries. `close()` upgrades each remaining
@@ -1197,7 +1199,7 @@ impl TursoConnection {
             sync_busy,
             shared: Arc::new(ConnectionShared {
                 concurrent_guard: ConcurrentGuard::new(),
-                cached_statements: Mutex::new(HashMap::new()),
+                cached_statements: Mutex::new(LruCache::new(16)),
                 stmts: Mutex::new(HashMap::new()),
                 next_stmt_id: AtomicUsize::new(0),
             }),
@@ -1386,19 +1388,23 @@ impl TursoConnection {
         }
         let sql_str = sql.as_ref();
 
-        // Check if we have a cached version
-        if let Some(cached) = self.shared.cached_statements.lock().unwrap().get(sql_str) {
-            if cached.program.is_compatible_with(&self.connection) {
-                let program = turso_core::Program::from_prepared(cached.program.clone());
-                let statement = Statement::new(
-                    program,
-                    self.connection.clone(),
-                    self.connection.get_pager(),
-                    cached.query_mode,
-                    0,
-                )?;
-                return Ok(self.new_statement(statement));
-            }
+        let cached = self
+            .shared
+            .cached_statements
+            .lock()
+            .unwrap()
+            .get(sql_str)
+            .cloned();
+        if let Some(cached) = cached.filter(|s| s.program.is_compatible_with(&self.connection)) {
+            let program = turso_core::Program::from_prepared(cached.program);
+            let statement = Statement::new(
+                program,
+                self.connection.clone(),
+                self.connection.get_pager(),
+                cached.query_mode,
+                0,
+            )?;
+            return Ok(self.new_statement(statement));
         }
 
         // Not cached, prepare it fresh
@@ -1407,18 +1413,33 @@ impl TursoConnection {
             .prepare(sql_str)
             .map_err(|error| self.map_sync_transient_error(error))?;
 
-        // Cache it for future use
-        let cached = Arc::new(CachedStatement {
-            program: statement.get_program().prepared().clone(),
-            query_mode: statement.get_query_mode(),
-        });
+        {
+            let mut cache = self.shared.cached_statements.lock().unwrap();
+            if cache.capacity() != 0 {
+                cache.insert(
+                    sql_str.to_string(),
+                    CachedStatement {
+                        program: statement.get_program().prepared().clone(),
+                        query_mode: statement.get_query_mode(),
+                    },
+                );
+            }
+        }
+        Ok(self.new_statement(statement))
+    }
+
+    /// Set the connection's program limit. Zero disables retention.
+    pub fn set_prepared_statement_cache_capacity(&self, capacity: usize) {
         self.shared
             .cached_statements
             .lock()
             .unwrap()
-            .insert(sql_str.to_string(), cached);
+            .set_capacity(capacity);
+    }
 
-        Ok(self.new_statement(statement))
+    /// Release the connection's references to cached programs.
+    pub fn flush_prepared_statement_cache(&self) {
+        self.shared.cached_statements.lock().unwrap().clear();
     }
 
     /// prepares first SQL statement from the string and return prepared statement and position after the end of the parsed statement
@@ -1455,6 +1476,7 @@ impl TursoConnection {
                 *handle.lock().unwrap() = None;
             }
         }
+        self.flush_prepared_statement_cache();
         self.connection.close()?;
         Ok(())
     }
@@ -2279,6 +2301,54 @@ mod tests {
             errors.iter().all(|e| matches!(e, TursoError::Misuse(_))),
             "all errors must have Misuse code: {errors:?}"
         );
+    }
+
+    #[test]
+    fn cached_programs_are_bounded() {
+        let db = TursoDatabase::new(TursoDatabaseConfig {
+            path: ":memory:".to_string(),
+            experimental_features: None,
+            async_io: false,
+            encryption: None,
+            vfs: IoBackend::Default,
+            io: None,
+            db_file: None,
+            page_codec: None,
+            open_flags: OpenFlags::default(),
+        });
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        for i in 0..100 {
+            conn.prepare_cached(format!("SELECT {i}")).unwrap();
+        }
+        let cache = &conn.shared.cached_statements;
+        assert_eq!(cache.lock().unwrap().len(), 16);
+
+        // Shrink, refresh the older entry, then make room for a new one.
+        conn.set_prepared_statement_cache_capacity(2);
+        let program = || {
+            cache
+                .lock()
+                .unwrap()
+                .peek("SELECT 98")
+                .unwrap()
+                .program
+                .clone()
+        };
+        let original = program();
+        conn.prepare_cached("SELECT 98").unwrap();
+        conn.prepare_cached("SELECT 100").unwrap();
+        assert!(Arc::ptr_eq(&original, &program()));
+        assert!(!cache.lock().unwrap().contains_key("SELECT 99"));
+
+        conn.flush_prepared_statement_cache();
+        assert!(cache.lock().unwrap().is_empty());
+        assert_eq!(cache.lock().unwrap().capacity(), 2);
+        conn.prepare_cached("SELECT 98").unwrap();
+        assert!(!Arc::ptr_eq(&original, &program()));
+        conn.set_prepared_statement_cache_capacity(0);
+        conn.prepare_cached("SELECT 101").unwrap();
+        assert!(cache.lock().unwrap().is_empty());
     }
 
     #[test]

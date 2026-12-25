@@ -363,7 +363,10 @@ impl Connection {
         Ok(statement)
     }
 
-    /// Prepare a SQL statement for later execution, caching it in the connection.
+    /// Prepare a statement and cache its program by SQL text on this connection.
+    ///
+    /// The cache holds 16 programs by default and evicts the least recently used
+    /// program first. Each call returns a statement with independent bindings.
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
         let conn = self.get_inner_connection()?;
         let stmt = conn.prepare_cached(sql)?;
@@ -374,6 +377,22 @@ impl Connection {
             inner: Arc::new(Mutex::new(stmt)),
         };
         Ok(statement)
+    }
+
+    /// Set the maximum number of programs shared by clones of this connection.
+    /// Shrinking evicts the least recently used programs immediately. Zero
+    /// disables caching. Existing statements remain valid.
+    pub fn set_prepared_statement_cache_capacity(&self, capacity: usize) -> Result<()> {
+        self.get_inner_connection()?
+            .set_prepared_statement_cache_capacity(capacity);
+        Ok(())
+    }
+
+    /// Discard cached programs without changing the capacity or live statements.
+    pub fn flush_prepared_statement_cache(&self) -> Result<()> {
+        self.get_inner_connection()?
+            .flush_prepared_statement_cache();
+        Ok(())
     }
 
     async fn prepare_execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {

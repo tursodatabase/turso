@@ -1,11 +1,9 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
 };
 
+use hashlink::LruCache;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -39,7 +37,7 @@ pub struct Connection {
     dangling_tx: Arc<AtomicU8>,
     /// Column metadata cached by [`prepare_cached`](Connection::prepare_cached),
     /// keyed by SQL text.
-    cached_statements: Arc<std::sync::Mutex<HashMap<String, Vec<Column>>>>,
+    cached_statements: Arc<std::sync::Mutex<LruCache<String, Vec<Column>>>>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -60,7 +58,7 @@ impl Connection {
             shared,
             transaction_behavior: TransactionBehavior::Deferred,
             dangling_tx: Arc::new(AtomicU8::new(DropBehavior::Ignore.into())),
-            cached_statements: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cached_statements: Arc::new(std::sync::Mutex::new(LruCache::new(16))),
         }
     }
 
@@ -364,6 +362,27 @@ impl Connection {
     /// fetched by [`prepare`](Connection::prepare)) keyed by SQL text and
     /// skips the describe round trip on a cache hit. Execution always
     /// sends the SQL text, exactly as with a freshly prepared statement.
+    /// The cache holds 16 descriptions by default and evicts the least recently
+    /// used description first.
+    ///
+    /// # Example
+    ///
+    /// After a schema change, flush the cache so the next call fetches
+    /// the new column metadata.
+    ///
+    /// ```rust,no_run
+    /// # async fn run(conn: turso_serverless::Connection) -> turso_serverless::Result<()> {
+    /// conn.set_prepared_statement_cache_capacity(32)?;
+    /// let sql = "SELECT * FROM users";
+    /// let before = conn.prepare_cached(sql).await?;
+    ///
+    /// conn.execute("ALTER TABLE users ADD COLUMN email TEXT", ()).await?;
+    /// conn.flush_prepared_statement_cache()?;
+    /// let after = conn.prepare_cached(sql).await?;
+    /// assert_eq!(after.column_count(), before.column_count() + 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
         let sql = sql.as_ref();
         let cached = self.cached_statements.lock().unwrap().get(sql).cloned();
@@ -371,11 +390,28 @@ impl Connection {
             return Ok(Statement::new(self.clone(), sql.to_string(), columns));
         }
         let stmt = self.prepare(sql).await?;
+        let mut cache = self.cached_statements.lock().unwrap();
+        if cache.capacity() != 0 {
+            cache.insert(sql.to_string(), stmt.columns());
+        }
+        Ok(stmt)
+    }
+
+    /// Set the maximum number of descriptions shared by clones of this connection.
+    /// Shrinking evicts the least recently used descriptions immediately. Zero
+    /// disables caching. Existing statements remain valid.
+    pub fn set_prepared_statement_cache_capacity(&self, capacity: usize) -> Result<()> {
         self.cached_statements
             .lock()
             .unwrap()
-            .insert(sql.to_string(), stmt.columns());
-        Ok(stmt)
+            .set_capacity(capacity);
+        Ok(())
+    }
+
+    /// Discard cached descriptions without changing the capacity or live statements.
+    pub fn flush_prepared_statement_cache(&self) -> Result<()> {
+        self.cached_statements.lock().unwrap().clear();
+        Ok(())
     }
 
     /// Begin a new transaction with the connection's default behavior
@@ -471,7 +507,7 @@ impl Connection {
     pub async fn close(&self) -> Result<()> {
         let mut session = self.session.lock().await;
         session.close().await;
-        Ok(())
+        self.flush_prepared_statement_cache()
     }
 
     pub fn set_dangling_tx(&self, behavior: DropBehavior) {
@@ -568,6 +604,36 @@ fn is_transaction_control_statement(sql: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{named_params, BatchStatement};
+
+    #[tokio::test]
+    async fn cloned_connections_share_the_description_cache() {
+        let conn = Connection::new("http://localhost", None, None);
+        let other = conn.clone();
+        // Seed descriptions directly so the hit needs no remote database.
+        {
+            let mut cache = conn.cached_statements.lock().unwrap();
+            assert_eq!(cache.capacity(), 16);
+            for name in ["a", "b"] {
+                cache.insert(
+                    format!("SELECT {name}"),
+                    vec![Column {
+                        name: name.to_owned(),
+                        decl_type: None,
+                    }],
+                );
+            }
+        }
+        let live = other.prepare_cached("SELECT a").await.unwrap();
+        conn.set_prepared_statement_cache_capacity(1).unwrap();
+        assert!(other
+            .cached_statements
+            .lock()
+            .unwrap()
+            .contains_key("SELECT a"));
+        other.flush_prepared_statement_cache().unwrap();
+        assert!(conn.cached_statements.lock().unwrap().is_empty());
+        assert_eq!(live.columns()[0].name(), "a");
+    }
 
     #[test]
     fn batch_preflight_reports_late_infinite_positional_param() {
