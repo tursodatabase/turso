@@ -683,13 +683,21 @@ pub(super) fn extract_view_columns_inner(
     let mut tables = Vec::new();
     let mut columns = Vec::new();
 
-    let ast::OneSelect::Select {
-        from,
-        columns: select_columns,
-        ..
-    } = &select_stmt.body.select
-    else {
-        return Ok(ViewColumnSchema { tables, columns });
+    let (from, select_columns) = match &select_stmt.body.select {
+        ast::OneSelect::Select { from, columns, .. } => (from, columns),
+        // As in SQLite, the columns of VALUES are named column1, column2 and
+        // so on, and the first row gives their types.
+        ast::OneSelect::Values(rows) => {
+            let columns = rows.first().map_or_else(Vec::new, |row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(index, expr)| {
+                        view_result_column(expr, &[], format!("column{}", index + 1))
+                    })
+                    .collect()
+            });
+            return Ok(ViewColumnSchema { tables, columns });
+        }
     };
 
     let sources = from
