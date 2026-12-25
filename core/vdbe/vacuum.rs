@@ -1866,25 +1866,18 @@ fn vacuum_in_place_step(
                 // Acquire exclusive WAL access in one shot:
                 // vacuum lock + WAL write lock + connection snapshot.
                 // Checkpoint lock was already acquired in Preflight.
-                match source_pager.begin_vacuum_blocking_tx()? {
-                    crate::IOResult::Done(()) => {
-                        connection.auto_commit.store(false, Ordering::SeqCst);
-                        connection.set_tx_state(crate::connection::TransactionState::Write {
-                            schema_did_change: false,
-                        });
-                        cleanup_state.source_tx_open = true;
-                        cleanup_state.vacuum_lock_held = true;
-                        // SQLite drops the pending PRAGMA page_size when it vacuums a WAL
-                        // database in place, so a later VACUUM INTO does not use it.
-                        connection.next_page_size.store(0, Ordering::SeqCst);
-                        *phase = VacuumInPlacePhase::ReadSourceMetadata;
-                        continue;
-                    }
-                    crate::IOResult::IO(io) => {
-                        *phase = VacuumInPlacePhase::BeginSourceTx;
-                        return Ok(IOResult::IO(io));
-                    }
-                }
+                source_pager.begin_vacuum_blocking_tx()?;
+                connection.auto_commit.store(false, Ordering::SeqCst);
+                connection.set_tx_state(crate::connection::TransactionState::Write {
+                    schema_did_change: false,
+                });
+                cleanup_state.source_tx_open = true;
+                cleanup_state.vacuum_lock_held = true;
+                // SQLite drops the pending PRAGMA page_size when it vacuums a WAL
+                // database in place, so a later VACUUM INTO does not use it.
+                connection.next_page_size.store(0, Ordering::SeqCst);
+                *phase = VacuumInPlacePhase::ReadSourceMetadata;
+                continue;
             }
 
             VacuumInPlacePhase::ReadSourceMetadata => {

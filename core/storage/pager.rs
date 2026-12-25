@@ -3562,11 +3562,11 @@ impl Pager {
     ///
     /// VACUUM runs on an existing database, so page 1 must already be allocated
     /// and a WAL must be present.
-    pub(crate) fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
+    pub(crate) fn begin_vacuum_blocking_tx(&self) -> Result<()> {
         if !self.db_initialized() {
             return Err(LimboError::InternalError(
                 "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
-            ).into());
+            ));
         }
         let wal = self.wal.as_ref().ok_or_else(|| {
             LimboError::InternalError("begin_vacuum_blocking_tx requires WAL mode".into())
@@ -3576,7 +3576,7 @@ impl Pager {
         // todo: clear cache only if we detect that new writes have occurred like `begin_read_tx`
         self.clear_page_cache(false);
         self.set_schema_cookie(None);
-        Ok(IOResult::Done(()))
+        Ok(())
     }
 
     /// commit dirty pages from current transaction in WAL mode if this is not nested statement (for nested statements, parent will do the commit)
