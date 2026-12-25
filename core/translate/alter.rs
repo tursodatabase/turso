@@ -5493,40 +5493,42 @@ impl DropColumnCheck<'_> {
         }
         let table_columns = resolver.with_schema(lookup_namespace.database_id, |s| {
             s.get_table(lookup_namespace.id, table_name)
-                .map(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
-        });
-        match table_columns {
-            // The check does not know the columns of a virtual table, so it
-            // takes each name of one as a name that resolves.
-            Some(columns) => columns,
-            // A view gives the columns of its body, where the altered table
-            // has the columns after the drop, also through other views.
-            None => {
-                let views = crate::schema::view::ViewBodyColumns::default();
-                with_source_schemas(resolver, lookup_namespace.database_id, |schemas| {
-                    let schemas = schemas.with_altered_table(
-                        table_in_schema,
-                        post_drop_table.columns(),
-                        &views,
-                    );
-                    let view = schemas.schema().get_view(lookup_namespace.id, table_name)?;
-                    let names = |columns: &[crate::schema::Column]| {
-                        columns
-                            .iter()
-                            .map(|column| {
-                                normalize_ident(resolver.schema().ident_rules(), &column.name)
-                            })
-                            .collect()
-                    };
-                    // When the code cannot read the columns of the body, the
-                    // view keeps the columns that it has.
-                    Some(
-                        crate::schema::view::columns_of_view(lookup_namespace.id, &view, schemas)
-                            .map_or_else(|_| names(&view.columns), |columns| names(&columns)),
-                    )
+                .map(|t| match t.btree() {
+                    Some(bt) => referenceable_column_names(&bt),
+                    // A virtual table, also a table-valued function such as
+                    // json_each, gives all its columns, also the hidden ones,
+                    // as in SQLite.
+                    None => t
+                        .columns()
+                        .iter()
+                        .map(|column| normalize_ident(s.ident_rules(), &column.name))
+                        .collect(),
                 })
-            }
-        }
+        });
+        // A view gives the columns of its body, where the altered table has
+        // the columns after the drop, also through other views.
+        table_columns.or_else(|| {
+            let views = crate::schema::view::ViewBodyColumns::default();
+            with_source_schemas(resolver, lookup_namespace.database_id, |schemas| {
+                let schemas =
+                    schemas.with_altered_table(table_in_schema, post_drop_table.columns(), &views);
+                let view = schemas.schema().get_view(lookup_namespace.id, table_name)?;
+                let names = |columns: &[crate::schema::Column]| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            normalize_ident(resolver.schema().ident_rules(), &column.name)
+                        })
+                        .collect()
+                };
+                // When the code cannot read the columns of the body, the
+                // view keeps the columns that it has.
+                Some(
+                    crate::schema::view::columns_of_view(lookup_namespace.id, &view, schemas)
+                        .map_or_else(|_| names(&view.columns), |columns| names(&columns)),
+                )
+            })
+        })
     }
 }
 

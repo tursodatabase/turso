@@ -4052,3 +4052,34 @@ test alter-table-drop-column-keeps-trigger-that-reads-a-rowid-column-of-a-view {
 expect {
     5
 }
+
+# A table-valued function such as json_each gives all its columns to a
+# trigger, also the hidden ones, as in SQLite. So a name of one of them
+# resolves, also through a CTE, and a name of no column of it stops the drop.
+test alter-table-drop-column-keeps-trigger-that-reads-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT value FROM json_each(new.a);
+        INSERT INTO log SELECT j.json IS j.json FROM json_each(new.a) AS j;
+        INSERT INTO log WITH k AS (SELECT * FROM json_each(new.a)) SELECT key FROM k;
+    END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES ('[7]');
+    SELECT * FROM log;
+}
+expect {
+    7
+    1
+    0
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-no-column-of-json-each {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT nocol FROM json_each(new.a); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such column: nocol
+}
