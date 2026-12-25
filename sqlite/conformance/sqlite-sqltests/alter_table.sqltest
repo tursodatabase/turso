@@ -4083,3 +4083,190 @@ test alter-table-drop-column-refuses-trigger-that-reads-no-column-of-json-each {
 expect error {
     error in trigger g: no such column: nocol
 }
+
+# As SQLite's name resolution does, the check of a trigger reads a name in
+# WHERE, GROUP BY, HAVING or ORDER BY that no FROM item has as an alias of a
+# result column, also in a subquery there. A term of a compound ORDER BY can
+# name an alias of a SELECT of the compound.
+test alter-table-drop-column-keeps-trigger-that-reads-result-aliases {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT k + 1 AS m FROM u ORDER BY m LIMIT 1;
+        INSERT INTO log SELECT k + 1 AS m FROM u ORDER BY m * -1 LIMIT 1;
+        INSERT INTO log SELECT k % 2 AS m FROM u GROUP BY m ORDER BY m;
+        INSERT INTO log SELECT count(*) AS n FROM u HAVING n > 0;
+        INSERT INTO log SELECT k + 1 AS m FROM u WHERE m > 2;
+        INSERT INTO log SELECT k + 1 AS m FROM u WHERE EXISTS (SELECT 1 FROM u AS w WHERE w.k = m - 1);
+        INSERT INTO log SELECT k AS m FROM u UNION SELECT 0 ORDER BY m DESC LIMIT 1;
+        INSERT INTO log SELECT a AS c FROM t ORDER BY c LIMIT 1;
+    END;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    2
+    3
+    0
+    1
+    2
+    3
+    2
+    3
+    2
+    5
+}
+
+# As in SQLite, a subquery in FROM sees the columns of the query around its
+# SELECT, and the arguments of a table-valued function see the FROM items of
+# their SELECT.
+test alter-table-drop-column-keeps-trigger-that-reads-outer-columns-in-from {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT j.value FROM u, json_each(k) AS j;
+        INSERT INTO log SELECT (SELECT y FROM (SELECT k AS y)) FROM u;
+    END;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    1
+    2
+    1
+    2
+}
+
+# An alias does not hide a name of the dropped column, and a name in a result
+# column is no alias.
+test alter-table-drop-column-refuses-trigger-with-an-alias-of-the-dropped-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT c AS m FROM t ORDER BY m; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-the-dropped-column-beside-an-alias {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT a AS m FROM t WHERE m > 0 AND c > 0; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test alter-table-drop-column-refuses-trigger-that-reads-an-alias-in-a-result-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(k);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT k + 1 AS m, m FROM u; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g: no such column: m
+}
+
+# As in SQLite, an ON term is a part of the WHERE clause, so it can name a
+# result alias too.
+test alter-table-drop-column-keeps-trigger-with-an-alias-in-an-on-term {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k);
+    CREATE TABLE w(k);
+    CREATE TABLE log(x);
+    INSERT INTO u VALUES (1), (2);
+    INSERT INTO w VALUES (2);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log SELECT u.k AS m FROM u JOIN w ON m = w.k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
+# As in SQLite, only the result columns and ORDER BY can name the alias of a
+# window function. So when a name of the dropped column then names such an
+# alias in another clause, also in a subquery there, the drop fails.
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-where {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER () AS b FROM t WHERE EXISTS (SELECT 1 FROM log WHERE v = b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-a-window-clause {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER win AS b FROM t WINDOW win AS (ORDER BY b); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-an-on-term {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT row_number() OVER () AS b FROM t JOIN log ON b = v; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-a-window-alias-in-having {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT sum(a) OVER () AS b, count(*) FROM t GROUP BY a HAVING b > 0; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: misuse of aliased window function b
+}
+
+# As in SQLite, a GROUP BY term that is the alias of an aggregate fails. SQLite
+# drops the parentheses around the term, but not a COLLATE.
+test alter-table-drop-column-refuses-trigger-that-groups-by-an-aggregate-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT x FROM u WHERE x IN (SELECT sum(a) AS b FROM t GROUP BY (b)); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: aggregate functions are not allowed in the GROUP BY clause
+}
+
+test alter-table-drop-column-keeps-trigger-that-names-an-alias-where-sqlite-allows-it {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE u(x);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN
+        SELECT row_number() OVER () AS b FROM t ORDER BY b;
+        SELECT sum(a) AS b FROM t GROUP BY a HAVING b > 0;
+        SELECT sum(a) AS b FROM t GROUP BY b COLLATE nocase;
+        SELECT sum(a) AS b FROM t GROUP BY b + 1;
+        SELECT (SELECT row_number() OVER () FROM u) AS b FROM t WHERE b > 0;
+    END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM t;
+}
+expect {
+    1
+}

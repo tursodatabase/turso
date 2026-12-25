@@ -37,8 +37,8 @@ use crate::{
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
             bind_generated_column, bind_self_reference, emit_stored_column,
-            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-            SelfReference, WalkControl,
+            translate_expr_no_constant_opt, unwrap_parens, walk_expr, walk_expr_mut,
+            NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
@@ -818,7 +818,7 @@ pub(super) fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                if let Some(error) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
                     &original_btree,
                     &btree,
@@ -827,11 +827,11 @@ pub(super) fn translate_alter_table(
                     database_id,
                 )? {
                     return Err(LimboError::UndefinedColumn(format!(
-                        "error in trigger {}: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
+                        "error in trigger {}: {error}",
+                        trigger_entry.trigger.name
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                if let Some(error) = validate_trigger_columns_after_drop(
                     &trigger_entry.trigger,
                     &original_btree,
                     &post_drop_btree,
@@ -840,8 +840,8 @@ pub(super) fn translate_alter_table(
                     database_id,
                 )? {
                     return Err(LimboError::UndefinedColumn(format!(
-                        "error in trigger {} after drop column: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
+                        "error in trigger {} after drop column: {error}",
+                        trigger_entry.trigger.name
                     )));
                 }
             }
@@ -3384,7 +3384,7 @@ fn rewrite_trigger_sql_for_column_rename(
             renamed_table = table;
             &renamed_table
         };
-        if let Some(bad_column) = validate_trigger_columns_after_drop(
+        if let Some(error) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
             &trigger_table,
             checked_table,
@@ -3393,9 +3393,8 @@ fn rewrite_trigger_sql_for_column_rename(
             target_database_id,
         )? {
             return Err(LimboError::UndefinedColumn(format!(
-                "error in trigger {}: no such column: {}",
-                trigger_name.name.as_str(),
-                bad_column
+                "error in trigger {}: {error}",
+                trigger_name.name.as_str()
             )));
         }
     }
@@ -4726,7 +4725,8 @@ fn rename_excluded_column_refs(
 /// Like SQLite, this re-validates the entire trigger — any unresolvable column
 /// reference (whether related to the drop or pre-existing) causes the drop to fail.
 ///
-/// Returns `Some(column_name)` if a bad column reference is found, `None` if all OK.
+/// Returns the error after `error in trigger ...: `, such as `no such column:
+/// b`, if a bad column reference is found, `None` if all OK.
 ///
 /// `table_in_schema` is the altered table as the schema has it. The check
 /// reads it, also in the bodies of views, with the columns of
@@ -4790,13 +4790,19 @@ fn validate_trigger_columns_after_drop(
                 let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
                 let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
                 if let Some(from_clause) = from {
-                    if let Some(bad) = check.joined_tables(from_clause, &visible_columns)? {
-                        return Ok(Some(bad));
-                    }
-                    visible_columns = merge_column_lists(
+                    let from_visible_columns = merge_column_lists(
                         &visible_columns,
                         &check.columns_visible_in_from(from_clause),
                     );
+                    if let Some(bad) = check.joined_tables(
+                        from_clause,
+                        &visible_columns,
+                        None,
+                        &from_visible_columns,
+                    )? {
+                        return Ok(Some(bad));
+                    }
+                    visible_columns = from_visible_columns;
                 }
                 // Check expressions in SET values and WHERE. They can use the
                 // table being updated, tables named by FROM, and NEW/OLD.
@@ -5015,6 +5021,31 @@ struct CteScope {
     columns: Option<rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>>,
 }
 
+/// The result aliases of a SELECT, for a check of its clauses after the
+/// result columns: the names that the SELECT gives after AS, also without
+/// the AS, to which SQLite gives ENAME_NAME.
+#[derive(Default)]
+struct ClauseAliases<'a> {
+    /// The aliases that WHERE, GROUP BY, HAVING, a WINDOW clause and an ON
+    /// term can name, normalized.
+    names: Vec<String>,
+    /// The aliases of window functions, normalized and as written. As in
+    /// SQLite, of the clauses after the result columns, only ORDER BY can
+    /// name them.
+    windows: Vec<(String, &'a ast::Name)>,
+}
+
+impl ClauseAliases<'_> {
+    /// The aliases that ORDER BY can name: all of them, normalized.
+    fn all_names(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .chain(self.windows.iter().map(|(name, _)| name))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The trigger and the altered table that a check of a trigger's column
 /// references after DROP COLUMN reads.
 struct DropColumnCheck<'a> {
@@ -5057,7 +5088,9 @@ impl DropColumnCheck<'_> {
                     Ok(WalkControl::SkipChildren)
                 }
                 _ => {
-                    bad = self.column_ref(e, visible_columns);
+                    bad = self
+                        .column_ref(e, visible_columns)
+                        .map(|name| format!("no such column: {name}"));
                     if bad.is_some() {
                         Ok(WalkControl::SkipChildren)
                     } else {
@@ -5184,16 +5217,30 @@ impl DropColumnCheck<'_> {
             }
         }
 
-        let body_visible_columns = match &select.body.select {
-            ast::OneSelect::Select { from, .. } => merge_column_lists(
-                outer_visible_columns,
-                &from
-                    .as_ref()
-                    .map(|from| self.columns_visible_in_from(from))
-                    .unwrap_or_default(),
-            ),
-            ast::OneSelect::Values(_) => outer_visible_columns.to_vec(),
-        };
+        // As in SQLite, an ORDER BY term can name an alias of a result
+        // column. A term of a compound SELECT can match a result column of
+        // each SELECT of the compound, so it can use the names of each one.
+        let mut body_visible_columns = outer_visible_columns.to_vec();
+        let one_selects = std::iter::once(&select.body.select).chain(
+            select
+                .body
+                .compounds
+                .iter()
+                .map(|compound| &compound.select),
+        );
+        for one_select in one_selects {
+            let ast::OneSelect::Select { columns, from, .. } = one_select else {
+                continue;
+            };
+            let from_columns = from
+                .as_ref()
+                .map(|from| self.columns_visible_in_from(from))
+                .unwrap_or_default();
+            body_visible_columns = merge_column_lists(
+                &merge_column_lists(&body_visible_columns, &from_columns),
+                &self.clause_aliases(columns)?.all_names(),
+            );
+        }
 
         for sorted_col in &select.order_by {
             if let Some(bad) = self.expr(&sorted_col.expr, &body_visible_columns)? {
@@ -5236,9 +5283,20 @@ impl DropColumnCheck<'_> {
                         .map(|from| self.columns_visible_in_from(from))
                         .unwrap_or_default(),
                 );
+                // As in SQLite's lookupName, a name in the clauses after the
+                // result columns that no FROM item has can name an alias of a
+                // result column. A name in a result column cannot.
+                let aliases = self.clause_aliases(columns)?;
+                let alias_visible_columns =
+                    merge_column_lists(&local_visible_columns, &aliases.names);
 
                 if let Some(from_clause) = from {
-                    if let Some(bad) = self.joined_tables(from_clause, outer_visible_columns)? {
+                    if let Some(bad) = self.joined_tables(
+                        from_clause,
+                        outer_visible_columns,
+                        Some(&aliases),
+                        &alias_visible_columns,
+                    )? {
                         return Ok(Some(bad));
                     }
                 }
@@ -5252,7 +5310,9 @@ impl DropColumnCheck<'_> {
                 }
 
                 if let Some(where_clause) = where_clause {
-                    if let Some(bad) = self.expr(where_clause, &local_visible_columns)? {
+                    if let Some(bad) =
+                        self.clause_expr(where_clause, &alias_visible_columns, &aliases)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -5268,12 +5328,16 @@ impl DropColumnCheck<'_> {
 
                 if let Some(group_by) = group_by {
                     for expr in &group_by.exprs {
-                        if let Some(bad) = self.expr(expr, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(expr, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
                     if let Some(having) = &group_by.having {
-                        if let Some(bad) = self.expr(having, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(having, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
@@ -5281,15 +5345,23 @@ impl DropColumnCheck<'_> {
 
                 for window in window_clause {
                     for partition in &window.window.partition_by {
-                        if let Some(bad) = self.expr(partition, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(partition, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
                     for order in &window.window.order_by {
-                        if let Some(bad) = self.expr(&order.expr, &local_visible_columns)? {
+                        if let Some(bad) =
+                            self.clause_expr(&order.expr, &alias_visible_columns, &aliases)?
+                        {
                             return Ok(Some(bad));
                         }
                     }
+                }
+
+                if let Some(bad) = self.aggregate_alias_in_group_by(one_select)? {
+                    return Ok(Some(bad));
                 }
             }
             ast::OneSelect::Values(rows) => {
@@ -5306,14 +5378,167 @@ impl DropColumnCheck<'_> {
         Ok(None)
     }
 
+    /// The result aliases of a SELECT with the result columns `columns`, for
+    /// a check of its clauses after the result columns, see [ClauseAliases].
+    fn clause_aliases<'c>(&self, columns: &'c [ast::ResultColumn]) -> Result<ClauseAliases<'c>> {
+        let rules = self.resolver.schema().ident_rules();
+        let mut aliases = ClauseAliases::default();
+        for column in columns {
+            let ast::ResultColumn::Expr(expr, Some(alias)) = column else {
+                continue;
+            };
+            if !alias.is_explicit() {
+                continue;
+            }
+            let name = normalize_ident(rules, alias.name().as_str());
+            if has_window_function(expr)? {
+                aliases.windows.push((name, alias.name()));
+            } else {
+                aliases.names.push(name);
+            }
+        }
+        Ok(aliases)
+    }
+
+    /// [Self::expr] for a clause of a SELECT after its result columns, which
+    /// can name the aliases `aliases.names` of the SELECT. As SQLite's
+    /// lookupName finds a name that no FROM item of the SELECT has among its
+    /// aliases, a name of an alias of a window function there, also in a
+    /// subquery of the clause, is a misuse of the alias.
+    fn clause_expr(
+        &self,
+        expr: &ast::Expr,
+        visible_columns: &[String],
+        aliases: &ClauseAliases,
+    ) -> Result<Option<String>> {
+        let rules = self.resolver.schema().ident_rules();
+        let bad = self.expr(expr, visible_columns)?;
+        let window = bad
+            .as_deref()
+            .and_then(|bad| bad.strip_prefix("no such column: "))
+            .and_then(|name| {
+                let name = normalize_ident(rules, name);
+                aliases.windows.iter().find(|(window, _)| *window == name)
+            });
+        Ok(match window {
+            Some((_, alias)) => Some(format!(
+                "misuse of aliased window function {}",
+                alias.as_str()
+            )),
+            None => bad,
+        })
+    }
+
+    /// The error of a GROUP BY term of `one_select` that names the alias of
+    /// an aggregate, as SQLite finds it: after it reads the alias, it
+    /// refuses a term with an aggregate. A FROM item of the SELECT comes
+    /// before the aliases, so the term names an alias only when no FROM item
+    /// has the column. SQLite's parser drops the parentheses around the
+    /// name, but not a COLLATE.
+    fn aggregate_alias_in_group_by(&self, one_select: &ast::OneSelect) -> Result<Option<String>> {
+        let ast::OneSelect::Select {
+            columns,
+            from,
+            group_by: Some(group_by),
+            ..
+        } = one_select
+        else {
+            return Ok(None);
+        };
+        let rules = self.resolver.schema().ident_rules();
+        let from_columns = from
+            .as_ref()
+            .map(|from| self.columns_visible_in_from(from))
+            .unwrap_or_default();
+        for term in &group_by.exprs {
+            let (ast::Expr::Id(name) | ast::Expr::Name(name)) = unwrap_parens(term)? else {
+                continue;
+            };
+            let name = normalize_ident(rules, name.as_str());
+            if from_columns.contains(&name) {
+                continue;
+            }
+            // SQLite reads the first alias with the name.
+            let aliased = columns.iter().find_map(|column| match column {
+                ast::ResultColumn::Expr(expr, Some(alias))
+                    if alias.is_explicit()
+                        && crate::schema::ident::same(rules, alias.name().as_str(), &name) =>
+                {
+                    Some(expr)
+                }
+                _ => None,
+            });
+            if let Some(expr) = aliased {
+                if self.has_aggregate(expr)? {
+                    return Ok(Some(
+                        "aggregate functions are not allowed in the GROUP BY clause".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `expr` calls an aggregate function outside its subqueries
+    /// and window functions, so that SQLite gives it EP_Agg.
+    fn has_aggregate(&self, expr: &ast::Expr) -> Result<bool> {
+        let mut found = false;
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            let (name, arg_count, filter_over) = match e {
+                ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
+                    return Ok(WalkControl::SkipChildren)
+                }
+                ast::Expr::FunctionCall {
+                    name,
+                    distinctness: _distinctness,
+                    args,
+                    order_by: _order_by,
+                    within_group: _within_group,
+                    filter_over,
+                    schema_expr: _schema_expr,
+                } => (name, args.len(), filter_over),
+                ast::Expr::FunctionCallStar {
+                    name,
+                    filter_over,
+                    schema_expr: _schema_expr,
+                } => (name, 0, filter_over),
+                _ => return Ok(WalkControl::Continue),
+            };
+            if filter_over.over_clause.is_none()
+                && self
+                    .resolver
+                    .resolve_function(name.as_str(), arg_count)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|func| func.is_aggregate())
+            {
+                found = true;
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(found)
+    }
+
+    /// Checks the FROM items of `from_clause`. Its subqueries and ON clauses
+    /// see `outer_visible_columns`, the columns of the query around the
+    /// SELECT of the clause. The ON clauses also see the items before them
+    /// and, as SQLite reads an ON term as a part of the WHERE clause, the
+    /// result aliases `aliases` of the SELECT, if any. The arguments of its
+    /// table-valued functions see `table_call_visible_columns`.
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
         outer_visible_columns: &[String],
+        aliases: Option<&ClauseAliases>,
+        table_call_visible_columns: &[String],
     ) -> Result<Option<String>> {
         let mut visible_columns = outer_visible_columns.to_vec();
 
-        if let Some(bad) = self.select_table(&from_clause.select)? {
+        if let Some(bad) = self.select_table(
+            &from_clause.select,
+            outer_visible_columns,
+            table_call_visible_columns,
+        )? {
             return Ok(Some(bad));
         }
         visible_columns = merge_column_lists(
@@ -5322,13 +5547,25 @@ impl DropColumnCheck<'_> {
         );
 
         for join in &from_clause.joins {
-            if let Some(bad) = self.select_table(&join.table)? {
+            if let Some(bad) = self.select_table(
+                &join.table,
+                outer_visible_columns,
+                table_call_visible_columns,
+            )? {
                 return Ok(Some(bad));
             }
             let join_visible_columns = self.select_table_visible_columns(&join.table);
             let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
             if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                if let Some(bad) = self.expr(expr, &on_visible_columns)? {
+                let bad = match aliases {
+                    Some(aliases) => self.clause_expr(
+                        expr,
+                        &merge_column_lists(&on_visible_columns, &aliases.names),
+                        aliases,
+                    )?,
+                    None => self.expr(expr, &on_visible_columns)?,
+                };
+                if let Some(bad) = bad {
                     return Ok(Some(bad));
                 }
             }
@@ -5338,13 +5575,29 @@ impl DropColumnCheck<'_> {
         Ok(None)
     }
 
-    fn select_table(&self, select_table: &ast::SelectTable) -> Result<Option<String>> {
+    fn select_table(
+        &self,
+        select_table: &ast::SelectTable,
+        outer_visible_columns: &[String],
+        table_call_visible_columns: &[String],
+    ) -> Result<Option<String>> {
         match select_table {
-            ast::SelectTable::Select { select, .. } => self.select(select, &[]),
-            ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
+            // As in SQLite, a subquery in FROM sees the columns of the query
+            // around its SELECT, but not the other FROM items of that SELECT.
+            ast::SelectTable::Select { select, .. } => self.select(select, outer_visible_columns),
+            // A group in parentheses is a SELECT of its own, whose ON terms
+            // do not see the result aliases of the SELECT around it.
+            ast::SelectTable::Sub(from_clause, _) => self.joined_tables(
+                from_clause,
+                outer_visible_columns,
+                None,
+                table_call_visible_columns,
+            ),
+            // As in SQLite, the arguments of a table-valued function see the
+            // FROM items of its SELECT and the aliases of its result columns.
             ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
-                    if let Some(bad) = self.expr(arg, &[])? {
+                    if let Some(bad) = self.expr(arg, table_call_visible_columns)? {
                         return Ok(Some(bad));
                     }
                 }
@@ -5696,6 +5949,33 @@ fn resolve_trigger_command_table_for_alter(
             schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
         })
     }
+}
+
+/// Whether `expr` calls a window function outside its subqueries, so that
+/// SQLite gives it EP_Win.
+fn has_window_function(expr: &ast::Expr) -> Result<bool> {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        match e {
+            ast::Expr::Exists(_) | ast::Expr::Subquery(_) => Ok(WalkControl::SkipChildren),
+            ast::Expr::InSelect {
+                lhs,
+                not: _not,
+                rhs: _rhs,
+            } => {
+                // The left side of IN is outside the subquery.
+                found |= has_window_function(lhs)?;
+                Ok(WalkControl::SkipChildren)
+            }
+            ast::Expr::FunctionCall { filter_over, .. }
+            | ast::Expr::FunctionCallStar { filter_over, .. } => {
+                found |= filter_over.over_clause.is_some();
+                Ok(WalkControl::Continue)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(found)
 }
 
 fn merge_column_lists(left: &[String], right: &[String]) -> Vec<String> {
