@@ -983,6 +983,9 @@ pub(super) fn table_mask_from_expr(
     let mut mask = TableMask::default();
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
         match expr {
+            _ if is_aggregate_of_outer_query(expr) => {
+                return Ok(WalkControl::SkipChildren);
+            }
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 if let Some(table_idx) = table_references
                     .joined_tables()
@@ -1110,6 +1113,10 @@ pub(super) fn expr_reads_an_outer_query(
     let mut reads_an_outer_query = false;
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
         match expr {
+            _ if is_aggregate_of_outer_query(expr) => {
+                reads_an_outer_query = true;
+                return Ok(WalkControl::SkipChildren);
+            }
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 reads_an_outer_query |= is_outer_query_table(table);
             }
@@ -1141,6 +1148,16 @@ pub(super) fn expr_reads_an_outer_query(
     Ok(reads_an_outer_query)
 }
 
+/// True for an aggregate that an enclosing query computes. For this query it is a constant: its
+/// arguments read no table of this query, and a subquery in them is in the list of the enclosing
+/// query. Example: `SELECT (SELECT max(x) FROM unnest(array_agg((SELECT t.id))) AS u(x)) FROM t`.
+fn is_aggregate_of_outer_query(expr: &Expr) -> bool {
+    let Expr::Typed(typed) = expr else {
+        return false;
+    };
+    matches!(**typed, ast::Typed::Aggregate { levels_up, .. } if levels_up > 0)
+}
+
 /// Determines the earliest loop where an expression can be safely evaluated.
 ///
 /// When a referenced table is not found in `join_order`, we check if it's a hash-join
@@ -1156,6 +1173,7 @@ fn determine_where_to_eval_expr(
     let mut eval_at: EvalAt = EvalAt::BeforeLoop;
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
         match expr {
+            _ if is_aggregate_of_outer_query(expr) => return Ok(WalkControl::SkipChildren),
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 let Some(join_idx) = loop_index_for_table_row(*table, join_order, table_references)
                 else {

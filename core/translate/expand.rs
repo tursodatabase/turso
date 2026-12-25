@@ -1306,7 +1306,12 @@ fn parse_function_table(
     let argument_scope = BindScope {
         query: Some(&arguments_query),
         completion: crate::translate::expr::FinishMode::ByCaller,
-        ..*from_scope
+        // An argument can call an aggregate of an enclosing query, as in
+        // `SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM t`.
+        allows_aggregates: true,
+        clause: crate::translate::plan::SubqueryOrigin::FromFunction,
+        // `from_scope` is the clause that encloses the query of this FROM clause.
+        ..from_scope.nested()
     };
     let mut call = Expr::FunctionCall {
         name: qualified_name.name.clone(),

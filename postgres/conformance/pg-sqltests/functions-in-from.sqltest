@@ -90,6 +90,112 @@ expect {
     2
 }
 
+setup aggregate_of_an_outer_query {
+    CREATE TABLE agg_t (id int, s text);
+    INSERT INTO agg_t VALUES (1, 'a'), (2, 'b');
+    CREATE TABLE agg_w (a int);
+    INSERT INTO agg_w VALUES (7), (8), (9);
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-of-the-outer-query-in-a-function-argument {
+    SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM agg_t t;
+    SELECT s, (SELECT max(x) FROM generate_series(1, max(t.id)) AS u(x)) FROM agg_t t GROUP BY s ORDER BY s;
+    SELECT 1 FROM agg_t t HAVING (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) = 2;
+    SELECT s FROM agg_t t GROUP BY s ORDER BY (SELECT max(x) FROM unnest(array_agg(-t.id)) AS u(x));
+}
+expect {
+    2
+    a|1
+    b|2
+    1
+    b
+    a
+}
+
+# The aggregate belongs to the query two levels out, and in the last statement one level out.
+@setup aggregate_of_an_outer_query
+test aggregate-of-an-outer-query-in-a-function-argument-at-each-level {
+    SELECT (SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x))) FROM agg_t t;
+    SELECT (SELECT (SELECT sum(x) FROM unnest(array_agg(w.a)) AS u(x)) FROM agg_t LIMIT 1) FROM agg_w w;
+    SELECT (SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM agg_t t) FROM agg_w;
+}
+expect {
+    2
+    24
+    2
+    2
+    2
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-of-a-subquery-that-gives-a-function-in-from-an-outer-column {
+    SELECT sum((SELECT max(x) FROM generate_series(1, t.id) AS u(x))) FROM agg_t t;
+}
+expect {
+    3
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-with-a-subquery-of-the-outer-query-in-a-function-argument {
+    SELECT (SELECT max(x) FROM unnest(array_agg((SELECT t.id))) AS u(x)) FROM agg_t t;
+    SELECT (SELECT max(x) FROM generate_series(1, max(t.id) FILTER (WHERE EXISTS (SELECT 1 FROM agg_w w WHERE w.a = t.id + 6))) AS u(x)) FROM agg_t t;
+    SELECT (SELECT max(x) FROM unnest(array_agg(t.id ORDER BY (SELECT -t.id))) AS u(x)) FROM agg_t t;
+}
+expect {
+    2
+    2
+    2
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-with-a-subquery-of-the-outer-query-in-a-condition {
+    SELECT (SELECT count(*) FROM agg_w w WHERE w.a > max((SELECT t.id + 6))) FROM agg_t t;
+    SELECT (SELECT count(*) FROM agg_w w JOIN agg_w w2 ON w2.a = w.a AND w.a > max((SELECT t.id + 6))) FROM agg_t t;
+    SELECT (SELECT count(*) FROM agg_w w LEFT JOIN agg_w w2 ON w2.a = max((SELECT t.id + 6)) WHERE w2.a = 8) FROM agg_t t;
+}
+expect {
+    1
+    1
+    3
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-of-its-own-query-in-a-function-argument {
+    SELECT (SELECT max(x) FROM agg_w w, unnest(array_agg(w.a + t.id)) AS u(x)) FROM agg_t t;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-of-the-updated-table-in-a-function-argument {
+    UPDATE agg_w SET a = (SELECT count(*) FROM unnest(array_agg(agg_w.a)) AS u);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in UPDATE
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-in-a-function-argument-in-where {
+    SELECT 1 FROM agg_t t WHERE (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) = 2;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in WHERE
+}
+
+@setup aggregate_of_an_outer_query
+test aggregate-in-a-function-argument-in-group-by {
+    SELECT 1 FROM agg_t t GROUP BY (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in GROUP BY
+}
+
 test more-column-aliases-than-columns-of-a-function-in-from {
     SELECT * FROM generate_series(1, 2) AS g(a, b);
 }
