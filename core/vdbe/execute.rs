@@ -12196,7 +12196,6 @@ pub(super) fn op_delete(
 #[derive(Debug)]
 pub(super) enum OpIdxDeleteState {
     Seeking,
-    Verifying,
     Deleting,
 }
 pub(super) fn op_idx_delete(
@@ -12278,23 +12277,6 @@ pub(super) fn op_idx_delete(
                     state.pc += 1;
                     state.active_op_state.clear();
                     return Ok(InsnFunctionStepResult::Step);
-                }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Verifying;
-            }
-            OpIdxDeleteState::Verifying => {
-                let rowid = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.rowid())
-                };
-
-                if rowid.is_none() && *raise_error_if_no_matching_entry {
-                    let reg_values = (*start_reg..*start_reg + *num_regs)
-                        .map(|i| &state.registers[i])
-                        .collect::<Vec<_>>();
-                    return Err(LimboError::Corrupt(format!(
-                        "IdxDelete: no matching index entry found for key while verifying: {reg_values:?}"
-                    )).into());
                 }
                 *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
             }
