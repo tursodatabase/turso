@@ -1716,6 +1716,25 @@ expect {
     7
 }
 
+# A CTE or a FROM subquery whose SELECT is VALUES has the columns column1,
+# column2 and so on, as in SQLite. The check finds the columns of CTEs and of
+# FROM subqueries as it finds the columns of a view.
+test drop-column-keeps-trigger-that-reads-a-values-cte-or-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH k AS (VALUES (7)) SELECT column1 FROM k; END;
+    CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log SELECT column2 FROM (VALUES (1, 8)); END;
+    CREATE TRIGGER tr3 AFTER INSERT ON t BEGIN INSERT INTO log WITH k(z) AS (VALUES (9)) SELECT z FROM k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    7
+    8
+    9
+}
+
 # A column of a FROM subquery in a trigger can take its name from a name that
 # the rename changes, as `new.a` or a column of an outer SELECT. A name of the
 # old column through that subquery then names no column, so the rename fails,
