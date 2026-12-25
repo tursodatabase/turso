@@ -820,3 +820,15 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         "no pass went through grace: {metrics:?}"
     );
 }
+
+/// A row holds only its own columns: reading past the last one panics.
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn row_get_value_panics_past_the_last_column() {
+    let conn = constraint_test_connection();
+    let mut stmt = conn.prepare("SELECT 1").unwrap();
+    assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+    let row = stmt.row().unwrap();
+    assert_eq!(row.len(), 1);
+    row.get_value(1);
+}

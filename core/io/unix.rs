@@ -7,11 +7,15 @@ use crate::Result;
 use rustix::{
     fd::{AsFd, AsRawFd},
     fs::{self, FlockOperation},
+    io::Errno,
 };
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
 
-use std::{io::ErrorKind, sync::Arc};
+use std::{
+    io::{ErrorKind, IoSlice},
+    sync::Arc,
+};
 #[cfg(feature = "fs")]
 use tracing::debug;
 use tracing::{instrument, trace, Level};
@@ -315,26 +319,12 @@ impl File for UnixFile {
 
     #[instrument(err, skip_all, level = Level::TRACE)]
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
-        let result = unsafe {
-            let r = c.as_read();
-            let buf = r.buf();
-            let slice = buf.as_mut_slice();
-            libc::pread(
-                self.file.as_raw_fd(),
-                slice.as_mut_ptr() as *mut libc::c_void,
-                slice.len(),
-                pos as libc::off_t,
-            )
-        };
-        if result == -1 {
-            let e = std::io::Error::last_os_error();
-            Err(io_error(e, "pread"))
-        } else {
-            trace!("pread n: {}", result);
-            // Read succeeded immediately
-            c.complete(result as i32);
-            Ok(c)
-        }
+        let read = rustix::io::pread(&self.file, c.as_read().buf().as_mut_slice(), pos)
+            .map_err(|e| io_error(e.into(), "pread"))?;
+        trace!("pread n: {}", read);
+        // Read succeeded immediately
+        c.complete(read as i32);
+        Ok(c)
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]
@@ -348,23 +338,16 @@ impl File for UnixFile {
         while total_written < total_size {
             let remaining_slice = &buf_slice[total_written..];
             let write_len = remaining_slice.len().min(MAX_PWRITE_LEN);
-            let result = unsafe {
-                libc::pwrite(
-                    self.file.as_raw_fd(),
-                    remaining_slice.as_ptr() as *const libc::c_void,
-                    write_len,
-                    current_pos as libc::off_t,
-                )
+            let written = match rustix::io::pwrite(
+                &self.file,
+                &remaining_slice[..write_len],
+                current_pos,
+            ) {
+                Ok(written) => written,
+                // Retry without advancing
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(io_error(e.into(), "pwrite")),
             };
-            if result == -1 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    // EINTR, retry without advancing
-                    continue;
-                }
-                return Err(io_error(e, "pwrite"));
-            }
-            let written = result as usize;
             if written == 0 {
                 // Unexpected EOF for regular files
                 return Err(LimboError::CompletionError(CompletionError::IOError(
@@ -398,7 +381,7 @@ impl File for UnixFile {
         // A buffer gives one iovec, unless it is longer than MAX_PWRITE_LEN.
         // Thus the list rarely needs more room than one iovec for each buffer,
         // and a write of a few pages does not allocate room for MAX_IOV iovecs.
-        let mut iov: Vec<libc::iovec> = Vec::with_capacity(buffers.len().min(MAX_IOV));
+        let mut iov: Vec<IoSlice<'_>> = Vec::with_capacity(buffers.len().min(MAX_IOV));
         let mut buf_idx = 0;
         let mut buf_offset = 0;
         let mut total_written = 0usize;
@@ -422,22 +405,11 @@ impl File for UnixFile {
             if iov.is_empty() {
                 break;
             }
-            let n = unsafe {
-                libc::pwritev(
-                    self.file.as_raw_fd(),
-                    iov.as_ptr(),
-                    iov.len() as i32,
-                    current_pos as libc::off_t,
-                )
+            let written = match rustix::io::pwritev(&self.file, &iov, current_pos) {
+                Ok(written) => written,
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(io_error(e.into(), "pwritev")),
             };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(io_error(e, "pwritev"));
-            }
-            let written = n as usize;
             if written == 0 {
                 return Err(LimboError::CompletionError(CompletionError::IOError(
                     ErrorKind::UnexpectedEof,
@@ -456,39 +428,29 @@ impl File for UnixFile {
 
     #[instrument(err, skip_all, level = Level::TRACE)]
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
-        let result = unsafe {
-            #[cfg(target_vendor = "apple")]
-            {
-                match sync_type {
-                    FileSyncType::Fsync => libc::fsync(self.file.as_raw_fd()),
-                    FileSyncType::FullFsync => {
-                        libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC)
-                    }
-                }
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                // FullFsync has no effect on non-Apple platforms
-                let _ = sync_type;
-                libc::fsync(self.file.as_raw_fd())
-            }
+        #[cfg(target_vendor = "apple")]
+        let synced = match sync_type {
+            FileSyncType::Fsync => fs::fsync(&self.file),
+            FileSyncType::FullFsync => fs::fcntl_fullfsync(&self.file),
         };
+        #[cfg(not(target_vendor = "apple"))]
+        let synced = {
+            // FullFsync has no effect on non-Apple platforms
+            let _ = sync_type;
+            fs::fsync(&self.file)
+        };
+        synced.map_err(|e| io_error(e.into(), "sync"))?;
 
-        if result == -1 {
-            let e = std::io::Error::last_os_error();
-            Err(io_error(e, "sync"))
-        } else {
-            #[cfg(target_vendor = "apple")]
-            match sync_type {
-                FileSyncType::FullFsync => trace!("fcntl(F_FULLFSYNC)"),
-                FileSyncType::Fsync => trace!("fsync"),
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            trace!("fsync");
-
-            c.complete(0);
-            Ok(c)
+        #[cfg(target_vendor = "apple")]
+        match sync_type {
+            FileSyncType::FullFsync => trace!("fcntl(F_FULLFSYNC)"),
+            FileSyncType::Fsync => trace!("fsync"),
         }
+        #[cfg(not(target_vendor = "apple"))]
+        trace!("fsync");
+
+        c.complete(0);
+        Ok(c)
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]
@@ -550,38 +512,25 @@ impl File for UnixFile {
 /// at most `MAX_PWRITE_LEN` bytes. Stops once `iovecs.len()` reaches `max_iovecs`.
 /// Returns the number of bytes consumed from `buf`.
 #[turso_macros::spec(ensures: |out| *out <= buf.len()
-    && iovecs.iter().all(|iovec| iovec.iov_len <= MAX_PWRITE_LEN))]
-fn buf_to_iovecs(buf: &[u8], iovecs: &mut Vec<libc::iovec>, max_iovecs: usize) -> usize {
+    && iovecs.iter().all(|iovec| iovec.len() <= MAX_PWRITE_LEN))]
+fn buf_to_iovecs<'a>(buf: &'a [u8], iovecs: &mut Vec<IoSlice<'a>>, max_iovecs: usize) -> usize {
     let mut slice = buf;
     while !slice.is_empty() && iovecs.len() < max_iovecs {
         let chunk_len = slice.len().min(MAX_PWRITE_LEN);
-        iovecs.push(libc::iovec {
-            iov_base: slice.as_ptr() as *mut libc::c_void,
-            iov_len: chunk_len,
-        });
-        slice = &slice[chunk_len..];
+        let (chunk, rest) = slice.split_at(chunk_len);
+        iovecs.push(IoSlice::new(chunk));
+        slice = rest;
     }
     buf.len() - slice.len()
 }
 
 /// Drop the first `n` bytes from the front of `iov`, advancing the leading
 /// entry's pointer if a partial iovec was consumed.
-fn trim_iovecs(iov: &mut Vec<libc::iovec>, mut n: usize) {
-    let mut idx = 0;
-    while idx < iov.len() {
-        if iov[idx].iov_len > n {
-            break;
-        }
-        n -= iov[idx].iov_len;
-        idx += 1;
-    }
-    iov.drain(..idx);
-    if n > 0 {
-        assert!(!iov.is_empty());
-        let front = &mut iov[0];
-        front.iov_base = unsafe { (front.iov_base as *mut u8).add(n) as *mut libc::c_void };
-        front.iov_len -= n;
-    }
+fn trim_iovecs(iov: &mut Vec<IoSlice<'_>>, n: usize) {
+    let mut rest = iov.as_mut_slice();
+    IoSlice::advance_slices(&mut rest, n);
+    let left = rest.len();
+    iov.drain(..iov.len() - left);
 }
 
 impl Drop for UnixFile {

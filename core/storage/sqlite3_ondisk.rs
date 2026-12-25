@@ -58,7 +58,6 @@ use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
 use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
 use crate::error::LimboError;
-use crate::fast_lock::SpinLock;
 use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
 use crate::numeric::Numeric;
 use crate::storage::btree::{payload_overflow_threshold_max, payload_overflow_threshold_min};
@@ -71,12 +70,12 @@ use crate::storage::pager::Pager;
 use crate::storage::wal::READMARK_NOT_USED;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
+use crate::sync::Mutex;
 use crate::sync::RwLock;
 use crate::types::{SerialType, SerialTypeKind, TextRef, TextSubtype, ValueRef};
 use crate::{bail_corrupt_error, CompletionError, File, IOContext, Result, WalFileShared};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-use std::pin::Pin;
 
 /// The minimum size of a cell in bytes.
 pub const MINIMUM_CELL_SIZE: usize = 4;
@@ -411,7 +410,7 @@ pub const WAL_MAGIC_BE: u32 = 0x377f0683;
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
 /// The WAL header is divided into the following fields stored in big-endian order.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)] // This helps with encoding because rust does not respect the order in structs, so in
            // this case we want to keep the order
 pub struct WalHeader {
@@ -539,7 +538,7 @@ impl TryFrom<u8> for PageType {
 #[derive(Debug, Clone)]
 pub struct OverflowCell {
     pub index: usize,
-    pub payload: Pin<crate::alloc::Vec<u8>>,
+    pub payload: crate::alloc::Vec<u8>,
 }
 
 /// Send read request for DB page read to the IO
@@ -631,7 +630,7 @@ pub(crate) fn begin_write_btree_page(
     let page_id = page.get().id();
     tracing::trace!("begin_write_btree_page(page_id={})", page_id);
 
-    let buffer = page.get().buffer().cloned().expect("buffer not loaded");
+    let buffer = page.get().buffer().expect("buffer not loaded");
     let buf_len = buffer.len();
 
     let write_complete = {
@@ -787,14 +786,14 @@ pub(super) fn begin_sync(
 
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone)]
-pub enum BTreeCell {
+pub enum BTreeCell<'a> {
     TableInteriorCell(TableInteriorCell),
-    TableLeafCell(TableLeafCell),
-    IndexInteriorCell(IndexInteriorCell),
-    IndexLeafCell(IndexLeafCell),
+    TableLeafCell(TableLeafCell<'a>),
+    IndexInteriorCell(IndexInteriorCell<'a>),
+    IndexLeafCell(IndexLeafCell<'a>),
 }
 
-impl BTreeCell {
+impl BTreeCell<'_> {
     pub fn first_overflow_page(&self) -> Option<u32> {
         match self {
             BTreeCell::TableLeafCell(cell) => cell.first_overflow_page,
@@ -812,27 +811,27 @@ pub struct TableInteriorCell {
 }
 
 #[derive(Debug, Clone)]
-pub struct TableLeafCell {
+pub struct TableLeafCell<'a> {
     pub rowid: i64,
     /// Payload of cell, if it overflows it won't include overflowed payload.
-    pub payload: &'static [u8],
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-pub struct IndexInteriorCell {
+pub struct IndexInteriorCell<'a> {
     pub left_child_page: u32,
-    pub payload: &'static [u8],
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-pub struct IndexLeafCell {
-    pub payload: &'static [u8],
+pub struct IndexLeafCell<'a> {
+    pub payload: &'a [u8],
     /// This is the complete payload size including overflow pages.
     pub payload_size: u64,
     pub first_overflow_page: Option<u32>,
@@ -840,13 +839,12 @@ pub struct IndexLeafCell {
 
 /// read_btree_cell contructs a BTreeCell which is basically a wrapper around pointer to the payload of a cell.
 /// buffer input "page" is static because we want the cell to point to the data in the page in case it has any payload.
-pub(super) fn read_btree_cell(
-    page: &'static [u8],
-    page_content: &PageContent,
+pub(super) fn read_btree_cell<'a>(
+    page: &'a [u8],
+    page_type: PageType,
     pos: usize,
     usable_size: usize,
-) -> Result<BTreeCell> {
-    let page_type = page_content.page_type()?;
+) -> Result<BTreeCell<'a>> {
     let max_local = payload_overflow_threshold_max(page_type, usable_size);
     let min_local = payload_overflow_threshold_min(page_type, usable_size);
     match page_type {
@@ -970,10 +968,7 @@ pub(super) fn read_btree_cell(
 /// read_payload takes in the unread bytearray with the payload size
 /// and returns the payload on the page, and optionally the first overflow page number.
 #[allow(clippy::readonly_write_lock)]
-fn read_payload(
-    unread: &'static [u8],
-    payload_size: usize,
-) -> Result<(&'static [u8], Option<u32>)> {
+fn read_payload(unread: &[u8], payload_size: usize) -> Result<(&[u8], Option<u32>)> {
     let cell_len = unread.len();
     // We will let overflow be constructed back if needed or requested.
     if payload_size <= cell_len {
@@ -1546,7 +1541,7 @@ impl BuildSharedWal {
     pub fn begin(file: &Arc<dyn File>) -> Result<Self> {
         let size = file.size()?;
 
-        let header = Arc::new(SpinLock::new(WalHeader::default()));
+        let header = Arc::new(Mutex::new(WalHeader::default()));
         let read_locks = std::array::from_fn(|_| TursoRwLock::new());
         for (i, l) in read_locks.iter().enumerate() {
             l.write();
@@ -1568,7 +1563,7 @@ impl BuildSharedWal {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                frame_cache: Arc::new(Mutex::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
                 file: Some(file.clone()),
                 read_locks,
@@ -1576,10 +1571,10 @@ impl BuildSharedWal {
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(0),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
+                overflow_fallback_coverage: Arc::new(Mutex::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                checkpoint_frame_cap: SpinLock::new(None),
+                checkpoint_frame_cap: Mutex::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -1699,7 +1694,7 @@ pub fn build_shared_wal(
 struct StreamingWalReader {
     file: Arc<dyn File>,
     wal_shared: Arc<RwLock<WalFileShared>>,
-    header: Arc<SpinLock<WalHeader>>,
+    header: Arc<Mutex<WalHeader>>,
     file_size: u64,
     state: RwLock<StreamingState>,
     off_atomic: AtomicU64,
@@ -1727,7 +1722,7 @@ impl StreamingWalReader {
     fn new(
         file: Arc<dyn File>,
         wal_shared: Arc<RwLock<WalFileShared>>,
-        header: Arc<SpinLock<WalHeader>>,
+        header: Arc<Mutex<WalHeader>>,
         file_size: u64,
     ) -> Self {
         Self {
@@ -2371,7 +2366,7 @@ pub fn checksum_wal(
 
 impl WalHeader {
     pub fn as_bytes(&self) -> &[u8] {
-        unsafe { std::mem::transmute::<&WalHeader, &[u8; size_of::<WalHeader>()]>(self) }
+        bytemuck::bytes_of(self)
     }
 }
 

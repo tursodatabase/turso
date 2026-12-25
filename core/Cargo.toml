@@ -82,7 +82,7 @@ libc = { version = "0.2.172" }
 
 [target.'cfg(target_family = "unix")'.dependencies]
 polling = "3.7.4"
-rustix = { version = "1.0.5", features = ["fs"] }
+rustix = { version = "1.0.5", features = ["fs", "process"] }
 libc = { version = "0.2.172" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -133,7 +133,6 @@ bytemuck = "1.23.1"
 aes-gcm = { version = "0.10.3" }
 aes = { version = "0.8.4" }
 twox-hash = "2.1.1"
-intrusive-collections = "0.9.7"
 roaring = "0.11.2"
 arc-swap = "1.7"
 rustc-hash = "2.0"

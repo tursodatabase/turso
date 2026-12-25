@@ -34,9 +34,7 @@ pub(super) struct AtomicSlotBitmap {
     next_word_hint: AtomicUsize,
 }
 
-// SAFETY: All fields are atomics or immutable after construction.
-unsafe impl Send for AtomicSlotBitmap {}
-unsafe impl Sync for AtomicSlotBitmap {}
+crate::assert::assert_send_sync!(AtomicSlotBitmap);
 
 impl std::fmt::Debug for AtomicSlotBitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
