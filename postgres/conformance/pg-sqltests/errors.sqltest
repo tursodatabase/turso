@@ -340,3 +340,157 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+# DROP TYPE finds a type before it refuses it, so IF EXISTS does not skip a
+# built-in type (#12023).
+test error-drop-builtin-type-if-exists {
+    DROP TYPE IF EXISTS int4;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type integer because it is required by the database system
+}
+
+# `x[]` names the array type of `x`, whatever the bounds are.
+test error-drop-builtin-array-type-written-with-brackets {
+    DROP TYPE IF EXISTS int4[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type integer\[\] because it is required by the database system
+}
+
+test error-drop-builtin-array-type-with-sizes {
+    DROP TYPE pg_catalog.text[3][4];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type text\[\] because it is required by the database system
+}
+
+# PostgreSQL has no array type of void or of another array type.
+test error-drop-bracketed-array-of-type-without-arrays {
+    DROP TYPE void[];
+}
+@sqlstate 42704
+expect error {
+    type "void\[\]" does not exist
+}
+
+test error-drop-array-of-array-type {
+    DROP TYPE pg_catalog._int4[];
+}
+@sqlstate 42704
+expect error {
+    type "pg_catalog._int4\[\]" does not exist
+}
+
+test error-drop-domain-bracketed-array-of-type-without-arrays {
+    DROP DOMAIN void[];
+}
+@sqlstate 42704
+expect error {
+    type "void\[\]" does not exist
+}
+
+test error-drop-domain-of-a-builtin-array-type {
+    DROP DOMAIN int4[];
+}
+@sqlstate 42809
+expect error {
+    "int4\[\]" is not a domain
+}
+
+test drop-if-exists-bracketed-array-of-type-without-arrays {
+    DROP TYPE IF EXISTS void[], _int4[];
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# PostgreSQL drops an array type together with its element type, whichever name comes first.
+test drop-type-and-its-array-type {
+    CREATE TYPE mood AS ENUM ('a');
+    DROP TYPE mood, mood[];
+    CREATE TYPE mood AS ENUM ('a');
+    DROP TYPE _mood, mood;
+    SELECT count(*) FROM pg_type WHERE typname IN ('mood', '_mood');
+}
+expect {
+    0
+}
+
+# A type that depends only on another type of the same statement does not keep it.
+test drop-type-and-a-domain-over-it {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE DOMAIN good_mood AS mood;
+    DROP TYPE mood, good_mood;
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE DOMAIN good_mood AS mood;
+    DROP TYPE good_mood, mood;
+    SELECT count(*) FROM pg_type WHERE typname IN ('mood', 'good_mood', '_mood', '_good_mood');
+}
+expect {
+    0
+}
+
+test error-drop-several-types-that-a-table-uses {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE DOMAIN good_mood AS mood;
+    CREATE TABLE t (m good_mood);
+    DROP TYPE mood, good_mood;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test error-drop-array-type-without-its-element-type {
+    CREATE TYPE mood AS ENUM ('a');
+    DROP TYPE mood[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type mood\[\] because type mood requires it
+}
+
+# A missing type is reported before a dependency, whatever the order of the names.
+test error-drop-builtin-array-type-and-missing-type {
+    DROP TYPE int4[], nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test error-drop-array-type-and-missing-type {
+    CREATE TYPE mood AS ENUM ('a');
+    DROP TYPE mood[], nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+# The owner is checked before the dependencies, and the message names the element type.
+test error-drop-array-type-of-another-owner {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE ROLE reader_of_dropped_array_type;
+    SET ROLE reader_of_dropped_array_type;
+    DROP TYPE mood[];
+}
+@sqlstate 42501
+expect error {
+    must be owner of type mood
+}
+
+test error-drop-builtin-array-type-as-another-role {
+    CREATE ROLE reader_of_dropped_builtin_type;
+    SET ROLE reader_of_dropped_builtin_type;
+    DROP TYPE int4[];
+}
+@sqlstate 42501
+expect error {
+    must be owner of type integer
+}

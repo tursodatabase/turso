@@ -30,7 +30,9 @@ use turso_pg_catalog::{
     column_position, CatalogTable, PgConstraint, PgEnum, PgType, StoredRow, StoredValue,
     PG_CATALOG_NAMESPACE, PG_PROC,
 };
-use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::{
+    parse_type_statement, PgDomainElement, PgDroppedTypeName, PgTypeName, PgTypeStmt,
+};
 
 use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::PrintedRow;
@@ -1690,49 +1692,60 @@ pub(crate) fn domain_check_expr(
     Ok(expr)
 }
 
-/// DROP TYPE: checks each type's owner and dependents, then deletes its rows.
+/// DROP TYPE: finds every named type and checks its owner, then checks what each type
+/// depends on and what depends on it, and then deletes the rows. PostgreSQL also reports a
+/// missing type or a wrong owner before a dependency, whatever the order of the names.
 fn emit_drop_types(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     state: &SchemaState,
-    names: &[PgTypeName],
+    names: &[PgDroppedTypeName],
     if_exists: bool,
     cascade: bool,
     domain: bool,
 ) -> turso_core::Result<()> {
-    let mut dropped: Vec<&StoredType> = Vec::new();
+    let mut named: Vec<FoundType<'_>> = Vec::new();
     for name in names {
-        let Some(found) = find_type(ctx.connection, state, name, if_exists)? else {
+        let Some(found) = find_type_to_drop(ctx.connection, state, name, if_exists)? else {
             continue;
         };
         let is_domain = matches!(found, FoundType::User(stored) if stored.typtype == 'd');
         if domain && !is_domain {
             // get_object_address_type: TypeNameToString of the written name.
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
             return Err(sqlstate_error(
                 ERRCODE_WRONG_OBJECT_TYPE,
-                format!("\"{written}\" is not a domain"),
+                format!("\"{name}\" is not a domain"),
                 None,
             ));
         }
+        check_owner(ctx.connection, ctx.schema, state, &found)?;
+        named.push(found);
+    }
+    let is_named = |oid: Oid| {
+        named
+            .iter()
+            .any(|found| matches!(found, FoundType::User(stored) if stored.oid == oid))
+    };
+    let mut dropped: Vec<&StoredType> = Vec::new();
+    for found in &named {
         let stored = match found {
-            FoundType::User(stored) => stored,
+            FoundType::User(stored) => *stored,
             FoundType::Builtin(oid) => {
                 return Err(sqlstate_error(
                     ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                     format!(
                         "cannot drop type {} because it is required by the database system",
-                        format_type(ctx.connection, state, oid)?
+                        format_type(ctx.connection, state, *oid)?
                     ),
                     None,
                 ))
             }
         };
-        check_owner(ctx.connection, ctx.schema, state, stored)?;
         if is_array_of_its_element(state, stored) {
+            if is_named(stored.typelem) {
+                // The array type goes with its element type.
+                continue;
+            }
             let element = format_type(ctx.connection, state, stored.typelem)?;
             return Err(dialect_error(
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -1765,12 +1778,10 @@ fn emit_drop_types(
             dropped.push(stored);
         }
     }
-    for stored in &dropped {
-        check_no_dependents(ctx.connection, state, stored, cascade)?;
-    }
     if dropped.is_empty() {
         return Ok(());
     }
+    check_no_dependents(ctx.connection, state, &dropped, named.len() == 1, cascade)?;
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
@@ -2002,8 +2013,7 @@ fn find_enum_to_alter<'a>(
     state: &'a SchemaState,
     name: &PgTypeName,
 ) -> turso_core::Result<&'a StoredType> {
-    let found = find_type(ctx.connection, state, name, false)?
-        .expect("a type lookup without IF EXISTS finds a type or fails");
+    let found = find_type(ctx.connection, state, name)?;
     let not_an_enum = |oid: Oid| -> turso_core::Result<&'a StoredType> {
         Err(sqlstate_error(
             ERRCODE_WRONG_OBJECT_TYPE,
@@ -2019,7 +2029,7 @@ fn find_enum_to_alter<'a>(
         FoundType::User(stored) if stored.typtype != 'e' => return not_an_enum(stored.oid),
         FoundType::User(stored) => stored,
     };
-    check_owner(ctx.connection, ctx.schema, state, stored)?;
+    check_owner(ctx.connection, ctx.schema, state, &FoundType::User(stored))?;
     Ok(stored)
 }
 
@@ -2154,8 +2164,56 @@ enum FoundType<'a> {
     Builtin(Oid),
 }
 
-/// The type that DROP TYPE names. None when it is missing and `if_exists` is set.
+/// The type that ALTER TYPE names. Fails when it is missing.
 fn find_type<'a>(
+    conn: &Connection,
+    state: &'a SchemaState,
+    name: &PgTypeName,
+) -> turso_core::Result<FoundType<'a>> {
+    look_up_type(conn, state, name, false)?.ok_or_else(|| {
+        missing_type(match &name.schema {
+            Some(schema) => format!("{schema}.{}", name.name),
+            None => name.name.clone(),
+        })
+    })
+}
+
+/// The type that DROP TYPE names. None when it is missing and `if_exists` is set.
+/// An array is the array type of the named type. A type without one, such as a
+/// pseudo-type or another array type, makes the array a missing type (`LookupTypeName`).
+fn find_type_to_drop<'a>(
+    conn: &Connection,
+    state: &'a SchemaState,
+    name: &PgDroppedTypeName,
+    if_exists: bool,
+) -> turso_core::Result<Option<FoundType<'a>>> {
+    let mut found = look_up_type(conn, state, &name.name, if_exists)?;
+    if name.is_array {
+        found = found.and_then(|element| match element {
+            FoundType::User(stored) => state.types.by_oid(stored.typarray).map(FoundType::User),
+            FoundType::Builtin(oid) => Builtins
+                .type_by_oid(oid)
+                .filter(|element| element.typarray != 0)
+                .map(|element| FoundType::Builtin(element.typarray)),
+        });
+    }
+    if found.is_none() && !if_exists {
+        return Err(missing_type(name.to_string()));
+    }
+    Ok(found)
+}
+
+fn missing_type(written: String) -> LimboError {
+    sqlstate_error(
+        ERRCODE_UNDEFINED_OBJECT,
+        format!("type \"{written}\" does not exist"),
+        None,
+    )
+}
+
+/// The type of a written name, or None when it is missing. A missing schema fails
+/// unless `if_exists` is set.
+fn look_up_type<'a>(
     conn: &Connection,
     state: &'a SchemaState,
     name: &PgTypeName,
@@ -2166,7 +2224,7 @@ fn find_type<'a>(
             .type_by_name(&name.name, PG_CATALOG_NAMESPACE)
             .map(FoundType::Builtin)
     };
-    let found = match name.schema.as_deref() {
+    Ok(match name.schema.as_deref() {
         Some("pg_catalog") => builtin(),
         Some(schema) => match lookup_explicit_namespace(conn, schema, if_exists)? {
             Some(namespace) => state
@@ -2190,22 +2248,7 @@ fn find_type<'a>(
                         .map(FoundType::User)
                 }
             }),
-    };
-    match found {
-        Some(found) => Ok(Some(found)),
-        None if if_exists => Ok(None),
-        None => {
-            let written = match &name.schema {
-                Some(schema) => format!("{schema}.{}", name.name),
-                None => name.name.clone(),
-            };
-            Err(sqlstate_error(
-                ERRCODE_UNDEFINED_OBJECT,
-                format!("type \"{written}\" does not exist"),
-                None,
-            ))
-        }
-    }
+    })
 }
 
 /// `sql` with each unqualified user type name qualified.
@@ -2264,56 +2307,88 @@ pub(crate) fn format_type(
     format_type_be(&typer, oid).map_err(|error| LimboError::InternalError(error.to_string()))
 }
 
-/// Fails when the current role does not own the type.
+/// Fails when the current role does not own the type. The message names the element type
+/// of an array type (`aclcheck_error_type`).
 fn check_owner(
     conn: &Connection,
     schema: &Schema,
     state: &SchemaState,
-    stored: &StoredType,
+    found: &FoundType<'_>,
 ) -> turso_core::Result<()> {
-    if conn.current_role_is_superuser()
-        || crate::roles::schema_roles(schema)
-            .has_privileges_of(conn.current_role(), type_owner(stored))
-    {
+    if conn.current_role_is_superuser() {
         return Ok(());
     }
+    let reported = match found {
+        FoundType::User(stored) => {
+            if crate::roles::schema_roles(schema)
+                .has_privileges_of(conn.current_role(), type_owner(stored))
+            {
+                return Ok(());
+            }
+            if is_array_of_its_element(state, stored) {
+                stored.typelem
+            } else {
+                stored.oid
+            }
+        }
+        // The bootstrap superuser owns every built-in type.
+        FoundType::Builtin(oid) => Builtins
+            .type_by_oid(*oid)
+            .and_then(|found| Builtins.type_by_oid(found.typelem))
+            .filter(|element| element.typarray == *oid)
+            .map_or(*oid, |element| element.oid),
+    };
     Err(sqlstate_error(
         ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!(
             "must be owner of type {}",
-            format_type(conn, state, stored.oid)?
+            format_type(conn, state, reported)?
         ),
         None,
     ))
 }
 
-/// Fails as PostgreSQL does when the rows of pg_depend say that another
-/// object depends on the type `stored` or on its array type: with 2BP01, or
-/// with 0A000 for CASCADE, which would drop the other objects too.
+/// Fails as PostgreSQL does when the rows of pg_depend say that an object that is not
+/// dropped too depends on one of the types `dropped` or on its array type: with 2BP01, or
+/// with 0A000 for CASCADE, which would drop the other objects too. The message names the
+/// type only when the statement names one type (`single`).
 fn check_no_dependents(
     conn: &Connection,
     state: &SchemaState,
-    stored: &StoredType,
+    dropped: &[&StoredType],
+    single: bool,
     cascade: bool,
 ) -> turso_core::Result<()> {
     let type_address = |oid: Oid| Address::whole(i64::from(PgType::OID), i64::from(oid));
-    let dependents = state.depends.dependents(&[type_address(stored.oid)]);
-    let name = format_type(conn, state, stored.oid)?;
+    let targets: Vec<Address> = dropped
+        .iter()
+        .map(|stored| type_address(stored.oid))
+        .collect();
+    let dependents = state.depends.dependents(&targets);
     if dependents.normal.is_empty() {
-        let constraints = state.types.domain_constraints(stored.oid);
         assert!(
             dependents.parts.iter().all(|part| {
-                *part == type_address(stored.typarray)
-                    || part.catalog_oid == i64::from(PgConstraint::OID)
-                        && constraints
-                            .iter()
-                            .any(|constraint| i64::from(constraint.oid) == part.oid)
+                dropped.iter().any(|stored| {
+                    *part == type_address(stored.typarray)
+                        || part.catalog_oid == i64::from(PgConstraint::OID)
+                            && state
+                                .types
+                                .domain_constraints(stored.oid)
+                                .iter()
+                                .any(|constraint| i64::from(constraint.oid) == part.oid)
+                })
             }),
             "only the array type and the constraints of a domain go with it: {:?}",
             dependents.parts
         );
+        return Ok(());
     }
-    if cascade && !dependents.normal.is_empty() {
+    let names = dropped
+        .iter()
+        .map(|stored| format_type(conn, state, stored.oid))
+        .collect::<turso_core::Result<Vec<_>>>()?
+        .join(", ");
+    if cascade {
         let objects = dependents
             .normal
             .iter()
@@ -2321,11 +2396,14 @@ fn check_no_dependents(
             .collect::<turso_core::Result<Vec<_>>>()?;
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("DROP TYPE {name} of a type that other objects may depend on is not supported"),
+            format!(
+                "DROP TYPE {names} of a type that other objects may depend on is not supported"
+            ),
             Some(objects.join("\n")),
         ));
     }
-    crate::depends::refuse_drop_with_dependents(conn, state, &format!("type {name}"), &dependents)
+    let dropped = single.then(|| format!("type {names}"));
+    crate::depends::refuse_drop_with_dependents(conn, state, dropped.as_deref(), &dependents)
 }
 
 /// The `count` oids that `statement` wrote, from the values of its

@@ -2,6 +2,8 @@
 //! the frontend reparses the source text when it writes the catalog rows.
 //! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
+use std::fmt;
+
 use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
@@ -31,7 +33,7 @@ pub enum PgTypeStmt {
     },
     /// `DROP TYPE names`, or `DROP DOMAIN names` with `domain`.
     DropType {
-        names: Vec<PgTypeName>,
+        names: Vec<PgDroppedTypeName>,
         if_exists: bool,
         cascade: bool,
         domain: bool,
@@ -172,7 +174,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                     .objects
                     .iter()
                     .map(|object| match &object.node {
-                        Some(Node::TypeName(name)) => type_name_of_type_name(name),
+                        Some(Node::TypeName(name)) => dropped_type_name(name),
                         _ => Err(ParseError::internal_error("DROP TYPE names no type")),
                     })
                     .collect::<Result<_, _>>()?,
@@ -380,6 +382,29 @@ fn refusal_of_check_column(column: &pg_query::protobuf::ColumnRef) -> Option<Par
     }
 }
 
+/// A type name of DROP TYPE or DROP DOMAIN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgDroppedTypeName {
+    pub name: PgTypeName,
+    /// Whether array bounds follow the name, so that it names the array type of `name`.
+    /// PostgreSQL ignores how many bounds there are and their sizes.
+    pub is_array: bool,
+}
+
+impl fmt::Display for PgDroppedTypeName {
+    /// `TypeNameToString`: the name as written, without quotes and with one `[]` for an array.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(schema) = &self.name.schema {
+            write!(f, "{schema}.")?;
+        }
+        f.write_str(&self.name.name)?;
+        if self.is_array {
+            f.write_str("[]")?;
+        }
+        Ok(())
+    }
+}
+
 /// Which ALTER TYPE form on an enum a statement is.
 struct AlterEnumForm {
     /// RENAME VALUE, not ADD VALUE.
@@ -416,13 +441,16 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
 
 /// The type name of DROP TYPE. The grammar allows `%TYPE` and `SETOF`, which PostgreSQL
 /// refuses later.
-fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeName, ParseError> {
-    if name.pct_type || name.setof || !name.array_bounds.is_empty() || !name.typmods.is_empty() {
+fn dropped_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgDroppedTypeName, ParseError> {
+    if name.pct_type || name.setof || !name.typmods.is_empty() {
         return Err(ParseError::not_supported(
-            "DROP TYPE of a type name with %TYPE, SETOF, array bounds or modifiers",
+            "DROP TYPE of a type name with %TYPE, SETOF or modifiers",
         ));
     }
-    type_name_of_names(&name.names)
+    Ok(PgDroppedTypeName {
+        name: type_name_of_names(&name.names)?,
+        is_array: !name.array_bounds.is_empty(),
+    })
 }
 
 /// A type name from a list of names: the type, or the schema and the type.
@@ -463,16 +491,22 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_type_statement("DROP TYPE IF EXISTS mood, s.other CASCADE").unwrap(),
+            parse_type_statement("DROP TYPE IF EXISTS mood, s.other[3][] CASCADE").unwrap(),
             PgTypeStmt::DropType {
                 names: vec![
-                    PgTypeName {
-                        schema: None,
-                        name: "mood".into()
+                    PgDroppedTypeName {
+                        name: PgTypeName {
+                            schema: None,
+                            name: "mood".into()
+                        },
+                        is_array: false,
                     },
-                    PgTypeName {
-                        schema: Some("s".into()),
-                        name: "other".into()
+                    PgDroppedTypeName {
+                        name: PgTypeName {
+                            schema: Some("s".into()),
+                            name: "other".into()
+                        },
+                        is_array: true,
                     },
                 ],
                 if_exists: true,
