@@ -15,12 +15,50 @@ use crate::common::limbo_exec_rows;
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::row;
 
+const NEW_DATABASE: &[&str] = &[];
 const WAL_DATABASE: &[&str] = &["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"];
 const MVCC_DATABASE: &[&str] = &[
     "PRAGMA journal_mode = 'mvcc'",
     "CREATE TABLE t(a)",
     "INSERT INTO t VALUES (1)",
 ];
+
+#[test]
+fn failed_page1_write_keeps_the_journal_mode() {
+    for (name, encrypted, setup, old_mode, new_mode) in [
+        ("fail-new", false, NEW_DATABASE, "wal", "mvcc"),
+        ("fail-new-encrypted", true, NEW_DATABASE, "wal", "mvcc"),
+        ("fail-wal", false, WAL_DATABASE, "wal", "mvcc"),
+        ("fail-mvcc", false, MVCC_DATABASE, "mvcc", "wal"),
+    ] {
+        for successful_writes in 0..page1_writes_of_switch(encrypted) {
+            let file = TestFile::new(format!("{name}-{successful_writes}"), encrypted);
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+
+            file.io
+                .fault_after(&file.path, QueuedIoOpKind::Pwrite, successful_writes);
+            let error = conn
+                .execute(format!("PRAGMA journal_mode = '{new_mode}'"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("I/O error (queued_io)"),
+                "{}: {error}",
+                file.path
+            );
+            file.io.clear_fault();
+            assert_eq!(journal_mode(&conn), old_mode, "{}", file.path);
+            assert_eq!(journal_mode(&other), old_mode, "{}", file.path);
+
+            assert_switch_works(&file, db, conn, other, new_mode);
+        }
+    }
+}
 
 /// The MV store is installed but not ready at each I/O request of the MVCC setup.
 /// Other statements must be refused, and the setup must still succeed. The other
@@ -126,6 +164,26 @@ fn checkpoint_after_a_busy_switch_uses_its_own_mode() {
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "0");
 }
 
+/// Page 1 of a new database is only in memory. `PRAGMA page_size` on another
+/// connection replaces it while the switch waits for its write.
+#[test]
+fn page_size_set_during_a_switch_is_kept() {
+    let file = TestFile::new("page-size", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+
+    let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+    file.step_until_pwrite(&mut stmt);
+    other.execute("PRAGMA page_size = 8192").unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "mvcc");
+    drop(stmt);
+
+    assert_switch_works(&file, db, conn, other, "mvcc");
+    let conn = file.connect(&file.open());
+    assert_that!(limbo_exec_rows(&conn, "PRAGMA page_size")).is_equal_to(vec![row![8192]]);
+}
+
 /// SQLite also refuses the switch while another statement is active.
 #[test]
 fn switch_is_refused_while_another_statement_of_the_connection_is_active() {
@@ -178,6 +236,27 @@ fn switch_is_refused_while_another_statement_of_the_connection_is_active() {
 
             assert_switch_works(&file, db, conn.clone(), conn, new_mode);
         }
+    }
+}
+
+/// A connection reads page 1 into its cache, and another connection then
+/// changes the page. A switch on the first connection must not write the old
+/// page over the new one.
+#[test]
+fn switch_does_not_write_an_old_page1() {
+    let file = TestFile::new("old-page1", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    other.execute("INSERT INTO t VALUES (2)").unwrap();
+    other.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
+
+    for conn in [&conn, &other, &file.connect(&db)] {
+        assert_healthy(conn, vec![row![1], row![2]]);
     }
 }
 
@@ -254,6 +333,16 @@ fn statements_of_one_connection_wait_for_the_same_write_of_page1() {
     assert_healthy(&file.connect(&db), vec![]);
     drop((conn, db));
     assert_healthy(&file.connect(&file.open()), vec![]);
+}
+
+/// The number of `Pwrite` requests for page 1 until the switch has written the
+/// new version. The first switch of an encrypted database also allocates page 1.
+fn page1_writes_of_switch(encrypted: bool) -> usize {
+    if encrypted {
+        2
+    } else {
+        1
+    }
 }
 
 /// Runs the switch, then uses and opens the database again.

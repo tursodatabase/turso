@@ -35,7 +35,7 @@ use crate::storage::encryption::CipherMode;
 use crate::storage::journal_mode;
 use crate::storage::page_cache::PageCache;
 use crate::storage::pager::{
-    default_page1, CreateBTreeFlags, PageRef, SavepointResult, SharedPagerState,
+    default_page1, CreateBTreeFlags, HeaderRefMut, SavepointResult, SharedPagerState,
 };
 use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
@@ -19046,9 +19046,9 @@ pub enum OpJournalModeSubState {
     /// not open while its logical log has frames, so the truncation must be durable before
     /// the header says WAL.
     SyncLogicalLog,
-    /// Update the header with new version and get page reference
-    UpdateHeader,
-    /// Write page 1 to disk
+    /// Copy page 1 to memory that only this statement uses
+    ReadPage,
+    /// Set the new version in the copy of page 1 and write it to disk
     WritePage,
     /// Finalize - clear cache and setup new mode
     Finalize,
@@ -19068,8 +19068,8 @@ pub struct OpJournalModeState {
     checkpoint_sm: Option<StateMachine<Box<MvccCheckpointStateMachine>>>,
     /// Bootstrap state machine when switching into MVCC mode
     bootstrap_state: BootstrapState,
-    /// Page reference for writing header
-    page_ref: Option<PageRef>,
+    /// The copy of page 1 to write
+    header_ref: Option<HeaderRefMut>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
@@ -19354,13 +19354,12 @@ fn op_journal_mode_inner(
                     );
                     return_if_io!(state, checkpoint_result);
                     state.active_op_state.journal_mode().sub_state =
-                        OpJournalModeSubState::UpdateHeader;
+                        OpJournalModeSubState::ReadPage;
                 }
             }
 
             OpJournalModeSubState::SyncLogicalLog => {
-                state.active_op_state.journal_mode().sub_state =
-                    OpJournalModeSubState::UpdateHeader;
+                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::ReadPage;
                 let mv_store = connection
                     .mv_store_for_db(*db)
                     .expect("the MVCC checkpoint ran, so the database has an MV store");
@@ -19369,50 +19368,40 @@ fn op_journal_mode_inner(
                 }
             }
 
-            OpJournalModeSubState::UpdateHeader => {
+            OpJournalModeSubState::ReadPage => {
+                // Other new databases keep page 1 in memory until the first write
+                // transaction, so that `PRAGMA page_size` still works.
                 if pager.encryption_cipher() != CipherMode::None {
                     return_if_io!(state, pager.maybe_allocate_page1());
                 }
-                let new_mode = state
-                    .active_op_state
-                    .journal_mode()
-                    .new_mode
-                    .expect("new_mode should be set");
-                let new_version = new_mode
-                    .as_version()
-                    .expect("Should be a supported Journal Mode");
-                let raw_version = RawVersion::from(new_version);
-
-                // Get the header page reference (handles both initialized and uninitialized databases)
-                // This uses the pager's cache and won't fail for empty database files
-                let header_ref = return_if_io!(
-                    state,
-                    crate::storage::pager::HeaderRefMut::from_pager(pager)
-                );
-
-                // Update the header version
-                {
-                    let header = header_ref.borrow_mut();
-                    header.read_version = raw_version;
-                    header.write_version = raw_version;
+                // Page 1 in the page cache can be older than the database file, and
+                // a change to it stays in memory when the write fails.
+                let (header_ref, completion) = HeaderRefMut::private_copy(pager)?;
+                let journal_mode_state = state.active_op_state.journal_mode();
+                journal_mode_state.header_ref = Some(header_ref);
+                journal_mode_state.sub_state = OpJournalModeSubState::WritePage;
+                if let Some(completion) = completion {
+                    return Ok(state.suspend_on_io(IOCompletions(completion)));
                 }
-
-                // Save the page reference for writing
-                state.active_op_state.journal_mode().page_ref = Some(header_ref.page().clone());
-                // Skip ReadPage and go directly to WritePage
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::WritePage;
             }
 
             OpJournalModeSubState::WritePage => {
-                // Write page 1 to disk to flush the header
-                let page = state
-                    .active_op_state
-                    .journal_mode()
-                    .page_ref
+                let journal_mode_state = state.active_op_state.journal_mode();
+                let new_version = journal_mode_state
+                    .new_mode
+                    .expect("new_mode should be set")
+                    .as_version()
+                    .expect("Should be a supported Journal Mode");
+                let header_ref = journal_mode_state
+                    .header_ref
                     .as_ref()
-                    .expect("page_ref should be set");
-                let completion = begin_write_btree_page(pager, page, None)?;
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
+                    .expect("header_ref should be set");
+                let header = header_ref.borrow_mut();
+                header.read_version = RawVersion::from(new_version);
+                header.write_version = RawVersion::from(new_version);
+
+                let completion = begin_write_btree_page(pager, header_ref.page(), None)?;
+                journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
             }
 
@@ -19422,6 +19411,13 @@ fn op_journal_mode_inner(
                     .journal_mode()
                     .new_mode
                     .expect("new_mode should be set");
+
+                if !pager.db_initialized() {
+                    let new_version = new_mode
+                        .as_version()
+                        .expect("Should be a supported Journal Mode");
+                    pager.set_initial_journal_version(new_version)?;
+                }
 
                 // Clear page cache
                 pager.clear_page_cache(true);
