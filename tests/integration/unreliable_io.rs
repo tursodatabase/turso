@@ -23,14 +23,18 @@
 //!   the kernel may write back some dirty pages while others never reach
 //!   the platter. [`CrashSnapshot::image_keeping`] builds the image for any
 //!   other subset.
+//! - Power loss with writeback that differs per file: no fsync orders two
+//!   files, so the OS may write back all unsynced writes of one file and
+//!   none of another. [`UnreliableIo::crash_keeping_unsynced_and_recover`]
+//!   opens that image.
 //!
 //! To reopen a database on a materialized post-crash image, write each
 //! file's bytes to disk and open with the regular platform IO.
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest
 //! outcome, and [`UnreliableIo::recover_image`] for any image.
 //!
-//! Other kinds of storage misbehavior tests need — injected write or fsync
-//! errors, reordered writeback — belong in this module too.
+//! Other kinds of storage misbehavior tests need, such as injected write or
+//! fsync errors, belong in this module too.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -296,16 +300,41 @@ impl UnreliableIo {
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
-        Self::recover_image(&self.durable_files(), db_path_sim, None)
+        Self::recover_image(
+            &self.durable_files(),
+            db_path_sim,
+            DatabaseOpts::default(),
+            None,
+        )
+    }
+
+    /// Simulates a power loss in which the OS wrote back every unsynced write of
+    /// the files whose path ends with one of `kept_suffixes`, and no unsynced
+    /// write of the other files. Without an fsync, files have no write-back
+    /// order between them, so this image is legal. Recovers the image with a
+    /// fresh database that uses `db_opts`, the options the test wrote with.
+    pub(crate) fn crash_keeping_unsynced_and_recover(
+        &self,
+        db_path_sim: &str,
+        kept_suffixes: &[&str],
+        db_opts: DatabaseOpts,
+    ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
+        Self::recover_image(
+            &self.files_keeping_unsynced(kept_suffixes),
+            db_path_sim,
+            db_opts,
+            None,
+        )
     }
 
     /// Recovers the image `files` (for example [CrashSnapshot::files]) of the
     /// database at `db_path_sim` with a fresh database, as
-    /// [Self::crash_now_and_recover] does. `encryption` opens an encrypted
-    /// database.
+    /// [Self::crash_now_and_recover] does, with the database options `db_opts`.
+    /// `encryption` opens an encrypted database.
     pub(crate) fn recover_image(
         files: &HashMap<String, Vec<u8>>,
         db_path_sim: &str,
+        mut db_opts: DatabaseOpts,
         encryption: Option<&EncryptionOpts>,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
         let dir = tempfile::TempDir::new()?;
@@ -325,15 +354,14 @@ impl UnreliableIo {
         let mut options = OpenOptions::new(Arc::new(SqliteDialect));
         let mut key = None;
         if let Some(encryption) = encryption {
-            options = options
-                .db_opts(DatabaseOpts::new().with_encryption(true))
-                .encryption(Some(encryption.clone()));
+            db_opts = db_opts.with_encryption(true);
+            options = options.encryption(Some(encryption.clone()));
             key = Some(EncryptionKey::from_hex_string(&encryption.hexkey)?);
         }
         let recovered_db = Database::open(
             Arc::new(PlatformIO::new()?),
             db_path.to_str().unwrap(),
-            options,
+            options.db_opts(db_opts),
         )?;
         let recovered = recovered_db
             .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
@@ -343,12 +371,27 @@ impl UnreliableIo {
     /// Simulate power loss right now: return, for each file, only the bytes
     /// that were fsync-acknowledged. Every unsynced write is lost.
     pub(crate) fn durable_files(&self) -> HashMap<String, Vec<u8>> {
+        self.files_keeping_unsynced(&[])
+    }
+
+    /// The image of each file after a power loss: its durable bytes, plus all
+    /// of its unsynced writes when its path ends with one of `kept_suffixes`.
+    fn files_keeping_unsynced(&self, kept_suffixes: &[&str]) -> HashMap<String, Vec<u8>> {
         self.state
             .files
             .lock()
             .unwrap()
             .iter()
-            .map(|(path, shadow)| (path.clone(), shadow.lock().unwrap().durable.clone()))
+            .map(|(path, shadow)| {
+                let shadow = shadow.lock().unwrap();
+                let mut image = shadow.durable.clone();
+                if kept_suffixes.iter().any(|suffix| path.ends_with(suffix)) {
+                    for op in &shadow.unsynced {
+                        op.apply(&mut image);
+                    }
+                }
+                (path.clone(), image)
+            })
             .collect()
     }
 

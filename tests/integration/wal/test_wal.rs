@@ -694,7 +694,8 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         "the crash must keep only part of the unsynced writes"
     );
 
-    let (_dir, recovered) = UnreliableIo::recover_image(&snapshot.files, db_path, None)?;
+    let (_dir, recovered) =
+        UnreliableIo::recover_image(&snapshot.files, db_path, DatabaseOpts::default(), None)?;
     assert_eq!(
         execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
         vec!["ok"]
@@ -941,7 +942,8 @@ fn recover_and_check_image<'a>(
     expected_at: impl Fn(u64) -> Option<&'a RecoveredState>,
 ) -> anyhow::Result<u64> {
     let (_dir, recovered) =
-        UnreliableIo::recover_image(image, db_path, encryption).context("Turso recovery")?;
+        UnreliableIo::recover_image(image, db_path, DatabaseOpts::default(), encryption)
+            .context("Turso recovery")?;
     let state = RecoveredState::of(&execute_and_get_ints(&recovered, RECOVERED_STATE_QUERY)?);
     let max_frame = recovered.wal_state()?.max_frame;
     let Some(expected) = expected_at(max_frame) else {
