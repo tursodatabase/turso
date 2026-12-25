@@ -973,7 +973,7 @@ mod rename_column_view {
             }
             outer_scopes_for_subqueries.extend_from_slice(outer_scopes);
             walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-                *changed |= self.rewrite_column_ref(e, sources, outer_scopes);
+                *changed |= self.rewrite_column_ref(e, sources, outer_scopes)?;
                 if let ast::Expr::Subquery(select)
                 | ast::Expr::Exists(select)
                 | ast::Expr::InSelect { rhs: select, .. } = e
@@ -992,7 +992,7 @@ mod rename_column_view {
             expr: &mut ast::Expr,
             sources: &[RenameFromItem],
             outer_scopes: &[&[RenameFromItem]],
-        ) -> bool {
+        ) -> Result<bool> {
             let rules = self.rules();
             let scopes = std::iter::once(sources).chain(outer_scopes.iter().copied());
             let found = match &*expr {
@@ -1015,10 +1015,21 @@ mod rename_column_view {
                 ast::Expr::Id(col) | ast::Expr::Name(col) if self.is_old_column(col) => {
                     find_from_item(rules, scopes, None, None, &self.old_column_norm)
                 }
-                _ => return false,
+                _ => return Ok(false),
             };
-            if !matches!(found, FoundFromItem::Item(item) if item.renames_column) {
-                return false;
+            let FoundFromItem::Item(item) = found else {
+                return Ok(false);
+            };
+            if item.renames_into_used_name(
+                &self.old_column_norm,
+                &normalize_ident(rules, self.new_column),
+            ) {
+                return Err(LimboError::UndefinedColumn(format!(
+                    "no such column: {expr}"
+                )));
+            }
+            if !item.renames_column {
+                return Ok(false);
             }
             let new_name = ast::Name::exact(self.new_column.to_string());
             match expr {
@@ -1027,7 +1038,7 @@ mod rename_column_view {
                 }
                 _ => *expr = ast::Expr::Id(new_name),
             }
-            true
+            Ok(true)
         }
 
         fn is_old_column(&self, col: &ast::Name) -> bool {
@@ -1465,6 +1476,16 @@ impl RenameFromItem {
         self.columns
             .as_ref()
             .is_some_and(|columns| columns.contains(column))
+    }
+
+    /// Whether the item gives the renamed column `old_column` the new name
+    /// `new_column`, both normalized, which another column of the item
+    /// already has, as `(SELECT b AS q, a FROM t)` does in a rename of `a` to
+    /// `q`. A name of the renamed column through the item would then name the
+    /// other column. SQLite does not rename such a name and refuses the
+    /// rename, so Turso refuses it too.
+    pub(crate) fn renames_into_used_name(&self, old_column: &str, new_column: &str) -> bool {
+        self.renames_column && old_column != new_column && self.has_column(new_column)
     }
 }
 
