@@ -94,6 +94,34 @@ fn test_drop_sqlite_created_mixed_case_index() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The parser builds `x IN ()` as FALSE and `x NOT IN ()` as TRUE, as
+/// SQLite's parser does. The SQL text of the schema must keep these values
+/// for sqlite3, which reads the word `false` or `true` as a column when the
+/// table has a column of that name.
+#[test]
+fn test_sqlite_reads_empty_in_lists_of_the_schema_as_false_and_true() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let db_path = tmp_dir.path().join("test.db");
+    let db = TempDatabase::builder().with_db_path(&db_path).build();
+    let conn = db.connect_limbo();
+    conn.execute(r#"CREATE TABLE t(a, "false", "true", c AS (a NOT IN ()))"#)?;
+    conn.execute("CREATE INDEX i ON t(a IN ())")?;
+    conn.execute("CREATE VIEW v AS SELECT a IN () AS x, a NOT IN () AS y FROM t")?;
+    conn.execute("INSERT INTO t VALUES (1, 55, 66)")?;
+    drop(conn);
+    drop(db);
+
+    let sqlite = rusqlite::Connection::open(&db_path)?;
+    let row: (i64, i64, i64) =
+        sqlite.query_row("SELECT x, y, (SELECT c FROM t) FROM v", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    assert_eq!(row, (0, 1, 1));
+    drop(sqlite);
+    rusqlite_integrity_check(&db_path)?;
+    Ok(())
+}
+
 #[turso_macros::test]
 fn test_alter_column_rewrites_indexed_affinity_change(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();

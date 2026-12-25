@@ -179,11 +179,11 @@ pub(super) fn null() -> Expr {
 }
 
 pub(super) fn tru() -> Expr {
-    Expr::Literal(Literal::True)
+    Expr::Literal(Literal::True(turso_ast::BoolSpelling::UPPERCASE))
 }
 
 pub(super) fn fals() -> Expr {
-    Expr::Literal(Literal::False)
+    Expr::Literal(Literal::False(turso_ast::BoolSpelling::UPPERCASE))
 }
 
 /// A column of the table `t`, bound.

@@ -1063,9 +1063,9 @@ pub enum Literal {
     /// `NULL`
     Null,
     /// `TRUE` - SQLite boolean literal (equivalent to 1 but semantically distinct for IS TRUE)
-    True,
+    True(BoolSpelling),
     /// `FALSE` - SQLite boolean literal (equivalent to 0 but semantically distinct for IS FALSE)
-    False,
+    False(BoolSpelling),
     /// `CURRENT_DATE`
     CurrentDate,
     /// `CURRENT_TIME`
@@ -1089,9 +1089,104 @@ impl Literal {
             | Self::String(_)
             | Self::Blob(_)
             | Self::Null
-            | Self::True
-            | Self::False => false,
+            | Self::True(_)
+            | Self::False(_) => false,
         }
+    }
+}
+
+/// The spelling of a `TRUE` or `FALSE` literal: which of its letters are
+/// lowercase. SQLite keeps the text of such a literal, and two of them are the
+/// same expression only when their texts are the same (sqlite3ExprCompare).
+/// So `TRUE` is not `true`, and the `false` that SQLite's parser builds for
+/// `x IN ()` is not `FALSE`. Turso compares the spelling only where a
+/// compound ORDER BY term finds its result column (see [Self::same_spelling]).
+///
+/// It also marks a literal that the parser built for `x IN ()` or `x NOT IN
+/// ()` (see [Self::is_of_empty_in_list]).
+///
+/// Equality and the hash ignore the spelling and the mark. So `==` of two
+/// expressions takes `TRUE` and `true` as the same literal, as on main, also
+/// where a query looks up an aggregate or a GROUP BY term.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoolSpelling(u8);
+
+impl PartialEq for BoolSpelling {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for BoolSpelling {}
+
+impl std::hash::Hash for BoolSpelling {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl BoolSpelling {
+    /// Each letter in uppercase, as in `TRUE` and `FALSE`.
+    pub const UPPERCASE: Self = Self(0);
+
+    /// The bit that marks a literal of `x IN ()` or `x NOT IN ()`. The bits
+    /// below it are the letters.
+    const EMPTY_IN_LIST: u8 = 1 << 7;
+
+    /// The spelling of `word`, which is `true` or `false` in any case. Bit `i`
+    /// is set when letter `i` is lowercase.
+    pub fn of(word: &[u8]) -> Self {
+        Self(
+            word.iter()
+                .take(7)
+                .enumerate()
+                .fold(0, |lowercase, (index, &byte)| {
+                    if byte.is_ascii_lowercase() {
+                        lowercase | 1 << index
+                    } else {
+                        lowercase
+                    }
+                }),
+        )
+    }
+
+    /// The spelling that SQLite's parser gives to the FALSE of `x IN ()` and
+    /// the TRUE of `x NOT IN ()`, which is `word` in lowercase, with the mark
+    /// of such a literal.
+    pub fn of_empty_in_list(word: &[u8]) -> Self {
+        Self(Self::of(word).0 | Self::EMPTY_IN_LIST)
+    }
+
+    /// Whether the parser built the literal for `x IN ()` or `x NOT IN ()`.
+    /// Main built the number 0 or 1 for these, and wrote that number in the
+    /// schema, so a comparison that ignores the spelling takes such a literal
+    /// as that number. A literal written as `true` or `false` is not a
+    /// number, as on main and in SQLite.
+    pub fn is_of_empty_in_list(self) -> bool {
+        self.0 & Self::EMPTY_IN_LIST != 0
+    }
+
+    /// Whether the two literals have the same letters in lowercase, as SQLite
+    /// compares their texts. The mark of `x IN ()` is no part of the spelling.
+    pub fn same_spelling(self, other: Self) -> bool {
+        self.letters() == other.letters()
+    }
+
+    fn letters(self) -> u8 {
+        self.0 & !Self::EMPTY_IN_LIST
+    }
+
+    /// `word`, which is `TRUE` or `FALSE`, in this spelling.
+    fn spell(self, word: &str) -> String {
+        word.bytes()
+            .enumerate()
+            .map(|(index, byte)| {
+                if index < 7 && self.0 & 1 << index != 0 {
+                    byte.to_ascii_lowercase() as char
+                } else {
+                    byte.to_ascii_uppercase() as char
+                }
+            })
+            .collect()
     }
 }
 

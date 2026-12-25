@@ -247,8 +247,8 @@ pub(super) fn truth_test(expr: &ast::Expr) -> Option<TruthTest<'_>> {
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     match skip_parens_and_collate(expr) {
-        ast::Expr::Literal(ast::Literal::True) => Some(true),
-        ast::Expr::Literal(ast::Literal::False) => Some(false),
+        ast::Expr::Literal(ast::Literal::True(_)) => Some(true),
+        ast::Expr::Literal(ast::Literal::False(_)) => Some(false),
         _ => None,
     }
 }

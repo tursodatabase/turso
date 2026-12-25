@@ -1066,6 +1066,22 @@ impl WriteSql for Expr {
                 sub_expr.write_sql(s, context)?;
                 s.keyword("NOTNULL")
             }
+            // The text of the FALSE or TRUE of an empty IN list has its own
+            // parentheses, see Literal. So parentheses around only such a
+            // literal add none: ALTER TABLE writes the SQL text of the schema
+            // again from its parse, and the text keeps its length.
+            Self::Parenthesized(exprs)
+                if matches!(
+                    exprs.as_slice(),
+                    [expr] if matches!(
+                        expr.as_ref(),
+                        Self::Literal(Literal::True(spelling) | Literal::False(spelling))
+                            if spelling.is_of_empty_in_list()
+                    )
+                ) =>
+            {
+                exprs[0].write_sql(s, context)
+            }
             Self::Parenthesized(exprs) => {
                 s.punct("(")?;
                 comma(exprs, s, context)?;
@@ -1120,8 +1136,24 @@ impl WriteSql for Literal {
             Self::Blob(ref blob) => s.blob_literal(blob),
             Self::Keyword(ref str) => s.text(str), // TODO validate that this is a keyword
             Self::Null => s.keyword("NULL"),
-            Self::True => s.text("TRUE"),
-            Self::False => s.text("FALSE"),
+            // SQLite reads the text `false` or `true` as a column when the
+            // table has a column of that name. Its parser drops the left
+            // operand of `x IN ()`, so `0 IN ()` is the same FALSE in SQLite
+            // and in Turso. The parentheses keep an operator around it from
+            // taking the `0` as its operand.
+            Self::True(spelling) | Self::False(spelling) if spelling.is_of_empty_in_list() => {
+                s.punct("(")?;
+                s.text("0")?;
+                if matches!(self, Self::True(_)) {
+                    s.keyword("NOT")?;
+                }
+                s.keyword("IN")?;
+                s.punct("(")?;
+                s.punct(")")?;
+                s.punct(")")
+            }
+            Self::True(spelling) => s.text(&spelling.spell("TRUE")),
+            Self::False(spelling) => s.text(&spelling.spell("FALSE")),
             Self::CurrentDate => s.text("CURRENT_DATE"),
             Self::CurrentTime => s.text("CURRENT_TIME"),
             Self::CurrentTimestamp => s.text("CURRENT_TIMESTAMP"),

@@ -761,8 +761,8 @@ fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
                 _ => None,
             }
         }
-        ast::Expr::Literal(ast::Literal::True) => Some(true),
-        ast::Expr::Literal(ast::Literal::False) => Some(false),
+        ast::Expr::Literal(ast::Literal::True(_)) => Some(true),
+        ast::Expr::Literal(ast::Literal::False(_)) => Some(false),
         ast::Expr::Literal(ast::Literal::Numeric(text)) => {
             let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
                 Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {

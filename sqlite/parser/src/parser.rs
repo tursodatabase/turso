@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateVirtualTable,
-    DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause,
-    FrameExclude, FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
-    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
-    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
-    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
-    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
-    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
-    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
-    UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    check::ColumnCount, AlterTable, AlterTableBody, As, BoolSpelling, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateVirtualTable, DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause,
+    FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
+    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
+    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
+    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
+    Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
+    ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
+    SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
+    TriggerTime, Type, TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window,
+    WindowDef, With,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -2021,10 +2022,14 @@ impl<'a> Parser<'a> {
         } else {
             match_ignore_ascii_case!(match name {
                 b"true" => {
-                    Ok(Box::new(Expr::Literal(Literal::True)))
+                    Ok(Box::new(Expr::Literal(Literal::True(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 b"false" => {
-                    Ok(Box::new(Expr::Literal(Literal::False)))
+                    Ok(Box::new(Expr::Literal(Literal::False(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
             })
@@ -2296,10 +2301,13 @@ impl<'a> Parser<'a> {
                         // whose dropped lhs names no column, so the schema of
                         // such a file must still load when this changes.
                         if exprs.is_empty() {
+                            // SQLite's parser spells them in lowercase, so
+                            // they are not the same expression as `TRUE` and
+                            // `FALSE` in uppercase.
                             let literal = Box::new(Expr::Literal(if not {
-                                Literal::True
+                                Literal::True(BoolSpelling::of_empty_in_list(b"true"))
                             } else {
-                                Literal::False
+                                Literal::False(BoolSpelling::of_empty_in_list(b"false"))
                             }));
                             // Simplified to a constant leaf.
                             Ok((literal, true))
@@ -3461,61 +3469,27 @@ impl<'a> Parser<'a> {
     /// Parses the columns of a PRIMARY KEY or UNIQUE table constraint. SQLite
     /// accepts only the names of columns there. The names `true` and `false`
     /// become literals, which the schema reads as the names of columns. An
-    /// empty IN list, as in `a IN ()`, also becomes such a literal, but it is
-    /// an expression, which SQLite refuses here.
+    /// empty IN list, as in `a IN ()`, also becomes such a literal, with the
+    /// mark of an empty IN list, but it is an expression, which SQLite
+    /// refuses here.
     fn parse_key_columns(&mut self) -> Result<Vec<SortedColumn>> {
-        let mut columns = Vec::new();
-        loop {
-            let name_follower = self.true_or_false_name_follower()?;
-            let column = self.parse_sorted_column()?;
-            // A name with a collation is a COLLATE node. Without that node,
-            // the collation is part of the left side of an IN list.
-            let written_as_name = match name_follower {
-                Some(TK_COLLATE) => matches!(column.expr.as_ref(), Expr::Collate(..)),
-                Some(_) => true,
-                None => false,
-            };
+        let columns = self.parse_sort_list()?;
+        for column in &columns {
             let mut expr = column.expr.as_ref();
             while let Expr::Collate(inner, _) = expr {
                 expr = inner.as_ref();
             }
-            if !written_as_name && matches!(expr, Expr::Literal(Literal::True | Literal::False)) {
+            if matches!(
+                expr,
+                Expr::Literal(Literal::True(spelling) | Literal::False(spelling))
+                    if spelling.is_of_empty_in_list()
+            ) {
                 return Err(Error::Custom(
                     "expressions prohibited in PRIMARY KEY and UNIQUE constraints".to_owned(),
                 ));
             }
-            columns.push(column);
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                }
-                _ => return Ok(columns),
-            }
         }
-    }
-
-    /// The token after the peeked token, when the peeked token is the name
-    /// `true` or `false` and the next token ends the name of a column of a
-    /// key: a comma, the closing parenthesis, a collation, an order, or
-    /// AUTOINCREMENT, which SQLite's grammar puts after the last column of a
-    /// PRIMARY KEY. None otherwise, as in `false IN ()`, which is an
-    /// expression.
-    fn true_or_false_name_follower(&mut self) -> Result<Option<TokenType>> {
-        let is_true_or_false = matches!(
-            self.peek()?,
-            Some(tok) if tok.token_type == TK_ID
-                && (tok.value.eq_ignore_ascii_case(b"true")
-                    || tok.value.eq_ignore_ascii_case(b"false"))
-        );
-        if !is_true_or_false {
-            return Ok(None);
-        }
-        for token_type in [TK_COMMA, TK_RP, TK_COLLATE, TK_ASC, TK_DESC, TK_AUTOINCR] {
-            if self.peeked_token_is_followed_by(&[token_type])? {
-                return Ok(Some(token_type));
-            }
-        }
-        Ok(None)
+        Ok(columns)
     }
 
     fn parse_check_table_constraint(&mut self) -> Result<TableConstraint> {
@@ -3999,9 +3973,9 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.parse_nm()?;
                 let expr = if name.as_str().eq_ignore_ascii_case("true") {
-                    Expr::Literal(Literal::True)
+                    Expr::Literal(Literal::True(BoolSpelling::of(name.as_str().as_bytes())))
                 } else if name.as_str().eq_ignore_ascii_case("false") {
-                    Expr::Literal(Literal::False)
+                    Expr::Literal(Literal::False(BoolSpelling::of(name.as_str().as_bytes())))
                 } else {
                     Expr::Id(name)
                 };

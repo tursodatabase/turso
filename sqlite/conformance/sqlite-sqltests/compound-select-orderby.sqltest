@@ -1545,6 +1545,28 @@ expect {
     |0|5
 }
 
+# SQLite keeps the spelling of TRUE and FALSE, and two of them are the same
+# expression only when they have the same spelling (sqlite3ExprCompare). The
+# FALSE that SQLite's parser builds for `a IN ()` is in lowercase.
+test compound-order-by-true-and-false-match-the-same-spelling {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT TRUE, true FROM t UNION ALL SELECT 5, -1 ORDER BY true;
+    SELECT a IN (), FALSE FROM t UNION ALL SELECT 5, -1 ORDER BY FALSE;
+    SELECT a IN (), false FROM t UNION ALL SELECT 5, -1 ORDER BY false;
+}
+expect {
+    5|-1
+    1|1
+    1|1
+    5|-1
+    0|0
+    0|0
+    0|0
+    0|0
+    5|-1
+}
+
 # `a NOT IN ()` is TRUE, which is no column position and matches no result
 # column.
 test compound-order-by-empty-in-list-is-no-column-position {

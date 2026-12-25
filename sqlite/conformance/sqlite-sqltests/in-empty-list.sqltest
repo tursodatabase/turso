@@ -84,3 +84,25 @@ test or-with-a-row-value-is-an-error {
 expect error {
     row value misused
 }
+
+# The SQL text of the schema writes the FALSE and TRUE of an empty IN list
+# with their own parentheses. ALTER TABLE writes the text again from its
+# parse, and each rename keeps the same text, so the text does not grow.
+test empty-in-list-keeps-the-text-of-the-schema-after-each-rename {
+    CREATE TABLE t(a, b CHECK (b NOT IN ()));
+    CREATE INDEX i ON t(a) WHERE b NOT IN ();
+    ALTER TABLE t RENAME TO u;
+    CREATE TABLE s AS SELECT name, sql FROM sqlite_schema WHERE name IN ('u', 'i');
+    ALTER TABLE u RENAME TO w;
+    ALTER TABLE w RENAME TO u;
+    ALTER TABLE u RENAME COLUMN a TO q;
+    ALTER TABLE u RENAME COLUMN q TO a;
+    SELECT m.name, m.sql = s.sql FROM sqlite_schema AS m JOIN s ON s.name = m.name ORDER BY m.name;
+    INSERT INTO u VALUES (1, 2);
+    SELECT a, b FROM u WHERE b NOT IN ();
+}
+expect {
+    i|1
+    u|1
+    1|2
+}
