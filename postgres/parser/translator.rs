@@ -6601,7 +6601,7 @@ fn role_list(
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
 /// Strip digit separators before deciding whether a value fits in an integer.
-fn decimal_literal(literal: &str) -> String {
+pub(super) fn decimal_literal(literal: &str) -> String {
     let literal = literal.replace('_', "");
     let (sign, unsigned) = match literal.strip_prefix('-') {
         Some(rest) => ("-", rest),
@@ -8742,18 +8742,7 @@ fn sql_function_definition(
                     _ => 'u',
                 }
             }
-            "cost" => {
-                hints.cost = match option.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
-                    Some(Node::Integer(integer)) => f64::from(integer.ival),
-                    Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
-                        ParseError::sqlstate(
-                            ERRCODE_FEATURE_NOT_SUPPORTED,
-                            format!("invalid number: {}", float.fval),
-                        )
-                    })?,
-                    _ => return Err(ParseError::internal_error("COST requires a number")),
-                }
-            }
+            "cost" => hints.cost = crate::create_function::numeric_value(option)?,
             _ => {}
         }
     }
