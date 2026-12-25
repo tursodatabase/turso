@@ -60,7 +60,7 @@ fn failed_page1_write_keeps_the_journal_mode() {
     }
 }
 
-/// Drops the statement at each I/O request up to the write of the new version.
+/// Drops the statement at each I/O request up to the sync of the new version.
 /// The switch then runs in the same open database and after a new open.
 #[test]
 fn dropped_switch_can_run_again() {
@@ -79,7 +79,7 @@ fn dropped_switch_can_run_again() {
         for sql in setup {
             conn.execute(*sql).unwrap();
         }
-        for target in 0..=file.requests_before_new_version(&conn, new_mode) {
+        for target in 0..=file.requests_before_last_sync(&conn, new_mode) {
             let file = TestFile::new(format!("drop-{name}-{target}"), encrypted);
             let mut db = file.open();
             let mut conn = file.connect(&db);
@@ -133,7 +133,7 @@ fn dropped_switch_can_run_again() {
     }
 }
 
-/// Drops the switch to MVCC at each I/O request after the write of the new
+/// Drops the switch to MVCC at each I/O request after the sync of the new
 /// version, while it sets up the MV store. The switch then runs again in the
 /// same open database.
 ///
@@ -153,10 +153,10 @@ fn switch_dropped_during_the_mvcc_setup_can_run_again() {
             conn.execute(*sql).unwrap();
         }
         let start = file.io.records().len();
-        let new_version = file.requests_before_new_version(&conn, "mvcc");
+        let last_sync = file.requests_before_last_sync(&conn, "mvcc");
         let requests = file.io.records().len() - start;
         let mut without_row = 0;
-        for target in new_version + 1..requests {
+        for target in last_sync + 1..requests {
             let file = TestFile::new(format!("drop-setup-{name}-{target}"), encrypted);
             let db = file.open();
             let conn = file.connect(&db);
@@ -202,9 +202,9 @@ fn switch_is_busy_while_another_connection_sets_up_mvcc() {
             conn.execute(*sql).unwrap();
         }
         let start = file.io.records().len();
-        let new_version = file.requests_before_new_version(&conn, "mvcc");
+        let last_sync = file.requests_before_last_sync(&conn, "mvcc");
         let requests = file.io.records().len() - start;
-        for target in new_version + 1..requests {
+        for target in last_sync + 1..requests {
             for other_mode in ["wal", "mvcc"] {
                 let file = TestFile::new(format!("setup-{name}-{target}-{other_mode}"), encrypted);
                 let db = file.open();
@@ -249,10 +249,10 @@ fn statements_are_refused_during_the_mvcc_setup() {
         conn.execute(*sql).unwrap();
     }
     let start = probe.io.records().len();
-    let new_version = probe.requests_before_new_version(&conn, "mvcc");
+    let last_sync = probe.requests_before_last_sync(&conn, "mvcc");
     let requests = probe.io.records().len() - start;
 
-    for target in new_version + 1..requests {
+    for target in last_sync + 1..requests {
         for (index, sql) in [
             "SELECT a FROM t",
             "INSERT INTO t VALUES (2)",
@@ -333,9 +333,9 @@ fn paused_switch_does_not_remove_a_newer_mv_store() {
     for sql in MVCC_DATABASE {
         conn.execute(*sql).unwrap();
     }
-    let last = file.requests_before_new_version(&conn, "wal");
+    let last = file.requests_before_last_sync(&conn, "wal");
     let start = file.io.records().len();
-    let first_setup = file.requests_before_new_version(&other, "mvcc") + 1;
+    let first_setup = file.requests_before_last_sync(&other, "mvcc") + 1;
     let requests = file.io.records().len() - start;
 
     let mut interleaved = 0;
@@ -380,6 +380,74 @@ fn paused_switch_does_not_remove_a_newer_mv_store() {
     assert!(interleaved > 0);
 }
 
+/// Page 1 already has the new version when its sync fails. The commits after the
+/// error must be there when the database is opened again.
+#[test]
+fn failed_sync_of_page1_keeps_later_commits() {
+    for (name, setup, new_mode) in [
+        ("wal", WAL_DATABASE, "mvcc"),
+        ("mvcc", MVCC_DATABASE, "wal"),
+    ] {
+        let file = TestFile::new(format!("fail-sync-{name}-probe"), false);
+        let conn = file.connect(&file.open());
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        let write_of_page1 = file.requests_before_last_sync(&conn, new_mode) - 1;
+
+        let file = TestFile::new(format!("fail-sync-{name}"), false);
+        let db = file.open();
+        let conn = file.connect(&db);
+        let other = file.connect(&db);
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+
+        let mut stmt = conn
+            .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+            .unwrap();
+        file.step_to_request(&mut stmt, write_of_page1);
+        file.io.fail_next_request(QueuedIoOpKind::Sync);
+        let error = stmt.run_collect_rows().unwrap_err().to_string();
+        assert!(error.contains("I/O error (queued_io)"), "{name}: {error}");
+        drop(stmt);
+
+        assert_eq!(journal_mode(&conn), "wal", "{name}");
+        conn.execute("INSERT INTO t VALUES (2)").unwrap();
+        other.execute("INSERT INTO t VALUES (3)").unwrap();
+        assert_healthy(&conn, vec![row![1], row![2], row![3]]);
+        drop((conn, other, db));
+
+        let conn = file.connect(&file.open());
+        assert_eq!(journal_mode(&conn), new_mode, "{name}");
+        assert_healthy(&conn, vec![row![1], row![2], row![3]]);
+    }
+}
+
+#[test]
+fn switch_does_not_sync_page1_when_synchronous_is_off() {
+    for (name, setup, new_mode) in [
+        ("wal", WAL_DATABASE, "mvcc"),
+        ("mvcc", MVCC_DATABASE, "wal"),
+    ] {
+        let file = TestFile::new(format!("sync-off-{name}"), false);
+        let db = file.open();
+        let conn = file.connect(&db);
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+
+        let start = file.io.records().len();
+        conn.execute(format!("PRAGMA journal_mode = '{new_mode}'"))
+            .unwrap();
+        let synced = file.io.records()[start..].iter().any(|record| {
+            record.event.path == file.path && record.event.kind == QueuedIoOpKind::Sync
+        });
+        assert!(!synced, "{name}");
+    }
+}
+
 /// A switch that is busy must not change the mode of the next checkpoint. The
 /// passive checkpoint succeeds while there is a reader, but the `TRUNCATE`
 /// checkpoint of the switch does not.
@@ -422,7 +490,7 @@ fn page_size_set_during_a_switch_is_kept() {
 }
 
 /// Another connection runs statements at each I/O request of the switch, up to
-/// the write of the new version. After the database is opened again, it has
+/// the sync of the new version. After the database is opened again, it has
 /// all commits that succeeded, and the mode that the switch returned.
 #[test]
 fn switch_keeps_the_commits_of_other_connections() {
@@ -457,7 +525,7 @@ fn switch_keeps_the_commits_of_other_connections() {
             for sql in setup {
                 conn.execute(*sql).unwrap();
             }
-            let last = file.requests_before_new_version(&conn, new_mode);
+            let last = file.requests_before_last_sync(&conn, new_mode);
             for target in 0..=last {
                 let file = TestFile::new(format!("race-{database}-{name}-{target}"), encrypted);
                 let db = file.open();
@@ -521,7 +589,7 @@ fn switch_to_wal_and_automatic_checkpoint_of_another_connection_can_interleave()
     for sql in MVCC_DATABASE {
         conn.execute(*sql).unwrap();
     }
-    let last = file.requests_before_new_version(&conn, "wal");
+    let last = file.requests_before_last_sync(&conn, "wal");
     let mut busy_in_checkpoint = 0;
     for switch_requests in 0..=last {
         for insert_requests in 0.. {
@@ -758,7 +826,7 @@ fn switch_replaces_a_page1_that_another_connection_read() {
         for sql in setup {
             conn.execute(*sql).unwrap();
         }
-        for target in 0..=file.requests_before_new_version(&conn, new_mode) {
+        for target in 0..=file.requests_before_last_sync(&conn, new_mode) {
             let file = TestFile::new(format!("read-{name}-{target}"), false);
             let db = file.open();
             let conn = file.connect(&db);
@@ -920,9 +988,9 @@ impl TestFile {
     }
 
     /// Runs the switch and returns how many requests it completes before the
-    /// write of the new version. That is its last write of page 1 before it
-    /// sets up the MV store, which starts with the logical log.
-    fn requests_before_new_version(&self, conn: &Arc<Connection>, new_mode: &str) -> usize {
+    /// sync of the new version. That is its last sync of the database file before
+    /// it sets up the MV store, which starts with the logical log.
+    fn requests_before_last_sync(&self, conn: &Arc<Connection>, new_mode: &str) -> usize {
         let start = self.io.records().len();
         conn.execute(format!("PRAGMA journal_mode = '{new_mode}'"))
             .unwrap();
@@ -931,13 +999,19 @@ impl TestFile {
             .iter()
             .position(|record| new_mode == "mvcc" && record.event.path.ends_with("-log"))
             .unwrap_or(records.len());
-        records[..setup]
+        let last_sync = records[..setup]
             .iter()
             .rposition(|record| {
-                let event = &record.event;
-                event.path == self.path && event.kind == QueuedIoOpKind::Pwrite && event.offset == 0
+                record.event.path == self.path && record.event.kind == QueuedIoOpKind::Sync
             })
-            .unwrap()
+            .unwrap();
+        let write = &records[last_sync - 1].event;
+        assert_eq!(
+            (&write.path, write.kind, write.offset),
+            (&self.path, QueuedIoOpKind::Pwrite, 0),
+            "the switch must sync its write of page 1"
+        );
+        last_sync
     }
 
     /// Steps the statement until its next I/O request is a `Pwrite`, which stays pending.
