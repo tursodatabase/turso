@@ -1,0 +1,108 @@
+@database :temp:
+@skip-file-if sqlite "MVCC is not supported in SQLite"
+
+# An index entry that compares equal to an older entry (NOCASE text, 1 and 1.0)
+# must return the bytes of the new value, as the table does.
+
+test mvcc-index-nocase-insert-after-rollback-returns-new-text {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
+    CREATE INDEX ts ON t(s);
+    BEGIN;
+    INSERT INTO t VALUES (1,'ABC');
+    ROLLBACK;
+    INSERT INTO t VALUES (1,'abc');
+    SELECT 'index', id, s FROM t INDEXED BY ts;
+    SELECT 'scan', id, s FROM t NOT INDEXED;
+}
+expect {
+    mvcc
+    index|1|abc
+    scan|1|abc
+}
+
+test mvcc-index-integer-after-rolled-back-real-returns-integer {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+    CREATE INDEX tv ON t(v);
+    BEGIN;
+    INSERT INTO t VALUES (1,1.0);
+    ROLLBACK;
+    INSERT INTO t VALUES (1,1);
+    SELECT 'index', v, typeof(v) FROM t INDEXED BY tv;
+    SELECT 'scan', v, typeof(v) FROM t NOT INDEXED;
+}
+expect {
+    mvcc
+    index|1|integer
+    scan|1|integer
+}
+
+test mvcc-index-nocase-update-returns-new-text {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
+    CREATE INDEX ts ON t(s);
+    INSERT INTO t VALUES (1,'XyZ');
+    UPDATE t SET s='xYz' WHERE id=1;
+    SELECT 'index', id, s FROM t INDEXED BY ts;
+    SELECT 'scan', id, s FROM t NOT INDEXED;
+}
+expect {
+    mvcc
+    index|1|xYz
+    scan|1|xYz
+}
+
+test mvcc-index-nocase-update-then-checkpoint-writes-new-text {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
+    CREATE INDEX ts ON t(s);
+    INSERT INTO t VALUES (1,'XyZ');
+    UPDATE t SET s='xYz' WHERE id=1;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT 'index', id, s FROM t INDEXED BY ts;
+}
+expect {
+    mvcc
+    0|0|0
+    index|1|xYz
+}
+
+test mvcc-index-nocase-update-of-checkpointed-row-writes-new-text {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
+    CREATE INDEX ts ON t(s);
+    INSERT INTO t VALUES (1,'XyZ');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    UPDATE t SET s='xYz' WHERE id=1;
+    SELECT 'before-checkpoint', id, s FROM t INDEXED BY ts;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT 'after-checkpoint', id, s FROM t INDEXED BY ts;
+}
+expect {
+    mvcc
+    0|0|0
+    before-checkpoint|1|xYz
+    0|0|0
+    after-checkpoint|1|xYz
+}
+
+test mvcc-index-nocase-delete-of-updated-row-removes-entry {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE);
+    CREATE INDEX ts ON t(s);
+    INSERT INTO t VALUES (1,'XyZ');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    UPDATE t SET s='xYz' WHERE id=1;
+    DELETE FROM t WHERE id=1;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT count(*) FROM t INDEXED BY ts;
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    0|0|0
+    0|0|0
+    0
+    ok
+}
