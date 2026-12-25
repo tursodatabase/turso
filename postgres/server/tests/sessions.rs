@@ -385,6 +385,94 @@ fn current_thread_runtime_serves_queries() {
     assert_eq!(query(&mut client, "SELECT 1"), vec!["1"]);
 }
 
+/// A client writes rows, gets their row ids from RETURNING, and binds these row ids as the text of
+/// one array to read and to delete the same rows.
+#[test]
+fn returned_row_ids_find_the_same_rows_when_they_are_bound() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    check_row_id_round_trip(&mut client, "id bigint PRIMARY KEY");
+    check_row_id_round_trip(&mut client, "id bigint");
+}
+
+/// - `id`: the definition of the column id of the table.
+fn check_row_id_round_trip(client: &mut PgConn, id: &str) {
+    let read_back = "SELECT json_build_object('id', p.id, 'name', p.name) FROM projects AS p, \
+                     unnest($1::bigint[]) WITH ORDINALITY AS ids(value, key) \
+                     WHERE ids.value = p.__turso_rowid ORDER BY ids.key";
+    query(client, "BEGIN");
+    query(
+        client,
+        &format!("CREATE TABLE projects ({id}, name text, client_id int)"),
+    );
+    query(
+        client,
+        "INSERT INTO projects VALUES (1, 'Windows', 1), (2, 'Office', 1), (3, 'macOS', 2)",
+    );
+
+    let mut ids = query(
+        client,
+        "INSERT INTO projects VALUES (4, 'iOS', 2), (5, 'Azure', 1) RETURNING __turso_rowid",
+    );
+    let inserted = [
+        r#"{"id" : 4, "name" : "iOS"}"#,
+        r#"{"id" : 5, "name" : "Azure"}"#,
+    ];
+    assert_eq!(query_with_row_ids(client, read_back, &ids), inserted);
+    ids.reverse();
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [inserted[1], inserted[0]]
+    );
+
+    let ids = query(
+        client,
+        "UPDATE projects SET name = 'x' WHERE id < 3 RETURNING __turso_rowid",
+    );
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [r#"{"id" : 1, "name" : "x"}"#, r#"{"id" : 2, "name" : "x"}"#]
+    );
+
+    let ids = query(
+        client,
+        "UPDATE projects SET id = 9 WHERE id = 3 RETURNING __turso_rowid",
+    );
+    assert_eq!(
+        query_with_row_ids(client, read_back, &ids),
+        [r#"{"id" : 9, "name" : "macOS"}"#]
+    );
+
+    let ids = query(
+        client,
+        "SELECT __turso_rowid FROM projects WHERE client_id = 1",
+    );
+    assert_eq!(ids.len(), 3);
+    let delete = "DELETE FROM projects WHERE __turso_rowid IN (SELECT ids.value \
+                  FROM unnest($1::bigint[]) WITH ORDINALITY AS ids(value, key))";
+    query_with_row_ids(client, delete, &ids);
+    assert_eq!(
+        query(client, "SELECT id FROM projects ORDER BY id"),
+        ["4", "9"]
+    );
+    query(client, "ROLLBACK");
+}
+
+/// Runs `sql` with `row_ids` as the text of the array `$1`, and returns the first column of each row.
+fn query_with_row_ids(client: &mut PgConn, sql: &str, row_ids: &[String]) -> Vec<String> {
+    // The server finds the type of the parameter from its cast.
+    const UNSPECIFIED_OID: u32 = 0;
+    let array = format!("{{{}}}", row_ids.join(","));
+    query_with_parameter(client, sql, UNSPECIFIED_OID, &array)
+        .into_iter()
+        .filter_map(|event| match event {
+            BackendEvent::DataRow(columns) => Some(columns[0].clone().unwrap()),
+            BackendEvent::ErrorResponse(fields) => panic!("{sql}: {}", error_message(&fields)),
+            _ => None,
+        })
+        .collect()
+}
+
 struct TestServer {
     port: u16,
     _dir: TempDir,

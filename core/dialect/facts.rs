@@ -55,8 +55,8 @@ pub struct NameFacts {
     pub plain_with_query_sees_itself_and_later_queries: bool,
 
     /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
+    /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
+    /// `__turso_rowid`, so there it fails with 42703.
     pub row_id_names: &'static [&'static str],
 
     /// Whether binding names stops at the first error. If not, a later error can replace it.

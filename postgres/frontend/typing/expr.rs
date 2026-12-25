@@ -99,7 +99,7 @@ impl ParseState<'_> {
             Expr::Literal(literal) => self.make_const(&literal),
             Expr::Parameter(parameter) => self.make_param(&parameter),
             // DEFAULT gets its type later, from the column that it is assigned to.
-            Expr::Column { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
+            Expr::Column { .. } | Expr::RowId { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: Some(lhs),

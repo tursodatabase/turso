@@ -4777,8 +4777,8 @@ fn typer_errors_end_the_statement() {
     );
     check(
         "SELECT rowid FROM t",
-        &[],
-        Some("the row id of a table has no type in this dialect"),
+        &["type_node RowId"],
+        Some("the test dialect does not type "),
     );
 }
 
@@ -7679,7 +7679,7 @@ fn plain_with_query_sees_only_the_queries_before_it() {
 }
 
 /// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
-/// has no rowid column, because a rowid has no type.
+/// has no rowid column, because that column would have no type.
 #[test]
 fn typer_completes_the_result_list_of_a_parenthesized_join() {
     let (_dialect, _db, conn) =

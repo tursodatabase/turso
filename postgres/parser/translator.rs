@@ -2311,6 +2311,7 @@ impl PostgreSQLTranslator {
             .iter()
             .map(|col_node| match &col_node.node {
                 Some(Node::ResTarget(res_target)) if res_target.indirection.is_empty() => {
+                    reject_row_id_name(&res_target.name)?;
                     Ok(exact_name(&res_target.name))
                 }
                 Some(Node::ResTarget(_)) => Err(ParseError::not_supported(
@@ -3460,7 +3461,11 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // The row id is not a column of the table, so the engine has no name for
+                                // the result column. The alias gives it one.
+                                last_string(&col_ref.fields)
+                                    .filter(|name| *name == ROW_ID_NAME)
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -4965,6 +4970,7 @@ impl PostgreSQLTranslator {
     ) -> Result<(), ParseError> {
         use pg_query::protobuf::node::Node;
 
+        reject_row_id_name(col_name.as_str())?;
         let Some(Node::MultiAssignRef(multi_assign)) = &val.node else {
             sets.push(ast::Set {
                 col_names: vec![col_name],
@@ -6879,8 +6885,23 @@ struct ConstraintNames {
     not_null: std::collections::HashSet<String>,
 }
 
+/// The name that reads the row id of a table. PostgreSQL has no such name, so no column can have
+/// it and no statement can write it.
+pub const ROW_ID_NAME: &str = "__turso_rowid";
+
+/// Refuses `name`, the name of a column to create or to write, when it is [ROW_ID_NAME].
+fn reject_row_id_name(name: &str) -> Result<(), ParseError> {
+    match name == ROW_ID_NAME {
+        true => Err(ParseError::not_supported(format!(
+            "{ROW_ID_NAME} as a column to create or to write"
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// Refuses `name`, the name of a new column, when it is a system column name.
 fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
+    reject_row_id_name(name)?;
     match is_system_column(name) {
         true => Err(ParseError::sqlstate(
             ERRCODE_DUPLICATE_COLUMN,
