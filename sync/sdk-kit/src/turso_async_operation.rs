@@ -192,8 +192,10 @@ impl<F: std::future::Future<Output = turso_sync_engine::Result<()>>> TursoAsyncO
         }
         let result = self.future.resume_with(Ok(()));
         match result {
+            // The C API has no sleep status, so a sleep is reported as IO.
             genawaiter::GeneratorState::Yielded(
-                turso_sync_engine::types::SyncEngineIoResult::IO,
+                turso_sync_engine::types::SyncEngineIoResult::IO
+                | turso_sync_engine::types::SyncEngineIoResult::Sleep { .. },
             ) => {
                 tracing::debug!("TursoAsyncOperation::resume: result=IO");
                 Ok(TursoAsyncOperationStatus {

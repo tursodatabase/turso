@@ -107,6 +107,10 @@ pub struct DatabaseSyncEngineOpts {
 
 pub const DEFAULT_SYNC_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often an up-to-date legacy replica asks the server for new frames
+/// while it waits out `long_poll_timeout`.
+const LEGACY_LONG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct DataStats {
     written_bytes: AtomicUsize,
     read_bytes: AtomicUsize,
@@ -193,6 +197,24 @@ pub struct DatabaseSyncEngine<IO: SyncEngineIo> {
     meta: Mutex<DatabaseMetadata>,
     client_unique_id: String,
     local_crypto: Option<turso_core::EncryptionContext>,
+}
+
+/// Yields [SyncEngineIoResult::Sleep] until `wake_at`.
+async fn sleep_until<Ctx>(
+    coro: &Coro<Ctx>,
+    io: &dyn turso_core::IO,
+    wake_at: turso_core::MonotonicInstant,
+) -> Result<()> {
+    loop {
+        let now = io.current_time_monotonic();
+        if now >= wake_at {
+            return Ok(());
+        }
+        coro.yield_(SyncEngineIoResult::Sleep {
+            duration: wake_at.duration_since(now),
+        })
+        .await?;
+    }
 }
 
 fn db_size_from_page(page: &[u8]) -> u32 {
@@ -1592,8 +1614,10 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             ..
         }) = synced_revision
         {
-            // sync WAL from the remote in case of bootstrap - all subsequent initializations will be fast
-            db.pull_changes_from_remote(coro).await?;
+            // sync WAL from the remote in case of bootstrap - all subsequent initializations will be fast.
+            // Long-polling is disabled: connect() must not wait for future changes.
+            let changes = db.wait_changes_from_remote_inner(coro, None).await?;
+            db.apply_changes_from_remote(coro, changes).await?;
         }
         // An MVCC bootstrap serves the last durable generation base so commits
         // since the last natural checkpoint exist only in the retained
@@ -2124,6 +2148,47 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         .await
     }
 
+    /// Pulls WAL frames into `staging`. The legacy pull endpoint has no
+    /// server long poll: it answers an up-to-date replica at once. So for a
+    /// legacy revision the client polls it every
+    /// `LEGACY_LONG_POLL_INTERVAL` until frames come or `long_poll_timeout`
+    /// ends.
+    async fn wal_pull_to_staging_with_legacy_poll<Ctx>(
+        &self,
+        ctx: &SyncOperationCtx<'_, IO, Ctx>,
+        staging: &mut ChangesFile,
+        revision: &Option<DatabasePullRevision>,
+        long_poll_timeout: Option<std::time::Duration>,
+    ) -> Result<DatabasePullRevision> {
+        let deadline = match (revision, long_poll_timeout) {
+            (Some(DatabasePullRevision::Legacy { .. }), Some(timeout)) => {
+                Some(self.io.current_time_monotonic() + timeout)
+            }
+            _ => None,
+        };
+        let mut revision = revision.clone();
+        loop {
+            let next_revision = wal_pull_to_staging(
+                ctx,
+                staging,
+                &revision,
+                self.opts.wal_pull_batch_size,
+                long_poll_timeout,
+            )
+            .await?;
+            let Some(deadline) = deadline else {
+                return Ok(next_revision);
+            };
+            let now = self.io.current_time_monotonic();
+            if staging.raw_file().size()? > 0 || now >= deadline {
+                return Ok(next_revision);
+            }
+            let wake_at = (now + LEGACY_LONG_POLL_INTERVAL).min(deadline);
+            sleep_until(ctx.coro, self.io.as_ref(), wake_at).await?;
+            revision = Some(next_revision);
+        }
+    }
+
     pub async fn wait_changes_from_remote<Ctx>(&self, coro: &Coro<Ctx>) -> Result<DbChangesStatus> {
         self.wait_changes_from_remote_inner(coro, self.opts.long_poll_timeout)
             .await
@@ -2270,14 +2335,14 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 next_revision
             }
             (RemotePullProtocol::Pages | RemotePullProtocol::Unknown, _) => {
-                let next_revision = wal_pull_to_staging(
-                    ctx,
-                    file.value_mut(),
-                    &revision,
-                    self.opts.wal_pull_batch_size,
-                    long_poll_timeout,
-                )
-                .await?;
+                let next_revision = self
+                    .wal_pull_to_staging_with_legacy_poll(
+                        ctx,
+                        file.value_mut(),
+                        &revision,
+                        long_poll_timeout,
+                    )
+                    .await?;
                 // Existing replicas keep their saved protocol even when the SDK's hint changes.
                 stream_kind = match &next_revision {
                     DatabasePullRevision::Legacy { .. } => DbChangesStreamKind::LegacyPages,
@@ -6239,6 +6304,234 @@ mod tests {
         check_legacy_replica_pull(true);
     }
 
+    struct LegacyWaitRun {
+        open_time: Duration,
+        wait_time: Duration,
+        changes_empty: bool,
+        sleep_yields: u64,
+        io_yields: u64,
+        requests: Vec<String>,
+    }
+
+    /// Bootstraps a replica through the legacy endpoints, then, if `pulls` is
+    /// not empty, calls `wait_changes_from_remote` once. `pulls` answer the
+    /// legacy pull requests after the bootstrap. The driver sleeps on
+    /// [SyncEngineIoResult::Sleep], as the JS SDK does, and counts the
+    /// yields of the wait.
+    fn run_legacy_bootstrap_then_wait(
+        long_poll: Duration,
+        pulls: Vec<EmptyCompletion<u8>>,
+    ) -> LegacyWaitRun {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("replica.db").to_str().unwrap().to_string();
+        let (base, _) = legacy_remote_db(dir.path(), false);
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let mut responses = vec![
+            EmptyCompletion::with_data(
+                serde_json::to_vec(&serde_json::json!({"current_generation": 1})).unwrap(),
+            ),
+            EmptyCompletion::with_data(base),
+            legacy_checkpoint_needed(0),
+        ];
+        let open_only = pulls.is_empty();
+        responses.extend(pulls);
+        let sync_io = Arc::new(QueuedSyncEngineIo {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut opts = default_test_opts();
+        opts.remote_url = Some("https://example.com".into());
+        opts.bootstrap_if_empty = true;
+        opts.logical_mvcc_pull = None;
+        opts.protocol_version_hint = DatabaseSyncEngineProtocolVersion::Legacy;
+        opts.wal_pull_batch_size = 100;
+        opts.long_poll_timeout = Some(long_poll);
+        let times = Arc::new(Mutex::new(None));
+        let in_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            let sync_io = sync_io.clone();
+            let times = times.clone();
+            let in_wait = in_wait.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stats = SyncEngineIoStats::new(sync_io.clone());
+                let start = std::time::Instant::now();
+                let engine =
+                    DatabaseSyncEngine::create_db(&coro, io.clone(), stats, &main_path, opts)
+                        .await?;
+                let open_time = start.elapsed();
+                if open_only {
+                    *times.lock().unwrap() = Some((open_time, Duration::ZERO, true));
+                    return Result::Ok(());
+                }
+                in_wait.store(true, std::sync::atomic::Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                let changes = engine.wait_changes_from_remote(&coro).await?;
+                *times.lock().unwrap() = Some((open_time, start.elapsed(), changes.is_empty()));
+                Result::Ok(())
+            }
+        });
+        let (mut sleep_yields, mut io_yields) = (0, 0);
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(SyncEngineIoResult::Sleep { duration }) => {
+                    sleep_yields += 1;
+                    std::thread::sleep(duration);
+                }
+                genawaiter::GeneratorState::Yielded(SyncEngineIoResult::IO) => {
+                    if in_wait.load(std::sync::atomic::Ordering::SeqCst) {
+                        io_yields += 1;
+                    }
+                    io.step().unwrap();
+                }
+                genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
+            }
+        }
+        assert!(sync_io.responses.lock().unwrap().is_empty());
+        let (open_time, wait_time, changes_empty) = times.lock().unwrap().unwrap();
+        let requests = sync_io.requests.lock().unwrap();
+        LegacyWaitRun {
+            open_time,
+            wait_time,
+            changes_empty,
+            sleep_yields,
+            io_yields,
+            requests: requests
+                .iter()
+                .map(|(method, path, _)| format!("{method} {path}"))
+                .collect(),
+        }
+    }
+
+    /// The pull at open after a legacy bootstrap must not wait for future
+    /// changes, even with `long_poll_timeout` set.
+    #[test]
+    fn legacy_bootstrap_open_skips_long_poll() {
+        let run = run_legacy_bootstrap_then_wait(Duration::from_secs(5), Vec::new());
+        assert_eq!(
+            run.requests,
+            ["GET /info", "GET /export/1", "GET /sync/1/1/101"]
+        );
+        assert!(
+            run.open_time < Duration::from_secs(1),
+            "open took {:?}",
+            run.open_time
+        );
+    }
+
+    /// An up-to-date legacy replica gets no server long poll, so an empty
+    /// pull polls until `long_poll_timeout` and sleeps between polls.
+    #[test]
+    fn legacy_empty_pull_sleeps_until_long_poll_timeout() {
+        let run = run_legacy_bootstrap_then_wait(
+            Duration::from_millis(300),
+            vec![legacy_checkpoint_needed(0), legacy_checkpoint_needed(0)],
+        );
+        assert!(run.changes_empty);
+        assert_eq!(
+            run.requests,
+            [
+                "GET /info",
+                "GET /export/1",
+                "GET /sync/1/1/101",
+                "GET /sync/1/1/101",
+                "GET /sync/1/1/101",
+            ]
+        );
+        assert!(
+            run.wait_time >= Duration::from_millis(300),
+            "{:?}",
+            run.wait_time
+        );
+        assert_eq!(run.sleep_yields, 1);
+        assert!(run.io_yields < 100, "{} IO yields", run.io_yields);
+    }
+
+    /// Frames that reach the server during the wait end it at the next poll.
+    #[test]
+    fn legacy_pull_returns_frames_written_during_long_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, frames) = legacy_remote_db(dir.path(), true);
+        let run = run_legacy_bootstrap_then_wait(
+            Duration::from_secs(5),
+            vec![
+                legacy_checkpoint_needed(0),
+                EmptyCompletion::with_data(frames),
+            ],
+        );
+        assert!(!run.changes_empty);
+        assert_eq!(
+            run.requests,
+            [
+                "GET /info",
+                "GET /export/1",
+                "GET /sync/1/1/101",
+                "GET /sync/1/1/101",
+                "GET /sync/1/1/101",
+            ]
+        );
+        assert_eq!(run.sleep_yields, 1);
+        assert!(
+            run.wait_time >= Duration::from_secs(1) && run.wait_time < Duration::from_secs(5),
+            "{:?}",
+            run.wait_time
+        );
+    }
+
+    /// Builds a remote database at generation 1 and returns its base file
+    /// and, with `with_frames`, the WAL frames of one more remote commit.
+    fn legacy_remote_db(dir: &std::path::Path, with_frames: bool) -> (Vec<u8>, Vec<u8>) {
+        let remote_path = dir.join("remote.db").to_str().unwrap().to_string();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let remote_db =
+            turso_core::Database::open_file(io.clone(), &remote_path, Arc::new(SqliteDialect))
+                .unwrap();
+        let remote_conn = remote_db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        remote_conn.wal_auto_actions_disable();
+        remote_conn
+            .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
+            .unwrap();
+        remote_conn
+            .execute("INSERT INTO items VALUES (1, 'base')")
+            .unwrap();
+        remote_conn
+            .checkpoint(turso_core::CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        let base = std::fs::read(&remote_path).unwrap();
+        let frames = if with_frames {
+            remote_conn
+                .execute("INSERT INTO items VALUES (2, 'remote')")
+                .unwrap();
+            let wal = std::fs::read(format!("{remote_path}-wal")).unwrap();
+            wal[32..].to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(frames.len() % super::WAL_FRAME_SIZE, 0);
+        assert_eq!(frames.is_empty(), !with_frames);
+        assert!(frames.len() / super::WAL_FRAME_SIZE < 100);
+        (base, frames)
+    }
+
+    /// The legacy server's reply when the replica asks for frames past
+    /// `max_frame_no` of generation 1.
+    fn legacy_checkpoint_needed(max_frame_no: u64) -> EmptyCompletion<u8> {
+        EmptyCompletion::with_status(
+            400,
+            serde_json::to_vec(&serde_json::json!({
+                "status": "checkpoint_needed",
+                "generation": 1,
+                "max_frame_no": max_frame_no,
+            }))
+            .unwrap(),
+        )
+    }
+
     fn check_legacy_replica_pull(with_frames: bool) {
         for hint in [
             DatabaseSyncEngineProtocolVersion::V1,
@@ -6247,51 +6540,10 @@ mod tests {
             for remote_protocol in [RemotePullProtocol::Pages, RemotePullProtocol::Unknown] {
                 let dir = tempfile::tempdir().unwrap();
                 let main_path = dir.path().join("replica.db").to_str().unwrap().to_string();
-                let remote_path = dir.path().join("remote.db").to_str().unwrap().to_string();
                 let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
-                let remote_db = turso_core::Database::open_file(
-                    io.clone(),
-                    &remote_path,
-                    Arc::new(SqliteDialect),
-                )
-                .unwrap();
-                let remote_conn = remote_db
-                    .connect(ConnectOpts::new(SessionRole::Superuser))
-                    .unwrap();
-                remote_conn.wal_auto_actions_disable();
-                remote_conn
-                    .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
-                    .unwrap();
-                remote_conn
-                    .execute("INSERT INTO items VALUES (1, 'base')")
-                    .unwrap();
-                remote_conn
-                    .checkpoint(turso_core::CheckpointMode::Truncate {
-                        upper_bound_inclusive: None,
-                    })
-                    .unwrap();
-                let base = std::fs::read(&remote_path).unwrap();
-                let frames = if with_frames {
-                    remote_conn
-                        .execute("INSERT INTO items VALUES (2, 'remote')")
-                        .unwrap();
-                    let wal = std::fs::read(format!("{remote_path}-wal")).unwrap();
-                    wal[32..].to_vec()
-                } else {
-                    Vec::new()
-                };
+                let (base, frames) = legacy_remote_db(dir.path(), with_frames);
                 let frame_count = frames.len() as u64 / super::WAL_FRAME_SIZE as u64;
-                assert_eq!(frames.len() % super::WAL_FRAME_SIZE, 0);
-                assert_eq!(frame_count > 0, with_frames);
-                assert!(frame_count < 100);
-                let checkpoint_status = serde_json::to_vec(&serde_json::json!({
-                    "status": "checkpoint_needed",
-                    "generation": 1,
-                    "max_frame_no": frame_count,
-                }))
-                .unwrap();
-                let checkpoint_needed =
-                    || EmptyCompletion::with_status(400, checkpoint_status.clone());
+                let checkpoint_needed = || legacy_checkpoint_needed(frame_count);
                 let response = if with_frames {
                     EmptyCompletion::with_data(frames)
                 } else {
@@ -6317,6 +6569,8 @@ mod tests {
                 opts.bootstrap_if_empty = true;
                 opts.logical_mvcc_pull = None;
                 opts.wal_pull_batch_size = 100;
+                // One request per pull: no client poll on an empty legacy pull.
+                opts.long_poll_timeout = None;
                 let expected_revision = DatabasePullRevision::Legacy {
                     generation: 1,
                     synced_frame_no: Some(frame_count),

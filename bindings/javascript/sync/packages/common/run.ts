@@ -252,6 +252,10 @@ export async function run(runner: Runner, generator: any, lock?: AsyncLock): Pro
             //@ts-ignore
             return rest.changes;
         }
+        if (response.type == 'Sleep') {
+            await timeoutMs(response.durationMs);
+            continue;
+        }
         if (lock != null) {
             await lock.acquire();
         }

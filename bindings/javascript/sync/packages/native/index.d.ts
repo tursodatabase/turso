@@ -279,6 +279,7 @@ export type DatabaseRowTransformResultJs =
 
 export type GeneratorResponse =
   | { type: 'IO' }
+  | { type: 'Sleep', durationMs: number }
   | { type: 'Done' }
   | { type: 'SyncEngineStats', cdcOperations: number, mainWalSize: number, revertWalSize: number, lastPullUnixTime?: number, lastPushUnixTime?: number, revision?: string, networkSentBytes: number, networkReceivedBytes: number }
   | { type: 'SyncEngineChanges', changes: SyncEngineChanges }
