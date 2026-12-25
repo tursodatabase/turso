@@ -1343,14 +1343,15 @@ fn other_statement_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()>
         &conn,
         &[
             ("CREATE TABLE n (a)", true),
-            ("CREATE TABLE IF NOT EXISTS t (a)", true),
+            // IF NOT EXISTS and IF EXISTS skip a statement that then writes nothing.
+            ("CREATE TABLE IF NOT EXISTS t (a)", false),
             ("CREATE TEMP TABLE n (a)", true),
             ("CREATE TABLE n AS SELECT * FROM t", true),
             ("CREATE INDEX n ON t(b)", true),
             ("CREATE UNIQUE INDEX n ON t(b)", true),
             ("DROP INDEX t_a", true),
             ("DROP TABLE t", true),
-            ("DROP TABLE IF EXISTS n", true),
+            ("DROP TABLE IF EXISTS n", false),
             ("ALTER TABLE t ADD COLUMN c", true),
             ("ALTER TABLE t ADD COLUMN c NOT NULL DEFAULT 1", true),
             ("ALTER TABLE t RENAME TO n", true),

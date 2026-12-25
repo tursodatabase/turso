@@ -88,6 +88,7 @@ pub(super) fn translate_create_materialized_view(
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
     if if_not_exists
@@ -97,6 +98,7 @@ pub(super) fn translate_create_materialized_view(
                 || s.is_broken_view(namespace.id, &normalized_view_name)
         })
     {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
 
@@ -382,6 +384,7 @@ pub(super) fn translate_create_view(
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
     if if_not_exists
@@ -391,6 +394,7 @@ pub(super) fn translate_create_view(
                 || s.is_broken_view(namespace.id, &normalized_view_name)
         })
     {
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
 
@@ -414,6 +418,7 @@ pub(super) fn translate_create_view(
                 SchemaObjectType::Table | SchemaObjectType::View
             )
         {
+            program.skip_ddl(database_id, resolver)?;
             return Ok(());
         }
         // SQLite echoes the new view's name token as written, except when the
@@ -514,6 +519,7 @@ pub(super) fn translate_drop_view(
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
     let Some(namespace) = resolver.find_existing_table(view_name)? else {
         if if_exists {
+            program.skip_ddl(crate::MAIN_DB_ID, resolver)?;
             return Ok(());
         }
         return Err(crate::LimboError::UndefinedTable(format!(
@@ -545,6 +551,7 @@ pub(super) fn translate_drop_view(
 
     if !view_exists && if_exists {
         // View doesn't exist but IF EXISTS was specified, nothing to do
+        program.skip_ddl(database_id, resolver)?;
         return Ok(());
     }
 
