@@ -4113,6 +4113,21 @@ impl BTreeCursor {
                     let parent_min_local =
                         payload_overflow_threshold_min(parent_page_type, usable_space);
 
+                    // The new cell is the last cell of the rightmost page of an index. Then more cells
+                    // will probably follow at the same place, as in CREATE INDEX or an insert of
+                    // increasing keys. An append to a table usually uses balance_quick.
+                    let appends_cell = matches!(parent_page_type, PageType::IndexInterior) && {
+                        let last_sibling = balance_info.sibling_count - 1;
+                        let last_page = balance_info.pages_to_balance[last_sibling]
+                            .as_ref()
+                            .unwrap()
+                            .get_contents();
+                        balance_info.first_divider_cell + last_sibling
+                            == parent_contents.cell_count()
+                            && matches!(last_page.overflow_cells.as_slice(), [cell]
+                                if cell.index == last_page.cell_count())
+                    };
+
                     // 1. Collect cell data from divider cells, and count the total number of cells to be distributed.
                     // The count includes: all cells and overflow cells from the sibling pages, and divider cells from the parent page,
                     // excluding the rightmost divider, which will not be dropped from the parent; instead it will be updated at the end.
@@ -4589,7 +4604,10 @@ impl BTreeCursor {
                             let would_not_improve_balance =
                                 size_right_page + cell_right_size + (CELL_PTR_SIZE_BYTES as i64)
                                     > size_left_page - (cell_left_size + pointer_size);
-                            if size_right_page != 0 && would_not_improve_balance {
+                            // For appended cells, the pages on the left stay full, as with
+                            // BTREE_BULKLOAD in SQLite. If the siblings shared their free space,
+                            // the next few cells would need the next balance.
+                            if size_right_page != 0 && (appends_cell || would_not_improve_balance) {
                                 break;
                             }
 

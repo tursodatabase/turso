@@ -1644,24 +1644,6 @@ mod immutable_record {
     /// inline capacity makes each move of the vector a larger copy.
     pub type InlineValues<'a> = SmallVec<[ValueRef<'a>; 8]>;
 
-    fn values_range(payload: &[u8], range: std::ops::Range<usize>) -> Result<Vec<ValueRef<'_>>> {
-        let mut iter = iter(payload)?;
-        let mut values = Vec::try_with_capacity_ext(range.end - range.start)?;
-        if let Some(value) = iter.nth(range.start) {
-            values.push(value?);
-        } else {
-            return Ok(values);
-        }
-        for _ in range.start + 1..range.end {
-            if let Some(value) = iter.next() {
-                values.push(value?);
-            } else {
-                break;
-            }
-        }
-        Ok(values)
-    }
-
     fn two_values(
         payload: &[u8],
         idx1: usize,
@@ -1835,14 +1817,6 @@ mod immutable_record {
         // Don't use this in performance critical paths, prefer using `iter()` instead
         pub fn get_values(&self) -> Result<Vec<ValueRef<'_>>> {
             values(self.get_payload())
-        }
-
-        // Don't use this in performance critical paths, prefer using `iter()` instead
-        pub(crate) fn get_values_range(
-            &self,
-            range: std::ops::Range<usize>,
-        ) -> Result<Vec<ValueRef<'_>>> {
-            values_range(self.get_payload(), range)
         }
 
         // Idx values must be sorted ascending
