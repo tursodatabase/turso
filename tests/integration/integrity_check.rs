@@ -2191,6 +2191,44 @@ fn test_overflow_column_after_corrupt_header_entry_errors(db: TempDatabase) {
     assert_that!(read_column_after_corruption).is_err();
 }
 
+/// An index entry has no rowid if its header is larger than the entry, or if its
+/// last value is not an integer. The read of its rowid must fail, as in SQLite.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_rowid_of_corrupt_index_entry_errors(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a TEXT);").unwrap();
+    conn.execute("CREATE INDEX i ON t(a);").unwrap();
+    conn.execute("INSERT INTO t VALUES ('index key');").unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    // The header of the index entry has three bytes: its size, the serial type
+    // 31 (TEXT of 9 bytes) and the serial type 9 (the rowid 1).
+    let file = std::fs::read(&db.path).unwrap();
+    let positions: Vec<usize> = file
+        .windows(12)
+        .enumerate()
+        .filter(|(_, window)| *window == b"\x03\x1f\x09index key")
+        .map(|(position, _)| position)
+        .collect();
+    assert_eq!(positions.len(), 1, "expected one index entry");
+
+    // 127 as the size of the header, and the serial type 0 (NULL) for the rowid.
+    for (header_byte, corrupt_value) in [(0, 127), (2, 0)] {
+        let mut corrupt_file = file.clone();
+        corrupt_file[positions[0] + header_byte] = corrupt_value;
+        std::fs::write(&db.path, corrupt_file).unwrap();
+
+        let db = TempDatabase::new_with_existent(&db.path);
+        let conn = db.connect_limbo();
+        let read_rowid = conn
+            .prepare("SELECT rowid FROM t INDEXED BY i")
+            .and_then(|mut stmt| stmt.run_ignore_rows());
+        assert_that!(read_rowid).is_err();
+    }
+}
+
 /// Like SQLite's OP_Column and accessPayload, a column read follows the
 /// overflow chain only as far as the page that holds the value. With the
 /// chain cut after its first page, the columns stored on the leaf page and
