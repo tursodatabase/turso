@@ -9,7 +9,7 @@ use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, Dialect,
     DialectChecks, DialectFacts, DialectTyper, ExistsQuery, Refusal, ResultAliases,
-    ScalarFuncContext, SqliteCatalog, Visibility, SQLITE_FACTS,
+    ScalarFuncContext, SqliteCatalog, StoredIndex, StoredTable, Visibility, SQLITE_FACTS,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -95,6 +95,21 @@ impl Dialect for DialectThatCannotParse {
     fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
         reject_postgres_table_sql(sql)?;
         table_sql_for_replay(self, sql)
+    }
+
+    fn build_table(&self, schema: &Schema, stored: StoredTable<'_>) -> Result<BTreeTable> {
+        super::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &Schema,
+        syms: &crate::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
     }
 
     fn format_table_sql(

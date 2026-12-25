@@ -256,16 +256,6 @@ pub(crate) fn renamed_automatic_index_name(
     ))
 }
 
-/// Unparsed index that comes from a sql query, i.e not an automatic index
-///
-/// CREATE INDEX idx ON table_name(sql)
-#[derive(Clone)]
-pub struct UnparsedFromSqlIndex {
-    pub(crate) table_name: String,
-    pub(crate) root_page: i64,
-    pub sql: String,
-}
-
 fn cmp_numeric_strings(num_str: &str, other: &str) -> bool {
     // i128 rather than i64: an integer literal such as 9223372036854775808 does not
     // fit in i64 but becomes the integer i64::MIN under unary minus, so it must not

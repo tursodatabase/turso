@@ -129,15 +129,15 @@ use crate::ast::{
     SortOrder,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder};
+use crate::dialect::{
+    ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder, StoredIndex, StoredTable,
+};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{CollationSeq, TextCollation};
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
-use crate::util::{
-    column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
-};
+use crate::util::{column_declared_type, is_rowid_alias_type, type_from_name};
 use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
@@ -256,18 +256,15 @@ impl SchemaRowsPart {
 /// [`Schema::populate_views_then_indices`].
 #[derive(Clone)]
 pub struct UnbuiltViewsAndIndexes {
-    /// Indexes stored with their CREATE INDEX statement.
-    from_sql_indexes: Vec<UnparsedFromSqlIndex>,
-    /// Automatic indexes, by table name: index name and root page.
-    automatic_indices: HashMap<String, Vec<(String, i64)>>,
+    /// The index rows, in the order of `sqlite_schema`.
+    index_rows: Vec<StoredIndex>,
     views: UnbuiltViews,
 }
 
 impl Default for UnbuiltViewsAndIndexes {
     fn default() -> Self {
         Self {
-            from_sql_indexes: crate::alloc::vec![],
-            automatic_indices: HashMap::default(),
+            index_rows: crate::alloc::vec![],
             views: UnbuiltViews::default(),
         }
     }
@@ -2408,30 +2405,78 @@ impl Schema {
         }
     }
 
-    /// Populate indices parsed from the schema.
-    /// from_sql_indexes: indices explicitly created with CREATE INDEX
-    /// automatic_indices: indices created automatically for primary key and unique constraints
+    /// Builds the indexes `stored`, in their stored order: all indexes that the engine
+    /// stores, or only the new ones after a statement. The dialect builds the indexes
+    /// of each table ([`crate::dialect::Dialect::build_indexes`]).
     pub fn populate_indices(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
-        from_sql_indexes: Vec<UnparsedFromSqlIndex>,
-        automatic_indices: HashMap<String, Vec<(String, i64)>>,
+        stored: Vec<StoredIndex>,
         mvcc_enabled: bool,
     ) -> Result<()> {
-        for automatic_index in automatic_indices {
-            // Autoindexes must be parsed in definition order.
-            // The SQL statement parser enforces that the column definitions come first, and compounds are defined after that,
-            // e.g. CREATE TABLE t (a, b, UNIQUE(a, b)), and you can't do something like CREATE TABLE t (a, b, UNIQUE(a, b), c);
-            // Hence, we can process the singles first (unique_set.columns.len() == 1), and then the compounds (unique_set.columns.len() > 1).
-            let (namespace, table_name) = self.demangle_name(&automatic_index.0);
-            let table = self.get_btree_table(namespace, table_name).ok_or_else(|| {
+        // The dialect builds the indexes of a table together, so that it sees all
+        // indexes of the table in their stored order. Only the order in a table has an
+        // effect: the schema keeps the indexes of each table. The key is the table and
+        // not the stored spelling of its name: an older version stored the name of the
+        // table of an index in lowercase.
+        type TableIndexes = (Arc<BTreeTable>, std::vec::Vec<StoredIndex>);
+        let mut by_table: HashMap<(NamespaceId, String), TableIndexes> = HashMap::default();
+        for index in stored {
+            let (namespace, name) = self.demangle_name(&index.table_name);
+            let table = self.get_btree_table(namespace, name).ok_or_else(|| {
                 LimboError::Corrupt(format!(
-                    "sqlite_schema contains automatic index for missing table '{}': indexes={:?}",
-                    automatic_index.0, automatic_index.1
+                    "sqlite_schema contains index for missing table '{}': index={index:?}",
+                    index.table_name
                 ))
             })?;
-            let mut automatic_indexes = automatic_index.1;
+            let key = (namespace, table.name.key());
+            // `or_default` does not exist for a map of the Turso allocator.
+            match by_table.get_mut(&key) {
+                Some((_, indexes)) => indexes.push(index),
+                None => {
+                    by_table.insert(key, (table, std::vec![index]));
+                }
+            }
+        }
+        for ((namespace, _), (table, stored)) in by_table {
+            let indexes = dialect.build_indexes(self, syms, &table, stored, mvcc_enabled)?;
+            for index in indexes {
+                self.add_index(namespace, Arc::new(index))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The indexes `stored` of `table`, for a dialect that keeps the definition of
+    /// each index as text. This is [`crate::dialect::Dialect::build_indexes`] of
+    /// SQLite. An index with text is an index that CREATE INDEX made. An index without
+    /// text is an automatic index, which a PRIMARY KEY or UNIQUE constraint of `table`
+    /// defines.
+    pub fn indexes_from_text(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        syms: &SymbolTable,
+        table: &BTreeTable,
+        stored: std::vec::Vec<StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<std::vec::Vec<Index>> {
+        let mut indexes = std::vec::Vec::with_capacity(stored.len());
+        let (automatic, with_text): (std::vec::Vec<_>, std::vec::Vec<_>) = stored
+            .into_iter()
+            .partition(|index| index.definition.is_none());
+        // Autoindexes must be parsed in definition order.
+        // The SQL statement parser enforces that the column definitions come first, and compounds are defined after that,
+        // e.g. CREATE TABLE t (a, b, UNIQUE(a, b)), and you can't do something like CREATE TABLE t (a, b, UNIQUE(a, b), c);
+        // Hence, we can process the singles first (unique_set.columns.len() == 1), and then the compounds (unique_set.columns.len() > 1).
+        let mut automatic_indexes: std::vec::Vec<(String, i64)> = automatic
+            .into_iter()
+            .map(|index| (index.name, index.root_page))
+            .collect();
+
+        // A table gets its constraints checked against the automatic indexes only when
+        // `stored` has one of them: a later call can have only a new CREATE INDEX.
+        if !automatic_indexes.is_empty() {
             automatic_indexes.reverse(); // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
 
             // we must process unique_sets in this exact order in order to emit automatic indices schema entries in the same order
@@ -2468,18 +2513,15 @@ impl Schema {
                     }
 
                     if let Some(index_entry) = automatic_indexes.pop() {
-                        self.add_index(
-                            namespace,
-                            Arc::new(Index::automatic_from_primary_key(
-                                table.as_ref(),
-                                index_entry,
-                                unique_set.columns.len(),
-                                unique_set.conflict_clause,
-                                &unique_set.columns,
-                                unique_set.constraint_name.clone(),
-                                dialect.typer(Some(self)),
-                            )?),
-                        )?;
+                        indexes.push(Index::automatic_from_primary_key(
+                            table,
+                            index_entry,
+                            unique_set.columns.len(),
+                            unique_set.conflict_clause,
+                            &unique_set.columns,
+                            unique_set.constraint_name.clone(),
+                            dialect.typer(Some(self)),
+                        )?);
                     } else if mvcc_enabled {
                         // In MVCC mode, automatic indices might not be fully populated yet during recovery
                         // Skip creating this index - it will be added later when its schema row is processed
@@ -2507,18 +2549,15 @@ impl Schema {
                             .expect("unique columns vector was preallocated to its input length");
                     }
                     if let Some(index_entry) = automatic_indexes.pop() {
-                        self.add_index(
-                            namespace,
-                            Arc::new(Index::automatic_from_unique(
-                                table.as_ref(),
-                                index_entry,
-                                column_indices_and_sort_orders,
-                                unique_set.conflict_clause,
-                                &unique_set.columns,
-                                unique_set.constraint_name.clone(),
-                                dialect.typer(Some(self)),
-                            )?),
-                        )?;
+                        indexes.push(Index::automatic_from_unique(
+                            table,
+                            index_entry,
+                            column_indices_and_sort_orders,
+                            unique_set.conflict_clause,
+                            &unique_set.columns,
+                            unique_set.constraint_name.clone(),
+                            dialect.typer(Some(self)),
+                        )?);
                     } else if mvcc_enabled {
                         // In MVCC mode, automatic indices might not be fully populated yet during recovery
                         // Skip creating this index - it will be added later when its schema row is processed
@@ -2543,33 +2582,21 @@ impl Schema {
         }
 
         // SQLite makes the automatic indexes of a table when it reads the
-        // table row, before any CREATE INDEX row. add_index puts each new index
+        // table row, before any CREATE INDEX row. The schema puts each new index
         // first, so this order gives the index order of SQLite, and a conflict
         // error names the same index.
-        for unparsed_sql_from_index in from_sql_indexes {
-            let (namespace, table_name) = self.demangle_name(&unparsed_sql_from_index.table_name);
-            let table = self.get_btree_table(namespace, table_name).ok_or_else(|| {
-                LimboError::Corrupt(format!(
-                    "sqlite_schema contains index for missing table '{}': rootpage={} sql={}",
-                    unparsed_sql_from_index.table_name,
-                    unparsed_sql_from_index.root_page,
-                    unparsed_sql_from_index.sql
-                ))
-            })?;
-            let mut index = Index::from_sql(
-                dialect,
-                syms,
-                &unparsed_sql_from_index.sql,
-                unparsed_sql_from_index.root_page,
-                table.as_ref(),
-                self,
-            )?;
+        for stored in with_text {
+            let sql = stored
+                .definition
+                .as_deref()
+                .expect("an index with text was chosen above");
+            let mut index = Index::from_sql(dialect, syms, sql, stored.root_page, table, self)?;
             let index_name = self.demangle_name(index.name.as_str()).1.to_string();
             index.name = Ident::with_rules(index_name, self.ident_rules);
             index.table_name = table.name.key();
-            self.add_index(namespace, Arc::new(index))?;
+            indexes.push(index);
         }
-        Ok(())
+        Ok(indexes)
     }
 
     fn order_persisted_views(
@@ -2912,11 +2939,7 @@ impl Schema {
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
-        let UnbuiltViewsAndIndexes {
-            from_sql_indexes,
-            automatic_indices,
-            views,
-        } = unbuilt;
+        let UnbuiltViewsAndIndexes { index_rows, views } = unbuilt;
         self.refuse_custom_types()?;
         if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
@@ -2928,22 +2951,10 @@ impl Schema {
             pending
                 .dbsp_state_index_roots
                 .extend(views.dbsp_state_index_roots);
-            self.populate_indices(
-                &**dialect,
-                syms,
-                from_sql_indexes,
-                automatic_indices,
-                mvcc_enabled,
-            )?;
+            self.populate_indices(&**dialect, syms, index_rows, mvcc_enabled)?;
         } else {
             self.populate_views(&**dialect, views)?;
-            self.populate_indices(
-                &**dialect,
-                syms,
-                from_sql_indexes,
-                automatic_indices,
-                mvcc_enabled,
-            )?;
+            self.populate_indices(&**dialect, syms, index_rows, mvcc_enabled)?;
         }
         match bind {
             Some(failure) => self.bind_schema_expressions(dialect, syms, None, failure),
@@ -3504,14 +3515,14 @@ impl Schema {
         let rules = self.ident_rules;
         match ty {
             "table" => {
-                let sql = maybe_sql.expect("sql should be present for table");
                 // In the SQLite file format a `type='table'` row describes a
                 // virtual table iff its rootpage is 0: virtual tables have no
                 // B-tree, while every real table stores a nonzero root (MVCC
                 // uses negative logical ids, which are still B-tree tables).
                 // Classify on the root page before touching the SQL text so
                 // only the B-tree arm needs to parse the row's stored SQL.
-                if root_page == 0 {
+                // A row without text is a B-tree table that the dialect builds.
+                if let Some(sql) = maybe_sql.filter(|_| root_page == 0) {
                     let create_vtab = match crate::dialect::parse_statement(dialect, sql)? {
                         Some(Cmd::Stmt(Stmt::CreateVirtualTable(create_vtab))) => create_vtab,
                         other => {
@@ -3544,56 +3555,45 @@ impl Schema {
                     };
                     self.add_virtual_table(NamespaceId::ROOT, vtab)?;
                 } else {
-                    let table = dialect.parse_table_sql(self, sql, root_page)?;
+                    let table = dialect.build_table(
+                        self,
+                        StoredTable {
+                            name,
+                            root_page,
+                            definition: maybe_sql,
+                        },
+                    )?;
                     self.add_stored_table(table, name, root_page, unbuilt)?;
                 }
             }
             "index" => {
-                match maybe_sql {
-                    Some(sql) => {
-                        unbuilt.from_sql_indexes.push(UnparsedFromSqlIndex {
-                            table_name: table_name.to_string(),
-                            root_page,
-                            sql: sql.to_string(),
-                        });
-                    }
-                    None => {
-                        // Automatic index on primary key and/or unique constraint, e.g.
-                        // table|foo|foo|2|CREATE TABLE foo (a text PRIMARY KEY, b)
-                        // index|sqlite_autoindex_foo_1|foo|3|
-                        let index_name = name.to_string();
-                        let table_name = table_name.to_string();
-
-                        // Check if this is an index for a DBSP state table
-                        if table_name.starts_with(DBSP_TABLE_PREFIX) {
-                            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
-                            let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
-
-                            // Parse version and view name (format: "<version>_<viewname>")
-                            if let Some(underscore_pos) = suffix.find('_') {
-                                let version_str = &suffix[..underscore_pos];
-                                let view_name = &suffix[underscore_pos + 1..];
-
-                                // Record the root regardless of version, for the
-                                // same reason as the state table's own root above.
-                                if version_str.parse::<u32>().is_ok() {
-                                    unbuilt
-                                        .views
-                                        .dbsp_state_index_roots
-                                        .insert(view_name.to_string(), root_page);
-                                }
-                            }
-                        } else {
-                            match unbuilt.automatic_indices.entry(table_name) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert(vec![(index_name, root_page)]);
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    e.get_mut().push((index_name, root_page));
-                                }
-                            }
+                // The index of a DBSP state table, e.g.
+                // __turso_internal_dbsp_state_v<version>_<viewname>, has no text.
+                let dbsp_state = maybe_sql
+                    .is_none()
+                    .then(|| table_name.strip_prefix(DBSP_TABLE_PREFIX))
+                    .flatten();
+                if let Some(suffix) = dbsp_state {
+                    // Parse version and view name (format: "<version>_<viewname>")
+                    if let Some((version_str, view_name)) = suffix.split_once('_') {
+                        // Record the root regardless of version, for the
+                        // same reason as the state table's own root above.
+                        if version_str.parse::<u32>().is_ok() {
+                            unbuilt
+                                .views
+                                .dbsp_state_index_roots
+                                .insert(view_name.to_string(), root_page);
                         }
                     }
+                } else {
+                    // The dialect builds the indexes after all tables
+                    // ([Schema::populate_indices]).
+                    unbuilt.index_rows.push(StoredIndex {
+                        name: name.to_string(),
+                        table_name: table_name.to_string(),
+                        root_page,
+                        definition: maybe_sql.map(str::to_string),
+                    });
                 }
             }
             "view" => {
