@@ -3,8 +3,8 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{
-    columns_of_view, extract_cte_columns, extract_view_columns_inner, takes_renamed_column_name,
-    SourceSchemas, ViewColumnSchema, ViewTable,
+    columns_of_view, extract_cte_columns, extract_view_columns_with_source_names,
+    takes_renamed_column_name, SourceSchemas, ViewColumnSchema, ViewTable,
 };
 use crate::translate::expand::{from_group, FromGroup};
 use crate::translate::expr::{skip_parens_and_collate, walk_expr_mut, WalkControl};
@@ -917,8 +917,17 @@ mod rename_column_view {
             apply_rename: bool,
             ctes: &ViewCtes,
         ) -> Result<ViewColumnSchema> {
-            let mut view_columns =
-                extract_view_columns_inner(self.namespace, select, self.schemas, &ctes.columns)?;
+            // A column has the name of the column that it reads until the
+            // names are made unique, so the rename finds it by that name.
+            // As in SQLite, the new names are then made unique, so `a` and
+            // `a:1` of `SELECT * FROM (SELECT b AS a FROM t) x, t` are `a` and
+            // `q` after a rename of `t.a` to `q`.
+            let mut view_columns = extract_view_columns_with_source_names(
+                self.namespace,
+                select,
+                self.schemas,
+                &ctes.columns,
+            )?;
             if apply_rename {
                 let is_target = |table: &ViewTable| {
                     self.is_target(
@@ -943,6 +952,7 @@ mod rename_column_view {
                     }
                 }
             }
+            view_columns.make_names_unique(self.rules());
             view_columns.rename_columns(explicit);
             Ok(view_columns)
         }
