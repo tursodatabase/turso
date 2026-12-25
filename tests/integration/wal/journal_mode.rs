@@ -95,6 +95,21 @@ fn statements_are_refused_during_the_mvcc_setup() {
 }
 
 #[test]
+fn journal_mode_is_not_read_from_an_old_page1() {
+    let file = TestFile::new("old-mode", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    other.execute("PRAGMA journal_mode = 'wal'").unwrap();
+
+    assert_eq!(journal_mode(&conn), "wal");
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    assert_eq!(journal_mode(&other), "mvcc");
+}
+
+#[test]
 fn create_table_writes_page1_again_after_a_failed_write() {
     for encrypted in [false, true] {
         let file = TestFile::new(format!("create-table-{encrypted}"), encrypted);
@@ -138,6 +153,11 @@ fn statements_of_one_connection_wait_for_the_same_write_of_page1() {
 fn assert_healthy(conn: &Arc<Connection>, rows: Vec<Vec<crate::assertions::Cell>>) {
     assert_that!(limbo_exec_rows(conn, "SELECT a FROM t ORDER BY a")).is_equal_to(rows);
     assert_that!(limbo_exec_rows(conn, "PRAGMA integrity_check")).is_equal_to(vec![row!["ok"]]);
+}
+
+fn journal_mode(conn: &Arc<Connection>) -> String {
+    let mut stmt = conn.prepare("PRAGMA journal_mode").unwrap();
+    stmt.run_collect_rows().unwrap()[0][0].to_string()
 }
 
 struct TestFile {
