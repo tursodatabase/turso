@@ -19200,6 +19200,11 @@ impl Drop for MvccBootstrapGuard {
         if self.completed {
             return;
         }
+        // The bootstrap checkpoints the WAL without the checkpoint state of the
+        // pager, so the locks of that checkpoint are released here.
+        if let Some(wal) = self.connection.pager.load().wal.as_ref() {
+            wal.abort_checkpoint();
+        }
         // Bootstrap did not finish: re-promote the connection if it is still
         // demoted (bootstrap promotes itself only at `Recover`) and uninstall
         // the un-bootstrapped store so neither this connection nor others on
