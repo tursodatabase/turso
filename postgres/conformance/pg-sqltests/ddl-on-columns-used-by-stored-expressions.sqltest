@@ -166,9 +166,9 @@ test drop-column-used-by-table-check {
 expect {
     2
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect @tursopg error {
-    error in table t after drop column: no such column: a
+    DROP COLUMN of column "a" of table "t" is not supported: a CHECK constraint of the table uses the column
 }
 
 @compat-gap "syntax:alter-table"
@@ -181,9 +181,9 @@ test drop-column-used-by-table-check-then-insert {
 expect {
     1
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect @tursopg error {
-    error in table t after drop column: no such column: a
+    DROP COLUMN of column "a" of table "t" is not supported: a CHECK constraint of the table uses the column
 }
 
 @compat-gap "syntax:alter-table"
@@ -283,10 +283,6 @@ test drop-column-used-by-generated-column {
 @sqlstate 2BP01
 expect error {
     cannot drop column a of table t because other objects depend on it
-}
-@sqlstate 2BP01
-expect @tursopg error {
-    error in table t after drop column: no such column: a
 }
 
 @compat-gap "syntax:alter-table"

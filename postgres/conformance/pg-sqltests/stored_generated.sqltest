@@ -411,7 +411,19 @@ test stored-generated-column-drop-referenced-column {
     ALTER TABLE t DROP COLUMN a;
 }
 @sqlstate 2BP01
-expect error {}
+expect error {
+    cannot drop column a of table t because other objects depend on it
+}
+
+# The CHECK constraint has its own refusal, which must not hide the generated column.
+test stored-generated-column-drop-referenced-column-in-check {
+    CREATE TABLE t (a int, x int, b int GENERATED ALWAYS AS (a * 2) STORED, CHECK (a < x));
+    ALTER TABLE t DROP COLUMN a;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column a of table t because other objects depend on it
+}
 
 test stored-generated-column-drop-generated-column {
     CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);

@@ -597,12 +597,6 @@ pub(super) fn translate_alter_table(
         }
         ast::AlterTableBody::DropColumn(column_name) => {
             let column_name = column_name.as_str();
-            row_security::reject_change_of_policy_column(
-                resolver,
-                namespace,
-                table_name,
-                column_name,
-            )?;
 
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
@@ -623,6 +617,37 @@ pub(super) fn translate_alter_table(
                     dropped_index,
                 )
             })?;
+
+            // The objects that depend on the column give the error of PostgreSQL. This check
+            // must come before the refusals below, which have another error for the same
+            // column.
+            let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
+            let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
+            let owned_sequences = if database_id == crate::MAIN_DB_ID {
+                resolver.catalog.dialect.owned_sequences(
+                    resolver.schema(),
+                    namespace.id,
+                    &table_name_norm,
+                    Some(&col_normalized),
+                )
+            } else {
+                Vec::new()
+            };
+            let dropped = crate::dialect::DroppedRelation::Column {
+                table: &table_name_norm,
+                column: &col_normalized,
+            };
+            connection.dialect().checks().check_drop_of_used_relation(
+                connection,
+                namespace,
+                dropped,
+                &|| {
+                    let sequences = &owned_sequences;
+                    schema::refuse_drop_of_used_sequences(
+                        resolver, connection, namespace, sequences, dropped,
+                    )
+                },
+            )?;
 
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
@@ -660,7 +685,6 @@ pub(super) fn translate_alter_table(
                 )));
             }
 
-            let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             // Whether `expr`, a bound expression of the table, reads the dropped column.
             let reads_dropped_column = |expr: &ast::Expr| {
                 single_table_column_usage(expr)
@@ -766,9 +790,12 @@ pub(super) fn translate_alter_table(
                     continue;
                 }
                 if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: no such column: {column_name}"
-                    )));
+                    return Err(connection.dialect().refusal_error(
+                        crate::dialect::Refusal::DropOfColumnInCheck {
+                            table: table_name,
+                            column: column_name,
+                        },
+                    ));
                 }
             }
             // Remove column-level CHECK constraints for the dropped column
@@ -802,7 +829,6 @@ pub(super) fn translate_alter_table(
                 t.columns_mut().remove(dropped_index);
                 t
             };
-            let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
                     &trigger_entry.trigger,
@@ -866,31 +892,6 @@ pub(super) fn translate_alter_table(
                 None
             };
 
-            let owned_sequences = if database_id == crate::MAIN_DB_ID {
-                resolver.catalog.dialect.owned_sequences(
-                    resolver.schema(),
-                    namespace.id,
-                    &table_name_norm,
-                    Some(&col_normalized),
-                )
-            } else {
-                Vec::new()
-            };
-            let dropped = crate::dialect::DroppedRelation::Column {
-                table: &table_name_norm,
-                column: &col_normalized,
-            };
-            connection.dialect().checks().check_drop_of_used_relation(
-                connection,
-                namespace,
-                dropped,
-                &|| {
-                    let sequences = &owned_sequences;
-                    schema::refuse_drop_of_used_sequences(
-                        resolver, connection, namespace, sequences, dropped,
-                    )
-                },
-            )?;
             // The dialect removes the column from its own stored text.
             let stored_change = TableChange::Alter {
                 statement: input,
