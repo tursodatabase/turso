@@ -731,6 +731,11 @@ pub struct Connection {
     interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
     is_mvcc_bootstrap_connection: AtomicBool,
+    /// Whether this connection runs the bootstrap of a reload after an
+    /// external restore. The bootstrap promotes the connection to a regular
+    /// connection part way through, so `is_mvcc_bootstrap_connection` does
+    /// not stay true for the whole bootstrap.
+    runs_reload_bootstrap: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
     /// What the statements that this connection prepares remove together
@@ -982,6 +987,7 @@ impl Connection {
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
+            runs_reload_bootstrap: AtomicBool::new(false),
             full_column_names: CompiledFlag::new(false),
             short_column_names: CompiledFlag::new(true),
             #[cfg(feature = "simulator")]
@@ -2526,6 +2532,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_reload_after_external_restore()?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2576,6 +2583,61 @@ impl Connection {
                 .load()
                 .blocking_checkpoint(mode, self.get_sync_mode())
         }
+    }
+
+    /// Fails if a reload after an external restore published the restored
+    /// state and then failed, and no reload has succeeded since. The
+    /// connection that runs the bootstrap of a reload does not fail, so that
+    /// the next reload can run. That bootstrap promotes its connection to a
+    /// regular connection before it reads sqlite_sequence, so the exemption
+    /// cannot use [`Self::is_mvcc_bootstrap_connection`] alone.
+    pub(crate) fn check_reload_after_external_restore(&self) -> Result<()> {
+        self.check_reload_failed(&self.db.reload_after_external_restore_failed)
+    }
+
+    /// Like [`Self::check_reload_after_external_restore`], for the database
+    /// that an instruction uses. A statement on the alias of an attached
+    /// database reads that database, so it must fail when the reload of that
+    /// database failed, and not only when the reload of the main database of
+    /// the connection failed. The registry gives `ATTACH` the `Database` that
+    /// the reload failed on, so the alias sees the same flag.
+    pub(crate) fn check_reload_after_external_restore_of_db(&self, db: usize) -> Result<()> {
+        if db == crate::MAIN_DB_ID {
+            return self.check_reload_after_external_restore();
+        }
+        // The temp database is private to the connection and no caller
+        // restores it from the outside.
+        if db == crate::TEMP_DB_ID {
+            return Ok(());
+        }
+        let attached = self.attached_databases.read().get_database_by_index(db);
+        let Some(attached) = attached else {
+            return Ok(());
+        };
+        self.check_reload_failed(&attached.reload_after_external_restore_failed)
+    }
+
+    /// Fails if `reload_failed` is set, unless this connection runs the
+    /// bootstrap of a reload.
+    fn check_reload_failed(&self, reload_failed: &AtomicBool) -> Result<()> {
+        if reload_failed.load(Ordering::SeqCst)
+            && !self.is_mvcc_bootstrap_connection()
+            && !self.runs_reload_bootstrap.load(Ordering::SeqCst)
+        {
+            return Err(LimboError::InvalidArgument(
+                "a reload after an external restore failed; reload again before using the database"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets whether this connection runs the bootstrap of a reload after an
+    /// external restore. See [`Self::check_reload_after_external_restore`].
+    /// Only a reload calls this, and a reload needs `conn_raw_api`.
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn set_runs_reload_bootstrap(&self, value: bool) {
+        self.runs_reload_bootstrap.store(value, Ordering::SeqCst);
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
