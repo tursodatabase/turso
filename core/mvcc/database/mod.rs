@@ -4557,18 +4557,29 @@ pub enum ReadPersistentTxTsMaxState {
 }
 
 /// Sub state machine for `MvStore::initialize_mvcc_metadata_table_nonblock`.
-/// Sequences the CREATE TABLE then INSERT statements, holding each prepared
-/// statement across IO yields.
+/// Holds the current statement of the setup transaction across IO yields.
 #[derive(Default)]
-pub enum InitMetadataTableState {
-    #[default]
-    Start,
-    CreateTable {
-        stmt: Box<crate::Statement>,
-    },
-    Insert {
-        stmt: Box<crate::Statement>,
-    },
+pub struct InitMetadataTableState {
+    finished_statements: usize,
+    stmt: Option<Box<crate::Statement>>,
+    /// Declared after `stmt`, because the statement must end before the rollback.
+    transaction: Option<MetadataTransaction>,
+}
+
+/// Rolls back the transaction that creates the MVCC metadata table if the setup
+/// fails or is dropped before the transaction commits.
+struct MetadataTransaction {
+    connection: Arc<Connection>,
+}
+
+impl Drop for MetadataTransaction {
+    fn drop(&mut self) {
+        // A COMMIT that started turned autocommit on, and undoes itself if it fails.
+        if !self.connection.get_auto_commit() {
+            let pager = self.connection.pager.load();
+            self.connection.rollback_manual_txn_cleanup(&pager, true);
+        }
+    }
 }
 
 /// Sub state machine for [`MvStore::maybe_recover_logical_log`]. The
@@ -5403,46 +5414,42 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `persistent_tx_ts_max` (initialized to 0). This table stores the durable replay
     /// boundary: on recovery, only logical-log frames with `commit_ts > persistent_tx_ts_max`
     /// are replayed. Called once during first MVCC bootstrap.
-    /// Creates and seeds the MVCC metadata table, driving the CREATE TABLE then
-    /// INSERT statements cooperatively via the supplied [`InitMetadataTableState`]
-    /// so bootstrap does not block on backends without a synchronous IO pump.
+    ///
+    /// One transaction creates the table and its row, because recovery treats a table
+    /// without the row as corruption. The statements run cooperatively via the supplied
+    /// [`InitMetadataTableState`], so bootstrap does not block on backends without a
+    /// synchronous IO pump.
     fn initialize_mvcc_metadata_table_nonblock(
         &self,
         connection: &Arc<Connection>,
         st: &mut InitMetadataTableState,
     ) -> IOResultOr<()> {
-        loop {
-            match st {
-                InitMetadataTableState::Start => {
-                    let stmt = connection.prepare_with_origin(
-                        format!(
-                            "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
-                        ),
-                        StatementOrigin::EngineSchemaWrite,
-                    )?;
-                    *st = InitMetadataTableState::CreateTable {
-                        stmt: Box::new(stmt),
-                    };
-                }
-                InitMetadataTableState::CreateTable { stmt } => {
-                    return_if_io!(stmt.run_ignore_rows_nonblock());
-                    let stmt = connection.prepare_with_origin(
-                        format!(
-                            "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
-                        ),
-                        StatementOrigin::EngineSchemaWrite,
-                    )?;
-                    *st = InitMetadataTableState::Insert {
-                        stmt: Box::new(stmt),
-                    };
-                }
-                InitMetadataTableState::Insert { stmt } => {
-                    return_if_io!(stmt.run_ignore_rows_nonblock());
-                    *st = InitMetadataTableState::Start;
-                    return Ok(IOResult::Done(()));
-                }
-            }
+        let statements = [
+            "BEGIN IMMEDIATE".to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
+            ),
+            format!(
+                "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
+            ),
+            "COMMIT".to_string(),
+        ];
+        while let Some(sql) = statements.get(st.finished_statements) {
+            let stmt = match &mut st.stmt {
+                Some(stmt) => stmt,
+                None => st.stmt.insert(Box::new(
+                    connection.prepare_with_origin(sql, StatementOrigin::EngineSchemaWrite)?,
+                )),
+            };
+            return_if_io!(stmt.run_ignore_rows_nonblock());
+            st.stmt = None;
+            st.finished_statements += 1;
+            // Only now is the open transaction the one of the setup.
+            st.transaction.get_or_insert_with(|| MetadataTransaction {
+                connection: connection.clone(),
+            });
         }
+        Ok(IOResult::Done(()))
     }
 
     /// Shared validation/normalization for the persistent-tx-ts-max metadata

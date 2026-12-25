@@ -26,7 +26,7 @@ Recovery replays logical-log frames only when `commit_ts > persistent_tx_ts_max`
 `MvStore::bootstrap()` runs in this order:
 1. `maybe_complete_interrupted_checkpoint()`
 2. `reparse_schema()`
-3. Ensure metadata table exists (or fail closed in invalid states)
+3. Ensure metadata table exists (or fail closed in invalid states). One transaction creates the table and its row.
 4. Build in-memory table-id/root-page mapping from schema
 5. `maybe_recover_logical_log()`
 6. Promote bootstrap connection to regular MVCC connection
