@@ -463,6 +463,14 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    let copies = &whopper.logical_log_copies;
+    if copies.copies > 0 || copies.busy > 0 {
+        println!(
+            "\n{} logical log copies checked ({} with frames, {} of a new log), {} reads busy",
+            copies.copies, copies.copies_with_frames, copies.new_logs, copies.busy
+        );
+    }
+
     if whopper.stats.scan_checks > 0 {
         println!(
             "\n{} scan_sim access path comparisons",
@@ -604,6 +612,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(IntegrityCheckWorkload)),
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
+            (5, Box::new(ReadLogicalLogWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
