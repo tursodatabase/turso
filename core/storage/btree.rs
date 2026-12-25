@@ -20,11 +20,11 @@ use crate::{
     io_yield_one,
     schema::{BTreeTable, Index},
     storage::{
-        pager::{BtreePageAllocMode, Pager},
+        pager::{BtreeFreeSpaceFields, BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
-            payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
-            PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
-            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
+            payload_overflows, read_u32, read_varint, varint_len, write_varint, BTreeCell,
+            DatabaseHeader, PageContent, PageSize, PageType, TableInteriorCell,
+            CELL_PTR_SIZE_BYTES, FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
             FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
             FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
             LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
@@ -464,6 +464,9 @@ impl std::ops::Deref for PinGuard {
 pub enum BTreeKey<'a> {
     TableRowId((i64, Option<&'a ImmutableRecord>)),
     IndexKey(ImmutableRecordRef<'a>),
+    /// A key that is not in the index: the caller looked for it. Thus an insert does not compare
+    /// it with the entry under the cursor to find out if it must overwrite this entry.
+    NewIndexKey(ImmutableRecordRef<'a>),
 }
 
 impl<'a> BTreeKey<'a> {
@@ -482,7 +485,7 @@ impl<'a> BTreeKey<'a> {
     fn get_record(&self) -> Option<ImmutableRecordRef<'_>> {
         match self {
             BTreeKey::TableRowId((_, record)) => record.map(|record| record.as_record_ref()),
-            BTreeKey::IndexKey(record) => Some(record.reborrow()),
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => Some(record.reborrow()),
         }
     }
 
@@ -490,7 +493,7 @@ impl<'a> BTreeKey<'a> {
     fn maybe_rowid(&self) -> Option<i64> {
         match self {
             BTreeKey::TableRowId((rowid, _)) => Some(*rowid),
-            BTreeKey::IndexKey(_) => None,
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => None,
         }
     }
 
@@ -498,7 +501,7 @@ impl<'a> BTreeKey<'a> {
     fn to_rowid(&self) -> i64 {
         match self {
             BTreeKey::TableRowId((rowid, _)) => *rowid,
-            BTreeKey::IndexKey(_) => {
+            BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_) => {
                 panic!("BTreeKey::to_rowid called on IndexKey")
             }
         }
@@ -599,7 +602,7 @@ impl CursorContext {
     fn seek_eq_only(key: &BTreeKey<'_>) -> Self {
         let key = match key {
             BTreeKey::TableRowId((rowid, _)) => CursorContextKey::TableRowId(*rowid),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let payload = crate::types::value_blob_from_slice(record.get_payload())
                     .expect(crate::alloc::ALLOC_ERR_MSG);
                 let owned = ImmutableRecord::from_bin_record(payload);
@@ -3263,6 +3266,73 @@ impl BTreeCursor {
         }
     }
 
+    /// Does an insert in one step if it needs no I/O and no balance: it overwrites a payload of the
+    /// same size, or it puts a new cell into a leaf page that has room for it. A cell with overflow
+    /// pages is not possible. If one step is not sufficient, it returns false, and the B-tree has
+    /// no changes.
+    #[spec(
+        requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
+        ensures: |out| !matches!(out, Ok(true)) || self.index_insert_landed(bkey),
+    )]
+    #[inline(never)]
+    fn insert_in_one_step(&mut self, bkey: &BTreeKey) -> Result<bool> {
+        if !matches!(self.state, CursorState::None) || self.needs_restore() {
+            return Ok(false);
+        }
+        let page = self.stack.top_ref();
+        let contents = page.get_contents();
+        let header = contents.btree_free_space_fields();
+        // The cursor of an empty table can be before the first cell.
+        let cell_idx = self.stack.current_cell_index().max(0) as usize;
+        let is_last = cell_idx >= header.cell_count;
+        let limits = &self.payload_limits;
+        let (rowid, payload, max_local) = match bkey {
+            BTreeKey::TableRowId((rowid, Some(record))) => {
+                (Some(*rowid), record.get_payload(), limits.max_local_table)
+            }
+            BTreeKey::NewIndexKey(record) => (None, record.get_payload(), limits.max_local_index),
+            BTreeKey::IndexKey(record) if is_last => {
+                (None, record.get_payload(), limits.max_local_index)
+            }
+            BTreeKey::IndexKey(_) | BTreeKey::TableRowId((_, None)) => return Ok(false),
+        };
+        if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
+            || !contents.overflow_cells.is_empty()
+            || payload.len() > max_local
+        {
+            return Ok(false);
+        }
+        let mut cell_size = varint_len(payload.len() as u64) + payload.len();
+        if let Some(rowid) = rowid {
+            if !is_last {
+                let old_cell = contents.cell_table_leaf_read_header(cell_idx)?;
+                if old_cell.rowid == rowid {
+                    if old_cell.payload_size != payload.len() as u64 {
+                        return Ok(false);
+                    }
+                    self.pager.add_dirty(page)?;
+                    Self::overwrite_content(page, old_cell.payload_start, payload)?;
+                    return Ok(true);
+                }
+            }
+            cell_size += varint_len(rowid as u64);
+        }
+
+        self.pager.add_dirty(page)?;
+        let usable_space = self.usable_space();
+        let Some(cell) = add_cell(contents, header, cell_idx, cell_size, usable_space)? else {
+            return Ok(false);
+        };
+        let mut payload_start = write_varint(cell, payload.len() as u64);
+        if let Some(rowid) = rowid {
+            payload_start += write_varint(&mut cell[payload_start..], rowid as u64);
+        }
+        cell[payload_start..].copy_from_slice(payload);
+        debug_validate_cells!(contents, usable_space);
+        self.stack.set_cell_index(cell_idx as i32);
+        Ok(true)
+    }
+
     /// Insert a record into the btree.
     /// If the insert operation overflows the page, it will be split and the btree will be balanced.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -3303,7 +3373,9 @@ impl BTreeCursor {
 
                     // if the cell index is less than the total cells, check: if its an existing
                     // rowid, we are going to update / overwrite the cell
-                    if cell_idx < page.get_contents().cell_count() {
+                    if cell_idx < page.get_contents().cell_count()
+                        && !matches!(bkey, BTreeKey::NewIndexKey(_))
+                    {
                         let cell = page.get_contents().cell_get(cell_idx, usable_space)?;
                         match cell {
                             BTreeCell::TableLeafCell(tbl_leaf) => {
@@ -3334,22 +3406,30 @@ impl BTreeCursor {
                                     let CursorState::Write(write_state) = &mut self.state else {
                                         panic!("expected write state");
                                     };
+                                    if Self::overwrite_payload_of_same_size(
+                                        &page,
+                                        cell_idx,
+                                        self.payload_limits,
+                                        record.get_payload(),
+                                    )? {
+                                        *write_state = WriteState::Finish;
+                                        continue;
+                                    }
                                     *write_state = WriteState::Overwrite {
                                         page,
                                         cell_idx,
                                         state: Some(OverwriteCellState::AllocatePayload),
                                     };
                                     continue;
-                                } else {
-                                    turso_assert!(
-                                        !matches!(cell, BTreeCell::IndexInteriorCell(..)),
-                                         "we should not be inserting a new index interior cell. the only valid operation on an index interior cell is an overwrite!"
-                                    );
                                 }
                             }
                             other => panic!("unexpected cell type, expected TableLeaf or IndexLeaf, found: {other:?}"),
                         }
                     }
+                    turso_assert!(
+                        page.get_contents().is_leaf(),
+                        "we should not be inserting a new interior cell. the only valid operation on an index interior cell is an overwrite!"
+                    );
 
                     let CursorState::Write(write_state) = &mut self.state else {
                         panic!("expected write state");
@@ -3513,16 +3593,20 @@ impl BTreeCursor {
     }
 
     /// Returns true when an index key can go into the slot of the cursor: the cell before the
-    /// slot is less than the key and the cell at the slot is not less than the key. The insert
-    /// code puts the new cell at the slot and does not seek, so the slot must be correct.
+    /// slot is less than the key and the cell at the slot is not less than the key. It is greater
+    /// than a key that is not in the index. The insert code puts the new cell at the slot and does
+    /// not seek, so the slot must be correct.
     /// A cell with overflow pages is not compared. Only the specs use this function.
     #[cfg(anodized_panic)]
     fn index_insert_slot_fits(&self, bkey: &BTreeKey) -> bool {
-        let (BTreeKey::IndexKey(record), Some((page, key_info, cell_idx))) =
-            (bkey, self.spec_top_index_page())
+        let (
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record),
+            Some((page, key_info, cell_idx)),
+        ) = (bkey, self.spec_top_index_page())
         else {
             return true;
         };
+        let is_new = matches!(bkey, BTreeKey::NewIndexKey(_));
         let usable_space = self.usable_space();
         let key = record.get_payload();
         let slot = cell_idx.max(0) as usize;
@@ -3533,7 +3617,11 @@ impl BTreeCursor {
         slot <= page.cell_count()
             && (slot == 0 || cmp_at(slot - 1).is_none_or(|ord| ord == Ordering::Greater))
             && (slot == page.cell_count()
-                || cmp_at(slot).is_none_or(|ord| ord != Ordering::Greater))
+                || cmp_at(slot).is_none_or(|ord| match ord {
+                    Ordering::Less => true,
+                    Ordering::Equal => !is_new,
+                    Ordering::Greater => false,
+                }))
     }
 
     /// Returns true when, after an index insert, the cursor points at a cell equal to the key
@@ -3545,7 +3633,7 @@ impl BTreeCursor {
     /// before it deletes the old row with the same key columns.
     #[cfg(anodized_panic)]
     fn index_insert_landed(&self, bkey: &BTreeKey) -> bool {
-        let BTreeKey::IndexKey(record) = bkey else {
+        let (BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record)) = bkey else {
             return true;
         };
         let Some((page, key_info, cell_idx)) = self.spec_top_index_page() else {
@@ -6640,10 +6728,36 @@ impl BTreeCursor {
         }
     }
 
+    /// Overwrites the payload of a cell in place if the cell has no overflow pages and the new
+    /// payload has the same size, as btreeOverwriteCell in SQLite. Otherwise, it changes nothing
+    /// and returns false.
+    fn overwrite_payload_of_same_size(
+        page: &PageRef,
+        cell_idx: usize,
+        limits: PayloadLimits,
+        new_payload: &[u8],
+    ) -> Result<bool> {
+        let (_, payload_start, payload_size, first_overflow_page) =
+            page.get_contents().cell_read_payload_at(cell_idx, limits)?;
+        if first_overflow_page.is_some() || payload_size != new_payload.len() as u64 {
+            return Ok(false);
+        }
+        Self::overwrite_content(page, payload_start, new_payload)?;
+        Ok(true)
+    }
+
+    /// Writes `new_payload` over the bytes of a cell. They must be after the cell pointers and in
+    /// the page, or else the page is corrupt. SQLite has a similar check in btreeOverwriteCell.
     fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
         turso_assert!(page.is_loaded(), "page should be loaded");
-        let buf = page.get_contents().as_ptr();
-        buf[dest_offset..dest_offset + new_payload.len()].copy_from_slice(new_payload);
+        let contents = page.get_contents();
+        let buf = contents.as_ptr();
+        let dest = dest_offset..dest_offset + new_payload.len();
+        crate::assert_or_bail_corrupt!(
+            contents.unallocated_region_start() <= dest.start && dest.end <= buf.len(),
+            "the payload at {dest:?} is not between the cell pointers and the end of the page"
+        );
+        buf[dest].copy_from_slice(new_payload);
         Ok(())
     }
 
@@ -7326,7 +7440,13 @@ impl CursorTrait for BTreeCursor {
         self.reset_blob_cache();
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
-        return_if_io!(self.insert_into_page(key));
+        if !self.insert_in_one_step(key)? {
+            return_if_io!(self.insert_into_page(key));
+        }
+        // The write read the old cell, which noted its payload position, and the
+        // new cell can be at another place on the page. SQLite sets
+        // pCur->info.nSize to 0 in sqlite3BtreeInsert for the same reason.
+        self.invalidate_record();
         self.invalidate_count_cache();
         if key.maybe_rowid().is_some() {
             self.set_has_record(true);
@@ -10802,17 +10922,13 @@ fn _insert_into_cell(
         { "cell_idx": cell_idx, "cell_count": page.cell_count(), "overflow_count": page.overflow_cells.len(), "page_type": format!("{:?}", page.page_type()) }
     );
     let already_has_overflow = !page.overflow_cells.is_empty();
-    let free = compute_free_space(page, usable_space)?;
-    let enough_space = if already_has_overflow && !allow_regular_insert_despite_overflow {
-        false
+    let new_cell = if already_has_overflow && !allow_regular_insert_despite_overflow {
+        None
     } else {
-        // otherwise, we need to check if we have enough space.
-        // allocate_cell_space() never allocates less than MINIMUM_CELL_SIZE
-        // bytes, so a smaller payload must reserve that much or the cell
-        // content area slides into the cell pointer array.
-        payload.len().max(MINIMUM_CELL_SIZE) + CELL_PTR_SIZE_BYTES <= free
+        let header = page.btree_free_space_fields();
+        add_cell(page, header, cell_idx, payload.len(), usable_space)?
     };
-    if !enough_space {
+    let Some(new_cell) = new_cell else {
         #[cfg(debug_assertions)]
         {
             if let Some(overflow_cell) = page.overflow_cells.last() {
@@ -10834,45 +10950,8 @@ fn _insert_into_cell(
             page.overflow_cells.try_push(overflow_cell)
         )?;
         return Ok(());
-    }
-    turso_assert_less_than_or_equal!(
-        cell_idx,
-        page.cell_count(),
-        "cell_idx > cell_count without overflow cells"
-    );
-
-    let new_cell_data_pointer = allocate_cell_space(page, payload.len(), usable_space, free)?;
-    tracing::debug!(
-        "insert_into_cell(idx={}, pc={}, size={})",
-        cell_idx,
-        new_cell_data_pointer,
-        payload.len()
-    );
-    turso_assert_less_than_or_equal!(new_cell_data_pointer as usize + payload.len(), usable_space);
-    let buf = page.as_ptr();
-
-    // copy data
-    buf[new_cell_data_pointer as usize..new_cell_data_pointer as usize + payload.len()]
-        .copy_from_slice(payload);
-    //  memmove(pIns+2, pIns, 2*(pPage->nCell - i));
-    let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
-    let cell_pointer_cur_idx = cell_pointer_array_start + (CELL_PTR_SIZE_BYTES * cell_idx);
-
-    // move existing pointers forward by CELL_PTR_SIZE_BYTES...
-    let n_cells_forward = page.cell_count() - cell_idx;
-    let n_bytes_forward = CELL_PTR_SIZE_BYTES * n_cells_forward;
-    if n_bytes_forward > 0 {
-        buf.copy_within(
-            cell_pointer_cur_idx..cell_pointer_cur_idx + n_bytes_forward,
-            cell_pointer_cur_idx + CELL_PTR_SIZE_BYTES,
-        );
-    }
-    // ...and insert new cell pointer at the current index
-    page.write_u16_no_offset(cell_pointer_cur_idx, new_cell_data_pointer);
-
-    // update cell count
-    let new_n_cells = (page.cell_count() + 1) as u16;
-    page.write_cell_count(new_n_cells);
+    };
+    new_cell.copy_from_slice(payload);
     debug_validate_cells!(page, usable_space);
     Ok(())
 }
@@ -10884,6 +10963,52 @@ fn insert_into_cell(
     usable_space: usize,
 ) -> Result<()> {
     _insert_into_cell(page, payload, cell_idx, usable_space, false)
+}
+
+/// Adds a cell of `size` bytes at `cell_idx` of a page, if the page has room for it. `header` has
+/// the present header fields of the page. Returns the bytes of the new cell, which the caller must
+/// write. If the page has no room, returns None and does not change the page.
+#[inline(always)]
+fn add_cell(
+    page: &PageContent,
+    header: BtreeFreeSpaceFields,
+    cell_idx: usize,
+    size: usize,
+    usable_space: usize,
+) -> Result<Option<&mut [u8]>> {
+    let pointers_start = page.offset() + header.header_size;
+    let pointers_end = pointers_start + CELL_PTR_SIZE_BYTES * header.cell_count;
+    let content_start = header.cell_content_area as usize;
+    // allocate_cell_space() never allocates less than MINIMUM_CELL_SIZE bytes, so a smaller cell
+    // must reserve that much or the cell content area slides into the cell pointer array.
+    let allocated_size = size.max(MINIMUM_CELL_SIZE);
+    // If the page has more free bytes than usable bytes, compute_free_space() returns the error.
+    let cell_start = if header.first_freeblock == 0
+        && pointers_end + CELL_PTR_SIZE_BYTES + allocated_size <= content_start
+        && content_start + header.num_frag_free_bytes as usize <= usable_space
+    {
+        page.write_cell_content_area(content_start - allocated_size);
+        content_start - allocated_size
+    } else {
+        let free_space = compute_free_space(page, usable_space)?;
+        if allocated_size + CELL_PTR_SIZE_BYTES > free_space {
+            return Ok(None);
+        }
+        allocate_cell_space(page, size, usable_space, free_space)? as usize
+    };
+    turso_assert_less_than_or_equal!(
+        cell_idx,
+        header.cell_count,
+        "the cell must go after a cell of the page"
+    );
+    let buf = page.as_ptr();
+    let pointer = pointers_start + CELL_PTR_SIZE_BYTES * cell_idx;
+    if cell_idx < header.cell_count {
+        buf.copy_within(pointer..pointers_end, pointer + CELL_PTR_SIZE_BYTES);
+    }
+    page.write_u16_no_offset(pointer, cell_start as u16);
+    page.write_cell_count((header.cell_count + 1) as u16);
+    Ok(Some(&mut buf[cell_start..cell_start + size]))
 }
 
 /// Normally in [insert_into_cell()], if a page already has overflow cells, all
@@ -12249,6 +12374,62 @@ mod tests {
         let result = cursor.record()?;
         assert!(matches!(result, IOResult::Done(record) if record.is_none()));
         Ok(())
+    }
+
+    /// An UPDATE reads the row and then overwrites it without a seek between them. A payload of
+    /// the same size changes in place, so the record that the cursor read is then old.
+    #[test]
+    fn record_after_overwrite_in_place_is_the_new_record() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        let read_record = |cursor: &mut BTreeCursor| {
+            run_until_done(
+                || {
+                    Ok(cursor
+                        .record()?
+                        .map(|record| record.map(|record| record.get_payload().to_vec())))
+                },
+                pager.deref(),
+            )
+            .unwrap()
+        };
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(10)).unwrap();
+        let old_payload = read_record(&mut cursor);
+
+        let registers = [Register::Value(Value::from_i64(20))];
+        let new_record = ImmutableRecord::from_registers(&registers, 1).unwrap();
+        run_until_done(
+            || cursor.insert(&BTreeKey::new_table_rowid(1, Some(&new_record))),
+            pager.deref(),
+        )
+        .unwrap();
+
+        assert_ne!(old_payload.as_deref(), Some(new_record.get_payload()));
+        assert_eq!(
+            read_record(&mut cursor).as_deref(),
+            Some(new_record.get_payload())
+        );
+    }
+
+    /// An overwrite in place needs no free space, but it must find a page with too many cells.
+    #[test]
+    fn overwrite_in_page_with_oversized_cell_count_is_corrupt() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(10)).unwrap();
+        cursor.stack.top().get_contents().write_cell_count(u16::MAX);
+
+        let registers = [Register::Value(Value::from_i64(20))];
+        let record = ImmutableRecord::from_registers(&registers, 1).unwrap();
+        let result = run_until_done(
+            || cursor.insert(&BTreeKey::new_table_rowid(1, Some(&record))),
+            pager.deref(),
+        );
+
+        assert!(
+            matches!(result, Err(LimboError::Corrupt(_))),
+            "expected Corrupt error, got {result:?}"
+        );
     }
 
     #[test]
@@ -14377,6 +14558,25 @@ mod tests {
         let payload = add_record(0, 0, page.clone(), record, &pager);
         let free = compute_free_space(page_contents, usable_space).unwrap();
         assert_eq!(free, 4096 - payload.len() - 2 - header_size);
+    }
+
+    /// A cell goes before the cell content area if the page has no freeblocks. The insert must
+    /// also find that such a page has more free bytes than usable bytes.
+    #[test]
+    fn insert_into_page_with_too_many_free_bytes_is_corrupt() {
+        let page = get_page(2);
+        btree_init_page(&page, PageType::IndexLeaf, 0, 4096);
+        let contents = page.get_contents();
+        insert_into_cell(contents, &[0x03, b'a', b'b', b'c'], 0, 4096).unwrap();
+        contents.write_fragmented_bytes_count(5);
+
+        let result = insert_into_cell(contents, &[0x03, b'd', b'e', b'f'], 1, 4096);
+
+        assert!(
+            matches!(result, Err(LimboError::Corrupt(_))),
+            "expected Corrupt error, got {result:?}"
+        );
+        assert_eq!(contents.cell_count(), 1);
     }
 
     /// A cell smaller than MINIMUM_CELL_SIZE still takes MINIMUM_CELL_SIZE

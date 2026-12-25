@@ -12321,7 +12321,10 @@ pub(super) enum OpIdxInsertState {
     /// Optional unique constraint check done before an insert.
     UniqueConstraintCheck,
     /// Main insert step. This is always performed.
-    Insert,
+    Insert {
+        /// The index does not hold the key, because a seek did not find it.
+        key_is_new: bool,
+    },
 }
 
 pub(super) fn op_idx_insert(
@@ -12390,7 +12393,7 @@ pub(super) fn op_idx_insert(
             // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
             // (since NULLs can't conflict), so we must fall back to seeking here.
             if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert { key_is_new: true };
                 return Ok(InsnFunctionStepResult::Step);
                 // Fall through to do the seek since NoConflict skipped it due to NULLs
             }
@@ -12409,12 +12412,13 @@ pub(super) fn op_idx_insert(
                     *state.active_op_state.idx_insert() = if index_meta.unique {
                         OpIdxInsertState::UniqueConstraintCheck
                     } else {
-                        OpIdxInsertState::Insert
+                        OpIdxInsertState::Insert { key_is_new: false }
                     };
                     Ok(InsnFunctionStepResult::Step)
                 }
                 SeekInternalResult::NotFound => {
-                    *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                    *state.active_op_state.idx_insert() =
+                        OpIdxInsertState::Insert { key_is_new: true };
                     Ok(InsnFunctionStepResult::Step)
                 }
                 SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
@@ -12462,18 +12466,22 @@ pub(super) fn op_idx_insert(
                 state.active_op_state.clear();
                 Ok(InsnFunctionStepResult::Step)
             } else {
-                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                *state.active_op_state.idx_insert() =
+                    OpIdxInsertState::Insert { key_is_new: false };
                 Ok(InsnFunctionStepResult::Step)
             }
         }
-        OpIdxInsertState::Insert => {
+        OpIdxInsertState::Insert { key_is_new } => {
             {
+                let record = record_to_insert.as_record_ref();
+                let key = if key_is_new {
+                    BTreeKey::NewIndexKey(record)
+                } else {
+                    BTreeKey::IndexKey(record)
+                };
                 let cursor = get_cursor!(state, cursor_id);
                 let cursor = cursor.as_btree_mut();
-                return_if_io!(
-                    state,
-                    cursor.insert(&BTreeKey::new_index_key(record_to_insert.as_record_ref()))
-                );
+                return_if_io!(state, cursor.insert(&key));
             }
             if flags.has(IdxInsertFlags::NCHANGE) {
                 state.record_rows_written(1);
