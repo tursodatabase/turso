@@ -6477,6 +6477,7 @@ impl Pager {
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
+        self.reset_page1_allocation();
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = None;
         #[cfg(feature = "autovacuum")]
@@ -6487,6 +6488,16 @@ impl Pager {
         }
 
         *self.header_ref_state.write() = HeaderRefState::Start;
+    }
+
+    /// Makes the next statement write page 1 again if its allocation did not
+    /// finish. The write can have failed, or a checkpoint can truncate the file
+    /// before the next statement runs.
+    fn reset_page1_allocation(&self) {
+        let mut state = self.allocate_page1_state.write();
+        if !matches!(*state, AllocatePage1State::Done) {
+            *state = AllocatePage1State::Start;
+        }
     }
 
     pub fn with_header<T>(&self, f: impl Fn(&DatabaseHeader) -> T) -> IOResultOr<T> {

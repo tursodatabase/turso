@@ -1,3 +1,4 @@
+mod journal_mode;
 mod test_checkpoint;
 mod test_power_loss_before_first_checkpoint;
 mod test_wal;
