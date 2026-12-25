@@ -1222,6 +1222,11 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
 
 unsafe fn stmt_run_to_completion(stmt: *mut sqlite3_stmt) -> ffi::c_int {
     let stmt_ref = &mut *stmt;
+    // A read-only statement has nothing left to commit. The caller resets or
+    // drops it next, which ends its read transaction.
+    if stmt_ref.stmt.get_program().is_readonly() {
+        return SQLITE_OK;
+    }
     while stmt_ref.stmt.execution_state().is_running() {
         let result = sqlite3_step(stmt);
         if result != SQLITE_DONE && result != SQLITE_ROW {
