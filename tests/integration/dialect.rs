@@ -2818,11 +2818,20 @@ mod typing {
             "typing-test"
         }
 
+        fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+            let (mut cmd, offset) = SqliteDialect.parse(sql)?;
+            if let Some(Cmd::Stmt(Stmt::Select(select))) = &mut cmd {
+                functions_in_from(select);
+            }
+            Ok((cmd, offset))
+        }
+
         fn facts(&self) -> &DialectFacts {
             const FACTS: DialectFacts = DialectFacts {
                 names: NameFacts {
                     plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
+                    using_makes_new_column: true,
                     ..SQLITE_FACTS.names
                 },
                 queries: QueryFacts {
@@ -2894,6 +2903,41 @@ mod typing {
         fn checks(&self) -> &dyn DialectChecks {
             self
         }
+    }
+
+    /// Writes a function that is the first table of a query's FROM clause as
+    /// [ast::SelectTable::RowsFrom], as a typed dialect's parser does.
+    fn functions_in_from(select: &mut ast::Select) {
+        let ast::OneSelect::Select {
+            from: Some(from), ..
+        } = &mut select.body.select
+        else {
+            return;
+        };
+        let ast::SelectTable::TableCall(name, args, alias) = &mut *from.select else {
+            return;
+        };
+        let call = Expr::FunctionCall {
+            name: name.name.clone(),
+            distinctness: None,
+            args: std::mem::take(args),
+            order_by: Vec::new(),
+            within_group: Vec::new(),
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+            schema_expr: Default::default(),
+        };
+        *from.select = ast::SelectTable::RowsFrom(Box::new(ast::RowsFrom {
+            calls: vec![ast::RowsFromCall {
+                call,
+                definitions: Vec::new(),
+            }],
+            alias: alias.take(),
+            ordinality: false,
+            aliases: Vec::new(),
+        }));
     }
 
     #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
@@ -3015,12 +3059,14 @@ mod typing {
         }
 
         fn function_info(&self, function: FunctionId) -> FunctionProperties {
+            let returns_set = function == SERIES;
             let function = find_function(function);
             FunctionProperties {
                 strict: function.is_none_or(|function| function.strict),
                 volatility: function.map_or(FunctionVolatility::Immutable, |function| {
                     function.volatility
                 }),
+                returns_set,
                 leakproof: false,
                 result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
                 // The test dialect has no function of a sequence.
@@ -3886,7 +3932,7 @@ mod typing {
                     })?;
                     *node = self.operator(name, *left, *right, context)?;
                 }
-                // The equality of two columns that JOIN USING names.
+                // The equality and the value of two columns that JOIN USING names.
                 Expr::Unresolved(unresolved) => match *unresolved {
                     ast::Unresolved::Operator {
                         name,
@@ -3901,6 +3947,15 @@ mod typing {
                             fields: row.fields,
                             colnames: None,
                             ty: RECORD,
+                        });
+                    }
+                    // The column that FULL JOIN USING makes of the two columns.
+                    ast::Unresolved::Coalesce(mut args) => {
+                        let ty = self.settle_all(&mut args, "COALESCE", context)?;
+                        *node = typed(Typed::Coalesce {
+                            ty,
+                            collation: CollationId::NONE,
+                            args,
                         });
                     }
                     other => {
@@ -4402,20 +4457,22 @@ mod typing {
         // column: `FROM series(2) AS s`.
         fn function_columns(
             &self,
-            call: &Expr,
-            name: &str,
-            alias: Option<&str>,
-            columns: Option<&turso_core::ast::TableCallColumns>,
+            rows_from: &ast::RowsFrom,
             _clause: ExprClauseKind,
             context: &dyn ColumnTypes,
-        ) -> Result<(String, Vec<(String, ValueType)>)> {
-            if columns.is_some() {
-                return Err(LimboError::NotSupported(
-                    "the test dialect has no column list for a function in FROM".to_string(),
-                ));
-            }
-            let name = alias.unwrap_or(name).to_string();
-            Ok((name.clone(), vec![(name, self.value_type(call, context))]))
+        ) -> Result<(String, Vec<CallColumns>)> {
+            let [ast::RowsFromCall { call, .. }] = rows_from.calls.as_slice() else {
+                unreachable!("functions_in_from writes one call");
+            };
+            let name = rows_from
+                .alias
+                .as_ref()
+                .map_or("series", |alias| alias.name().as_str())
+                .to_string();
+            Ok((
+                name.clone(),
+                vec![vec![(name, self.value_type(call, context))]],
+            ))
         }
 
         fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {
@@ -7714,17 +7771,12 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
         "SELECT b.rowid FROM a JOIN (b JOIN c ON b.y < c.z) ON true",
     );
     assert!(error.to_string().contains("no such column"), "{error}");
-    // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
-    for sql in [
-        "SELECT * FROM a FULL JOIN c USING (x)",
-        "SELECT b.y FROM b JOIN (a FULL JOIN c USING (x)) ON true",
-    ] {
-        let error = typed_error(&conn, sql);
-        assert!(
-            matches!(error, LimboError::NotSupported(_)),
-            "{sql}: {error}"
-        );
-    }
+    // The merged column of a FULL JOIN is COALESCE(a.x, c.x), and comes first.
+    check("SELECT * FROM a FULL JOIN c USING (x)", &["1|3", "5|NULL"]);
+    check(
+        "SELECT b.y, x FROM b JOIN (a FULL JOIN c USING (x)) ON b.y < 10",
+        &["2|1", "4|1", "2|5", "4|5"],
+    );
 }
 
 /// A GROUP BY or ORDER BY alias of a column with a subquery copies the value, and the

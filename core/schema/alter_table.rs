@@ -488,7 +488,7 @@ mod rename_column_view {
                     let after_cols = self.column_names_of_from_clause(from_clause, true)?;
                     Ok(self.derived_source(alias, before_cols, &after_cols))
                 }
-                ast::SelectTable::TableCall(_, args, alias, _) => {
+                ast::SelectTable::TableCall(_, args, alias) => {
                     for arg in args {
                         self.rewrite_expr(arg, visible_sources, outer_scopes, changed)?;
                     }
@@ -500,6 +500,7 @@ mod rename_column_view {
                         db_name: None,
                     })
                 }
+                ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
             }
         }
 
@@ -1269,19 +1270,20 @@ impl<'a> TableRenameScope<'a> {
     fn qualifier_target(&self, table: &ast::SelectTable) -> Option<bool> {
         match table {
             ast::SelectTable::Table(_, Some(alias), _)
-            | ast::SelectTable::TableCall(_, _, Some(alias), _)
+            | ast::SelectTable::TableCall(_, _, Some(alias))
             | ast::SelectTable::Select {
                 alias: Some(alias), ..
             }
             | ast::SelectTable::Sub(_, Some(alias)) => {
                 self.is_old_name(alias.name()).then_some(false)
             }
-            ast::SelectTable::Table(name, None, _)
-            | ast::SelectTable::TableCall(name, _, None, _) => self
-                .is_old_name(&name.name)
-                .then(|| self.renames_table(name)),
+            ast::SelectTable::Table(name, None, _) | ast::SelectTable::TableCall(name, _, None) => {
+                self.is_old_name(&name.name)
+                    .then(|| self.renames_table(name))
+            }
             ast::SelectTable::Select { alias: None, .. } => None,
             ast::SelectTable::Sub(from, None) => self.qualifier_target_in_from_clause(from),
+            ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
         }
     }
 
@@ -1451,7 +1453,7 @@ fn rewrite_select_table_entry_table_refs(
                 scope.rewrite_table(name);
             }
         }
-        ast::SelectTable::TableCall(ref mut name, ref mut args, _, _) => {
+        ast::SelectTable::TableCall(ref mut name, ref mut args, _) => {
             if scope.renames_table_function(name) {
                 name.name = scope.new_name();
             }
@@ -1459,6 +1461,7 @@ fn rewrite_select_table_entry_table_refs(
                 rewrite_expr_table_refs(arg, from_scope);
             }
         }
+        ast::SelectTable::RowsFrom(_) => unreachable!("no view or trigger has ROWS FROM"),
         ast::SelectTable::Select {
             ref mut select,
             lateral,

@@ -41,7 +41,7 @@ pub use catalog::{
     NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use checks::{DialectChecks, DroppedRelation, RowCountColumn, UsingColumnProblem};
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
     SQLITE_FACTS,
@@ -54,8 +54,8 @@ pub use funcs::{
 };
 pub use refusal::Refusal;
 pub use typer::{
-    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallTarget, DeclaredType,
-    DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
+    AssignKind, AssignTarget, BinaryExprSide, CallColumns, CallKind, CallResolution, CallTarget,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };

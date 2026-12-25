@@ -1239,12 +1239,8 @@ fn bind_name(
                 "the row id of a table has no type in this dialect".to_string(),
             ));
         }
-        // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-        // column of a FULL or RIGHT JOIN needs a typed COALESCE.
         Expr::MergedColumn(_) => {
-            return Err(crate::dialect::typer::typer_gap_error(
-                "a column that JOIN USING merges from several tables",
-            ));
+            unreachable!("a typed statement gives the typed value of a merged column")
         }
         // A result column alias, already replaced with a copy of the column's typed value:
         // `SELECT m IS NULL AS g FROM t ORDER BY g`.
@@ -1999,10 +1995,9 @@ fn bind_set_returning_call(
                 .to_string(),
         ));
     }
-    let Expr::FunctionCall { name, args, .. } = &mut *expr else {
+    let Expr::FunctionCall { args, .. } = &mut *expr else {
         unreachable!("the typer keeps the node of a call that returns a set");
     };
-    let name = name.as_str().to_string();
     // The scan takes the arguments out of the expression, so run stage 2 on each one
     // here, as for a call in FROM.
     for argument in args.iter_mut() {
@@ -2011,12 +2006,17 @@ fn bind_set_returning_call(
         };
         inline_calls(argument, analyzed)?;
     }
+    crate::translate::expand::write_set_returning_node(expr, chosen);
     let mut scan = crate::translate::expand::function_scan_table(
-        std::mem::take(expr),
-        chosen,
-        &name,
-        None,
-        None,
+        ast::RowsFrom {
+            calls: vec![ast::RowsFromCall {
+                call: std::mem::take(expr),
+                definitions: Vec::new(),
+            }],
+            alias: None,
+            ordinality: false,
+            aliases: Vec::new(),
+        },
         crate::dialect::ExprClauseKind::Result,
         resolver,
         binder,
@@ -2775,6 +2775,23 @@ fn bind_id(
             excluded,
             Some(&*resolver.catalog.dialect),
         )? {
+            // An expression that belongs to a table reads that table's own column. A row-level
+            // security policy of `a` has the table ID that `a` has in the join.
+            // Example: `i` in a policy of `a` is `a.i` in `SELECT i FROM b JOIN a USING (i)`,
+            // where `i` in the query is `b.i`.
+            let merged_column = if scope.self_reference.is_some() {
+                None
+            } else {
+                resolver.typing.merged_using_value(
+                    joined_tables
+                        .iter()
+                        .map(|table| table.internal_id)
+                        .filter(|table_id| !excluded.contains(table_id)),
+                    referenced_tables.ident_rules(),
+                    id.as_str(),
+                )
+            };
+            let resolved_column = merged_column.unwrap_or(resolved_column);
             *expr = resolved_column.expr;
             // FULL JOIN can make the merged value read several table columns.
             for (table_id, column_index) in resolved_column.source_columns {
@@ -3160,8 +3177,10 @@ fn row_source(table: &Table, namespace: NamespaceRef) -> ast::RowSource {
             name: btree.name.as_str().to_string(),
         }),
         Table::Virtual(table) => match &table.vtab_type {
-            VirtualTableType::Function(scan) if scan.ordinality => ast::RowSource::Query,
-            VirtualTableType::Function(scan) => ast::RowSource::Function(scan.site.result.ty.id),
+            VirtualTableType::Function(scan) => match scan.calls.as_slice() {
+                [call] if !scan.ordinality => ast::RowSource::Function(call.site.result.ty.id),
+                _ => ast::RowSource::Query,
+            },
             VirtualTableType::Pragma(_)
             | VirtualTableType::External(_)
             | VirtualTableType::Internal(_) => ast::RowSource::Virtual(table.name.clone()),
@@ -3809,7 +3828,7 @@ fn bind_subquery(
             let table = if args.is_empty() {
                 ast::SelectTable::Table(*rhs, None, None)
             } else {
-                ast::SelectTable::TableCall(*rhs, args, None, None)
+                ast::SelectTable::TableCall(*rhs, args, None)
             };
             let select = ast::Select {
                 with: None,
@@ -4299,12 +4318,19 @@ fn resolve_unqualified_outer_name(
             ));
         }
         if !found.sources.is_empty() {
-            let column = merge_columns(found.sources.into_iter().map(
+            let mut column = merge_columns(found.sources.into_iter().map(
                 |(table_index, column_index)| {
                     let outer_ref = tables[table_index];
                     (outer_ref.internal_id, &outer_ref.table, column_index)
                 },
             ));
+            if let Some(merged) = resolver.typing.merged_using_value(
+                tables.iter().map(|outer_ref| outer_ref.internal_id),
+                table_references.ident_rules(),
+                column_name,
+            ) {
+                column = merged;
+            }
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {
@@ -4430,6 +4456,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
 ) -> ColumnLookup {
     let Some(join_columns) = table.parenthesized_join_columns() else {
         return match table.get_column_by_name(column_name) {
+            Some((column_index, _)) if table.later_column_has_name_of(column_index) => {
+                ColumnLookup::Ambiguous
+            }
             Some((column_index, _)) => ColumnLookup::Found(column_index),
             None => ColumnLookup::Missing,
         };
@@ -4685,6 +4714,11 @@ fn match_qualified_name_in_table(
     }
     Ok(
         match resolve_qualified_on_ref(dialect, table, table_id, column_name)? {
+            Some(QualifiedMatch::Column { col_idx, .. })
+                if table.later_column_has_name_of(col_idx) =>
+            {
+                QualifiedTableMatch::Ambiguous
+            }
             Some(column) => QualifiedTableMatch::Found(column),
             None => QualifiedTableMatch::NoColumn,
         },

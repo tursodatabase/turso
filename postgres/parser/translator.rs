@@ -3153,102 +3153,111 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Translates a function in FROM to a table call. The typer resolves it in pg_proc.
+    /// Translates the functions of a FROM item. The typer resolves them in pg_proc.
     fn translate_range_function(
         &self,
         range_func: &pg_query::protobuf::RangeFunction,
     ) -> Result<ast::SelectTable, ParseError> {
         use pg_query::protobuf::node::Node;
 
-        // FIXME(pg-range-function): ROWS FROM with several functions runs them side by side.
-        // `ast::SelectTable::TableCall` holds one call.
-        let [func_item] = range_func.functions.as_slice() else {
-            return Err(ParseError::not_supported(
-                "ROWS FROM with several functions",
-            ));
-        };
-        // Each item is a list of the call and its column definition list.
-        let Some(Node::List(item)) = &func_item.node else {
-            return Err(ParseError::internal_error(
-                "a function in FROM is not a list",
-            ));
-        };
-        let [call, item_definitions] = item.items.as_slice() else {
-            return Err(ParseError::internal_error(
-                "a function in FROM is not a call and a column definition list",
-            ));
-        };
-        // PostgreSQL turns a plain `unnest(a, b)` into `unnest(a), unnest(b)` side by side.
-        if let Some(Node::FuncCall(func_call)) = &call.node {
+        let mut calls = Vec::new();
+        for func_item in &range_func.functions {
+            // Each item is a list of the call and its column definition list.
+            let Some(Node::List(item)) = &func_item.node else {
+                return Err(ParseError::internal_error(
+                    "a function in FROM is not a list",
+                ));
+            };
+            let [call, definitions] = item.items.as_slice() else {
+                return Err(ParseError::internal_error(
+                    "a function in FROM is not a call and a column definition list",
+                ));
+            };
+            // CURRENT_DATE, COALESCE(...) and such also land here as one-row functions.
+            let Some(Node::FuncCall(func_call)) = &call.node else {
+                return Err(ParseError::not_supported(
+                    "an expression that is not a function call as a function in FROM",
+                ));
+            };
+            if function_call_is_decorated(func_call) {
+                return Err(ParseError::not_supported(
+                    "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
+                ));
+            }
             let unnest_name = matches!(
                 func_call.funcname.as_slice(),
                 [name] if matches!(&name.node, Some(Node::String(name)) if name.sval == "unnest")
             );
-            if unnest_name
-                && func_call.args.len() > 1
-                && !function_call_is_decorated(func_call)
-                && item_definitions.node.is_none()
-            {
-                if !range_func.coldeflist.is_empty() {
-                    return Err(ParseError::syntax_error(
+            // PostgreSQL's transformRangeFunction turns a plain `unnest(a, b)` into
+            // `pg_catalog.unnest(a), pg_catalog.unnest(b)` side by side.
+            if unnest_name && func_call.args.len() > 1 && definitions.node.is_none() {
+                for arg in &func_call.args {
+                    calls.push(ast::RowsFromCall {
+                        call: function_call(
+                            &qualified_function_name("pg_catalog", "unnest"),
+                            vec![self.translate_expr(arg)?],
+                        ),
+                        definitions: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let definitions = match &definitions.node {
+                None => &[][..],
+                Some(Node::List(list)) => {
+                    if !range_func.coldeflist.is_empty() {
+                        return Err(ParseError::syntax_error(
+                            "multiple column definition lists are not allowed for the same function",
+                        ));
+                    }
+                    list.items.as_slice()
+                }
+                Some(_) => {
+                    return Err(ParseError::internal_error(
+                        "a column definition list is not a list",
+                    ))
+                }
+            };
+            let args = func_call
+                .args
+                .iter()
+                .map(|arg| self.translate_expr(arg))
+                .collect::<Result<_, _>>()?;
+            calls.push(ast::RowsFromCall {
+                call: function_call(&function_name(&func_call.funcname)?, args),
+                definitions: self.translate_column_definitions(definitions)?,
+            });
+        }
+        assert!(
+            !calls.is_empty(),
+            "the grammar gives a function in FROM at least one call"
+        );
+        // A plain call puts the column definition list in the RangeFunction.
+        if !range_func.coldeflist.is_empty() {
+            let [call] = calls.as_mut_slice() else {
+                return Err(if range_func.is_rowsfrom {
+                    ParseError::syntax_error(
+                        "ROWS FROM() with multiple functions cannot have a column definition list",
+                    )
+                    .with_hint(
+                        "Put a separate column definition list for each function inside ROWS FROM().",
+                    )
+                } else {
+                    ParseError::syntax_error(
                         "UNNEST() with multiple arguments cannot have a column definition list",
                     )
                     .with_hint(
                         "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
-                    ));
-                }
-                // FIXME(pg-range-function): the separate calls run side by side, as in ROWS FROM.
-                return Err(ParseError::not_supported("UNNEST() with several arguments"));
-            }
-        }
-        // ROWS FROM puts the column definition list in the item. A plain call puts it in the
-        // RangeFunction.
-        if !range_func.coldeflist.is_empty() {
-            if item_definitions.node.is_some() {
-                return Err(ParseError::syntax_error(
-                    "multiple column definition lists are not allowed for the same function",
-                ));
-            }
+                    )
+                });
+            };
             if range_func.ordinality {
                 return Err(ParseError::syntax_error(
                     "WITH ORDINALITY cannot be used with a column definition list",
                 ));
             }
+            call.definitions = self.translate_column_definitions(&range_func.coldeflist)?;
         }
-        let definitions = match &item_definitions.node {
-            Some(Node::List(list)) => list.items.as_slice(),
-            None => range_func.coldeflist.as_slice(),
-            Some(_) => {
-                return Err(ParseError::internal_error(
-                    "a column definition list is not a list",
-                ))
-            }
-        };
-        let definitions = definitions
-            .iter()
-            .map(|definition| match &definition.node {
-                Some(Node::ColumnDef(definition)) => self.translate_column_definition(definition),
-                _ => Err(ParseError::internal_error(
-                    "a column definition list has an item that is not a column",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // CURRENT_DATE, COALESCE(...) and such also land here as one-row functions.
-        let Some(Node::FuncCall(func_call)) = &call.node else {
-            return Err(ParseError::not_supported(
-                "an expression that is not a function call as a function in FROM",
-            ));
-        };
-        if function_call_is_decorated(func_call) {
-            return Err(ParseError::not_supported(
-                "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
-            ));
-        }
-        let args = func_call
-            .args
-            .iter()
-            .map(|arg| self.translate_expr(arg).map(Box::new))
-            .collect::<Result<_, _>>()?;
         let alias = range_func
             .alias
             .as_ref()
@@ -3260,21 +3269,31 @@ impl PostgreSQLTranslator {
                 .collect(),
             None => Vec::new(),
         };
-        let columns = (range_func.ordinality || !aliases.is_empty() || !definitions.is_empty())
-            .then(|| {
-                Box::new(ast::TableCallColumns {
-                    ordinality: range_func.ordinality,
-                    aliases,
-                    definitions,
-                })
-            });
         // LATERAL changes nothing here: a function in FROM always sees earlier FROM items.
-        Ok(ast::SelectTable::TableCall(
-            ast::QualifiedName::single(exact_name(function_name(&func_call.funcname)?)),
-            args,
+        Ok(ast::SelectTable::RowsFrom(Box::new(ast::RowsFrom {
+            calls,
             alias,
-            columns,
-        ))
+            ordinality: range_func.ordinality,
+            aliases,
+        })))
+    }
+
+    /// Translates a function's column definition list.
+    fn translate_column_definitions(
+        &self,
+        definitions: &[pg_query::protobuf::Node],
+    ) -> Result<Vec<ast::ColumnDefinition>, ParseError> {
+        definitions
+            .iter()
+            .map(|definition| match &definition.node {
+                Some(pg_query::protobuf::node::Node::ColumnDef(definition)) => {
+                    self.translate_column_definition(definition)
+                }
+                _ => Err(ParseError::internal_error(
+                    "a column definition list has an item that is not a column",
+                )),
+            })
+            .collect()
     }
 
     /// Translates one column of a function's column definition list.
@@ -3460,7 +3479,11 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // As in PostgreSQL's FigureColname, the last part of the name.
+                                // The value can be more than one table column: `i` in
+                                // `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
+                                last_string(&col_ref.fields)
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -9951,7 +9974,7 @@ mod tests {
                     if let ast::Expr::Id(name) = &**expr {
                         assert_eq!(name.as_str(), "id");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("id"))));
                 } else {
                     panic!("Expected expression result column for first column");
                 }
@@ -9965,7 +9988,7 @@ mod tests {
                     if let ast::Expr::Id(name) = &**expr {
                         assert_eq!(name.as_str(), "name");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("name"))));
                 } else {
                     panic!("Expected expression result column for second column");
                 }
@@ -10003,7 +10026,7 @@ mod tests {
                         assert_eq!(table_name.as_str(), "users");
                         assert_eq!(col_name.as_str(), "id");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("id"))));
                 } else {
                     panic!("Expected expression result column for first qualified column");
                 }
@@ -10018,7 +10041,7 @@ mod tests {
                         assert_eq!(table_name.as_str(), "t");
                         assert_eq!(col_name.as_str(), "name");
                     }
-                    assert!(alias.is_none());
+                    assert_eq!(*alias, Some(ast::As::Elided(exact_name("name"))));
                 } else {
                     panic!("Expected expression result column for second qualified column");
                 }
@@ -10660,7 +10683,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM a, b CROSS JOIN LATERAL (SELECT a.x, b.y) s",
-                "SELECT * FROM a, b INNER JOIN LATERAL (SELECT a.x, b.y) s",
+                "SELECT * FROM a, b INNER JOIN LATERAL (SELECT a.x x, b.y y) s",
             ),
         ] {
             let parsed = crate::parse(sql).unwrap();
@@ -10675,11 +10698,11 @@ mod tests {
         for (sql, expected) in [
             (
                 "SELECT * FROM t1, LATERAL (SELECT t1.a) s",
-                "SELECT * FROM t1, LATERAL (SELECT t1.a) s",
+                "SELECT * FROM t1, LATERAL (SELECT t1.a a) s",
             ),
             (
                 "SELECT * FROM t1 LEFT JOIN LATERAL (SELECT t1.a) s ON true",
-                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a) s ON TRUE",
+                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a a) s ON TRUE",
             ),
             (
                 "SELECT * FROM t1, (SELECT 1) s",
@@ -12743,7 +12766,7 @@ mod tests {
             translate_to_sql(
                 "(SELECT a FROM t ORDER BY a LIMIT 1) UNION ALL (SELECT a FROM u ORDER BY a LIMIT 1)"
             ),
-            "SELECT * FROM (SELECT a FROM t ORDER BY a NULLS LAST LIMIT 1) UNION ALL SELECT * FROM (SELECT a FROM u ORDER BY a NULLS LAST LIMIT 1)"
+            "SELECT * FROM (SELECT a a FROM t ORDER BY a NULLS LAST LIMIT 1) UNION ALL SELECT * FROM (SELECT a a FROM u ORDER BY a NULLS LAST LIMIT 1)"
         );
         assert_eq!(
             translate_to_sql("((SELECT 1 UNION SELECT 2) LIMIT 1) UNION SELECT 3"),
@@ -12751,11 +12774,11 @@ mod tests {
         );
         assert_eq!(
             translate_to_sql("(WITH c AS (SELECT 1 AS x) SELECT x FROM c) UNION SELECT 2"),
-            "SELECT * FROM (WITH c AS (SELECT 1 x) SELECT x FROM c) UNION SELECT 2"
+            "SELECT * FROM (WITH c AS (SELECT 1 x) SELECT x x FROM c) UNION SELECT 2"
         );
         assert_eq!(
             translate_to_sql("SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 LIMIT 2"),
-            "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 NULLS LAST LIMIT 2"
+            "SELECT a a FROM t UNION SELECT a a FROM u ORDER BY 1 NULLS LAST LIMIT 2"
         );
         assert_not_supported(
             "(SELECT 1, 2 LIMIT 1) UNION SELECT 3, 4",
@@ -12800,7 +12823,7 @@ mod tests {
         let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
         assert_eq!(
             stmt.to_string(),
-            "SELECT DISTINCT ON (a, b + 1) a, b FROM t"
+            "SELECT DISTINCT ON (a, b + 1) a a, b b FROM t"
         );
         assert_translates("SELECT DISTINCT ON (a) a FROM t UNION SELECT 1");
         assert_translates("SELECT DISTINCT ON (a) a FROM t ORDER BY a COLLATE \"C\"");
@@ -12858,11 +12881,10 @@ mod tests {
 
     #[test]
     fn range_function_clauses() {
-        assert_not_supported(
-            "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(1, 5))",
-            "several functions",
-        );
         for sql in [
+            "SELECT * FROM ROWS FROM (json_to_record('{}') AS (a int), generate_series(1, 5))",
+            "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(1, 5))",
+            "SELECT * FROM unnest(ARRAY[1], ARRAY[2])",
             "SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS ordinality",
             "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(x, o)",
             "SELECT * FROM ROWS FROM (f() AS (a int, b text))",
@@ -12873,10 +12895,6 @@ mod tests {
         ] {
             assert_translates(sql);
         }
-        assert_not_supported(
-            "SELECT * FROM unnest(ARRAY[1], ARRAY[2])",
-            "several arguments",
-        );
     }
 
     #[test]

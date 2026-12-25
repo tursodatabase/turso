@@ -4987,10 +4987,35 @@ impl Table {
         }
     }
 
+    /// Whether a later column of a function in FROM has the name of column `index`.
+    /// Example: both columns of `unnest(a, b)` are named `unnest`.
+    pub(crate) fn later_column_has_name_of(&self, index: usize) -> bool {
+        let Self::Virtual(table) = self else {
+            return false;
+        };
+        if !matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)) {
+            return false;
+        }
+        let (column, later) = (&table.columns[index], &table.columns[index + 1..]);
+        later
+            .iter()
+            .any(|other| crate::schema::ident::same(self.ident_rules(), &other.name, &column.name))
+    }
+
     /// The name that the query gave column `index`. It differs from the name
     /// of the column when the column is one of two columns of a subquery with
-    /// the same name: the later one is renamed, to `a:1` for `a`.
+    /// the same name: the later one is renamed, to `a:1` for `a`. A column of a
+    /// parenthesized join has the name of its source column.
     pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
+        if let Some(
+            ParenthesizedJoinColumnSource::Using { column_name }
+            | ParenthesizedJoinColumnSource::Table { column_name, .. },
+        ) = self
+            .parenthesized_join_columns()
+            .map(|join_columns| &join_columns[index].source)
+        {
+            return column_name;
+        }
         let renamed_columns = match self {
             Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
             Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),

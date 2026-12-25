@@ -1428,11 +1428,12 @@ fn from_items(
                 };
                 (alias(as_).or(Some(table_name)), chosen)
             }
-            SelectTable::TableCall(qualified, _, as_, _) => (
+            SelectTable::TableCall(qualified, _, as_) => (
                 alias(as_).or_else(|| Some(lowercase(&qualified.name))),
                 Vec::new(),
             ),
             SelectTable::Sub(_, as_) => (alias(as_), Vec::new()),
+            SelectTable::RowsFrom(..) => unreachable!("the SQLite parser writes no ROWS FROM"),
         };
         items.push(FromItem {
             name,

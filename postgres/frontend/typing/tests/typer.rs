@@ -2356,8 +2356,8 @@ fn catalog_hooks() {
 }
 
 /// The column list `AS name(aliases)` of a function in FROM.
-fn aliases(names: &[&str], ordinality: bool) -> turso_ast::TableCallColumns {
-    turso_ast::TableCallColumns {
+fn aliases(names: &[&str], ordinality: bool) -> FromColumns {
+    FromColumns {
         ordinality,
         aliases: names
             .iter()
@@ -2368,7 +2368,7 @@ fn aliases(names: &[&str], ordinality: bool) -> turso_ast::TableCallColumns {
 }
 
 /// The column definition list `AS name(column type [COLLATE collation], ..)`.
-fn definitions(columns: &[(&str, &str, Option<&str>)]) -> turso_ast::TableCallColumns {
+fn definitions(columns: &[(&str, &str, Option<&str>)]) -> FromColumns {
     let definitions = columns
         .iter()
         .map(|(name, type_name, collation)| turso_ast::ColumnDefinition {
@@ -2385,7 +2385,7 @@ fn definitions(columns: &[(&str, &str, Option<&str>)]) -> turso_ast::TableCallCo
                 .collect(),
         })
         .collect();
-    turso_ast::TableCallColumns {
+    FromColumns {
         ordinality: false,
         aliases: vec![],
         definitions,

@@ -1,4 +1,112 @@
+# The column names of JOIN USING and NATURAL JOIN. PostgreSQL refuses a name
+# that is the name of two columns of one side of the join, and a name that the
+# USING list has twice (transformFromClauseItem).
+
 @database :memory:
+
+setup tables {
+    CREATE TABLE ca (x int);
+    CREATE TABLE cb (y int);
+    CREATE TABLE pa (x int, y int);
+    INSERT INTO ca VALUES (1);
+    INSERT INTO cb VALUES (2), (4);
+    INSERT INTO pa VALUES (1, 10), (2, 20);
+}
+
+@setup tables
+test using-name-twice-in-the-right-subquery {
+    SELECT * FROM ca JOIN (SELECT 1 AS x, 2 AS x) s USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test using-name-twice-in-the-left-subquery {
+    SELECT * FROM (SELECT 1 AS x, 2 AS x) s JOIN ca USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-name-in-two-tables-on-the-left {
+    SELECT * FROM ca JOIN pa ON true JOIN ca c2 USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-name-in-two-tables-of-the-right-parenthesized-join {
+    SELECT * FROM ca JOIN (pa JOIN ca c2 ON true) USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test natural-join-name-twice-on-one-side {
+    SELECT * FROM (SELECT 1 AS x, 2 AS x) s NATURAL JOIN ca;
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test natural-join-name-twice-on-the-right-side {
+    SELECT * FROM ca NATURAL JOIN (SELECT 1 AS x, 2 AS x) s;
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in right table
+}
+
+@setup tables
+test using-name-in-two-tables-before-an-outer-join {
+    SELECT * FROM ca CROSS JOIN pa FULL JOIN ca c2 USING (x);
+}
+@sqlstate 42702
+expect error {
+    common column name "x" appears more than once in left table
+}
+
+@setup tables
+test using-with-a-repeated-name {
+    SELECT * FROM ca JOIN pa USING (x, x);
+}
+@sqlstate 42701
+expect error {
+    column name "x" appears more than once in USING clause
+}
+
+# The first USING merges the two columns x, so the left side of the second
+# join has the name one time.
+@setup tables
+test using-name-that-an-earlier-using-merged {
+    SELECT * FROM ca JOIN pa USING (x) JOIN ca c3 USING (x);
+    SELECT count(*) FROM pa JOIN pa p2 USING (y) JOIN cb USING (y);
+    SELECT * FROM pa JOIN pa p2 USING (x, y) ORDER BY 1;
+}
+expect {
+    1|10
+    0
+    1|10
+    2|20
+}
+
+@setup tables
+test other-name-twice-on-one-side-is-no-error {
+    SELECT * FROM (SELECT 1 AS x, 2 AS q, 3 AS q) s JOIN ca USING (x);
+}
+expect {
+    1|2|3
+}
 
 # PostgreSQL types the `=` of a USING column before it looks for the common
 # type of the two columns. So two types that have no `=` operator fail with
@@ -12,9 +120,9 @@ expect error {
     operator does not exist: integer = text
 }
 
-# The differential fuzzer found these two gaps. A RIGHT or FULL JOIN USING
-# merges the column x of both tables into one column. A later join can add
-# another column x, and can join to the merged column with USING.
+# A RIGHT or FULL JOIN USING merges the column x of both tables into one
+# column. A later join can add another column x, and can join to the merged
+# column with USING.
 setup three_tables_with_x {
     CREATE TABLE ja (x int);
     CREATE TABLE jb (x int, y int);
@@ -25,7 +133,6 @@ setup three_tables_with_x {
 }
 
 # The star gives the merged x, y and jc.x. That x is not ambiguous.
-@compat-gap "syntax:join-using"
 @setup three_tables_with_x
 test star-of-a-right-join-using-and-a-table-with-the-same-column {
     SELECT * FROM ja RIGHT JOIN jb USING (x) CROSS JOIN jc ORDER BY y;
@@ -34,12 +141,7 @@ expect {
     1|10|2
     2|20|2
 }
-@sqlstate 42702
-expect @tursopg error {
-    ambiguous column name: x
-}
 
-@compat-gap "syntax:join-using"
 @setup three_tables_with_x
 test join-using-the-column-that-a-right-join-merged {
     SELECT x, y FROM ja RIGHT JOIN jb USING (x) JOIN jc USING (x);
@@ -47,12 +149,7 @@ test join-using-the-column-that-a-right-join-merged {
 expect {
     2|20
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
-}
 
-@compat-gap "syntax:join-using"
 @setup three_tables_with_x
 test right-join-using-the-column-that-an-inner-join-merged {
     SELECT x FROM ja JOIN jb USING (x) RIGHT JOIN jc USING (x);
@@ -60,7 +157,16 @@ test right-join-using-the-column-that-an-inner-join-merged {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
+
+# In ORDER BY, x is the output column a.x, although both tables have a column x.
+test order-by-an-output-column-whose-name-is-in-two-tables {
+    CREATE TABLE a (x int);
+    CREATE TABLE c (x int);
+    INSERT INTO a VALUES (2), (1);
+    INSERT INTO c VALUES (3);
+    SELECT a.x FROM a, c ORDER BY x;
+}
+expect {
+    1
+    2
 }

@@ -19,7 +19,8 @@ use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
         ClauseKind, DialectFacts, DialectTyper, ExistsQuery, ResultAliases, ScalarFuncContext,
-        StoredNames, StoredRewrite, TableChange, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        StoredNames, StoredRewrite, TableChange, UsingColumnProblem, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{BTreeTable, ForeignKey, Index, IndexColumn, Schema, Table, UniqueSet},
@@ -32,9 +33,10 @@ use turso_core::{
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
-    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DUPLICATE_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
@@ -959,6 +961,29 @@ impl DialectChecks for PostgresDialect {
             )),
             None => Ok(()),
         }
+    }
+
+    fn check_join_using_column(
+        &self,
+        column: &str,
+        problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()> {
+        let (sqlstate, message) = match problem() {
+            None => return Ok(()),
+            Some(UsingColumnProblem::RepeatedInList) => (
+                ERRCODE_DUPLICATE_COLUMN,
+                format!("column name \"{column}\" appears more than once in USING clause"),
+            ),
+            Some(UsingColumnProblem::TwiceOnLeft) => (
+                ERRCODE_AMBIGUOUS_COLUMN,
+                format!("common column name \"{column}\" appears more than once in left table"),
+            ),
+            Some(UsingColumnProblem::TwiceOnRight) => (
+                ERRCODE_AMBIGUOUS_COLUMN,
+                format!("common column name \"{column}\" appears more than once in right table"),
+            ),
+        };
+        Err(sqlstate_error(sqlstate, message, None))
     }
 
     fn check_qualified_name_in_schema_expression(&self, _place: &str) -> Result<()> {
