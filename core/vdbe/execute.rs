@@ -19074,6 +19074,8 @@ pub struct OpJournalModeState {
     bootstrap_state: BootstrapState,
     /// The copy of page 1 to write
     header_ref: Option<HeaderRefMut>,
+    /// The write of `header_ref`, until the open database uses the new mode
+    version_write: Option<Completion>,
     /// Held from before the read of page 1 until the open database uses the new mode
     wal_lock: Option<ExclusiveWalLock>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
@@ -19084,7 +19086,16 @@ pub struct OpJournalModeState {
 }
 
 impl OpJournalModeState {
-    pub(super) fn cleanup(&mut self) -> Result<()> {
+    pub(super) fn cleanup(&mut self, connection: &Connection) -> Result<()> {
+        // The file already says WAL, so the next open ignores the logical log. If the
+        // open database stayed in MVCC mode, it would lose its next commits.
+        let version_written = self
+            .version_write
+            .as_ref()
+            .is_some_and(|completion| completion.succeeded());
+        if version_written && self.new_mode == Some(journal_mode::JournalMode::Wal) {
+            self.use_wal_mode(connection)?;
+        }
         self.wal_lock = None;
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
@@ -19097,7 +19108,8 @@ impl OpJournalModeState {
     }
 
     /// Makes the open database use WAL mode after the write of page 1.
-    fn use_wal_mode(&self, connection: &Connection) -> Result<()> {
+    fn use_wal_mode(&mut self, connection: &Connection) -> Result<()> {
+        self.version_write = None;
         if connection.db.initialized() {
             let header = self.header_ref.as_ref().expect("page 1 was written");
             let schema_cookie = header.borrow_mut().schema_cookie.get();
@@ -19498,6 +19510,7 @@ fn op_journal_mode_inner(
                 }
 
                 let completion = begin_write_btree_page(pager, header_ref.page(), None)?;
+                journal_mode_state.version_write = Some(completion.clone());
                 journal_mode_state.sub_state = OpJournalModeSubState::Finalize;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
             }
