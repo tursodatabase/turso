@@ -60,6 +60,183 @@ fn failed_page1_write_keeps_the_journal_mode() {
     }
 }
 
+/// Drops the statement at each I/O request up to the write of the new version.
+/// The switch then runs in the same open database and after a new open.
+#[test]
+fn dropped_switch_can_run_again() {
+    for (name, encrypted, setup, new_mode, write_after_drop) in [
+        ("new", false, NEW_DATABASE, "mvcc", false),
+        ("new-write", false, NEW_DATABASE, "mvcc", true),
+        ("new-encrypted", true, NEW_DATABASE, "mvcc", false),
+        ("new-encrypted-write", true, NEW_DATABASE, "mvcc", true),
+        ("wal", false, WAL_DATABASE, "mvcc", false),
+        ("wal-write", false, WAL_DATABASE, "mvcc", true),
+        ("mvcc", false, MVCC_DATABASE, "wal", false),
+    ] {
+        let file = TestFile::new(format!("drop-{name}"), encrypted);
+        let conn = file.connect(&file.open());
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        for target in 0..=file.requests_before_new_version(&conn, new_mode) {
+            let file = TestFile::new(format!("drop-{name}-{target}"), encrypted);
+            let mut db = file.open();
+            let mut conn = file.connect(&db);
+            let mut other = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+
+            let mut stmt = conn
+                .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+                .unwrap();
+            file.step_to_request(&mut stmt, target);
+            drop(stmt);
+
+            if write_after_drop {
+                conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
+                conn.execute("INSERT INTO t VALUES (2)").unwrap();
+                other.execute("INSERT INTO t VALUES (3)").unwrap();
+                let mut rows = vec![row![2], row![3]];
+                if setup == WAL_DATABASE {
+                    rows.insert(0, row![1]);
+                }
+                assert_healthy(&conn, rows.clone());
+                drop((conn, other, db));
+
+                db = file.open();
+                conn = file.connect(&db);
+                other = file.connect(&db);
+                assert_healthy(&conn, rows);
+            }
+            assert_switch_works(&file, db, conn, other, new_mode);
+
+            // Open the database again directly after the drop.
+            let file = TestFile::new(format!("drop-{name}-{target}-open"), encrypted);
+            let conn = file.connect(&file.open());
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+            let mut stmt = conn
+                .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+                .unwrap();
+            file.step_to_request(&mut stmt, target);
+            drop((stmt, conn));
+            let db = file.open();
+            let conn = file.connect(&db);
+            if !setup.is_empty() {
+                assert_healthy(&conn, vec![row![1]]);
+            }
+            assert_switch_works(&file, db.clone(), conn, file.connect(&db), new_mode);
+        }
+    }
+}
+
+/// Drops the switch to MVCC at each I/O request after the write of the new
+/// version, while it sets up the MV store. The switch then runs again in the
+/// same open database.
+///
+/// The setup creates its metadata table and inserts the row in two commits. A
+/// drop between them leaves the table without the row, which recovery treats as
+/// corruption (`docs/internals/mvcc/RECOVERY_SEMANTICS.md`).
+#[test]
+fn switch_dropped_during_the_mvcc_setup_can_run_again() {
+    for (name, encrypted, setup) in [
+        ("new", false, NEW_DATABASE),
+        ("new-encrypted", true, NEW_DATABASE),
+        ("wal", false, WAL_DATABASE),
+    ] {
+        let file = TestFile::new(format!("drop-setup-{name}"), encrypted);
+        let conn = file.connect(&file.open());
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        let start = file.io.records().len();
+        let new_version = file.requests_before_new_version(&conn, "mvcc");
+        let requests = file.io.records().len() - start;
+        let mut without_row = 0;
+        for target in new_version + 1..requests {
+            let file = TestFile::new(format!("drop-setup-{name}-{target}"), encrypted);
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+
+            let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+            file.step_to_request(&mut stmt, target);
+            drop(stmt);
+
+            if let Err(error) = conn.execute("PRAGMA journal_mode = 'mvcc'") {
+                assert!(
+                    matches!(&error, LimboError::Corrupt(message)
+                        if message.starts_with("Missing MVCC metadata row")),
+                    "{}: {error}",
+                    file.path
+                );
+                without_row += 1;
+                continue;
+            }
+            assert_switch_works(&file, db, conn, other, "mvcc");
+        }
+        // The write and the sync of the commit that inserts the row.
+        assert_eq!(without_row, 2, "{name}");
+    }
+}
+
+/// Another connection changes the mode at each I/O request of the MVCC setup.
+/// It must wait until the setup is done, and must not remove the unfinished
+/// MV store.
+#[test]
+fn switch_is_busy_while_another_connection_sets_up_mvcc() {
+    for (name, encrypted, setup) in [
+        ("new", false, NEW_DATABASE),
+        ("new-encrypted", true, NEW_DATABASE),
+        ("wal", false, WAL_DATABASE),
+    ] {
+        let file = TestFile::new(format!("setup-{name}"), encrypted);
+        let conn = file.connect(&file.open());
+        for sql in setup {
+            conn.execute(*sql).unwrap();
+        }
+        let start = file.io.records().len();
+        let new_version = file.requests_before_new_version(&conn, "mvcc");
+        let requests = file.io.records().len() - start;
+        for target in new_version + 1..requests {
+            for other_mode in ["wal", "mvcc"] {
+                let file = TestFile::new(format!("setup-{name}-{target}-{other_mode}"), encrypted);
+                let db = file.open();
+                let conn = file.connect(&db);
+                let other = file.connect(&db);
+                for sql in setup {
+                    conn.execute(*sql).unwrap();
+                    limbo_exec_rows(&other, "SELECT * FROM sqlite_schema");
+                }
+
+                let mut switch = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+                file.step_to_request(&mut switch, target);
+                match other.execute(format!("PRAGMA journal_mode = '{other_mode}'")) {
+                    Err(LimboError::Busy) => {}
+                    result => panic!("{}: {result:?}", file.path),
+                }
+                assert_eq!(
+                    switch.run_collect_rows().unwrap()[0][0].to_string(),
+                    "mvcc",
+                    "{}",
+                    file.path
+                );
+                drop(switch);
+
+                if !setup.is_empty() {
+                    assert_healthy(&conn, vec![row![1]]);
+                }
+                assert_switch_works(&file, db, other, conn, "wal");
+            }
+        }
+    }
+}
+
 /// The MV store is installed but not ready at each I/O request of the MVCC setup.
 /// Other statements must be refused, and the setup must still succeed. The other
 /// connection that is new has not prepared a statement before the setup.
@@ -143,6 +320,65 @@ fn statements_are_refused_during_the_mvcc_setup() {
     }
 }
 
+/// A switch to WAL waits for an I/O request while another connection switches to
+/// WAL and starts to switch back. The first switch must not remove the new MV
+/// store, which is not the one that it checkpointed.
+#[test]
+fn paused_switch_does_not_remove_a_newer_mv_store() {
+    let file = TestFile::new("newer-store", false);
+    let db = file.open();
+    let conn = file.connect(&db);
+    let other = file.connect(&db);
+    for sql in MVCC_DATABASE {
+        conn.execute(*sql).unwrap();
+    }
+    let last = file.requests_before_new_version(&conn, "wal");
+    let start = file.io.records().len();
+    let first_setup = file.requests_before_new_version(&other, "mvcc") + 1;
+    let requests = file.io.records().len() - start;
+
+    let mut interleaved = 0;
+    for target in 0..=last {
+        for setup_target in first_setup..requests {
+            let file = TestFile::new(format!("newer-store-{target}-{setup_target}"), false);
+            let db = file.open();
+            let conn = file.connect(&db);
+            let other = file.connect(&db);
+            for sql in MVCC_DATABASE {
+                conn.execute(*sql).unwrap();
+            }
+
+            let mut paused = conn.prepare("PRAGMA journal_mode = 'wal'").unwrap();
+            file.step_to_request(&mut paused, target);
+            if journal_mode(&other) == "wal" {
+                break;
+            }
+            match other.execute("PRAGMA journal_mode = 'wal'") {
+                Ok(()) => {}
+                Err(LimboError::Busy) => break,
+                Err(error) => panic!("{}: {error}", file.path),
+            }
+            interleaved += 1;
+            let mut newer = other.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+            file.step_to_request(&mut newer, setup_target);
+
+            let result = paused.run_collect_rows();
+            assert!(
+                matches!(result, Err(LimboError::Busy)),
+                "{}: {result:?}",
+                file.path
+            );
+            drop(paused);
+            assert_eq!(newer.run_collect_rows().unwrap()[0][0].to_string(), "mvcc");
+            drop(newer);
+
+            assert_healthy(&other, vec![row![1]]);
+            assert_switch_works(&file, db, conn, other, "wal");
+        }
+    }
+    assert!(interleaved > 0);
+}
+
 /// A switch that is busy must not change the mode of the next checkpoint. The
 /// passive checkpoint succeeds while there is a reader, but the `TRUNCATE`
 /// checkpoint of the switch does not.
@@ -182,6 +418,94 @@ fn page_size_set_during_a_switch_is_kept() {
     assert_switch_works(&file, db, conn, other, "mvcc");
     let conn = file.connect(&file.open());
     assert_that!(limbo_exec_rows(&conn, "PRAGMA page_size")).is_equal_to(vec![row![8192]]);
+}
+
+/// Another connection runs statements at each I/O request of the switch, up to
+/// the write of the new version. After the database is opened again, it has
+/// all commits that succeeded, and the mode that the switch returned.
+#[test]
+fn switch_keeps_the_commits_of_other_connections() {
+    const COMMIT: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS t(a)",
+        "INSERT INTO t VALUES (2)",
+    ];
+    const COMMIT_AND_CHECKPOINT: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS t(a)",
+        "INSERT INTO t VALUES (2)",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ];
+    const OPEN_TRANSACTION: &[&str] = &[
+        "BEGIN IMMEDIATE",
+        "CREATE TABLE IF NOT EXISTS t(a)",
+        "INSERT INTO t VALUES (2)",
+    ];
+    for (database, encrypted, setup, old_mode, new_mode) in [
+        ("new", false, NEW_DATABASE, "wal", "mvcc"),
+        ("new-encrypted", true, NEW_DATABASE, "wal", "mvcc"),
+        ("wal", false, WAL_DATABASE, "wal", "mvcc"),
+        ("mvcc", false, MVCC_DATABASE, "mvcc", "wal"),
+    ] {
+        for (name, statements) in [
+            ("commit", COMMIT),
+            ("checkpoint", COMMIT_AND_CHECKPOINT),
+            ("open", OPEN_TRANSACTION),
+        ] {
+            let file = TestFile::new(format!("race-{database}-{name}"), encrypted);
+            let db = file.open();
+            let conn = file.connect(&db);
+            for sql in setup {
+                conn.execute(*sql).unwrap();
+            }
+            let last = file.requests_before_new_version(&conn, new_mode);
+            for target in 0..=last {
+                let file = TestFile::new(format!("race-{database}-{name}-{target}"), encrypted);
+                let db = file.open();
+                let conn = file.connect(&db);
+                let other = file.connect(&db);
+                for sql in setup {
+                    conn.execute(*sql).unwrap();
+                }
+
+                let mut stmt = conn
+                    .prepare(format!("PRAGMA journal_mode = '{new_mode}'"))
+                    .unwrap();
+                file.step_to_request(&mut stmt, target);
+                let mut committed = !setup.is_empty() as usize;
+                let mut open = false;
+                for sql in statements {
+                    match other.execute(*sql) {
+                        Ok(_) => {
+                            open |= *sql == "BEGIN IMMEDIATE";
+                            committed += sql.starts_with("INSERT") as usize;
+                        }
+                        Err(LimboError::Busy) => break,
+                        Err(error) => panic!("{}: {sql}: {error}", file.path),
+                    }
+                }
+                let mode = match stmt.run_collect_rows() {
+                    Ok(rows) => rows[0][0].to_string(),
+                    Err(LimboError::Busy) => old_mode.to_string(),
+                    Err(error) => panic!("{}: {error}", file.path),
+                };
+                drop(stmt);
+                if open {
+                    other.execute("COMMIT").unwrap();
+                }
+                assert_eq!(journal_mode(&other), mode, "{}", file.path);
+                conn.execute("CREATE TABLE IF NOT EXISTS t(a)").unwrap();
+                conn.execute("INSERT INTO t VALUES (3)").unwrap();
+                other.execute("INSERT INTO t VALUES (4)").unwrap();
+                drop((conn, other, db));
+
+                let conn = file.connect(&file.open());
+                assert_eq!(journal_mode(&conn), mode, "{}", file.path);
+                assert_that!(limbo_exec_rows(&conn, "SELECT count(*) FROM t"))
+                    .is_equal_to(vec![row![committed as i64 + 2]]);
+                assert_that!(limbo_exec_rows(&conn, "PRAGMA integrity_check"))
+                    .is_equal_to(vec![row!["ok"]]);
+            }
+        }
+    }
 }
 
 /// SQLite also refuses the switch while another statement is active.
