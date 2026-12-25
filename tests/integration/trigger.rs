@@ -1533,6 +1533,38 @@ fn test_alter_table_rename_column_upsert_does_not_rewrite_other_table_column(db:
     assert_eq!(results, vec![(6,)]);
 }
 
+/// A statement keeps the program of a trigger to run it again. The cursors of
+/// the program must not stay open, because each write to a table saves the
+/// position of the other cursors that are open on this table (#13451).
+#[turso_macros::test]
+fn trigger_program_that_ended_has_no_open_cursors(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t(x)",
+        "CREATE TABLE log(x)",
+        "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING x")
+        .unwrap();
+    // The first row of RETURNING comes after all rows are inserted.
+    let first_row = insert
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap()
+        .expect("the INSERT returns two rows")
+        .get::<i64>(0)
+        .unwrap();
+    assert_eq!(first_row, 1);
+    assert_eq!(
+        conn.get_pager().open_cursor_count(),
+        1,
+        "the INSERT has a cursor on t, and the trigger has none"
+    );
+}
+
 /// Regression test for issue #4801: AFTER trigger INSERT corrupts index cursor position.
 ///
 /// When an AFTER UPDATE trigger does INSERT on the same table, it modifies the index being
