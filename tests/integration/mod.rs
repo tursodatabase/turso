@@ -58,6 +58,8 @@ mod transaction_errors;
 mod trigger;
 mod trigger_assign;
 mod unreliable_io;
+#[cfg(feature = "fs")]
+mod vfs_extension;
 mod views;
 mod wal;
 

@@ -124,7 +124,7 @@ pub fn derive_vfs_module(input: TokenStream) -> TokenStream {
                 return ::turso_ext::ResultCode::Error;
             }
             let vfs_file: &mut ::turso_ext::VfsFileImpl = &mut *(file_ptr as *mut ::turso_ext::VfsFileImpl);
-            let vfs_instance = &*(vfs_file.vfs as *const #struct_name);
+            let vfs_instance = &*((*vfs_file.vfs).vfs as *const #struct_name);
 
             // this time we need to own it so we can drop it
             let file: ::std::boxed::Box<<#struct_name as ::turso_ext::VfsExtension>::File> =
