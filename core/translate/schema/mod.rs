@@ -172,7 +172,7 @@ fn resolve_check_expr_type(
             Literal::String(_) => Ok(CheckExprType::Text),
             Literal::Blob(_) => Ok(CheckExprType::Blob),
             Literal::Null => Ok(CheckExprType::Null),
-            Literal::True | Literal::False => Ok(CheckExprType::Integer),
+            Literal::True(_) | Literal::False(_) => Ok(CheckExprType::Integer),
             Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp => {
                 Ok(CheckExprType::Text)
             }

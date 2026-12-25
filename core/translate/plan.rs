@@ -4560,8 +4560,8 @@ pub(super) fn is_non_null_literal(expr: &ast::Expr) -> bool {
             ast::Literal::Numeric(_)
                 | ast::Literal::String(_)
                 | ast::Literal::Blob(_)
-                | ast::Literal::True
-                | ast::Literal::False
+                | ast::Literal::True(_)
+                | ast::Literal::False(_)
         )
     )
 }

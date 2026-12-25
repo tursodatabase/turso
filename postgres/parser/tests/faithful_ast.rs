@@ -201,8 +201,14 @@ fn a_string_a_bit_string_a_boolean_and_null_are_constants_without_a_type() {
         unresolved(Unresolved::BitString("x1F".to_string()))
     );
     assert_eq!(expr("NULL"), Expr::Literal(Literal::Null));
-    assert_eq!(expr("TRUE"), Expr::Literal(Literal::True));
-    assert_eq!(expr("false"), Expr::Literal(Literal::False));
+    assert_eq!(
+        expr("TRUE"),
+        Expr::Literal(Literal::True(turso_ast::BoolSpelling::UPPERCASE))
+    );
+    assert_eq!(
+        expr("false"),
+        Expr::Literal(Literal::False(turso_ast::BoolSpelling::UPPERCASE))
+    );
 }
 
 #[test]

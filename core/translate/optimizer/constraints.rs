@@ -1942,7 +1942,7 @@ fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
 /// Port of SQLite's `sqlite3ExprIsNotTrue` (expr.c).
 fn expr_is_never_true(expr: &ast::Expr) -> bool {
     match unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::Literal(ast::Literal::Null | ast::Literal::False) => true,
+        ast::Expr::Literal(ast::Literal::Null | ast::Literal::False(_)) => true,
         expr => expr_is_integer_zero(expr),
     }
 }

@@ -36,7 +36,10 @@ use crate::translate::planner::{
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{bind_subqueries_from_values, plan_bound_query};
 use crate::translate::window::plan_windows;
-use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
+use crate::util::{
+    exprs_are_equivalent, exprs_are_equivalent_as_written, exprs_are_same_as_written,
+    normalize_ident,
+};
 use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::vdbe::insn::Insn;
 use crate::HashSet;
@@ -2681,7 +2684,7 @@ fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
         let mut column = column.clone();
         as_sqlite_parse_tree(&mut column)?;
         as_sqlite_tree(&mut column)?;
-        if exprs_are_equivalent_as_written(&term, &column) {
+        if exprs_are_same_as_written(&term, &column) {
             return Ok(true);
         }
     }
@@ -3299,7 +3302,7 @@ fn is_literal_false(expr: &ast::Expr) -> bool {
                 None => n.parse::<i64>() == Ok(0),
             }
         }
-        Expr::Literal(ast::Literal::False) => true,
+        Expr::Literal(ast::Literal::False(_)) => true,
         Expr::InList {
             rhs,
             not: false,

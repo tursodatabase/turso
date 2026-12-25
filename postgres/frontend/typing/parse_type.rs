@@ -500,8 +500,8 @@ impl TyperState {
                     make_const_node(NUMERICOID, -1, INVALID_OID, value)
                 }
             },
-            Literal::True => make_bool_const(true),
-            Literal::False => make_bool_const(false),
+            Literal::True(_) => make_bool_const(true),
+            Literal::False(_) => make_bool_const(false),
             Literal::String(text) => make_const_node(
                 UNKNOWNOID,
                 -1,

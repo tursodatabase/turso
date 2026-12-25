@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateVirtualTable,
-    DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause,
-    FrameExclude, FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
-    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
-    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
-    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
-    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
-    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
-    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeSize,
-    UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    check::ColumnCount, AlterTable, AlterTableBody, As, BoolSpelling, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateVirtualTable, DeferSubclause, Distinctness, EqpFormat, Expr, ForeignKeyClause,
+    FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
+    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
+    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
+    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
+    Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
+    ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
+    SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
+    TriggerTime, Type, TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window,
+    WindowDef, With,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -2021,10 +2022,14 @@ impl<'a> Parser<'a> {
         } else {
             match_ignore_ascii_case!(match name {
                 b"true" => {
-                    Ok(Box::new(Expr::Literal(Literal::True)))
+                    Ok(Box::new(Expr::Literal(Literal::True(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 b"false" => {
-                    Ok(Box::new(Expr::Literal(Literal::False)))
+                    Ok(Box::new(Expr::Literal(Literal::False(BoolSpelling::of(
+                        name,
+                    )))))
                 }
                 _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
             })
@@ -2296,10 +2301,13 @@ impl<'a> Parser<'a> {
                         // whose dropped lhs names no column, so the schema of
                         // such a file must still load when this changes.
                         if exprs.is_empty() {
+                            // SQLite's parser spells them in lowercase, so
+                            // they are not the same expression as `TRUE` and
+                            // `FALSE` in uppercase.
                             let literal = Box::new(Expr::Literal(if not {
-                                Literal::True
+                                Literal::True(BoolSpelling::of(b"true"))
                             } else {
-                                Literal::False
+                                Literal::False(BoolSpelling::of(b"false"))
                             }));
                             // Simplified to a constant leaf.
                             Ok((literal, true))
@@ -3470,7 +3478,9 @@ impl<'a> Parser<'a> {
             while let Expr::Collate(inner, _) = expr {
                 expr = inner.as_ref();
             }
-            if !written_as_name && matches!(expr, Expr::Literal(Literal::True | Literal::False)) {
+            if !written_as_name
+                && matches!(expr, Expr::Literal(Literal::True(_) | Literal::False(_)))
+            {
                 return Err(Error::Custom(
                     "expressions prohibited in PRIMARY KEY and UNIQUE constraints".to_owned(),
                 ));
@@ -3990,9 +4000,9 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.parse_nm()?;
                 let expr = if name.as_str().eq_ignore_ascii_case("true") {
-                    Expr::Literal(Literal::True)
+                    Expr::Literal(Literal::True(BoolSpelling::of(name.as_str().as_bytes())))
                 } else if name.as_str().eq_ignore_ascii_case("false") {
-                    Expr::Literal(Literal::False)
+                    Expr::Literal(Literal::False(BoolSpelling::of(name.as_str().as_bytes())))
                 } else {
                     Expr::Id(name)
                 };

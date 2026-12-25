@@ -678,7 +678,7 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
 
 /// A condition that no row passes.
 fn no_rows() -> ast::Expr {
-    ast::Expr::Literal(ast::Literal::False)
+    ast::Expr::Literal(ast::Literal::False(ast::BoolSpelling::UPPERCASE))
 }
 
 /// ALTER TABLE ... ENABLE ROW LEVEL SECURITY, or DISABLE when `enabled` is
@@ -1087,8 +1087,12 @@ mod tests {
             permissive: true,
             command: ast::PolicyCommand::All,
             roles: vec![RoleId::PUBLIC],
-            using_expr: Some(ast::Expr::Literal(ast::Literal::True)),
-            check_expr: Some(ast::Expr::Literal(ast::Literal::True)),
+            using_expr: Some(ast::Expr::Literal(ast::Literal::True(
+                ast::BoolSpelling::UPPERCASE,
+            ))),
+            check_expr: Some(ast::Expr::Literal(ast::Literal::True(
+                ast::BoolSpelling::UPPERCASE,
+            ))),
         }]
     });
 
@@ -1158,7 +1162,10 @@ mod tests {
         ] {
             assert_eq!(conditions.len(), 1);
             assert_eq!(conditions[0].policy, None);
-            assert_eq!(conditions[0].expr, ast::Expr::Literal(ast::Literal::False));
+            assert_eq!(
+                conditions[0].expr,
+                ast::Expr::Literal(ast::Literal::False(ast::BoolSpelling::UPPERCASE))
+            );
         }
     }
 

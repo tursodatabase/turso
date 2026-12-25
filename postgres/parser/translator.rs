@@ -3970,8 +3970,12 @@ impl PostgreSQLTranslator {
             Val::Bsval(bit_string) => {
                 unresolved(ast::Unresolved::BitString(bit_string.bsval.clone()))
             }
-            Val::Boolval(boolean) if boolean.boolval => ast::Expr::Literal(ast::Literal::True),
-            Val::Boolval(_) => ast::Expr::Literal(ast::Literal::False),
+            Val::Boolval(boolean) if boolean.boolval => {
+                ast::Expr::Literal(ast::Literal::True(ast::BoolSpelling::UPPERCASE))
+            }
+            Val::Boolval(_) => {
+                ast::Expr::Literal(ast::Literal::False(ast::BoolSpelling::UPPERCASE))
+            }
         })
     }
 

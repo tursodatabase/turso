@@ -1162,7 +1162,7 @@ fn expression_numbers(expr: &Expr) -> Numbers {
                 Numbers::INTEGER
             }
         }
-        Expr::Literal(Literal::True | Literal::False) => Numbers::INTEGER,
+        Expr::Literal(Literal::True(_) | Literal::False(_)) => Numbers::INTEGER,
         Expr::Literal(Literal::String(_) | Literal::Blob(_) | Literal::Null) => Numbers::NONE,
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, operand) => {
             expression_numbers(operand)
