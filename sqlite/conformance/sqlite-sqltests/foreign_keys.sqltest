@@ -842,6 +842,37 @@ expect {
     5|
 }
 
+test fk-mismatch-names-tables-as-written {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE Base(A INTEGER PRIMARY KEY);
+    CREATE TABLE Ch2(X REFERENCES BASE(NoCol));
+    INSERT INTO ch2 VALUES (1);
+}
+expect error {
+    (?-i)foreign key mismatch - "Ch2" referencing "BASE"
+}
+
+test fk-mismatch-names-tables-as-written-on-update {
+    CREATE TABLE Par(a, b);
+    CREATE TABLE Chi(x, y REFERENCES PAR(b));
+    INSERT INTO chi VALUES (1, NULL);
+    PRAGMA foreign_keys=ON;
+    UPDATE chi SET y = 2;
+}
+expect error {
+    (?-i)foreign key mismatch - "Chi" referencing "PAR"
+}
+
+test fk-mismatch-doubles-quotes-in-table-names {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE "Ba""se"(a INTEGER PRIMARY KEY);
+    CREATE TABLE "C""h"(x REFERENCES "BA""SE"(nocol));
+    INSERT INTO "C""h" VALUES (1);
+}
+expect error {
+    (?-i)foreign key mismatch - "C""h" referencing "BA""SE"
+}
+
 test fk-mismatch-update-fk-column {
     CREATE TABLE p(a, b);
     CREATE TABLE c(x, y REFERENCES p(b));
