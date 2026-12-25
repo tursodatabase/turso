@@ -119,6 +119,35 @@ fn parameter_of_a_domain_type_is_checked_by_the_domain() {
 }
 
 #[test]
+fn check_of_a_domain_follows_a_change_by_another_client() {
+    let server = TestServer::start();
+    let mut client1 = server.connect();
+    let mut client2 = server.connect();
+    let function = |limit: i32| {
+        format!("CREATE OR REPLACE FUNCTION public.lower_limit() RETURNS int LANGUAGE sql AS 'SELECT {limit}'")
+    };
+    query(&mut client1, &function(0));
+    query(
+        &mut client1,
+        "CREATE DOMAIN above AS int CHECK (VALUE > public.lower_limit())",
+    );
+    query(&mut client1, "CREATE TABLE t (a above)");
+    let mut insert_5 = || {
+        let sql = "INSERT INTO t VALUES ($1) RETURNING a";
+        answer_with_parameter(&mut client1, sql, Some((0, b"5".to_vec())))
+    };
+
+    assert_eq!(insert_5(), "5");
+    query(&mut client2, &function(10));
+    assert_eq!(
+        insert_5(),
+        r#"23514 value for domain above violates check constraint "above_check""#
+    );
+    query(&mut client2, &function(1));
+    assert_eq!(insert_5(), "5");
+}
+
+#[test]
 fn schema_created_by_one_client_is_visible_to_another() {
     let server = TestServer::start();
     let mut client1 = server.connect();

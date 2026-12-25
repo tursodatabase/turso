@@ -4166,6 +4166,59 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
+    /// `Ok` when the session of `connection` has a current cast to the domain `pos`.
+    fn kept_cast(connection: &PgConnection) -> Result<(), turso_core::LimboError> {
+        let inner = connection.inner();
+        let mut oid = connection.prepare("SELECT 'pos'::regtype::oid").unwrap();
+        let oid = oid.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+        let state = super::session_state(inner).unwrap();
+        let compile = || {
+            Err(turso_core::LimboError::InternalError(
+                "compiles".to_string(),
+            ))
+        };
+        state
+            .domain_cast(inner, oid.try_into().unwrap(), compile)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn session_keeps_the_check_of_a_domain_until_the_catalog_or_a_setting_changes() {
+        let connection = connect_without_mvcc();
+        let read = || connection.execute("SELECT '{1}'::pos[]").unwrap();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("CREATE TABLE t (a int)").unwrap();
+        assert!(kept_cast(&connection).is_err());
+        read();
+        connection.execute("INSERT INTO t VALUES (1)").unwrap();
+        kept_cast(&connection).unwrap();
+        for change in [
+            "CREATE DOMAIN other AS int",
+            "SET search_path TO public",
+            "SET ROLE postgres",
+        ] {
+            connection.execute(change).unwrap();
+            assert!(kept_cast(&connection).is_err(), "{change}");
+            read();
+            kept_cast(&connection).unwrap();
+        }
+    }
+
+    #[test]
+    fn kept_check_of_a_domain_does_not_keep_the_connection() {
+        let connection = connect_without_mvcc();
+        connection
+            .execute("CREATE DOMAIN pos AS int CHECK (VALUE > 0)")
+            .unwrap();
+        connection.execute("SELECT '{1}'::pos[]").unwrap();
+        kept_cast(&connection).unwrap();
+        let inner = Arc::downgrade(connection.inner());
+        drop(connection);
+        assert!(inner.upgrade().is_none());
+    }
+
     /// The atttypid, atttypmod and attcollation of each column of `t`, before and after a reopen.
     /// Each test needs its own `path`, because the process keeps open databases by path.
     fn column_types_before_and_after_reopen(path: &str, ddl: &str) -> [Vec<String>; 2] {

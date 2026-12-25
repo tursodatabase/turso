@@ -5,8 +5,6 @@
 //! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
 use std::cell::RefCell;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::functions::arrayfuncs::{
@@ -33,7 +31,7 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, PreparedExpression, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -196,23 +194,16 @@ impl CatalogLookup for ConnectionSession<'_> {
 }
 
 /// Runs the CHECK constraints of domains for the ports that read a value of a domain.
-/// Example: `array_in` for `'{1,2}'::posint[]`. It lives as long as one call, and compiles the
-/// constraints of a domain once for all elements.
+/// Example: `array_in` for `'{1,2}'::posint[]`. The session keeps the compiled constraints.
 pub(crate) struct DomainChecks<'a> {
     connection: &'a Arc<Connection>,
     /// The times of the calling statement, for a constraint such as `VALUE <= now()`.
     times: turso_core::StatementTimes,
-    /// The cast of `$1` to each domain, such as `$1::posint`.
-    casts: RefCell<HashMap<Oid, PreparedExpression>>,
 }
 
 impl<'a> DomainChecks<'a> {
     pub(crate) fn new(connection: &'a Arc<Connection>, times: turso_core::StatementTimes) -> Self {
-        Self {
-            connection,
-            times,
-            casts: RefCell::default(),
-        }
+        Self { connection, times }
     }
 
     /// See [SessionState::check_domain_value].
@@ -231,15 +222,10 @@ impl<'a> DomainChecks<'a> {
                 "a check of a domain that reads a value of the same domain is not supported",
             ));
         };
-        let mut casts = self.casts.borrow_mut();
-        let cast = match casts.entry(domain) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
-                self.connection
-                    .prepare_expression(&self.cast_to(domain)?, self.times)?,
-            ),
-        };
-        cast.run(value.clone())?;
+        let cast = state.domain_cast(self.connection, domain, || {
+            self.connection.prepare_expression(&self.cast_to(domain)?)
+        })?;
+        cast.run(self.connection, value.clone(), self.times)?;
         Ok(())
     }
 

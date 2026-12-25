@@ -10,6 +10,8 @@ use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
 use crate::functions::bool::parse_bool;
 use crate::functions::session::Attribute;
+use crate::typer::PgTyper;
+use turso_core::dialect::PreparedExpression;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -38,6 +40,7 @@ pub(crate) struct PgSessionState {
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
     /// The domains whose CHECK constraints run now for a value that a function reads.
     checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    domain_casts: Mutex<DomainCasts>,
     backend_pid: BackendPid,
     record_types: Mutex<RecordTypes>,
 }
@@ -53,6 +56,16 @@ impl Default for BackendPid {
         // From 1 to i32::MAX, and then from 1 again.
         Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
     }
+}
+
+/// The compiled casts that run the constraints of domains, such as `$1::posint`: the part of
+/// PostgreSQL's `typcache.c` that keeps the constraints of a domain for the session.
+#[derive(Default)]
+struct DomainCasts {
+    /// The catalog that the casts were compiled with. A change of the catalog makes a new typer,
+    /// so the casts are current while the schema has this one.
+    typer: Option<Arc<PgTyper>>,
+    by_domain: HashMap<turso_pg_catalog::Oid, PreparedExpression>,
 }
 
 /// The run of a domain's CHECK constraints ([`PgSessionState::start_domain_check`]).
@@ -90,6 +103,42 @@ impl PgSessionState {
         }
         checked.push(domain);
         Some(DomainCheckRun(self))
+    }
+
+    /// The cast of `$1` to `domain`. `compile` makes it when the session has no current one.
+    pub(crate) fn domain_cast(
+        &self,
+        connection: &Connection,
+        domain: turso_pg_catalog::Oid,
+        compile: impl FnOnce() -> turso_core::Result<PreparedExpression>,
+    ) -> turso_core::Result<PreparedExpression> {
+        let typer = connection.with_schema(turso_core::MAIN_DB_ID, |schema| {
+            let state = crate::schema_state::schema_state(schema);
+            state
+                .expect("a domain is in the schema state")
+                .typer()
+                .clone()
+        });
+        let is_current = |casts: &DomainCasts| {
+            let kept = casts.typer.as_ref();
+            kept.is_some_and(|kept| Arc::ptr_eq(kept, &typer))
+        };
+        let casts = self.domain_casts.lock().unwrap();
+        if let Some(cast) = casts.by_domain.get(&domain) {
+            if is_current(&casts) && cast.matches_settings_of(connection) {
+                return Ok(cast.clone());
+            }
+        }
+        // To compile a constraint can read a value of another domain, which calls this function.
+        drop(casts);
+        let cast = compile()?;
+        let mut casts = self.domain_casts.lock().unwrap();
+        if !is_current(&casts) {
+            casts.by_domain.clear();
+            casts.typer = Some(typer);
+        }
+        casts.by_domain.insert(domain, cast.clone());
+        Ok(cast)
     }
 
     /// Keeps what the CREATE FUNCTION statement with the text `sql`

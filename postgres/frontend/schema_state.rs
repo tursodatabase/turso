@@ -56,7 +56,7 @@ pub(crate) struct SchemaState {
 }
 
 impl SchemaState {
-    pub(crate) fn typer(&self) -> &PgTyper {
+    pub(crate) fn typer(&self) -> &Arc<PgTyper> {
         &self.typer
     }
 
