@@ -59,8 +59,6 @@ pub(crate) struct ConnectionSession<'a> {
     /// The connection that runs the CHECK constraints of domains. None for a session that reads no
     /// value of a user's type ([Self::of]).
     checking_connection: Option<&'a Arc<Connection>>,
-    /// Built at the first check, because most calls do none.
-    domain_checks: std::cell::OnceCell<Box<DomainChecks<'a>>>,
     /// Built at the first lookup, because most ports do none.
     lookups: std::cell::OnceCell<CatalogSession>,
 }
@@ -74,7 +72,6 @@ impl<'a> ConnectionSession<'a> {
             connection,
             times: None,
             checking_connection: None,
-            domain_checks: std::cell::OnceCell::new(),
             lookups: std::cell::OnceCell::new(),
         })
     }
@@ -152,13 +149,10 @@ impl SessionState for ConnectionSession<'_> {
     }
 
     fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
-        let checks = self.domain_checks.get_or_init(|| {
-            let (Some(connection), Some(times)) = (self.checking_connection, self.times) else {
-                unreachable!("code that reads the catalog reads no value of a domain");
-            };
-            Box::new(DomainChecks::new(connection, times))
-        });
-        checks.check(domain, value)
+        let (Some(connection), Some(times)) = (self.checking_connection, self.times) else {
+            unreachable!("code that reads the catalog reads no value of a domain");
+        };
+        DomainChecks::new(connection, times).check(domain, value)
     }
 }
 
