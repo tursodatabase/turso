@@ -87,7 +87,9 @@ test-sqltest-pg:
 	@make -C postgres/conformance run
 .PHONY: test-sqltest-pg
 
+# With debug_in_debug, mimalloc reports each pointer that it did not allocate.
 test-extensions: build uv-sync-test
+	cargo build --features mimalloc/debug_in_debug
 	RUST_LOG=$(RUST_LOG) uv run --package turso_test test-extensions
 .PHONY: test-extensions
 
