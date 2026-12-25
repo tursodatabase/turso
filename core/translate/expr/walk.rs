@@ -465,6 +465,7 @@ pub fn expr_references_any_subquery(expr: &ast::Expr) -> bool {
 pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableReferences) -> bool {
     let mut has_outer_ref = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
+        has_outer_ref |= expr.is_aggregate_of_enclosing_query();
         if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = expr {
             has_outer_ref |= table_references
                 .find_outer_query_ref_by_internal_id(*table)

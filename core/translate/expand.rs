@@ -27,7 +27,7 @@ use super::{
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
         JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
-        TableReferences, WhereTerm, WhereTermOrigin,
+        SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select, bind_select_arms},
@@ -1306,10 +1306,11 @@ fn parse_function_table(
     let argument_scope = BindScope {
         query: Some(&arguments_query),
         completion: crate::translate::expr::FinishMode::ByCaller,
-        // An argument can call an aggregate of an enclosing query, as in
-        // `SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM t`.
+        // An argument can call an aggregate that an enclosing query computes, as in
+        // `SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM t`. Binding refuses
+        // an aggregate of this FROM clause's own query, because `computes_aggregates` is false.
         allows_aggregates: true,
-        clause: crate::translate::plan::SubqueryOrigin::FromFunction,
+        clause: SubqueryOrigin::FromFunction,
         // `from_scope` is the clause that encloses the query of this FROM clause.
         ..from_scope.nested()
     };

@@ -55,7 +55,7 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
         ),
         Refusal::AggregateNotAllowed { clause, .. } => {
             let message = match clause {
-                Some("JOIN/USING") => {
+                Some("JOIN/ON" | "JOIN/USING") => {
                     "aggregate functions are not allowed in JOIN conditions".to_string()
                 }
                 Some(clause) => format!("aggregate functions are not allowed in {clause}"),

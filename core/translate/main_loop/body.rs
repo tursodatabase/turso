@@ -473,6 +473,9 @@ fn condition_operands_are_available(
 ) -> Result<bool> {
     let mut ok = true;
     walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if e.is_aggregate_of_enclosing_query() {
+            return Ok(WalkControl::SkipChildren);
+        }
         if let Expr::SubqueryResult { .. } = e {
             if !allowed.contains_all_set_bits_of(&table_mask_from_expr(
                 e,

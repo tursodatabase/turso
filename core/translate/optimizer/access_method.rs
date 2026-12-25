@@ -24,7 +24,7 @@ use crate::translate::plan::{
     plan_has_outer_scope_dependency, BitSet, HashJoinKey, HashJoinType, JoinInfo, JoinOrigin,
     NonFromClauseSubquery, Plan, SetOperation, SubqueryState, TableReferences, WhereTerm,
 };
-use crate::translate::planner::table_mask_from_expr;
+use crate::translate::planner::{expr_reads_an_outer_query, table_mask_from_expr};
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::hash_table::DEFAULT_MEM_BUDGET;
@@ -1568,6 +1568,8 @@ pub(super) fn tables_in_hashable_equal_test(
     };
     // A subquery in a key can read other tables of the join. The key is computed
     // in the loop of its own table, before the loops of those tables run.
+    // The hash table is built once, so a key cannot read a value of an enclosing
+    // query, which can change each time the subquery runs.
     let reads_only = |side: &ast::Expr, table: TableInternalId| -> Result<bool> {
         let Some(table_idx) = tables
             .joined_tables()
@@ -1576,7 +1578,10 @@ pub(super) fn tables_in_hashable_equal_test(
         else {
             return Ok(false);
         };
-        Ok(table_mask_from_expr(side, tables, subqueries)?.is_only(table_idx))
+        Ok(
+            table_mask_from_expr(side, tables, subqueries)?.is_only(table_idx)
+                && !expr_reads_an_outer_query(side, tables, subqueries)?,
+        )
     };
     if !reads_only(left, left_table)? || !reads_only(right, right_table)? {
         return Ok(None);

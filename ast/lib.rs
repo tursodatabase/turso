@@ -919,6 +919,24 @@ impl Expr {
         }
     }
 
+    /// True for an aggregate call that an enclosing query computes, such as `max(t.id)` in
+    /// `SELECT (SELECT count(*) FROM w WHERE w.a > max(t.id)) FROM t`. The query that contains the
+    /// call only reads its value: the arguments read no table of that query, and a subquery in
+    /// them belongs to the enclosing query.
+    /// An untyped call is an [Expr::AggregateOfEnclosingQuery], and a typed one is a
+    /// [Typed::Aggregate] with `levels_up` above 0.
+    /// Ask it only of an expression of the query that contains the call. The enclosing query's own
+    /// list of aggregates keeps a copy of a typed call with its `levels_up`.
+    pub fn is_aggregate_of_enclosing_query(&self) -> bool {
+        match self {
+            Expr::AggregateOfEnclosingQuery { .. } => true,
+            Expr::Typed(typed) => {
+                matches!(&**typed, Typed::Aggregate { levels_up, .. } if *levels_up > 0)
+            }
+            _ => false,
+        }
+    }
+
     /// The value in `register`.
     pub fn register(register: usize) -> Expr {
         Expr::Register { register }
