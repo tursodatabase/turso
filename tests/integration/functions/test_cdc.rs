@@ -1966,6 +1966,84 @@ fn test_cdc_mvcc_failed_insert_then_empty_commit(db: TempDatabase) {
     );
 }
 
+/// Whether each CDC row belongs to the transaction of the first row, and its
+/// change type, table and rowid.
+const CDC_TXN_ROWS: &str = "SELECT change_txn_id = (SELECT min(change_id) FROM turso_cdc), \
+                            change_type, table_name, id FROM turso_cdc ORDER BY change_id";
+
+/// A statement that fails in an explicit transaction leaves no CDC rows. If the
+/// transaction captured nothing else, COMMIT writes no COMMIT record.
+#[turso_macros::test(mvcc)]
+fn test_cdc_v2_no_commit_record_after_only_failed_statement(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("CREATE TEMP TABLE src (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO src VALUES (1)").unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER copy AFTER INSERT ON src BEGIN \
+         INSERT INTO t VALUES (new.x + 10); END",
+    )
+    .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+
+    for failing_sql in [
+        "INSERT INTO t VALUES (2), (1)",
+        // The trigger captures a change to `t` before the second row fails.
+        "INSERT INTO src VALUES (2), (1)",
+    ] {
+        conn.execute("BEGIN").unwrap();
+        conn.execute(failing_sql)
+            .expect_err("the second row must violate the UNIQUE constraint");
+        conn.execute("COMMIT").unwrap();
+        assert_that!(limbo_exec_rows(&conn, CDC_TXN_ROWS))
+            .named(failing_sql)
+            .is_empty();
+    }
+}
+
+/// The rows captured before and after a failed statement share one transaction
+/// id with the COMMIT record. This fails if the undo of the statement sets the
+/// id to -1 instead of the value from before the statement.
+#[turso_macros::test(mvcc)]
+fn test_cdc_v2_txn_id_around_failed_statement(db: TempDatabase) {
+    let row = |x| {
+        vec![
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Text("t".to_string()),
+            Value::Integer(x),
+        ]
+    };
+    let commit = vec![
+        Value::Integer(1),
+        Value::Integer(2),
+        Value::Null,
+        Value::Null,
+    ];
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (2), (1)").unwrap_err();
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    conn.execute("INSERT INTO t VALUES (4), (1)").unwrap_err();
+    conn.execute("INSERT INTO t VALUES (5)").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        limbo_exec_rows(&conn, CDC_TXN_ROWS),
+        vec![row(3), row(5), commit]
+    );
+}
+
 /// Regression test for https://github.com/tursodatabase/turso/issues/7677.
 ///
 /// With CDC v2 enabled, an explicit COMMIT emits a CDC commit record. For a transaction that

@@ -154,8 +154,7 @@ impl TempDbContext {
 }
 
 /// The foreign key violations that a transaction counts until COMMIT, one
-/// count for each [DeferredFkCounter]. Savepoints and statements keep a copy
-/// and give it back when they roll back.
+/// count for each [DeferredFkCounter].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DeferredFkViolations {
     deferred_keys: isize,
@@ -169,11 +168,30 @@ impl DeferredFkViolations {
     }
 }
 
+/// The values of the connection that depend on the changes of its transaction.
+/// Savepoints and statements keep a copy and give it back when they roll back.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RollbackState {
+    deferred_fk_violations: DeferredFkViolations,
+    /// A rollback also removes CDC rows. If the id of removed rows stays set,
+    /// COMMIT writes a COMMIT record for a transaction without changes.
+    cdc_transaction_id: i64,
+}
+
+impl Default for RollbackState {
+    fn default() -> Self {
+        Self {
+            deferred_fk_violations: DeferredFkViolations::default(),
+            cdc_transaction_id: -1,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: DeferredFkViolations,
+    pub(crate) rollback_state: RollbackState,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -2069,9 +2087,21 @@ impl Connection {
         }
     }
 
-    /// Gives back the violations that a savepoint or a statement saved when
-    /// it started.
-    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
+    pub(crate) fn rollback_state(&self) -> RollbackState {
+        RollbackState {
+            deferred_fk_violations: self.deferred_fk_violations(),
+            cdc_transaction_id: self.get_cdc_transaction_id(),
+        }
+    }
+
+    /// Gives back the values that a savepoint or a statement saved when it
+    /// started.
+    pub(crate) fn restore_rollback_state(&self, state: RollbackState) {
+        self.restore_deferred_fk_violations(state.deferred_fk_violations);
+        self.set_cdc_transaction_id(state.cdc_transaction_id);
+    }
+
+    fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
         self.fk_deferred_violations_of_deferred_keys
             .store(violations.deferred_keys, Ordering::Release);
         self.fk_deferred_violations_of_immediate_keys
@@ -5418,6 +5448,7 @@ impl Connection {
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.restore_rollback_state(frame.rollback_state);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
