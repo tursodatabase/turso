@@ -974,10 +974,11 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
 // ──────────────────────────────────────────────────────────
 
 /// `nextval()` compiles to custom bytecode (`SequenceComputeNext`) instead of
-/// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
-/// statement that calls `nextval()` — directly, through a column DEFAULT, or
-/// inside a trigger — must require a statement journal, while a single-row
-/// INSERT without triggers still skips it (matching `Insn::Function`).
+/// `Insn::Function`, so it must taint `may_abort` explicitly. Every statement
+/// that calls `nextval()` — directly, through a column DEFAULT, or inside a
+/// trigger — must require a statement journal. A one-row statement needs it
+/// too, because `nextval()` writes a row of the sequence's table before the
+/// statement writes its own row.
 #[turso_macros::test(mvcc)]
 fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -1014,9 +1015,18 @@ fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> any
         "DELETE FROM t WHERE nextval('s') > 0"
     ));
     assert!(needs_stmt_journal(&conn, "INSERT INTO t_trig VALUES (1)"));
-    assert!(!needs_stmt_journal(
+    assert!(needs_stmt_journal(
         &conn,
         "INSERT INTO t VALUES (nextval('s'))"
+    ));
+    assert!(needs_stmt_journal(&conn, "INSERT INTO t_def(b) VALUES (1)"));
+    assert!(needs_stmt_journal(
+        &conn,
+        "UPDATE t SET a = nextval('s') WHERE rowid = 1"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "DELETE FROM t WHERE rowid = 1 AND nextval('s') > 0"
     ));
     Ok(())
 }
@@ -1117,6 +1127,57 @@ fn nextval_exhaustion_rolls_back_statement_changes(tmp_db: TempDatabase) -> anyh
     assert!(query_rows(&conn, "SELECT a FROM t_trig").is_empty());
     assert!(query_rows(&conn, "SELECT x FROM t_log").is_empty());
 
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+/// Inside an explicit transaction, a one-row statement that fails after
+/// `nextval()` or `setval()` wrote must undo that write: the next `nextval()`
+/// returns the same value again, the row is not written, and the transaction stays open.
+#[turso_macros::test]
+fn one_row_statement_failure_rolls_back_sequence_write(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a, b)")?;
+    conn.execute("INSERT INTO t VALUES (0, 0)")?;
+    conn.execute("CREATE TABLE u(a INTEGER PRIMARY KEY, b NOT NULL)")?;
+    conn.execute("INSERT INTO u VALUES (1, 1)")?;
+    // A second nextval('s_max') fails after nextval('s') wrote.
+    conn.execute("CREATE SEQUENCE s_max MAXVALUE 2")?;
+    conn.execute("SELECT nextval('s_max'), nextval('s_max')")?;
+
+    let failing = [
+        "INSERT INTO t VALUES (nextval('s'), nextval('s_max'))",
+        "UPDATE t SET a = nextval('s') + nextval('s_max') WHERE rowid = 1",
+        "DELETE FROM t WHERE rowid = 1 AND nextval('s') + nextval('s_max') > 0",
+        // UNIQUE constraint on the INTEGER PRIMARY KEY.
+        "INSERT INTO u VALUES (nextval('s'), 1)",
+        // NOT NULL constraint.
+        "INSERT INTO u VALUES (nextval('s') + 1, NULL)",
+        // setval() writes the sequence row too, then abs() overflows.
+        "INSERT INTO t VALUES (setval('s', 10), abs(-9223372036854775807 - 1))",
+        "UPDATE t SET a = setval('s', 10) + abs(-9223372036854775807 - 1) WHERE rowid = 1",
+        "INSERT INTO u VALUES (setval('s', 1), 1)",
+    ];
+    for sql in failing {
+        conn.execute("CREATE SEQUENCE s")?;
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO t VALUES (99, 99)")?;
+        assert!(conn.execute(sql).is_err(), "{sql}");
+        assert_eq!(query_rows(&conn, "SELECT nextval('s')"), vec!["1"], "{sql}");
+        conn.execute("COMMIT")?;
+        assert_eq!(
+            query_rows(&conn, "SELECT a, b FROM t ORDER BY rowid"),
+            vec!["0|0", "99|99"],
+            "{sql}"
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT a, b FROM u"),
+            vec!["1|1"],
+            "{sql}"
+        );
+        conn.execute("DELETE FROM t WHERE a = 99")?;
+        conn.execute("DROP SEQUENCE s")?;
+    }
     assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
     Ok(())
 }
