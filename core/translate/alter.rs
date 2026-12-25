@@ -1243,7 +1243,6 @@ pub(super) fn translate_alter_table(
             let new_name = new_name.as_str();
             let normalized_old_name = normalize_ident(resolver.schema().ident_rules(), table_name);
             let normalized_new_name = normalize_ident(resolver.schema().ident_rules(), new_name);
-            let mut temp_triggers_to_rewrite: Vec<TempTriggerOfRenamedTable> = Vec::new();
 
             // Under a dialect whose relation names are unique across kinds,
             // a name any relation has is taken, as for CREATE.
@@ -1262,67 +1261,14 @@ pub(super) fn translate_alter_table(
                 )));
             }
 
-            let unqualified_temp_names_table =
-                unqualified_temp_name_finds(resolver, &normalized_old_name, namespace);
-
-            for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
-                if let Some(missing_table) = validate_trigger_table_refs_after_rename(
-                    &trigger_entry.trigger,
-                    &normalized_old_name,
-                    resolver,
-                    trigger_entry.namespace.database_id,
-                    database_id,
-                )? {
-                    return Err(LimboError::UndefinedTable(format!(
-                        "error in trigger {}: no such table: {}",
-                        trigger_entry.trigger.name, missing_table
-                    )));
-                }
-                if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
-                    // Pass the renamed database's NAME so the rewrite
-                    // only touches triggers whose `tbl_name.namespace`
-                    // actually points at the db we are renaming in
-                    // (or is unqualified). Otherwise a temp trigger
-                    // referencing `aux.t` would be wrongly rewritten
-                    // during `ALTER TABLE main.t RENAME TO ...`.
-                    let renamed_db_name = resolver
-                        .namespace_name(database_id)
-                        .unwrap_or_else(|| "main".to_string());
-                    let (new_sql, is_on_the_table) = rewrite_trigger_sql_for_table_rename(
-                        connection.dialect().as_ref(),
-                        &trigger_entry.trigger.sql,
-                        table_name,
-                        new_name,
-                        &renamed_db_name,
-                        unqualified_temp_names_table,
-                    )?;
-                    if new_sql != trigger_entry.trigger.sql {
-                        temp_triggers_to_rewrite.push(TempTriggerOfRenamedTable {
-                            name: trigger_entry.trigger.name.clone(),
-                            sql: new_sql,
-                            is_on_the_table,
-                        });
-                    }
-                }
-            }
-
-            // As in SQLite, a TEMP view that reads the table gets the new
-            // name too.
-            let temp_views_to_rewrite = temp_views_of_renamed_table(
-                connection.dialect().as_ref(),
+            let temp_changes = temp_changes_of_renamed_table(
+                program,
                 resolver,
-                database_id,
-                &normalized_old_name,
+                connection.dialect().as_ref(),
+                namespace,
+                table_name,
                 new_name,
-                unqualified_temp_names_table,
             )?;
-
-            let temp_schema_version =
-                if !temp_triggers_to_rewrite.is_empty() || !temp_views_to_rewrite.is_empty() {
-                    Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
-                } else {
-                    None
-                };
 
             let mangled_new_name = resolver.mangle_name(namespace, &normalized_new_name);
             let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -1339,13 +1285,13 @@ pub(super) fn translate_alter_table(
                     indexes: &table_indexes,
                     stored_old_name: &mangled_table_name,
                     stored_new_name: &mangled_new_name,
-                    temp_triggers: &temp_triggers_to_rewrite,
-                    temp_views: &temp_views_to_rewrite,
+                    temp_triggers: &temp_changes.triggers,
+                    temp_views: &temp_changes.views,
                     statement: input,
                 }),
             )?;
 
-            if let Some(temp_schema_version) = temp_schema_version {
+            if let Some(temp_schema_version) = temp_changes.temp_schema_version {
                 program.emit_insn(Insn::SetCookie {
                     db: crate::TEMP_DB_ID,
                     cookie: Cookie::SchemaVersion,
@@ -1367,7 +1313,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     from: table_name.to_owned(),
                     to: new_name.to_owned(),
-                    unqualified_temp_names_table,
+                    unqualified_temp_names_table: temp_changes.unqualified_temp_names_table,
                 }),
             });
         }
@@ -3021,20 +2967,17 @@ fn translate_rename_virtual_table(
         new_name_reg,
     });
     let old_name_norm = normalize_ident(resolver.schema().ident_rules(), old_name);
-    // As in SQLite, a TEMP view that reads the table gets the new name too.
-    let temp_views_to_rewrite = temp_views_of_renamed_table(
-        connection.dialect().as_ref(),
+    // As in SQLite, the TEMP triggers and views that name the table get the
+    // new name too, and a trigger that names a missing table stops the
+    // rename, as for a table.
+    let temp_changes = temp_changes_of_renamed_table(
+        program,
         resolver,
-        database_id,
-        &old_name_norm,
+        connection.dialect().as_ref(),
+        namespace,
+        old_name,
         new_name.as_str(),
-        unqualified_temp_name_finds(resolver, &old_name_norm, namespace),
     )?;
-    let temp_schema_version = if temp_views_to_rewrite.is_empty() {
-        None
-    } else {
-        Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
-    };
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
         program,
@@ -3049,14 +2992,14 @@ fn translate_rename_virtual_table(
             indexes: &[],
             stored_old_name: &old_name_norm,
             stored_new_name: &new_name_norm,
-            temp_triggers: &[],
-            temp_views: &temp_views_to_rewrite,
+            temp_triggers: &temp_changes.triggers,
+            temp_views: &temp_changes.views,
             statement: input,
         }),
     )?;
     let schema_cur = cmd_context.sqlite_schema_cursor(program);
 
-    if let Some(temp_schema_version) = temp_schema_version {
+    if let Some(temp_schema_version) = temp_changes.temp_schema_version {
         program.emit_insn(Insn::SetCookie {
             db: crate::TEMP_DB_ID,
             cookie: Cookie::SchemaVersion,
@@ -3079,11 +3022,7 @@ fn translate_rename_virtual_table(
             namespace: namespace.id,
             from: old_name.to_owned(),
             to: new_name_norm,
-            unqualified_temp_names_table: unqualified_temp_name_finds(
-                resolver,
-                &old_name_norm,
-                namespace,
-            ),
+            unqualified_temp_names_table: temp_changes.unqualified_temp_names_table,
         }),
     });
 
@@ -3095,6 +3034,80 @@ fn translate_rename_virtual_table(
     });
 
     Ok(())
+}
+
+/// What RENAME TO of a table changes in temp, see
+/// [temp_changes_of_renamed_table].
+struct TempChangesOfRenamedTable {
+    /// Whether a TEMP view or trigger that names the table without a
+    /// database name names this table, see [unqualified_temp_name_finds].
+    unqualified_temp_names_table: bool,
+    /// The TEMP triggers that name the table, with their new text.
+    triggers: Vec<TempTriggerOfRenamedTable>,
+    /// The TEMP views that read the table, with their new text.
+    views: Vec<RewrittenView>,
+    /// The schema version of temp, when the rename writes temp.
+    temp_schema_version: Option<u32>,
+}
+
+/// The changes in temp of RENAME TO of the table `old_name` of `namespace`
+/// to `new_name`, for a table and for a virtual table. As in SQLite, it
+/// first refuses the rename when a trigger names a table that does not
+/// exist. When a TEMP trigger or view changes, `program` starts a write of
+/// temp.
+fn temp_changes_of_renamed_table(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    dialect: &dyn crate::dialect::Dialect,
+    namespace: NamespaceRef,
+    old_name: &str,
+    new_name: &str,
+) -> Result<TempChangesOfRenamedTable> {
+    let old_name_norm = normalize_ident(resolver.schema().ident_rules(), old_name);
+    for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
+        if let Some(missing_table) = validate_trigger_table_refs_after_rename(
+            &trigger_entry.trigger,
+            &old_name_norm,
+            resolver,
+            trigger_entry.namespace.database_id,
+            namespace.database_id,
+        )? {
+            return Err(LimboError::UndefinedTable(format!(
+                "error in trigger {}: no such table: {}",
+                trigger_entry.trigger.name, missing_table
+            )));
+        }
+    }
+    let unqualified_temp_names_table =
+        unqualified_temp_name_finds(resolver, &old_name_norm, namespace);
+    let triggers = temp_triggers_of_renamed_table(
+        dialect,
+        resolver,
+        namespace,
+        old_name,
+        new_name,
+        unqualified_temp_names_table,
+    )?;
+    // As in SQLite, a TEMP view that reads the table gets the new name too.
+    let views = temp_views_of_renamed_table(
+        dialect,
+        resolver,
+        namespace.database_id,
+        &old_name_norm,
+        new_name,
+        unqualified_temp_names_table,
+    )?;
+    let temp_schema_version = if triggers.is_empty() && views.is_empty() {
+        None
+    } else {
+        Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
+    };
+    Ok(TempChangesOfRenamedTable {
+        unqualified_temp_names_table,
+        triggers,
+        views,
+        temp_schema_version,
+    })
 }
 
 /// Whether a TEMP view or trigger that writes `table_name` without a
@@ -3111,6 +3124,48 @@ fn unqualified_temp_name_finds(
 
 /* Triggers must be rewritten when a column is renamed, and DROP COLUMN on table T must be forbidden if any trigger on T references the column.
 Here are some helpers related to that: */
+
+/// The TEMP triggers whose text names the table `table_name` of
+/// `namespace`, with their new text after RENAME TO gives the table the name
+/// `new_name`, see [rewrite_trigger_sql_for_table_rename].
+fn temp_triggers_of_renamed_table(
+    dialect: &dyn crate::dialect::Dialect,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    new_name: &str,
+    unqualified_names_table: bool,
+) -> Result<Vec<TempTriggerOfRenamedTable>> {
+    // Pass the renamed database's NAME so the rewrite only touches triggers
+    // whose `tbl_name.namespace` actually points at the db we are renaming
+    // in (or is unqualified). Otherwise a temp trigger referencing `aux.t`
+    // would be wrongly rewritten during `ALTER TABLE main.t RENAME TO ...`.
+    let renamed_db_name = resolver
+        .namespace_name(namespace.database_id)
+        .unwrap_or_else(|| "main".to_string());
+    let mut rewritten = Vec::new();
+    for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
+        if trigger_entry.namespace.database_id != crate::TEMP_DB_ID {
+            continue;
+        }
+        let (sql, is_on_the_table) = rewrite_trigger_sql_for_table_rename(
+            dialect,
+            &trigger_entry.trigger.sql,
+            table_name,
+            new_name,
+            &renamed_db_name,
+            unqualified_names_table,
+        )?;
+        if sql != trigger_entry.trigger.sql {
+            rewritten.push(TempTriggerOfRenamedTable {
+                name: trigger_entry.trigger.name.clone(),
+                sql,
+                is_on_the_table,
+            });
+        }
+    }
+    Ok(rewritten)
+}
 
 /// The views of temp whose text names the table `old_name` of the database
 /// `database_id`, with their new text after RENAME TO gives the table the
