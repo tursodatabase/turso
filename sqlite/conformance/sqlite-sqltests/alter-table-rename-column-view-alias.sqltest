@@ -2023,6 +2023,107 @@ expect error {
     error in view z after rename: no such column: v.a
 }
 
+# A name that already has the new name, and that the new name makes
+# ambiguous, stops the rename too, as in SQLite. An ORDER BY term that names
+# an alias reads the alias, so it is not ambiguous.
+test rename-column-refuses-a-name-of-the-new-name-that-it-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT (SELECT max(c) FROM t, w) FROM s; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g after rename: ambiguous column name: c
+}
+
+test rename-column-refuses-a-name-of-the-new-name-in-a-when-clause-that-it-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE TRIGGER g AFTER INSERT ON s WHEN (SELECT count(c) FROM t, w) > 0 BEGIN INSERT INTO log VALUES (1); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g after rename: ambiguous column name: c
+}
+
+test rename-column-refuses-a-view-name-of-the-new-name-that-it-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE VIEW z AS SELECT c FROM t, w;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in view z after rename: ambiguous column name: c
+}
+
+test rename-column-keeps-an-order-by-alias-of-the-new-name {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO w VALUES (5, 6), (4, 7);
+    CREATE VIEW z AS SELECT w.c AS c FROM t, w ORDER BY c;
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT w.c AS c FROM t, w ORDER BY c DESC; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT * FROM z;
+    INSERT INTO s VALUES (1);
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    4
+    5
+    5
+    4
+}
+
+# A name that already has the new name, and that reads another column after
+# the rename, as `d` that then reads the column of the view `v`, stops a
+# rename that changes a name through a view, as in SQLite. SQLite does not
+# change `v.a`, which then names no column. Without such a name, SQLite and
+# Turso accept the rename, and `d` then reads the column of `v`.
+test rename-column-refuses-a-name-of-the-new-name-that-then-reads-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE log(x);
+    CREATE TABLE s(y);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT (SELECT max(v.a + d) FROM v) FROM u; END;
+    ALTER TABLE t RENAME COLUMN a TO d;
+}
+expect error {
+    error in trigger g after rename: no such column: v.a
+}
+
+test rename-column-refuses-a-view-name-of-the-new-name-that-then-reads-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW z AS SELECT (SELECT max(v.a + d) FROM v) AS m FROM u;
+    ALTER TABLE t RENAME COLUMN a TO d;
+}
+expect error {
+    error in view z after rename: no such column: v.a
+}
+
+test rename-column-keeps-a-name-of-the-new-name-that-then-reads-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    INSERT INTO t VALUES (1, 10);
+    INSERT INTO u VALUES (7, 3);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW z AS SELECT (SELECT max(d) FROM v) AS m FROM u;
+    ALTER TABLE t RENAME COLUMN a TO d;
+    SELECT * FROM z;
+}
+expect {
+    1
+}
+
 # The rename gives a column of a view the new name before the names of the
 # columns are made unique, as SQLite names the columns of the view again
 # after its rename.

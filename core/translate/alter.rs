@@ -22,9 +22,10 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        check_renamed_name, find_from_item, item_qualifier, rename_identifiers,
-        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
-        FoundFromItem, RenameFromItem, RenamedName,
+        check_name_of_new_column, check_renamed_name, find_from_item, item_qualifier,
+        order_by_term_looks_up_names, rename_identifiers, rewrite_check_expr_table_refs,
+        rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas, FoundFromItem, NewNameChecks,
+        RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -3275,6 +3276,7 @@ fn rewrite_trigger_sql_for_column_rename(
         }
     }
 
+    let new_name_checks = NewNameChecks::default();
     let rename = TriggerColumnRename {
         mode: ColumnRenameMode::Rewrite {
             new_col_norm: &new_col_norm,
@@ -3288,6 +3290,8 @@ fn rewrite_trigger_sql_for_column_rename(
         old_col_norm: &old_col_norm,
         database_id: trigger_database_id,
         resolver,
+        new_name_checks: &new_name_checks,
+        checks_new_names: true,
     };
     // The rename changes `NEW.a` and `OLD.a` in the WHEN clause, also in
     // its subqueries, and the names of the FROM items of its subqueries.
@@ -3308,6 +3312,7 @@ fn rewrite_trigger_sql_for_column_rename(
         rename.trigger_cmd(&mut cmd)?;
         new_commands.push(cmd);
     }
+    new_name_checks.check()?;
 
     rename.validate_trigger(&new_event, new_when_clause.as_deref(), &new_commands)?;
 
@@ -3538,6 +3543,12 @@ struct TriggerColumnRename<'a> {
     old_col_norm: &'a str,
     database_id: usize,
     resolver: &'a Resolver<'a>,
+    /// The checks of the names of the trigger.
+    new_name_checks: &'a NewNameChecks,
+    /// Whether a name of the new name is checked, see
+    /// [check_name_of_new_column]. SQLite does not look up the name of some
+    /// ORDER BY terms, see [order_by_term_looks_up_names].
+    checks_new_names: bool,
 }
 
 impl TriggerColumnRename<'_> {
@@ -3907,7 +3918,16 @@ impl TriggerColumnRename<'_> {
                 }
                 None => body_target_qualifiers,
             };
-            self.expr(&mut sorted_col.expr, None, target_qualifiers)?;
+            let rename = Self {
+                checks_new_names: self.checks_new_names
+                    && order_by_term_looks_up_names(
+                        self.resolver.schema().ident_rules(),
+                        &select.body,
+                        &sorted_col.expr,
+                    ),
+                ..*self
+            };
+            rename.expr(&mut sorted_col.expr, None, target_qualifiers)?;
         }
 
         if let Some(ref mut limit) = select.limit {
@@ -4366,11 +4386,10 @@ impl TriggerColumnRename<'_> {
                     ast::Expr::DoublyQualified(db, ns, col) => (Some(&*db), &*ns, col),
                     _ => unreachable!("outer match arm only admits (Doubly)Qualified"),
                 };
-                let ns_norm = normalize_ident(rules, ns.as_str());
-
                 if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
-                    return Ok(());
+                    return self.check_new_column_name(db, Some(ns), col, from_target_qualifiers);
                 }
+                let ns_norm = normalize_ident(rules, ns.as_str());
 
                 // SQLite reports unresolvable references as written in the
                 // original expression (e.g. "no such column: t.b"), so keep
@@ -4419,6 +4438,7 @@ impl TriggerColumnRename<'_> {
                                     },
                                     old_col_norm,
                                     new_col_norm,
+                                    self.new_name_checks,
                                 )?;
                                 *col = ast::Name::from_string(new_col_norm);
                             } else {
@@ -4479,7 +4499,7 @@ impl TriggerColumnRename<'_> {
             }
             ast::Expr::Id(col) => {
                 if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
-                    return Ok(());
+                    return self.check_new_column_name(None, None, col, from_target_qualifiers);
                 }
 
                 if let Some((ctx_table, _, is_renaming_ctx)) = context_table {
@@ -4515,6 +4535,7 @@ impl TriggerColumnRename<'_> {
                                 },
                                 old_col_norm,
                                 new_col_norm,
+                                self.new_name_checks,
                             )?;
                         }
                         item.renames_column
@@ -4538,6 +4559,46 @@ impl TriggerColumnRename<'_> {
         }
 
         Ok(())
+    }
+
+    /// Checks the name `col`, with the database qualifier `db` and the table
+    /// qualifier `ns`, when it is a name of the new name, see
+    /// [check_name_of_new_column].
+    fn check_new_column_name(
+        &self,
+        db: Option<&ast::Name>,
+        ns: Option<&ast::Name>,
+        col: &ast::Name,
+        from_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        let rules = self.resolver.schema().ident_rules();
+        let Some(new_col_norm) = self.mode.rewritten_name() else {
+            return Ok(());
+        };
+        if !self.checks_new_names || !crate::schema::ident::same(rules, col.as_str(), new_col_norm)
+        {
+            return Ok(());
+        }
+        let database = db.map(|db| normalize_ident(rules, db.as_str()));
+        let qualifier = ns.map(|ns| normalize_ident(rules, ns.as_str()));
+        let written = [db, ns, Some(col)]
+            .into_iter()
+            .flatten()
+            .map(ast::Name::as_str)
+            .collect::<Vec<_>>()
+            .join(".");
+        check_name_of_new_column(
+            rules,
+            &from_target_qualifiers.lookup_scopes(),
+            &RenamedName {
+                database: database.as_deref(),
+                qualifier: qualifier.as_deref(),
+                written: &written,
+            },
+            self.old_col_norm,
+            new_col_norm,
+            self.new_name_checks,
+        )
     }
 }
 
