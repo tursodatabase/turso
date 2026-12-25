@@ -116,7 +116,8 @@ A database file holds one database. `pg_catalog.pg_database` has a row for it
 with oid 5, the oid of the database `postgres` in PostgreSQL, and the other
 values of that row in PostgreSQL 18. Its name is the name of the file without
 the extension, or `:memory:`, which is also what `current_database()`,
-`current_catalog` and `information_schema` give. The other rows are
+`current_catalog` and `information_schema` give. As every `name` in PostgreSQL,
+it has at most 63 bytes: a longer file name is cut. The other rows are
 `template0` and `template1`. When the file has the name of one of them, such
 as `template1.db`, that row is not listed, so that one row has the name.
 

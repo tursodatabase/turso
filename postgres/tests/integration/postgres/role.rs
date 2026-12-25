@@ -591,7 +591,7 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
     }
 }
 
-fn storage_stats(db: &TempDatabase, conn: &PgConnection) -> turso_core::StorageStats {
+pub(super) fn storage_stats(db: &TempDatabase, conn: &PgConnection) -> turso_core::StorageStats {
     let mut read = conn.inner().storage_stats();
     loop {
         match read.read().unwrap() {

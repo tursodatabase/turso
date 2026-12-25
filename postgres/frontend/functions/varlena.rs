@@ -190,7 +190,7 @@ pub(super) fn palloc(size: u64) -> Result<()> {
 }
 
 /// PostgreSQL's `NAMEDATALEN`: a `name` has less than this number of bytes.
-pub(super) const NAMEDATALEN: usize = 64;
+pub(crate) const NAMEDATALEN: usize = 64;
 
 /// `textin(cstring)`.
 fn textin(call: &Call<'_>) -> Result<Value> {
@@ -1376,7 +1376,7 @@ pub(super) fn pg_mblen(str: &str, at: usize) -> usize {
 /// `pg_mbcliplen` of `src/backend/utils/mb/mbutils.c`: the number of bytes
 /// of the longest start of `mbstr` that has whole characters and not more
 /// than `limit` bytes.
-pub(super) fn pg_mbcliplen(mbstr: &str, limit: usize) -> usize {
+pub(crate) fn pg_mbcliplen(mbstr: &str, limit: usize) -> usize {
     let mut clen = limit.min(mbstr.len());
     while !mbstr.is_char_boundary(clen) {
         clen -= 1;

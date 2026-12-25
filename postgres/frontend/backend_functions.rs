@@ -19,12 +19,13 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::types::Value;
 use turso_core::{ast, NamespaceRef, MAIN_DB_ID};
-use turso_core::{Connection, IOResult, LimboError, Register, Result, Statement};
-use turso_pg_catalog::Oid;
+use turso_core::{Connection, IOResult, LimboError, Register, Result, Statement, StorageStats};
+use turso_pg_catalog::{Oid, MY_DATABASE_ID};
 
 use crate::catalog::{
-    catalog_name_by_oid, current_database_name, pg_get_indexdef, role_name_by_oid, role_oid,
-    role_oid_by_name, schema_name_of, sequence_state_query, IndexDefinitionPart,
+    catalog_name_by_oid, current_database_name, database_exists, database_oid_by_name,
+    pg_get_indexdef, role_name_by_oid, role_oid, role_oid_by_name, schema_name_of,
+    sequence_state_query, IndexDefinitionPart,
 };
 use crate::catalog_functions::{role_name_in, table_is_visible};
 use crate::classes::{class_catalog, role_has_relation_privilege, ClassCatalog};
@@ -37,7 +38,8 @@ use crate::ruleutils::{NamedRelation, PrintMode};
 use crate::runtime::ConnectionSession;
 use crate::settings::{find_parameter, Parameter, SettingScope};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_UNDEFINED_DATABASE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 
 /// The oid of the `name` type.
@@ -95,6 +97,14 @@ pub(crate) const PORTS: &[Port] = &[
     ),
     Port::new("currval_oid", PortFn::Backend(currval)),
     Port::new("pg_is_in_recovery", PortFn::Backend(pg_is_in_recovery)),
+    Port::new(
+        "pg_database_size_oid",
+        PortFn::Backend(pg_database_size_oid),
+    ),
+    Port::new(
+        "pg_database_size_name",
+        PortFn::Backend(pg_database_size_name),
+    ),
     Port::new(
         "pg_get_sequence_data",
         PortFn::BackendRow(pg_get_sequence_data),
@@ -492,4 +502,65 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
         ));
     };
     Ok(datum::text(&text))
+}
+
+/// `pg_database_size(oid)`.
+fn pg_database_size_oid(conn: &Connection, args: &[Register]) -> Result<Value> {
+    let database = datum::get_oid(args[0].get_value());
+
+    if !database_exists(conn, database) {
+        return Err(ereport(
+            ERRCODE_UNDEFINED_OBJECT,
+            format!("database with OID {database} does not exist"),
+        ));
+    }
+
+    calculate_database_size(conn, database)
+}
+
+/// `pg_database_size(name)`.
+fn pg_database_size_name(conn: &Connection, args: &[Register]) -> Result<Value> {
+    let name = datum::get_text(args[0].get_value());
+    let database = database_oid_by_name(conn, name).ok_or_else(|| {
+        ereport(
+            ERRCODE_UNDEFINED_DATABASE,
+            format!("database \"{name}\" does not exist"),
+        )
+    })?;
+
+    calculate_database_size(conn, database)
+}
+
+/// `calculate_database_size` of `dbsize.c`, for a database that `pg_database`
+/// has. NULL for a database without storage, as the callers in PostgreSQL give
+/// for a database without files.
+fn calculate_database_size(conn: &Connection, database: Oid) -> Result<Value> {
+    // FIXME(pg-database-acl): PostgreSQL refuses a role that has no CONNECT
+    // privilege on the database and is not a member of pg_read_all_stats. No
+    // statement changes the privileges on a database here, and the built-in
+    // ones give CONNECT to PUBLIC, so no role is refused. A check of
+    // pg_database.datacl replaces this when GRANT ... ON DATABASE exists.
+    if database != MY_DATABASE_ID {
+        // template0 and template1 are only rows of pg_database: they have no
+        // storage.
+        return Ok(Value::Null);
+    }
+
+    let stats = conn
+        .mvcc_storage_stats()?
+        .ok_or_else(|| not_supported("pg_database_size of a database that is not in MVCC mode"))?;
+    let size = i64::try_from(database_size(&stats))
+        .expect("the pages and the log are files, and a file has fewer than 2^63 bytes");
+
+    Ok(datum::int64(size))
+}
+
+/// The size in bytes that `pg_database_size` gives for the database with the
+/// storage counts `stats`: the pages in use, and the logical log, which holds
+/// the committed changes until a checkpoint has copied them into pages. The
+/// free pages do not count, because the database uses them again before it
+/// grows. An embedder that reads the counts with [`Connection::storage_stats`]
+/// gets the same size from them.
+pub fn database_size(stats: &StorageStats) -> u64 {
+    stats.used_bytes() + stats.logical_log_bytes()
 }

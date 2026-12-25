@@ -3,6 +3,7 @@ use crate::alloc::TryClone;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
 use crate::error::io_error;
 use crate::incremental::view::TransactionChanges;
+use crate::mvcc::database::CheckpointReadLockState;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
@@ -324,7 +325,7 @@ impl Drop for ExplicitCheckpointGuard {
 }
 
 /// How much storage the main database uses, read by
-/// [`Connection::storage_stats`].
+/// [`Connection::storage_stats`] or [`Connection::mvcc_storage_stats`].
 ///
 /// The pages of the database are `file_bytes`, which is `used_bytes` plus
 /// `free_bytes`. The MVCC logical log is not made of pages, so no other
@@ -334,7 +335,7 @@ pub struct StorageStats {
     page_size: u32,
     page_count: u32,
     /// Less than `page_count`, or 0 in a database without pages:
-    /// [`StorageStatsRead::read`] refuses a header that counts otherwise.
+    /// [`StorageStats::checked`] refuses a header that counts otherwise.
     freelist_count: u32,
     logical_log_bytes: u64,
 }
@@ -396,7 +397,7 @@ impl StorageStats {
 pub struct StorageStatsRead {
     connection: Arc<Connection>,
     statement: Option<Statement>,
-    stats: Option<StorageStats>,
+    stats: Option<Result<StorageStats>>,
 }
 
 impl StorageStatsRead {
@@ -408,8 +409,10 @@ impl StorageStatsRead {
     /// on the connection until it returns [`IOResult::Done`] or an error,
     /// or until this value is dropped. Returns [`LimboError::Corrupt`]
     /// when the header counts free pages, but not more pages than free
-    /// pages. That error is about the read only: it does not undo a write
-    /// that the caller made before the read.
+    /// pages. Returns [`LimboError::Busy`] when a checkpoint keeps the read
+    /// transaction from starting, and the busy handler of the connection
+    /// does not wait for it. These errors are about the read only: they do
+    /// not undo a write that the caller made before the read.
     pub fn read(&mut self) -> Result<IOResult<StorageStats>> {
         let statement = match &mut self.statement {
             Some(statement) => statement,
@@ -419,37 +422,112 @@ impl StorageStatsRead {
                 "SELECT * FROM pragma_page_size(), pragma_page_count(), pragma_freelist_count()",
             )?),
         };
+        let connection = &self.connection;
         let stats = &mut self.stats;
         crate::return_if_io!(statement.run_with_row_callback_nonblock(|row| {
             let count = |idx| {
                 u32::try_from(row.get::<i64>(idx)?)
                     .map_err(|_| LimboError::InternalError("negative storage count".to_string()))
             };
-            *stats = Some(StorageStats {
+            let counts = StorageStats {
                 page_size: count(0)?,
                 page_count: count(1)?,
                 freelist_count: count(2)?,
                 logical_log_bytes: 0,
-            });
+            };
+            // Under MVCC, read the size of the log together with the page
+            // counts, while the transaction of the statement keeps a
+            // TRUNCATE checkpoint away. After the statement, a checkpoint
+            // could empty the log, and its rows would be in neither count.
+            // Keep an error until the statement has ended its transaction.
+            *stats = Some(
+                connection
+                    .mvcc_storage_stats()
+                    .map(|mvcc| mvcc.unwrap_or(counts)),
+            );
             Ok(())
         }));
-        let mut stats = self.stats.ok_or_else(|| {
-            LimboError::InternalError("storage stats query returned no row".to_string())
-        })?;
+        let stats = self
+            .stats
+            .take()
+            .ok_or_else(|| {
+                LimboError::InternalError("storage stats query returned no row".to_string())
+            })??
+            .checked()?;
+
+        Ok(IOResult::Done(stats))
+    }
+}
+
+impl Connection {
+    /// The storage counts of the main database, read from the header that
+    /// MVCC keeps in memory. The read does not wait for storage, so a
+    /// function of a running statement can call it. Returns None when the
+    /// database is not in MVCC mode: [`Connection::storage_stats`] reads
+    /// the counts then. Returns [`LimboError::Corrupt`] for the header that
+    /// [`StorageStatsRead::read`] refuses.
+    ///
+    /// The counts are those at the time of the call, also in a transaction:
+    /// they include the commits that other connections made after it
+    /// started. Without a transaction, returns [`LimboError::Busy`] while a
+    /// TRUNCATE checkpoint runs, as a statement that reads a table does.
+    ///
+    /// The experimental passive checkpoint does not wait for transactions,
+    /// so with it the stats are not exact. When it leaves rows that it
+    /// copied in the log, they are in the pages and in the log. When a
+    /// transaction that started before the checkpoint commits after it, the
+    /// commit puts the page counts from before the checkpoint back into the
+    /// header, and the stats miss the copied rows until the next checkpoint.
+    /// `PRAGMA page_count` then gives the old count too.
+    pub fn mvcc_storage_stats(&self) -> Result<Option<StorageStats>> {
+        let Some(mv_store) = self.mv_store_for_db(MAIN_DB_ID) else {
+            return Ok(None);
+        };
+
+        // A TRUNCATE checkpoint counts its pages in the header before it
+        // empties the log. Between these steps the same rows are in both. A
+        // transaction keeps such a checkpoint away. Without one, take the
+        // lock that the start of a transaction takes.
+        let guard = match self.get_mv_tx_id() {
+            Some(_) => CheckpointReadLockState::NotHeld,
+            None => mv_store.try_acquire_checkpoint_read_guard_for_fresh_mvcc_begin()?,
+        };
+        // Read the log first. A passive checkpoint between the two reads
+        // then cannot empty the log before its pages are counted.
+        let logical_log_bytes = mv_store.logical_log_offset();
+        // Not the header of the transaction: a passive checkpoint can have
+        // copied rows out of the log after the transaction started.
+        let stats = mv_store.with_header(
+            |header| StorageStats {
+                page_size: header.page_size.get(),
+                page_count: header.database_size.get(),
+                freelist_count: header.freelist_pages.get(),
+                logical_log_bytes,
+            },
+            None,
+        );
+        mv_store.release_unadopted_checkpoint_read_guard(guard);
+
+        stats?.checked().map(Some)
+    }
+}
+
+impl StorageStats {
+    /// The stats, or [`LimboError::Corrupt`] when the header counts free
+    /// pages, but not more pages than free pages.
+    fn checked(self) -> Result<Self> {
         // Page 1 is never free, so the free pages are fewer than the pages.
         // A database without pages has no free pages. Only a damaged header
         // counts otherwise. Without this check the used pages would be 0
         // or a negative count.
-        if stats.freelist_count != 0 && stats.freelist_count >= stats.page_count {
+        if self.freelist_count != 0 && self.freelist_count >= self.page_count {
             return Err(LimboError::Corrupt(format!(
                 "the header counts {} free pages, but only {} pages",
-                stats.freelist_count, stats.page_count
+                self.freelist_count, self.page_count
             )));
         }
-        if let Some(mv_store) = self.connection.mv_store().as_ref() {
-            stats.logical_log_bytes = mv_store.logical_log_offset();
-        }
-        Ok(IOResult::Done(stats))
+
+        Ok(self)
     }
 }
 
