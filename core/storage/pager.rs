@@ -3560,14 +3560,8 @@ impl Pager {
     ///
     /// This is a blocking alternative to normal `begin_read_tx`.
     ///
-    /// VACUUM runs on an existing database, so page 1 must already be allocated
-    /// and a WAL must be present.
+    /// A WAL must be present.
     pub(crate) fn begin_vacuum_blocking_tx(&self) -> Result<()> {
-        if !self.db_initialized() {
-            return Err(LimboError::InternalError(
-                "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
-            ));
-        }
         let wal = self.wal.as_ref().ok_or_else(|| {
             LimboError::InternalError("begin_vacuum_blocking_tx requires WAL mode".into())
         })?;
