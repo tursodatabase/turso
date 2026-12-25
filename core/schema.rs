@@ -13,7 +13,6 @@ use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
 use crate::translate::expr::{bind_stored_self_reference, walk_expr, SelfReference, WalkControl};
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
-use crate::translate::planner::ROWID_STRS;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
@@ -6446,6 +6445,8 @@ pub(crate) enum ParenthesizedJoinColumnSource {
     RowId {
         database_id: Option<usize>,
         table_name: String,
+        /// [crate::dialect::NameFacts::row_id_names] of the dialect.
+        names: &'static [&'static str],
     },
 }
 
@@ -6466,6 +6467,7 @@ impl ParenthesizedJoinColumnSource {
             | Self::RowId {
                 database_id: saved_database,
                 table_name: saved_table,
+                ..
             } => {
                 database_id.is_none_or(|database| *saved_database == Some(database))
                     && ident::same(rules, saved_table, table_name)
@@ -6482,9 +6484,9 @@ impl ParenthesizedJoinColumnSource {
                 column_name: saved_column,
                 ..
             } => ident::same(rules, saved_column, column_name),
-            Self::RowId { .. } => ROWID_STRS
+            Self::RowId { names, .. } => names
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(column_name)),
+                .any(|name| ident::same(rules, name, column_name)),
         }
     }
 

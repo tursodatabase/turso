@@ -5,7 +5,6 @@ use super::{
     UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::namespace::NamespaceId;
-use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
 /// this dialect takes. Core reads them through [crate::dialect::Dialect::facts].
@@ -57,6 +56,9 @@ pub struct NameFacts {
     /// The names that read the rowid when no column has that name.
     /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
     /// `__turso_rowid`, so there it fails with 42703.
+    ///
+    /// The order is the order in which SQLite looks for a name that no column of a table in a
+    /// parenthesized join has.
     pub row_id_names: &'static [&'static str],
 
     /// Whether binding names stops at the first error. If not, a later error can replace it.
@@ -249,7 +251,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
-        row_id_names: &ROWID_STRS,
+        row_id_names: &["_rowid_", "rowid", "oid"],
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {

@@ -4061,6 +4061,7 @@ mod typing {
                     };
                 }
                 kept @ (Expr::Column { .. }
+                | Expr::RowId { .. }
                 | Expr::IsNull(_)
                 | Expr::NotNull(_)
                 | Expr::SubqueryResult { .. }
@@ -4426,6 +4427,7 @@ mod typing {
                     _ => typed.value_type(BOOL),
                 },
                 Expr::Column { table, column, .. } => context.column_type(*table, *column),
+                Expr::RowId { .. } => plain(INT),
                 Expr::SubqueryResult {
                     subquery_id,
                     lhs: None,
@@ -4710,6 +4712,16 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         ],
         None,
     );
+    check(
+        "SELECT rowid FROM t",
+        &[
+            "type_node RowId",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
 }
 
 /// No hook is called after a typer error.
@@ -4774,11 +4786,6 @@ fn typer_errors_end_the_statement() {
         "SELECT length(a) FROM t",
         &["type_node Column", "call length(integer)"],
         Some("function length(integer) does not exist"),
-    );
-    check(
-        "SELECT rowid FROM t",
-        &["type_node RowId"],
-        Some("the test dialect does not type "),
     );
 }
 
@@ -7678,8 +7685,8 @@ fn plain_with_query_sees_only_the_queries_before_it() {
     );
 }
 
-/// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
-/// has no rowid column, because that column would have no type.
+/// The engine rebuilds the result list of a parenthesized join. The list has a column for
+/// the row id of each table, which `*` does not show.
 #[test]
 fn typer_completes_the_result_list_of_a_parenthesized_join() {
     let (_dialect, _db, conn) =
@@ -7708,12 +7715,10 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
         "SELECT * FROM b JOIN (a JOIN c USING (x)) ON b.y < c.z",
         &["2|'two'|1|3"],
     );
-    // The row id of a table in the join is not a column of the join.
-    let error = typed_error(
-        &conn,
-        "SELECT b.rowid FROM a JOIN (b JOIN c ON b.y < c.z) ON true",
+    check(
+        "SELECT b.rowid, b.y FROM a JOIN (b JOIN c ON c.z < b.y) ON a.x < b.y",
+        &["2|4"],
     );
-    assert!(error.to_string().contains("no such column"), "{error}");
     // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
     for sql in [
         "SELECT * FROM a FULL JOIN c USING (x)",

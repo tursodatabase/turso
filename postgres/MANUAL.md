@@ -730,8 +730,8 @@ an array, use `__turso_rowid IN (SELECT unnest($1::bigint[]))`.
 - A statement cannot write it, and no column can have its name (0A000).
 - A CHECK constraint, an index and a policy cannot read it.
 - When FROM has more than one item, write the table: `t.__turso_rowid`.
-- `SELECT q.__turso_rowid FROM p JOIN (q JOIN z ON ..) ON ..` fails with 42703.
-  Write the join in parentheses first.
+- In `p JOIN (y JOIN (q JOIN z ON ..) ON ..) ON ..`, `q.__turso_rowid` fails
+  with 42703. With one pair of parentheses it works.
 - No privilege on a column covers it, so a statement that reads it needs
   `SELECT` on the table.
 

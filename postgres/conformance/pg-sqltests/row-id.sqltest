@@ -227,10 +227,37 @@ expect {
     1|t
 }
 
-# To the right of a JOIN, the row ids of the tables in the parentheses are not found.
 @setup two-tables
 test name-inside-a-nested-join-on-the-right-of-a-join {
-    SELECT q.__turso_rowid FROM p LEFT JOIN (q JOIN p z ON true) ON p.id = q.id;
+    SELECT p.id, q.__turso_rowid = q.id, pg_typeof(q.__turso_rowid) FROM p LEFT JOIN (q JOIN p z ON q.id = z.id) ON p.id = q.id ORDER BY p.id;
+}
+expect {
+    1|t|bigint
+    2||bigint
+}
+
+# The join in parentheses has a column for each row id, and * does not show it.
+@setup two-tables
+test star-of-a-nested-join-on-the-right-of-a-join {
+    SELECT * FROM p JOIN (q JOIN p z ON q.id = z.id) ON q.__turso_rowid = p.__turso_rowid;
+}
+expect {
+    1|10|1|5|1|10
+}
+
+@setup two-tables
+test bare-name-with-a-nested-join-on-the-right-of-a-join {
+    SELECT __turso_rowid FROM p JOIN (q JOIN p z ON true) ON true;
+}
+@sqlstate 42702
+expect error {
+    column reference "__turso_rowid" is ambiguous
+}
+
+# The row id of a table in two pairs of join parentheses is not found.
+@setup two-tables
+test name-inside-two-nested-joins-on-the-right-of-a-join {
+    SELECT q.__turso_rowid FROM p JOIN (p y JOIN (q JOIN p z ON true) ON true) ON true;
 }
 @sqlstate 42703
 expect error {
