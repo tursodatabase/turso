@@ -1,10 +1,10 @@
 use crate::{vector::vector_types::Vector, LimboError, Result};
 
 pub mod concat;
-pub(super) mod convert;
-pub(super) mod distance_cos;
-pub(super) mod distance_dot;
-pub(super) mod distance_l2;
+pub(crate) mod convert;
+pub(crate) mod distance_cos;
+pub(crate) mod distance_dot;
+pub(crate) mod distance_l2;
 pub(crate) mod jaccard;
 pub mod serialize;
 pub mod slice;

@@ -17,7 +17,7 @@ pub enum VectorType {
 #[derive(Debug)]
 pub struct Vector<'a> {
     pub(crate) vector_type: VectorType,
-    pub(super) dims: usize,
+    pub(crate) dims: usize,
     pub(super) owned: Option<ValueBlob>,
     pub(super) refer: Option<&'a [u8]>,
 }
@@ -413,6 +413,17 @@ impl<'a> Vector<'a> {
             .expect("Vector invariant: exactly one of owned or refer must be Some")
     }
 
+    /// Clones this vector's backing bytes into an owned `'static` `Vector`.
+    pub(crate) fn to_owned_vector(&self) -> Result<Vector<'static>> {
+        let data = value_blob_from_slice(self.bin_data())?;
+        Ok(Vector {
+            vector_type: self.vector_type,
+            dims: self.dims,
+            owned: Some(data),
+            refer: None,
+        })
+    }
+
     pub(super) fn bin_data(&'a self) -> &'a [u8] {
         let owned = self.owned.as_deref();
         let refer = self.refer.as_ref().map(|&x| x);
@@ -437,7 +448,7 @@ impl<'a> Vector<'a> {
     /// as a `&[f32]` slice. This is only valid if:
     /// - The buffer is correctly aligned for `f32`
     /// - The length of the buffer is exactly `dims * size_of::<f32>()`
-    pub(super) fn as_f32_slice(&self) -> &[f32] {
+    pub(crate) fn as_f32_slice(&self) -> &[f32] {
         turso_debug_assert!(self.vector_type == VectorType::Float32Dense);
         if self.dims == 0 {
             return &[];
@@ -466,7 +477,7 @@ impl<'a> Vector<'a> {
     /// as a `&[f64]` slice. This is only valid if:
     /// - The buffer is correctly aligned for `f64`
     /// - The length of the buffer is exactly `dims * size_of::<f64>()`
-    pub(super) fn as_f64_slice(&self) -> &[f64] {
+    pub(crate) fn as_f64_slice(&self) -> &[f64] {
         turso_debug_assert!(self.vector_type == VectorType::Float64Dense);
         if self.dims == 0 {
             return &[];
@@ -515,7 +526,7 @@ impl<'a> Vector<'a> {
 
     /// Returns (quantized_bytes, alpha, shift) for a Float8 vector.
     /// Dequantization: `f_i = alpha * q_i + shift`
-    pub(super) fn as_f8_data(&self) -> (&[u8], f32, f32) {
+    pub(crate) fn as_f8_data(&self) -> (&[u8], f32, f32) {
         debug_assert!(self.vector_type == VectorType::Float8);
         let data = self.bin_data();
         let aligned = Self::align4(self.dims);

@@ -590,6 +590,7 @@ fn collect_index_method_candidates(
     group_by: &Option<Box<GroupBy>>,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
+    rows_pass_through: bool,
     base_table_rows: &[RowCountEstimate],
     params: &cost_params::CostModelParams,
     resolver: &Resolver,
@@ -631,6 +632,13 @@ fn collect_index_method_candidates(
                 ) else {
                     continue;
                 };
+
+                // A pattern with LIMIT applies the LIMIT to the rows it gives out, so it serves
+                // only a query whose rows reach the LIMIT as they leave the WHERE clause, with no
+                // aggregate or DISTINCT between.
+                if pattern_match.pattern_has_limit && !rows_pass_through {
+                    continue;
+                }
 
                 // Build covered columns mapping from pattern match
                 let covered_columns = build_covered_columns_mapping(
@@ -3129,6 +3137,7 @@ fn find_table_access_plan(
             group_by,
             limit,
             offset,
+            rows_pass_through,
             &base_table_rows,
             params,
             resolver,

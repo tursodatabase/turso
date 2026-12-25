@@ -214,5 +214,10 @@ name = "wal_spill_benchmark"
 path = "wal_spill_benchmark.rs"
 harness = false
 
+[[bench]]
+name = "vector_ann_benchmark"
+path = "vector_ann_benchmark.rs"
+harness = false
+
 [lints]
 workspace = true

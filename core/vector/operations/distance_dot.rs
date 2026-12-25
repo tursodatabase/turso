@@ -4,7 +4,7 @@ use crate::{
     Result,
 };
 
-pub(in crate::vector) fn vector_distance_dot(v1: &Vector, v2: &Vector) -> Result<f64> {
+pub(crate) fn vector_distance_dot(v1: &Vector, v2: &Vector) -> Result<f64> {
     check_distance_operands(v1, v2)?;
     match v1.vector_type {
         VectorType::Float32Dense => Ok(vector_f32_distance_dot_simsimd(

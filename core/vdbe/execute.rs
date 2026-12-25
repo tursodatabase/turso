@@ -72,7 +72,7 @@ use crate::{
     storage::wal::CheckpointResult,
     turso_assert,
     types::{AggContext, Cursor, SeekKey, SeekOp, SumAggState, Value, ValueType},
-    util::{cast_real_to_integer, checked_cast_text_to_numeric},
+    util::{cast_real_to_integer, value_to_integer},
     vdbe::{
         builder::CursorType,
         insn::{IdxInsertFlags, Insn, SavepointOp},
@@ -12779,17 +12779,13 @@ fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
 
 #[inline(never)]
 fn convert_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
-    let converted = match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(_)) => return true,
-        Value::Numeric(Numeric::Float(f)) => cast_real_to_integer(f64::from(*f)).ok(),
-        Value::Text(text) => match checked_cast_text_to_numeric(text.as_str(), true) {
-            Ok(Value::Numeric(Numeric::Integer(i))) => Some(i),
-            Ok(Value::Numeric(Numeric::Float(f))) => cast_real_to_integer(f64::from(f)).ok(),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(i) = converted else {
+    if matches!(
+        state.registers[reg].get_value(),
+        Value::Numeric(Numeric::Integer(_))
+    ) {
+        return true;
+    }
+    let Some(i) = value_to_integer(state.registers[reg].get_value()) else {
         return false;
     };
 
