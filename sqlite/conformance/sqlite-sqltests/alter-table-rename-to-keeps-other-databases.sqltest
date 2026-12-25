@@ -540,3 +540,296 @@ expect {
     1
     1
 }
+
+# As SQLite's lookupName finds it, a qualifier `new` or `old` of a trigger
+# that names no FROM item and no table of the command names the row of the
+# trigger. So RENAME TO of a table with such a name keeps the qualifier, and
+# renames it only where it names the table.
+test rename-table-named-new-keeps-new-of-a-trigger {
+    CREATE TABLE new(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    INSERT INTO new VALUES (3);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES (new.a);
+        INSERT INTO log SELECT new.x + new.x FROM new;
+        INSERT INTO log SELECT (SELECT max(new.a) FROM t);
+        INSERT INTO new VALUES (new.a);
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+    SELECT x FROM u ORDER BY x;
+}
+expect {
+    5
+    6
+    5
+    3
+    5
+}
+
+test rename-table-named-old-keeps-old-of-a-temp-trigger {
+    CREATE TABLE old(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    CREATE TEMP TRIGGER g AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO t VALUES (7);
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# As SQLite's lookupName finds it, a FROM item or the table of a command
+# named `new` or `old` has only its own columns. In each SELECT, the row of
+# the trigger comes after the items of that SELECT, and before the items of
+# the SELECTs around it. So RENAME TO of such a table keeps `new.a` where the
+# table has no column `a`, and where a SELECT without such an item reads a
+# column that the row has. The rows of sqlite_schema keep it too.
+test rename-table-named-new-keeps-new-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE new SET x = new.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x FROM u;
+    SELECT instr(sql, 'new.a') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    6
+    1
+}
+
+test rename-table-named-new-keeps-new-of-the-row-in-a-select-inside {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+        INSERT INTO log SELECT new.x FROM new;
+        INSERT INTO log SELECT (SELECT new.x FROM l AS q) FROM new;
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT instr(sql, '(SELECT new.a)') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    11|10
+    5
+    11
+    11
+    1
+}
+
+test rename-table-named-old-keeps-old-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE old(x);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER UPDATE ON l BEGIN
+        UPDATE old SET x = old.a + new.a;
+        INSERT INTO log SELECT old.x + old.a FROM old;
+    END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 7;
+    SELECT x FROM u;
+    SELECT v FROM log;
+}
+expect {
+    12
+    17
+}
+
+test rename-table-named-new-keeps-new-of-temp-triggers {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TEMP TABLE old(y);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+    END;
+    CREATE TEMP TRIGGER h AFTER UPDATE ON l BEGIN UPDATE old SET y = old.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    ALTER TABLE temp.old RENAME TO w;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 6;
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT y FROM temp.w;
+    SELECT name, instr(sql, 'new.a') > 0, instr(sql, 'old.a') > 0 FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    11|10
+    5
+    6
+    g|1|0
+    h|0|1
+}
+
+# As SQLite's lookupName finds it, a name of the rowid that is no column of a
+# table named `new` or `old` names the row of the trigger when the trigger has
+# that row, also when the table is in the SELECT of the name. In a trigger
+# without that row, as a DELETE trigger for `new`, it names the rowid of the
+# table, so RENAME TO renames it.
+test rename-table-named-new-renames-new-rowid-in-a-trigger-without-a-new-row {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    INSERT INTO l VALUES (5);
+    CREATE TRIGGER g AFTER DELETE ON l BEGIN
+        UPDATE new SET x = new.rowid + 10;
+        UPDATE new SET x = x + new.oid + new._rowid_;
+    END;
+    ALTER TABLE new RENAME TO u;
+    DELETE FROM l;
+    SELECT x FROM u;
+}
+expect {
+    13
+}
+
+test rename-table-named-old-renames-old-rowid-in-a-trigger-without-an-old-row {
+    CREATE TABLE old(x);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE old SET x = old.rowid + 20; END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x FROM u;
+}
+expect {
+    21
+}
+
+test rename-table-named-new-keeps-new-rowid-of-the-row {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.rowid + 30;
+        INSERT INTO new SELECT new.rowid + 40 FROM new;
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l(rowid, a) VALUES (7, 5);
+    SELECT x FROM u ORDER BY x;
+}
+expect {
+    37
+    47
+}
+
+test rename-table-named-new-renames-new-rowid-of-a-temp-trigger-without-a-new-row {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    INSERT INTO l VALUES (5);
+    CREATE TEMP TRIGGER g AFTER DELETE ON l BEGIN UPDATE new SET x = new.rowid + 10; END;
+    ALTER TABLE new RENAME TO u;
+    DELETE FROM l;
+    SELECT x FROM u;
+}
+expect {
+    11
+}
+
+# With tables main.new and temp.new, a TEMP trigger reads `new.x` of an UPDATE
+# of `new` in temp.new, so RENAME TO of main.new keeps it, and the UPDATE gets
+# the new name, as in SQLite. Then `new.x` names the row of the trigger only
+# when the trigger has that row and the row has the column. Else the name
+# breaks, and the rename fails, as in SQLite.
+test rename-table-named-new-refuses-new-of-a-column-that-the-trigger-row-does-not-have {
+    CREATE TABLE new(x);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 1; END;
+    ALTER TABLE main.new RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: new.x
+}
+
+test rename-table-named-new-refuses-new-in-a-trigger-without-a-new-row {
+    CREATE TABLE new(x);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(x);
+    CREATE TEMP TRIGGER g AFTER DELETE ON t BEGIN UPDATE new SET x = new.x + 1; END;
+    ALTER TABLE main.new RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: new.x
+}
+
+test rename-table-named-old-refuses-old-of-a-column-that-the-trigger-row-does-not-have {
+    CREATE TABLE old(x);
+    CREATE TEMP TABLE old(x);
+    CREATE TABLE t(y);
+    CREATE TEMP TRIGGER g AFTER UPDATE ON t BEGIN UPDATE old SET x = old.x + 1; END;
+    ALTER TABLE main.old RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: old.x
+}
+
+# A name with a database name never names the row of the trigger, so such a
+# name of the table of the command breaks too, as in SQLite.
+test rename-table-named-new-refuses-a-name-with-a-database-name-that-the-trigger-row-has {
+    CREATE TABLE new(x);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE new SET x = temp.new.x + 1; END;
+    ALTER TABLE main.new RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: temp.new.x
+}
+
+test rename-table-named-old-refuses-the-rowid-with-a-database-name {
+    CREATE TABLE old(x);
+    CREATE TEMP TABLE old(x);
+    CREATE TABLE t(y);
+    CREATE TEMP TRIGGER g AFTER UPDATE ON t BEGIN UPDATE old SET x = temp.old.rowid; END;
+    ALTER TABLE main.old RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: temp.old.rowid
+}
+
+test rename-table-named-new-keeps-new-rowid-of-the-row-of-a-temp-trigger {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE new SET x = new.rowid + 10; END;
+    ALTER TABLE main.new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT x FROM u;
+}
+expect {
+    11
+}
+
+test rename-table-named-new-keeps-new-of-a-column-that-the-trigger-row-has {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 10; END;
+    ALTER TABLE main.new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT x FROM u;
+}
+expect {
+    15
+}

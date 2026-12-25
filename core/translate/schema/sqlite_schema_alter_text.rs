@@ -5,15 +5,17 @@ use crate::ast::{self, ForeignKeyClause, Name};
 use crate::function::AlterTableFunc;
 use crate::numeric::Numeric;
 use crate::schema::alter_table::{
-    on_clause_names_renamed_table, on_clause_qualifiers, rename_identifiers,
+    names_trigger_row, on_clause_names_renamed_table, on_clause_qualifiers, rename_identifiers,
     rewrite_check_expr_table_refs, rewrite_column_level_fk_parent_columns_if_needed,
     rewrite_column_references_if_needed, rewrite_fk_parent_cols_if_self_ref,
     rewrite_fk_parent_table_if_needed, rewrite_inline_col_fk_target_if_needed,
-    rewrite_trigger_table_refs, rewrite_view_for_table_rename, table_qualifiers,
+    rewrite_trigger_table_refs, rewrite_view_for_table_rename, table_qualifiers, TriggerRowColumns,
 };
 use crate::sync::Arc;
+use crate::turso_assert;
 use crate::types::Text;
 use crate::util::normalize_ident;
+use crate::vdbe::execute::with_alter_resolver;
 use crate::vdbe::registers::Registers;
 use crate::{Connection, LimboError, Result, Value};
 
@@ -373,6 +375,42 @@ pub(crate) fn exec_alter_table_function(
                         let qualifiers = connection.with_schema(crate::MAIN_DB_ID, |schema| {
                             table_qualifiers(schema, table_namespace, &database_name, rows_of_temp)
                         });
+                        // A qualifier `new` or `old` of the trigger can
+                        // name the renamed table or the row of the
+                        // trigger, see [TriggerRowColumns]. The schema
+                        // still has the table under its old name.
+                        let rows_database_id =
+                            connection.get_database_id_by_name(&database_name).ok();
+                        let (renamed_columns, trigger_table_columns) = match rows_database_id
+                            .filter(|_| names_trigger_row(connection.ident_rules(), from))
+                        {
+                            Some(database_id) => with_alter_resolver(connection, |resolver| {
+                                let renamed = crate::translate::alter::table_or_view_columns(
+                                    resolver,
+                                    crate::namespace::NamespaceRef {
+                                        database_id,
+                                        id: table_namespace,
+                                    },
+                                    from,
+                                );
+                                let trigger_table = renamed.as_ref().and_then(|_| {
+                                    crate::translate::alter::trigger_row_column_names(
+                                        resolver,
+                                        database_id,
+                                        &normalize_ident(
+                                            connection.ident_rules(),
+                                            trigger_tbl_name.name.as_str(),
+                                        ),
+                                        trigger_tbl_name
+                                            .namespace
+                                            .as_ref()
+                                            .map(|database| database.as_str()),
+                                    )
+                                });
+                                (renamed, trigger_table)
+                            }),
+                            None => (None, None),
+                        };
                         let on_renamed_table = on_clause_names_renamed_table(
                             connection.ident_rules(),
                             &trigger_tbl_name,
@@ -390,10 +428,7 @@ pub(crate) fn exec_alter_table_function(
                         } else {
                             trigger_tbl_name
                         };
-                        // With two equal flags, no column name keeps the
-                        // old name while the table of its command gets the
-                        // new name, so the result is always None.
-                        rewrite_trigger_table_refs(
+                        let kept_name = rewrite_trigger_table_refs(
                             connection.ident_rules(),
                             when_clause.as_deref_mut(),
                             &mut commands,
@@ -402,6 +437,15 @@ pub(crate) fn exec_alter_table_function(
                             row_namespace == table_namespace,
                             row_namespace == table_namespace,
                             qualifiers.as_deref(),
+                            renamed_columns.as_deref().map(|table| TriggerRowColumns {
+                                event: &event,
+                                table,
+                                trigger_table: trigger_table_columns.as_deref(),
+                            }),
+                        );
+                        turso_assert!(
+                            kept_name.is_none(),
+                            "with two equal flags, no column name keeps the old name while the table of its command gets the new name"
                         );
 
                         Some(
