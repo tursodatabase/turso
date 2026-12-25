@@ -9,6 +9,7 @@ use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
 use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
+use crate::function::Deterministic;
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -805,7 +806,7 @@ fn bind_expanded_select(
         ..*outer_scope
     };
 
-    bind_result_columns(
+    let result_in_list_rules = bind_result_columns(
         columns,
         &mut plan,
         scope,
@@ -832,6 +833,7 @@ fn bind_expanded_select(
             bind_as_never_evaluated,
             columns_never_evaluated,
             exists_query,
+            result_in_list_rules,
         },
         outer_scope,
         resolver,
@@ -852,6 +854,8 @@ struct SelectClauses {
     bind_as_never_evaluated: bool,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+    /// See [BoundSelectClauses::result_in_list_rules].
+    result_in_list_rules: Vec<Vec<bool>>,
 }
 
 /// Binds the names of the WHERE, HAVING, GROUP BY, ORDER BY, DISTINCT ON and
@@ -880,6 +884,7 @@ fn bind_select_clauses(
         bind_as_never_evaluated,
         columns_never_evaluated,
         exists_query,
+        result_in_list_rules,
     } = clauses;
     let set_returning_scan = query.set_returning_scan.get();
     // Hide the scan that core adds for `SELECT generate_series(1, 3)` from name lookup.
@@ -1167,6 +1172,7 @@ fn bind_select_clauses(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        result_in_list_rules,
     }));
     Ok(Box::new(plan))
 }
@@ -1186,6 +1192,11 @@ pub(super) struct BoundSelectClauses {
     aggregates_before_order_by: usize,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+    /// For each result column, the IN rule of SQLite's parser for its IN
+    /// lists, see [in_list_rules]. A compound ORDER BY term finds its result
+    /// column with them. The binder makes a name in double quotes that names
+    /// no column a string, so the rule cannot be decided on the bound column.
+    result_in_list_rules: Vec<Vec<bool>>,
 }
 
 impl BoundSelectClauses {
@@ -1219,6 +1230,7 @@ pub(super) fn plan_bound_select(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        result_in_list_rules: _result_in_list_rules,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
@@ -1573,8 +1585,9 @@ fn bind_result_columns(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
-) -> Result<()> {
+) -> Result<Vec<Vec<bool>>> {
     trace_stack!("bind_result_columns");
+    let mut result_in_list_rules = Vec::with_capacity(columns.len());
     for column in columns.into_iter() {
         match column {
             ResultColumn::Star | ResultColumn::TableStar(_) => {
@@ -1584,6 +1597,7 @@ fn bind_result_columns(
                 // Take the name before binding replaces the identifier.
                 let written_name =
                     column_reference_name(&expr).map(|name| CompactString::from(name.as_str()));
+                result_in_list_rules.push(in_list_rules(&expr, resolver)?);
                 let scan_before = scope.query.and_then(|query| query.set_returning_scan.get());
                 // Hide the scan that core adds for a set-returning call from name lookup.
                 let hidden_tables: Vec<ast::TableInternalId> = scope
@@ -1668,7 +1682,7 @@ fn bind_result_columns(
             }
         }
     }
-    Ok(())
+    Ok(result_in_list_rules)
 }
 /// The named windows of `window_clause` that a result column or an ORDER BY
 /// term of the query uses, with their bases resolved.
@@ -2600,6 +2614,13 @@ fn resolve_compound_order_by_expr(
         if expr_contains_subquery(expr) {
             continue;
         }
+        // SQLite's parser builds the result columns as written. A bound
+        // column can lack what the parser saw, see [in_list_rules].
+        let in_list_rules = plan
+            .bound_clauses
+            .as_ref()
+            .map_or(&[][..], |clauses| clauses.result_in_list_rules.as_slice());
+        let column_in_list_rules = |index: usize| in_list_rules.get(index).map(Vec::as_slice);
         // A bind error means only that the term is not an expression of this
         // arm. SQLite suppresses the error too (resolveOrderByTermToExprList
         // sets db->suppressErr) and tries the next arm, and reports that the
@@ -2607,16 +2628,17 @@ fn resolve_compound_order_by_expr(
         let mut bound_expr = expr.clone();
         // SQLite's parser builds the tree of the term as written, before an
         // alias of a result column takes the place of its name below.
-        as_sqlite_parse_tree(&mut bound_expr)?;
+        as_sqlite_parse_tree(&mut bound_expr, None, resolver)?;
         // An alias stands for its result column as SQLite's parser built it.
         let alias_columns = if first_arm_name {
             Vec::new()
         } else {
             plan.result_columns
                 .iter()
-                .map(|column| {
+                .enumerate()
+                .map(|(index, column)| {
                     let mut column = column.clone();
-                    as_sqlite_parse_tree(&mut column.expr)?;
+                    as_sqlite_parse_tree(&mut column.expr, column_in_list_rules(index), resolver)?;
                     Ok(column)
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -2660,7 +2682,12 @@ fn resolve_compound_order_by_expr(
             continue;
         }
         for (index, result_column) in plan.result_columns.iter().enumerate() {
-            if term_is_result_column(&bound_expr, &result_column.expr)? {
+            if term_is_result_column(
+                &bound_expr,
+                &result_column.expr,
+                column_in_list_rules(index),
+                resolver,
+            )? {
                 return Ok((index, None));
             }
         }
@@ -2676,13 +2703,20 @@ fn resolve_compound_order_by_expr(
 /// result column `column`, as SQLite's sqlite3ExprCompare decides it. It
 /// compares the operands in the order written, so `a+1` is not `1+a`.
 /// `term` must have the tree of SQLite's parser, see [as_sqlite_parse_tree].
-fn term_is_result_column(term: &ast::Expr, column: &ast::Expr) -> Result<bool> {
+/// `column_in_list_rules` are the rules of the IN lists of `column` as
+/// written, see [in_list_rules].
+fn term_is_result_column(
+    term: &ast::Expr,
+    column: &ast::Expr,
+    column_in_list_rules: Option<&[bool]>,
+    resolver: &Resolver,
+) -> Result<bool> {
     let mut term = term.clone();
     as_sqlite_tree(&mut term)?;
     // A COLLATE of the result column does not keep the term from matching it.
     for column in [column, skip_parens_and_collate(column)] {
         let mut column = column.clone();
-        as_sqlite_parse_tree(&mut column)?;
+        as_sqlite_parse_tree(&mut column, column_in_list_rules, resolver)?;
         as_sqlite_tree(&mut column)?;
         if exprs_are_same_as_written(&term, &column) {
             return Ok(true);
@@ -2792,7 +2826,18 @@ fn as_sqlite_tree(expr: &mut ast::Expr) -> Result<()> {
 /// the binder puts the expression of an alias in the place of its name. So
 /// with `+a AS x`, `-x` is `-(+a)`, which is not `-a`, and with an alias `n`
 /// of a NULL result column, `a IS n` is not `a ISNULL`.
-fn as_sqlite_parse_tree(expr: &mut ast::Expr) -> Result<()> {
+///
+/// The IN rule of parse.y builds `x IN (c)` for one constant `c` as
+/// `x = +c`, and `x NOT IN (c)` as `NOT (x = +c)`, when `x` is not a row
+/// value. So `a IN (1)` is `a = +1`, but `a IN (p)` stays an IN list, also
+/// when `p` is the alias of a constant result column. For a bound `expr`,
+/// `in_list_rules` are the rules of its IN lists as written, see
+/// [in_list_rules]. Without them, the rule is decided on `expr`.
+fn as_sqlite_parse_tree(
+    expr: &mut ast::Expr,
+    in_list_rules: Option<&[bool]>,
+    resolver: &Resolver,
+) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         if let Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand) =
             node
@@ -2814,7 +2859,138 @@ fn as_sqlite_parse_tree(expr: &mut ast::Expr) -> Result<()> {
         }
         Ok(WalkControl::Continue)
     })?;
+    // The rules as written are for the same IN lists, unless a rewrite of
+    // the binder changed them, as the expression of a generated column does.
+    let mut in_list_count = 0;
+    walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        in_list_count += usize::from(matches!(node, Expr::InList { .. }));
+        Ok(WalkControl::Continue)
+    })?;
+    let mut written_rules = in_list_rules
+        .filter(|rules| rules.len() == in_list_count)
+        .map(|rules| rules.iter().copied());
+    // A second pass, so that no sign above merges with the plus that the
+    // IN rule puts over the value.
+    walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
+        let Expr::InList { lhs, not, rhs } = node else {
+            return Ok(WalkControl::Continue);
+        };
+        let is_equality = match &mut written_rules {
+            Some(rules) => rules.next().expect("there is one rule for each IN list"),
+            None => in_list_is_equality(lhs, rhs, resolver)?,
+        };
+        if !is_equality {
+            return Ok(WalkControl::Continue);
+        }
+        let not = *not;
+        let lhs = std::mem::replace(lhs, Box::new(Expr::Literal(ast::Literal::Null)));
+        let value = rhs.pop().expect("the list has one value");
+        let test = Expr::Binary(
+            lhs,
+            ast::Operator::Equals,
+            Box::new(Expr::Unary(ast::UnaryOperator::Positive, value)),
+        );
+        *node = if not {
+            Expr::Unary(ast::UnaryOperator::Not, Box::new(test))
+        } else {
+            test
+        };
+        Ok(WalkControl::Continue)
+    })?;
     Ok(())
+}
+
+/// For each IN list of `expr`, an expression as written, in the order of the
+/// walk of [as_sqlite_parse_tree], whether the IN rule of SQLite's parser
+/// builds it as an equality. The rule cannot be decided on the bound
+/// expression: the binder makes a name in double quotes that names no column
+/// a string, but the parser takes `"x"` for a name, which is no constant. So
+/// `b IN ("x")` stays an IN list.
+fn in_list_rules(expr: &ast::Expr, resolver: &Resolver) -> Result<Vec<bool>> {
+    let mut rules = Vec::new();
+    walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        if let Expr::InList {
+            lhs,
+            not: _not,
+            rhs,
+        } = node
+        {
+            rules.push(in_list_is_equality(lhs, rhs, resolver)?);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(rules)
+}
+
+/// Whether the IN rule of parse.y builds `lhs IN (rhs)` as `lhs = +rhs`:
+/// `rhs` is one value that the parser takes for a constant, and `lhs` is
+/// not a row value.
+fn in_list_is_equality(lhs: &Expr, rhs: &[Box<Expr>], resolver: &Resolver) -> Result<bool> {
+    let lhs_is_row_value = matches!(
+        crate::translate::expr::unwrap_parens(lhs)?,
+        Expr::Parenthesized(values) if values.len() > 1
+    );
+    Ok(rhs.len() == 1 && !lhs_is_row_value && is_constant_for_sqlite_parser(&rhs[0], resolver)?)
+}
+
+/// Whether SQLite's parser takes `expr` for a constant in the IN rule of
+/// parse.y (sqlite3ExprIsConstant): it names no column, has no subquery, and
+/// calls only constant scalar functions, as exprNodeIsConstantFunction
+/// decides. A constant function there is a deterministic one, or a date and
+/// time function, which SQLite marks SQLITE_FUNC_SLOCHNG.
+fn is_constant_for_sqlite_parser(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let mut constant = true;
+    walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
+        let node_is_constant = match node {
+            Expr::FunctionCall {
+                name,
+                distinctness: _distinctness,
+                args,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over,
+                schema_expr: _schema_expr,
+            } => {
+                filter_over.filter_clause.is_none()
+                    && filter_over.over_clause.is_none()
+                    && resolver
+                        .resolve_function(name.as_str(), args.len())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|func| {
+                            !func.is_aggregate()
+                                && !matches!(func, crate::function::Func::Window(_))
+                                && (func.is_deterministic()
+                                    || matches!(
+                                        func,
+                                        crate::function::Func::Scalar(f)
+                                            if f.is_date_time_function()
+                                    ))
+                        })
+            }
+            Expr::Literal(_)
+            | Expr::Parameter(_)
+            | Expr::Unary(..)
+            | Expr::Binary(..)
+            | Expr::Cast { .. }
+            | Expr::Collate(..)
+            | Expr::Parenthesized(_)
+            | Expr::Case { .. }
+            | Expr::Between { .. }
+            | Expr::IsNull(_)
+            | Expr::NotNull(_)
+            | Expr::Like { .. }
+            | Expr::InList { .. } => true,
+            _ => false,
+        };
+        if node_is_constant {
+            Ok(WalkControl::Continue)
+        } else {
+            constant = false;
+            Ok(WalkControl::SkipChildren)
+        }
+    })?;
+    Ok(constant)
 }
 
 /// Takes the operand out of `expr` when `expr` is a unary plus, in any
