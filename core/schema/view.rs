@@ -39,6 +39,17 @@ pub struct ViewColumn {
     pub column: Column,
 }
 
+impl ViewColumn {
+    /// The column of a `*` that finds no column, as when the tables that the
+    /// view reads are missing.
+    pub(super) fn unresolved_star() -> Self {
+        ViewColumn {
+            table_index: usize::MAX,
+            column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
+        }
+    }
+}
+
 /// Schema information for a view, tracking which columns come from which tables
 #[derive(Debug, Clone)]
 pub struct ViewColumnSchema {
@@ -542,10 +553,7 @@ fn extract_view_columns_inner(
             ast::ResultColumn::Star => {
                 let mut expanded = expand_view_star(&sources);
                 if expanded.is_empty() {
-                    expanded.push(ViewColumn {
-                        table_index: usize::MAX,
-                        column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
-                    });
+                    expanded.push(ViewColumn::unresolved_star());
                 }
                 columns.extend(expanded);
             }

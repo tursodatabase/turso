@@ -2804,7 +2804,22 @@ impl Schema {
         column_names: &[ast::IndexedColumn],
         select: ast::Select,
     ) -> Result<()> {
-        let mut columns = view::extract_view_columns(namespace, &select, self)?;
+        let mut columns = match view::extract_view_columns(namespace, &select, self) {
+            Ok(columns) => columns,
+            // As in SQLite, a view that cannot be read does not stop the
+            // load: only a statement that reads the view fails. For example,
+            // a NATURAL join of the view can find two columns of one name,
+            // or a table can lack a USING column. The view gets the column
+            // of a star that finds no columns.
+            Err(error) if error.is_parse_error() => {
+                tracing::debug!("cannot find the columns of view '{name}': {error}");
+                view::ViewColumnSchema {
+                    tables: std::vec::Vec::new(),
+                    columns: std::vec![view::ViewColumn::unresolved_star()],
+                }
+            }
+            Err(error) => return Err(error),
+        };
         columns.rename_columns(column_names);
         let view = View::new(
             name,
