@@ -2,7 +2,7 @@ use crate::alloc::{TryClone, TursoAllocExt, TursoTryWithCapacityExt, TursoVecExt
 use crate::ast;
 use crate::pragma::{PragmaVirtualTable, PragmaVirtualTableCursor};
 use crate::schema::{Column, FromDefinitionFlags};
-use crate::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use crate::sync::{Arc, RwLock, Weak};
 use crate::types::IOResultOr;
 use crate::vdbe::Register;
@@ -619,6 +619,9 @@ fn copy_values(registers: &[Register]) -> crate::Result<crate::alloc::Vec<Value>
 pub(crate) struct ExtVirtualTable {
     implementation: Arc<VTabModuleImpl>,
     table_ptr: AtomicPtr<c_void>,
+    /// Whether `destroy` freed the table of `table_ptr`. The clones share it, because they have
+    /// the same pointer.
+    destroyed: Arc<AtomicBool>,
 }
 static VTAB_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -627,6 +630,7 @@ impl Clone for ExtVirtualTable {
         Self {
             implementation: self.implementation.clone(),
             table_ptr: AtomicPtr::new(self.table_ptr.load(Ordering::SeqCst)),
+            destroyed: self.destroyed.clone(),
         }
     }
 }
@@ -660,6 +664,7 @@ impl ExtVirtualTable {
         let vtab = ExtVirtualTable {
             implementation,
             table_ptr: AtomicPtr::new(table_ptr as *mut c_void),
+            destroyed: Arc::new(AtomicBool::new(false)),
         };
         Ok((vtab, schema))
     }
@@ -671,6 +676,7 @@ impl ExtVirtualTable {
         conn: Arc<Connection>,
         id: u64,
     ) -> crate::Result<ExtVirtualTableCursor> {
+        self.check_not_destroyed()?;
         // we need a Weak<Connection> to upgrade and call from the extension.
         let weak = Arc::downgrade(&conn);
         let weak_box = Box::into_raw(Box::new(weak));
@@ -693,6 +699,7 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
+        self.check_not_destroyed()?;
         let arg_count = args.len();
         let ext_args = args.iter().map(|arg| arg.to_ffi()).collect::<Vec<_>>();
         let newrowid = 0i64;
@@ -716,7 +723,12 @@ impl ExtVirtualTable {
         }
     }
 
+    /// Frees the table. A table that is already destroyed stays destroyed: a rollback of
+    /// DROP TABLE puts it back into the schema, and DROP TABLE can run again.
     pub(crate) fn destroy(&self) -> crate::Result<()> {
+        if self.destroyed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         let rc = unsafe {
             (self.implementation.destroy)(self.table_ptr.load(Ordering::SeqCst) as *const c_void)
         };
@@ -727,6 +739,7 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn commit(&self) -> crate::Result<()> {
+        self.check_not_destroyed()?;
         let rc = unsafe { (self.implementation.commit)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -735,6 +748,7 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn begin(&self) -> crate::Result<()> {
+        self.check_not_destroyed()?;
         let rc = unsafe { (self.implementation.begin)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -743,6 +757,7 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn rollback(&self) -> crate::Result<()> {
+        self.check_not_destroyed()?;
         let rc = unsafe { (self.implementation.rollback)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -751,6 +766,7 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn rename(&self, new_name: &str) -> crate::Result<()> {
+        self.check_not_destroyed()?;
         let c_new_name = std::ffi::CString::new(new_name).unwrap();
         let rc = unsafe {
             (self.implementation.rename)(self.table_ptr.load(Ordering::SeqCst), c_new_name.as_ptr())
@@ -759,6 +775,17 @@ impl ExtVirtualTable {
             ResultCode::OK => Ok(()),
             _ => Err(LimboError::ExtensionError("Rename failed".to_string())),
         }
+    }
+
+    /// Returns an error if `destroy` freed the table. Call this before `table_ptr` goes to the
+    /// module.
+    fn check_not_destroyed(&self) -> crate::Result<()> {
+        if self.destroyed.load(Ordering::SeqCst) {
+            return Err(LimboError::ExtensionError(
+                "virtual table was destroyed by DROP TABLE".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

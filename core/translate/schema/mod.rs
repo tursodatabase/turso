@@ -2460,7 +2460,7 @@ pub(super) fn translate_drop_table(
                 )));
             }
             program.emit_insn(Insn::VDestroy {
-                table_name: vtab.name.clone(),
+                table: vtab.clone(),
                 db: database_id,
             });
         }
