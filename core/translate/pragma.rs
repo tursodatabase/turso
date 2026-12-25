@@ -390,6 +390,11 @@ fn update_pragma(
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
         }
+        PragmaName::CaseSensitiveLike => {
+            let enabled = parse_pragma_enabled(&value);
+            connection.set_pragma_flag(program, CompiledSetting::CaseSensitiveLike, enabled);
+            Ok(TransactionMode::None)
+        }
         PragmaName::Encoding => {
             let year = chrono::Local::now().year();
             bail_parse_error!("It's {year}. UTF-8 won.");
@@ -867,6 +872,10 @@ fn query_pragma(
             program.emit_int(spill_enabled as i64, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::CaseSensitiveLike => {
+            // PRAGMA case_sensitive_like is write-only in SQLite and returns no rows.
             Ok(TransactionMode::None)
         }
         PragmaName::DatabaseList => {

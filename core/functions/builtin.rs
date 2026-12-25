@@ -469,11 +469,15 @@ pub fn call_builtin_scalar(
                 }
                 escape_char = c;
             }
+            let case_sensitive = connection.is_case_sensitive_like();
             let matches = match (pattern_value, match_value) {
-                (Value::Text(pattern), Value::Text(text)) => {
-                    Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
-                }
-                _ => exec_like_converted(pattern_value, match_value, escape_char)?,
+                (Value::Text(pattern), Value::Text(text)) => Value::exec_like_with_case(
+                    pattern.as_str(),
+                    text.as_str(),
+                    text_escape(escape_char),
+                    case_sensitive,
+                )?,
+                _ => exec_like_converted(pattern_value, match_value, escape_char, case_sensitive)?,
             };
             Ok(Value::from_i64(matches as i64))
         }
@@ -1053,12 +1057,15 @@ fn exec_like_converted(
     pattern_value: &Value,
     match_value: &Value,
     escape_char: Option<u32>,
+    case_sensitive: bool,
 ) -> crate::Result<bool> {
     let pattern = like_operand_bytes(pattern_value)?;
     let text = like_operand_bytes(match_value)?;
     match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
-        (Ok(pattern), Ok(text)) => Value::exec_like(pattern, text, text_escape(escape_char)),
-        _ => Value::exec_like_bytes(&pattern, &text, escape_char),
+        (Ok(pattern), Ok(text)) => {
+            Value::exec_like_with_case(pattern, text, text_escape(escape_char), case_sensitive)
+        }
+        _ => Value::exec_like_bytes(&pattern, &text, escape_char, case_sensitive),
     }
 }
 
