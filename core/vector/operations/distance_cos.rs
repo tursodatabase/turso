@@ -25,6 +25,21 @@ pub(in crate::vector) fn vector_distance_cos(v1: &Vector, v2: &Vector) -> Result
     }
 }
 
+/// Cosine distance from a dot product and two squared norms.
+///
+/// simsimd calls two zero vectors identical, and a zero vector maximally
+/// distant from any other vector. Every path that does not go through simsimd
+/// ends here, so that they all agree with it.
+fn cosine_distance(dot: f64, norm1: f64, norm2: f64) -> f64 {
+    if norm1 == 0.0 && norm2 == 0.0 {
+        return 0.0;
+    }
+    if dot == 0.0 {
+        return 1.0;
+    }
+    1.0 - dot / (norm1 * norm2).sqrt()
+}
+
 fn vector_f8_distance_cos(v1: &Vector, v2: &Vector) -> f64 {
     let (data1, alpha1, shift1) = v1.as_f8_data();
     let (data2, alpha2, shift2) = v2.as_f8_data();
@@ -51,7 +66,7 @@ fn vector_f8_distance_cos(v1: &Vector, v2: &Vector) -> f64 {
     let norm1 = a1 * a1 * sumsq1 as f64 + 2.0 * a1 * s1 * sum1 as f64 + s1 * s1 * d;
     let norm2 = a2 * a2 * sumsq2 as f64 + 2.0 * a2 * s2 * sum2 as f64 + s2 * s2 * d;
 
-    1.0 - dot / (norm1 * norm2).sqrt()
+    cosine_distance(dot, norm1, norm2)
 }
 
 fn vector_f32_distance_cos_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
@@ -73,16 +88,7 @@ fn vector_f32_distance_cos_rust(v1: &[f32], v2: &[f32]) -> f64 {
         norm1 += a * a;
         norm2 += b * b;
     }
-    // simsimd calls two zero vectors identical, and a zero vector maximally
-    // distant from any other vector. Match it so the fallback and the SIMD
-    // path agree.
-    if norm1 == 0.0 && norm2 == 0.0 {
-        return 0.0;
-    }
-    if dot == 0.0 {
-        return 1.0;
-    }
-    1.0 - dot / (norm1 * norm2).sqrt()
+    cosine_distance(dot, norm1, norm2)
 }
 
 fn vector_f64_distance_cos_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
@@ -100,16 +106,7 @@ fn vector_f64_distance_cos_rust(v1: &[f64], v2: &[f64]) -> f64 {
         norm1 += a * a;
         norm2 += b * b;
     }
-    // simsimd calls two zero vectors identical, and a zero vector maximally
-    // distant from any other vector. Match it so the fallback and the SIMD
-    // path agree.
-    if norm1 == 0.0 && norm2 == 0.0 {
-        return 0.0;
-    }
-    if dot == 0.0 {
-        return 1.0;
-    }
-    1.0 - dot / (norm1 * norm2).sqrt()
+    cosine_distance(dot, norm1, norm2)
 }
 
 fn vector_f32_sparse_distance_cos(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {
@@ -147,12 +144,7 @@ fn vector_f32_sparse_distance_cos(v1: VectorSparse<f32>, v2: VectorSparse<f32>) 
         v2_pos += 1;
     }
 
-    // Check for zero norms
-    if norm1 == 0.0 || norm2 == 0.0 {
-        return f64::NAN;
-    }
-
-    1.0 - dot / (norm1 * norm2).sqrt()
+    cosine_distance(dot, norm1, norm2)
 }
 
 #[cfg(test)]
@@ -215,6 +207,25 @@ mod tests {
             ) - vector_f32_distance_cos_simsimd(&[1.0, 2.0, 0.0], &[0.0, 1.0, 3.0]))
             .abs()
                 < 1e-7
+        );
+    }
+
+    #[test]
+    fn test_vector_distance_cos_f32_sparse_zero_vectors() {
+        fn sparse<'a>(idx: &'a [u32], values: &'a [f32]) -> VectorSparse<'a, f32> {
+            VectorSparse { idx, values }
+        }
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[], &[]), sparse(&[], &[])),
+            0.0
+        );
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[], &[]), sparse(&[0], &[1.0])),
+            1.0
+        );
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[0], &[1.0]), sparse(&[], &[])),
+            1.0
         );
     }
 

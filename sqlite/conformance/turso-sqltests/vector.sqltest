@@ -137,6 +137,19 @@ expect {
     2|Bracketed_comma_separated|[4,5,6]
 }
 
+test vector-sparse-distance-cos-zero-vector {
+    SELECT vector_distance_cos(vector32('[0,0]'), vector32('[0,0]')), vector_distance_cos(vector32_sparse('[0,0]'), vector32_sparse('[0,0]'));
+    SELECT vector_distance_cos(vector32('[0,0]'), vector32('[1,0]')), vector_distance_cos(vector32_sparse('[0,0]'), vector32_sparse('[1,0]'));
+}
+expect {
+    0.0|0.0
+    1.0|1.0
+}
+expect @js {
+    0|0
+    1|1
+}
+
 test vector1bit-basic {
     SELECT vector_extract(vector1bit('[1, -1, 1, 1, -1, 0, 0.5]'));
 }
@@ -192,6 +205,16 @@ expect {
 }
 expect @js {
     0
+}
+
+test vector8-distance-cos-zero-vector {
+    SELECT vector_distance_cos(vector8('[0,0]'), vector8('[0,0]')), vector_distance_cos(vector8('[0,0]'), vector8('[1,0]')), vector_distance_cos(vector8('[1,0]'), vector8('[0,0]'));
+}
+expect {
+    0.0|1.0|1.0
+}
+expect @js {
+    0|1|1
 }
 
 test vector8-distance-l2 {
