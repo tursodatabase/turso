@@ -327,6 +327,7 @@ impl BindScope<'_> {
         }
         match self.clause {
             SubqueryOrigin::SelectGroupBy => Some("GROUP BY"),
+            SubqueryOrigin::FromFunction => Some("functions in FROM"),
             SubqueryOrigin::DmlSet => Some("UPDATE"),
             SubqueryOrigin::DmlReturning => Some("RETURNING"),
             _ => None,
@@ -3695,6 +3696,14 @@ fn add_aggregate_of_query<'s>(
             return Ok(owner_clause);
         }
         _ if resolver.facts().names.binding_stops_at_first_error => {
+            if let Some(clause) = owner_clause.clause_name() {
+                return Err(resolver.catalog.dialect.refusal_error(
+                    crate::dialect::Refusal::AggregateNotAllowed {
+                        function: name,
+                        clause: Some(clause),
+                    },
+                ));
+            }
             crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
         }
         _ => {

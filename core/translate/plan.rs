@@ -543,6 +543,8 @@ pub(super) enum SubqueryEvalPhase {
 pub(super) enum SubqueryOrigin {
     #[default]
     SelectList,
+    /// The arguments of a function in FROM, in a typed dialect.
+    FromFunction,
     SelectWhere,
     SelectGroupBy,
     SelectHaving,
@@ -558,6 +560,7 @@ impl SubqueryOrigin {
     pub(super) fn phase_floor(self) -> SubqueryEvalPhase {
         match self {
             SubqueryOrigin::SelectList
+            | SubqueryOrigin::FromFunction
             | SubqueryOrigin::SelectWhere
             | SubqueryOrigin::SelectGroupBy
             | SubqueryOrigin::SelectHaving
