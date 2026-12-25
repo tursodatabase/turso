@@ -684,7 +684,10 @@ fn a_function_call_keeps_its_name_and_its_arguments() {
     assert_eq!(distinctness, Some(ast::Distinctness::Distinct));
     assert_eq!(order_by.len(), 1);
     assert_eq!(*order_by[0].expr, id("a"));
-    assert_eq!(order_by[0].order, Some(ast::SortOrder::Desc));
+    assert_eq!(
+        order_by[0].order,
+        Some(ast::SortKeyOrder::Direction(ast::SortOrder::Desc))
+    );
     assert_eq!(
         filter_over.filter_clause,
         Some(Box::new(op(">", id("a"), string("m"))))
@@ -1286,11 +1289,35 @@ fn a_function_in_from_is_a_table_call_with_its_name() {
 }
 
 #[test]
-fn order_by_using_is_not_supported() {
-    assert_not_supported("SELECT a FROM t ORDER BY a USING >", "USING");
+fn order_by_using_keeps_the_operator() {
+    let select =
+        select_of("SELECT a FROM t ORDER BY a USING >, b USING OPERATOR(pg_catalog.<) NULLS FIRST");
+    let keys: Vec<_> = select
+        .order_by
+        .iter()
+        .map(|key| (key.order.clone(), key.nulls))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (
+                Some(ast::SortKeyOrder::UsingOperator(
+                    ast::OperatorName::unqualified(">")
+                )),
+                None
+            ),
+            (
+                Some(ast::SortKeyOrder::UsingOperator(ast::OperatorName {
+                    schema: Some("pg_catalog".to_string()),
+                    name: "<".to_string(),
+                })),
+                Some(ast::NullsOrder::First)
+            ),
+        ]
+    );
     assert_not_supported(
-        "SELECT string_agg(a, ',' ORDER BY a USING <) FROM t",
-        "USING",
+        "SELECT sum(a) OVER (ORDER BY a USING >) FROM t",
+        "USING operator in a window",
     );
 }
 

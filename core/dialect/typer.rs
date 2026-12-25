@@ -260,6 +260,17 @@ pub trait StatementTyper {
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
+    /// The order and the NULL order of the sort key `key USING operator`. `key` is finished as
+    /// [ExprClauseKind::SortOrGroup]. `nulls` is the key's NULLS FIRST or NULLS LAST, if any.
+    /// Example: `ORDER BY x USING >` on an int4 column sorts as `ORDER BY x DESC NULLS FIRST`.
+    fn sort_operator_order(
+        &mut self,
+        key: &ast::Expr,
+        operator: &ast::OperatorName,
+        nulls: Option<ast::NullsOrder>,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<(ast::SortOrder, ast::NullsOrder)>;
+
     /// Casts `expr` to the type of the column that stores it.
     /// Example: `INSERT INTO t (price) VALUES ('1.50')` turns the literal into a numeric.
     fn coerce_to_column(

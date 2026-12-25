@@ -649,13 +649,10 @@ pub(super) fn open_aggregate_sorter(
         aggregate
             .order_cursor
             .expect("ordered aggregate cursor must exist"),
-        aggregate.order_by().iter().map(|term| {
-            (
-                term.expr.as_ref(),
-                term.order.unwrap_or(ast::SortOrder::Asc),
-                term.nulls,
-            )
-        }),
+        aggregate
+            .order_by()
+            .iter()
+            .map(|term| (term.expr.as_ref(), term.expect_direction(), term.nulls)),
         tables,
         resolver,
     )?;

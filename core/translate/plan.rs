@@ -4832,8 +4832,6 @@ pub struct Window {
 }
 
 impl Window {
-    const DEFAULT_SORT_ORDER: SortOrder = SortOrder::Asc;
-
     /// Build a `Window` from an inline `OVER (...)` AST node
     pub(super) fn new_unnamed(ast: &ast::Window, frame: Frame) -> Result<Self> {
         Ok(Window {
@@ -4843,13 +4841,7 @@ impl Window {
             order_by: ast
                 .order_by
                 .iter()
-                .map(|col| {
-                    (
-                        *col.expr.clone(),
-                        col.order.unwrap_or(Self::DEFAULT_SORT_ORDER),
-                        col.nulls,
-                    )
-                })
+                .map(|col| (*col.expr.clone(), col.expect_direction(), col.nulls))
                 .collect(),
             frame,
             functions: vec![],
@@ -4886,7 +4878,7 @@ impl Window {
             ast.order_by.iter().map(|column| {
                 (
                     column.expr.as_ref(),
-                    column.order.unwrap_or(Self::DEFAULT_SORT_ORDER),
+                    column.expect_direction(),
                     column.nulls,
                 )
             }),

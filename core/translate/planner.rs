@@ -464,7 +464,7 @@ fn chain_inline_window_base(
             .into_iter()
             .map(|(expr, order, nulls)| ast::SortedColumn {
                 expr: Box::new(expr),
-                order: Some(order),
+                order: Some(ast::SortKeyOrder::Direction(order)),
                 nulls,
             })
             .collect();
@@ -617,7 +617,7 @@ fn build_ordered_set_aggregate(
         );
     }
     let sort_col = &within_group[0];
-    if matches!(sort_col.order, Some(ast::SortOrder::Desc)) || sort_col.nulls.is_some() {
+    if sort_col.expect_direction() == ast::SortOrder::Desc || sort_col.nulls.is_some() {
         crate::bail_parse_error!(
             "DESC and NULLS ordering inside WITHIN GROUP are not supported yet"
         );

@@ -20,8 +20,9 @@ use turso_ast::typed::{
 };
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, DialectType, Distinctness, Expr,
-    FunctionTail, Literal, Name, Operator, OperatorName, Parameter, SortOrder, SortedColumn,
-    SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
+    FunctionTail, Literal, Name, Operator, OperatorName, Parameter, SortKeyOrder, SortOrder,
+    SortedColumn, SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved,
+    ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
 use turso_core::{DialectError, LimboError, Numeric, Value, ValueBlob};
@@ -442,7 +443,7 @@ fn sorted(terms: Vec<(Expr, bool)>) -> Vec<SortedColumn> {
         .into_iter()
         .map(|(expr, descending)| SortedColumn {
             expr: Box::new(expr),
-            order: descending.then_some(SortOrder::Desc),
+            order: descending.then_some(SortKeyOrder::Direction(SortOrder::Desc)),
             nulls: None,
         })
         .collect()

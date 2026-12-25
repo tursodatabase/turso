@@ -2176,8 +2176,13 @@ impl_display_for_write_sql!(SortedColumn);
 impl WriteSql for SortedColumn {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
         self.expr.write_sql(s, context)?;
-        if let Some(ref order) = self.order {
-            order.write_sql(s, context)?;
+        match &self.order {
+            None => {}
+            Some(SortKeyOrder::Direction(direction)) => direction.write_sql(s, context)?,
+            Some(SortKeyOrder::UsingOperator(operator)) => {
+                s.keyword("USING")?;
+                write_operator_name(operator, s)?;
+            }
         }
         if let Some(ref nulls) = self.nulls {
             nulls.write_sql(s, context)?;
@@ -2672,18 +2677,12 @@ impl_display_for_write_sql!(crate::Typed);
 impl WriteSql for crate::Unresolved {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
         use crate::{BooleanTest, SqlValueFunction, Unresolved};
-        fn operator(name: &crate::OperatorName, s: &mut SqlWriter<'_>) -> fmt::Result {
-            match &name.schema {
-                Some(schema) => s.text(&format!("OPERATOR({schema}.{})", name.name)),
-                None => s.text(&name.name),
-            }
-        }
         match self {
             Unresolved::Operator { name, left, right } => {
                 if let Some(left) = left {
                     left.write_sql(s, context)?;
                 }
-                operator(name, s)?;
+                write_operator_name(name, s)?;
                 right.write_sql(s, context)
             }
             Unresolved::Quantified {
@@ -2693,7 +2692,7 @@ impl WriteSql for crate::Unresolved {
                 right,
             } => {
                 left.write_sql(s, context)?;
-                operator(name, s)?;
+                write_operator_name(name, s)?;
                 s.keyword(if *all { "ALL" } else { "ANY" })?;
                 s.punct("(")?;
                 right.write_sql(s, context)?;
@@ -2812,6 +2811,14 @@ impl WriteSql for crate::Unresolved {
                 Ok(())
             }
         }
+    }
+}
+
+/// Writes an operator name: `+`, or `OPERATOR(pg_catalog.+)`.
+fn write_operator_name(name: &crate::OperatorName, s: &mut SqlWriter<'_>) -> fmt::Result {
+    match &name.schema {
+        Some(schema) => s.text(&format!("OPERATOR({schema}.{})", name.name)),
+        None => s.text(&name.name),
     }
 }
 

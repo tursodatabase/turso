@@ -2377,10 +2377,34 @@ pub enum Indexed {
 pub struct SortedColumn {
     /// expression
     pub expr: Box<Expr>,
-    /// `ASC` / `DESC`
-    pub order: Option<SortOrder>,
+    /// `ASC`, `DESC` or `USING operator`
+    pub order: Option<SortKeyOrder>,
     /// `NULLS FIRST` / `NULLS LAST`
     pub nulls: Option<NullsOrder>,
+}
+
+impl SortedColumn {
+    /// The direction of a key that cannot have `USING operator`, such as a column of an index
+    /// or a key of a window. It is ASC when the key writes none.
+    pub fn expect_direction(&self) -> SortOrder {
+        match &self.order {
+            None => SortOrder::Asc,
+            Some(SortKeyOrder::Direction(direction)) => *direction,
+            Some(SortKeyOrder::UsingOperator(operator)) => {
+                panic!("USING {} in a sort key that cannot have it", operator.name)
+            }
+        }
+    }
+}
+
+/// What a sort key writes to set its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SortKeyOrder {
+    /// `ASC` / `DESC`
+    Direction(SortOrder),
+    /// `USING operator`, as in `ORDER BY x USING >`. The operator decides the direction.
+    UsingOperator(OperatorName),
 }
 
 /// `LIMIT`

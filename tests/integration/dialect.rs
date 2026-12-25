@@ -4245,6 +4245,16 @@ mod typing {
             Ok(())
         }
 
+        fn sort_operator_order(
+            &mut self,
+            _key: &Expr,
+            _operator: &turso_core::ast::OperatorName,
+            _nulls: Option<turso_core::ast::NullsOrder>,
+            _context: &dyn ColumnTypes,
+        ) -> Result<(turso_core::ast::SortOrder, turso_core::ast::NullsOrder)> {
+            unreachable!("the SQLite parser writes no ORDER BY ... USING")
+        }
+
         fn coerce_to_column(
             &mut self,
             expr: &mut Expr,

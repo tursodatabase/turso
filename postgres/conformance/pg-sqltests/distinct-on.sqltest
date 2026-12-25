@@ -59,7 +59,6 @@ expect {
 }
 
 @setup rows
-@compat-gap "syntax:order-by-using"
 test order-by-using-operator {
     SELECT DISTINCT ON (a) a, b FROM t ORDER BY a USING >, b;
 }
@@ -68,10 +67,6 @@ expect {
     3|7
     2|5
     1|10
-}
-@sqlstate 0A000
-expect @tursopg error {
-    ORDER BY \.\.\. USING operator is not supported
 }
 
 @setup rows

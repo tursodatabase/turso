@@ -2045,7 +2045,11 @@ impl PostgreSQLTranslator {
             };
 
             let nulls = Self::translate_nulls_order(elem.nulls_ordering, order);
-            columns.push(ast::SortedColumn { expr, order, nulls });
+            columns.push(ast::SortedColumn {
+                expr,
+                order: order.map(ast::SortKeyOrder::Direction),
+                nulls,
+            });
         }
 
         let where_clause = if let Some(ref wc) = idx.where_clause {
@@ -4322,6 +4326,16 @@ impl PostgreSQLTranslator {
 
         // ORDER BY
         let order_by = self.translate_order_by(&window_def.order_clause)?;
+        // FIXME(pg-window): PostgreSQL takes the order of `USING op` from the btree family of
+        // `op`, as for the ORDER BY of a query. Typed window calls replace this refusal.
+        if order_by
+            .iter()
+            .any(|column| matches!(column.order, Some(ast::SortKeyOrder::UsingOperator(_))))
+        {
+            return Err(ParseError::not_supported(
+                "ORDER BY ... USING operator in a window",
+            ));
+        }
 
         // Frame clause from frame_options bitmask
         let frame_clause = self.translate_frame_options(
@@ -5097,15 +5111,25 @@ impl PostgreSQLTranslator {
                         Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
                         Ok(pg_query::protobuf::SortByDir::SortbyDesc) => Some(ast::SortOrder::Desc),
                         Ok(pg_query::protobuf::SortByDir::SortbyUsing) => {
-                            // FIXME(pg-catalog): `ORDER BY x USING op` needs the btree family of
-                            // `op` (pg_amop). A sort key with the operator name replaces this.
-                            return Err(ParseError::not_supported("ORDER BY ... USING operator"));
+                            // The operator's btree family decides the order and the default NULL
+                            // order. The typer looks it up.
+                            let operator = operator_name(&sort_by.use_op)?;
+                            sorted_columns.push(ast::SortedColumn {
+                                expr,
+                                order: Some(ast::SortKeyOrder::UsingOperator(operator)),
+                                nulls: Self::translate_written_nulls_order(sort_by.sortby_nulls),
+                            });
+                            continue;
                         }
                         _ => None, // Default or undefined
                     };
 
                     let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
-                    sorted_columns.push(ast::SortedColumn { expr, order, nulls });
+                    sorted_columns.push(ast::SortedColumn {
+                        expr,
+                        order: order.map(ast::SortKeyOrder::Direction),
+                        nulls,
+                    });
                 }
                 other => unreachable!("the grammar gives no ORDER BY item {other:?}"),
             }
@@ -5116,12 +5140,19 @@ impl PostgreSQLTranslator {
     /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
     /// PostgreSQL's default: NULLs last for ASC and first for DESC.
     fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        Some(
+            Self::translate_written_nulls_order(nulls).unwrap_or_else(|| {
+                Self::postgres_default_nulls_order(order.unwrap_or(ast::SortOrder::Asc))
+            }),
+        )
+    }
+
+    /// The NULLS FIRST or NULLS LAST of a sort key, None when the key has neither.
+    fn translate_written_nulls_order(nulls: i32) -> Option<ast::NullsOrder> {
         match pg_query::protobuf::SortByNulls::try_from(nulls) {
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-            _ => Some(Self::postgres_default_nulls_order(
-                order.unwrap_or(ast::SortOrder::Asc),
-            )),
+            _ => None,
         }
     }
 

@@ -6,7 +6,6 @@ use super::plan::{
     OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
-use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
 use crate::dialect::{ClauseKind, ExistsQuery, Refusal, ResultAliases};
 use crate::schema::{Column, Table};
@@ -1066,7 +1065,11 @@ fn bind_select_clauses(
                 binder,
                 connection,
             )?;
-            key.push((o.expr, o.order.unwrap_or(ast::SortOrder::Asc), o.nulls));
+            let (order, nulls) =
+                resolver
+                    .typing
+                    .sort_order(&o, &o.expr, Some(&plan.table_references))?;
+            key.push((o.expr, order, nulls));
             order_by_errors.push(order_by_codegen_error.take());
         }
         if let Some(ast::SelectDistinctness::DistinctOn(distinct_on)) = &mut distinctness {
@@ -1685,13 +1688,7 @@ fn bind_window_clause(
             .window
             .order_by
             .iter()
-            .map(|col| {
-                (
-                    *col.expr.clone(),
-                    col.order.unwrap_or(SortOrder::Asc),
-                    col.nulls,
-                )
-            })
+            .map(|col| (*col.expr.clone(), col.expect_direction(), col.nulls))
             .collect();
         // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
         // (sqlite3WindowChain, window.c:1276). SQLite's grammar
@@ -2758,12 +2755,13 @@ fn resolve_compound_order_by(
         .map(|(index, term)| {
             let (column, collation) =
                 resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
-            Ok((
-                column,
-                term.order.unwrap_or(ast::SortOrder::Asc),
-                term.nulls,
-                collation,
-            ))
+            // Each arm's result column has the same type, so the first arm decides the order.
+            let (order, nulls) = resolver.typing.sort_order(
+                term,
+                &plans[0].result_columns[column].expr,
+                Some(&plans[0].table_references),
+            )?;
+            Ok((column, order, nulls, collation))
         })
         .collect::<Result<Vec<_>>>()
         .map(Some)

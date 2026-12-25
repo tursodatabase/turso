@@ -6722,7 +6722,7 @@ pub fn create_table(
                                 bail_parse_error!("unsupported primary key expression: {}", expr)
                             }
                         };
-                        let sort_order = column.order.unwrap_or(SortOrder::Asc);
+                        let sort_order = column.expect_direction();
                         pk_unique_set_columns.try_push(UniqueSetColumn {
                             name: col_name.clone(),
                             sort_order,
@@ -7265,7 +7265,7 @@ impl UniqueSet {
             };
             unique_columns.try_push(UniqueSetColumn {
                 name: col_name,
-                sort_order: column.order.unwrap_or(SortOrder::Asc),
+                sort_order: column.expect_direction(),
                 collation,
                 nulls_order: column.nulls,
             })?;
