@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12387
+# CTAS int column accepts text
+
+@database :memory:
+
+test ctas-int-column {
+    CREATE TABLE t (i int);
+    CREATE TABLE c AS SELECT i FROM t;
+    INSERT INTO c VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {
+}

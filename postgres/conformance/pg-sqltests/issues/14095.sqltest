@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14095
+# aclitem array
+
+@database :memory:
+
+test attacl-array-to-string {
+    CREATE TABLE g(a int);
+    GRANT SELECT(a) ON g TO PUBLIC;
+    SELECT array_to_string(attacl, ',') FROM pg_attribute WHERE attrelid='g'::regclass AND attname='a';
+}
+expect {
+    =r/postgres
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12829
+# After reopening a database, an INSERT is ignored instead of failing on a…
+
+@database :temp:
+
+test issue-12829 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE ON CONFLICT IGNORE, e);
+    CREATE UNIQUE INDEX ie ON t(e);
+    INSERT INTO t VALUES (1,1,1);
+    @reopen
+    INSERT INTO t VALUES (2,1,1);
+    SELECT count(*) FROM t;
+}
+expect error {
+    UNIQUE constraint failed: t.e
+}

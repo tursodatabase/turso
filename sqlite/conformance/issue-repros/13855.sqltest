@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13855
+# RENAME COLUMN writes the new column name in lowercase into trigger SQL
+
+@database :memory:
+
+@issue 13855
+test issue-13855 {
+    CREATE TABLE Child(Val TEXT);
+    CREATE TRIGGER Tr2 AFTER UPDATE OF VAL ON child BEGIN SELECT OLD.val; END;
+    ALTER TABLE Child RENAME COLUMN VAL TO Value2;
+    SELECT sql FROM sqlite_schema WHERE type='trigger';
+}
+expect {
+    CREATE TRIGGER Tr2 AFTER UPDATE OF Value2 ON child BEGIN SELECT OLD.Value2; END
+}

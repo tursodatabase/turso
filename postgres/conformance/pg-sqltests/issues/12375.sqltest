@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12375
+# Every date input PostgreSQL accepts that tursopg does not support fails with 22007
+
+@database :memory:
+
+test date-infinity {
+    SELECT DATE 'infinity';
+}
+expect {
+    infinity
+}

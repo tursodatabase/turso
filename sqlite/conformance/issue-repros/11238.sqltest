@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/11238
+# After a switch to MVCC, AUTOINCREMENT ids restart at 1 or every INSERT fails
+
+@database :temp:
+
+@issue 11238
+@skip-if sqlite "Turso-only feature"
+@skip-if mvcc "the test switches a WAL database to MVCC"
+test issue-11238 {
+    CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+    INSERT INTO t1 (v) VALUES ('a'), ('b');
+    DELETE FROM sqlite_sequence;
+    @reopen
+    PRAGMA journal_mode = 'mvcc';
+    @reopen
+    INSERT OR REPLACE INTO t1 VALUES (NULL, 'new');
+    SELECT id, v FROM t1 ORDER BY id;
+}
+expect {
+    mvcc
+    1|a
+    2|b
+    3|new
+}

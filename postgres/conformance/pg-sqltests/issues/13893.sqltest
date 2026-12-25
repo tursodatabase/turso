@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/13893
+# Unnamed CHECK of a domain is named <domain>_0 instead of <domain>_check
+
+@database :memory:
+
+test domain-check-name {
+    CREATE DOMAIN a_b AS int CHECK (VALUE < 10);
+    CREATE TABLE a (b int CHECK (b > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'a'::regclass;
+}
+expect {
+    a_b_check1
+}
+
+test domain-check-violation {
+    CREATE DOMAIN a_b AS int CHECK (VALUE < 10);
+    CREATE TABLE u (v a_b);
+    INSERT INTO u VALUES (50);
+}
+@sqlstate 23514
+expect error {
+}

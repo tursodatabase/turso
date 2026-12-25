@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11041
+# Code smell: ADD/DROP COLUMN rewrites the stored CREATE TABLE, losing constraint names and comments
+
+@database :memory:
+
+@issue 11041
+test issue-11041 {
+    CREATE TABLE p(a CONSTRAINT "My U" UNIQUE, b CONSTRAINT nn NOT NULL, c CONSTRAINT dd DEFAULT 1 /*x*/);
+    ALTER TABLE p ADD COLUMN q;
+    SELECT sql FROM sqlite_schema WHERE name = 'p';
+}
+expect {
+    CREATE TABLE p(a CONSTRAINT "My U" UNIQUE, b CONSTRAINT nn NOT NULL, c CONSTRAINT dd DEFAULT 1 /*x*/, q)
+}

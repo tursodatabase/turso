@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/12538
+# postgres: wrong SQLSTATE for invalid EXPLAIN/COPY options, SYSTEM_USER and SET of an unknown parameter
+
+@database :memory:
+
+@issue 12538
+test explain-timing-without-analyze {
+    EXPLAIN (TIMING) SELECT 1;
+}
+@sqlstate 22023
+expect error {
+}
+
+@issue 12538
+test copy-binary-with-delimiter {
+    CREATE TABLE t (a int);
+    COPY t TO STDOUT (FORMAT binary, DELIMITER ',');
+}
+@sqlstate 42601
+expect error {
+}
+
+@issue 12538
+test set-unknown-parameter {
+    SET nosuchparam = 1;
+}
+@sqlstate 42704
+expect error {
+}

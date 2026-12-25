@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13584
+# tursopg: a member of the owner role cannot drop a function
+
+@database :memory:
+
+test member-of-owner-drops-function {
+    CREATE FUNCTION fo() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE ROLE r13584;
+    GRANT postgres TO r13584;
+    SET ROLE r13584;
+    DROP FUNCTION fo();
+    SELECT count(*) FROM pg_proc WHERE proname = 'fo';
+}
+expect {
+    0
+}

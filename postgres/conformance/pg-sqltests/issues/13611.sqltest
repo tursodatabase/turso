@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13611
+# quote_literal of a date, timestamptz or uuid quotes the stored number or bytes
+
+@database :memory:
+
+test quote-literal-date {
+    CREATE TABLE t (d date, tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-03','2026-01-03+00');
+    SELECT quote_literal(d), quote_literal(tz) FROM t;
+}
+expect {
+    '2026-01-03'|'2026-01-03 00:00:00+00'
+}

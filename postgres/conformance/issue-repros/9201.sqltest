@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9201
+# tursopg: UPDATE ... FROM cannot use FROM tables in RETURNING
+
+@database :memory:
+
+@issue 9201
+test update-from-returning {
+    CREATE TABLE tgt (id int, note text);
+    CREATE TABLE src (id int, v text);
+    INSERT INTO tgt VALUES (1, NULL), (2, NULL);
+    INSERT INTO src VALUES (2, 'two');
+    UPDATE tgt SET note = 'x' FROM src WHERE tgt.id = src.id RETURNING tgt.id, src.v;
+}
+expect {
+    2|two
+}

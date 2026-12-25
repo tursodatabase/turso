@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13593
+# COALESCE or CASE returns raw bytes when a branch is NULL + an interval or timestamp
+
+@database :memory:
+
+test coalesce-null-plus-interval {
+    select coalesce(null + interval '1 day', interval '2 days');
+}
+expect {
+    2 days
+}
+
+test coalesce-null-plus-timestamp {
+    select coalesce(null + timestamp '2020-01-01', timestamp '2020-01-02');
+}
+expect {
+    2020-01-02 00:00:00
+}

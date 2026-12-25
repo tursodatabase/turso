@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13143
+# UPDATE FROM window function
+
+@database :memory:
+
+@issue 13143
+test issue-13143 {
+    create table t(id integer primary key, a); create table s(id, x); insert into t values(1,10),(2,20); insert into s values(1,100),(2,200);
+    update t set a = sum(s.x) over (order by s.id) from s where s.id = t.id; select * from t;
+}
+expect {
+    1|100
+    2|300
+}

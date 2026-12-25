@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/13655
+# quoted or qualified type names
+
+@database :memory:
+
+test quoted-serial {
+    CREATE TABLE t (a "SERIAL");
+}
+@sqlstate 42704
+expect error {
+}
+
+test qualified-serial {
+    CREATE TABLE t (a public.serial);
+}
+@sqlstate 42704
+expect error {
+}
+
+test qualified-int4 {
+    CREATE TABLE t (a public.int4);
+}
+@sqlstate 42704
+expect error {
+}

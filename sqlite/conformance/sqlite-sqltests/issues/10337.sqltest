@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10337
+# CREATE INDEX rejects double-quoted string literals that SQLite accepts, so some SQLite databases cannot be opened or written
+
+@database :memory:
+
+test issue-10337 {
+    CREATE TABLE t(c);
+    CREATE INDEX i1 ON t(datetime(c, "+1 month"));
+    CREATE INDEX i2 ON t(c) WHERE c < "-61";
+    SELECT "-61";
+}
+expect {
+    -61
+}
+
+

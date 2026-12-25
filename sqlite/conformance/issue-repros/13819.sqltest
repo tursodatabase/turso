@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13819
+# differential fuzzer: CASE returning blob || blob gives blob, SQLite text
+
+@database :memory:
+
+@issue 13819
+test issue-13819 {
+    SELECT typeof(CASE WHEN NULL THEN 231211 WHEN ~X'' THEN X'61205A68' || X'574D4439' END);
+}
+expect {
+    text
+}

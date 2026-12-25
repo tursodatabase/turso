@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12659
+# pg_attribute reports float4 and numeric columns as double precision
+
+@database :memory:
+
+test pg-attribute-types {
+    CREATE TABLE s (g float4, h float4[], n numeric, m numeric[]);
+    SELECT attname, atttypid, attndims FROM pg_attribute WHERE attrelid='s'::regclass AND attnum>0 ORDER BY attnum;
+}
+expect {
+    g|700|0
+    h|1021|1
+    n|1700|0
+    m|1231|1
+}

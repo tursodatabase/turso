@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11573
+# Casting text with a 0x, 0o or 0b prefix to an integer returns 0 instead of the value
+
+@database :memory:
+
+test prefixed-integer-cast {
+    SELECT '0o20000000000'::int8, '0o17'::int4, '0x10'::int8;
+}
+expect {
+    2147483648|15|16
+}

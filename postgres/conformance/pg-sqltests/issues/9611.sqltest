@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/9611
+# CREATE TABLE AS and SELECT INTO do not keep the PostgreSQL column types
+
+@database :memory:
+
+test ctas-checks-int-column {
+    CREATE TABLE t(id int, ts timestamp, s varchar(5));
+    CREATE TABLE c AS SELECT * FROM t;
+    INSERT INTO c VALUES ('abc', 'x', 'toolong');
+}
+@sqlstate 22P02
+expect error {
+}
+
+test select-into-keeps-types {
+    CREATE TABLE t(id int, ts timestamp, s varchar(5));
+    SELECT * INTO d FROM t;
+    SELECT a.attname, a.atttypid FROM pg_attribute a JOIN pg_class r ON r.oid = a.attrelid WHERE r.relname = 'd' AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    id|23
+    ts|1114
+    s|1043
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11397
+# tursopg: NUMERIC accepts any precision
+
+@database :memory:
+
+test numeric-precision-range {
+    CREATE TABLE t (c NUMERIC(852292321, 852292321));
+}
+@sqlstate 22023
+expect error {
+}

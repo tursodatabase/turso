@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12329
+# tursopg: chr(NULL) returns a NUL character instead of NULL
+
+@database :memory:
+
+test chr-null {
+    SELECT chr(NULL) IS NULL;
+}
+expect {
+    t
+}

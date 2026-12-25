@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12701
+# GROUP BY repeated term ORDER BY direction
+
+@database :memory:
+
+@issue 12701
+test issue-12701 {
+    CREATE TABLE t(a, b); INSERT INTO t VALUES(1,1),(2,1),(3,1);
+    SELECT a FROM t GROUP BY b, b, a ORDER BY b, a DESC;
+}
+expect {
+    3
+    2
+    1
+}

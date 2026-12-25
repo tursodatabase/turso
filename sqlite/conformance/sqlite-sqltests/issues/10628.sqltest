@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10628
+# A scalar function called with the wrong number of arguments plus ORDER BY/FILTER reports the ORDER BY/FILTER error inste
+
+@database :memory:
+
+test issue-10628 {
+    CREATE TABLE c(a, CHECK(abs(a,a)));
+}
+expect error {
+    wrong number of arguments to function abs()
+}

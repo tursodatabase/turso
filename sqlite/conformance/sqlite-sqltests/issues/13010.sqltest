@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13010
+# ALTER TABLE leaves different foreign keys in the session than after reopen
+
+@database :memory:
+
+test issue-13010 {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a,b,FOREIGN KEY(a) REFERENCES p);
+    ALTER TABLE c ADD COLUMN e REFERENCES p;
+    SELECT id, "from" FROM pragma_foreign_key_list('c') ORDER BY id;
+}
+expect {
+    0|a
+    1|e
+}

@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/11631
+# tursopg: to_char on a number ignores most of the template and does not round
+
+@database :memory:
+
+test eeee {
+    SELECT '[' || to_char(12.5, '9.999EEEE') || ']';
+}
+expect {
+    [ 1.250e+01]
+}
+
+test group {
+    SELECT '[' || to_char(1234.5, '9,999.99') || ']';
+}
+expect {
+    [ 1,234.50]
+}
+
+test sign {
+    SELECT '[' || to_char(-3, 'S999') || ']';
+}
+expect {
+    [  -3]
+}
+
+test round {
+    SELECT '[' || to_char(6.78, '9') || ']';
+}
+expect {
+    [ 7]
+}

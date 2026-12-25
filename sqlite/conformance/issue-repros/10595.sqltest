@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10595
+# ADD COLUMN with CHECK does not re-check existing CHECKs against stored rows
+
+@database :memory:
+
+@issue 10595
+test issue-10595 {
+    PRAGMA ignore_check_constraints=1;
+    CREATE TABLE t(a CHECK(a>0));
+    INSERT INTO t VALUES(-1);
+    PRAGMA ignore_check_constraints=0;
+    ALTER TABLE t ADD COLUMN d CHECK(1);
+}
+expect error {
+    CHECK constraint failed
+}

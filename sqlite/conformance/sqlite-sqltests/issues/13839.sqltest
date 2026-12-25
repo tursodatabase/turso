@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13839
+# DELETE on a parent table fails when an untyped parent key has a text child in an index
+
+@database :memory:
+
+test issue-13839 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b TEXT REFERENCES p(x));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1), ('1');
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p WHERE x = 1;
+    SELECT x, typeof(x) FROM p;
+}
+expect {
+    1|text
+}

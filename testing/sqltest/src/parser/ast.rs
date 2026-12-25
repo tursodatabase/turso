@@ -17,6 +17,8 @@ pub enum Backend {
     Tursopg,
     /// A real PostgreSQL server, driven over the PostgreSQL wire protocol
     Postgres,
+    /// The bundled SQLite library, in the runner process
+    Sqlite,
 }
 
 impl Backend {
@@ -27,6 +29,7 @@ impl Backend {
         Backend::Js,
         Backend::Tursopg,
         Backend::Postgres,
+        Backend::Sqlite,
     ];
 }
 
@@ -38,6 +41,7 @@ impl Display for Backend {
             Backend::Js => write!(f, "js"),
             Backend::Tursopg => write!(f, "tursopg"),
             Backend::Postgres => write!(f, "postgres"),
+            Backend::Sqlite => write!(f, "sqlite"),
         }
     }
 }
@@ -52,8 +56,9 @@ impl FromStr for Backend {
             "js" => Ok(Backend::Js),
             "tursopg" => Ok(Backend::Tursopg),
             "postgres" => Ok(Backend::Postgres),
+            "sqlite" => Ok(Backend::Sqlite),
             _ => Err(format!(
-                "unknown backend '{s}', valid backends are: rust, cli, js, tursopg, postgres"
+                "unknown backend '{s}', valid backends are: rust, cli, js, tursopg, postgres, sqlite"
             )),
         }
     }
@@ -324,6 +329,9 @@ pub struct TestCase {
     /// The label of a gap test, from `@compat-gap "<kind>:<object>"`. A gap test
     /// records a known difference between tursopg and PostgreSQL.
     pub(crate) gap: Option<String>,
+    /// The number of the open GitHub issue that this test reproduces, from
+    /// `@issue <N>`. The number is positive.
+    pub(crate) issue: Option<u64>,
     /// Common modifiers (setups, skip, backend, requires)
     pub(crate) modifiers: CaseModifiers,
 }
@@ -367,6 +375,30 @@ pub enum Expectation {
         /// Regex that the error message must match
         pattern: Option<String>,
     },
+    /// The engine ends abnormally, from `expect @<backend> crash` or
+    /// `expect @<backend> hang`. Only an override of an `@issue` test for a
+    /// backend that runs Turso has it.
+    AbnormalEnd(AbnormalEnd),
+}
+
+/// How the run of a test ends when it ends abnormally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbnormalEnd {
+    /// A panic, a crash of a process that runs the engine, or another failure
+    /// to run the SQL
+    Crash,
+    /// A timeout
+    Hang,
+}
+
+impl Display for AbnormalEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AbnormalEnd::Crash => write!(f, "a crash"),
+            AbnormalEnd::Hang => write!(f, "a hang"),
+        }
+    }
 }
 
 impl Expectation {
@@ -404,7 +436,7 @@ impl Expectations {
 }
 
 /// Database configuration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DatabaseConfig {
     /// Where the database is located
     pub location: DatabaseLocation,
@@ -413,7 +445,7 @@ pub struct DatabaseConfig {
 }
 
 /// Database location type
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DatabaseLocation {
     /// In-memory database (`:memory:`)
     Memory,

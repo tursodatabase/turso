@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11699
+# Every SELECT, INSERT, UPDATE, DELETE or nextval on a relation in a schema…
+
+@database :memory:
+
+test select-without-schema-usage {
+    CREATE ROLE r11699;
+    CREATE SCHEMA sc;
+    CREATE TABLE sc.t (id int);
+    GRANT SELECT ON sc.t TO r11699;
+    SET ROLE r11699;
+    SELECT count(*) FROM sc.t;
+}
+@sqlstate 42501
+expect error {
+}

@@ -1,0 +1,17 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9049
+# RENAME COLUMN does not update the child column name inside a FOREIGN KEY definition
+
+@database :memory:
+
+test issue-9049 {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(parent_id INTEGER REFERENCES parent(id), keep INTEGER);
+    ALTER TABLE c RENAME COLUMN parent_id TO renamed_parent_id;
+    ALTER TABLE c DROP COLUMN renamed_parent_id;
+}
+expect {
+}
+
+

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11926
+# tursopg: age() accepts text and time arguments that PostgreSQL rejects
+
+@database :memory:
+
+test age-time {
+    SELECT age(time '10:00', time '09:00');
+}
+@sqlstate 42883
+expect error {
+}
+
+test age-text {
+    CREATE TABLE agt (s text);
+    INSERT INTO agt VALUES ('2024-01-05');
+    SELECT age(s, s) FROM agt;
+}
+@sqlstate 42883
+expect error {
+}

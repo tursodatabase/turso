@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10278
+# postgres: INSERT target alias not visible in RETURNING column refs
+
+@database :memory:
+
+@issue 10278
+test insert-alias-returning {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t AS x VALUES (9,9) RETURNING x.a;
+}
+expect {
+    9
+}

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11672
+# tursopg: to_char formats a text value that looks like a number
+
+@database :memory:
+
+test to-char-text {
+    CREATE TABLE n (t text);
+    INSERT INTO n VALUES ('12');
+    SELECT to_char(t, '99') FROM n;
+}
+@sqlstate 42883
+expect error {
+}
+
+test to-char-boolean {
+    SELECT to_char(true, '9');
+}
+@sqlstate 42883
+expect error {
+}

@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11937
+# type oids
+
+@database :memory:
+
+test column-type-names {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE u (m mood, ma mood[], h smallint[], i varchar(10)[]);
+    SELECT a.attname, a.atttypid::regtype::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+     WHERE c.relname = 'u' AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    m|mood
+    ma|mood[]
+    h|smallint[]
+    i|character varying[]
+}
+
+test distinct-type-oids {
+    CREATE TYPE aaa AS ENUM ('x');
+    CREATE TYPE kms AS ENUM ('y');
+    SELECT count(DISTINCT oid) FROM pg_type WHERE typname IN ('aaa', 'kms');
+}
+expect {
+    2
+}

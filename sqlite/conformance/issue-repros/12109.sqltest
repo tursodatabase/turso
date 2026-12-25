@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12109
+# Setting PRAGMA case_sensitive_like is accepted without an error and has no…
+
+@database :memory:
+
+@issue 12109
+test issue-12109 {
+    PRAGMA case_sensitive_like=ON;
+    SELECT 'A' LIKE 'a', 'A%' LIKE 'a\%' ESCAPE '\';
+}
+expect {
+    0|0
+}

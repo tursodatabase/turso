@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11640
+# UPDATE with a table alias fails when the alias is used
+
+@database :memory:
+
+test update-alias-returning {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES(1,2);
+    UPDATE t AS x SET a=5 WHERE x.b=2 RETURNING x.a;
+}
+expect {
+    5
+}

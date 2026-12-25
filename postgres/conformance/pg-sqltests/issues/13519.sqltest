@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13519
+# Inserting into a user table public.pg_proc fails with cannot insert into pg_catalog table
+
+@database :memory:
+
+test user-table-named-pg-proc {
+    CREATE TABLE public.pg_proc(x int);
+    INSERT INTO public.pg_proc VALUES (1);
+    SELECT * FROM public.pg_proc;
+}
+expect {
+    1
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11777
+# REFRESH MATERIALIZED VIEW does not check that the relation exists
+
+@database :memory:
+
+@issue 11777
+test refresh-missing-matview {
+    REFRESH MATERIALIZED VIEW nosuchmv;
+}
+@sqlstate 42P01
+expect error {
+}

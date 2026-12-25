@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10849
+# ON CONFLICT DO UPDATE ... WHERE loses the column's custom type
+
+@database :memory:
+
+test on-conflict-where-numeric {
+    CREATE TABLE nu (id int primary key, v numeric(10,2), i int);
+    INSERT INTO nu VALUES (1, 1.25, 1);
+    INSERT INTO nu VALUES (1, 1.5, 1) ON CONFLICT (id) DO UPDATE SET i = 5 WHERE nu.v = 1.25 + 0;
+    SELECT i FROM nu;
+}
+expect {
+    5
+}

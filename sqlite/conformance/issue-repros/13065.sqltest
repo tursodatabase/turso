@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13065
+# blob concat returns blob
+
+@database :memory:
+
+@issue 13065
+test issue-13065 {
+    SELECT typeof(zeroblob(3) || x'3A40'), CAST('w' OR 'x' AS TEXT);
+}
+expect {
+text|0
+}

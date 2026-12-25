@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10801
+# f(*) non aggregate
+
+@database :memory:
+
+test version-star {
+    SELECT version(*) IS NOT NULL;
+}
+@sqlstate 42809
+expect error {
+}
+
+test now-star {
+    SELECT now(*) IS NOT NULL;
+}
+@sqlstate 42809
+expect error {
+}

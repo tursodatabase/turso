@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12002
+# STRICT table accepts integer(3), text(3) and real(1,2); SQLite refuses them
+
+@database :memory:
+
+@issue 12002
+test issue-12002 {
+    CREATE TABLE t(x integer(3), y text(3), z real(1,2)) STRICT;
+}
+expect error {
+    unknown datatype for t.x
+}

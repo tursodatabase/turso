@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13057
+# DROP COLUMN fails when a trigger reads a column of json_each
+
+@database :memory:
+
+@issue 13057
+test issue-13057 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d);
+    CREATE TRIGGER tr0 AFTER INSERT ON t BEGIN SELECT (SELECT value FROM json_each(new.b)); END;
+    ALTER TABLE t DROP COLUMN d;
+    SELECT sql FROM sqlite_schema WHERE name='t';
+}
+expect {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)
+}

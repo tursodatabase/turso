@@ -22,6 +22,8 @@ owo-colors = "4.2.3"
 query-result-oracle = { path = "../query-result-oracle" }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+# `series` provides generate_series, which the sqlite3 shell also has.
+rusqlite = { workspace = true, features = ["series"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 # `test_helper` exposes test-only SQL functions (e.g. test_nondet_counter)
@@ -32,3 +34,4 @@ turso_parser = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1"
+serde_json = { workspace = true }

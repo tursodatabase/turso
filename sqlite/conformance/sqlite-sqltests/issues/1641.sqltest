@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/1641
+# Support for alternative names of `sqlite_schema`
+
+@database :memory:
+
+test issue-1641-temp-schema {
+    SELECT count(*) FROM sqlite_temp_schema;
+}
+expect {
+    0
+}
+
+test issue-1641-temp-master {
+    SELECT count(*) FROM sqlite_temp_master;
+}
+expect {
+    0
+}

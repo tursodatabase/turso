@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12540
+# A MATERIALIZED CTE with a correlated subquery in its body runs once per reader
+
+@database :memory:
+
+@issue 12540
+test issue-12540 {
+    CREATE TABLE users(id INTEGER PRIMARY KEY);
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id);
+    INSERT INTO users VALUES (1),(2);
+    INSERT INTO orders VALUES (10,1),(11,2);
+    WITH s AS MATERIALIZED (SELECT id, random() r, (SELECT 1 FROM users WHERE users.id=o.user_id) c FROM orders o) SELECT count(*) FROM s a, s b WHERE a.id=b.id AND a.r=b.r;
+}
+expect {
+    2
+}

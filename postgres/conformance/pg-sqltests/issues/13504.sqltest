@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/13504
+# sum(true), sum('1') and string_agg(int, text) run instead of failing
+
+@database :memory:
+
+test sum-boolean {
+    SELECT sum(true);
+}
+@sqlstate 42883
+expect error {
+}
+
+test sum-unknown {
+    SELECT sum('1');
+}
+@sqlstate 42725
+expect error {
+}
+
+test string-agg-int {
+    SELECT string_agg(1, 'x');
+}
+@sqlstate 42883
+expect error {
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10269
+# tursopg: JSON built in SQL has booleans as 1, numerics as strings, and json columns as strings
+
+@database :memory:
+
+test json-build-object-types {
+    CREATE TABLE t (b boolean, n numeric(10,2), j json);
+    INSERT INTO t VALUES (true, 1.25, '{"a":1}');
+    SELECT json_build_object('b', b, 'n', n, 'j', j) FROM t;
+}
+expect {
+    {"b" : true, "n" : 1.25, "j" : {"a":1}}
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10828
+# core/translate: DROP ... IF EXISTS with an unknown database/schema qualifier…
+
+@database :memory:
+
+@issue 10828
+test issue-10828 {
+    DROP TABLE IF EXISTS nosuchdb.x;
+}
+expect {
+}

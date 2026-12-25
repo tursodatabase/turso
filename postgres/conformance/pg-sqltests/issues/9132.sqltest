@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/9132
+# tursopg: lacks support of the numeric type
+
+@database :memory:
+
+test numeric-literal-sum {
+    SELECT 0.1+0.2=0.3;
+}
+expect {
+    t
+}

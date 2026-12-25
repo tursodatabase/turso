@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12457
+# UNIQUE and CREATE INDEX reject a column given as a string literal with an escaped quote
+
+@database :memory:
+
+@issue 12457
+test issue-12457 {
+    CREATE TABLE u("x'y", b, UNIQUE('x''y'));
+    CREATE TABLE v("x'y", b);
+    CREATE INDEX ix ON v('x''y');
+    INSERT INTO v VALUES(1,2);
+    SELECT * FROM v;
+}
+expect {
+1|2
+}

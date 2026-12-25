@@ -1,0 +1,22 @@
+
+# https://github.com/tursodatabase/turso/issues/5863
+# Trigger WHEN clause ignores column COLLATE in comparisons
+
+@database :memory:
+
+test issue-5863 {
+    CREATE TABLE t(name TEXT COLLATE NOCASE);
+    CREATE TABLE log(msg);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.name = 'hello' BEGIN
+          INSERT INTO log VALUES('matched:' || NEW.name);
+        END;
+    INSERT INTO t VALUES('HELLO');
+    INSERT INTO t VALUES('hello');
+    SELECT * FROM log;
+}
+expect {
+    matched:HELLO
+    matched:hello
+}
+
+

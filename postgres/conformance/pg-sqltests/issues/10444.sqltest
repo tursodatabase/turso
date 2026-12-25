@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/10444
+# tursopg: enum comparison and ORDER BY use text order instead of declaration order
+
+@database :memory:
+
+test enum-order {
+    CREATE TYPE e AS ENUM ('b','a','c');
+    CREATE TABLE t (x e);
+    INSERT INTO t VALUES ('a'),('c'),('b');
+    SELECT x FROM t ORDER BY x;
+    SELECT x FROM t WHERE x > 'b' ORDER BY x;
+}
+expect {
+    b
+    a
+    c
+    a
+    c
+}

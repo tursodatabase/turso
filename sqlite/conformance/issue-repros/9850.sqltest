@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9850
+# RIGHT JOIN followed by LEFT JOIN: a subquery in the later ON clause is not re-evaluated for unmatched right rows (panic or wrong result)
+
+@database :memory:
+
+@issue 9850
+test issue-9850 {
+    CREATE TABLE t0(c0);
+    CREATE TABLE t1(c0);
+    CREATE TABLE t3(c0);
+    INSERT INTO t0 VALUES(1);
+    INSERT INTO t3 VALUES(1);
+    SELECT * FROM t1 RIGHT JOIN t0 ON 0 LEFT JOIN t3 ON 1 IN (SELECT t1.c0 FROM t3 AS b);
+}
+expect {
+    |1|
+}
+expect @rust crash

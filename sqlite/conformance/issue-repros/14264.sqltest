@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/14264
+# Join with partial index WHERE d IS NOT NULL panics
+
+@database :memory:
+
+@issue 14264
+test issue-14264 {
+    CREATE TABLE t(a,d);
+    CREATE TABLE u(b);
+    CREATE INDEX i ON t(a) WHERE d IS NOT NULL;
+    INSERT INTO t VALUES(1,2);
+    INSERT INTO u VALUES(2);
+    SELECT * FROM u JOIN t ON t.d = u.b WHERE t.a = 1;
+}
+expect @rust crash
+expect {
+    2|1|2
+}

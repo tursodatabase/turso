@@ -1,0 +1,16 @@
+
+# https://github.com/tursodatabase/turso/issues/7977
+# HAVING without GROUP BY referencing a bare column returns no rows
+
+@database :memory:
+
+test issue-7977 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1),(2),(3),(4),(5);
+    SELECT count(*) FROM t HAVING a!=400;
+}
+expect {
+    5
+}
+
+

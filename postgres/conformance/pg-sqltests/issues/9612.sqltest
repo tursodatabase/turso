@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9612
+# enum order
+
+@database :memory:
+
+test enum-order {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (mo mood);
+    INSERT INTO t VALUES ('sad'), ('ok'), ('happy');
+    SELECT mo FROM t ORDER BY mo;
+    SELECT mo FROM t WHERE mo > 'ok';
+    SELECT max(mo), min(mo) FROM t;
+}
+expect {
+    sad
+    ok
+    happy
+    happy
+    happy|sad
+}

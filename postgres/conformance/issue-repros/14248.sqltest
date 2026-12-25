@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14248
+# SELECT FROM x reads a later schema's table when an earlier schema has an index x
+
+@database :memory:
+
+@issue 14248
+test index-shadows-table-in-search-path {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (a int);
+    CREATE INDEX x ON s.t (a);
+    CREATE TABLE public.x (a int);
+    SET search_path = s, public;
+    SELECT count(*) FROM x;
+}
+@sqlstate 42809
+expect error {
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13067
+# Comparing, sorting or using DISTINCT on jsonb values uses their text
+
+@database :memory:
+
+test jsonb-compare {
+    SELECT '10'::jsonb > '9'::jsonb, '{"a":1.0}'::jsonb = '{"a":1}'::jsonb, '[1,2]'::jsonb > '[10]'::jsonb;
+}
+expect {
+    t|t|t
+}

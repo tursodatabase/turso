@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14266
+# UPSERT on rowid conflict gives excluded.x after type conversion
+
+@database :memory:
+
+@issue 14266
+test issue-14266 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, c TEXT);
+    INSERT INTO t VALUES (1,0,'');
+    INSERT INTO t VALUES (1,'007','') ON CONFLICT(a) DO UPDATE SET c = excluded.b;
+    SELECT c FROM t;
+}
+expect {
+    007
+}

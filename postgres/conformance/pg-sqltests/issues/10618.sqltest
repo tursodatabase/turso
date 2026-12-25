@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/10618
+# Postgres frontend: arithmetic on a non-numeric text operand does not raise invalid_text_representation
+
+@database :memory:
+
+test text-div-zero {
+    SELECT 'x' / 0;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test text-div-one {
+    SELECT 'x' / 1;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test text-plus-one {
+    SELECT 'x' + 1;
+}
+@sqlstate 22P02
+expect error {
+}

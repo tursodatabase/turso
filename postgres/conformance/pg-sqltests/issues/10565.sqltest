@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10565
+# pg_sequences.data_type always reports bigint because the AS type is not stored
+
+@database :memory:
+
+test sequence-data-type {
+    CREATE SEQUENCE s AS smallint;
+    SELECT data_type::text, max_value FROM pg_sequences;
+}
+expect {
+    smallint|32767
+}

@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/10657
+# db.table.column with a schema that matches no FROM table binds a same-named table in another schema
+
+@database :memory:
+
+@issue 10657
+test issue-10657-top {
+    CREATE TABLE t(a,b,c);
+    INSERT INTO t VALUES(1,2,3);
+    CREATE TEMP TABLE t(z);
+    INSERT INTO temp.t VALUES(9);
+    SELECT main.t.c FROM temp.t;
+}
+expect error {
+    no such column: main.t.c
+}
+
+@issue 10657
+test issue-10657-subquery {
+    CREATE TABLE t(a,b,c);
+    INSERT INTO t VALUES(1,2,3);
+    CREATE TEMP TABLE t(z);
+    INSERT INTO temp.t VALUES(9);
+    SELECT (SELECT main.t.c) FROM temp.t;
+}
+expect error {
+    no such column: main.t.c
+}

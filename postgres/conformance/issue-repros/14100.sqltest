@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14100
+# After DROP INDEX on a pg_class index, every CREATE TABLE fails as corrupt
+
+@database :memory:
+
+@issue 14100
+test drop-catalog-index {
+    DROP INDEX pg_catalog.pg_class_relname_nsp_index;
+    CREATE TABLE t(a int);
+}
+@sqlstate 42501
+expect error {
+}

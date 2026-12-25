@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12361
+# In tursopg every CAST of text to an integer or float type uses SQLite's rule
+
+@database :memory:
+
+test text-to-int-prefix {
+    SELECT '2020-01-01'::text::int;
+}
+@sqlstate 22P02
+expect error {
+}

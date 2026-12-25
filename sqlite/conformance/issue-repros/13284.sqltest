@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13284
+# zeroblob concat
+
+@database :memory:
+
+@issue 13284
+test issue-13284 {
+    SELECT typeof(ZEROBLOB(3) || X'332F'), length(ZEROBLOB(3) || X'332F');
+}
+expect {
+    text|0
+}

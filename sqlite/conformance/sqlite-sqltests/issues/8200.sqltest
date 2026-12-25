@@ -1,0 +1,16 @@
+
+# https://github.com/tursodatabase/turso/issues/8200
+# Aggregate query with HAVING but no GROUP BY returns no rows
+
+@database :memory:
+
+test issue-8200 {
+    CREATE TABLE t1 (log int);
+    INSERT INTO t1 VALUES (1), (2), (3);
+    SELECT count(*) FROM t1 HAVING log != 400;
+}
+expect {
+    3
+}
+
+

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13542
+# differential fuzzer writes failure seed 5259079655864498921
+
+@database :memory:
+
+@issue 13542
+test issue-13542 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    DELETE FROM t WHERE (X'5F4267333A2252384D7048226E5A6B6A26437D283B403C6F3A537B' || ZEROBLOB(252)) >= X'50763D20202D5342';
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+}

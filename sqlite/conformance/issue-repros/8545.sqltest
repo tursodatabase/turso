@@ -1,0 +1,30 @@
+# https://github.com/tursodatabase/turso/issues/8545
+# DROP INDEX and DROP TABLE leave their sqlite_stat1 rows behind
+
+@database :memory:
+
+@issue 8545
+test issue-8545 {
+    CREATE TABLE t(x);
+    CREATE INDEX i ON t(x);
+    INSERT INTO t VALUES(1),(2),(3);
+    ANALYZE;
+    DROP INDEX i;
+    SELECT count(*) FROM sqlite_stat1;
+    INSERT INTO t VALUES(4),(5),(6),(7),(8),(9);
+    CREATE INDEX i ON t(x);
+    SELECT stat, (SELECT count(*) FROM t) FROM sqlite_stat1 WHERE idx='i';
+    DROP TABLE t;
+    ANALYZE;
+    SELECT count(*) FROM sqlite_stat1;
+    CREATE TABLE b(x);
+    CREATE INDEX j ON b(x);
+    INSERT INTO b VALUES(1),(2),(3),(4),(5);
+    ANALYZE;
+    SELECT stat FROM sqlite_stat1 WHERE idx='j';
+}
+expect {
+    0
+    0
+    5 1
+}

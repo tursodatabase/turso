@@ -1,9 +1,10 @@
-use crate::backends::{BackendError, QueryResult, SqlBackend};
+use crate::backends::{BackendError, QueryResult, SqlBackend, execute_test_sql};
 use crate::comparison::{ComparisonResult, compare};
 use crate::matrix_oracle::{OracleOutcome, run_oracle};
+use crate::output::OutputFormat;
 use crate::parser::ast::{
-    Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation, Requirement,
-    Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
+    AbnormalEnd, Backend, Capability, CaseModifiers, DatabaseConfig, DatabaseLocation, Expectation,
+    Requirement, Setup, SetupRef, Skip, SkipCondition, SnapshotCase, TestCase, TestFile,
 };
 use crate::snapshot::{SnapshotInfo, SnapshotManager, SnapshotResult, SnapshotUpdateMode};
 use async_trait::async_trait;
@@ -86,6 +87,26 @@ trait Runnable: Clone + Send + 'static {
 
     /// Get all SQL queries to execute.
     fn queries_to_execute(&self) -> Vec<String>;
+
+    /// The issue that this item reproduces on the backend of `options`: the
+    /// issue of an `@issue` test on a backend that runs Turso.
+    fn issue(&self, _options: &RunOptions) -> Option<u64> {
+        None
+    }
+
+    /// The outcome of an item whose run ended abnormally: it panicked, the
+    /// backend failed to execute its SQL, or the backend timed out. `message`
+    /// tells what occurred.
+    fn abnormal_end_outcome(
+        &self,
+        _end: AbnormalEnd,
+        message: &str,
+        _options: &RunOptions,
+    ) -> TestOutcome {
+        TestOutcome::Error {
+            message: message.to_string(),
+        }
+    }
 
     /// Evaluate the execution results and return the outcome.
     /// The results correspond to the queries returned by `queries_to_execute()`.
@@ -172,12 +193,133 @@ impl Runnable for TestCase {
         if self.gap.is_some() && options.backend_type == Backend::Tursopg {
             return evaluate_gap_test(self, result);
         }
-        let expectation = self.expectations.for_backend(options.backend_type);
+        if let Some(issue) = self.issue(options) {
+            return evaluate_issue_test(self, issue, result, options.backend_type);
+        }
+        // The overrides of an `@issue` test are Turso answers, also the one for
+        // the backend of a reference engine.
+        let expectation = match self.issue {
+            Some(_) => &self.expectations.default,
+            None => self.expectations.for_backend(options.backend_type),
+        };
         let comparison = compare(result, expectation);
         match comparison {
             ComparisonResult::Match => TestOutcome::Passed,
             ComparisonResult::Mismatch { reason } => TestOutcome::Failed { reason },
         }
+    }
+
+    fn issue(&self, options: &RunOptions) -> Option<u64> {
+        self.issue.filter(|_| !runs_reference_engine(options))
+    }
+
+    /// On a Turso backend, a panic, a crash or a timeout is the end that an
+    /// `expect @<backend> crash` or `hang` block records, or else a wrong
+    /// answer of an `@issue` test.
+    fn abnormal_end_outcome(
+        &self,
+        end: AbnormalEnd,
+        message: &str,
+        options: &RunOptions,
+    ) -> TestOutcome {
+        let Some(issue) = self.issue(options) else {
+            return TestOutcome::Error {
+                message: message.to_string(),
+            };
+        };
+        if let Some(Expectation::AbnormalEnd(expected)) =
+            self.expectations.overrides.get(&options.backend_type)
+        {
+            return if *expected == end {
+                TestOutcome::KnownIssue { issue }
+            } else {
+                abnormal_end_mismatch(issue, *expected, end, message)
+            };
+        }
+        let result = QueryResult {
+            rows: Vec::new(),
+            error: Some(message.to_string()),
+            sqlstate: None,
+        };
+        evaluate_issue_test(self, issue, &result, options.backend_type)
+    }
+}
+
+/// Whether the backend of a run is a reference engine. The default `expect`
+/// block of an `@issue` test is the answer of the reference engine, so a
+/// reference engine checks that block like a normal test. A backend that is
+/// not a reference engine runs Turso.
+fn runs_reference_engine(options: &RunOptions) -> bool {
+    match options.backend_type {
+        Backend::Postgres | Backend::Sqlite => true,
+        Backend::Cli => options.backend_is_sqlite,
+        Backend::Rust | Backend::Js | Backend::Tursopg => false,
+    }
+}
+
+/// Evaluates an `@issue` test on a Turso backend. The default block is the
+/// correct answer and is checked first, so that a fixed issue fails the run.
+/// The `expect @<backend>` block, if there is one, is the current wrong answer.
+/// Without that block, any answer other than the correct one reproduces the
+/// issue.
+fn evaluate_issue_test(
+    test: &TestCase,
+    issue: u64,
+    result: &QueryResult,
+    backend: Backend,
+) -> TestOutcome {
+    let correct = &test.expectations.default;
+    if compare(result, correct).is_match() {
+        // The regression suite of the frontend that the backend runs.
+        let suite = match backend {
+            Backend::Tursopg => "postgres/conformance/pg-sqltests/issues/",
+            _ => "sqlite/conformance/sqlite-sqltests/issues/",
+        };
+        return TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue} fixed: remove @issue and move the test to {suite}\n\
+                 {backend} returns {}, the correct answer",
+                crate::gap::describe_result(result)
+            ),
+        };
+    }
+    let Some(recorded) = test.expectations.overrides.get(&backend) else {
+        return TestOutcome::KnownIssue { issue };
+    };
+    if let Expectation::AbnormalEnd(expected) = recorded {
+        return TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue}: expected {expected}, {backend} returns {}",
+                crate::gap::describe_result(result)
+            ),
+        };
+    }
+    match compare(result, recorded) {
+        ComparisonResult::Match => TestOutcome::KnownIssue { issue },
+        ComparisonResult::Mismatch { reason } => TestOutcome::Failed {
+            reason: format!(
+                "issue #{issue}: {backend} returns {actual}, correct answer {correct}, recorded \
+                 {backend} answer {recorded}; {backend} gives neither answer (the comparison \
+                 below is against the `expect @{backend}` block)\n{reason}",
+                actual = crate::gap::describe_result(result),
+                correct = crate::gap::describe_expectation(correct),
+                recorded = crate::gap::describe_expectation(recorded),
+            ),
+        },
+    }
+}
+
+/// The failure of an `@issue` test whose engine ends abnormally, but not in
+/// the `expected` way that its `expect @<backend> crash` or `hang` block
+/// records.
+fn abnormal_end_mismatch(
+    issue: u64,
+    expected: AbnormalEnd,
+    actual: AbnormalEnd,
+    message: &str,
+) -> TestOutcome {
+    TestOutcome::Failed {
+        reason: format!("issue #{issue}: expected {expected}, got {actual}: {message}"),
     }
 }
 
@@ -557,6 +699,8 @@ async fn run_single<B: SqlBackend, R: Runnable>(
     let item_name = test.name().to_string();
     let file_path_for_panic = options.file_path.clone();
     let db_config_for_panic = options.db_config.clone();
+    let test_for_panic = test.clone();
+    let options_for_panic = options.clone();
 
     let test_future = async move {
         // Check if skipped (per-item skip overrides global skip)
@@ -654,22 +798,28 @@ async fn run_single<B: SqlBackend, R: Runnable>(
         let queries = test.queries_to_execute();
         let mut results = Vec::with_capacity(queries.len());
         for sql in queries {
-            let execution = if options.verify_materialized_views {
-                db.execute_with_materialized_view_verification(&sql).await
-            } else {
-                db.execute(&sql).await
-            };
+            let execution =
+                execute_test_sql(db.as_mut(), &sql, options.verify_materialized_views).await;
             match execution {
                 Ok(r) => results.push(r),
                 Err(e) => {
                     let _ = db.close().await;
+                    let message = format!("execution failed: {e}");
+                    // A crash or a timeout of the engine process.
+                    let outcome = match e {
+                        BackendError::Execute(_) => {
+                            test.abnormal_end_outcome(AbnormalEnd::Crash, &message, &options)
+                        }
+                        BackendError::Timeout(_) => {
+                            test.abnormal_end_outcome(AbnormalEnd::Hang, &message, &options)
+                        }
+                        _ => TestOutcome::Error { message },
+                    };
                     return TestResult {
                         name: test.name().to_string(),
                         file: options.file_path,
                         database: options.db_config,
-                        outcome: TestOutcome::Error {
-                            message: format!("execution failed: {e}"),
-                        },
+                        outcome,
                         duration: start.elapsed(),
                     };
                 }
@@ -749,9 +899,11 @@ async fn run_single<B: SqlBackend, R: Runnable>(
                 name: item_name,
                 file: file_path_for_panic,
                 database: db_config_for_panic,
-                outcome: TestOutcome::Error {
-                    message: format!("panic: {panic_message}"),
-                },
+                outcome: test_for_panic.abnormal_end_outcome(
+                    AbnormalEnd::Crash,
+                    &format!("panic: {panic_message}"),
+                    &options_for_panic,
+                ),
                 duration: start.elapsed(),
             }
         }
@@ -863,7 +1015,7 @@ async fn load_single_file(
 }
 
 /// Result of running a single test
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TestResult {
     /// Test name
     pub(crate) name: String,
@@ -878,10 +1030,13 @@ pub struct TestResult {
 }
 
 /// Outcome of a test
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TestOutcome {
     /// Test passed
     Passed,
+    /// An `@issue` test passed: Turso still gives a wrong answer, so the
+    /// issue still reproduces.
+    KnownIssue { issue: u64 },
     /// Test failed (assertion)
     Failed { reason: String },
     /// Test was skipped
@@ -902,10 +1057,10 @@ pub enum TestOutcome {
 
 impl TestOutcome {
     pub fn is_passed(&self) -> bool {
-        matches!(self, TestOutcome::Passed)
+        matches!(self, TestOutcome::Passed | TestOutcome::KnownIssue { .. })
     }
 
-    fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         matches!(
             self,
             TestOutcome::Failed { .. } | TestOutcome::SnapshotMismatch { .. }
@@ -916,7 +1071,7 @@ impl TestOutcome {
         matches!(self, TestOutcome::Skipped { .. })
     }
 
-    fn is_error(&self) -> bool {
+    pub(crate) fn is_error(&self) -> bool {
         matches!(self, TestOutcome::Error { .. })
     }
 
@@ -971,7 +1126,7 @@ impl RunSummary {
     fn add(&mut self, outcome: &TestOutcome) {
         self.total += 1;
         match outcome {
-            TestOutcome::Passed => self.passed += 1,
+            TestOutcome::Passed | TestOutcome::KnownIssue { .. } => self.passed += 1,
             TestOutcome::Failed { .. } => self.failed += 1,
             TestOutcome::Skipped { .. } => self.skipped += 1,
             TestOutcome::Error { .. } => self.errors += 1,
@@ -1013,6 +1168,9 @@ pub struct RunnerConfig {
     cross_check_binary: Option<PathBuf>,
     /// Stop the run at the first failed test or error
     fail_fast: bool,
+    /// Write a line to stdout when a test starts, for the parent of an
+    /// isolated run
+    report_starts: bool,
 }
 
 impl Default for RunnerConfig {
@@ -1025,6 +1183,7 @@ impl Default for RunnerConfig {
             snapshot_filter: None,
             cross_check_binary: None,
             fail_fast: false,
+            report_starts: false,
         }
     }
 }
@@ -1064,6 +1223,11 @@ impl RunnerConfig {
         self.fail_fast = fail_fast;
         self
     }
+
+    pub(crate) fn with_report_starts(mut self, report_starts: bool) -> Self {
+        self.report_starts = report_starts;
+        self
+    }
 }
 
 /// Main test runner
@@ -1090,13 +1254,9 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         self
     }
 
-    /// Spawn all test tasks for a parsed file, returning futures
-    fn spawn_file_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    /// The tests of a parsed file that this run selects, with their options
+    fn file_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(TestCase, RunOptions)> {
+        let mut jobs = Vec::new();
         let backend_type = self.backend.backend_type();
         let backend_capabilities = self.backend.capabilities();
 
@@ -1118,8 +1278,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     }
                 }
 
-                let backend = Arc::clone(&self.backend);
-                let semaphore = Arc::clone(&self.semaphore);
                 let test = test.clone();
 
                 // Upgrade :memory: to :temp: when cross-check is enabled for this test
@@ -1147,27 +1305,20 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         && self.backend.supports_materialized_view_verification(),
                 };
 
-                futures.push(tokio::spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.unwrap();
-                    run_single(backend, test, options).await
-                }));
+                jobs.push((test, options));
             }
         }
 
-        futures
+        jobs
     }
 
-    /// Spawn all snapshot test tasks for a parsed file, returning futures
-    fn spawn_snapshot_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    /// The snapshot tests of a parsed file that this run selects, with their options
+    fn snapshot_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(SnapshotCase, RunOptions)> {
+        let mut jobs = Vec::new();
 
         // Skip all snapshots if backend doesn't support them (e.g., sqlite3 CLI)
         if !self.backend.supports_snapshots() {
-            return futures;
+            return jobs;
         }
 
         let backend_type = self.backend.backend_type();
@@ -1199,8 +1350,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     }
                 }
 
-                let backend = Arc::clone(&self.backend);
-                let semaphore = Arc::clone(&self.semaphore);
                 let snapshot = snapshot.clone();
 
                 let options = RunOptions {
@@ -1219,28 +1368,21 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                     verify_materialized_views: false,
                 };
 
-                futures.push(tokio::spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.unwrap();
-                    run_single(backend, snapshot, options).await
-                }));
+                jobs.push((snapshot, options));
             }
         }
 
-        futures
+        jobs
     }
 
-    /// Spawn all matrix expansions for a parsed file, returning futures.
+    /// The matrix expansions of a parsed file that this run selects, with their options.
     /// Matrix cases run only on the Rust backend: the oracle comparison
     /// renders both engines' values through that backend's formatting.
-    fn spawn_matrix_tests(
-        &self,
-        path: &Path,
-        test_file: &TestFile,
-    ) -> FuturesUnordered<tokio::task::JoinHandle<TestResult>> {
-        let futures = FuturesUnordered::new();
+    fn matrix_tests(&self, path: &Path, test_file: &TestFile) -> Vec<(MatrixRunCase, RunOptions)> {
+        let mut jobs = Vec::new();
         let backend_type = self.backend.backend_type();
         if backend_type != Backend::Rust {
-            return futures;
+            return jobs;
         }
         let backend_capabilities = self.backend.capabilities();
 
@@ -1254,8 +1396,6 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         }
                     }
 
-                    let backend = Arc::clone(&self.backend);
-                    let semaphore = Arc::clone(&self.semaphore);
                     let case = MatrixRunCase {
                         name: expansion.name,
                         sql: expansion.sql,
@@ -1278,15 +1418,35 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         verify_materialized_views: false,
                     };
 
-                    futures.push(tokio::spawn(async move {
-                        let _permit = semaphore.acquire_owned().await.unwrap();
-                        run_single(backend, case, options).await
-                    }));
+                    jobs.push((case, options));
                 }
             }
         }
 
-        futures
+        jobs
+    }
+
+    /// Spawn one task for each job. A task waits for a permit of the semaphore before it runs.
+    fn spawn_jobs<R: Runnable>(
+        &self,
+        jobs: Vec<(R, RunOptions)>,
+        futures: &FuturesUnordered<tokio::task::JoinHandle<TestResult>>,
+    ) {
+        for (test, options) in jobs {
+            let backend = Arc::clone(&self.backend);
+            let semaphore = Arc::clone(&self.semaphore);
+            let report_starts = self.config.report_starts;
+            futures.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await.unwrap();
+                if report_starts {
+                    crate::isolate::write_child_line(&crate::isolate::ChildLine::Started {
+                        name: test.name().to_string(),
+                        database: options.db_config.clone(),
+                    });
+                }
+                run_single(backend, test, options).await
+            }));
+        }
     }
 
     /// Run all tests in a file
@@ -1296,11 +1456,9 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
         test_file: &TestFile,
     ) -> Result<FileResult, BackendError> {
         let start = Instant::now();
-        let futures = self.spawn_file_tests(path, test_file);
-        for future in self.spawn_matrix_tests(path, test_file) {
-            futures.push(future);
-        }
-        let mut futures = futures;
+        let mut futures = FuturesUnordered::new();
+        self.spawn_jobs(self.file_tests(path, test_file), &futures);
+        self.spawn_jobs(self.matrix_tests(path, test_file), &futures);
 
         let mut results = Vec::new();
         while let Some(result) = futures.next().await {
@@ -1332,69 +1490,92 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
     }
 
     /// Run tests from multiple paths (files or directories) - all in parallel
-    /// The callback is called for each test result as it completes
+    /// `output` gets each test result as it completes
     ///
     /// This is a convenience method that loads and runs tests in one call.
     /// For more control (e.g., to inspect files before running), use
     /// `load_test_files` followed by `run_loaded_tests`.
-    pub async fn run_paths<F>(
+    #[cfg(test)]
+    async fn run_paths(
         &self,
         paths: &[PathBuf],
-        on_result: F,
-    ) -> Result<Vec<FileResult>, BackendError>
-    where
-        F: FnMut(&TestResult),
-    {
+        output: &mut dyn OutputFormat,
+    ) -> Result<Vec<FileResult>, BackendError> {
         let loaded = load_test_files(paths, &crate::parser::reject_compat_gap).await?;
-        self.run_loaded_tests(loaded, on_result).await
+        self.run_loaded_tests(loaded, output).await
     }
 
     /// Run pre-loaded test files
     ///
     /// Use this when you need to inspect the test files before running
     /// (e.g., to check for default database needs).
-    pub(crate) async fn run_loaded_tests<F>(
+    ///
+    /// `output` gets the selected tests before any of them runs, and then each
+    /// test result as it completes.
+    pub(crate) async fn run_loaded_tests(
         &self,
         loaded: LoadedTests,
-        mut on_result: F,
-    ) -> Result<Vec<FileResult>, BackendError>
-    where
-        F: FnMut(&TestResult),
-    {
+        output: &mut dyn OutputFormat,
+    ) -> Result<Vec<FileResult>, BackendError> {
         let start = Instant::now();
 
         // Report any parse/read errors
         for error_result in &loaded.errors {
             for result in &error_result.results {
-                on_result(result);
+                output.write_test(result);
+                output.flush();
             }
         }
         if self.config.fail_fast && !loaded.errors.is_empty() {
             return Ok(loaded.errors);
         }
 
+        let jobs: Vec<_> = loaded
+            .files
+            .iter()
+            .map(|(path, test_file)| {
+                (
+                    self.file_tests(path, test_file),
+                    self.snapshot_tests(path, test_file),
+                    self.matrix_tests(path, test_file),
+                )
+            })
+            .collect();
+        // Report all selected tests before the first one starts: a test can end
+        // the process, and the parent of an isolated run must know which tests
+        // did not report a result.
+        for (tests, snapshots, matrices) in &jobs {
+            let planned = tests
+                .iter()
+                .map(|(test, options)| planned_test(test, options))
+                .chain(
+                    snapshots
+                        .iter()
+                        .map(|(test, options)| planned_test(test, options)),
+                )
+                .chain(
+                    matrices
+                        .iter()
+                        .map(|(test, options)| planned_test(test, options)),
+                );
+            for (name, options, issue_ends) in planned {
+                output.write_planned(
+                    &options.file_path,
+                    name,
+                    &options.db_config,
+                    issue_ends.as_ref(),
+                );
+            }
+        }
+        output.flush();
+
         // Spawn ALL test tasks from ALL files at once into a single FuturesUnordered
         let mut all_futures: FuturesUnordered<tokio::task::JoinHandle<TestResult>> =
             FuturesUnordered::new();
-
-        for (path, test_file) in &loaded.files {
-            // Spawn regular tests
-            let file_futures = self.spawn_file_tests(path, test_file);
-            for future in file_futures {
-                all_futures.push(future);
-            }
-
-            // Spawn snapshot tests
-            let snapshot_futures = self.spawn_snapshot_tests(path, test_file);
-            for future in snapshot_futures {
-                all_futures.push(future);
-            }
-
-            // Spawn matrix expansions
-            let matrix_futures = self.spawn_matrix_tests(path, test_file);
-            for future in matrix_futures {
-                all_futures.push(future);
-            }
+        for (tests, snapshots, matrices) in jobs {
+            self.spawn_jobs(tests, &all_futures);
+            self.spawn_jobs(snapshots, &all_futures);
+            self.spawn_jobs(matrices, &all_futures);
         }
 
         // Collect results, grouped by file
@@ -1419,13 +1600,15 @@ impl<B: SqlBackend + 'static> TestRunner<B> {
                         },
                         duration: Duration::ZERO,
                     };
-                    on_result(&result);
+                    output.write_test(&result);
+                    output.flush();
                     continue;
                 }
             };
 
             // Call the callback with each result as it completes
-            on_result(&test_result);
+            output.write_test(&test_result);
+            output.flush();
 
             let stop = self.config.fail_fast
                 && (test_result.outcome.is_failed() || test_result.outcome.is_error());
@@ -1570,6 +1753,51 @@ pub fn summarize(start: Instant, results: &[FileResult]) -> RunSummary {
     summary
 }
 
+/// The name of a selected test and how a crash or a timeout of the test
+/// counts, if it reproduces an issue.
+fn planned_test<'a, T: Runnable>(
+    test: &'a T,
+    options: &'a RunOptions,
+) -> (&'a str, &'a RunOptions, Option<IssueEnds>) {
+    let issue_ends = test.issue(options).map(|issue| IssueEnds {
+        issue,
+        reproduced_by: [AbnormalEnd::Crash, AbnormalEnd::Hang]
+            .into_iter()
+            .filter(|end| {
+                matches!(
+                    test.abnormal_end_outcome(*end, "the process ended", options),
+                    TestOutcome::KnownIssue { .. }
+                )
+            })
+            .collect(),
+    });
+    (test.name(), options, issue_ends)
+}
+
+/// How a crash or a timeout of the process that runs an `@issue` test counts,
+/// for the parent of an isolated run, which does not have the test.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IssueEnds {
+    issue: u64,
+    /// The ends that reproduce the issue. A test with an
+    /// `expect @<backend> crash` or `hang` block has only that end here.
+    reproduced_by: Vec<AbnormalEnd>,
+}
+
+impl IssueEnds {
+    /// The outcome of the test when the process ended with `end`. `reason`
+    /// tells what occurred.
+    pub(crate) fn outcome(&self, end: AbnormalEnd, reason: String) -> TestOutcome {
+        if self.reproduced_by.contains(&end) {
+            return TestOutcome::KnownIssue { issue: self.issue };
+        }
+        match self.reproduced_by.as_slice() {
+            [expected] => abnormal_end_mismatch(self.issue, *expected, end, &reason),
+            _ => TestOutcome::Failed { reason },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,7 +1874,10 @@ expect {
         .with_config(config);
 
         let results = runner
-            .run_paths(&[dir.path().to_path_buf()], |_| {})
+            .run_paths(
+                &[dir.path().to_path_buf()],
+                crate::create_output(crate::Format::Json).as_mut(),
+            )
             .await
             .unwrap();
 
@@ -1696,7 +1927,10 @@ expect {
         })
         .with_config(config);
 
-        let results = runner.run_loaded_tests(loaded, |_| {}).await.unwrap();
+        let results = runner
+            .run_loaded_tests(loaded, crate::create_output(crate::Format::Json).as_mut())
+            .await
+            .unwrap();
 
         let summary = summarize(Instant::now(), &results);
         assert_eq!(summary.failed, 1);
@@ -2041,7 +2275,7 @@ expect @tursopg {
             .remove(0)
     }
 
-    fn options(backend_type: Backend) -> RunOptions {
+    pub(super) fn options(backend_type: Backend) -> RunOptions {
         RunOptions {
             file_path: PathBuf::from("g.sqltest"),
             db_config: DatabaseConfig {
@@ -2230,6 +2464,386 @@ expect @tursopg {
                 .check_backend_support(&options(backend))
                 .expect("a @compat-gap test must not run on a SQLite backend");
             assert!(error.contains("@compat-gap"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod issue_tests {
+    use super::gap_tests::options;
+    use super::*;
+
+    /// An `@issue` test with an `expect @rust` block, and the same test
+    /// without it.
+    const ISSUE_TEST: &str = "@database :memory:\n\n@issue 42\ntest i {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust {\n    2\n}\n";
+
+    fn issue_test(with_rust_block: bool) -> TestCase {
+        let input = if with_rust_block {
+            ISSUE_TEST.to_string()
+        } else {
+            ISSUE_TEST.replace("expect @rust {\n    2\n}\n", "")
+        };
+        crate::parser::parse(&input).unwrap().tests.remove(0)
+    }
+
+    fn rows(value: &str) -> QueryResult {
+        QueryResult {
+            rows: vec![vec![value.to_string()]],
+            error: None,
+            sqlstate: None,
+        }
+    }
+
+    fn error(message: &str) -> QueryResult {
+        QueryResult {
+            rows: Vec::new(),
+            error: Some(message.to_string()),
+            sqlstate: None,
+        }
+    }
+
+    async fn outcome(with_rust_block: bool, backend: Backend, result: QueryResult) -> TestOutcome {
+        issue_test(with_rust_block)
+            .evaluate_results(vec![result], &options(backend))
+            .await
+    }
+
+    fn assert_failure(outcome: TestOutcome, expected: &str) {
+        match outcome {
+            TestOutcome::Failed { reason } => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rust_with_the_recorded_answer_reproduces() {
+        assert!(matches!(
+            outcome(true, Backend::Rust, rows("2")).await,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_a_rust_block_any_other_answer_reproduces() {
+        for result in [rows("2"), error("no such table: t")] {
+            assert!(matches!(
+                outcome(false, Backend::Rust, result).await,
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fixed_postgresql_issue_names_the_pg_suite() {
+        assert_failure(
+            outcome(false, Backend::Tursopg, rows("1")).await,
+            "issue #42 fixed: remove @issue and move the test to postgres/conformance/pg-sqltests/issues/",
+        );
+    }
+
+    #[tokio::test]
+    async fn the_correct_answer_fails_as_fixed() {
+        for with_rust_block in [true, false] {
+            assert_failure(
+                outcome(with_rust_block, Backend::Rust, rows("1")).await,
+                "issue #42 fixed: remove @issue and move the test to sqlite/conformance/sqlite-sqltests/issues/",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_matches_neither_block_fails() {
+        assert_failure(
+            outcome(true, Backend::Rust, rows("3")).await,
+            "issue #42: rust returns 3, correct answer 1, recorded rust answer 2",
+        );
+    }
+
+    #[test]
+    fn a_panic_reproduces_without_a_rust_block() {
+        let options = options(Backend::Rust);
+        assert!(matches!(
+            issue_test(false).abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert_failure(
+            issue_test(true).abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
+            "rust returns error \"panic: boom\"",
+        );
+    }
+
+    /// A backend whose engine process crashes, or times out when the field is
+    /// true.
+    struct CrashingBackend(bool);
+
+    #[async_trait]
+    impl SqlBackend for CrashingBackend {
+        fn name(&self) -> &str {
+            "crashing"
+        }
+
+        fn backend_type(&self) -> Backend {
+            Backend::Cli
+        }
+
+        fn capabilities(&self) -> HashSet<Capability> {
+            HashSet::new()
+        }
+
+        async fn create_database(
+            &self,
+            _config: &DatabaseConfig,
+        ) -> Result<Box<dyn crate::backends::DatabaseInstance>, BackendError> {
+            Ok(Box::new(CrashingDatabase(self.0)))
+        }
+    }
+
+    struct CrashingDatabase(bool);
+
+    #[async_trait]
+    impl crate::backends::DatabaseInstance for CrashingDatabase {
+        async fn execute(&mut self, _sql: &str) -> Result<QueryResult, BackendError> {
+            if self.0 {
+                return Err(BackendError::Timeout(Duration::from_secs(1)));
+            }
+            Err(BackendError::Execute(
+                "process crashed (signal: 6): boom".to_string(),
+            ))
+        }
+
+        async fn close(
+            self: Box<Self>,
+        ) -> Result<crate::backends::DatabaseFileHandle, BackendError> {
+            Ok(crate::backends::DatabaseFileHandle::none())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_the_engine_process_reproduces_an_issue() {
+        let run = |test: TestCase| {
+            run_single(
+                Arc::new(CrashingBackend(false)),
+                test,
+                options(Backend::Cli),
+            )
+        };
+        assert!(matches!(
+            run(issue_test(false)).await.outcome,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        let with_cli_block = ISSUE_TEST.replace("expect @rust", "expect @cli");
+        let test = crate::parser::parse(&with_cli_block)
+            .unwrap()
+            .tests
+            .remove(0);
+        assert_failure(
+            run(test).await.outcome,
+            "cli returns error \"execution failed: failed to execute SQL: process crashed",
+        );
+        let mut normal = issue_test(false);
+        normal.issue = None;
+        assert!(matches!(
+            run(normal).await.outcome,
+            TestOutcome::Error { message } if message.starts_with("execution failed: ")
+        ));
+    }
+
+    /// The issue test with an `expect @<backend> <end>` block instead of the
+    /// `expect @rust` block.
+    fn abnormal_end_test(backend: Backend, end: &str) -> TestCase {
+        let input = ISSUE_TEST.replace(
+            "expect @rust {\n    2\n}\n",
+            &format!("expect @{backend} {end}\n"),
+        );
+        crate::parser::parse(&input).unwrap().tests.remove(0)
+    }
+
+    #[test]
+    fn the_recorded_abnormal_end_reproduces() {
+        let options = options(Backend::Rust);
+        for (end, kind) in [("crash", AbnormalEnd::Crash), ("hang", AbnormalEnd::Hang)] {
+            assert!(matches!(
+                abnormal_end_test(Backend::Rust, end).abnormal_end_outcome(kind, "boom", &options),
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+    }
+
+    #[test]
+    fn the_other_abnormal_end_fails() {
+        let options = options(Backend::Rust);
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "crash").abnormal_end_outcome(
+                AbnormalEnd::Hang,
+                "execution failed: timeout after 1s",
+                &options,
+            ),
+            "issue #42: expected a crash, got a hang: execution failed: timeout after 1s",
+        );
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "hang").abnormal_end_outcome(
+                AbnormalEnd::Crash,
+                "panic: boom",
+                &options,
+            ),
+            "issue #42: expected a hang, got a crash: panic: boom",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_with_the_correct_answer_fails_as_fixed() {
+        for end in ["crash", "hang"] {
+            assert_failure(
+                abnormal_end_test(Backend::Rust, end)
+                    .evaluate_results(vec![rows("1")], &options(Backend::Rust))
+                    .await,
+                "issue #42 fixed: remove @issue and move the test to sqlite/conformance/sqlite-sqltests/issues/",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_with_a_wrong_answer_fails() {
+        let options = options(Backend::Rust);
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "crash")
+                .evaluate_results(vec![rows("3")], &options)
+                .await,
+            "issue #42: expected a crash, rust returns 3",
+        );
+        assert_failure(
+            abnormal_end_test(Backend::Rust, "hang")
+                .evaluate_results(vec![error("no such table: t")], &options)
+                .await,
+            "issue #42: expected a hang, rust returns error \"no such table: t\"",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_end_block_of_another_backend_does_not_apply() {
+        let test = abnormal_end_test(Backend::Cli, "crash");
+        let options = options(Backend::Rust);
+        assert!(matches!(
+            test.evaluate_results(vec![rows("3")], &options).await,
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert!(matches!(
+            test.abnormal_end_outcome(AbnormalEnd::Hang, "boom", &options),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_crash_or_timeout_of_the_engine_process_is_a_crash_or_hang() {
+        let run = |test: TestCase, backend: Arc<CrashingBackend>| {
+            run_single(backend, test, options(Backend::Cli))
+        };
+        let crash = || Arc::new(CrashingBackend(false));
+        let hang = || Arc::new(CrashingBackend(true));
+        for (end, backend) in [("crash", crash()), ("hang", hang())] {
+            assert!(matches!(
+                run(abnormal_end_test(Backend::Cli, end), backend)
+                    .await
+                    .outcome,
+                TestOutcome::KnownIssue { issue: 42 }
+            ));
+        }
+        assert_failure(
+            run(abnormal_end_test(Backend::Cli, "crash"), hang())
+                .await
+                .outcome,
+            "issue #42: expected a crash, got a hang: execution failed: timeout after",
+        );
+        assert_failure(
+            run(abnormal_end_test(Backend::Cli, "hang"), crash())
+                .await
+                .outcome,
+            "issue #42: expected a hang, got a crash: execution failed: failed to execute SQL: process crashed",
+        );
+    }
+
+    #[test]
+    fn planned_tests_carry_the_ends_that_reproduce_the_issue() {
+        let rust = options(Backend::Rust);
+        let reproduced_by =
+            |test: &TestCase| planned_test(test, &rust).2.map(|ends| ends.reproduced_by);
+        assert_eq!(
+            reproduced_by(&issue_test(false)),
+            Some(vec![AbnormalEnd::Crash, AbnormalEnd::Hang])
+        );
+        assert_eq!(reproduced_by(&issue_test(true)), Some(vec![]));
+        assert_eq!(
+            reproduced_by(&abnormal_end_test(Backend::Rust, "crash")),
+            Some(vec![AbnormalEnd::Crash])
+        );
+        assert_eq!(
+            reproduced_by(&abnormal_end_test(Backend::Rust, "hang")),
+            Some(vec![AbnormalEnd::Hang])
+        );
+        let mut normal = issue_test(false);
+        normal.issue = None;
+        assert_eq!(reproduced_by(&normal), None);
+        assert_eq!(
+            planned_test(
+                &abnormal_end_test(Backend::Rust, "crash"),
+                &options(Backend::Sqlite)
+            )
+            .2
+            .map(|ends| ends.issue),
+            None
+        );
+    }
+
+    #[test]
+    fn the_parent_judges_an_unfinished_test_by_the_end_of_the_process() {
+        let ends = |reproduced_by: Vec<AbnormalEnd>| IssueEnds {
+            issue: 42,
+            reproduced_by,
+        };
+        let reason = || "process killed by signal 6".to_string();
+        assert!(matches!(
+            ends(vec![AbnormalEnd::Crash]).outcome(AbnormalEnd::Crash, reason()),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        assert_failure(
+            ends(vec![AbnormalEnd::Hang]).outcome(AbnormalEnd::Crash, reason()),
+            "issue #42: expected a hang, got a crash: process killed by signal 6",
+        );
+        assert!(matches!(
+            ends(vec![AbnormalEnd::Crash, AbnormalEnd::Hang]).outcome(AbnormalEnd::Hang, reason()),
+            TestOutcome::KnownIssue { issue: 42 }
+        ));
+        match ends(vec![]).outcome(AbnormalEnd::Crash, reason()) {
+            TestOutcome::Failed { reason } => assert_eq!(reason, "process killed by signal 6"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reference_engine_checks_the_default_block() {
+        let mut sqlite = options(Backend::Cli);
+        sqlite.backend_is_sqlite = true;
+        for options in [options(Backend::Postgres), options(Backend::Sqlite), sqlite] {
+            assert!(runs_reference_engine(&options));
+            // An override for the reference backend itself is a recorded
+            // Turso answer too, so the reference engine ignores it.
+            let input = format!(
+                "{ISSUE_TEST}expect @{} {{\n    2\n}}\n",
+                options.backend_type
+            );
+            let test = crate::parser::parse(&input).unwrap().tests.remove(0);
+            assert!(matches!(
+                test.evaluate_results(vec![rows("1")], &options).await,
+                TestOutcome::Passed
+            ));
+            assert!(matches!(
+                test.evaluate_results(vec![rows("2")], &options).await,
+                TestOutcome::Failed { .. }
+            ));
+            assert!(matches!(
+                test.abnormal_end_outcome(AbnormalEnd::Crash, "panic: boom", &options),
+                TestOutcome::Error { .. }
+            ));
         }
     }
 }

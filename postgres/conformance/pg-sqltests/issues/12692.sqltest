@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12692
+# Array functions accept non-array and ragged arguments that PostgreSQL rejects
+
+@database :memory:
+
+test array-length-nonarray {
+    SELECT array_length(1,1);
+}
+@sqlstate 42883
+expect error {
+}
+
+test ragged-array {
+    SELECT cardinality(ARRAY[ARRAY[1,2],ARRAY[3]]);
+}
+@sqlstate 2202E
+expect error {
+}

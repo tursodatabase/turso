@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11912
+# tursopg: SQL value keywords such as CURRENT_USER and LOCALTIME are stored as calls to specially named functions
+
+@database :memory:
+
+test keyword-defaults {
+    CREATE TABLE t (
+      who  text        DEFAULT CURRENT_USER,
+      day  date        DEFAULT CURRENT_DATE,
+      at   time        DEFAULT LOCALTIME
+    );
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adnum;
+}
+expect {
+    CURRENT_USER
+    CURRENT_DATE
+    LOCALTIME
+}

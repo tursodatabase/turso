@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13277
+# LIKE ESCAPE not single char with NULL operand
+
+@database :memory:
+
+@issue 13277
+test issue-13277 {
+    SELECT NULL LIKE 'a' ESCAPE 'xy';
+}
+expect error {
+    ESCAPE expression must be a single character
+}

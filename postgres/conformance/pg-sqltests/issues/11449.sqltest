@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11449
+# tursopg: CREATE TABLE accepts a literal DEFAULT that the column type rejects
+
+@database :memory:
+
+test default-enum-label-missing {
+    CREATE TYPE mood AS ENUM ('sad','happy');
+    CREATE TABLE t(m mood DEFAULT 'bad', id int);
+}
+@sqlstate 22P02
+expect error {
+}
+
+test default-invalid-uuid {
+    CREATE TABLE t2(u uuid DEFAULT 'nope', id int);
+}
+@sqlstate 22P02
+expect error {
+}
+
+test default-invalid-boolean {
+    CREATE TABLE t3(b boolean DEFAULT 'maybe', id int);
+}
+@sqlstate 22P02
+expect error {
+}

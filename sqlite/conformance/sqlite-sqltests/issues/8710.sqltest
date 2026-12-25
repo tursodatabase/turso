@@ -1,0 +1,30 @@
+
+# https://github.com/tursodatabase/turso/issues/8710
+# An output alias captures a HAVING column reference, so a purge DELETE empties
+
+@database :memory:
+
+test issue-8710 {
+    CREATE TABLE t(k TEXT, n INTEGER);
+    INSERT INTO t VALUES('a',3),('a',4),('a',5),('b',20);
+    SELECT k, sum(n) AS n FROM t GROUP BY k HAVING n >= 10;
+    DELETE FROM t WHERE k IN (SELECT k FROM (SELECT k, sum(n) AS n FROM t GROUP BY k HAVING n >= 10));
+    SELECT count(*) FROM t;
+    CREATE TABLE u(k TEXT, n INTEGER);
+    INSERT INTO u VALUES('a',3),('a',4),('a',5),('b',20);
+    SELECT k, sum(n) FROM u GROUP BY k HAVING n >= 10;
+    SELECT k, sum(n) AS s FROM u GROUP BY k HAVING s >= 10;
+    SELECT k, sum(n) AS n FROM u WHERE n >= 10 GROUP BY k;
+    SELECT k, sum(n) AS n FROM u GROUP BY k HAVING u.n >= 10;
+}
+expect {
+    b|20
+    3
+    b|20
+    a|12
+    b|20
+    b|20
+    b|20
+}
+
+

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10966
+# FK ON DELETE/UPDATE actions do not re-check child rows that the action's own…
+
+@database :memory:
+
+test regression-10966-a {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p2(y INT PRIMARY KEY);
+    CREATE TABLE c2(b REFERENCES p2(y) ON DELETE SET NULL);
+    INSERT INTO p2 VALUES (1);
+    INSERT INTO c2 VALUES ('1');
+    DELETE FROM p2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

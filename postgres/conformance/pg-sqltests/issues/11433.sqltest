@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11433
+# Casting a decimal literal to an integer type truncates instead of rounding
+
+@database :memory:
+
+test numeric-literal-to-int {
+    SELECT 2.5::int8, 2.5::int4, int8(2.5), .5::int8, (-.5)::int8;
+}
+expect {
+    3|3|3|1|-1
+}

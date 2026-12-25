@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/13606
+# A name::regnamespace literal cannot be cast to oid or compared with an oid
+
+@database :memory:
+
+test regnamespace-to-oid {
+    SELECT 'public'::regnamespace::oid;
+}
+expect {
+    2200
+}
+
+test oid-equals-regnamespace {
+    SELECT 2200::oid = 'public'::regnamespace;
+}
+expect {
+    t
+}
+
+test oid-column-equals-regnamespace {
+    SELECT oid = 'public'::regnamespace FROM pg_namespace WHERE nspname='public';
+}
+expect {
+    t
+}

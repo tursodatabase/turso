@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14099
+# pg_attribute reports integer for catalog columns that PostgreSQL types as regproc
+
+@database :memory:
+
+test catalog-regproc-column-type {
+    SELECT a.attname, a.atttypid::regtype FROM pg_attribute a WHERE a.attrelid = 'pg_transform'::regclass AND a.attnum > 3 ORDER BY a.attnum;
+}
+expect {
+    trffromsql|regproc
+    trftosql|regproc
+}

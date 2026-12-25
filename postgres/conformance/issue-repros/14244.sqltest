@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14244
+# SELECT FROM pg_shdescription reads a user table with the same name
+
+@database :memory:
+
+@issue 14244
+test user-table-named-like-catalog {
+    CREATE TABLE public.pg_shdescription (objoid oid, classoid oid, description text);
+    INSERT INTO public.pg_shdescription VALUES (1, 1262, 'user table');
+    SELECT description FROM pg_shdescription WHERE objoid = 1;
+}
+expect {
+    default template for new databases
+}

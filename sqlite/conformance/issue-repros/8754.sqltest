@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/8754
+# A recursive CTE join drops affinity, so a subtree DELETE spares the descendants
+
+@database :memory:
+
+@issue 8754
+test issue-8754 {
+    CREATE TABLE t(id INTEGER, p TEXT);
+    INSERT INTO t VALUES(1,NULL),(2,'1'),(3,'2');
+    WITH RECURSIVE w(id) AS (SELECT id FROM t WHERE p IS NULL
+          UNION ALL SELECT t.id FROM t JOIN w ON t.p = w.id)
+        SELECT group_concat(id) FROM w;
+    WITH RECURSIVE w(id) AS (SELECT id FROM t WHERE p IS NULL
+          UNION ALL SELECT t.id FROM t JOIN w ON t.p = w.id)
+        DELETE FROM t WHERE id IN (SELECT id FROM w);
+    SELECT count(*) FROM t;
+    CREATE TABLE u(id INTEGER, p INTEGER);
+    INSERT INTO u VALUES(1,NULL),(2,1),(3,2);
+    WITH RECURSIVE w(id) AS (SELECT id FROM u WHERE p IS NULL
+          UNION ALL SELECT u.id FROM u JOIN w ON u.p = w.id)
+        SELECT group_concat(id) FROM w;
+    CREATE TABLE v(id INTEGER, p TEXT);
+    INSERT INTO v VALUES(1,NULL),(2,'1');
+    WITH w(id) AS (SELECT id FROM v WHERE p IS NULL)
+        SELECT group_concat(v.id) FROM v JOIN w ON v.p = w.id;
+}
+expect {
+    1,2,3
+    0
+    1,2,3
+    2
+}

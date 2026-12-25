@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/8655
+# Wrong rows: a CTE referenced only in the left side of `expr IN (SELECT …)` loses its dependency and resolves against the schema
+@database :memory:
+test t8655-loud {
+    CREATE TABLE t(x INTEGER); INSERT INTO t(x) VALUES (100);
+    WITH a AS (SELECT 1 AS v), b AS (SELECT 42 AS w FROM t WHERE (SELECT v FROM a) IN (SELECT 1)) SELECT * FROM b;
+}
+expect {
+    42
+}
+test t8655-silent {
+    CREATE TABLE t(x INTEGER); INSERT INTO t(x) VALUES (100);
+    CREATE TABLE a(v INTEGER); INSERT INTO a(v) VALUES (9);
+    WITH a AS (SELECT 1 AS v), b AS (SELECT 42 AS w FROM t WHERE (SELECT v FROM a) IN (SELECT 1)) SELECT * FROM b;
+}
+expect {
+    42
+}

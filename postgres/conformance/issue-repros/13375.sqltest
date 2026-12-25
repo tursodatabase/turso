@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13375
+# tursopg: CREATE FUNCTION checks the body when check_function_bodies is off
+
+@database :memory:
+
+@issue 13375
+test check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION a() RETURNS int LANGUAGE sql AS $$ SELECT b() + 1 $$;
+    CREATE FUNCTION b() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+    SELECT a();
+}
+expect {
+    2
+}

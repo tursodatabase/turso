@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13529
+# A bare NULL argument to make_timestamp fails instead of returning NULL
+
+@database :memory:
+
+test make-timestamp-null {
+    SELECT make_timestamp(NULL, 1, 1, 0, 0, 0) IS NULL;
+}
+expect {
+    t
+}

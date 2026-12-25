@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11173
+# ALTER TABLE ADD COLUMN of a virtual generated column that has both NOT NULL…
+
+@database :memory:
+
+@issue 11173
+test issue-11173-a {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(NULL);
+    ALTER TABLE t ADD COLUMN b AS (a) VIRTUAL NOT NULL CHECK(b IS NOT NULL);
+}
+expect error {
+    NOT NULL constraint failed
+}

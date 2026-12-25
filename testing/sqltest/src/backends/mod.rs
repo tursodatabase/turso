@@ -194,8 +194,142 @@ pub trait DatabaseInstance: Send + Sync {
         ))
     }
 
+    /// Execute SQL on the named connection of this database. The connection named
+    /// [`MAIN_CONNECTION`] is the one that runs the setups; the backend opens any other
+    /// connection when a test first names it.
+    async fn execute_on(
+        &mut self,
+        connection: &str,
+        sql: &str,
+    ) -> Result<QueryResult, BackendError> {
+        if connection == MAIN_CONNECTION {
+            return self.execute(sql).await;
+        }
+        Err(BackendError::NotAvailable(
+            "this backend does not support @conn (several connections in one test)".to_string(),
+        ))
+    }
+
+    /// Close every connection and the database, then open the same database file again,
+    /// as a process does when it stops and starts. The next statement on any connection
+    /// name runs on a new connection.
+    async fn reopen(&mut self) -> Result<(), BackendError> {
+        Err(BackendError::NotAvailable(
+            "this backend does not support @reopen".to_string(),
+        ))
+    }
+
     /// Close and cleanup the database, returning a handle that keeps the file alive
     async fn close(self: Box<Self>) -> Result<DatabaseFileHandle, BackendError>;
+}
+
+/// The name of the connection that runs the setups and the statements before the first
+/// `@conn` line of a test.
+pub const MAIN_CONNECTION: &str = "main";
+
+/// Executes test SQL that may switch connections with `@conn` lines and reopen the
+/// database with `@reopen` lines. The rows of all parts form one result. The first error
+/// ends the test, as it does without `@conn`.
+pub(crate) async fn execute_test_sql(
+    db: &mut dyn DatabaseInstance,
+    sql: &str,
+    verify_materialized_views: bool,
+) -> Result<QueryResult, BackendError> {
+    let Some(steps) = split_steps(sql) else {
+        return if verify_materialized_views {
+            db.execute_with_materialized_view_verification(sql).await
+        } else {
+            db.execute(sql).await
+        };
+    };
+    if verify_materialized_views {
+        return Err(BackendError::NotAvailable(
+            "@verify-materialized-views does not work with @conn or @reopen".to_string(),
+        ));
+    }
+    let mut rows = Vec::new();
+    for step in steps {
+        match step {
+            TestStep::Reopen => db.reopen().await?,
+            TestStep::Sql { connection, sql } => {
+                let result = db.execute_on(&connection, &sql).await?;
+                if result.is_error() {
+                    return Ok(result);
+                }
+                rows.extend(result.rows);
+            }
+        }
+    }
+    Ok(QueryResult::success(rows))
+}
+
+/// True when the test SQL uses `@conn` or `@reopen`, which need a database file.
+pub(crate) fn needs_shared_file(sql: &str) -> bool {
+    sql.lines()
+        .any(|line| conn_line(line).is_some() || is_reopen_line(line))
+}
+
+/// One step of a test: SQL on a named connection, or a reopen of the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestStep {
+    Sql {
+        connection: String,
+        sql: String,
+    },
+    /// `@reopen`: close every connection and the database, then open the same file again.
+    Reopen,
+}
+
+/// Splits test SQL at `@conn NAME` and `@reopen` lines. Returns None when the SQL has no
+/// such line. Otherwise returns the steps in order.
+fn split_steps(sql: &str) -> Option<Vec<TestStep>> {
+    let mut steps = vec![TestStep::Sql {
+        connection: MAIN_CONNECTION.to_string(),
+        sql: String::new(),
+    }];
+    let mut connection = MAIN_CONNECTION.to_string();
+    let mut found = false;
+    for line in sql.lines() {
+        if let Some(name) = conn_line(line) {
+            found = true;
+            connection = name.to_string();
+            steps.push(TestStep::Sql {
+                connection: connection.clone(),
+                sql: String::new(),
+            });
+        } else if is_reopen_line(line) {
+            found = true;
+            steps.push(TestStep::Reopen);
+            // After a reopen the same connection name continues, on a new connection.
+            steps.push(TestStep::Sql {
+                connection: connection.clone(),
+                sql: String::new(),
+            });
+        } else if let Some(TestStep::Sql { sql, .. }) = steps.last_mut() {
+            sql.push_str(line);
+            sql.push('\n');
+        }
+    }
+    if !found {
+        return None;
+    }
+    steps.retain(|step| !matches!(step, TestStep::Sql { sql, .. } if sql.trim().is_empty()));
+    Some(steps)
+}
+
+/// Returns NAME for a line of the form `@conn NAME`.
+fn conn_line(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("@conn")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = rest.trim();
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// True for a line that is only `@reopen`.
+fn is_reopen_line(line: &str) -> bool {
+    line.trim() == "@reopen"
 }
 
 /// Errors that can occur in backends
@@ -256,6 +390,30 @@ fn check_process_crash(status: std::process::ExitStatus, stderr: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_split_steps() {
+        assert!(split_steps("SELECT 1;\nSELECT '@conn x';").is_none());
+        let steps = split_steps(
+            "BEGIN;\n  @conn other\nSELECT 1;\n@reopen\nSELECT 2;\n@conn main\nCOMMIT;",
+        )
+        .unwrap();
+        let sql = |c: &str, s: &str| TestStep::Sql {
+            connection: c.to_string(),
+            sql: format!("{s}\n"),
+        };
+        assert_eq!(
+            steps,
+            vec![
+                sql("main", "BEGIN;"),
+                sql("other", "SELECT 1;"),
+                TestStep::Reopen,
+                sql("other", "SELECT 2;"),
+                sql("main", "COMMIT;"),
+            ]
+        );
+        assert_eq!(conn_line("@connection x"), None);
+    }
 
     #[test]
     fn test_parse_list_output_empty() {

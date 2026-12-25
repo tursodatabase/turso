@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13825
+# blob concat returns blob
+
+@database :memory:
+
+@issue 13825
+test issue-13825 {
+    SELECT typeof(x'4142' || IIF(1, x'4142', 'a'));
+}
+expect {
+text
+}

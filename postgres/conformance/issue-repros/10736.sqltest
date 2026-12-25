@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10736
+# tursopg: a column read through a view, subquery or CTE loses its custom type
+
+@database :memory:
+
+@issue 10736
+test numeric-through-view {
+    CREATE TABLE p (v numeric(10,2));
+    INSERT INTO p VALUES (1.5);
+    CREATE VIEW pv AS SELECT v FROM p;
+    SELECT v + 1 FROM pv;
+}
+expect {
+    2.50
+}

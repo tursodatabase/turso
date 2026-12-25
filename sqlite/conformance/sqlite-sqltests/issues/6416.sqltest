@@ -1,0 +1,63 @@
+# https://github.com/tursodatabase/turso/issues/6416
+# triggers: coercion bugs
+@database :memory:
+test t6416-1 {
+  CREATE TABLE t(x INTEGER) STRICT;
+  CREATE TABLE log(v TEXT);
+  CREATE TRIGGER bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES(typeof(NEW.x)); END;
+  INSERT INTO t VALUES('1');
+  SELECT v FROM log;
+}
+expect {
+integer
+}
+test t6416-2 {
+  CREATE TABLE t(x INTEGER) STRICT;
+  CREATE TABLE log(v TEXT);
+  INSERT INTO t VALUES(1);
+  CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES(typeof(NEW.x)); END;
+  UPDATE t SET x='2';
+  SELECT v FROM log;
+}
+expect {
+integer
+}
+test t6416-3 {
+  CREATE TABLE t(x REAL) STRICT;
+  CREATE TABLE log(v TEXT);
+  CREATE TRIGGER bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES(typeof(NEW.x)); END;
+  INSERT INTO t VALUES('1');
+  SELECT v FROM log;
+}
+expect {
+real
+}
+test t6416-4 {
+  CREATE TABLE t(x TEXT) STRICT;
+  CREATE TABLE log(v TEXT);
+  CREATE TRIGGER bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES(typeof(NEW.x)); END;
+  INSERT INTO t VALUES(1);
+  SELECT v FROM log;
+}
+expect {
+text
+}
+test t6416-5 {
+  CREATE TABLE t(x INTEGER) STRICT;
+  CREATE TRIGGER bi BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE) WHERE NEW.x = 1; END;
+  INSERT INTO t VALUES('1');
+  SELECT count(*) FROM t;
+}
+expect {
+0
+}
+test t6416-6 {
+  CREATE TABLE t(x INTEGER) STRICT;
+  INSERT INTO t VALUES(1);
+  CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN SELECT RAISE(IGNORE) WHERE NEW.x = 2; END;
+  UPDATE t SET x='2';
+  SELECT x FROM t;
+}
+expect {
+1
+}

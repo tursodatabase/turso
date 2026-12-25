@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12315
+# Turso applies column affinity to the values being inserted before the DO…
+
+@database :memory:
+
+@issue 12315
+test issue-12315 {
+    CREATE TABLE n(id INTEGER PRIMARY KEY, x TEXT, y INTEGER, z REAL);
+    INSERT INTO n VALUES(1,'1',1,1);
+    INSERT INTO n VALUES(1,2,'3','4') ON CONFLICT DO UPDATE SET x=typeof(excluded.x)||typeof(excluded.y)||typeof(excluded.z);
+    SELECT * FROM n;
+}
+expect {
+    1|integertexttext|1|1.0
+}

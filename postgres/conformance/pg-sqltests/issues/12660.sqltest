@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12660
+# Columns declared real, "char", name or character varying show the wrong type
+
+@database :memory:
+
+test column-type-oids {
+    CREATE TABLE s1 (a real, b "char", c character varying, d name, e real[]);
+    SELECT attname, atttypid, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid='s1'::regclass AND attnum>0 ORDER BY attnum;
+}
+expect {
+    a|700|real
+    b|18|"char"
+    c|1043|character varying
+    d|19|name
+    e|1021|real[]
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12301
+# tursopg: numeric % numeric with a fractional operand truncates
+
+@database :memory:
+
+test numeric-modulo-fraction {
+    SELECT 7.5 % 2, 0.5 % 3.5, 7.5::numeric % 2;
+}
+expect {
+    1.5|0.5|1.5
+}

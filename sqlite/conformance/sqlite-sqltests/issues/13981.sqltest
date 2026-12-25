@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/13981
+# ALTER TABLE and trigger WHEN look up bare table names outside the trigger schema
+
+@database :memory:
+
+test issue-13981 {
+    ATTACH ':memory:' AS app;
+    CREATE TABLE app.t(a);
+    CREATE TABLE app.log(x);
+    CREATE TRIGGER app.trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;
+    ALTER TABLE app.t RENAME TO t2;
+    INSERT INTO app.t2 VALUES(1);
+    SELECT x FROM app.log;
+}
+expect {
+    1
+}
+
+test issue-13981-when {
+    ATTACH ':memory:' AS app;
+    CREATE TABLE app.t(a);
+    CREATE TABLE app.log(x);
+    CREATE TRIGGER app.trg AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM t) BEGIN INSERT INTO log VALUES(new.a); END;
+    INSERT INTO app.t VALUES(1);
+    SELECT x FROM app.log;
+}
+expect {
+    1
+}

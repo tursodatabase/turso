@@ -1,0 +1,32 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8733
+# ADD COLUMN with a real DEFAULT makes one column read two different types
+
+@database :memory:
+
+test issue-8733 {
+    CREATE TABLE t(x INTEGER);
+    INSERT INTO t VALUES(1);
+    ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 4.0;
+    SELECT b, typeof(b) FROM t;
+    INSERT INTO t(x) VALUES(2);
+    SELECT b, typeof(b) FROM t;
+    CREATE TABLE u(x INTEGER);
+    INSERT INTO u VALUES(1);
+    ALTER TABLE u ADD COLUMN b REAL DEFAULT 4.0;
+    SELECT b, typeof(b) FROM u;
+    CREATE TABLE w(x INTEGER);
+    INSERT INTO w VALUES(1);
+    ALTER TABLE w ADD COLUMN b TEXT DEFAULT 4;
+    SELECT b, typeof(b) FROM w;
+}
+expect {
+    4|integer
+    4|integer
+    4|integer
+    4.0|real
+    4|text
+}
+
+

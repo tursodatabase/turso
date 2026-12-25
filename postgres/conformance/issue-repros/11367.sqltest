@@ -1,0 +1,49 @@
+# https://github.com/tursodatabase/turso/issues/11367
+# window RANGE offsets in tursopg follow SQLite rules instead of PostgreSQL rules
+
+@database :memory:
+
+setup w {
+    CREATE TABLE w(id int, b bigint, s smallint, n numeric(10,2), i int, f float8, t text);
+    INSERT INTO w VALUES (1,1,1,1.00,1,1,'1'),(2,2,2,2.50,2,2,'2'),(3,3,3,3.00,3,3,'3');
+}
+
+@setup w
+@issue 11367
+test bigint-subquery-offset {
+    SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM w ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|2
+}
+
+@setup w
+@issue 11367
+test numeric-offset {
+    SELECT id, count(*) OVER (ORDER BY n RANGE BETWEEN 1.5::numeric PRECEDING AND CURRENT ROW) FROM w ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|2
+}
+
+@setup w
+@issue 11367
+test smallint-text-offset {
+    SELECT id, count(*) OVER (ORDER BY s RANGE BETWEEN '1.0' PRECEDING AND CURRENT ROW) FROM w ORDER BY id;
+}
+@sqlstate 22P02
+expect error {
+}
+
+@setup w
+@issue 11367
+test smallint-out-of-range-offset {
+    SELECT id, count(*) OVER (ORDER BY s RANGE BETWEEN '99999' PRECEDING AND CURRENT ROW) FROM w ORDER BY id;
+}
+@sqlstate 22003
+expect error {
+}

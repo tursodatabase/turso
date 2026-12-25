@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13678
+# Casting text 'f(varchar(0))' to regprocedure returns 0 instead of an error
+
+@database :memory:
+
+test regprocedure-invalid-modifier {
+    CREATE FUNCTION f(a varchar) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT 'f(varchar(0))'::regprocedure;
+}
+@sqlstate 22023
+expect error {
+}

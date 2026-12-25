@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/13718
+# An unqualified oid or rowid argument of a function in FROM hangs or fails to plan
+
+@database :memory:
+
+test lateral-unnest-of-rowid-column {
+    CREATE TABLE r (rowid int, x int);
+    INSERT INTO r VALUES (5, 1);
+    SELECT count(*) FROM r, LATERAL unnest(ARRAY[rowid]);
+}
+expect {
+    1
+}
+
+test lateral-generate-series-of-rowid-column {
+    CREATE TABLE r (rowid int, x int);
+    INSERT INTO r VALUES (5, 1);
+    SELECT count(*) FROM r, LATERAL generate_series(1, rowid);
+}
+expect {
+    5
+}
+
+test pg-partition-ancestors-of-oid-column {
+    CREATE TABLE r (rowid int, x int);
+    SELECT pg_partition_ancestors(oid) FROM pg_class WHERE relname = 'r';
+}
+expect {
+}

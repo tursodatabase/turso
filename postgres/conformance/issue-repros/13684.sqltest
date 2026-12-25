@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13684
+# JOIN USING an oid column and an integer column fails with cannot compare type
+
+@database :memory:
+
+@issue 13684
+test join-using-oid-int4 {
+    CREATE TABLE t (o oid);
+    INSERT INTO t VALUES (4294967295);
+    CREATE TABLE t2 (o int4);
+    INSERT INTO t2 VALUES (-1);
+    SELECT count(*) FROM t JOIN t2 USING (o);
+}
+expect {
+    1
+}

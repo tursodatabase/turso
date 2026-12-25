@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12732
+# INSERT into WITHOUT ROWID table stores values with another column type
+
+@database :memory:
+
+@skip-if mvcc "WITHOUT ROWID unsupported in MVCC"
+test issue-12732 {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID, STRICT; INSERT INTO s VALUES(1,'a',3); SELECT typeof(a),typeof(b),typeof(d) FROM s; PRAGMA integrity_check;
+}
+expect {
+    integer|text|real
+    ok
+}

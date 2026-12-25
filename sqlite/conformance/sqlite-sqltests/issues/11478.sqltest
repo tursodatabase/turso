@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/11478
+# An aggregate of an outer column in a subquery's ORDER BY or HAVING
+
+@database :memory:
+
+test regression-11478-a {
+    CREATE TABLE t(a int,b int);
+    INSERT INTO t VALUES(1,2),(3,4),(1,5);
+    SELECT (SELECT sum(b) ORDER BY 1) FROM t;
+    SELECT (SELECT count(*) HAVING sum(b)>5) FROM t;
+}
+expect {
+    11
+    1
+}
+
+test regression-11478-b {
+    CREATE TABLE t(a int,b int);
+    INSERT INTO t VALUES(1,2),(3,4),(1,5);
+    SELECT max(a IN (SELECT (SELECT sum(b)))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+test regression-11478-c {
+    CREATE TABLE t(a int,b int);
+    INSERT INTO t VALUES(1,2),(3,4),(1,5);
+    SELECT max(a IN (SELECT count(*) HAVING sum(b)>0)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}

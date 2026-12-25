@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/12293
+# aggregate queries that read an ungrouped column are not rejected
+
+@database :memory:
+
+@issue 12293
+test ungrouped-column {
+    CREATE TABLE t(a int);
+    INSERT INTO t VALUES (1),(2),(3);
+    SELECT a, count(*) FROM t;
+}
+@sqlstate 42803
+expect error {
+}
+
+@issue 12293
+test ungrouped-column-in-subquery {
+    CREATE TABLE t(a int);
+    INSERT INTO t VALUES (1),(2),(3);
+    SELECT count(*) FROM t HAVING (SELECT t.a) IS NOT NULL;
+}
+@sqlstate 42803
+expect error {
+}

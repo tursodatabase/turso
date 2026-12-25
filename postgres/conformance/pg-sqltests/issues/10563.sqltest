@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/10563
+# generate_series over timestamps with an interval step returns a single 0 row.
+
+@database :memory:
+
+test series-timestamp {
+    SELECT * FROM generate_series('2020-01-01'::timestamp, '2020-01-02'::timestamp, '1 day'::interval) AS g;
+}
+expect {
+    2020-01-01 00:00:00
+    2020-01-02 00:00:00
+}
+
+test series-timestamptz-text-step {
+    SET TIME ZONE 'UTC';
+    SELECT count(*) FROM generate_series('2024-01-01 00:00:00+00'::timestamptz, '2024-01-02 00:00:00+00'::timestamptz, '6 hours');
+}
+expect {
+    5
+}

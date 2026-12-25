@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/8364
+# FTS index writes are lost when a statement and its subprogram write the same index
+
+@database :memory:
+
+@skip-if sqlite "Turso-only feature"
+test fts-trigger-writes-same-index {
+    CREATE TABLE doc(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX doc_fts ON doc USING fts (body);
+    CREATE TRIGGER doc_trg AFTER INSERT ON doc WHEN NEW.id < 100 BEGIN
+      INSERT INTO doc(id, body) VALUES (NEW.id + 100, 'childdoc');
+    END;
+    INSERT INTO doc(id, body) VALUES (1, 'parentdoc');
+}
+expect error {
+}
+
+@skip-if sqlite "Turso-only feature"
+test fts-fk-cascade-writes-same-index {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE node(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id) ON DELETE CASCADE, body TEXT);
+    CREATE INDEX node_fts ON node USING fts (body);
+    INSERT INTO node VALUES (1,NULL,'rootword'), (2,1,'childword'), (3,NULL,'keepword');
+    DELETE FROM node WHERE id = 1;
+}
+expect error {
+}

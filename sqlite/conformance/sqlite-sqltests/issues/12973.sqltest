@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12973
+# HAVING picks a result alias over a table column of the same name
+
+@database :memory:
+
+test issue-12973 {
+    CREATE TABLE t(a,b);
+    INSERT INTO t VALUES(1,4),(1,-1);
+    SELECT a, sum(b) AS b FROM t GROUP BY a HAVING max(b) > 3;
+}
+expect {
+1|3
+}

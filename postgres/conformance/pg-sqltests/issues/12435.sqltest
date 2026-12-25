@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12435
+# A VALUES column that holds ARRAY values prints as raw blob bytes with ORDER BY
+
+@database :memory:
+
+test values-array-order-by {
+    SELECT x FROM (VALUES (ARRAY[1,2]),(ARRAY[3])) v(x) ORDER BY x;
+}
+expect {
+    {1,2}
+    {3}
+}

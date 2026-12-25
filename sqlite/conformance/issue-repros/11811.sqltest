@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11811
+# Any IN list on the hidden arg column of a table-valued pragma returns no rows
+
+@database :memory:
+
+@issue 11811
+test issue-11811 {
+    CREATE TABLE t(a,b);
+    CREATE TABLE "main"(x);
+    SELECT count(*) FROM pragma_table_info WHERE arg IN ('t','main');
+}
+expect {
+    3
+}

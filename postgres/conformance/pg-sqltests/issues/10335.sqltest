@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10335
+# char(n) columns are not blank-padded, so LIKE on bpchar values gives the opposite of PostgreSQL's answers
+
+@database :memory:
+
+test char-like {
+    CREATE TABLE c (a char(4));
+    INSERT INTO c VALUES ('ab');
+    SELECT a LIKE 'ab', a LIKE 'ab  ', a LIKE 'ab' || '  ' FROM c;
+}
+expect {
+    f|t|t
+}

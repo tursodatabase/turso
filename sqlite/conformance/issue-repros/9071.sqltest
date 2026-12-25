@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/9071
+# DROP COLUMN on a WITHOUT ROWID table returns the values of the removed column
+
+@database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
+
+@issue 9071
+test issue-9071 {
+    CREATE TABLE wr (key INTEGER PRIMARY KEY, removed TEXT, kept INTEGER) WITHOUT ROWID;
+    INSERT INTO wr VALUES (1, 'discard', 101), (2, 'gone', 202);
+    ALTER TABLE wr DROP COLUMN removed;
+    SELECT * FROM wr;
+    SELECT kept FROM wr WHERE kept = 101;
+}
+expect {
+    1|101
+    2|202
+    101
+}

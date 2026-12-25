@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14265
+# INSERT of a duplicate key overwrites the row in a WITHOUT ROWID table
+
+@database :memory:
+
+@issue 14265
+@skip-if mvcc "WITHOUT ROWID is refused under MVCC"
+test issue-14265 {
+    CREATE TABLE w(a TEXT, b, c INTEGER PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO w VALUES (1, 2, '3');
+    INSERT INTO w VALUES (9, 9, '3');
+    SELECT quote(a), quote(b), quote(c) FROM w;
+}
+expect error {
+    UNIQUE constraint failed: w.c
+}

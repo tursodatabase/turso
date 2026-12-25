@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12986
+# CREATE TABLE accepts a foreign key to a missing table, a view
+
+@database :memory:
+
+@issue 12986
+test fk-to-view {
+    CREATE VIEW v AS SELECT 1 AS id;
+    CREATE TABLE c2 (x int REFERENCES v (id));
+}
+@sqlstate 42809
+expect error {
+}
+

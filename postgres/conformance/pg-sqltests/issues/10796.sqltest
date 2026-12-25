@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/10796
+# CHECK refuses current_setting() and a comparison of a uuid column with a literal
+
+@database :memory:
+
+test check-current-setting {
+    CREATE TABLE a (x text CHECK (x = current_setting('my.x')));
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test check-uuid-literal {
+    CREATE TABLE b (id uuid CHECK (id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'));
+    SELECT 1;
+}
+expect {
+    1
+}

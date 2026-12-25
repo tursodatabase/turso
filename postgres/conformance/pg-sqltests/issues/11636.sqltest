@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11636
+# tursopg: string_to_array of an empty text gives {""}, not an empty array
+
+@database :memory:
+
+test string-to-array-empty-text {
+    SELECT string_to_array('', ','), array_length(string_to_array('', ','), 1);
+}
+expect {
+    {}|
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12446
+# upsert excluded.v is already converted to the column type
+
+@database :memory:
+
+@issue 12446
+test issue-12446 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO t VALUES(1, 0);
+    INSERT INTO t VALUES(1, '11') ON CONFLICT(id) DO UPDATE SET v = typeof(excluded.v);
+    SELECT * FROM t;
+}
+expect {
+    1|text
+}

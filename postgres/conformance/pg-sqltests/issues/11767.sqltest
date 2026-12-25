@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11767
+# Comparisons and NOT return 1 and 0 instead of t and f in tursopg
+
+@database :memory:
+
+test bool-output {
+    SELECT 1=1, NOT true;
+}
+expect {
+    t|f
+}

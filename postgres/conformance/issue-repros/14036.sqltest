@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14036
+# UPDATE ... FROM runs when a FROM entry has the same name as the target table
+
+@database :memory:
+
+@issue 14036
+test update-from-same-name {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 0);
+    UPDATE t SET b = 2 FROM (SELECT 5 AS z) t WHERE true RETURNING b;
+}
+@sqlstate 42712
+expect error {
+}

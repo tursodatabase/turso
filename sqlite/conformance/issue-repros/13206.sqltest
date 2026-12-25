@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13206
+# differential fuzzer ordered-aggregates failure seed 10137077879397196939
+
+@database :memory:
+
+@issue 13206
+test issue-13206 {
+    SELECT typeof(X'3C30' || ZEROBLOB(3)), typeof(X'41' || X'42'), hex(X'41' || X'42');
+}
+expect {
+    text|text|4142
+}

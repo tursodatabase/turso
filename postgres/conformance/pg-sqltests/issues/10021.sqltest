@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10021
+# smallint[] rejects arrays that contain NULL elements
+
+@database :memory:
+
+test smallint-array-with-null {
+    CREATE TABLE t(a smallint[]);
+    INSERT INTO t VALUES ('{5,NULL,7}');
+    SELECT a FROM t;
+}
+expect {
+    {5,NULL,7}
+}

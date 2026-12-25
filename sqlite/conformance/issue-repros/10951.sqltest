@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10951
+# ALTER TABLE RENAME does not rewrite TEMP views that read the renamed main table
+
+@database :memory:
+
+@issue 10951
+test issue-10951 {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES(1);
+    CREATE TEMP VIEW tv AS SELECT x FROM t;
+    ALTER TABLE t RENAME TO t2;
+    SELECT * FROM tv;
+}
+expect {
+    1
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10440
+# URI mode values are matched case-insensitively
+
+@database :memory:
+
+@issue 10440
+test issue-10440 {
+    CREATE TABLE t(a);
+    VACUUM INTO 'file:x.db?mode=MEMORY';
+}
+expect error {
+    no such access mode: MEMORY
+}

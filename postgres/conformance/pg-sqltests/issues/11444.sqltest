@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/11444
+# tursopg: inet refuses every netmask, and cidr, macaddr and macaddr8 accept any text
+
+@database :memory:
+
+test inet-netmask {
+    CREATE TABLE n(i inet);
+    INSERT INTO n VALUES ('192.168.1.5/24');
+    SELECT i FROM n;
+}
+expect {
+    192.168.1.5/24
+}
+
+test cidr-garbage {
+    CREATE TABLE n(c cidr);
+    INSERT INTO n VALUES ('garbage');
+}
+@sqlstate 22P02
+expect error {
+}
+
+test macaddr-garbage {
+    CREATE TABLE n(m macaddr);
+    INSERT INTO n VALUES ('garbage');
+}
+@sqlstate 22P02
+expect error {
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/7980
+# Internal autoincrement sequence table is visible in sqlite_master and breaks enumerate-and-drop
+
+@database :memory:
+
+@issue 7980
+test issue-7980 {
+    CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, x);
+    INSERT INTO t(x) VALUES (1);
+    SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite*';
+}
+expect {
+    t
+}

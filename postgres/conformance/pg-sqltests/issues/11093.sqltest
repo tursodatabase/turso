@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11093
+# tursopg: to_timestamp() returns a blob instead of a timestamptz
+
+@database :memory:
+
+test to-timestamp-epoch {
+    SELECT to_timestamp(0)::timestamptz = '1970-01-01 00:00:00+00'::timestamptz;
+}
+expect {
+    t
+}
+
+test make-date {
+    SELECT make_date(2024, 1, 5)::text;
+}
+expect {
+    2024-01-05
+}

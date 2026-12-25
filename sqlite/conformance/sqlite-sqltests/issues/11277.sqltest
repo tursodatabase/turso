@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11277
+# Composite UNIQUE / PRIMARY KEY violation message differs from SQLite: t.(a, b) instead of t.a, t.b
+
+@database :memory:
+
+test regression-11277-a {
+    CREATE TABLE t(a, b, PRIMARY KEY(a, b));
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t VALUES (1, 1);
+}
+expect error {
+    UNIQUE constraint failed: t\.a, t\.b
+}

@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11661
+# 'now' in a column makes an index on julianday(s) unreadable: UPDATE fails with IdxDelete corruption
+
+@database :memory:
+
+test regression-11661-a {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+    CREATE INDEX i ON t(julianday(s));
+    INSERT INTO t VALUES (1, 'now');
+}
+expect error {
+    non-deterministic use of julianday\(\) in an index
+}
+
+test regression-11661-b {
+    CREATE TABLE t (a TEXT CHECK (a <= date('now')));
+    INSERT INTO t VALUES ('2000-01-01');
+}
+expect error {
+    non-deterministic use of date\(\) in a CHECK constraint
+}

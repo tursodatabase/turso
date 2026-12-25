@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13135
+# CREATE TABLE IF NOT EXISTS ... AS skips regclass checks
+
+@database :memory:
+
+test ctas-if-not-exists-regclass {
+    CREATE TABLE d (x int);
+    CREATE TABLE IF NOT EXISTS d AS SELECT 'nosuch'::regclass;
+}
+@sqlstate 42P01
+expect error {
+}

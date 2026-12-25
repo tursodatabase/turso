@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13235
+# SELECT main.v1.a FROM main.v1 fails when v1 is a view
+
+@database :memory:
+
+@issue 13235
+test issue-13235 {
+    CREATE TABLE t(a); INSERT INTO t VALUES(1);
+    CREATE VIEW v1 AS SELECT * FROM t;
+    SELECT main.v1.a FROM main.v1;
+}
+expect {
+    1
+}

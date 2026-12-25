@@ -1,0 +1,40 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8728
+# A second index on the left table drops a LEFT JOIN's null-extended row
+
+@database :memory:
+
+test issue-8728 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, g INTEGER);
+    INSERT INTO t VALUES(1,'a',1),(2,'b',1);
+    CREATE TABLE u(uid INTEGER);
+    INSERT INTO u VALUES(1);
+    CREATE INDEX i1 ON t(s);
+    CREATE INDEX i2 ON t(g);
+    SELECT t.id FROM t LEFT JOIN u ON u.uid=t.id AND t.s='a' WHERE t.g>0 ORDER BY t.id;
+    DELETE FROM t WHERE id NOT IN (SELECT t.id FROM t LEFT JOIN u ON u.uid=t.id AND t.s='a' WHERE t.g>0);
+    SELECT count(*) FROM t;
+    DELETE FROM t;
+    INSERT INTO t VALUES(1,'a',1),(2,'b',1);
+    DROP INDEX i2;
+    SELECT t.id FROM t LEFT JOIN u ON u.uid=t.id AND t.s='a' WHERE t.g>0 ORDER BY t.id;
+    DROP INDEX i1;
+    SELECT t.id FROM t LEFT JOIN u ON u.uid=t.id AND t.s='a' WHERE t.g>0 ORDER BY t.id;
+    CREATE INDEX i3 ON t(s);
+    CREATE INDEX i4 ON t(g);
+    SELECT t.id FROM t LEFT JOIN u ON u.uid=t.id AND t.s='a' ORDER BY t.id;
+}
+expect {
+    1
+    2
+    2
+    1
+    2
+    1
+    2
+    1
+    2
+}
+
+

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14205
+# tursopg: a serial column fails when a user type is named regclass
+
+@database :memory:
+
+@issue 14205
+test serial-with-user-type-named-regclass {
+    CREATE TYPE public.regclass AS ENUM ('q');
+    SET search_path = public, pg_catalog;
+    CREATE TABLE t (a serial);
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a FROM t;
+}
+expect {
+    1
+}

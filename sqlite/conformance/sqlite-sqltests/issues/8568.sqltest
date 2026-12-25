@@ -1,0 +1,24 @@
+
+# https://github.com/tursodatabase/turso/issues/8568
+# JSON functions render reals differently from the rest of Turso
+
+@database :memory:
+
+test issue-8568 {
+    CREATE TABLE t(x REAL);
+    INSERT INTO t VALUES(1),(2),(4);
+    SELECT json_object('avg',avg(x)) FROM t;
+    SELECT json_quote(1e-5);
+    SELECT json_quote(-8487739174.3030205);
+    SELECT CAST(avg(x) AS TEXT) FROM t;
+    SELECT json('[0.30000000000000004]'), json_extract('[0.30000000000000004]','$[0]');
+}
+expect {
+    {"avg":2.33333333333333}
+    1.0e-05
+    -8487739174.30302
+    2.33333333333333
+    [0.30000000000000004]|0.3
+}
+
+

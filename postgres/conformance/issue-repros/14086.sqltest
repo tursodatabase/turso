@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14086
+# SHOW server_version and current_setting('server_version_num') fail in tursopg
+
+@database :memory:
+
+@issue 14086
+test server-version-num-setting {
+    SELECT current_setting('server_version_num')::int >= 140000;
+}
+expect {
+    t
+}

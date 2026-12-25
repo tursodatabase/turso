@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/12418
+# tursopg: DROP TYPE on a table, view, or system catalog row type is not rejected with 2BP01
+
+@database :memory:
+
+test drop-type-of-table {
+    CREATE TABLE t (a int);
+    DROP TYPE t;
+}
+@sqlstate 2BP01
+expect error {
+}
+
+test drop-type-if-exists-system-catalog {
+    DROP TYPE IF EXISTS pg_class;
+}
+@sqlstate 2BP01
+expect error {
+}

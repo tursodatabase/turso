@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11430
+# a domain named with a leading underscore is rejected as an unknown array element type
+
+@database :memory:
+
+test domain-with-underscore {
+    CREATE DOMAIN _pd AS int;
+    CREATE TABLE tq (a _pd);
+    INSERT INTO tq VALUES (5);
+    SELECT * FROM tq;
+}
+expect {
+    5
+}

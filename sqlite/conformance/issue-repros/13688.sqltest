@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13688
+# differential fuzzer: group_concat DISTINCT ORDER BY DESC of CAST(blob AS TEXT) with invalid UTF-8
+
+@database :memory:
+
+@issue 13688
+test issue-13688 {
+    SELECT hex(group_concat(DISTINCT CAST(c AS TEXT) ORDER BY length(CAST(c AS TEXT)) DESC NULLS FIRST, CAST(c AS TEXT) DESC NULLS LAST)) FROM (SELECT x'ff80' AS c UNION ALL SELECT 'a' UNION ALL SELECT 'bb');
+}
+expect {
+    62622CFF802C61
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9475
+# UNION with ORDER BY deduplicates to the wrong row: returns REAL where SQLite returns INTEGER
+
+@database :memory:
+
+@issue 9475
+test issue-9475 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1),(1.0);
+    CREATE TABLE aud(x);
+    INSERT INTO aud SELECT a FROM t UNION SELECT a FROM t ORDER BY a;
+    SELECT x, typeof(x) FROM aud;
+}
+expect {
+    1|integer
+}

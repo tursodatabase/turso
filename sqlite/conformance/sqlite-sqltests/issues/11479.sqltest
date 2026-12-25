@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11479
+# WHERE EXISTS (SELECT sum) with an outer column fails with misuse of aggregate
+
+@database :memory:
+
+test regression-11479-a {
+    CREATE TABLE t(a int,b int);
+    INSERT INTO t VALUES(1,2),(3,4),(1,5);
+    SELECT a FROM t WHERE EXISTS (SELECT sum(b));
+}
+expect {
+    1
+    3
+    1
+}

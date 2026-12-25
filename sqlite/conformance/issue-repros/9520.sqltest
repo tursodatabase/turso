@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/9520
+# RENAME COLUMN leaves a trigger broken when the trigger reads the column through a FROM subquery
+
+@database :memory:
+
+@issue 9520
+test issue-9520-trigger {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT);
+    CREATE TABLE t2(x INT, y INT);
+    CREATE TABLE audit(id INT, v INT);
+    INSERT INTO t2 VALUES (1, 10);
+    CREATE TRIGGER tr AFTER INSERT ON t1 BEGIN
+      INSERT INTO audit SELECT NEW.id, s.y FROM (SELECT y FROM t2 WHERE t2.x = NEW.a) AS s;
+    END;
+    ALTER TABLE t2 RENAME COLUMN y TO yy;
+}
+expect error {
+    no such column: s.y
+}
+
+@issue 9520
+test issue-9520-view {
+    CREATE TABLE t2(x INT, y INT);
+    CREATE VIEW v AS SELECT s.y FROM (SELECT y FROM t2) AS s;
+    ALTER TABLE t2 RENAME COLUMN y TO yy;
+}
+expect error {
+    no such column: s.y
+}

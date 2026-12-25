@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11368
+# arithmetic on an array column runs instead of failing
+
+@database :memory:
+
+test array-plus-int {
+    CREATE TABLE t(a integer[]);
+    INSERT INTO t VALUES (ARRAY[1,2]);
+    SELECT a + 1 FROM t;
+}
+@sqlstate 42883
+expect error {
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11628
+# tursopg: round(double precision) rounds half away from zero, but PostgreSQL rounds half to even
+
+@database :memory:
+
+test round-float8-half-even {
+    SELECT round(2.5::float8), round(3.5::float8), round(-2.5::float8), round(0.5::float8);
+}
+expect {
+    2|4|-2|0
+}

@@ -69,7 +69,7 @@ pub(crate) fn run_oracle(setups: &[String], sql: &str) -> Result<OracleOutcome, 
 }
 
 /// Mirror of the Rust backend's `value_to_string` for rusqlite values.
-fn format_value(value: ValueRef<'_>) -> String {
+pub fn format_value(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Null => String::new(),
         ValueRef::Integer(i) => i.to_string(),

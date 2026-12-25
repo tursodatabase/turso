@@ -1,4 +1,6 @@
 use crate::gap::GapReport;
+use crate::isolate::{IsolatedRun, run_isolated};
+use crate::parser::ast::{Backend, Expectation};
 use crate::{
     BackendError, DefaultDatabaseResolver, FileResult, Format, LoadedTests, OutputFormat,
     ParseError, RunnerConfig, SnapshotUpdateMode, SqlBackend, TestRunner,
@@ -10,6 +12,7 @@ use async_trait::async_trait;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use miette::{NamedSource, Report};
 use owo_colors::OwoColorize;
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,9 +67,13 @@ enum Commands {
         #[arg(short, long, default_value = "pretty")]
         output: String,
 
-        /// Timeout per query in seconds (not used with --backend rust)
-        #[arg(long, default_value_t = 90)]
-        timeout: u64,
+        /// Timeout in seconds: per query with --backend cli, js, tursopg and
+        /// postgres, and per test file with --isolate. Without --isolate,
+        /// --backend rust does not use it. Default: 90, and 30 per file for a
+        /// file that runs in its own process because a test records a crash
+        /// or a hang.
+        #[arg(long)]
+        timeout: Option<u64>,
 
         /// Enable MVCC mode (experimental journal mode)
         #[arg(long)]
@@ -105,6 +112,20 @@ enum Commands {
         /// them a `@compat-gap` test does not parse.
         #[arg(long)]
         compat_gaps: bool,
+
+        /// Run each test file in its own process. A crash or a hang then
+        /// fails only the tests of that file: the runner kills a process
+        /// after --timeout seconds, and each test of the file without a
+        /// result fails with the cause and the last lines of stderr. Without
+        /// this flag, only a file with an `expect @<backend> crash` or `hang`
+        /// block for the backend runs in its own process.
+        #[arg(long)]
+        isolate: bool,
+
+        /// Run as the child process of --isolate: write JSON lines that the
+        /// parent reads
+        #[arg(long, hide = true)]
+        isolate_child: bool,
     },
 
     /// Print the gap-test counts of test files as Markdown tables, without
@@ -248,16 +269,21 @@ impl BackendRun<'_> {
         self,
         backend: B,
     ) -> Result<Vec<FileResult>, BackendError> {
-        let output = self.output;
         TestRunner::new(backend)
             .with_config(self.config)
-            .run_loaded_tests(self.loaded, |result| {
-                output.write_test(result);
-                output.flush();
-            })
+            .run_loaded_tests(self.loaded, self.output.as_mut())
             .await
     }
 }
+
+/// The timeout in seconds when `--timeout` is not given.
+const DEFAULT_TIMEOUT_SECS: u64 = 90;
+
+/// The timeout in seconds of a file that runs in its own process without
+/// `--isolate`, when `--timeout` is not given. Such a file has a test that
+/// records a hang, which uses all of this time, so it is shorter than
+/// [`DEFAULT_TIMEOUT_SECS`].
+const CRASH_FILE_TIMEOUT_SECS: u64 = 30;
 
 /// The backends that every runner binary has.
 const COMMON_BACKENDS: &[&str] = &["cli", "js", "tursopg", "postgres"];
@@ -305,6 +331,8 @@ pub async fn run(flavor: &dyn Flavor) -> ExitCode {
             postgres_dsn,
             fail_fast,
             compat_gaps,
+            isolate,
+            isolate_child,
         } => {
             let backend = backend.unwrap_or_else(|| flavor.default_backend().to_string());
             run_tests(
@@ -325,6 +353,8 @@ pub async fn run(flavor: &dyn Flavor) -> ExitCode {
                 postgres_dsn,
                 fail_fast,
                 compat_gaps,
+                isolate,
+                isolate_child,
             )
             .await
         }
@@ -361,7 +391,7 @@ async fn run_tests(
     filter: Option<String>,
     jobs: usize,
     output_format: String,
-    timeout: u64,
+    timeout: Option<u64>,
     mvcc: bool,
     snapshot_mode: SnapshotUpdateMode,
     snapshot_filter: Option<String>,
@@ -369,6 +399,8 @@ async fn run_tests(
     postgres_dsn: Option<String>,
     fail_fast: bool,
     compat_gaps: bool,
+    isolate: bool,
+    isolate_child: bool,
 ) -> ExitCode {
     match (&postgres_dsn, backend_type.as_str()) {
         (None, "postgres") => {
@@ -417,6 +449,7 @@ async fn run_tests(
 
     // Parse output format
     let format: Format = match output_format.parse() {
+        Ok(_) if isolate_child => Format::JsonLines,
         Ok(f) => f,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -444,17 +477,95 @@ async fn run_tests(
         GapReport::default()
     };
 
+    // The children of an isolated run make the databases that they need.
     let resolver = match flavor.prepare_databases(&loaded, mvcc).await {
+        _ if isolate => None,
         Ok(resolver) => resolver,
         Err(code) => return code,
     };
+
+    // A test that records a crash or a hang stops or blocks the process that
+    // runs it, so its file runs in a child process also without --isolate.
+    let (loaded, crash_files) = match backend_type.parse::<Backend>() {
+        Ok(backend) if !isolate && !isolate_child => split_crash_files(loaded, backend),
+        _ => (
+            loaded,
+            LoadedTests {
+                files: Vec::new(),
+                errors: Vec::new(),
+            },
+        ),
+    };
+    let file_timeout = match timeout {
+        Some(timeout) => timeout,
+        None if isolate => DEFAULT_TIMEOUT_SECS,
+        None => CRASH_FILE_TIMEOUT_SECS,
+    };
+    let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
+
+    let mut isolated = (isolate || !crash_files.files.is_empty()).then(|| {
+        let mut args: Vec<OsString> = vec![
+            "--isolate-child".into(),
+            "--output".into(),
+            "json".into(),
+            "--backend".into(),
+            backend_type.clone().into(),
+            "--binary".into(),
+            binary.clone().into(),
+            "--node".into(),
+            node.clone().into(),
+            // One test at a time, so that the parent knows which test ran
+            // when the child stopped.
+            "--jobs".into(),
+            "1".into(),
+            "--timeout".into(),
+            timeout.to_string().into(),
+            "--snapshot-mode".into(),
+            snapshot_mode.to_string().into(),
+        ];
+        let options = [
+            ("--js-script", js_script.clone().map(OsString::from)),
+            ("--filter", filter.clone().map(OsString::from)),
+            (
+                "--snapshot-filter",
+                snapshot_filter.clone().map(OsString::from),
+            ),
+            (
+                "--cross-check-binary",
+                cross_check_binary.clone().map(OsString::from),
+            ),
+            ("--postgres-dsn", postgres_dsn.clone().map(OsString::from)),
+        ];
+        for (flag, value) in options {
+            if let Some(value) = value {
+                args.push(flag.into());
+                args.push(value);
+            }
+        }
+        for (flag, on) in [
+            ("--mvcc", mvcc),
+            ("--fail-fast", fail_fast),
+            ("--compat-gaps", compat_gaps),
+        ] {
+            if on {
+                args.push(flag.into());
+            }
+        }
+        IsolatedRun {
+            child_args: args,
+            jobs,
+            timeout: Duration::from_secs(file_timeout),
+            fail_fast,
+        }
+    });
 
     // Create runner config
     let mut config = RunnerConfig::default()
         .with_max_jobs(jobs)
         .with_mvcc(mvcc)
         .with_snapshot_update_mode(snapshot_mode)
-        .with_fail_fast(fail_fast);
+        .with_fail_fast(fail_fast)
+        .with_report_starts(isolate_child);
     if let Some(f) = filter {
         config = config.with_filter(f);
     }
@@ -471,6 +582,10 @@ async fn run_tests(
 
     // Run tests based on backend selection
     let results = match backend_type.as_str() {
+        _ if isolate => {
+            let isolated = isolated.take().expect("--isolate makes an isolated run");
+            run_isolated(loaded, isolated, output.as_mut()).await
+        }
         "cli" => {
             let mut backend = CliBackend::new(&binary)
                 .with_timeout(Duration::from_secs(timeout))
@@ -479,12 +594,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "js" => {
             // Default: script is in the bindings/javascript directory
@@ -536,12 +646,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "tursopg" => {
             // --binary defaults to tursodb for the cli backend; for tursopg the
@@ -557,12 +662,7 @@ async fn run_tests(
                 backend = backend.with_default_db_resolver(resolver);
             }
             let runner = TestRunner::new(backend).with_config(config);
-            runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await
+            runner.run_loaded_tests(loaded, output.as_mut()).await
         }
         "postgres" => {
             let dsn = postgres_dsn.expect("--postgres-dsn is checked above");
@@ -575,12 +675,7 @@ async fn run_tests(
             };
             let role_cleanup = backend.role_cleanup();
             let runner = TestRunner::new(backend).with_config(config);
-            let results = runner
-                .run_loaded_tests(loaded, |result| {
-                    output.write_test(result);
-                    output.flush();
-                })
-                .await;
+            let results = runner.run_loaded_tests(loaded, output.as_mut()).await;
             if let Err(e) = role_cleanup.drop_roles_created_by_the_run().await {
                 eprintln!("Error: cannot drop the roles that the tests created: {e}");
                 return ExitCode::from(2);
@@ -609,6 +704,26 @@ async fn run_tests(
         }
     };
 
+    let results = match (results, isolated) {
+        (Ok(mut results), Some(isolated)) => {
+            let stop = fail_fast
+                && results
+                    .iter()
+                    .flat_map(|file| &file.results)
+                    .any(|result| result.outcome.is_failed() || result.outcome.is_error());
+            if stop {
+                Ok(results)
+            } else {
+                run_isolated(crash_files, isolated, output.as_mut())
+                    .await
+                    .map(|crash_results| {
+                        results.extend(crash_results);
+                        results
+                    })
+            }
+        }
+        (results, _) => results,
+    };
     let results = match results {
         Ok(r) => r,
         Err(e) => {
@@ -632,6 +747,30 @@ async fn run_tests(
     } else {
         ExitCode::from(1)
     }
+}
+
+/// Splits `loaded` into the files that run in the runner process and the files
+/// with a test that has an `expect @<backend> crash` or `hang` block for
+/// `backend`.
+fn split_crash_files(loaded: LoadedTests, backend: Backend) -> (LoadedTests, LoadedTests) {
+    let (crash_files, files) = loaded.files.into_iter().partition(|(_, file)| {
+        file.tests.iter().any(|test| {
+            matches!(
+                test.expectations.overrides.get(&backend),
+                Some(Expectation::AbnormalEnd(_))
+            )
+        })
+    });
+    (
+        LoadedTests {
+            files,
+            errors: loaded.errors,
+        },
+        LoadedTests {
+            files: crash_files,
+            errors: Vec::new(),
+        },
+    )
 }
 
 /// Prints the gap report of the test files as Markdown, for the `gaps`

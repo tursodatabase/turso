@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/11804
+# A superuser reading a view sees rows that the view's owner has no privilege to…
+
+@database :memory:
+
+@issue 11804
+test view-owner-lacks-table-privilege {
+    CREATE ROLE r11804;
+    CREATE TABLE ow4_t (id int);
+    INSERT INTO ow4_t VALUES (1);
+    CREATE VIEW ow4_v AS SELECT * FROM ow4_t;
+    ALTER VIEW ow4_v OWNER TO r11804;
+    SELECT * FROM ow4_v;
+}
+@sqlstate 42501
+expect error {
+}

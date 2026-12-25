@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10972
+# View bodies resolve unqualified table names in the view's own namespace
+
+@database :memory:
+
+@issue 10972
+test view-binds-at-create {
+    CREATE SCHEMA app;
+    CREATE TABLE t (x int);
+    INSERT INTO t VALUES (1);
+    CREATE TABLE app.t (x int);
+    INSERT INTO app.t VALUES (2);
+    CREATE VIEW app.v AS SELECT x FROM t;
+    SELECT x FROM app.v;
+}
+expect {
+    1
+}

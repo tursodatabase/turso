@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/13786
+# UPDATE of a numeric parent key from 1 to 1.00 leaves ON UPDATE CASCADE child
+
+@database :memory:
+
+@issue 13786
+test cascade-numeric-key {
+    CREATE TABLE p(k numeric PRIMARY KEY);
+    CREATE TABLE c(k numeric REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 1.00;
+    SELECT k::text FROM c;
+}
+expect {
+    1.00
+}

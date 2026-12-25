@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/10593
+# View column list not checked against body column count after schema changes
+
+@database :memory:
+
+@issue 10593
+test issue-10593-add-column {
+    CREATE TABLE t(x, y);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v(a, b) AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN z;
+    SELECT * FROM v;
+}
+expect error {
+    expected 2 columns for 'v' but got 3
+}
+
+@issue 10593
+test issue-10593-recreate-table {
+    CREATE TABLE s(x);
+    CREATE VIEW q(y) AS SELECT * FROM s;
+    DROP TABLE s;
+    CREATE TABLE s(a,b);
+    INSERT INTO s VALUES(1,2);
+    SELECT * FROM q;
+}
+expect error {
+    expected 1 columns for 'q' but got 2
+}

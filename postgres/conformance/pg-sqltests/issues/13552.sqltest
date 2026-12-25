@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13552
+# tursopg: CREATE TABLE accepts DEFAULT nextval() on a missing sequence
+
+@database :memory:
+
+test default-nextval-missing-seq {
+    CREATE TABLE t1 (a bigint DEFAULT nextval('no_such_seq'), b text);
+}
+@sqlstate 42P01
+expect error {
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11065
+# Partial index WHERE rejects deterministic date/time functions like date(a)
+
+@database :memory:
+
+test regression-11065-a {
+    CREATE TABLE t(a,b);
+    CREATE INDEX i ON t(a) WHERE date(a) IS NOT NULL;
+    CREATE INDEX j ON t(a) WHERE strftime('%Y',a) IS NOT NULL;
+    SELECT name FROM sqlite_schema;
+}
+expect {
+    t
+    i
+    j
+}

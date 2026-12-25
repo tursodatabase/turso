@@ -1,0 +1,36 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8745
+# An aggregate under GROUP BY drops the column's COLLATE, so a rollup undercounts
+
+@database :memory:
+
+test issue-8745 {
+    CREATE TABLE t(g INT, a TEXT COLLATE NOCASE);
+    CREATE TABLE u(g INT PRIMARY KEY, n INT);
+    INSERT INTO t VALUES(1,'a'),(1,'A'),(2,'a');
+    SELECT g, sum(a='A') FROM t GROUP BY g;
+    SELECT g, count(*) FILTER (WHERE a='A') FROM t GROUP BY g;
+    INSERT INTO u SELECT g, sum(a='A') FROM t GROUP BY g;
+    SELECT group_concat(n) FROM (SELECT n FROM u ORDER BY g);
+    CREATE INDEX tp ON t(g) WHERE g>0;
+    SELECT g, sum(a='A') FROM t GROUP BY g;
+    SELECT sum(a='A') FROM t;
+    DROP INDEX tp;
+    CREATE INDEX ti ON t(g);
+    SELECT g, sum(a='A') FROM t GROUP BY g;
+}
+expect {
+    1|2
+    2|1
+    1|2
+    2|1
+    2,1
+    1|2
+    2|1
+    3
+    1|2
+    2|1
+}
+
+

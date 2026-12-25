@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12419
+# tursopg: CREATE TYPE succeeds when a table with the same name already exists
+
+@database :memory:
+
+test type-vs-table {
+    CREATE TABLE ft (a int);
+    CREATE TYPE ft AS ENUM ('a');
+}
+@sqlstate 42710
+expect error {
+}

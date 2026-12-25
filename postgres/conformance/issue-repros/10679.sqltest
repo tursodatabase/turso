@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/10679
+# postgres: FROM accepts duplicate table names that PostgreSQL rejects
+
+@database :memory:
+
+@issue 10679
+test duplicate-subquery-alias {
+    SELECT * FROM (SELECT 1 a) x, (SELECT 2 b) x;
+}
+@sqlstate 42712
+expect error {
+}
+
+@issue 10679
+test duplicate-function-name {
+    SELECT count(*) FROM generate_series(1,2), generate_series(1,3);
+}
+@sqlstate 42712
+expect error {
+}

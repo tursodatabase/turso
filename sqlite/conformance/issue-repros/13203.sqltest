@@ -1,0 +1,10 @@
+# https://github.com/tursodatabase/turso/issues/13203
+# differential fuzzer triggers failure seed 12958320671474438890
+@database :memory:
+@issue 13203
+test blob_concat_type {
+SELECT INSTR('yhN5JWBD4mYT6Te4ox7yADu52wxaQayNtr', 'nf5TnIztrJuWWae') AS expr0, typeof(ZEROBLOB(4) || X'6A29') AS expr1;
+}
+expect {
+0|text
+}

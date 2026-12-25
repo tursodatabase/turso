@@ -236,9 +236,10 @@ Decorators appear before the `test` keyword:
 | `@setup <name>` | Apply a named setup before the test (can be repeated) |
 | `@skip "reason"` | Skip this test unconditionally with the given reason |
 | `@skip-if <condition> "reason"` | Skip this test conditionally based on runtime configuration |
-| `@backend <name>` | Only run this test on the specified backend (`rust`, `cli`, `js`, `tursopg`, `postgres`) |
+| `@backend <name>` | Only run this test on the specified backend (`rust`, `cli`, `js`, `sqlite`, `tursopg`, `postgres`) |
 | `@requires <capability> "reason"` | Only run if the backend supports the capability |
 | `@compat-gap "<kind>:<object>"` | Mark a known difference from PostgreSQL (see [Compatibility Gaps](#compatibility-gaps)) |
+| `@issue <N>` | Mark the reproducer of open GitHub issue N (see [Issue Tests](#issue-tests)) |
 
 #### Skip Conditions
 
@@ -247,7 +248,7 @@ The `@skip-if` decorator supports the following conditions:
 | Condition | Description |
 |-----------|-------------|
 | `mvcc` | Skip when MVCC mode is enabled (`--mvcc` flag) |
-| `sqlite` | Skip when running with the sqlite CLI backend |
+| `sqlite` | Skip when running with the sqlite CLI backend or the `sqlite` backend |
 | `postgres` | Skip when running against a real PostgreSQL server (`--backend postgres`). |
 | `debug` | Skip when the test runner is a debug build. The Makefile builds `tursodb` with the same profile as the runner, so this also skips a debug build of `tursodb`. |
 
@@ -271,6 +272,8 @@ The `expect` block can have modifiers:
 | `error` | Expect an error (optional pattern match) |
 | `pattern` | Match output against regex pattern |
 | `unordered` | Compare as sets (order doesn't matter) |
+| `crash` | Expect Turso to crash (only in `expect @<backend>` of an issue test, see [Issue Tests](#issue-tests)) |
+| `hang` | Expect Turso to hang (only in `expect @<backend>` of an issue test, see [Issue Tests](#issue-tests)) |
 
 ### Expected SQLSTATE
 
@@ -354,7 +357,7 @@ The gap lints run when `run` or `check` gets `--compat-gaps`; `postgres/conforma
 - an error block of a `@compat-gap` test has no `@sqlstate`;
 - the two blocks of a `@compat-gap` test can match the same output under the comparison rules: an `expect unordered` block compares row sets, so repeated rows count once, and two error blocks with the same SQLSTATE match the same error, whatever their messages;
 - a label has an unknown kind, or a `cast` label has no ` -> `;
-- an `expect @tursopg` block without `@compat-gap` does more than change the error message: both the PostgreSQL block and the `@tursopg` block must be errors with the same `@sqlstate`.
+- an `expect @tursopg` block without `@compat-gap` does more than change the error message: both the PostgreSQL block and the `@tursopg` block must be errors with the same `@sqlstate`. This rule does not apply to an `@issue` test, whose `expect @tursopg` block records the current wrong answer of an open issue (see [Issue Tests](#issue-tests)).
 
 #### Classes
 
@@ -382,6 +385,74 @@ When tursopg gets a gap right, the test stays: the change removes only `@compat-
 A test may move to another file when it keeps its name. A deleted test and a renamed test count as removed. The command fails when `--base` or `--head` is not a directory, or when the base directory has no `.sqltest` files.
 
 CI runs `make -C postgres/conformance check-gap-removals` on pull requests, with the target branch as the base tree. A change that must delete a gap test fails this check, and a reviewer decides whether it merges.
+
+### Issue Tests
+
+An issue test is the reproducer of an open GitHub issue. It is a normal test with an `@issue <N>` decorator, where N is the issue number. The default `expect` block is the correct answer: the SQLite answer, or the PostgreSQL 18 answer in a PostgreSQL frontend suite. An optional `expect @<backend>` block is the current wrong answer of Turso on that backend:
+
+```sql
+@issue 13235
+test qualified-view-column {
+    CREATE VIEW v1 AS SELECT 1 AS a;
+    SELECT main.v1.a FROM main.v1;
+}
+# SQLite's answer
+expect {
+    1
+}
+# Turso's current answer (wrong)
+expect @rust error {
+    no such column: main.v1.a
+}
+```
+
+On a backend that runs Turso (`rust`, `cli` with a tursodb binary, `js` and `tursopg`):
+
+| Turso output | Result |
+|--------------|--------|
+| matches the default block | fail: `issue #N fixed: remove @issue and move the test to <suite>`, where the suite is `postgres/conformance/pg-sqltests/issues/` on `tursopg` and `sqlite/conformance/sqlite-sqltests/issues/` on the other backends |
+| matches the `expect @<backend>` block | pass: the issue reproduces |
+| no `expect @<backend>` block, and any other output, an error, a panic, or a crash or a timeout of the engine process | pass: the issue reproduces |
+| has an `expect @<backend>` block and matches neither block | fail: the message names the output, the correct answer and the recorded answer |
+| has an `expect @<backend> crash` or `expect @<backend> hang` block, and the SQL runs to the end with output that is not the default block | fail: `issue #N: expected a crash, rust returns ...` |
+| has an `expect @<backend> crash` block, and Turso crashes | pass: the issue reproduces |
+| has an `expect @<backend> hang` block, and Turso hangs | pass: the issue reproduces |
+| has an `expect @<backend> crash` block and Turso hangs, or the opposite | fail: `issue #N: expected a crash, got a hang: ...` |
+
+With `--isolate`, a crash or a timeout of the child process while the test runs counts the same way (see Isolated runs in [cli-usage.md](cli-usage.md)).
+
+#### Crash and hang blocks
+
+When the issue is that Turso crashes or hangs, write `expect @<backend> crash` or `expect @<backend> hang`. The block has no output, and it can have no braces:
+
+```sql
+@issue 14000
+test crash-on-select {
+    SELECT 'sqltest-debug-abort';
+}
+expect {
+    sqltest-debug-abort
+}
+expect @rust crash
+```
+
+A crash is a panic, an abort, a process that a signal kills, a process that stops before the file is complete, or a crash of the engine process of the `cli` and `js` backends. A hang is a timeout only. A timeout is not a crash.
+
+A file that has a crash or hang block for the selected backend runs in its own child process, also without `--isolate`, so that the crash or the hang does not stop the run. The other files run in the runner process. When the run has no `--timeout`, the runner kills such a child after 30 seconds. A crash or a hang stops the child, so the tests that come after it in the same file fail with `did not run`. Put each crash or hang test in a file of its own.
+
+The parser rejects a crash or hang block:
+
+- in the default block (`expect crash`): the default block is the correct answer;
+- for a reference engine (`expect @sqlite crash`, `expect @postgres crash`);
+- in a test without `@issue`.
+
+The pretty output shows `issue #N reproduces` after a pass. In the JSON output the outcome is `known_issue`, not `passed`. The summary counts it as passed.
+
+On a reference engine (the `postgres` and `sqlite` backends, and the `cli` backend with a `sqlite3` binary) the test checks the default block like a normal test. It ignores each `expect @<backend>` block, also the block for its own backend, because these blocks hold Turso answers.
+
+When a change fixes the issue, the test fails. The change then removes `@issue` and the override and moves the test to `sqlite/conformance/sqlite-sqltests/issues/` (or `postgres/conformance/pg-sqltests/issues/` for the PostgreSQL frontend), where it is a regression test.
+
+The parser rejects `@issue` together with `@compat-gap`, a second `@issue`, `@issue` before a snapshot or a matrix, and an issue number that is not a positive integer. An issue test needs no command-line flag.
 
 ### Output Format
 
@@ -508,6 +579,78 @@ expect {
     triggered
 }
 ```
+
+## Several Connections
+
+A line `@conn NAME` in a test block runs the following statements on the connection
+`NAME`. The runner opens that connection on the test's database when the test first names
+it. The setups and the statements before the first `@conn` line run on the connection
+`main`. Use `@conn main` to switch back to it.
+
+```sql
+@database :temp:
+
+setup t {
+    CREATE TABLE t(a INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES (1), (2);
+}
+
+@setup t
+test reader-keeps-its-snapshot {
+    BEGIN;
+    SELECT count(*) FROM t;
+    @conn writer
+    INSERT INTO t VALUES (3);
+    @conn main
+    SELECT count(*) FROM t;
+    COMMIT;
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+    2
+    3
+}
+```
+
+Rules:
+
+- A file with a `@conn` test declares only `@database :temp:`, because the connections
+  must share a database file.
+- The rows of all statements form one result, as in any test. The first error ends the
+  test; `expect error` matches it.
+- The `rust` and `sqlite` backends support `@conn`. On other backends a test with `@conn`
+  ends with an error.
+- `@verify-materialized-views` does not work with `@conn`.
+
+## Reopening the Database
+
+A line `@reopen` in a test block closes every connection and the database, then opens
+the same database file again, as a process does when it stops and starts. Statements
+after it run on new connections: uncommitted changes and TEMP tables are gone, and the
+database rereads what it stored. A connection name continues after `@reopen`.
+
+```sql
+@database :temp:
+
+test delete-after-restart {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1), (2), (3);
+    PRAGMA wal_checkpoint(truncate);
+    @reopen
+    DELETE FROM t WHERE x = 2;
+    SELECT x FROM t;
+}
+expect {
+    0|0|0
+    1
+    3
+}
+```
+
+`@reopen` has the same rules as `@conn`: the file declares only `@database :temp:`, and
+only the `rust` and `sqlite` backends support it. It is a clean close. It does not model
+a crash, which loses the writes that are not yet synced.
 
 ## Snapshot Cases
 
@@ -675,6 +818,7 @@ decorator       = "@setup" IDENTIFIER NEWLINE
                 | "@backend" IDENTIFIER NEWLINE
                 | "@requires" capability STRING NEWLINE
                 | "@compat-gap" STRING NEWLINE
+                | "@issue" INTEGER NEWLINE
 
 skip_condition  = "mvcc"
                 | "sqlite"
@@ -713,6 +857,7 @@ NEWLINE         = '\n'
 2. Setup names in `@setup` decorators must reference defined setups
 3. SQL must end with semicolon
 4. A test takes at most one `@compat-gap` decorator; see [Compatibility Gaps](#compatibility-gaps) for its rules
+5. A test takes at most one `@issue` decorator, and not together with `@compat-gap`; see [Issue Tests](#issue-tests)
 
 ### Snapshot-Level Validation
 

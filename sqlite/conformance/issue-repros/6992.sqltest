@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/6992
+# Don't allow nulls last/first on create index and possibly verify in lot of other places too
+
+@database :memory:
+
+@issue 6992
+test issue-6992 {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a NULLS LAST);
+}
+expect error {
+    unsupported use of NULLS LAST
+}

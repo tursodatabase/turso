@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13421
+# differential fuzzer: CASE with X'00' || X'76' returns blob
+
+@database :memory:
+
+@issue 13421
+test issue-13421 {
+    SELECT typeof(CASE WHEN 0 THEN 1 WHEN 5 THEN X'00' || X'76' END);
+}
+expect {
+    text
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11402
+# tursopg: ALTER TABLE DROP fails an assertion on a table that has only a table constraint
+
+@database :memory:
+
+@issue 11402
+test drop-column-of-table-without-columns {
+    CREATE TABLE t (CONSTRAINT x CHECK (1 > 0));
+    ALTER TABLE t DROP c;
+}
+@sqlstate 42703
+expect error {
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13693
+# WITH RECURSIVE whose recursive part changes the column type prints a raw blob
+
+@database :memory:
+
+test recursive-cte-type-change {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1.5 FROM r WHERE n<3) SELECT * FROM r;
+}
+@sqlstate 42804
+expect error {
+}

@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10748
+# tursopg: ALTER TABLE ADD COLUMN accepts a default that the column's type rejects
+
+@database :memory:
+
+test varchar-default-too-long {
+    CREATE TABLE al (i int);
+    INSERT INTO al VALUES (1);
+    ALTER TABLE al ADD COLUMN v varchar(2) DEFAULT 'toolong';
+}
+@sqlstate 22001
+expect error {
+}
+
+test boolean-default-invalid {
+    CREATE TABLE al (i int);
+    INSERT INTO al VALUES (1);
+    ALTER TABLE al ADD COLUMN b boolean DEFAULT 'maybe';
+}
+@sqlstate 22P02
+expect error {
+}

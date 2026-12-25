@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14196
+# tursopg: SET and RETURNING subqueries read rows the statement already changed
+
+@database :memory:
+
+@issue 14196
+test delete-returning-subquery {
+    CREATE TABLE z (a int, b int);
+    INSERT INTO z VALUES (1,1),(2,2),(3,3);
+    DELETE FROM z RETURNING a, (SELECT count(*) FROM z);
+}
+expect {
+    1|3
+    2|3
+    3|3
+}

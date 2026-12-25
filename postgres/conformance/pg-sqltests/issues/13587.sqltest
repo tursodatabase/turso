@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13587
+# tursopg: CREATE FUNCTION accepts a body whose type does not match the return type
+
+@database :memory:
+
+test function-return-mismatch {
+    CREATE FUNCTION t3() RETURNS int LANGUAGE sql AS 'SELECT true';
+}
+@sqlstate 42P13
+expect error {
+}

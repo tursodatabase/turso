@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/10756
+# tursopg: integer cast to boolean[] or to a domain over boolean fails
+
+@database :memory:
+
+test int-array-to-boolean-array {
+    SELECT ARRAY[2,0,-1]::boolean[];
+}
+expect {
+    {t,f,t}
+}
+
+test int-to-boolean-domain {
+    CREATE DOMAIN d AS boolean;
+    SELECT 2::d;
+}
+expect {
+    t
+}

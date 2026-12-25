@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12100
+# RETURNING resolves an aliased target table differently in INSERT, UPDATE, DELETE
+
+@database :memory:
+
+@issue 12100
+test insert-returning-alias {
+    CREATE TABLE t(a int);
+    INSERT INTO t AS x VALUES (1) RETURNING x.a;
+}
+expect {
+    1
+}

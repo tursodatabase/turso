@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11635
+# tursopg: log(b, x) is NULL when the base is less than 1
+
+@database :memory:
+
+test log-base-below-one {
+    SELECT log(0.5, 8)::numeric(4,1), log(0.1, 100)::numeric(4,1);
+}
+expect {
+    -3.0|-2.0
+}

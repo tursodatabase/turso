@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/11451
+# smaller differences from PostgreSQL in input and error messages
+
+@database :memory:
+
+test boolean-input-with-spaces-and-short-word {
+    CREATE TABLE b(x boolean);
+    INSERT INTO b VALUES (' true ');
+    INSERT INTO b VALUES ('tru');
+    SELECT * FROM b;
+}
+expect {
+    t
+    t
+}
+
+test varchar-trailing-spaces {
+    CREATE TABLE v(x varchar(3));
+    INSERT INTO v VALUES ('abc   ');
+    SELECT x FROM v;
+}
+expect {
+    abc
+}
+
+test char-without-length {
+    CREATE TABLE c(x char);
+    INSERT INTO c VALUES ('a');
+    SELECT * FROM c;
+}
+expect {
+    a
+}

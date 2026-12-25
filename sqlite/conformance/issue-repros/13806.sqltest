@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13806
+# FK action TEMP trigger writes to temp are outside the transaction
+
+@database :memory:
+
+@issue 13806
+test issue-13806 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TEMP TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER DELETE ON c BEGIN INSERT INTO log VALUES(old.pid); END;
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1);
+    BEGIN;
+    DELETE FROM p WHERE id=1;
+    ROLLBACK;
+    SELECT * FROM temp.log;
+}
+expect {
+}

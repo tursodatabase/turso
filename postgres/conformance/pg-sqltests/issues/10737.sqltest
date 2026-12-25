@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10737
+# date/time arithmetic in an index expression is rejected
+
+@database :memory:
+
+test index-on-timestamp-plus-interval {
+    CREATE TABLE e (ts timestamp, d date);
+    CREATE INDEX e_ts ON e ((ts + interval '1 day'));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'e';
+}
+expect {
+    e_ts
+}

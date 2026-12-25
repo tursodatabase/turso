@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/12376
+# deep trigger / FK cascade chains overflow the stack
+
+@database :memory:
+
+@issue 12376
+test issue-12376-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES p(id) ON DELETE CASCADE);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600) INSERT INTO p SELECT i, nullif(i-1,0) FROM n;
+    DELETE FROM p WHERE id=1;
+    SELECT count(*) FROM p;
+}
+expect {
+    0
+}
+expect @rust crash

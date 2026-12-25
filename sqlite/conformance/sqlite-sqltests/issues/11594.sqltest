@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11594
+# percentile_disc/percentile_cont give NULL or bogus range error when first argument is an expression
+
+@database :memory:
+
+@skip-if sqlite "Turso-only feature: bundled SQLite 3.50 has no percentile functions"
+test percentile-expression-argument {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    SELECT percentile_disc(a, 1) FROM t;
+    SELECT percentile_disc(a + 0, 1) FROM t;
+    SELECT percentile_disc(length(b), 1) FROM t;
+    SELECT percentile_cont('5' + 0, 0.5);
+    SELECT percentile_disc(abs(''), 1);
+}
+expect {
+    2.0
+    2.0
+    1.0
+    5.0
+    0.0
+}

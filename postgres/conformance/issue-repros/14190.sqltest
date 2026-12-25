@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14190
+# delete returning snapshot
+
+@database :memory:
+
+@issue 14190
+test delete-returning-subquery {
+    CREATE TABLE z(i int primary key, o oid, d text); INSERT INTO z VALUES (1,2200,'a'),(2,11,'b');
+    DELETE FROM z q WHERE i=1 RETURNING i,(SELECT q.o WHERE EXISTS (SELECT 1 FROM z k WHERE k.o=q.o));
+}
+expect {
+    1|2200
+}

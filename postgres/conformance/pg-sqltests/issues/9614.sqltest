@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9614
+# tursopg: CREATE TYPE ... AS ENUM fails when a label or the type name contains a single quote
+
+@database :memory:
+
+test enum-label-with-quote {
+    CREATE TYPE t AS ENUM ('it''s');
+    SELECT 'it''s'::t;
+}
+expect {
+    it's
+}
+
+test enum-name-with-quote {
+    CREATE TYPE "o'k" AS ENUM ('a');
+    SELECT 'a'::"o'k";
+}
+expect {
+    a
+}

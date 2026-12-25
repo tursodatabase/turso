@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10658
+# Schema-qualified column of a view is never found because view FROM entries keep no database id
+
+@database :memory:
+
+@issue 10658
+test issue-10658 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE VIEW v AS SELECT a FROM t;
+    SELECT main.v.a FROM v;
+    SELECT (SELECT main.v.a) FROM v;
+}
+expect {
+    1
+    1
+}

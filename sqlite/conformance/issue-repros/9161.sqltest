@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/9161
+# Incorrect OFFSET handling with duplicate positional GROUP BY and constant ORDER BY
+
+@database :memory:
+
+@issue 9161
+test issue-9161 {
+    CREATE TABLE tbl(c1 INTEGER PRIMARY KEY, c2 BLOB, c3 TEXT, c4 BLOB);
+    INSERT INTO tbl VALUES(-824928, X'50726E', NULL, X'7B6E48');
+    INSERT INTO tbl VALUES(-133746, NULL, '6zQvXP3zSP4AUAXfSN6IIzrxZ', X'6A3865');
+    SELECT c3 FROM tbl GROUP BY 1, 1, 1 ORDER BY '' DESC LIMIT 1 OFFSET 1;
+}
+expect {
+    6zQvXP3zSP4AUAXfSN6IIzrxZ
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10886
+# now per transaction
+
+@database :memory:
+
+test now-once {
+    SELECT count(DISTINCT now()) FROM generate_series(1, 20000);
+}
+expect {
+    1
+}

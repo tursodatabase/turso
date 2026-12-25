@@ -1,8 +1,10 @@
 use super::OutputFormat;
-use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
+use crate::isolate::{ChildLine, write_child_line};
+use crate::parser::ast::DatabaseConfig;
+use crate::runner::{FileResult, IssueEnds, RunSummary, TestOutcome, TestResult};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// JSON output for machine consumption
 pub(super) struct JsonOutput {
@@ -56,9 +58,22 @@ struct JsonReport {
 }
 
 impl OutputFormat for JsonOutput {
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        _name: &str,
+        _database: &DatabaseConfig,
+        _issue_ends: Option<&IssueEnds>,
+    ) {
+    }
+
     fn write_test(&mut self, result: &TestResult) {
         let (outcome, reason) = match &result.outcome {
             TestOutcome::Passed => ("passed".to_string(), None),
+            TestOutcome::KnownIssue { issue } => (
+                "known_issue".to_string(),
+                Some(format!("issue #{issue} reproduces")),
+            ),
             TestOutcome::Failed { reason } => ("failed".to_string(), Some(reason.clone())),
             TestOutcome::Skipped { reason } => ("skipped".to_string(), Some(reason.clone())),
             TestOutcome::Error { message } => ("error".to_string(), Some(message.clone())),
@@ -125,4 +140,41 @@ impl OutputFormat for JsonOutput {
     fn flush(&mut self) {
         // JSON output is done all at once in write_summary
     }
+}
+
+/// The output of the child of an isolated run: one JSON line for each selected
+/// test and each result, written at once, so that the parent gets the lines
+/// that the child wrote before a crash.
+pub(super) struct JsonLinesOutput;
+
+impl OutputFormat for JsonLinesOutput {
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        name: &str,
+        database: &DatabaseConfig,
+        issue_ends: Option<&IssueEnds>,
+    ) {
+        write_child_line(&ChildLine::Planned {
+            name: name.to_string(),
+            database: database.clone(),
+            issue_ends: issue_ends.cloned(),
+        });
+    }
+
+    fn write_test(&mut self, result: &TestResult) {
+        write_child_line(&ChildLine::Result(result.clone()));
+    }
+
+    fn write_file(&mut self, result: &FileResult) {
+        for test_result in &result.results {
+            self.write_test(test_result);
+        }
+    }
+
+    fn write_summary(&mut self, _summary: &RunSummary) {
+        write_child_line(&ChildLine::Done);
+    }
+
+    fn flush(&mut self) {}
 }

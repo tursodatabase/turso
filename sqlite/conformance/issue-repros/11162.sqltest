@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/11162
+# A sqlite_sequence row named 'T2' is updated by INSERT into t2 and deleted by…
+
+@database :memory:
+
+@issue 11162
+test issue-11162 {
+    CREATE TABLE t1(i INTEGER PRIMARY KEY AUTOINCREMENT);
+    CREATE TABLE t2(i INTEGER PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO t1 VALUES(NULL);
+    INSERT INTO t2 VALUES(NULL);
+    UPDATE sqlite_sequence SET name='T2' WHERE name='t1';
+    INSERT INTO t2 VALUES(NULL);
+    SELECT rowid,name,seq FROM sqlite_sequence;
+    DROP TABLE t2;
+    SELECT rowid,name,seq FROM sqlite_sequence;
+    CREATE TABLE Foo(i INTEGER PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO Foo VALUES(NULL);
+    SELECT name FROM sqlite_sequence;
+}
+expect {
+    1|T2|1
+    2|t2|2
+    1|T2|1
+    T2
+    Foo
+}

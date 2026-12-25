@@ -1,0 +1,20 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9044
+# A view in main reads a temp table that has the same name as the view's source table
+
+@database :memory:
+
+test issue-9044 {
+    CREATE TABLE base(value INTEGER);
+    INSERT INTO base VALUES(1);
+    CREATE VIEW ov AS SELECT value FROM base;
+    CREATE TEMP TABLE base(value INTEGER);
+    INSERT INTO temp.base VALUES(2);
+    SELECT * FROM ov;
+}
+expect {
+    1
+}
+
+

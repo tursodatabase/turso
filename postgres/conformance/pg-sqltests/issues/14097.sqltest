@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/14097
+# pg_attribute shows wrong attlen and attcollation for catalog columns
+
+@database :memory:
+
+test catalog-attlen {
+    SELECT attname, attcollation, attlen FROM pg_attribute WHERE attrelid='pg_enum'::regclass AND attname='enumlabel';
+}
+expect {
+    enumlabel|950|64
+}

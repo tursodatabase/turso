@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/9618
+# tursopg: domain CHECK and NOT NULL are not enforced for tables in a non-public schema
+
+@database :memory:
+
+test domain-check-in-schema {
+    CREATE SCHEMA s;
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    CREATE TABLE s.t (x posint);
+    INSERT INTO s.t VALUES (-1);
+}
+@sqlstate 23514
+expect error {
+}
+
+test domain-not-null-in-schema {
+    CREATE SCHEMA s;
+    CREATE DOMAIN nn AS integer NOT NULL;
+    CREATE TABLE s.t (x nn);
+    INSERT INTO s.t VALUES (NULL);
+}
+@sqlstate 23502
+expect error {
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13080
+# pg_enum and pg_description show oid columns as integer
+
+@database :memory:
+
+test pg_enum-column-types {
+    CREATE TYPE mood AS ENUM ('sad','ok');
+    SELECT a.attname, a.atttypid::regtype FROM pg_attribute a WHERE a.attrelid='pg_enum'::regclass AND attnum>0 ORDER BY attnum;
+}
+expect {
+    oid|oid
+    enumtypid|oid
+    enumsortorder|real
+    enumlabel|name
+}

@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/12563
+# tursopg: round, trunc, abs, ceil and floor on numeric(p,s) go through a float
+
+@database :memory:
+
+test numeric-functions {
+    CREATE TABLE q (n numeric(25,1));
+    INSERT INTO q VALUES ('12345678901234567890.5');
+    SELECT round(n), trunc(n), abs(n), ceil(n), floor(n) FROM q;
+}
+expect {
+    12345678901234567891|12345678901234567890|12345678901234567890.5|12345678901234567891|12345678901234567890
+}
+
+test numeric-update-round {
+    CREATE TABLE q (n numeric(25,1));
+    INSERT INTO q VALUES ('12345678901234567890.5');
+    UPDATE q SET n = round(n);
+    SELECT n FROM q;
+}
+expect {
+    12345678901234567891.0
+}

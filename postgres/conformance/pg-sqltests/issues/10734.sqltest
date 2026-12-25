@@ -1,0 +1,31 @@
+# https://github.com/tursodatabase/turso/issues/10734
+# tursopg: IN lists, coalesce/min/max and nullif compare custom type values as stored text
+
+@database :memory:
+
+test numeric-in-list {
+    CREATE TABLE p (v numeric(10,2), w numeric(10,2));
+    INSERT INTO p VALUES (1.5, 2);
+    SELECT count(*) FROM p WHERE v IN (1.5, 7);
+}
+expect {
+    1
+}
+
+test numeric-coalesce {
+    CREATE TABLE p (v numeric(10,2), w numeric(10,2));
+    INSERT INTO p VALUES (1.5, 2);
+    SELECT count(*) FROM p WHERE coalesce(v, w) = 1.50;
+}
+expect {
+    1
+}
+
+test uuid-nullif {
+    CREATE TABLE u (id uuid);
+    INSERT INTO u VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+    SELECT nullif(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IS NULL FROM u;
+}
+expect {
+    t
+}

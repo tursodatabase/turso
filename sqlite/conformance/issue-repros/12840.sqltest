@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/12840
+# UPDATE or DROP TABLE of a parent table fails when a child foreign key names a missing parent column
+
+@database :memory:
+
+@issue 12840
+test issue-12840-update-nonkey {
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v);
+    CREATE TABLE c(x REFERENCES p(nosuch));
+    INSERT INTO p VALUES (1,1);
+    PRAGMA foreign_keys=ON;
+    UPDATE p SET v=2;
+    SELECT v FROM p;
+}
+expect {
+    2
+}

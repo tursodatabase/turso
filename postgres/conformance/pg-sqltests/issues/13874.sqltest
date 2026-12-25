@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13874
+# PostgreSQL: an integer or oid primary key refuses values that PostgreSQL casts
+
+@database :memory:
+
+test int-key-assignment-cast {
+    CREATE TABLE a(id integer PRIMARY KEY, v integer);
+    INSERT INTO a VALUES (1.5, 1.5);
+    SELECT id, v FROM a;
+}
+expect {
+    2|2
+}

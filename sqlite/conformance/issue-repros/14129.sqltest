@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14129
+# HAVING or ORDER BY on aliased sum() with subquery argument errors
+
+@database :memory:
+
+@issue 14129
+test issue-14129 {
+    CREATE TABLE t(a INT,b INT);INSERT INTO t VALUES(1,2),(1,3),(2,1);CREATE TABLE u(x INT);INSERT INTO u VALUES(1),(2),(3);
+    SELECT a, sum((SELECT max(x) FROM u)) AS r FROM t GROUP BY a HAVING r>3;
+    SELECT a, sum(a IN (SELECT x FROM u)) AS r FROM t GROUP BY a ORDER BY r;
+}
+expect {
+    1|6
+    2|1
+    1|2
+}

@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10127
+# Parameters inside CREATE VIEW and CREATE TRIGGER bodies are accepted (parameter count 0) where SQLite rejects the statem
+
+@database :memory:
+
+@issue 10127
+test issue-10127-view {
+    CREATE TABLE t(x);
+    CREATE VIEW v AS SELECT ?;
+}
+expect error {
+    parameters are not allowed in views
+}
+
+@issue 10127
+test issue-10127-trigger {
+    CREATE TABLE t(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT ?; END;
+}
+expect error {
+    trigger cannot use variables
+}

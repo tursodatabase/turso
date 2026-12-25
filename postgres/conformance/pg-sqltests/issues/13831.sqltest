@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13831
+# A named NOT NULL constraint does not block that name for a later CHECK
+
+@database :memory:
+
+test default-check-name-avoids-not-null-name {
+    CREATE TABLE o (z int CONSTRAINT k_a_check NOT NULL);
+    CREATE TABLE k (a int CHECK (a > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'k'::regclass;
+}
+expect {
+    k_a_check1
+}

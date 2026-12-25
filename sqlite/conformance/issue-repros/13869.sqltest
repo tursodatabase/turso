@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13869
+# INTEGER(5) PRIMARY KEY becomes the rowid
+
+@database :memory:
+
+@issue 13869
+test issue-13869 {
+    CREATE TABLE t(id INTEGER(5) PRIMARY KEY, v); INSERT INTO t VALUES('x','b'); SELECT rowid, id FROM t;
+}
+expect {
+    1|x
+}

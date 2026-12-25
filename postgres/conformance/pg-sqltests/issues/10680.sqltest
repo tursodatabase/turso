@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/10680
+# postgres: generate_series is mapped onto SQLite's integer-only series, so step 0 and numeric arguments are wrong
+
+@database :memory:
+
+test step-zero {
+    SELECT * FROM generate_series(1, 10, 0);
+}
+@sqlstate 22023
+expect error {
+}
+
+test numeric-start {
+    SELECT * FROM generate_series(1.5, 3);
+}
+expect {
+    1.5
+    2.5
+}
+
+test numeric-step {
+    SELECT count(*) FROM generate_series(0, 0.3, 0.1);
+}
+expect {
+    4
+}

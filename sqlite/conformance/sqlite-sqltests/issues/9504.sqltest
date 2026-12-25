@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/9504
+# Switching an existing database to MVCC makes AUTOINCREMENT reuse id 1
+
+@database :temp:
+
+@skip-if sqlite "Turso-only feature"
+test issue-9504 {
+    CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);
+    INSERT INTO posts (title) VALUES ('a'), ('b');
+    @reopen
+    PRAGMA journal_mode = 'mvcc';
+    @reopen
+    INSERT INTO posts (title) VALUES ('c');
+    SELECT id, title FROM posts ORDER BY id;
+}
+expect {
+    mvcc
+    1|a
+    2|b
+    3|c
+}

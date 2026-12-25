@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13499
+# recursive_triggers false values
+
+@database :memory:
+
+@issue 13499
+test issue-13499 {
+    PRAGMA recursive_triggers = 00;
+    PRAGMA recursive_triggers = 0.0;
+    PRAGMA recursive_triggers = 256;
+    PRAGMA recursive_triggers;
+}
+expect {
+    0
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12439
+# CASE, coalesce and UNION of unrelated types return a value instead of an error
+
+@database :memory:
+
+test case-int-bool {
+    SELECT CASE WHEN true THEN 1 < 2 ELSE 5 END;
+}
+@sqlstate 42804
+expect error {
+}
+
+test union-int-bool {
+    SELECT 1 UNION SELECT 1<2;
+}
+@sqlstate 42804
+expect error {
+}

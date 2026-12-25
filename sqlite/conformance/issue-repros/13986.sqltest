@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13986
+# Renaming a column does not fail when a trigger on another table has a bad reference
+
+@database :memory:
+
+@issue 13986
+test issue-13986 {
+    create table t(a,b); create table l(z); create trigger tr after insert on l when new.b begin select 1; end;
+    alter table t rename column b to c;
+}
+expect error {
+    error in trigger tr: no such column: new.b
+}

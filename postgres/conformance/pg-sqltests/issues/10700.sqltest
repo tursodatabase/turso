@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/10700
+# tursopg: Infinity and NaN cast to float silently become 0
+
+@database :memory:
+
+test infinity-cast {
+    SELECT 'Infinity'::float8;
+}
+expect {
+    Infinity
+}
+
+test nan-cast {
+    SELECT 'NaN'::float4;
+}
+expect {
+    NaN
+}
+
+test infinity-to-int {
+    SELECT ('Infinity'::float8)::int4;
+}
+@sqlstate 22003
+expect error {
+}

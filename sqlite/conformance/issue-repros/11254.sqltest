@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11254
+# Code smell: Column type checks ignore the (n) part of a declared type, unlike SQLite
+
+@database :memory:
+
+@issue 11254
+test issue-11254 {
+    CREATE TABLE t(h INTEGER(5) PRIMARY KEY, v);
+    INSERT INTO t VALUES ('abc','b');
+    SELECT h, typeof(h), v FROM t;
+}
+expect {
+    abc|text|b
+}

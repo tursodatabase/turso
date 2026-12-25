@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/9840
+# JSON functions write a negative-zero REAL as `-0.0`; SQLite writes `0.0`
+
+@database :memory:
+
+test issue-9840 {
+    SELECT json_array(-0.0), json_object('a', -0.0), json_quote(-0.0), json(jsonb_array(-0.0));
+    SELECT jsonb_array(-0.0) = jsonb_array(0.0);
+    SELECT count(*) FROM (SELECT DISTINCT json_array(x) FROM (SELECT -0.0 AS x UNION ALL SELECT 0.0));
+}
+expect {
+    [0.0]|{"a":0.0}|0.0|[0.0]
+    1
+    1
+}
+
+

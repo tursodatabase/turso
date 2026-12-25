@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10744
+# STRICT INSERT type check runs before the INTEGER PRIMARY KEY conflict check
+
+@database :memory:
+
+@issue 10744
+test issue-10744 {
+    CREATE TABLE r(id INTEGER PRIMARY KEY, a INT) STRICT;
+    INSERT INTO r VALUES (1,1);
+    INSERT OR IGNORE INTO r VALUES (1,'x');
+    SELECT * FROM r;
+}
+expect {
+    1|1
+}

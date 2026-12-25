@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14137
+# json_each(t.j) LEFT JOIN t no query solution
+
+@database :memory:
+
+@issue 14137
+test issue-14137 {
+    create table t(j);
+    insert into t values('[1,2]');
+    select value from json_each(t.j) left join t on true where t.j is not null;
+}
+expect {
+    1
+    2
+}

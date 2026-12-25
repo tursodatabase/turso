@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/11436
+# tursopg: an index on an expression changes the result of a comparison with TRUE or FALSE
+
+@database :memory:
+
+test text-equals-true {
+    CREATE TABLE t (c text);
+    INSERT INTO t VALUES ('1'), ('yes'), ('0'), ('abc');
+    SELECT c, upper(c) = TRUE FROM t;
+}
+@sqlstate 42883
+expect error {
+}
+
+test text-equals-true-with-index {
+    CREATE TABLE t (c text);
+    INSERT INTO t VALUES ('1'), ('yes'), ('0'), ('abc');
+    CREATE INDEX i ON t ((upper(c)));
+    SELECT count(*) FROM t WHERE upper(c) = TRUE;
+}
+@sqlstate 42883
+expect error {
+}

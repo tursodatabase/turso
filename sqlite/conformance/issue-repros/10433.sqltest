@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10433
+# ANALYZE on a view errors instead of doing nothing
+
+@database :memory:
+
+@issue 10433
+test issue-10433 {
+    CREATE VIEW v AS SELECT 1;
+    ANALYZE v;
+    SELECT 'ok';
+}
+expect {
+    ok
+}
