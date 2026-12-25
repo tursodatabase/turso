@@ -61,6 +61,11 @@ pub struct NameFacts {
     /// parenthesized join has.
     pub row_id_names: &'static [&'static str],
 
+    /// Whether NATURAL JOIN of two joins in parentheses also compares the row ids of their
+    /// tables. Example: `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` compares the row id of `a`
+    /// with the row id of `c` in SQLite. PostgreSQL compares only the columns that `*` shows.
+    pub natural_join_compares_row_ids: bool,
+
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
@@ -252,6 +257,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_rowid_", "rowid", "oid"],
+        natural_join_compares_row_ids: true,
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {

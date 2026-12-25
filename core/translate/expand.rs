@@ -1968,6 +1968,11 @@ fn parenthesized_join_output_columns(
             column_name = format!("{base_name}:{suffix}");
         }
         columns[column_index].name = column_name;
+        // NATURAL JOIN skips hidden columns.
+        columns[column_index].set_hidden(
+            join_columns[column_index].source.is_rowid()
+                && !resolver.facts().names.natural_join_compares_row_ids,
+        );
     }
     Ok((columns, join_columns))
 }

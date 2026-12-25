@@ -1207,3 +1207,58 @@ expect {
     3
     4
 }
+
+# The same `id` has another row id in each table.
+setup natural {
+    CREATE TABLE one (n int);
+    CREATE TABLE a (id int, v int);
+    CREATE TABLE q (id int, w int);
+    INSERT INTO one VALUES (0);
+    INSERT INTO a VALUES (1, 10), (7, 70);
+    INSERT INTO q VALUES (99, 0), (1, 5), (7, 6);
+}
+
+@setup natural
+test natural-join-of-joins-in-parentheses-does-not-compare-row-ids {
+    SELECT id, v, w FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+    SELECT v, w FROM one JOIN (a JOIN one x ON true) ON true NATURAL LEFT JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+}
+expect {
+    1|10|5
+    7|70|6
+    10|5
+    70|6
+}
+
+@setup natural
+test natural-join-does-not-compare-a-row-id-with-a-column {
+    SELECT v, s.__turso_rowid FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (SELECT 8 AS __turso_rowid) s ORDER BY v;
+    SELECT v, s.__turso_rowid FROM (SELECT 8 AS __turso_rowid) s NATURAL JOIN (a JOIN one x ON true) ORDER BY v;
+}
+expect {
+    10|8
+    70|8
+    10|8
+    70|8
+}
+
+@setup natural
+test row-id-of-a-table-in-a-natural-join-of-joins {
+    SELECT v, a.__turso_rowid, q.__turso_rowid FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) ORDER BY v;
+}
+expect {
+    10|1|2
+    70|2|3
+}
+
+@setup natural
+test update-from-a-natural-join-of-joins {
+    CREATE TABLE t (id int, r int);
+    INSERT INTO t VALUES (1, 0), (7, 0);
+    UPDATE t SET r = w FROM one JOIN (a JOIN one x ON true) ON true NATURAL JOIN (q CROSS JOIN (SELECT 1 AS k) y) WHERE t.id = a.id;
+    SELECT id, r FROM t ORDER BY id;
+}
+expect {
+    1|5
+    7|6
+}
