@@ -141,7 +141,7 @@ pub(crate) struct ChangeEvent {
     pub(crate) table_id: TableChangeId,
     pub(crate) rowid: i64,
     pub(crate) values: crate::alloc::Vec<Value>,
-    pub(super) weight: isize,
+    pub(crate) weight: isize,
 }
 
 #[derive(Debug)]
@@ -168,8 +168,8 @@ pub(crate) struct SpillSegment {
 #[derive(Clone)]
 pub(crate) struct CapturedDelta {
     pub(crate) file: Option<Arc<dyn File>>,
-    pub(super) spilled: Vec<SpillSegment>,
-    pub(super) tail: Arc<Vec<ChangeEvent>>,
+    pub(crate) spilled: Vec<SpillSegment>,
+    pub(crate) tail: Arc<Vec<ChangeEvent>>,
     pub(crate) table_id: Option<TableChangeId>,
 }
 
@@ -537,6 +537,37 @@ impl TransactionChanges {
             .lock()
             .contains_key(view_name)
             .then(|| self.view_subscription(view_name))
+    }
+
+    #[cfg(feature = "live-queries")]
+    pub(crate) fn visit_live_inputs(
+        &self,
+        mut visit: impl FnMut(i64, std::result::Result<(&Arc<Vec<ChangeEvent>>, usize), &'static str>),
+    ) {
+        let Some(log) = self.change_log.get() else {
+            return;
+        };
+        let changes = log.changes.lock();
+        for segment in &changes.spilled {
+            for TableChangeId::RootPage(root) in segment.table_ids.iter() {
+                visit(*root, Err("change log spilled"));
+            }
+        }
+        // Share the tail across tables. The delta cursor filters by root.
+        // Charge the full allocation to each reader that keeps it alive.
+        let Some(first) = changes.tail.first() else {
+            return;
+        };
+        let TableChangeId::RootPage(first) = first.table_id;
+        let batch = (&changes.tail, changes.in_memory_bytes);
+        visit(first, Ok(batch));
+        let mut others = HashSet::default();
+        for event in &changes.tail[1..] {
+            let TableChangeId::RootPage(root) = event.table_id;
+            if root != first && others.insert(root) {
+                visit(root, Ok(batch));
+            }
+        }
     }
 
     /// Clear the transaction-wide stream and all subscriptions.

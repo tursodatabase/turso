@@ -64,6 +64,10 @@ pub mod function;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod functions;
 mod incremental;
+#[cfg(feature = "live-queries")]
+mod live;
+#[cfg(feature = "live-queries")]
+pub use live::{LiveQuery, LiveRow};
 mod incremental_blob;
 pub use incremental_blob::Blob;
 mod info;

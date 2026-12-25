@@ -2292,7 +2292,13 @@ fn vacuum_in_place_step(
                 // as abortable via `pager.rollback_tx(connection)`; it may only release remaining
                 // locks/state and continue with checkpoint/schema reload handling.
                 wal.finish_append_frames_commit()?;
-
+                #[cfg(feature = "live-queries")]
+                if db == crate::MAIN_DB_ID {
+                    connection
+                        .db
+                        .live
+                        .invalidate_all("VACUUM replaced table roots");
+                }
                 source_pager.end_write_tx();
                 cleanup_state.source_tx_open = false;
 

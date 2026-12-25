@@ -1378,14 +1378,17 @@ pub(super) fn op_open_read(
             // base table of a materialized view. Opened by maintenance
             // programs when a pending batch is applied; the snapshot is taken
             // here.
-            let delta_cursor = match connection.transaction_changes.get(view_name) {
-                Some(tx_state) => {
-                    let delta = tx_state.table_delta(table);
-                    crate::incremental::vdbe_maintenance::DeltaCursor::new(
-                        delta,
-                        table.columns().len(),
-                    )
-                }
+            let delta = connection
+                .transaction_changes
+                .get(view_name)
+                .map(|tx| tx.table_delta(table));
+            #[cfg(feature = "live-queries")]
+            let delta = delta.or_else(|| connection.live.delta(table.root_page));
+            let delta_cursor = match delta {
+                Some(input) => crate::incremental::vdbe_maintenance::DeltaCursor::new(
+                    input,
+                    table.columns().len(),
+                ),
                 None => {
                     crate::incremental::vdbe_maintenance::DeltaCursor::empty(table.columns().len())
                 }
@@ -2975,6 +2978,18 @@ pub(super) fn op_blob_write(
             return Ok(blob_expired_ack(state, *dest));
         }
         Err(err) => return Err(err),
+    }
+    #[cfg(feature = "live-queries")]
+    // Incremental blob I/O changes bytes in place, bypassing the row log.
+    // Defer invalidation so a rollback keeps the stream intact.
+    if !data.is_empty() && _connection.db.live.active() {
+        if let Some((_, CursorType::BTreeTable(table))) = _program.cursor_ref.get(*cursor) {
+            if _connection.db.live.watched(table.root_page) {
+                _connection
+                    .live
+                    .invalidate(table.root_page, "incremental blob write");
+            }
+        }
     }
     state
         .registers
@@ -4684,6 +4699,8 @@ fn op_transaction_inner(
                             connection.transaction_changes.is_empty(),
                             "write statement started with view changes left by an earlier statement"
                         );
+                        #[cfg(feature = "live-queries")]
+                        connection.live.begin_write();
                         state.is_active_write = true;
                         state.tx_read_only_at_start = connection.is_tx_read_only();
                         if is_main_db {
@@ -5089,6 +5106,8 @@ pub(super) fn op_savepoint(
                         main_schema_snapshot,
                         temp_schema_snapshot,
                         staged_schema_snapshot,
+                        #[cfg(feature = "live-queries")]
+                        live_offset: conn.live.position(),
                         hooks_memo: conn.hooks().map(|hooks| hooks.savepoint_created(&conn)),
                     };
                     // Mirror onto attached/temp pagers. If any pager fails
@@ -11385,6 +11404,16 @@ pub(super) struct ChangeLogRoute {
     is_materialized_view: bool,
 }
 
+// A live reader can register after the writer prepared its statement.
+#[inline]
+fn capture_view_changes(program: &Program, _connection: &Connection) -> bool {
+    #[cfg(feature = "live-queries")]
+    if _connection.db.live.active() {
+        return true;
+    }
+    program.prepared().has_materialized_views
+}
+
 /// Resolve change-log routing from the btree being written, never from the
 /// SQL spelling carried in the opcode for tracing/update hooks.
 fn change_log_route(
@@ -11410,7 +11439,11 @@ fn change_log_route(
     // case, and it must stay as cheap as it was before change-log routing
     // existed, rather than also resolving the schema-owned table descriptor
     // and the is_materialized_view check below.
-    if !schema.has_materialized_views() {
+    #[cfg(feature = "live-queries")]
+    let watch = connection.db.live.watched(cursor_table.root_page);
+    #[cfg(not(feature = "live-queries"))]
+    let watch = false;
+    if !watch && !schema.has_materialized_views() {
         return Ok(None);
     }
     let Some((namespace, _)) =
@@ -11420,7 +11453,7 @@ fn change_log_route(
     };
     let dependent_views =
         schema.get_dependent_materialized_views(namespace, cursor_table.name.as_str());
-    if dependent_views.is_empty() {
+    if !watch && dependent_views.is_empty() {
         return Ok(None);
     }
     // Maintenance write cursors intentionally use a synthetic physical
@@ -11611,14 +11644,12 @@ pub(super) fn op_insert(
     loop {
         match state.active_op_state.insert().sub_state {
             OpInsertSubState::MaybeCaptureRecord => {
-                let route = if program.prepared().has_materialized_views {
+                let route = if capture_view_changes(program, connection) {
                     change_log_route(program, state, connection, *cursor_id)?
                 } else {
                     None
                 };
-                let has_change_log_subscribers = route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
+                let has_change_log_subscribers = route.is_some();
                 state.active_op_state.insert().route = route;
                 // If there are no dependent views, we don't need to capture the old record.
                 // We also don't need to do it if the rowid of the UPDATEd row was changed, because
@@ -11662,12 +11693,7 @@ pub(super) fn op_insert(
                 )? {
                     return Ok(state.suspend_on_io(io));
                 }
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .insert()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
+                let has_change_log_subscribers = state.active_op_state.insert().route.is_some();
                 let needs_capture =
                     has_change_log_subscribers && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE);
                 if needs_capture {
@@ -11865,12 +11891,7 @@ pub(super) fn op_insert(
                         state.record_statement_change();
                     }
                 }
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .insert()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
+                let has_change_log_subscribers = state.active_op_state.insert().route.is_some();
                 if has_change_log_subscribers {
                     if !has_rowid {
                         return Err(LimboError::ParseError(
@@ -11898,7 +11919,6 @@ pub(super) fn op_insert(
                         "changed btree for {table_name} missing from schema"
                     ))
                 })?;
-                assert!(!route.dependent_views.is_empty());
 
                 let spill_started = if route.is_materialized_view {
                     let (values, weight) =
@@ -11939,7 +11959,6 @@ pub(super) fn op_insert(
                         "changed btree for {table_name} missing from schema"
                     ))
                 })?;
-                assert!(!route.dependent_views.is_empty());
 
                 let (key, values) = {
                     let key = match &state.registers[*key_reg].get_value() {
@@ -12073,7 +12092,7 @@ pub(super) fn op_delete(
     loop {
         match state.active_op_state.delete().sub_state {
             OpDeleteSubState::MaybeCaptureRecord => {
-                let route = if program.prepared().has_materialized_views {
+                let route = if capture_view_changes(program, connection) {
                     change_log_route(program, state, connection, *cursor_id)?
                 } else {
                     None
@@ -12082,11 +12101,6 @@ pub(super) fn op_delete(
                     state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
                     continue;
                 };
-                if route.dependent_views.is_empty() {
-                    state.active_op_state.delete().route = Some(route);
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                    continue;
-                }
 
                 let deleted_record = {
                     let cursor = state.get_cursor(*cursor_id);
@@ -12123,12 +12137,7 @@ pub(super) fn op_delete(
                 }
                 // Increment metrics for row write (DELETE is a write operation)
                 state.record_rows_written(1);
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .delete()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
+                let has_change_log_subscribers = state.active_op_state.delete().route.is_some();
                 if !has_change_log_subscribers {
                     break;
                 }
@@ -12147,7 +12156,6 @@ pub(super) fn op_delete(
                         "changed btree for {table_name} missing from schema"
                     ))
                 })?;
-                assert!(!route.dependent_views.is_empty());
                 let spill_started = if route.is_materialized_view {
                     let (values, weight) =
                         materialized_view_record_change(&route.table, values, -1)?;
@@ -13502,6 +13510,13 @@ fn op_clear_btree_inner(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ClearBtree { db, root, count }, insn);
+    #[cfg(feature = "live-queries")]
+    // A DELETE prepared before registration can still use the truncate optimization.
+    if *db == MAIN_DB_ID && connection.db.live.watched(*root) {
+        connection
+            .live
+            .invalidate(*root, "table cleared without row images");
+    }
 
     let mv_store = connection.mv_store_for_db(*db);
     if mv_store.is_some() {
@@ -19461,6 +19476,8 @@ fn op_journal_mode_inner(
                     guard.complete();
                 }
 
+                #[cfg(feature = "live-queries")]
+                connection.db.live.invalidate_all("journal mode changed");
                 let ret: &'static str = journal_mode::JournalMode::Mvcc.into();
                 state.registers.set_text(*dest, Text::new(ret))?;
                 state.pc += 1;

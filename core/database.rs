@@ -849,6 +849,8 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    #[cfg(feature = "live-queries")]
+    pub(crate) live: crate::live::Registry,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -1028,6 +1030,8 @@ impl Database {
             allocators: options.allocators.clone(),
             path,
             wal_path,
+            #[cfg(feature = "live-queries")]
+            live: Default::default(),
             schema: Arc::new(Mutex::new(Arc::new({
                 let mut schema = dialect.new_schema()?;
                 schema.set_dialect(Arc::clone(&dialect));
@@ -2636,6 +2640,8 @@ impl Database {
             &mut *new_shared_wal.write(),
             WalFileShared::new_noop_state(),
         );
+        #[cfg(feature = "live-queries")]
+        self.live.invalidate_all("database restored");
         self.shared_wal
             .write()
             .replace_after_external_restore(restored);

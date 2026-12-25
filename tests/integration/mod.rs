@@ -25,6 +25,8 @@ mod fuzz_transaction;
 mod incremental_view;
 mod index_method;
 mod integrity_check;
+#[cfg(feature = "live-queries")]
+mod live_dbsp;
 #[cfg(feature = "io_memory_yield")]
 mod memory_yield;
 #[cfg(all(

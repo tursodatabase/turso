@@ -190,6 +190,12 @@ pub(crate) fn step_view_delta_batch(
                 }
 
                 let schema = connection.schema.read();
+                #[cfg(feature = "live-queries")]
+                if connection.db.live.active() {
+                    connection
+                        .live
+                        .stage(&connection.db.live, &connection.transaction_changes);
+                }
                 let views = schema.materialized_view_maintenance_order(
                     connection.transaction_changes.get_view_names()?,
                 )?;
@@ -2201,6 +2207,10 @@ impl ProgramState {
         end_statement: EndStatement,
     ) -> Result<()> {
         let ends_write_statement = self.is_active_write;
+        #[cfg(feature = "live-queries")]
+        if ends_write_statement && end_statement == EndStatement::RollbackSavepoint {
+            connection.live.abort_write();
+        }
         if self.is_active_write {
             let previous = connection.n_active_writes.fetch_sub(1, Ordering::SeqCst);
             turso_assert!(

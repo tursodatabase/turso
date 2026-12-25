@@ -272,3 +272,38 @@ pub(super) fn emit_terminal_delta(
     program.preassign_label_to_next_insn(end_label);
     Ok(())
 }
+
+#[cfg(feature = "live-queries")]
+/// Pass each projected tuple and its signed multiplicity to a local consumer.
+/// Input row identities belong to the circuit, not to the public result.
+pub(super) fn emit_live_rows(
+    program: &mut ProgramBuilder,
+    input: &super::stream::EphemeralDelta,
+) -> Result<()> {
+    let end = program.allocate_label();
+    let next = program.allocate_label();
+    let cursor_id = input.cursor_id;
+    let start = program.alloc_registers(input.width + 1);
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: end,
+    });
+    program.preassign_label_to_next_insn(next);
+    for i in 0..=input.width {
+        program.emit_insn(Insn::Column {
+            cursor_id,
+            column: input.value_start + i,
+            dest: start + i,
+            default: None,
+        });
+    }
+    program.emit_result_row(start, input.width + 1);
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: next,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end);
+    Ok(())
+}
