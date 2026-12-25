@@ -1154,7 +1154,13 @@ fn op_comparison_slow(
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
     let converts_operands = match collation {
-        CollationSeq::Text(_) => true,
+        // Like SQLite's OP_Eq, TEXT affinity turns a number into text only when
+        // the other side is text, so two numbers are still compared as numbers.
+        CollationSeq::Text(_) => {
+            affinity != Affinity::Text
+                || matches!(lhs_value, Value::Text(_))
+                || matches!(rhs_value, Value::Text(_))
+        }
         CollationSeq::Dialect(_) => false,
     };
     let (new_lhs, new_rhs) = if converts_operands {

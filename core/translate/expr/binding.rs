@@ -3866,16 +3866,28 @@ fn bind_subquery(
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
-        let affinities: std::rc::Rc<[_]> = plan
-            .select_result_columns()
-            .iter()
-            .map(|result_col| {
-                get_expr_affinity(
-                    &result_col.expr,
-                    &ExprContext::new(Some(plan.select_table_references()), resolver),
+        let affinities: std::rc::Rc<[_]> = match &plan {
+            crate::translate::plan::Plan::Select(select_plan)
+            | crate::translate::plan::Plan::CompoundSelect {
+                right_most: select_plan,
+                ..
+            } => select_plan
+                .subquery_column_affinities(
+                    &ExprContext::new(Some(&select_plan.table_references), resolver),
+                    resolver,
                 )
-            })
-            .collect();
+                .into(),
+            _ => plan
+                .select_result_columns()
+                .iter()
+                .map(|result_col| {
+                    get_expr_affinity(
+                        &result_col.expr,
+                        &ExprContext::new(Some(plan.select_table_references()), resolver),
+                    )
+                })
+                .collect(),
+        };
         if let ([affinity], Some(tables)) = (&*affinities, referenced_tables) {
             tables.add_scalar_subquery_affinity(subquery_id, *affinity);
         }
