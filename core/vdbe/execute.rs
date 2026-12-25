@@ -19174,20 +19174,23 @@ fn op_journal_mode_inner(
     loop {
         match state.active_op_state.journal_mode().sub_state {
             OpJournalModeSubState::Start => {
-                // Read header to get current mode
+                // The MV store decides how statements run, so it decides the mode.
+                // Page 1 can name another mode if an earlier switch did not finish.
                 let mv_store = connection.mv_store_for_db(*db);
-                let header_result =
-                    with_header(pager, mv_store.as_ref(), connection, *db, |header| {
-                        header.read_version
-                    });
-
-                let prev_mode_raw = return_if_io!(state, header_result);
-
-                let prev_mode_version = prev_mode_raw
-                    .to_version()
-                    .map_err(|val| LimboError::Corrupt(format!("Invalid read_version: {val}")))?;
-
-                let prev_mode = journal_mode::JournalMode::from(prev_mode_version);
+                let prev_mode = if mv_store.is_some() {
+                    journal_mode::JournalMode::Mvcc
+                } else if connection.is_readonly(*db) {
+                    // A read-only open does not change a rollback-journal database to WAL.
+                    let version =
+                        return_if_io!(state, pager.with_header(|header| header.read_version))
+                            .to_version()
+                            .map_err(|val| {
+                                LimboError::Corrupt(format!("Invalid read_version: {val}"))
+                            })?;
+                    journal_mode::JournalMode::from(version)
+                } else {
+                    journal_mode::JournalMode::Wal
+                };
                 state.active_op_state.journal_mode().prev_mode = Some(prev_mode);
 
                 // If no new mode specified, just return current mode
