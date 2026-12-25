@@ -60,6 +60,7 @@ pub(crate) const PORTS: &[Port] = &[
     Port::new("pg_get_expr", PortFn::Backend(get_expr)),
     Port::new("pg_get_expr_ext", PortFn::Backend(get_expr_ext)),
     Port::new("pg_get_userbyid", PortFn::Backend(get_userbyid)),
+    Port::new("pg_backend_pid", PortFn::Backend(pg_backend_pid)),
     Port::new("pg_get_indexdef", PortFn::Backend(get_indexdef)),
     Port::new("pg_get_indexdef_ext", PortFn::Backend(get_indexdef_ext)),
     Port::new("show_config_by_name", PortFn::Backend(show_config_by_name)),
@@ -311,6 +312,13 @@ fn get_userbyid(conn: &Connection, args: &[Register]) -> Result<Value> {
     Ok(datum::text(
         role_name_by_oid(&connection_roles(conn), oid)
             .unwrap_or_else(|| format!("unknown (OID={oid})")),
+    ))
+}
+
+/// `pg_backend_pid()` of pgstatfuncs.c.
+fn pg_backend_pid(conn: &Connection, _args: &[Register]) -> Result<Value> {
+    Ok(datum::int32(
+        crate::session::session_state(conn)?.backend_pid(),
     ))
 }
 

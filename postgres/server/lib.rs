@@ -188,13 +188,17 @@ impl PgWireServerHandlers for TursoPgFactory {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
-        Arc::new(UtcOnlyStartupHandler)
+        Arc::new(UtcOnlyStartupHandler {
+            backend_pid: self.handler.conn.backend_pid(),
+        })
     }
 }
 
 /// Accepts a connection like `NoopHandler`, except when the startup packet
 /// asks for a session time zone that the session cannot have.
-struct UtcOnlyStartupHandler;
+struct UtcOnlyStartupHandler {
+    backend_pid: i32,
+}
 
 #[async_trait]
 impl StartupHandler for UtcOnlyStartupHandler {
@@ -244,6 +248,9 @@ impl StartupHandler for UtcOnlyStartupHandler {
             save_startup_parameters_to_metadata(client, startup);
             let mut parameters = DefaultServerParameterProvider::default();
             turso_pg::SERVER_VERSION.clone_into(&mut parameters.server_version);
+            // The server does not answer a CancelRequest, so the key stays pgwire's 0.
+            let (_, secret_key) = client.pid_and_secret_key();
+            client.set_pid_and_secret_key(self.backend_pid, secret_key);
             finish_authentication(client, &parameters).await?;
         }
         Ok(())

@@ -186,6 +186,41 @@ pub fn translate(
     build_program(program, &connection, change_cnt_on, input)
 }
 
+/// Compiles the typed expression `expr`, which reads no table, to a program that returns one row
+/// with its value. See [Connection::prepare_expression].
+pub(crate) fn translate_expression(
+    connection: &Arc<Connection>,
+    expr: &ast::Expr,
+) -> Result<Program> {
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    // Names are looked up as in a statement of the user.
+    let origin = crate::statement::StatementOrigin::Root;
+    let resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
+    let mut program =
+        new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
+            ProgramBuilder::new(
+                QueryMode::Normal,
+                schema.ident_rules(),
+                None,
+                ProgramBuilderOpts::new(0, 16, 4),
+            )
+        })?;
+    program.prologue();
+    let result = program.alloc_register();
+    expr::translate_expr(&mut program, None, expr, result, &resolver)?;
+    program.emit_result_row(result, 1);
+    if program.uses_transaction() {
+        return Err(crate::LimboError::NotSupported(
+            "a sequence function in an expression that a function runs is not supported"
+                .to_string(),
+        ));
+    }
+    program.epilogue(&schema);
+    build_program(program, connection, false, "")
+}
+
 /// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
 /// temporary, does nothing because a relation already has the name. The
 /// checks of a write statement come first, in the order of PostgreSQL, and

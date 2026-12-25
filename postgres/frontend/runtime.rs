@@ -5,6 +5,8 @@
 //! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::functions::arrayfuncs::{
@@ -19,8 +21,8 @@ use crate::functions::error::{
     ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
-    format_type_be, get_type_input_info, get_type_io_param, lookup_rowtype_tupdesc, TypeLookup,
-    NAMEOID, OIDOID, RECORDOID,
+    existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info,
+    get_type_io_param, lookup_rowtype_tupdesc, TypeLookup, NAMEOID, OIDOID, RECORDOID,
 };
 use crate::functions::rowtypes::{heap_form_tuple, HeapTupleHeader};
 use crate::functions::session::{Attribute, CatalogLookup, Session, SessionState};
@@ -31,7 +33,7 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, PreparedExpression, TableFuncRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -54,25 +56,47 @@ const INT4OID: Oid = 23;
 pub(crate) struct ConnectionSession<'a> {
     state: &'a PgSessionState,
     connection: &'a Connection,
-    /// None outside a statement, such as when converting a client value.
+    /// None outside a statement, such as when writing a value for a client.
     times: Option<turso_core::StatementTimes>,
+    /// The connection that runs the CHECK constraints of domains. None for a session that reads no
+    /// value of a user's type ([Self::of]).
+    checking_connection: Option<&'a Arc<Connection>>,
+    /// Built at the first check, because most calls do none.
+    domain_checks: std::cell::OnceCell<Box<DomainChecks<'a>>>,
     /// Built at the first lookup, because most ports do none.
     lookups: std::cell::OnceCell<CatalogSession>,
 }
 
 impl<'a> ConnectionSession<'a> {
+    /// The session for code that reads the catalog. A value of a user's type needs
+    /// [Self::for_input].
     pub(crate) fn of(connection: &'a Connection) -> Result<Self> {
         Ok(Self {
             state: crate::session::session_state(connection)?,
             connection,
             times: None,
+            checking_connection: None,
+            domain_checks: std::cell::OnceCell::new(),
             lookups: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The session that reads a client value, such as `{1,2}` for a parameter of a column's type.
+    pub(crate) fn for_input(connection: &'a Arc<Connection>) -> Result<Self> {
+        // One time for the value and for the CHECK: `VALUE <= now()` accepts 'now'.
+        let times =
+            turso_core::StatementTimes::new(connection.current_time_wall_clock(), connection);
+        Ok(Self {
+            times: Some(times),
+            checking_connection: Some(connection),
+            ..Self::of(connection)?
         })
     }
 
     fn of_call(context: &'a CallContext<'a>) -> Result<Self> {
         Ok(Self {
             times: Some(context.times),
+            checking_connection: Some(context.connection),
             ..Self::of(context.connection)?
         })
     }
@@ -115,8 +139,6 @@ impl SessionState for ConnectionSession<'_> {
         self.state.time_zone()
     }
 
-    // FIXME(pg-typer-hooks): outside a statement there are no `StatementTimes`, so a bound
-    // parameter value 'now' reads the clock. PostgreSQL uses the start of the Bind's transaction.
     fn transaction_timestamp(&self) -> i64 {
         self.times
             .map_or_else(|| self.now(), |times| timestamptz_of(times.transaction))
@@ -129,6 +151,16 @@ impl SessionState for ConnectionSession<'_> {
 
     fn clock_timestamp(&self) -> i64 {
         self.now()
+    }
+
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
+        let checks = self.domain_checks.get_or_init(|| {
+            let (Some(connection), Some(times)) = (self.checking_connection, self.times) else {
+                unreachable!("code that reads the catalog reads no value of a domain");
+            };
+            Box::new(DomainChecks::new(connection, times))
+        });
+        checks.check(domain, value)
     }
 }
 
@@ -167,6 +199,79 @@ impl CatalogLookup for ConnectionSession<'_> {
 
     fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
         self.state.record_type_attributes(typmod)
+    }
+}
+
+/// Runs the CHECK constraints of domains for the ports that read a value of a domain.
+/// Example: `array_in` for `'{1,2}'::posint[]`. It lives as long as one call, and compiles the
+/// constraints of a domain once for all elements.
+pub(crate) struct DomainChecks<'a> {
+    connection: &'a Arc<Connection>,
+    /// The times of the calling statement, for a constraint such as `VALUE <= now()`.
+    times: turso_core::StatementTimes,
+    /// The cast of `$1` to each domain, such as `$1::posint`.
+    casts: RefCell<HashMap<Oid, PreparedExpression>>,
+}
+
+impl<'a> DomainChecks<'a> {
+    pub(crate) fn new(connection: &'a Arc<Connection>, times: turso_core::StatementTimes) -> Self {
+        Self {
+            connection,
+            times,
+            casts: RefCell::default(),
+        }
+    }
+
+    /// See [SessionState::check_domain_value].
+    pub(crate) fn check(&self, domain: Oid, value: &Value) -> Result<()> {
+        // The cast below refuses a built-in domain with a CHECK. A NULL needs no cast: the
+        // constraints `VALUE >= 0` and `VALUE = ANY (..)` of these domains accept it.
+        if PgType::by_oid(domain).is_some() && matches!(value, Value::Null) {
+            return Ok(());
+        }
+        let state = crate::session::session_state(self.connection)?;
+        // FIXME(pg-fmgr-sql): a constraint that reads a value of its own domain, through a
+        // function that was replaced after CREATE DOMAIN, would call this without an end.
+        // PostgreSQL fails with 54001 at its stack limit.
+        let Some(_running) = state.start_domain_check(domain) else {
+            return Err(unsupported(
+                "a check of a domain that reads a value of the same domain is not supported",
+            ));
+        };
+        let mut casts = self.casts.borrow_mut();
+        let cast = match casts.entry(domain) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                self.connection
+                    .prepare_expression(&self.cast_to(domain)?, self.times)?,
+            ),
+        };
+        cast.run(value.clone())?;
+        Ok(())
+    }
+
+    /// `$1::domain`, where `$1` has the domain's base type.
+    fn cast_to(&self, domain: Oid) -> Result<ast::Expr> {
+        let session = ConnectionSession::of(self.connection)?;
+        let (base_type, typmod) = get_base_type_and_typmod(&session, domain, -1)?;
+        let collation = existing_type_row(&session, base_type)?.typcollation;
+        let value = ast::Expr::Typed(Box::new(ast::Typed::Param {
+            parameter: ast::Parameter {
+                index: std::num::NonZeroU32::MIN,
+                kind: ast::ParameterKind::Numbered,
+            },
+            ty: ast::DialectType {
+                id: ast::TypeId(base_type),
+                modifier: ast::TypeMod(typmod),
+            },
+            collation: ast::CollationId(collation),
+        }));
+        Ok(ast::Expr::Typed(Box::new(ast::Typed::CoerceToDomain {
+            arg: value,
+            ty: ast::TypeId(domain),
+            collation: ast::CollationId(collation),
+            format: ast::CoercionForm::ImplicitCast,
+        })))
     }
 }
 
@@ -350,7 +455,7 @@ impl DialectTableFunc for SetPortCode {
         definitions: Option<&[String]>,
         args: &[Value],
     ) -> Result<TableFuncRows> {
-        let session = ConnectionSession::of(context.connection)?;
+        let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let rows = (self.port)(&Call::new(&site, &session, args).with_expected_desc(&desc))?;
@@ -381,7 +486,7 @@ impl DialectTableFunc for RowPortCode {
         definitions: Option<&[String]>,
         args: &[Value],
     ) -> Result<TableFuncRows> {
-        let session = ConnectionSession::of(context.connection)?;
+        let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let call = Call::new(&site, &session, args).with_expected_desc(&desc);
@@ -611,6 +716,13 @@ impl SessionState for ImmutableSession {
     fn clock_timestamp(&self) -> i64 {
         panic!(
             "the immutable function {} reads the clock",
+            self.row.proname
+        )
+    }
+
+    fn check_domain_value(&self, domain: Oid, _value: &Value) -> Result<()> {
+        panic!(
+            "the comparison function {} reads a value of the domain {domain}",
             self.row.proname
         )
     }

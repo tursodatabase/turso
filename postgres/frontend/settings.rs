@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
@@ -35,7 +36,32 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The domains whose CHECK constraints run now for a value that a function reads.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    backend_pid: BackendPid,
     record_types: Mutex<RecordTypes>,
+}
+
+/// The number of a session. PostgreSQL uses the id of the server process of the session.
+/// tursopg runs all sessions in one process, so it counts the sessions.
+struct BackendPid(i32);
+
+impl Default for BackendPid {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let earlier_sessions = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        // From 1 to i32::MAX, and then from 1 again.
+        Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
+    }
+}
+
+/// The run of a domain's CHECK constraints ([`PgSessionState::start_domain_check`]).
+pub(crate) struct DomainCheckRun<'a>(&'a PgSessionState);
+
+impl Drop for DomainCheckRun<'_> {
+    fn drop(&mut self) {
+        self.0.checked_domains.lock().unwrap().pop();
+    }
 }
 
 /// The anonymous row types of a session: the record cache of `typcache.c`. The type modifier of
@@ -47,6 +73,25 @@ struct RecordTypes {
 }
 
 impl PgSessionState {
+    /// See [`crate::PgConnection::backend_pid`].
+    pub(crate) fn backend_pid(&self) -> i32 {
+        self.backend_pid.0
+    }
+
+    /// Says that the CHECK constraints of `domain` run until the result is dropped. None when
+    /// they already run.
+    pub(crate) fn start_domain_check(
+        &self,
+        domain: turso_pg_catalog::Oid,
+    ) -> Option<DomainCheckRun<'_>> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
+        }
+        checked.push(domain);
+        Some(DomainCheckRun(self))
+    }
+
     /// Keeps what the CREATE FUNCTION statement with the text `sql`
     /// defines, for [`Self::take_created_function`].
     pub(crate) fn keep_created_function(

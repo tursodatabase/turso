@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::typing::{AggregateRow, Builtins, Catalog, ProcRow, TypeRow};
-use turso_core::{LimboError, Result};
+use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 use turso_pg_tz::FoundZone;
 
@@ -45,6 +45,12 @@ pub(crate) trait SessionState {
 
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
+
+    /// The part of `domain_check_input` of `domains.c` that evaluates the
+    /// CHECK constraints: fails with 23514 when `value` breaks a constraint
+    /// of the domain `domain` or of a domain under it. A session with no
+    /// connection fails with 0A000, because it cannot run an expression.
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()>;
 }
 
 /// The lookups in the catalog that a port makes: by oid, or by a name that
@@ -444,6 +450,18 @@ impl SessionState for FixedSession {
 
     fn clock_timestamp(&self) -> i64 {
         self.now
+    }
+
+    // FIXME(pg-stored-text): PostgreSQL checks `DEFAULT '{1}'::pos[]` once at
+    // CREATE and stores the array. tursopg stores the text and types it again
+    // at each load, where no connection can run the CHECK of `pos`. So it
+    // refuses such a constant in a stored definition. Storing the expression
+    // tree with the computed constant replaces this refusal.
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        Err(ereport(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a value of a domain with a CHECK constraint is not supported in a constant of a stored definition",
+        ))
     }
 }
 

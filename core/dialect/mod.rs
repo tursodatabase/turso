@@ -20,6 +20,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
+mod expression;
 mod facts;
 pub mod funcs;
 mod refusal;
@@ -42,6 +43,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
     SQLITE_FACTS,
@@ -140,7 +142,7 @@ pub struct StatementTimes {
 impl StatementTimes {
     /// Times for a statement that starts at `now`. In autocommit mode the
     /// statement is its own transaction, unless a command set the times.
-    pub(crate) fn new(now: WallClockInstant, connection: &Connection) -> Self {
+    pub fn new(now: WallClockInstant, connection: &Connection) -> Self {
         let command = connection.command_times();
         let statement = command.map_or(now, |times| times.statement);
         let transaction = if connection.get_auto_commit() {
@@ -168,6 +170,8 @@ struct ClockState {
     connection: Option<Arc<Connection>>,
     /// The times of the first read. Each later read in the statement gets the same times.
     times: Option<StatementTimes>,
+    /// Whether the value of a constant depends on `times`.
+    constant_reads_times: bool,
 }
 
 impl StatementClock {
@@ -176,22 +180,35 @@ impl StatementClock {
         Self(Arc::new(crate::sync::Mutex::new(ClockState {
             connection: None,
             times: None,
+            constant_reads_times: false,
         })))
     }
 
     /// The start times of the statement and its transaction, or None when the clock has no
     /// connection. The first call reads them, and each later call returns the same times.
     pub fn times(&self) -> Option<StatementTimes> {
+        let (_, times) = self.connection()?;
+        self.0.lock().constant_reads_times = true;
+        Some(times)
+    }
+
+    /// The connection of the clock and the times that [StatementClock::times] gives, for a
+    /// constant whose input runs an expression ([Connection::prepare_expression]).
+    /// Example: `'{1,2}'::posint[]` runs the CHECK of the domain `posint`. The value of the
+    /// constant does not depend on the times.
+    pub fn connection(&self) -> Option<(Arc<Connection>, StatementTimes)> {
         let mut state = self.0.lock();
         let connection = state.connection.clone()?;
-        Some(*state.times.get_or_insert_with(|| {
+        let times = *state.times.get_or_insert_with(|| {
             StatementTimes::new(connection.current_time_wall_clock(), &connection)
-        }))
+        });
+        Some((connection, times))
     }
 
     /// The times that [StatementClock::times] returned, or None when no one read them.
     pub(crate) fn times_read(&self) -> Option<StatementTimes> {
-        self.0.lock().times
+        let state = self.0.lock();
+        state.times.filter(|_| state.constant_reads_times)
     }
 
     /// Sets the connection that the clock reads, and returns the previous one.

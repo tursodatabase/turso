@@ -440,9 +440,6 @@ expect {
     2|{sad,ok}
 }
 
-# The text of an array of a domain reads each element with domain_in,
-# which cannot evaluate a CHECK constraint yet.
-@compat-gap "function:domain_in"
 test select-insert-array-of-domain-checks-each-element {
     CREATE DOMAIN pos AS integer CHECK (value > 0);
     CREATE TABLE t (a pos[]);
@@ -453,12 +450,7 @@ test select-insert-array-of-domain-checks-each-element {
 expect error {
     value for domain pos violates check constraint "pos_(0|check)"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    the input of a value of the domain pos with a CHECK constraint is not supported here
-}
 
-@compat-gap "function:domain_in"
 test select-insert-array-of-domain-keeps-valid-elements {
     CREATE DOMAIN pos AS integer CHECK (value > 0);
     CREATE TABLE t (a pos[]);
@@ -467,10 +459,6 @@ test select-insert-array-of-domain-keeps-valid-elements {
 }
 expect {
     {1,2}
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the input of a value of the domain pos with a CHECK constraint is not supported here
 }
 
 test select-cast-to-enum-quotes-mixed-case-type-name {

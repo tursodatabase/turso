@@ -2613,11 +2613,16 @@ pub(crate) fn enum_type(
 
 /// See [crate::functions::Session::domain_check_constraints].
 pub(crate) fn domain_check_constraints(types: &TypeCatalog, domain: Oid) -> Vec<String> {
+    let builtin = turso_pg_catalog::PG_CONSTRAINT
+        .iter()
+        .filter(|constraint| constraint.contypid == domain)
+        .map(|constraint| constraint.conname.to_string());
     types
         .domain_constraints(domain)
         .iter()
         .filter(|constraint| constraint.check.is_some())
         .map(|constraint| constraint.name.clone())
+        .chain(builtin)
         .collect()
 }
 
