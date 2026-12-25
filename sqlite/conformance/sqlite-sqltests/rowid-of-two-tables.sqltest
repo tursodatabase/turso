@@ -1,0 +1,10 @@
+@database :memory:
+
+test bare-rowid-of-two-tables-is-ambiguous {
+    CREATE TABLE t (a);
+    CREATE TABLE u (b);
+    SELECT rowid FROM t, u;
+}
+expect error {
+    ambiguous column name: rowid
+}
