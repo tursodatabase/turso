@@ -1866,6 +1866,12 @@ fn vacuum_in_place_step(
                 // Acquire exclusive WAL access in one shot:
                 // vacuum lock + WAL write lock + connection snapshot.
                 // Checkpoint lock was already acquired in Preflight.
+                // VACUUM runs on an existing database.
+                if !source_pager.db_initialized() {
+                    return Err(LimboError::InternalError(
+                        "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
+                    ).into());
+                }
                 source_pager.begin_vacuum_blocking_tx()?;
                 connection.auto_commit.store(false, Ordering::SeqCst);
                 connection.set_tx_state(crate::connection::TransactionState::Write {
