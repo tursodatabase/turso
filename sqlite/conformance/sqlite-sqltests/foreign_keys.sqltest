@@ -6137,6 +6137,62 @@ test fk-alter-table-add-column-rejects-missing {
 expect error {
 }
 
+# With foreign keys on, ADD COLUMN refuses a REFERENCES column with a non-NULL
+# default when the table has rows, even if the parent row exists.
+@cross-check-integrity
+test fk-alter-table-add-column-non-null-default-with-rows-errors {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (5);
+    CREATE TABLE c(a);
+    INSERT INTO c VALUES (1);
+    ALTER TABLE c ADD COLUMN d REFERENCES p DEFAULT 5;
+}
+expect error {
+    Cannot add a REFERENCES column with non-NULL default value
+}
+
+@cross-check-integrity
+test fk-alter-table-add-column-non-null-default-empty-table {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (5);
+    CREATE TABLE c(a);
+    ALTER TABLE c ADD COLUMN d REFERENCES p DEFAULT 5;
+    INSERT INTO c(a) VALUES (1);
+    SELECT * FROM c;
+}
+expect {
+    1|5
+}
+
+@cross-check-integrity
+test fk-alter-table-add-column-null-default-with-rows {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(a);
+    INSERT INTO c VALUES (1);
+    ALTER TABLE c ADD COLUMN d REFERENCES p DEFAULT NULL;
+    ALTER TABLE c ADD COLUMN e REFERENCES p;
+    SELECT a, d IS NULL, e IS NULL FROM c;
+}
+expect {
+    1|1|1
+}
+
+@cross-check-integrity
+test fk-alter-table-add-column-non-null-default-foreign-keys-off {
+    PRAGMA foreign_keys=OFF;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(a);
+    INSERT INTO c VALUES (1);
+    ALTER TABLE c ADD COLUMN d REFERENCES p DEFAULT 5;
+    SELECT * FROM c;
+}
+expect {
+    1|5
+}
+
 # --- Parent-INSERT repayment of deferred FK violations (SQLite parity) ---
 # SQLite decrements the deferred counter once PER matching child row when the
 # parent key is inserted, so child-insert-then-parent-insert
