@@ -1262,3 +1262,45 @@ expect {
     1|5
     7|6
 }
+
+# A subquery can have a column with the name. The row id of a table next to it in the parentheses
+# does not take its place.
+setup column-with-the-name {
+    CREATE TABLE q (id int);
+    INSERT INTO q VALUES (1), (7);
+}
+
+@setup column-with-the-name
+test using-finds-the-column-with-the-name-and-not-the-row-id {
+    SELECT * FROM (SELECT 6::bigint AS __turso_rowid) c JOIN (q JOIN (SELECT 6::bigint AS __turso_rowid) s ON true) USING (__turso_rowid) ORDER BY id;
+    SELECT * FROM (SELECT 6::bigint AS __turso_rowid) c NATURAL JOIN (q JOIN (SELECT 6::bigint AS __turso_rowid) s ON true) ORDER BY id;
+    SELECT count(*) FROM (SELECT 6::bigint AS __turso_rowid) c NATURAL JOIN (q JOIN (SELECT 5::bigint AS __turso_rowid) s ON true);
+}
+expect {
+    6|1
+    6|7
+    6|1
+    6|7
+    0
+}
+
+@setup column-with-the-name
+test using-does-not-find-a-row-id {
+    SELECT id FROM (SELECT 1::bigint AS __turso_rowid) c JOIN (q JOIN q z ON true) USING (__turso_rowid);
+}
+@sqlstate 42703
+expect error {
+    cannot join using column __turso_rowid - column not present in both tables
+}
+
+@setup column-with-the-name
+test star-keeps-the-name-of-a-column-next-to-a-row-id {
+    SELECT t.__turso_rowid FROM (SELECT * FROM (SELECT 1 AS k) c JOIN (q JOIN (SELECT 6 AS __turso_rowid) s ON true) ON true) t;
+    SELECT s.__turso_rowid, q.__turso_rowid FROM (SELECT 1 AS k) c JOIN (q JOIN (SELECT 6 AS __turso_rowid) s ON true) ON true ORDER BY 2;
+}
+expect {
+    6
+    6
+    6|1
+    6|2
+}

@@ -1941,7 +1941,14 @@ fn parenthesized_join_output_columns(
 
     let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
+    let names_row_ids = resolver.facts().names.parenthesized_join_names_row_ids;
     for column_index in 0..columns.len() {
+        if join_columns[column_index].source.is_rowid() && !names_row_ids {
+            // USING cannot find a column with no name, and NATURAL JOIN skips a hidden one.
+            columns[column_index].name = String::new();
+            columns[column_index].set_hidden(true);
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;
@@ -1968,11 +1975,6 @@ fn parenthesized_join_output_columns(
             column_name = format!("{base_name}:{suffix}");
         }
         columns[column_index].name = column_name;
-        // NATURAL JOIN skips hidden columns.
-        columns[column_index].set_hidden(
-            join_columns[column_index].source.is_rowid()
-                && !resolver.facts().names.natural_join_compares_row_ids,
-        );
     }
     Ok((columns, join_columns))
 }

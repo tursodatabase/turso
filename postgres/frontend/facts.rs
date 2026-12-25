@@ -18,7 +18,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // `rowid` and `oid` are ordinary names in PostgreSQL. User tables have no `oid` column
         // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
-        natural_join_compares_row_ids: false,
+        parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
     },
     queries: QueryFacts {

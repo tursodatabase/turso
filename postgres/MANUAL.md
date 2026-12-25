@@ -729,7 +729,9 @@ an array, use `__turso_rowid IN (SELECT unnest($1::bigint[]))`.
 - `SELECT *` and the catalogs do not show the row id.
 - A statement cannot write it, and no column can have its name (0A000).
 - A CHECK constraint, an index and a policy cannot read it.
-- When FROM has more than one item, write the table: `t.__turso_rowid`.
+- When FROM has more than one item, write the table: `t.__turso_rowid`. A
+  subquery writes the table too when it reads the row id of an outer query.
+- `USING (__turso_rowid)` fails with 42703. Use `ON a.__turso_rowid = ..`.
 - In `p JOIN (y JOIN (q JOIN z ON ..) ON ..) ON ..`, `q.__turso_rowid` fails
   with 42703. With one pair of parentheses it works.
 - No privilege on a column covers it, so a statement that reads it needs
