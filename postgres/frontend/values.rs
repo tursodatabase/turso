@@ -246,17 +246,16 @@ pub fn value_binary(
 }
 
 /// The stored value for `value` bound through the embedded API to a parameter of type `ty`.
-/// NULL is NULL. A blob is bytea's binary form, so only bytea takes it. Any other value goes
-/// through `ty`'s input function as text, except fast paths that give the same value.
+/// A blob is bytea's binary form, so only bytea takes it. Any other value goes through `ty`'s
+/// input function as text, except fast paths that give the same value.
 pub(crate) fn bound_value(
     value: Value,
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
     let oid = ty.id.0;
-    check_parameter_type(oid, connection)?;
     match value {
-        Value::Null => Ok(Value::Null),
+        Value::Null => null_value(ty, connection),
         Value::Blob(_) if oid == BYTEAOID => Ok(value),
         Value::Blob(_) => {
             // FIXME(pg-bind): the embedded API has no typed binary format, so a blob means only
@@ -297,7 +296,6 @@ pub(crate) fn binary_value(
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
-    check_parameter_type(ty.id.0, connection)?;
     let functions = type_functions(ty.id.0, connection);
     let receive = PgProc::by_oid(functions.receive)
         .unwrap_or_else(|| panic!("pg_type names the receive function {}", functions.receive));
@@ -330,20 +328,6 @@ pub(crate) fn binary_value(
     }
 }
 
-/// Fails with 0A000 for a parameter of a domain type.
-fn check_parameter_type(oid: Oid, connection: &Connection) -> Result<()> {
-    if type_functions(oid, connection).typtype == 'd' {
-        // FIXME(pg-domains): PostgreSQL reads a domain parameter with domain_in, which also runs
-        // the domain's CHECK: `EXECUTE p(0)` of `PREPARE p(posint)` fails with 23514. Calling
-        // domain_in here replaces this refusal.
-        return Err(unsupported(format!(
-            "a parameter of the domain type {} is not supported",
-            type_name(oid, connection)?
-        )));
-    }
-    Ok(())
-}
-
 /// The name of type `oid` for a message, as format_type_be writes it.
 fn type_name(oid: Oid, connection: &Connection) -> Result<String> {
     connection.with_schema(turso_core::MAIN_DB_ID, |schema| {
@@ -362,4 +346,20 @@ fn text_value(text: &str, ty: ast::DialectType, connection: &Arc<Connection>) ->
         functions.io_param,
         ty.modifier.0,
     )
+}
+
+/// NULL as a value of type `ty`. Only the input function of a domain reads a NULL, because it is
+/// not strict: the domain's NOT NULL and CHECK constraints can refuse the NULL.
+fn null_value(ty: ast::DialectType, connection: &Arc<Connection>) -> Result<Value> {
+    let functions = type_functions(ty.id.0, connection);
+    if functions.typtype != 'd' {
+        return Ok(Value::Null);
+    }
+    let session = ConnectionSession::for_input(connection)?;
+    let args = [
+        Value::Null,
+        datum::oid(functions.io_param),
+        datum::int32(ty.modifier.0),
+    ];
+    oid_function_call(functions.input, &Site::DIRECT, &session, &args)
 }

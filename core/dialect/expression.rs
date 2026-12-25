@@ -14,8 +14,7 @@ use crate::{ast, Connection, LimboError, Result, Statement, StepResult, Value};
 pub struct PreparedExpression {
     statement: Statement,
     /// The times of the statement that calls the function, so that `now()` is the same in both.
-    /// None when no statement calls it.
-    times: Option<StatementTimes>,
+    times: StatementTimes,
 }
 
 impl PreparedExpression {
@@ -23,9 +22,7 @@ impl PreparedExpression {
     pub fn run(&mut self, value: Value) -> Result<Value> {
         let first = NonZero::new(1).expect("1 is not zero");
         self.statement.bind_at(first, value)?;
-        if let Some(times) = self.times {
-            self.statement.set_statement_times(times);
-        }
+        self.statement.set_statement_times(self.times);
         let result = match self.statement.step_with_structured_errors()? {
             StepResult::Row => {
                 let row = self.statement.row().expect("the step returned a row");
@@ -48,7 +45,7 @@ impl Connection {
     pub fn prepare_expression(
         self: &Arc<Self>,
         expr: &ast::Expr,
-        times: Option<StatementTimes>,
+        times: StatementTimes,
     ) -> Result<PreparedExpression> {
         let program = crate::translate::translate_expression(self, expr)?;
         self.start_nested();

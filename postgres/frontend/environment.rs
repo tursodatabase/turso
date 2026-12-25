@@ -118,7 +118,7 @@ impl Environment for PgEnvironment {
             let session = TransactionClock {
                 session: &self.session,
                 transaction: crate::runtime::timestamptz_of(times.transaction),
-                domain_checks: Some(DomainChecks::new(&connection, Some(times))),
+                domain_checks: Some(DomainChecks::new(&connection, times)),
             };
             return input_function_call(&session, input_function, text, ioparam, typmod)
                 .map(datum_of_value);

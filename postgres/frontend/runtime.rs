@@ -56,7 +56,7 @@ const INT4OID: Oid = 23;
 pub(crate) struct ConnectionSession<'a> {
     state: &'a PgSessionState,
     connection: &'a Connection,
-    /// None outside a statement, such as when converting a client value.
+    /// None outside a statement, such as when writing a value for a client.
     times: Option<turso_core::StatementTimes>,
     /// None for a session that reads no value of a user's type ([Self::of]).
     domain_checks: Option<DomainChecks<'a>>,
@@ -79,8 +79,12 @@ impl<'a> ConnectionSession<'a> {
 
     /// The session that reads a client value, such as `{1,2}` for a parameter of a column's type.
     pub(crate) fn for_input(connection: &'a Arc<Connection>) -> Result<Self> {
+        // One time for the value and for the CHECK: `VALUE <= now()` accepts 'now'.
+        let times =
+            turso_core::StatementTimes::new(connection.current_time_wall_clock(), connection);
         Ok(Self {
-            domain_checks: Some(DomainChecks::new(connection, None)),
+            times: Some(times),
+            domain_checks: Some(DomainChecks::new(connection, times)),
             ..Self::of(connection)?
         })
     }
@@ -88,7 +92,7 @@ impl<'a> ConnectionSession<'a> {
     fn of_call(context: &'a CallContext<'a>) -> Result<Self> {
         Ok(Self {
             times: Some(context.times),
-            domain_checks: Some(DomainChecks::new(context.connection, Some(context.times))),
+            domain_checks: Some(DomainChecks::new(context.connection, context.times)),
             ..Self::of(context.connection)?
         })
     }
@@ -131,8 +135,6 @@ impl SessionState for ConnectionSession<'_> {
         self.state.time_zone()
     }
 
-    // FIXME(pg-typer-hooks): outside a statement there are no `StatementTimes`, so a bound
-    // parameter value 'now' reads the clock. PostgreSQL uses the start of the Bind's transaction.
     fn transaction_timestamp(&self) -> i64 {
         self.times
             .map_or_else(|| self.now(), |times| timestamptz_of(times.transaction))
@@ -199,16 +201,13 @@ impl CatalogLookup for ConnectionSession<'_> {
 pub(crate) struct DomainChecks<'a> {
     connection: &'a Arc<Connection>,
     /// The times of the calling statement, for a constraint such as `VALUE <= now()`.
-    times: Option<turso_core::StatementTimes>,
+    times: turso_core::StatementTimes,
     /// The cast of `$1` to each domain, such as `$1::posint`.
     casts: RefCell<HashMap<Oid, PreparedExpression>>,
 }
 
 impl<'a> DomainChecks<'a> {
-    pub(crate) fn new(
-        connection: &'a Arc<Connection>,
-        times: Option<turso_core::StatementTimes>,
-    ) -> Self {
+    pub(crate) fn new(connection: &'a Arc<Connection>, times: turso_core::StatementTimes) -> Self {
         Self {
             connection,
             times,

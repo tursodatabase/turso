@@ -256,3 +256,21 @@ expect error {
 expect @tursopg error {
     a value of the domain cardinal_number is not supported
 }
+
+# tursopg cannot run a sequence function in a CHECK that an input function runs. A cast such as
+# `5::small` runs it.
+@compat-gap "function:domain_in"
+test array-of-a-domain-whose-check-calls-nextval {
+    CREATE SEQUENCE s;
+    CREATE DOMAIN small AS integer CHECK (value < nextval('s') + 100);
+    SELECT 5::small;
+    SELECT '{5}'::small[];
+}
+expect {
+    5
+    {5}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a sequence function in an expression that a function runs is not supported
+}

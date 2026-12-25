@@ -4623,18 +4623,13 @@ fn test_postgres_blob_and_bad_text_params(db: TempDatabase) {
         bound_result(&conn, "SELECT $1::text", blob()),
         "ERROR 0A000"
     );
-    // A domain parameter is refused until tursopg checks domain constraints. PostgreSQL 18.7
-    // gives 23514 for cardinal_number '-1'.
-    for value in [Value::build_text("-1"), Value::from_i64(1), Value::Null] {
-        assert_eq!(
-            bound_result(
-                &conn,
-                "SELECT ($1::information_schema.cardinal_number)::text",
-                value
-            ),
-            "ERROR 0A000"
-        );
+    // tursopg cannot run the CHECK of a built-in domain, so it refuses the value. PostgreSQL 18.7
+    // gives 23514 for '-1' and accepts 1. The CHECK accepts NULL.
+    let cardinal_number = "SELECT ($1::information_schema.cardinal_number)::text";
+    for value in [Value::build_text("-1"), Value::from_i64(1)] {
+        assert_eq!(bound_result(&conn, cardinal_number, value), "ERROR 0A000");
     }
+    assert_eq!(bound_result(&conn, cardinal_number, Value::Null), "[Null]");
     // PostgreSQL 18.7: an integer parameter with 'abc' gives 22P02.
     assert_eq!(
         bound_result(&conn, "SELECT ($1::int4)::text", Value::build_text("abc")),

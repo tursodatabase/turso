@@ -142,7 +142,7 @@ pub struct StatementTimes {
 impl StatementTimes {
     /// Times for a statement that starts at `now`. In autocommit mode the
     /// statement is its own transaction, unless a command set the times.
-    pub(crate) fn new(now: WallClockInstant, connection: &Connection) -> Self {
+    pub fn new(now: WallClockInstant, connection: &Connection) -> Self {
         let command = connection.command_times();
         let statement = command.map_or(now, |times| times.statement);
         let transaction = if connection.get_auto_commit() {

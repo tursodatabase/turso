@@ -194,8 +194,10 @@ pub(crate) fn translate_expression(
 ) -> Result<Program> {
     let schema = connection.schema.read().clone();
     let syms = connection.syms.read();
-    let stored_scope = schema.stored_schema_scope();
-    let resolver = schema.stored_schema_resolver(&stored_scope, &syms, connection.dialect());
+    let qualifiers = connection.qualifiers(&schema);
+    // Names are looked up as in a statement of the user.
+    let origin = crate::statement::StatementOrigin::Root;
+    let resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
     let mut program =
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
