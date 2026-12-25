@@ -13064,8 +13064,8 @@ pub(super) fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
-    // main database takes the fast paths that op_open_read also uses.
+    // A write statement runs OpenWrite for its table and for each of its indexes,
+    // so the main database takes the fast paths that op_open_read also uses.
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);

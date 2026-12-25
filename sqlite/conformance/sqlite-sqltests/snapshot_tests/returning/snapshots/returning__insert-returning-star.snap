@@ -27,10 +27,10 @@ addr  opcode           p1  p2  p3  p4     p5  comment
   10  Yield             2   0   0          0
   11  EndCoroutine      2   0   0          0
   12  OpenWrite         2   2   0          0  root=2; iDb=0
-  13    Yield           2  39   0          0
-  14    Copy            3   6   0          0  r[6]=r[3]
-  15    SoftNull        3   0   0          0
-  16    OpenWrite       0   3   0          0  root=3; iDb=0
+  13  OpenWrite         0   3   0          0  root=3; iDb=0
+  14    Yield           2  39   0          0
+  15    Copy            3   6   0          0  r[6]=r[3]
+  16    SoftNull        3   0   0          0
   17    NotNull         6  19   0          0  r[6]!=NULL -> goto 19
   18    Goto            0  21   0          0
   19    MustBeInt       6   0   0          0
@@ -52,7 +52,7 @@ addr  opcode           p1  p2  p3  p4     p5  comment
   35    NewRowid        1  15   0          0  r[15]=rowid
   36    Insert          1  14  15          4  intkey=r[15] data=r[14]
   37    Goto            0  38   0          0
-  38  Goto              0  13   0          0
+  38  Goto              0  14   0          0
   39  Goto              0  40   0          0
   40  FkCheck           0   0   0          0
   41  Rewind            1  45   0          0  Rewind  ephemeral(t1)
