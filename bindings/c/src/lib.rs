@@ -4289,6 +4289,43 @@ mod tests {
                 "errmsg: {msg}"
             );
 
+            // A table with generated columns cannot be opened for read or write.
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE tg(id INTEGER PRIMARY KEY, data BLOB, gs TEXT GENERATED ALWAYS AS (hex(data)) STORED); \
+                      INSERT INTO tg(id, data) VALUES (1, x'00112233');"
+                        .as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            for col in [c"data", c"gs"] {
+                for flags in [0, 1] {
+                    let mut blob = garbage;
+                    assert_eq!(
+                        sqlite3_blob_open(
+                            db,
+                            c"main".as_ptr(),
+                            c"tg".as_ptr(),
+                            col.as_ptr(),
+                            1,
+                            flags,
+                            &mut blob
+                        ),
+                        SQLITE_ERROR
+                    );
+                    assert!(blob.is_null());
+                    let msg = CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap();
+                    assert!(
+                        msg.contains("cannot open table with generated columns: tg"),
+                        "errmsg: {msg}"
+                    );
+                }
+            }
+
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }

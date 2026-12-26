@@ -318,6 +318,11 @@ impl Connection {
                     "cannot open table without rowid: {table}"
                 )));
             }
+            if tbl.has_generated_columns() {
+                return Err(LimboError::InternalError(format!(
+                    "cannot open table with generated columns: {table}"
+                )));
+            }
             let (idx, col) = tbl.get_column(column).ok_or_else(|| {
                 LimboError::InternalError(format!("no such column: {table}.{column}"))
             })?;
@@ -328,17 +333,10 @@ impl Connection {
                     "cannot open value of type integer".to_string(),
                 ));
             }
-            if col.is_virtual_generated() {
-                return Err(LimboError::InternalError(format!(
-                    "cannot open generated column: {column}"
-                )));
-            }
             if read_write {
                 check_column_writable(schema, &tbl, idx, col, fk_enforced)?;
             }
-            // Virtual generated columns are not stored, so the schema position and
-            // the record position diverge on tables that have them; the map gives
-            // the on-disk position the b-tree layer must address.
+            // Map the schema column index to its on-disk record position.
             let record_column = tbl
                 .logical_to_physical_map
                 .get(idx)

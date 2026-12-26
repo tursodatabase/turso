@@ -655,37 +655,138 @@ fn blob_open_rejects_views() {
 }
 
 #[test]
-fn blob_open_maps_around_virtual_generated_columns() {
-    let conn = fresh_db();
-    // The virtual column `g` occupies schema position 1 but has no record slot, so
-    // `data` is schema position 2 yet record position 1.
+fn blob_open_rejects_tables_with_generated_columns() {
+    // SQLite rejects sqlite3_blob_open (read-only and read-write) on any table with
+    // VIRTUAL or STORED generated columns, preventing in-place writes from overwriting
+    // stored generated values or bypassing generated-column indexes and foreign keys.
+    let cases = [
+        (
+            "virtual_plain",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER GENERATED ALWAYS AS (id + 1) VIRTUAL, b BLOB)",
+            &["b", "g", "no_such_col"][..],
+        ),
+        (
+            "stored_plain",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB, gs TEXT GENERATED ALWAYS AS (hex(b)) STORED)",
+            &["b", "gs"][..],
+        ),
+        (
+            "virtual_unique",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB, gv TEXT GENERATED ALWAYS AS (hex(b)) VIRTUAL UNIQUE)",
+            &["b", "gv"][..],
+        ),
+    ];
+    for (label, ddl, cols) in cases {
+        let conn = fresh_db();
+        exec(&conn, ddl);
+        exec(&conn, "INSERT INTO t(id, b) VALUES (1, x'0102')");
+        for &col in cols {
+            for read_write in [false, true] {
+                let err = conn.blob_open("t", col, 1, read_write).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("cannot open table with generated columns: t"),
+                    "{label} col={col} rw={read_write}: unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    // Stored generated column with secondary and UNIQUE indexes persists the guard across WAL reopen.
+    let db = crate::common::TempDatabase::new_empty();
+    let path = db.path.clone();
+    {
+        let conn = db.connect_limbo();
+        exec(
+            &conn,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB, gs TEXT GENERATED ALWAYS AS (hex(b)) STORED UNIQUE)",
+        );
+        exec(&conn, "CREATE INDEX idx_gs ON t(gs)");
+        exec(&conn, "INSERT INTO t(id, b) VALUES (1, x'0102')");
+    }
+    drop(db);
+    let reopened = crate::common::TempDatabase::new_with_existent(&path);
+    let conn = reopened.connect_limbo();
+    for col in ["b", "gs"] {
+        for read_write in [false, true] {
+            let err = conn.blob_open("t", col, 1, read_write).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot open table with generated columns: t"),
+                "reopened stored indexed col={col} rw={read_write}: unexpected error: {err}"
+            );
+        }
+    }
+
+    // Foreign keys referencing STORED or VIRTUAL generated columns under PRAGMA foreign_keys = ON.
+    for kind in ["STORED", "VIRTUAL"] {
+        let conn = fresh_db();
+        conn.set_foreign_keys_enabled(true);
+        exec(&conn, "CREATE TABLE p(k TEXT PRIMARY KEY)");
+        exec(&conn, "INSERT INTO p VALUES ('0102')");
+        exec(
+            &conn,
+            &format!(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, b BLOB, g TEXT GENERATED ALWAYS AS (hex(b)) {kind} REFERENCES p(k))"
+            ),
+        );
+        exec(&conn, "INSERT INTO c(id, b) VALUES (1, x'0102')");
+        for col in ["b", "g"] {
+            for read_write in [false, true] {
+                let err = conn.blob_open("c", col, 1, read_write).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("cannot open table with generated columns: c"),
+                    "fk {kind} col={col} rw={read_write}: unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    // WITHOUT ROWID check runs before the generated-columns check, matching SQLite.
+    let conn = fresh_db_with_opts(DatabaseOpts::new().with_without_rowid(true));
     exec(
         &conn,
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER GENERATED ALWAYS AS (id + 1) VIRTUAL, data BLOB)",
+        "CREATE TABLE wr(k TEXT PRIMARY KEY, b BLOB, g TEXT GENERATED ALWAYS AS (hex(b)) VIRTUAL) WITHOUT ROWID",
     );
-    exec(&conn, "INSERT INTO t(id, data) VALUES (1, zeroblob(8))");
-    {
-        let mut blob = conn.blob_open("t", "data", 1, true).unwrap();
-        assert_eq!(blob.bytes(), 8);
-        blob.write(0, &[0xAA, 0xBB]).unwrap();
-        blob.close().unwrap();
-    }
-    let mut q = conn
-        .query("SELECT substr(data, 1, 2), g FROM t WHERE id = 1")
-        .unwrap()
-        .unwrap();
-    let got = q.run_collect_rows().unwrap();
-    assert_eq!(blob_bytes(&got[0][0]), vec![0xAA, 0xBB]);
-    assert!(matches!(
-        got[0][1],
-        Value::Numeric(turso_core::Numeric::Integer(2))
-    ));
-    // The generated column itself cannot be opened.
-    let err = conn.blob_open("t", "g", 1, false).unwrap_err();
+    exec(&conn, "INSERT INTO wr(k, b) VALUES ('a', x'0102')");
+    let err = conn.blob_open("wr", "b", 1, false).unwrap_err();
     assert!(
-        err.to_string().contains("generated"),
+        err.to_string()
+            .contains("cannot open table without rowid: wr"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn blob_open_tracks_generated_columns_across_alter_table() {
+    let conn = fresh_db();
+    exec(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)");
+    exec(&conn, "INSERT INTO t VALUES (1, x'01020304')");
+
+    let blob = conn.blob_open("t", "b", 1, true).unwrap();
+    blob.close().unwrap();
+
+    exec(
+        &conn,
+        "ALTER TABLE t ADD COLUMN g TEXT GENERATED ALWAYS AS (hex(b)) VIRTUAL",
+    );
+    for read_write in [false, true] {
+        let err = conn.blob_open("t", "b", 1, read_write).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot open table with generated columns: t"),
+            "after ADD COLUMN rw={read_write}: unexpected error: {err}"
+        );
+    }
+
+    exec(&conn, "ALTER TABLE t DROP COLUMN g");
+    let mut blob = conn.blob_open("t", "b", 1, true).unwrap();
+    blob.write(0, &[0xAA, 0xBB]).unwrap();
+    let mut buf = [0u8; 4];
+    blob.read(0, &mut buf).unwrap();
+    assert_eq!(buf, [0xAA, 0xBB, 0x03, 0x04]);
+    blob.close().unwrap();
 }
 
 #[test]
