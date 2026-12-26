@@ -1502,6 +1502,13 @@ expect error {
     malformed JSON
 }
 
+test jsonb_infinity_is_a_float_element {
+    SELECT hex(jsonb('Infinity')), hex(jsonb('+Infinity')), hex(jsonb('[-Infinity]'));
+}
+expect {
+    553965393939|553965393939|7B652D3965393939
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),
