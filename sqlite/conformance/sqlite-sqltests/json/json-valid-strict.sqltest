@@ -1100,6 +1100,28 @@ expect {
     0
 }
 
+# A single-quoted string that contains an unescaped " is a TEXT5 element, also
+# when an escape comes before or after the ". JSONB with a " in a TEXT or TEXTJ
+# element is malformed. An escaped " does not need TEXT5.
+test json5_double_quote_in_single_quotes_is_stored_as_text5 {
+    SELECT hex(jsonb('''a"b''')), json(jsonb('''a"b'''));
+    SELECT hex(jsonb('''a"b\n''')), json(jsonb('''a"b\n'''));
+    SELECT hex(jsonb('''\n"b''')), json(jsonb('''\n"b'''));
+    SELECT hex(jsonb('''a\"b''')), json(jsonb('''a\"b'''));
+    SELECT json(jsonb('''é, a string of more than 16 bytes "b'''));
+    SELECT hex(jsonb('{''a"b'':1}')), json_valid(jsonb('{''a"b'':1}'), 8);
+    SELECT json_extract(jsonb('{''a"b'':''c"d''}'), '$.a"b');
+}
+expect {
+    39612262|"a\"b"
+    596122625C6E|"a\"b\n"
+    495C6E2262|"\n\"b"
+    48615C2262|"a\"b"
+    "é, a string of more than 16 bytes \"b"
+    6C396122621331|1
+    c"d
+}
+
 # A blob that looks like JSONB reports the byte offset of its first
 # malformed element instead of being re-read as text: x'3B133132' is an
 # array whose second element claims to be FALSE with a payload, and
