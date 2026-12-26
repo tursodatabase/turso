@@ -36,6 +36,19 @@ expect {
     {"a":"abcd"}
 }
 
+test jsonb_double_quote_in_a_single_quoted_string {
+    SELECT hex(jsonb('''a"b''')), hex(jsonb('''"\n"''')), hex(jsonb('''\n"''')), hex(jsonb('''a\"b''')),
+           hex(jsonb('''ab''')), hex(jsonb('{''k"'':1}'));
+    SELECT json_error_position(jsonb('''a"b''')), json_valid(jsonb('''a"b'''), 8);
+    SELECT json('''"\n"'''), json('''é"b'''), json('{''k"\t'':1}'), json('''"\n"''') ->> '$';
+}
+expect {
+    39612262|49225C6E22|395C6E22|48615C2262|276162|5C296B221331
+    0|1
+    "\"\n\""|"é\"b"|{"k\"\t":1}|"
+    "
+}
+
 test json5-hexadecimal-1 {
     SELECT json('{a: 0x0}')
 }

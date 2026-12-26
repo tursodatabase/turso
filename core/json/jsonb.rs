@@ -2044,10 +2044,11 @@ impl Jsonb {
         }
 
         // A string with no escape and no control character ends at the first
-        // quote, and its payload is the bytes before the quote.
+        // quote, and its payload is the bytes before the quote. A `"` in a
+        // single-quoted string needs another element type.
         let rest = &input[pos..];
         let len = plain_part_len(rest, quote);
-        if rest.get(len) == Some(&quote) {
+        if rest.get(len) == Some(&quote) && (quote == b'"' || !rest[..len].contains(&b'"')) {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
@@ -2066,7 +2067,7 @@ impl Jsonb {
             return Ok(end_pos + 1); // Skip past closing quote
         }
 
-        self.deserialize_string_with_escapes(input, pos, pos + len, string_start, quote, info)
+        self.deserialize_string_with_escapes(input, pos, len, string_start, quote, info)
     }
 
     /// Parses the double-quoted string at `pos`, an object key or a value,
@@ -2102,9 +2103,9 @@ impl Jsonb {
 
     /// Parses the rest of a quoted string that [Self::deserialize_string]
     /// cannot copy as it is: a string with an escape or a control character,
-    /// or an unclosed string. `start` is the offset after `quote`, `special` is
-    /// the offset of the first byte that ends the plain part of the string, and
-    /// `string_start` is the offset of the element in the document.
+    /// a single-quoted string with a `"`, or an unclosed string. `start` is the
+    /// offset after `quote`, `plain_len` is the [plain_part_len] of the input
+    /// there, and `string_start` is the offset of the element in the document.
     ///
     /// The payload of the element is the input between the quotes, because
     /// JSONB keeps the escapes as they are. Thus the function checks the
@@ -2118,14 +2119,20 @@ impl Jsonb {
         &mut self,
         input: &[u8],
         start: usize,
-        special: usize,
+        mut plain_len: usize,
         string_start: usize,
         quote: u8,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         let mut element_type = ElementType::TEXT;
-        let mut pos = special;
+        let mut pos = start;
         loop {
+            if quote == b'\'' && input[pos..pos + plain_len].contains(&b'"') {
+                // The payload keeps the `"` with no backslash, which only
+                // TEXT5 allows.
+                element_type = ElementType::TEXT5;
+            }
+            pos += plain_len;
             let Some(&c) = input.get(pos) else {
                 return Err(parse_error("Unexpected end of input", input.len()));
             };
@@ -2195,7 +2202,7 @@ impl Jsonb {
                 element_type = ElementType::TEXT5;
                 pos += 1;
             }
-            pos += plain_part_len(&input[pos..], quote);
+            plain_len = plain_part_len(&input[pos..], quote);
         }
 
         if matches!(element_type, ElementType::TEXT5) {
