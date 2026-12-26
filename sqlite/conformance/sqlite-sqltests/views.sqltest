@@ -656,3 +656,113 @@ expect {
     kid|INTEGER
     5
 }
+
+# As in SQLite, which reads a view in FROM as a table of its database, a
+# database name before the name of a view names the database of the view.
+test view-column-with-the-database-of-the-view {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (7);
+    CREATE VIEW v0 AS SELECT a FROM t;
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.v0.a FROM v0;
+    SELECT temp.x.a FROM x;
+    SELECT main.w.a FROM v0 AS w;
+    SELECT (SELECT main.v0.a) FROM v0;
+    SELECT count(*) FROM main.v0 WHERE main.v0.a > 0;
+}
+expect {
+    7
+    7
+    7
+    7
+    1
+}
+
+test view-column-with-another-database-than-the-view {
+    CREATE TABLE t(a);
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.x.a FROM x;
+}
+expect error {
+    no such column: main.x.a
+}
+
+test view-column-with-a-database-and-a-name-that-an-alias-hides {
+    CREATE TABLE t(a);
+    CREATE VIEW v0 AS SELECT a FROM t;
+    SELECT main.v0.a FROM v0 AS w;
+}
+expect error {
+    no such column: main.v0.a
+}
+
+# A join group in parentheses keeps the database of each view in it, as of a
+# table, so a database name before the name of the view still names it.
+test view-column-with-the-database-of-a-view-in-a-join-group {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (7);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (7, 70);
+    CREATE VIEW v0 AS SELECT a FROM t;
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.v0.a FROM t JOIN (v0 JOIN u USING(a));
+    SELECT temp.x.a FROM t JOIN (x JOIN u USING(a));
+    SELECT main.w.a FROM t JOIN (v0 AS w JOIN u USING(a));
+}
+expect {
+    7
+    7
+    7
+}
+
+test view-column-with-another-database-than-a-view-in-a-join-group {
+    CREATE TABLE t(a);
+    CREATE TABLE u(a, c);
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.x.a FROM t JOIN (x JOIN u USING(a));
+}
+expect error {
+    no such column: main.x.a
+}
+
+# Two views with one name in two databases are two FROM items, as two tables
+# are, also when one of them is in a join group.
+@skip-if mvcc "attach is not supported for mvcc"
+test star-of-views-with-one-name-in-two-databases-and-a-join-group {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (7, 8);
+    CREATE TABLE x.t2(a, b);
+    INSERT INTO x.t2 VALUES (7, 80);
+    CREATE TABLE u(a, c);
+    INSERT INTO u VALUES (7, 70), (9, 90);
+    CREATE VIEW main.v AS SELECT a, b FROM t;
+    CREATE VIEW x.v AS SELECT a, b FROM x.t2;
+    SELECT * FROM main.v JOIN (x.v JOIN u);
+}
+expect {
+    7|8|7|80|7|70
+    7|8|7|80|9|90
+}
+
+# As for a table, the name of an ambiguous column of `*` has the database of
+# the view.
+test star-of-a-view-and-the-same-view-in-a-join-group-is-ambiguous {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT a FROM t;
+    SELECT * FROM v JOIN (v JOIN u);
+}
+expect error {
+    ambiguous column name: main.v.a
+}
+
+test star-of-a-temp-view-and-the-same-view-in-a-join-group-is-ambiguous {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE TEMP VIEW w AS SELECT a FROM t;
+    SELECT * FROM w AS z JOIN (w AS z JOIN u);
+}
+expect error {
+    ambiguous column name: temp.z.a
+}

@@ -4850,6 +4850,7 @@ impl TryClone for FromClauseSubquery {
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
+            view_namespace: self.view_namespace,
             rules: self.rules,
         })
     }
@@ -5194,6 +5195,19 @@ impl Table {
             Self::FromClauseSubquery(subquery) => subquery.rules,
             Self::RecursiveCteInput(input) => input.rules,
             Self::Virtual(table) => table.ident_rules,
+        }
+    }
+
+    /// The namespace that a database name before the name of this FROM item
+    /// names, when the FROM item has `namespace`: the namespace of a table or
+    /// of a virtual table, and, because SQLite reads a view in FROM as a table
+    /// of its database, the namespace of a view. A database name does not
+    /// name a subquery or a CTE.
+    pub(crate) fn database_namespace(&self, namespace: NamespaceRef) -> Option<NamespaceRef> {
+        match self {
+            Self::BTree(_) | Self::Virtual(_) => Some(namespace),
+            Self::FromClauseSubquery(subquery) => subquery.view_namespace,
+            Self::RecursiveCteInput(_) => None,
         }
     }
 
@@ -6280,6 +6294,10 @@ pub struct FromClauseSubquery {
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,
+    /// The namespace of the view whose body this subquery is, when the FROM
+    /// clause reads a view. As in SQLite, a database name before the name of
+    /// the view names that database, as `main` in `main.v.a`.
+    pub(crate) view_namespace: Option<NamespaceRef>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
 }
