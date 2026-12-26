@@ -2150,6 +2150,41 @@ expect error {
     cannot join using column a - column not present in both tables
 }
 
+# As in SQLite's sqlite3ProcessJoin, a USING clause needs the column in the
+# joined table and in one table on its left. So the rename succeeds when
+# another table on the left keeps the column.
+test rename-column-keeps-a-using-clause-that-another-table-on-the-left-joins {
+    CREATE TABLE u(a, b);
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(a, d);
+    CREATE TABLE log(x);
+    CREATE TABLE k(z);
+    INSERT INTO u VALUES (1, 2);
+    INSERT INTO t VALUES (9, 2);
+    INSERT INTO w VALUES (1, 7);
+    CREATE VIEW v AS SELECT w.d FROM u JOIN t USING(b) JOIN w USING(a);
+    CREATE TRIGGER g AFTER INSERT ON k BEGIN INSERT INTO log SELECT w.d FROM t JOIN u USING(b) JOIN w USING(a); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO k VALUES (1);
+    SELECT * FROM v;
+    SELECT * FROM log;
+}
+expect {
+    7
+    7
+}
+
+test rename-column-refuses-a-using-clause-whose-joined-table-loses-the-column {
+    CREATE TABLE u(a, b);
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(a, d);
+    CREATE VIEW v AS SELECT w.d FROM u JOIN w USING(a) JOIN t USING(a);
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}
+
 # The rename changes `NEW.a` and `OLD.a` in the subqueries of a WHEN clause,
 # and the names of the FROM items of these subqueries, as in SQLite.
 test rename-column-renames-names-in-subqueries-of-a-when-clause {

@@ -1617,10 +1617,14 @@ impl RenameFromItem {
 }
 
 /// Refuses the rename of the column `old_column`, which is normalized, when
-/// a USING clause with the names `names` names that column, and an item of
-/// `items`, the FROM items on the sides of the join, gives the column the new
-/// name. As in SQLite, the rename does not change the names of a USING
-/// clause, so a side of the join would not have the column after the rename.
+/// a USING clause with the names `names` names that column, and a side of
+/// the join then has no column with that name. `items` are the FROM items
+/// on the sides of the join: the items on its left, then the joined item.
+/// As in SQLite, the rename does not change the names of a USING clause, and
+/// sqlite3ProcessJoin needs the column in the joined item and in one item on
+/// the left. So the rename fails when the joined item gives the column the
+/// new name, or when an item on the left does, and no other item on the left
+/// has the column.
 pub(crate) fn check_using_columns(
     rules: &dyn IdentRules,
     names: &[ast::Name],
@@ -1633,10 +1637,12 @@ pub(crate) fn check_using_columns(
     else {
         return Ok(());
     };
-    if items
-        .iter()
-        .any(|item| item.renames_column && item.has_column(old_column))
-    {
+    let Some((joined, left)) = items.split_last() else {
+        return Ok(());
+    };
+    let loses_column = |item: &RenameFromItem| item.renames_column && item.has_column(old_column);
+    let keeps_column = |item: &RenameFromItem| !item.renames_column && item.has_column(old_column);
+    if loses_column(joined) || (left.iter().any(loses_column) && !left.iter().any(keeps_column)) {
         return Err(LimboError::UndefinedColumn(format!(
             "cannot join using column {} - column not present in both tables",
             name.as_str()
