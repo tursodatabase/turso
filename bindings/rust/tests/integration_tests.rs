@@ -812,15 +812,113 @@ async fn test_encryption() {
         assert!(result.is_err(), "Opening with wrong key should fail");
     }
 
-    // 5. Verify opening without encryption fails
+    // 5. Verify opening without encryption gives a locked connection, which
+    //    reads nothing until it gives the key
     {
-        let builder = Builder::new_local(db_file).experimental_encryption(true);
-        let result = builder.build().await;
+        let db = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
         assert!(
-            result.is_err(),
-            "Opening encrypted database without key should fail"
+            conn.query("SELECT * FROM test", ()).await.is_err(),
+            "a connection without a key read the encrypted database"
         );
     }
+}
+
+#[tokio::test]
+async fn test_encryption_with_pragmas() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("test-pragma-encrypted.db");
+    let db_file = db_file.to_str().unwrap();
+    let hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+    let set_key = format!("PRAGMA hexkey = '{hexkey}'");
+    let encryption = EncryptionOpts {
+        hexkey: hexkey.to_string(),
+        cipher: "aegis256".to_string(),
+    };
+
+    // 1. Encrypt a new database with the PRAGMAs and insert data
+    {
+        let db = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA cipher = 'aegis256'", ())
+            .await
+            .unwrap();
+        conn.execute(&set_key, ()).await.unwrap();
+        conn.execute("CREATE TABLE test (value TEXT)", ())
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO test VALUES ('secret_data')", ())
+            .await
+            .unwrap();
+        // The database object has no key for a new connection, so a second
+        // connection is locked until PRAGMA hexkey gives the key. A wrong key
+        // keeps it locked.
+        let locked = db.connect().unwrap();
+        assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+        let wrong_key = format!("PRAGMA hexkey = '{}'", "ff".repeat(32));
+        assert!(locked.execute(&wrong_key, ()).await.is_err());
+        assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+        locked.execute(&set_key, ()).await.unwrap();
+        // A second database object opened with the cipher and key gives
+        // connections that have the key.
+        let keyed = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .with_encryption(encryption.clone())
+            .build()
+            .await
+            .unwrap();
+        for other in [locked, keyed.connect().unwrap()] {
+            let mut rows = other.query("SELECT value FROM test", ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+        }
+        let mut rows = conn
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+
+    // 2. The data is encrypted on disk
+    let content = std::fs::read(db_file).unwrap();
+    assert!(content.starts_with(b"Turso"));
+    assert!(!content.windows(11).any(|w| w == b"secret_data"));
+
+    // 3. An open without the cipher and key gives locked connections, which
+    // read nothing until PRAGMA hexkey. An open with them reads.
+    let keyless = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .build()
+        .await
+        .unwrap();
+    let locked = keyless.connect().unwrap();
+    assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+    locked.execute(&set_key, ()).await.unwrap();
+    let mut rows = locked.query("SELECT value FROM test", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+    drop(rows);
+    drop(locked);
+    drop(keyless);
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(encryption)
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT value FROM test", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+    assert!(rows.next().await.unwrap().is_none());
 }
 
 #[tokio::test]

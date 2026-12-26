@@ -23,7 +23,7 @@ use crate::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, OnceLock, RwLock};
 use crate::types::IOResultOr;
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
@@ -57,7 +57,9 @@ use super::sqlite3_ondisk::{
 };
 use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
-use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER};
+use crate::storage::encryption::{
+    encryption_pragma_refused, CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER,
+};
 
 /// SQLite's default maximum page count
 const DEFAULT_MAX_PAGE_COUNT: u32 = 0xfffffffe;
@@ -1673,12 +1675,26 @@ impl Savepoint {
 }
 
 pub struct SharedPagerState {
+    /// Serializes the first write of page 1, changes to the initial page 1 of
+    /// a new database, the change of a new database to encrypted, and the
+    /// check that installs an authenticated header on a pager.
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
-    // Encryption
-    encryption_cipher: CipherMode,
-    /// Encrypted sample for checking keys before the first write and on cached opens.
-    encryption_verifier: Option<Box<[u8]>>,
+    /// The cipher of the database. It is set when the database is opened
+    /// with encryption options, when an open without a key finds the header
+    /// of an encrypted database, or one time by `PRAGMA cipher` and
+    /// `PRAGMA hexkey` before page 1 exists. It does not change after that.
+    cipher: OnceLock<CipherMode>,
+    /// A sample that is encrypted with the key of the database, to check keys
+    /// without I/O. It is set before the cipher, except when an open without a
+    /// key set the cipher: then the first key that decrypts page 1 sets it.
+    /// Thus a reader that sees the cipher of a database that was not opened
+    /// without a key also sees the sample.
+    verifier: OnceLock<Box<[u8]>>,
+    /// True after a pager starts to write page 1 to the database file. It
+    /// does not become false again, because a write that a dropped statement
+    /// started can complete after the statement is gone.
+    page1_write_started: AtomicBool,
     page_size: AtomicU32,
 }
 
@@ -1699,46 +1715,97 @@ impl SharedPagerState {
                 .page_size
                 .get()
         });
-        let encryption_verifier = if cipher != CipherMode::None {
-            let page = default_page1(Some(&cipher));
-            let contents = page.get_contents();
-            let context = EncryptionContext::new(
-                cipher,
-                key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
-            )?;
-            Some(
-                context
-                    .encrypt_page(contents.as_ptr(), 1)?
-                    .into_boxed_slice(),
-            )
-        } else {
-            None
-        };
-        Ok(Self {
+        let state = Self {
             init_lock: Mutex::new(()),
             init_page_1: ArcSwapOption::new(init_page_1),
-            encryption_cipher: cipher,
-            encryption_verifier,
+            cipher: OnceLock::new(),
+            verifier: OnceLock::new(),
+            page1_write_started: AtomicBool::new(false),
             page_size: AtomicU32::new(page_size),
-        })
+        };
+        if cipher != CipherMode::None {
+            state.set_identity(EncryptionIdentity::new(
+                cipher,
+                key.expect("encrypted pager initialization requires a key"),
+            )?);
+        }
+        Ok(state)
     }
 
     pub(crate) fn encryption_cipher(&self) -> CipherMode {
-        self.encryption_cipher
+        self.cipher.get().copied().unwrap_or(CipherMode::None)
+    }
+
+    /// Records the cipher of an encrypted database that is opened without a
+    /// key. The cipher comes from the header, which is not authenticated
+    /// before a key decrypts page 1, so no sample to check keys exists yet.
+    pub(crate) fn set_locked_cipher(&self, cipher: CipherMode) {
+        turso_assert!(cipher != CipherMode::None, "a locked database is encrypted");
+        let _lock = self.init_lock.lock();
+        let result = self.cipher.set(cipher);
+        turso_assert!(result.is_ok(), "database encryption is set only one time");
+    }
+
+    /// Returns true when keys can be checked without I/O, because the
+    /// database was opened with its key or a key decrypted its page 1.
+    pub(crate) fn has_verifier(&self) -> bool {
+        self.verifier.get().is_some()
+    }
+
+    /// Keeps a sample encrypted with `key` after `key` decrypted page 1 of a
+    /// database that was opened without a key. Only the key of the database
+    /// decrypts page 1, so a sample that exists already belongs to the same
+    /// key and stays.
+    pub(crate) fn set_verifier_from_page_1_key(&self, key: &EncryptionKey) -> Result<()> {
+        if self.has_verifier() {
+            return Ok(());
+        }
+        let identity = EncryptionIdentity::new(self.encryption_cipher(), key)?;
+        let _ = self.verifier.set(identity.verifier);
+        Ok(())
+    }
+
+    /// Makes the database encrypted without the checks of
+    /// [Pager::encrypt_new_database], like a connection on another thread
+    /// that does it while a header is being authenticated.
+    #[cfg(test)]
+    pub(crate) fn encrypt_for_test(&self, cipher: CipherMode, key: &EncryptionKey) {
+        let _lock = self.init_lock.lock();
+        let page_1 = default_page1_with_size(Some(&cipher), self.page_size().unwrap_or_default());
+        self.set_encryption(EncryptionIdentity::new(cipher, key).unwrap(), page_1);
     }
 
     pub(crate) fn verify_encryption_key(&self, key: &EncryptionKey) -> Result<EncryptionContext> {
         // The key is not stored in shared database state, so verify it by decrypting the sample.
-        let sample = self
-            .encryption_verifier
-            .as_deref()
+        // A database without a sample was opened without a key, and its callers check its key
+        // against page 1 instead.
+        let verifier = self
+            .verifier
+            .get()
             .expect("encrypted database has a verifier");
-        let context = EncryptionContext::new(self.encryption_cipher, key, sample.len())?;
-        context.decrypt_page(sample, 1).map_err(|_| {
+        let context = EncryptionContext::new(self.encryption_cipher(), key, verifier.len())?;
+        context.decrypt_page(verifier, 1).map_err(|_| {
             LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
         })?;
         Ok(context)
+    }
+
+    /// Checks that the database encryption is still `cipher`, the encryption
+    /// that a header was authenticated for.
+    ///
+    /// `PRAGMA cipher` and `PRAGMA hexkey` can make a new database encrypted
+    /// while a connection is opening. The check holds `init_lock`, which that
+    /// change also holds, so a connection never gets a pager whose header was
+    /// authenticated for a plaintext database that is now encrypted.
+    pub(crate) fn check_authenticated_cipher(&self, cipher: CipherMode) -> Result<()> {
+        let _lock = self.init_lock.lock();
+        if self.encryption_cipher() != cipher {
+            return Err(LimboError::InvalidArgument(
+                "the database encryption changed while the connection was opening; connect again"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn page_size(&self) -> Option<PageSize> {
@@ -1778,6 +1845,36 @@ impl SharedPagerState {
             crate::thread::yield_now();
             crate::sync::encryption_schedule_point(false);
         }
+    }
+
+    /// Makes a new database encrypted and replaces its initial page 1 with
+    /// `page_1`, which has the reserved space of the cipher. The caller holds
+    /// `init_lock` and has checked that page 1 does not exist and that no
+    /// other pager uses the database.
+    fn set_encryption(&self, identity: EncryptionIdentity, page_1: PageRef) {
+        // The cipher shows last, so a pager that sees it also sees page 1
+        // with the reserved space of the cipher.
+        self.set_initial_page_1(Some(page_1));
+        self.set_identity(identity);
+        // Lets the encryption shuttle tests run another thread just after the
+        // cipher shows.
+        #[cfg(all(test, shuttle))]
+        {
+            crate::sync::encryption_schedule_point(true);
+            crate::thread::yield_now();
+            crate::sync::encryption_schedule_point(false);
+        }
+    }
+
+    /// Sets the sample and then the cipher, so that a reader that sees the
+    /// cipher also sees the sample.
+    fn set_identity(&self, identity: EncryptionIdentity) {
+        let verifier_set = self.verifier.set(identity.verifier);
+        let cipher_set = self.cipher.set(identity.cipher);
+        turso_assert!(
+            verifier_set.is_ok() && cipher_set.is_ok(),
+            "database encryption is set only one time"
+        );
     }
 
     pub(crate) fn is_init_locked(&self) -> bool {
@@ -1855,6 +1952,10 @@ pub struct Pager {
     #[cfg(feature = "autovacuum")]
     vacuum_state: RwLock<Option<Box<VacuumState>>>,
     pub(crate) io_ctx: RwLock<IOContext>,
+    /// True when `io_ctx` encrypts with a verified key. A pager of a
+    /// plaintext database has no key, so it does no I/O after `PRAGMA
+    /// cipher` and `PRAGMA hexkey` on another connection make the database
+    /// encrypted.
     encryption_verified: AtomicBool,
     /// encryption is an opt-in feature. we will enable it only if the flag is passed
     enable_encryption: AtomicBool,
@@ -3214,11 +3315,27 @@ impl Pager {
                 // respected when computing usable space for first writes.
                 self.io_ctx.read().get_reserved_space_bytes()
             };
-            self.set_reserved_space(space);
-            space
+            self.set_reserved_space_if_not_set(space)
         });
 
         (page_size.get() as usize) - (reserved_space as usize)
+    }
+
+    /// Sets the reserved space to `space` if it is not set yet, and returns
+    /// the reserved space.
+    fn set_reserved_space_if_not_set(&self, space: u8) -> u8 {
+        // PRAGMA hexkey can set the reserved space of the cipher on another
+        // thread of the connection after this thread computed the plaintext
+        // value. Then the value of the cipher must stay.
+        match self.reserved_space.compare_exchange(
+            RESERVED_SPACE_NOT_SET,
+            space as u16,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => space,
+            Err(current) => current as u8,
+        }
     }
 
     pub(crate) fn db_initialized(&self) -> bool {
@@ -3231,6 +3348,9 @@ impl Pager {
 
     /// Set the page size of an empty database for all of its pagers. Does nothing once page 1 exists.
     pub fn set_initial_page_size(&self, size: PageSize) -> Result<()> {
+        // Under the lock, because PRAGMA cipher and PRAGMA hexkey can make a
+        // new database encrypted.
+        let _lock = self.shared.init_lock.lock();
         if self.encryption_cipher() != CipherMode::None {
             if self.get_page_size_unchecked() == size {
                 return Ok(());
@@ -3239,7 +3359,6 @@ impl Pager {
                 "encrypted database page size is fixed when opening the database".into(),
             ));
         }
-        let _lock = self.shared.init_lock.lock();
         if self.db_initialized() {
             return Ok(());
         }
@@ -3259,22 +3378,7 @@ impl Pager {
         };
         header.page_size = size;
 
-        let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
-        {
-            let inner = page.get();
-            inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
-        }
-
-        page.get_contents().write_database_header(&header);
-        page.set_loaded();
-        page.clear_wal_tag();
-
-        btree_init_page(
-            &page,
-            PageType::TableLeaf,
-            DatabaseHeader::SIZE,
-            (size.get() - header.reserved_space as u32) as usize,
-        );
+        let page = initial_page1_with_header(&header);
 
         self.shared.set_initial_page_1(Some(page));
         self.set_page_size(size);
@@ -3451,6 +3555,7 @@ impl Pager {
     #[inline(always)]
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     pub fn begin_read_tx(&self) -> Result<()> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
@@ -3478,10 +3583,7 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn maybe_allocate_page1(&self) -> IOResultOr<()> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
+        self.check_authenticated()?;
         if !self.db_initialized() {
             if let Some(_lock) = self.shared.init_lock.try_lock() {
                 return Ok(self.allocate_page1()?.map(|_| ()));
@@ -3501,6 +3603,7 @@ impl Pager {
     /// (sync engine) must not pass `Restart` because rotating the WAL header
     /// behind their back invalidates watermarks they have already published.
     pub(crate) fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
+        self.check_authenticated()?;
         // TODO(Diego): The only possibly allocate page1 here is because OpenEphemeral needs a write transaction
         // we should have a unique API to begin transactions, something like sqlite3BtreeBeginTrans
         return_if_io!(self.maybe_allocate_page1());
@@ -3761,6 +3864,7 @@ impl Pager {
         group: Option<&mut CompletionGroup>,
     ) -> Result<(PageRef, Completion)> {
         turso_assert_greater_than_or_equal!(page_idx, 0);
+        self.check_authenticated()?;
         tracing::debug!("read_page_no_cache(page_idx = {})", page_idx);
         let page = Arc::new(Page::new(page_idx));
         let io_ctx = self.io_ctx.read();
@@ -4105,6 +4209,7 @@ impl Pager {
     }
 
     pub fn wal_state(&self) -> Result<WalState> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_state() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -4121,6 +4226,7 @@ impl Pager {
     /// Unlike commit_wal, this function does not commit, checkpoint nor sync the WAL/Database.
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn cacheflush(&self) -> IOResultOr<Vec<Completion>> {
+        self.check_authenticated()?;
         let wal = self
             .wal
             .as_ref()
@@ -4705,6 +4811,7 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
+        self.check_authenticated()?;
         {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
@@ -5082,12 +5189,14 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn wal_changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>> {
+        self.check_authenticated()?;
         let wal = self.wal.as_ref().unwrap();
         wal.changed_pages_after(frame_watermark)
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub(crate) fn wal_get_frame(&self, frame_no: u64, frame: Arc<Buffer>) -> Result<Completion> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_get_frame() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5109,10 +5218,7 @@ impl Pager {
         id = "wal_insert_frame_marks_cached_page_with_frame_number"
     )]
     pub(crate) fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
-        turso_assert!(
-            self.is_authenticated(),
-            "WAL frame insertion requires an authenticated pager"
-        );
+        self.check_authenticated()?;
         if frame.len() < crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE {
             return Err(LimboError::InvalidArgument(
                 "WAL frame is shorter than its header".into(),
@@ -5335,6 +5441,7 @@ impl Pager {
         clear_page_cache: bool,
         lock_source: CheckpointLockSource,
     ) -> IOResultOr<CheckpointResult> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("checkpoint() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5774,6 +5881,7 @@ impl Pager {
         allowed_auto_actions: WalAutoActions,
         sync_mode: crate::SyncMode,
     ) -> Result<()> {
+        self.check_authenticated()?;
         let mut attempts = 0;
         {
             let Some(wal) = self.wal.as_ref() else {
@@ -5972,11 +6080,8 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(super) fn allocate_page1(&self) -> IOResultOr<PageRef> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
+    pub(crate) fn allocate_page1(&self) -> IOResultOr<PageRef> {
+        self.check_authenticated()?;
         let state = self.allocate_page1_state.read().clone();
         match state {
             AllocatePage1State::Start => {
@@ -6033,6 +6138,12 @@ impl Pager {
                     page1.pin();
                     return self.finish_allocate_page1(page1);
                 }
+                // The write can complete after a dropped statement is gone,
+                // so record it before it starts. The caller holds init_lock,
+                // as Pager::encrypt_new_database does, which checks the flag.
+                self.shared
+                    .page1_write_started
+                    .store(true, Ordering::SeqCst);
                 let c = begin_write_btree_page(self, &page1, None)?;
 
                 // Pin page1 to prevent eviction while stored in state machine
@@ -6092,6 +6203,17 @@ impl Pager {
             *self.allocate_page1_state.read(),
             AllocatePage1State::Writing { .. } | AllocatePage1State::Syncing { .. }
         )
+    }
+
+    /// Records that this pager starts to write page 1 to the database file
+    /// without [Pager::allocate_page1], as `PRAGMA journal_mode` does.
+    pub(crate) fn start_page1_write(&self) {
+        // Under the lock, so that Pager::encrypt_new_database, which holds
+        // it, sees the write.
+        let _lock = self.shared.init_lock.lock();
+        self.shared
+            .page1_write_started
+            .store(true, Ordering::SeqCst);
     }
 
     /// Tries to reuse a page from the freelist if available.
@@ -6531,6 +6653,129 @@ impl Pager {
             || self.encryption_verified.load(Ordering::Acquire)
     }
 
+    /// Refuses I/O through a pager of an encrypted database that has no
+    /// verified key. Such a pager would read encrypted pages as plaintext and
+    /// write plaintext pages into an encrypted file, so the transaction, read,
+    /// write and checkpoint entry points call this before they do any I/O.
+    pub(super) fn check_authenticated(&self) -> Result<()> {
+        if self.is_authenticated() {
+            Ok(())
+        } else {
+            Err(LimboError::NotADB)
+        }
+    }
+
+    /// Makes the new database of this pager encrypted with `cipher` and
+    /// `key`. `PRAGMA cipher` and `PRAGMA hexkey` call it when both values
+    /// are known.
+    ///
+    /// It returns an error and changes nothing unless the database is
+    /// plaintext, page 1 does not exist, and this pager is the only pager of
+    /// the database. Thus no other pager holds plaintext pages of the database
+    /// or can write a plaintext page 1 into it.
+    pub(crate) fn encrypt_new_database(
+        &self,
+        cipher: CipherMode,
+        key: &EncryptionKey,
+    ) -> Result<()> {
+        let _lock = self.shared.init_lock.lock();
+        self.check_can_encrypt_new_database()?;
+        self.check_cipher_fits_page_size(cipher)?;
+        // Do each step that can fail before the first change.
+        let context =
+            EncryptionContext::new(cipher, key, self.get_page_size_unchecked().get() as usize)?;
+        let identity = EncryptionIdentity::new(cipher, key)?;
+        let Some(page_1) = self.shared.initial_page_1() else {
+            return Err(encryption_pragma_refused("the database is not empty"));
+        };
+        let mut header = *bytemuck::from_bytes::<DatabaseHeader>(
+            &page_1.get_contents().as_ptr()[..DatabaseHeader::SIZE],
+        );
+        // Keep the header values set before the first write, such as the
+        // page size and the journal version, and give the cipher its space.
+        header.reserved_space = cipher.metadata_size() as u8;
+        let page_1 = initial_page1_with_header(&header);
+
+        // Make the pager ready for the encrypted database before the cipher
+        // shows. Another thread of the connection can use the pager, and a
+        // pager that sees the cipher must have the codec and be verified.
+        self.set_reserved_space(header.reserved_space);
+        {
+            let mut io_ctx = self.io_ctx.write();
+            io_ctx.set_encryption(context);
+            if let Some(wal) = self.wal.as_ref() {
+                wal.set_io_context(io_ctx.clone());
+            }
+        }
+        self.encryption_verified.store(true, Ordering::Release);
+        // No page is dirty, so this only drops pages that have the plaintext layout.
+        self.clear_page_cache(false);
+        self.set_schema_cookie(None);
+        self.shared.set_encryption(identity, page_1);
+        Ok(())
+    }
+
+    /// Checks the conditions of [Pager::encrypt_new_database]. Without
+    /// `init_lock`, the result can be out of date, so that function checks
+    /// again under the lock.
+    pub(crate) fn check_can_encrypt_new_database(&self) -> Result<()> {
+        if !self.is_encryption_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        if self.encryption_cipher() != CipherMode::None {
+            return Err(encryption_pragma_refused(
+                "the database is already encrypted",
+            ));
+        }
+        if self.has_external_page_codec() {
+            return Err(encryption_pragma_refused(
+                "the database uses an external page codec",
+            ));
+        }
+        if self.db_initialized()
+            || self.shared.page1_write_started.load(Ordering::SeqCst)
+            || self.db_file.size()? != 0
+            || self
+                .wal
+                .as_ref()
+                .is_some_and(|wal| wal.get_max_frame_in_wal() > 0)
+        {
+            return Err(encryption_pragma_refused("the database is not empty"));
+        }
+        if !self.dirty_pages.read().is_empty() {
+            return Err(encryption_pragma_refused(
+                "the database has changes that are not written yet",
+            ));
+        }
+        // The database holds a reference to the shared state, each pager holds
+        // one, and so does each connection or ATTACH that is still opening.
+        // Two references mean that this pager is the only user of the database.
+        if Arc::strong_count(&self.shared) != 2 {
+            return Err(encryption_pragma_refused(
+                "other connections use the database",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that a page keeps at least [PageSize::MIN_USABLE_SPACE] usable
+    /// bytes after the bytes that `cipher` reserves, as the file format
+    /// requires. Only the AEGIS-256 ciphers on 512-byte pages fail.
+    pub(crate) fn check_cipher_fits_page_size(&self, cipher: CipherMode) -> Result<()> {
+        let page_size = self.get_page_size_unchecked();
+        let reserved_space = cipher.metadata_size() as u8;
+        if !page_size.has_valid_reserved_space(reserved_space) {
+            return Err(LimboError::InvalidArgument(format!(
+                "cipher {cipher} reserves {reserved_space} bytes in each page, which leaves less than {} usable bytes in a page of {} bytes",
+                PageSize::MIN_USABLE_SPACE,
+                page_size.get()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn encryption_cipher(&self) -> CipherMode {
         self.shared.encryption_cipher()
     }
@@ -6553,11 +6798,12 @@ impl Pager {
         if let Some(reserved_space) = reserved_space {
             self.set_reserved_space(reserved_space);
         }
+        let encrypted = io_ctx.encryption_context().is_some();
         *self.io_ctx.write() = io_ctx.clone();
         if let Some(wal) = self.wal.as_ref() {
             wal.set_io_context(io_ctx);
         }
-        self.encryption_verified.store(true, Ordering::Release);
+        self.encryption_verified.store(encrypted, Ordering::Release);
         Ok(())
     }
 
@@ -6570,8 +6816,21 @@ impl Pager {
         wal.set_io_context(self.io_ctx.read().clone())
     }
 
-    pub(crate) fn set_reserved_space_bytes(&self, value: u8) {
-        self.set_reserved_space(value);
+    /// Sets the reserved space of a plaintext database. An encrypted database
+    /// keeps the space of its cipher, so for it this only checks `value`.
+    pub(crate) fn set_reserved_space_bytes(&self, value: u8) -> Result<()> {
+        // Under the lock, because PRAGMA cipher and PRAGMA hexkey can make a
+        // new database encrypted between the check and the set.
+        let _lock = self.shared.init_lock.lock();
+        let cipher = self.encryption_cipher();
+        if cipher == CipherMode::None {
+            self.set_reserved_space(value);
+        } else if value as usize != cipher.metadata_size() {
+            return Err(LimboError::InvalidArgument(
+                "encrypted database reserved bytes are fixed when opening the database".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Encryption is an opt-in feature. If the flag is passed, then enable the encryption on
@@ -6613,16 +6872,22 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         default_header.reserved_space = reserved_space_bytes;
     }
 
+    initial_page1_with_header(&default_header)
+}
+
+/// Builds the page 1 of a new database: `header` followed by an empty
+/// `sqlite_schema` table leaf that ends where the reserved space starts.
+fn initial_page1_with_header(header: &DatabaseHeader) -> PageRef {
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
     {
         let inner = page.get();
         inner.set_buffer(Arc::new(Buffer::new_temporary(
-            default_header.page_size.get() as usize,
+            header.page_size.get() as usize
         )));
     }
 
-    page.get_contents().write_database_header(&default_header);
+    page.get_contents().write_database_header(header);
     page.set_loaded();
     page.clear_wal_tag();
 
@@ -6630,10 +6895,31 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         &page,
         PageType::TableLeaf,
         DatabaseHeader::SIZE, // offset of 100 bytes
-        (default_header.page_size.get() - default_header.reserved_space as u32) as usize,
+        (header.page_size.get() - header.reserved_space as u32) as usize,
     );
 
     page
+}
+
+/// The cipher of an encrypted database and a sample to check keys with.
+struct EncryptionIdentity {
+    cipher: CipherMode,
+    /// Encrypted sample for checking keys before the first write and on cached opens.
+    verifier: Box<[u8]>,
+}
+
+impl EncryptionIdentity {
+    fn new(cipher: CipherMode, key: &EncryptionKey) -> Result<Self> {
+        let page = default_page1(Some(&cipher));
+        let contents = page.get_contents();
+        let context = EncryptionContext::new(cipher, key, contents.as_ptr().len())?;
+        Ok(Self {
+            cipher,
+            verifier: context
+                .encrypt_page(contents.as_ptr(), 1)?
+                .into_boxed_slice(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6957,6 +7243,41 @@ mod tests {
     fn unloaded_page_exposes_an_empty_data_slice() {
         let page = super::PageInner::unloaded(1);
         assert!(page.as_ptr().is_empty());
+    }
+
+    /// `usable_space` sets the reserved space lazily. On another thread of the
+    /// connection, `PRAGMA hexkey` can set the reserved space of the cipher
+    /// after `usable_space` computed the plaintext value and before it stores
+    /// the value. The test runs these steps in that order on one thread.
+    #[test]
+    fn lazy_reserved_space_keeps_the_space_of_the_cipher() {
+        use crate::storage::encryption::{CipherMode, EncryptionKey};
+        let db = crate::Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            crate::OpenOptions::new(Arc::new(
+                crate::dialect::cannot_parse::DialectThatCannotParse,
+            ))
+            .db_opts(crate::DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new(crate::SessionRole::Superuser))
+            .unwrap();
+        let pager = conn.get_pager();
+        assert_eq!(pager.get_reserved_space(), None);
+        let plaintext = pager.io_ctx.read().get_reserved_space_bytes();
+
+        pager
+            .encrypt_new_database(CipherMode::Aegis256, &EncryptionKey::new_256([1; 32]))
+            .unwrap();
+        let cipher = CipherMode::Aegis256.metadata_size() as u8;
+        assert_eq!(pager.set_reserved_space_if_not_set(plaintext), cipher);
+        assert_eq!(pager.get_reserved_space(), Some(cipher));
+        assert_eq!(
+            pager.usable_space(),
+            pager.get_page_size_unchecked().get() as usize - cipher as usize
+        );
     }
 
     fn pager_with_cache_capacity(cache_capacity: usize, database_pages: u32) -> Arc<Pager> {

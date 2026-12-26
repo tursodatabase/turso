@@ -824,6 +824,7 @@ enum ActiveOpState {
     HashBuild(Option<OpHashBuildState>),
     HashProbe(Option<OpHashProbeState>),
     InitCdcVersion(OpInitCdcVersionState),
+    SetEncryption(execute::OpSetEncryptionState),
 }
 
 impl std::fmt::Debug for ActiveOpState {
@@ -849,6 +850,7 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::HashBuild(_) => "HashBuild",
             ActiveOpState::HashProbe(_) => "HashProbe",
             ActiveOpState::InitCdcVersion(_) => "InitCdcVersion",
+            ActiveOpState::SetEncryption(_) => "SetEncryption",
         };
         f.write_str(name)
     }
@@ -1002,6 +1004,12 @@ impl ActiveOpStateSlot {
         OpInitCdcVersionState,
         None
     );
+    active_state_accessor!(
+        set_encryption,
+        SetEncryption,
+        execute::OpSetEncryptionState,
+        None
+    );
 
     /// Take the ParseSchema op state if it is the active one, without
     /// touching (or panicking on) any other live op state. Used by abort
@@ -1013,6 +1021,14 @@ impl ActiveOpStateSlot {
             taken
         } else {
             None
+        }
+    }
+
+    /// Drop the SetEncryption op state if it is the active one, without
+    /// touching any other live op state. Used by abort cleanup.
+    fn clear_set_encryption_if_active(&mut self) {
+        if matches!(self.state, ActiveOpState::SetEncryption(_)) {
+            self.state = ActiveOpState::None;
         }
     }
 
@@ -1337,6 +1353,11 @@ pub struct ProgramState {
     ///
     /// Boxed because only the statement of a CDC pragma sets it.
     pending_cdc_info: Option<Box<Option<CaptureDataChangesInfo>>>,
+    /// `PRAGMA hexkey` unlocked the connection. The statement then loads the
+    /// ANALYZE stats after it is done, as ANALYZE does, and not inside the
+    /// PRAGMA: in MVCC mode, a read inside the PRAGMA would leave its
+    /// transaction open.
+    pub(crate) unlocked_connection: bool,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
     /// None until the first subprogram runs, because most programs have
@@ -1511,6 +1532,7 @@ impl ProgramState {
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
+            unlocked_connection: false,
             subprogram_stmt_cache: None,
             subprogram_depth: 0,
             mv_store_cache: None,
@@ -1766,6 +1788,7 @@ impl ProgramState {
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
+        self.unlocked_connection = false;
         if let Some(subprogram_stmt_cache) = self.subprogram_stmt_cache.as_deref_mut() {
             subprogram_stmt_cache.clear();
         }
@@ -4392,6 +4415,13 @@ impl Program {
                 "Failed to clean up VACUUM state during abort",
             );
         }
+
+        // `PRAGMA hexkey` keeps the unlock of a locked database in its op
+        // state, and other connections wait until that unlock ends. When the
+        // I/O that the op waits for fails, the op does not run again, and the
+        // host can keep the failed statement for a long time. The drop of the
+        // state ends the unlock and locks the database again.
+        state.active_op_state.clear_set_encryption_if_active();
 
         // Virtual table cursors (pragma table-valued functions) also own
         // nested helper statements whose drop releases nested guards. Drop
