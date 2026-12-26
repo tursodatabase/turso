@@ -67,7 +67,7 @@ impl BloomFilter {
             let mut hasher = rapidhash::fast::RapidHasher::default();
             hash_value(&mut hasher, &value.as_ref());
             let hash = hasher.finish();
-            self.inner.insert(&hash);
+            self.inner.insert_hash(hash);
         }
         self.count += 1;
     }
@@ -80,7 +80,7 @@ impl BloomFilter {
         let mut hasher = rapidhash::fast::RapidHasher::default();
         hash_value(&mut hasher, &value.as_ref());
         let hash = hasher.finish();
-        self.inner.contains(&hash)
+        self.inner.contains_hash(hash)
     }
 
     /// Inserts multiple owned Values as a composite key into the bloom filter.
@@ -92,7 +92,7 @@ impl BloomFilter {
             hash_value(&mut hasher, &value.as_ref());
         }
         let hash = hasher.finish();
-        self.inner.insert(&hash);
+        self.inner.insert_hash(hash);
         self.count += 1;
     }
 
@@ -107,7 +107,7 @@ impl BloomFilter {
             hash_value(&mut hasher, &value.as_ref());
         }
         let hash = hasher.finish();
-        self.inner.contains(&hash)
+        self.inner.contains_hash(hash)
     }
 
     pub fn clear(&mut self) {
