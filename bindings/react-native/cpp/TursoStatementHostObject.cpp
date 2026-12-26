@@ -427,21 +427,8 @@ jsi::Value TursoStatementHostObject::parametersCount(jsi::Runtime &rt) {
 }
 
 jsi::Value TursoStatementHostObject::getAllRows(jsi::Runtime &rt) {
-    int64_t colCount = turso_statement_column_count(stmt_);
-    if (colCount < 0) {
-        // defensive fallback to 0 to not allocate a vector with a negative size
-        colCount = 0;
-    }
-
-    // Cache column names upfront (one allocation per query, not per row)
-    std::vector<std::string> colNames(colCount);
-    for (int64_t i = 0; i < colCount; ++i) {
-        const char* name = turso_statement_column_name(stmt_, static_cast<size_t>(i));
-        if (name) {
-            colNames[i] = std::string(name);
-            turso_str_deinit(name);
-        }
-    }
+    int64_t colCount = 0;
+    std::vector<std::string> colNames;
 
     // Collect rows into a vector first, then build the jsi::Array at the end
     // (jsi::Array needs a size upfront)
@@ -469,6 +456,25 @@ jsi::Value TursoStatementHostObject::getAllRows(jsi::Runtime &rt) {
 
         if (status != TURSO_ROW) {
             throwError(rt, error);
+        }
+
+        // Cache column names at the first row (one allocation per call, not per row).
+        // The first step can prepare the statement again after a schema change, and that
+        // can change the columns.
+        if (rowObjects.empty()) {
+            colCount = turso_statement_column_count(stmt_);
+            if (colCount < 0) {
+                // defensive fallback to 0 to not allocate a vector with a negative size
+                colCount = 0;
+            }
+            colNames.resize(colCount);
+            for (int64_t i = 0; i < colCount; ++i) {
+                const char* name = turso_statement_column_name(stmt_, static_cast<size_t>(i));
+                if (name) {
+                    colNames[i] = std::string(name);
+                    turso_str_deinit(name);
+                }
+            }
         }
 
         // Read all columns for this row
