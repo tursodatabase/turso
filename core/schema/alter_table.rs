@@ -392,15 +392,26 @@ mod rename_column_view {
                 }
             }
 
+            // The result aliases of each SELECT of the compound, see
+            // [result_alias_item].
+            let select_aliases: Vec<Option<RenameFromItem>> = one_selects(&select.body)
+                .map(|one_select| match one_select {
+                    ast::OneSelect::Select { columns, .. } => {
+                        result_alias_item(self.rules(), columns)
+                    }
+                    ast::OneSelect::Values(_) => None,
+                })
+                .collect();
             // The sources of each SELECT of the compound, in order. The FROM
             // clauses come first, so that the ORDER BY terms resolve with the
             // result columns from before the rename changes them.
             let mut select_sources = Vec::with_capacity(1 + select.body.compounds.len());
-            for one_select in one_selects_mut(&mut select.body) {
+            for (one_select, aliases) in one_selects_mut(&mut select.body).zip(&select_aliases) {
                 select_sources.push(self.rewrite_from_of(
                     one_select,
                     &ctes,
                     outer_scopes,
+                    aliases.as_ref(),
                     &mut changed,
                 )?);
             }
@@ -417,19 +428,26 @@ mod rename_column_view {
                     )
                 })
                 .collect();
-            for (one_select, sources) in one_selects_mut(&mut select.body).zip(&select_sources) {
+            for ((one_select, sources), aliases) in one_selects_mut(&mut select.body)
+                .zip(&select_sources)
+                .zip(&select_aliases)
+            {
                 self.rewrite_one_select_exprs(
                     one_select,
                     sources.as_deref(),
                     outer_scopes,
+                    aliases.as_ref(),
                     &ctes,
                     &mut changed,
                 )?;
             }
-            let scope_sources = select_sources.iter().flatten().next();
+            // The SELECT of an ORDER BY term that no SELECT decides: the first
+            // one that is not a VALUES.
+            let scope_index = select_sources.iter().position(Option::is_some);
+            let scope_sources = scope_index.and_then(|index| select_sources[index].as_ref());
 
             for (sorted_col, term) in select.order_by.iter_mut().zip(order_by_terms) {
-                let sources = match term {
+                let index = match term {
                     Some(OrderByTerm::Kept) => continue,
                     Some(OrderByTerm::NewName) => {
                         rename_order_by_name(
@@ -439,10 +457,15 @@ mod rename_column_view {
                         changed = true;
                         continue;
                     }
-                    Some(OrderByTerm::Select(index)) => select_sources[index].as_ref(),
-                    None => scope_sources,
+                    Some(OrderByTerm::Select(index)) => Some(index),
+                    None => scope_index,
                 };
-                if let Some(sources) = sources {
+                if let Some((sources, aliases)) = index.and_then(|index| {
+                    Some((
+                        select_sources[index].as_ref()?,
+                        select_aliases[index].as_ref(),
+                    ))
+                }) {
                     let term_checks_new_names = self.checks_new_names
                         && order_by_term_looks_up_names(
                             self.rules(),
@@ -451,10 +474,13 @@ mod rename_column_view {
                         );
                     let checks_new_names =
                         std::mem::replace(&mut self.checks_new_names, term_checks_new_names);
+                    // As in SQLite, a name of the term can name a result alias
+                    // of its SELECT.
+                    let term_scopes = with_alias_scope(aliases, outer_scopes);
                     let rewritten = self.rewrite_expr(
                         &mut sorted_col.expr,
                         sources,
-                        outer_scopes,
+                        &term_scopes,
                         &ctes,
                         &mut changed,
                     );
@@ -475,19 +501,21 @@ mod rename_column_view {
             Ok(changed)
         }
 
-        /// Rewrites the FROM clause of `one_select`, and returns its FROM
-        /// items, or None for a VALUES.
+        /// Rewrites the FROM clause of `one_select`, a SELECT with the result
+        /// aliases `aliases`, and returns its FROM items, or None for a
+        /// VALUES.
         fn rewrite_from_of(
             &mut self,
             one_select: &mut ast::OneSelect,
             ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             changed: &mut bool,
         ) -> Result<Option<Vec<RenameFromItem>>> {
             match one_select {
                 ast::OneSelect::Select { from, .. } => Ok(Some(match from {
                     Some(from_clause) => {
-                        self.rewrite_from_clause(from_clause, ctes, outer_scopes, changed)?
+                        self.rewrite_from_clause(from_clause, ctes, outer_scopes, aliases, changed)?
                     }
                     None => Vec::new(),
                 })),
@@ -496,12 +524,14 @@ mod rename_column_view {
         }
 
         /// Rewrites the expressions of `one_select` outside its FROM clause,
-        /// with the FROM items `sources` that [Self::rewrite_from_of] gave.
+        /// with the FROM items `sources` that [Self::rewrite_from_of] gave
+        /// and the result aliases `aliases`.
         fn rewrite_one_select_exprs(
             &mut self,
             one_select: &mut ast::OneSelect,
             sources: Option<&[RenameFromItem]>,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             ctes: &ViewCtes,
             changed: &mut bool,
         ) -> Result<()> {
@@ -515,22 +545,25 @@ mod rename_column_view {
                     distinctness,
                 } => {
                     let sources = sources.expect("a SELECT has FROM items");
-                    let mut rewrite = |expr: &mut ast::Expr| {
-                        self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)
-                    };
                     for col in columns {
                         if let ast::ResultColumn::Expr(expr, _) = col {
-                            rewrite(expr)?;
+                            self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
                         }
-                    }
-                    if let Some(ref mut where_expr) = where_clause {
-                        rewrite(where_expr)?;
                     }
                     for expr in distinctness
                         .iter_mut()
                         .flat_map(|distinctness| distinctness.exprs_mut())
                     {
-                        rewrite(expr)?;
+                        self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
+                    }
+                    // As in SQLite, a name in the clauses after the result
+                    // columns can name a result alias.
+                    let alias_scopes = with_alias_scope(aliases, outer_scopes);
+                    let mut rewrite = |expr: &mut ast::Expr| {
+                        self.rewrite_expr(expr, sources, &alias_scopes, ctes, changed)
+                    };
+                    if let Some(ref mut where_expr) = where_clause {
+                        rewrite(where_expr)?;
                     }
                     if let Some(ref mut group_by) = group_by {
                         for expr in &mut group_by.exprs {
@@ -560,11 +593,16 @@ mod rename_column_view {
             Ok(())
         }
 
+        /// Rewrites `from_clause`, and returns its FROM items. Its ON terms and
+        /// the arguments of its table-valued functions can name the result
+        /// aliases `aliases` of its SELECT, as in SQLite, which reads an ON
+        /// term as a part of the WHERE clause.
         fn rewrite_from_clause(
             &mut self,
             from_clause: &mut ast::FromClause,
             ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             changed: &mut bool,
         ) -> Result<Vec<RenameFromItem>> {
             let mut sources = Vec::new();
@@ -574,32 +612,44 @@ mod rename_column_view {
                 &mut sources,
                 ctes,
                 outer_scopes,
+                aliases,
                 changed,
             )?;
             for join in &mut from_clause.joins {
-                self.rewrite_join(join, &mut sources, ctes, outer_scopes, changed)?;
+                self.rewrite_join(join, &mut sources, ctes, outer_scopes, aliases, changed)?;
             }
             Ok(sources)
         }
 
         /// Rewrites `join`, a join of a FROM list whose items before it put
-        /// `sources` in scope, and adds the sources of its item.
+        /// `sources` in scope, and adds the sources of its item. Its ON term
+        /// can name the result aliases `aliases`.
         fn rewrite_join(
             &mut self,
             join: &mut ast::JoinedSelectTable,
             sources: &mut Vec<RenameFromItem>,
             ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             changed: &mut bool,
         ) -> Result<()> {
-            self.rewrite_from_item(&mut join.table, false, sources, ctes, outer_scopes, changed)?;
+            self.rewrite_from_item(
+                &mut join.table,
+                false,
+                sources,
+                ctes,
+                outer_scopes,
+                aliases,
+                changed,
+            )?;
             let (right, left) = sources
                 .split_last_mut()
                 .expect("the item of the join is in sources");
             right.set_join(self.rules(), join, left);
             match &mut join.constraint {
                 Some(ast::JoinConstraint::On(expr)) => {
-                    self.rewrite_expr(expr, sources, outer_scopes, ctes, changed)?;
+                    let on_scopes = with_alias_scope(aliases, outer_scopes);
+                    self.rewrite_expr(expr, sources, &on_scopes, ctes, changed)?;
                 }
                 Some(ast::JoinConstraint::Using(cols)) => {
                     check_using_columns(self.rules(), cols, sources, &self.old_column_norm)?;
@@ -613,7 +663,10 @@ mod rename_column_view {
         /// puts in scope to `sources`. A group in parentheses puts its items
         /// in scope as the planner reads it ([from_group]), so in
         /// `FROM (t)`, the name `t` names the table. `starts_list` is true
-        /// for the first item of its FROM list.
+        /// for the first item of its FROM list. The ON terms and the
+        /// arguments of table-valued functions of its list can name the
+        /// result aliases `aliases`.
+        #[expect(clippy::too_many_arguments)]
         fn rewrite_from_item(
             &mut self,
             select_table: &mut ast::SelectTable,
@@ -621,6 +674,7 @@ mod rename_column_view {
             sources: &mut Vec<RenameFromItem>,
             ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             changed: &mut bool,
         ) -> Result<()> {
             match from_group(select_table, starts_list) {
@@ -634,10 +688,11 @@ mod rename_column_view {
                         sources,
                         ctes,
                         outer_scopes,
+                        aliases,
                         changed,
                     )?;
                     for join in &mut from.joins {
-                        self.rewrite_join(join, sources, ctes, outer_scopes, changed)?;
+                        self.rewrite_join(join, sources, ctes, outer_scopes, aliases, changed)?;
                     }
                 }
                 Some(FromGroup::OneItem) => {
@@ -654,8 +709,14 @@ mod rename_column_view {
                         };
                         item = &mut inner.select;
                     }
-                    let mut source =
-                        self.rewrite_select_table(item, sources, ctes, outer_scopes, changed)?;
+                    let mut source = self.rewrite_select_table(
+                        item,
+                        sources,
+                        ctes,
+                        outer_scopes,
+                        aliases,
+                        changed,
+                    )?;
                     let table_name = match &*item {
                         ast::SelectTable::Table(name, _, _)
                         | ast::SelectTable::TableCall(name, _, _, _) => {
@@ -672,6 +733,7 @@ mod rename_column_view {
                         sources,
                         ctes,
                         outer_scopes,
+                        aliases,
                         changed,
                     )?;
                     sources.push(source);
@@ -680,12 +742,18 @@ mod rename_column_view {
             Ok(())
         }
 
+        /// Rewrites the FROM item `select_table` after the items
+        /// `visible_sources` of its list, and returns its source. The
+        /// arguments of a table-valued function can name the result aliases
+        /// `aliases` of the SELECT of the list. A subquery or a group in
+        /// parentheses is a SELECT of its own, which does not see them.
         fn rewrite_select_table(
             &mut self,
             select_table: &mut ast::SelectTable,
             visible_sources: &[RenameFromItem],
             ctes: &ViewCtes,
             outer_scopes: &[&[RenameFromItem]],
+            aliases: Option<&RenameFromItem>,
             changed: &mut bool,
         ) -> Result<RenameFromItem> {
             let rules = self.rules();
@@ -805,13 +873,14 @@ mod rename_column_view {
                 }
                 ast::SelectTable::Sub(from_clause, alias) => {
                     let before_cols = self.column_names_of_from_clause(from_clause, false, ctes)?;
-                    self.rewrite_from_clause(from_clause, ctes, outer_scopes, changed)?;
+                    self.rewrite_from_clause(from_clause, ctes, outer_scopes, None, changed)?;
                     let after_cols = self.column_names_of_from_clause(from_clause, true, ctes)?;
                     Ok(self.derived_item(alias, before_cols, &after_cols))
                 }
                 ast::SelectTable::TableCall(name, args, alias, _) => {
+                    let arg_scopes = with_alias_scope(aliases, outer_scopes);
                     for arg in args {
-                        self.rewrite_expr(arg, visible_sources, outer_scopes, ctes, changed)?;
+                        self.rewrite_expr(arg, visible_sources, &arg_scopes, ctes, changed)?;
                     }
                     // A table-valued function has the columns of its table in
                     // the schema, as `value` of json_each, as the view column
@@ -1928,6 +1997,54 @@ pub(crate) fn find_from_item<'a>(
     FoundFromItem::NotFound
 }
 
+/// The result aliases of a SELECT with the result columns `columns`, as one
+/// FROM item without a name, or None when the SELECT gives no alias. As in
+/// SQLite's lookupName, a bare name in a clause after the result columns
+/// that no FROM item of its SELECT has names such an alias, before the FROM
+/// items of the SELECTs around it. These clauses are WHERE, GROUP BY,
+/// HAVING, ORDER BY, a WINDOW clause, an ON term, which SQLite reads as a
+/// part of WHERE, and an argument of a table-valued function. A subquery in
+/// such a clause sees the aliases too. So the item is a scope of its own,
+/// after the FROM items of its SELECT, see [with_alias_scope]. The rename
+/// does not change an alias.
+pub(crate) fn result_alias_item(
+    rules: &dyn IdentRules,
+    columns: &[ast::ResultColumn],
+) -> Option<RenameFromItem> {
+    let aliases: HashSet<String> = columns
+        .iter()
+        .filter_map(|column| match column {
+            ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
+                Some(normalize_ident(rules, alias.name().as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    (!aliases.is_empty()).then(|| RenameFromItem {
+        qualifier: None,
+        databases: Vec::new(),
+        columns: Some(aliases),
+        renames_column: false,
+        renames_through_query: false,
+        natural: false,
+        join_info: None,
+    })
+}
+
+/// `outer_scopes`, the scopes of the SELECTs around a SELECT, with the scope
+/// of `aliases`, the result aliases of the SELECT, before them, for a clause
+/// of the SELECT where a name can name an alias, see [result_alias_item].
+fn with_alias_scope<'a>(
+    aliases: Option<&'a RenameFromItem>,
+    outer_scopes: &[&'a [RenameFromItem]],
+) -> Vec<&'a [RenameFromItem]> {
+    aliases
+        .map(std::slice::from_ref)
+        .into_iter()
+        .chain(outer_scopes.iter().copied())
+        .collect()
+}
+
 /// How SQLite decides the ORDER BY term `term` of a SELECT with `body`, when
 /// the term reads a column named `old_col`. `scopes` has the FROM items of
 /// each SELECT of `body`, in order, or None for a VALUES. `body` must have
@@ -2180,7 +2297,9 @@ pub(crate) fn one_selects(body: &ast::SelectBody) -> impl Iterator<Item = &ast::
 }
 
 /// The SELECTs of the compound `body`, in order, to change them.
-fn one_selects_mut(body: &mut ast::SelectBody) -> impl Iterator<Item = &mut ast::OneSelect> {
+pub(crate) fn one_selects_mut(
+    body: &mut ast::SelectBody,
+) -> impl Iterator<Item = &mut ast::OneSelect> {
     std::iter::once(&mut body.select).chain(
         body.compounds
             .iter_mut()

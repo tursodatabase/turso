@@ -2208,3 +2208,108 @@ test rename-column-refuses-a-name-of-the-trigger-table-in-a-subquery-of-a-when-c
 expect error {
     no such column: t.a
 }
+
+# As in SQLite's lookupName, a bare name in WHERE, GROUP BY, HAVING, ORDER BY,
+# a WINDOW clause or an ON term names a result alias of its SELECT when no FROM
+# item of that SELECT has the column, before the tables of the SELECTs around
+# it. A subquery in such a clause sees the alias too. The rename keeps such a
+# name.
+test rename-column-keeps-a-result-alias-in-a-subquery-of-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO w VALUES (10, 5), (20, 3);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN DELETE FROM t WHERE EXISTS (SELECT w.d AS a FROM w WHERE a > 4 AND w.c = t.b); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    2|20
+}
+
+test rename-column-keeps-result-aliases-in-the-clauses-of-view-subqueries {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE k(e);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO w VALUES (10, 5), (20, 3), (10, 7);
+    INSERT INTO k VALUES (5), (3), (1);
+    CREATE VIEW v1 AS SELECT b FROM t WHERE EXISTS (SELECT w.d AS a FROM w WHERE a > 4 AND w.c = t.b);
+    CREATE VIEW v2 AS SELECT b, (SELECT count(*) FROM (SELECT w.d AS a FROM w WHERE w.c = t.b GROUP BY a HAVING a > 4)) FROM t;
+    CREATE VIEW v3 AS SELECT b FROM t WHERE EXISTS (SELECT w.d AS a FROM w JOIN k ON k.e = a WHERE w.c = t.b AND a > 4);
+    CREATE VIEW v4 AS SELECT b, (SELECT w.d AS a FROM w WHERE w.c = t.b ORDER BY a + 0 LIMIT 1) FROM t;
+    CREATE VIEW v5 AS SELECT b FROM t WHERE EXISTS (SELECT w.d AS a FROM w WHERE EXISTS (SELECT 1 FROM k WHERE k.e = a) AND w.c = t.b);
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+    SELECT * FROM v4;
+    SELECT * FROM v5;
+}
+expect {
+    10
+    10|2
+    20|0
+    10
+    10|5
+    20|3
+    10
+    20
+}
+
+test rename-column-keeps-result-aliases-in-the-clauses-of-trigger-subqueries {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE k(e);
+    CREATE TABLE log(v);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO w VALUES (10, 5), (20, 3), (10, 7);
+    INSERT INTO k VALUES (5), (3), (1);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN
+        INSERT INTO log SELECT (SELECT count(*) FROM (SELECT w.d AS a FROM w WHERE w.c = t.b GROUP BY a HAVING a > 4)) FROM t;
+        INSERT INTO log SELECT b FROM t WHERE EXISTS (SELECT w.d AS a FROM w JOIN k ON k.e = a WHERE w.c = t.b AND a > 4);
+        INSERT INTO log SELECT (SELECT w.d AS a FROM w WHERE w.c = t.b ORDER BY a + 0 LIMIT 1) FROM t;
+        INSERT INTO log SELECT b FROM t WHERE EXISTS (SELECT w.d AS a FROM w WHERE EXISTS (SELECT 1 FROM k WHERE k.e = a) AND w.c = t.b);
+        UPDATE t SET b = b + 1 WHERE (SELECT w.d AS a FROM w WHERE a > 6 AND w.c = t.b) IS NOT NULL;
+    END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO u VALUES (1);
+    SELECT v FROM log;
+    SELECT * FROM t;
+}
+expect {
+    2
+    0
+    10
+    5
+    3
+    10
+    20
+    1|11
+    2|20
+}
+
+# A subquery in a result column or in a FROM clause does not see the result
+# aliases of the SELECT around it, as in SQLite. So there, the rename changes
+# the name of the column.
+test rename-column-renames-a-name-of-a-subquery-that-sees-no-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(c, d);
+    CREATE TABLE k(e);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO w VALUES (10, 5), (20, 3);
+    INSERT INTO k VALUES (1);
+    CREATE VIEW v1 AS SELECT b FROM t WHERE (SELECT (SELECT 1 FROM k WHERE k.e = a) AS a FROM w WHERE w.c = t.b) IS NOT NULL;
+    CREATE VIEW v2 AS SELECT b, (SELECT z FROM w, (SELECT a AS z) AS s WHERE w.c = t.b) FROM t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+}
+expect {
+    10
+    10|1
+    20|2
+}
