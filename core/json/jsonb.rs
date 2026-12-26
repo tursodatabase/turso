@@ -2426,17 +2426,20 @@ impl Jsonb {
         if !has_digit {
             // SQLite accepts any byte after a signed Infinity, and reports a
             // letter or digit there as the next token. Without a sign, Infinity
-            // must be a full word, which deserialize_literal checks.
-            let infinity = b"infinity";
-            if input
-                .get(pos..pos + infinity.len())
-                .is_some_and(|word| word.eq_ignore_ascii_case(infinity))
-            {
+            // must be a full word, which deserialize_literal checks. The longer
+            // name is first because `inf` is a prefix of it.
+            let infinity = ["infinity", "inf"].into_iter().find(|name| {
+                input
+                    .get(pos..pos + name.len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+            });
+            if let Some(infinity) = infinity {
                 info.has_json5 = true;
                 pos += infinity.len();
                 // Like SQLite, store the text 9e999, which reads as an infinite
-                // REAL
+                // REAL. It is longer than `inf`, so reserve space again.
                 let payload = b"9e999";
+                self.reserve_with_rest(payload.len(), input.len() - pos)?;
                 self.data.extend_from_slice(payload);
                 len += payload.len();
                 self.data[num_start] = ElementType::FLOAT as u8 | ((len as u8) << 4);
@@ -2498,9 +2501,9 @@ impl Jsonb {
     }
 
     /// Parses the literal at `pos`: true, false or null, or the JSON5 literals
-    /// NaN and Infinity in any case. As in SQLite, a letter or digit directly
-    /// after the name makes it malformed, so `true0` is an error at its first
-    /// byte.
+    /// NaN and Infinity in any case, for which SQLite also accepts the names
+    /// QNaN, SNaN and inf. As in SQLite, a letter or digit directly after the
+    /// name makes it malformed, so `true0` is an error at its first byte.
     fn deserialize_literal(
         &mut self,
         input: &[u8],
@@ -2531,11 +2534,14 @@ impl Jsonb {
             .take_while(|byte| byte.is_ascii_alphanumeric())
             .count();
         match &rest[..len] {
-            word if word.eq_ignore_ascii_case(b"nan") => {
+            word if word.eq_ignore_ascii_case(b"nan")
+                || word.eq_ignore_ascii_case(b"qnan")
+                || word.eq_ignore_ascii_case(b"snan") =>
+            {
                 info.has_json5 = true;
                 self.data.push(ElementType::NULL as u8);
             }
-            word if word.eq_ignore_ascii_case(b"infinity") => {
+            word if word.eq_ignore_ascii_case(b"infinity") || word.eq_ignore_ascii_case(b"inf") => {
                 return self.deserialize_number(input, pos, info);
             }
             _ => return Err(parse_error("Unknown literal", pos)),
@@ -5188,6 +5194,8 @@ mod tests {
             "4.",           // trailing decimal point
             "Infinity",     // JSON5 infinity literal
             "NaN",          // JSON5 not-a-number literal
+            "-inf",         // short name of Infinity that SQLite accepts
+            "QNaN",         // quiet NaN, which SQLite accepts
             "\"\\x41\"",    // JSON5 \x escape
             "\"\\v\"",      // JSON5 \v escape
             "\"a\u{1}b\"",  // raw control byte in a string

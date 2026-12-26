@@ -823,6 +823,27 @@ expect {
     553965393939|553965393939|652D3965393939
 }
 
+# SQLite also accepts the names inf, QNaN and SNaN in any case.
+test json_accepts_inf_qnan_and_snan {
+    SELECT json('[inf,INF,-inf,+Inf,1]'), json('{a:QNaN,b:snan}'),
+           hex(jsonb('inf')), hex(jsonb('-inf')), json_extract('[-inf]', '$[0]'),
+           json_type('[qnan]', '$[0]'), json_valid('inf'), json_valid('inf', 2);
+}
+expect {
+    [9e999,9e999,-9e999,9e999,1]|{"a":null,"b":null}|553965393939|652D3965393939|-Inf|null|0|1
+}
+
+# These names follow the same rule for a letter or digit after them. With
+# a sign, inf is complete and the rest is the next token.
+test json_error_position_reports_letter_after_inf_qnan_and_snan {
+    SELECT json_error_position('[infi]'), json_error_position('[QNaN0]'),
+           json_error_position('[snanx]'), json_error_position('[inf_]'),
+           json_error_position('[+Infinit]'), json_error_position('[-inf0]');
+}
+expect {
+    2|2|2|5|6|6
+}
+
 # The plus sign is JSON5 but it is not stored, so the element has the type of
 # the number without it: INT (3) or FLOAT (5). Only a hexadecimal number is
 # INT5 (4), and only a dot with no digit on one side is FLOAT5 (6).
