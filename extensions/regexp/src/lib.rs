@@ -5,11 +5,8 @@ register_extension! {
     scalars: { regexp, regexp_like, regexp_substr, regexp_replace, regexp_capture }
 }
 
-#[scalar(name = "regexp")]
+#[scalar(name = "regexp", narg = 2)]
 fn regexp(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return wrong_arity("regexp");
-    }
     regex(&args[0], &args[1])
 }
 
@@ -32,19 +29,13 @@ fn regex(pattern: &Value, haystack: &Value) -> Value {
     }
 }
 
-#[scalar(name = "regexp_like")]
+#[scalar(name = "regexp_like", narg = 2)]
 fn regexp_like(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return wrong_arity("regexp_like");
-    }
     regex(&args[1], &args[0])
 }
 
-#[scalar(name = "regexp_substr")]
+#[scalar(name = "regexp_substr", narg = 2)]
 fn regexp_substr(&self, args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return wrong_arity("regexp_substr");
-    }
     match (args[0].value_type(), args[1].value_type()) {
         (ValueType::Text, ValueType::Text) => {
             let Some(haystack) = &args[0].to_text() else {
@@ -66,8 +57,8 @@ fn regexp_substr(&self, args: &[Value]) -> Value {
     }
 }
 
-/// Registered with `argc = -1`, so the engine does not check the argument
-/// count. Indexing `args` from the `extern "C"` shim aborts the process.
+/// The error of a function that takes two or three arguments. `#[scalar]` can
+/// declare only one count, so such a function checks the count itself.
 fn wrong_arity(name: &str) -> Value {
     Value::error_with_message(format!("wrong number of arguments to function {name}()"))
 }
@@ -173,21 +164,6 @@ mod tests {
                 "unexpected error for {name}/{argc}"
             );
         }
-    }
-
-    #[test]
-    fn regexp_rejects_wrong_arity() {
-        assert_wrong_arity("regexp", regexp);
-    }
-
-    #[test]
-    fn regexp_like_rejects_wrong_arity() {
-        assert_wrong_arity("regexp_like", regexp_like);
-    }
-
-    #[test]
-    fn regexp_substr_rejects_wrong_arity() {
-        assert_wrong_arity("regexp_substr", regexp_substr);
     }
 
     #[test]

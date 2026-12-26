@@ -140,6 +140,7 @@ def test_regexp():
         "select regexp_capture('no digits here', '([0-9]+)');",
         null,
     )
+    check_wrong_argument_count(turso, {"regexp": 2, "regexp_like": 2, "regexp_substr": 2})
     turso.quit()
 
 
@@ -395,6 +396,19 @@ def test_crypto():
         "SELECT crypto_decode('%2Fhello%3Ftext%3D%28%E0%B2%A0_%E0%B2%A0%29', 'url');",
         validate_url_decode,
         "url should decode correctly",
+    )
+    check_wrong_argument_count(
+        turso,
+        {
+            "crypto_sha256": 1,
+            "crypto_sha512": 1,
+            "crypto_sha384": 1,
+            "crypto_blake3": 1,
+            "crypto_sha1": 1,
+            "crypto_md5": 1,
+            "crypto_encode": 2,
+            "crypto_decode": 2,
+        },
     )
     turso.quit()
 
@@ -825,67 +839,24 @@ def test_fuzzy():
         validate_fuzzy_script,
         "fuzzy script function works",
     )
-    turso.run_test_fn(
-        "SELECT fuzzy_rsoundex();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy rsoundex function works",
+    check_wrong_argument_count(
+        turso,
+        {
+            "fuzzy_leven": 2,
+            "fuzzy_damlev": 2,
+            "fuzzy_editdist": 2,
+            "fuzzy_hamming": 2,
+            "fuzzy_jarowin": 2,
+            "fuzzy_osadist": 2,
+            "fuzzy_soundex": 1,
+            "fuzzy_phonetic": 1,
+            "fuzzy_caver": 1,
+            "fuzzy_rsoundex": 1,
+            "fuzzy_translit": 1,
+            "fuzzy_script": 1,
+        },
     )
-    turso.run_test_fn(
-        "SELECT fuzzy_leven('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy levenshtein function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_damlev('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy damerau levenshtein1 function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_editdist('abc');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy editdist1 function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_jarowin('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy jarowin function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_osadist('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy osadist function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_phonetic();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy phonetic function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_caver();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy caver function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_soundex();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy soundex function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_hamming('awesome');",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy hamming function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_translit();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy translit function works",
-    )
-    turso.run_test_fn(
-        "SELECT fuzzy_script();",
-        lambda res: "Invalid Argument" in res,
-        "fuzzy script function works",
-    )
-
+    turso.quit()
 
 
 def test_vfs():
