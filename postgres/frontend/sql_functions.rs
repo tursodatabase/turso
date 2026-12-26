@@ -30,8 +30,9 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
-    PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgAlterFunctionStmt,
+    PgCreateFunctionStmt, PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition,
+    SqlFunctionParameter,
 };
 
 use crate::depends::{self, Address};
@@ -401,6 +402,26 @@ pub(crate) fn creation_namespace(
 /// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,
 /// and returns the engine's statement that deletes them, or None when IF
 /// EXISTS skips every one.
+/// ALTER FUNCTION ... SET/RESET: the function must exist and be ours, as in
+/// PostgreSQL. The settings themselves are accepted as no-ops: per-function
+/// settings are not stored, and a function runs with the session's settings
+/// (its body reads `search_path` from the session, where a SET search_path
+/// pinned by an earlier ALTER FUNCTION would have applied).
+pub(crate) fn alter_function(
+    conn: &Arc<Connection>,
+    stmt: &PgAlterFunctionStmt,
+) -> turso_core::Result<()> {
+    let schema = conn.current_schema();
+    if let Some(function) = find_named_function(conn, &schema, &stmt.target, false)? {
+        check_owner(conn, &schema, &function)?;
+        return Ok(());
+    }
+    if find_built_in_function(conn, &schema, &stmt.target)?.is_some() {
+        return Ok(());
+    }
+    Err(undefined_function(conn, &schema, &stmt.target))
+}
+
 pub(crate) fn drop_statement(
     conn: &Arc<Connection>,
     stmt: &PgDropFunctionStmt,

@@ -1773,6 +1773,13 @@ impl DeferredOperation {
                         }
                         grant_commands(conn, stmt)?
                     }
+                    FrontendStmt::AlterFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        crate::sql_functions::alter_function(conn, stmt)?;
+                        return Ok(None);
+                    }
                     FrontendStmt::CreateDatabase(name) => {
                         // As in PostgreSQL, the statement cannot run inside a transaction
                         // block, and naming the database this server already serves is a
@@ -2860,6 +2867,7 @@ fn try_prepare_special(
         | FrontendStmt::Prepare(_)
         | FrontendStmt::Deallocate(_)
         | FrontendStmt::TypeCatalog(_)
+        | FrontendStmt::AlterFunction(_)
         | FrontendStmt::CreateDatabase(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(
@@ -3009,6 +3017,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::CreateDatabase(name) => {
             PermissionDenied::privilege(Action::Create, Object::Database(name.clone()))
         }
+        // ALTER FUNCTION checks the function's owner when it finds it.
+        FrontendStmt::AlterFunction(_) => return Ok(()),
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }

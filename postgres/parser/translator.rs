@@ -8514,6 +8514,10 @@ pub enum FrontendStmt {
     /// by its file stem), so the frontend accepts the statement as a no-op instead of
     /// translating it; a connection that names the new database is served the same file.
     CreateDatabase(String),
+    /// ALTER FUNCTION ... SET/RESET. The frontend checks the function exists
+    /// and accepts the settings as no-ops; per-function settings are not
+    /// stored, so `pg_proc.proconfig` does not change.
+    AlterFunction(PgAlterFunctionStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -8582,7 +8586,57 @@ pub fn frontend_stmt(
     if let Some(name) = try_extract_create_database(parse_result) {
         return Ok(Some(FrontendStmt::CreateDatabase(name)));
     }
+    if let Some(stmt) = try_extract_alter_function(parse_result)? {
+        return Ok(Some(FrontendStmt::AlterFunction(stmt)));
+    }
     Ok(None)
+}
+
+/// An ALTER FUNCTION ... SET/RESET statement: the function it names. Other
+/// ALTER FUNCTION actions (OWNER TO, RENAME, SET SCHEMA, volatility, ...)
+/// are refused here, naming the action.
+#[derive(Debug, Clone)]
+pub struct PgAlterFunctionStmt {
+    pub target: PgFunctionTarget,
+}
+
+fn try_extract_alter_function(
+    parse_result: &ParseResult,
+) -> Result<Option<PgAlterFunctionStmt>, ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ObjectType;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::AlterFunctionStmt(alter), ..)) = nodes.first().cloned() else {
+        return Ok(None);
+    };
+    if ObjectType::try_from(alter.objtype) != Ok(ObjectType::ObjectFunction) {
+        return Ok(None);
+    }
+    let Some(function) = alter.func.as_ref() else {
+        return Err(ParseError::internal_error(
+            "ALTER FUNCTION without a function name",
+        ));
+    };
+    for action in &alter.actions {
+        match &action.node {
+            // ALTER FUNCTION ... SET name = value / RESET name.
+            Some(Node::VariableSetStmt(_)) => {}
+            Some(Node::DefElem(def)) if def.defname == "set" => {}
+            Some(Node::DefElem(def)) => {
+                return Err(ParseError::not_supported(format!(
+                    "ALTER FUNCTION ... {}",
+                    def.defname.to_uppercase()
+                )));
+            }
+            _ => {
+                return Err(ParseError::not_supported("ALTER FUNCTION ... action"));
+            }
+        }
+    }
+    Ok(Some(PgAlterFunctionStmt {
+        target: function_target(function)?,
+    }))
 }
 
 /// The name of a CREATE DATABASE statement, when the statement is one.
@@ -9723,10 +9777,15 @@ mod tests {
                 FrontendStmt::Deallocate(_) => "deallocate",
                 FrontendStmt::TypeCatalog(_) => "type catalog",
                 FrontendStmt::CreateDatabase(_) => "create database",
+                FrontendStmt::AlterFunction(_) => "alter function",
             })
         };
         for (sql, want) in [
             ("CREATE DATABASE foo", "create database"),
+            (
+                "ALTER FUNCTION f(int) SET search_path = pg_catalog",
+                "alter function",
+            ),
             ("CREATE TYPE mood AS ENUM ('ok')", "type catalog"),
             ("DROP TYPE mood", "type catalog"),
             ("DROP DOMAIN other.d", "type catalog"),

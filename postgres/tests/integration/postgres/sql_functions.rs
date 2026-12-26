@@ -262,6 +262,24 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     }
     assert_eq!(query(&conn, "SELECT f(5)"), [[Value::from_i64(5)]]);
 
+    // ALTER FUNCTION ... SET/RESET checks the function exists; the settings
+    // are accepted as no-ops.
+    assert_eq!(
+        sqlstate_of(
+            &conn,
+            "ALTER FUNCTION nosuch(int) SET search_path = pg_catalog"
+        ),
+        "42883"
+    );
+    conn.execute("ALTER FUNCTION f(int) SET search_path = pg_catalog, pg_temp")
+        .unwrap();
+    conn.execute("ALTER FUNCTION f(int) RESET search_path")
+        .unwrap();
+    assert_eq!(
+        sqlstate_of(&conn, "ALTER FUNCTION f(int) OWNER TO nosuchuser"),
+        "0A000"
+    );
+
     // A polymorphic parameter, and an overload of a built-in name, work as in PostgreSQL 18.7.
     for sql in [
         "CREATE FUNCTION g(a anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1'",
