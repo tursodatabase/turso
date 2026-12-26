@@ -4855,7 +4855,7 @@ fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
 /// continue one, and every non-ASCII byte is accepted without decoding
 /// the character.
 fn is_json5_id_char(b: u8, first: bool) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x7f || (!first && b.is_ascii_digit())
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80 || (!first && b.is_ascii_digit())
 }
 
 /// Length of the JSON5-only whitespace sequence at the start of

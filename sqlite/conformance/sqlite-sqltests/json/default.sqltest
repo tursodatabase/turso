@@ -1551,6 +1551,17 @@ expect {
     3|3|9|9|3|3|4|10|10|2|2|8
 }
 
+test json_error_position_del_character_in_unquoted_key {
+    SELECT json_error_position('{' || char(127) || ':1}'),
+           json_error_position('{a' || char(127) || ':1}'),
+           json_error_position('{ ' || char(127) || '}'),
+           json_error_position('{' || char(128) || ':1}'),
+           json_valid('{' || char(127) || ':1}', 2);
+}
+expect {
+    2|3|3|0|0
+}
+
 test json_array_elements_need_a_comma {
     SELECT json_valid('[1 2]'), json_error_position('[1 2]');
 }
