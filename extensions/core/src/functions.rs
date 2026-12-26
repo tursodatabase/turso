@@ -74,6 +74,9 @@ pub trait ScalarFunc {
     type State: Send + Sync;
     const NAME: &'static str;
     const ALIAS: Option<&'static str> = None;
+    /// The number of arguments, or -1 for any number. With -1, `call` must
+    /// check `args.len()`: a panic in `call` aborts the process.
+    const ARGS: i32 = -1;
 
     fn init() -> Self::State;
     fn call(state: &Self::State, args: &[Value]) -> Value;

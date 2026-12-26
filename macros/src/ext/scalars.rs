@@ -166,7 +166,7 @@ pub fn derive_scalar(input: TokenStream) -> TokenStream {
             let rc = (api.register_scalar_function)(
                 api.ctx,
                 c_name.as_ptr(),
-                -1,
+                <#struct_name as ::turso_ext::ScalarFunc>::ARGS,
                 false,
                 context,
                 #call_fn_name,
@@ -190,7 +190,7 @@ pub fn derive_scalar(input: TokenStream) -> TokenStream {
                 let alias_rc = (api.register_scalar_function)(
                     api.ctx,
                     alias_c_name.as_ptr(),
-                    -1,
+                    <#struct_name as ::turso_ext::ScalarFunc>::ARGS,
                     false,
                     alias_context,
                     #call_fn_name,

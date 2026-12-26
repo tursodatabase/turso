@@ -367,6 +367,7 @@ pub fn scalar(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// impl ScalarFunc for Multiply {
 ///     type State = i64;
 ///     const NAME: &'static str = "ctx_multiply";
+///     const ARGS: i32 = 1;
 ///     fn init() -> Self::State {
 ///         3
 ///     }

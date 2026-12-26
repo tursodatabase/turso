@@ -217,6 +217,7 @@ struct CtxMultiply;
 impl ScalarFunc for CtxMultiply {
     type State = MultiplierState;
     const NAME: &'static str = "ctx_multiply";
+    const ARGS: i32 = 1;
 
     fn init() -> Self::State {
         MultiplierState { multiplier: 3 }
@@ -224,10 +225,7 @@ impl ScalarFunc for CtxMultiply {
 
     fn call(state: &Self::State, args: &[ExtValue]) -> ExtValue {
         CTX_CALL_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
-        let n = args
-            .first()
-            .and_then(ExtValue::to_integer)
-            .unwrap_or_default();
+        let n = args[0].to_integer().unwrap_or_default();
         ExtValue::from_integer(n * state.multiplier)
     }
 }
@@ -252,6 +250,13 @@ fn scalar_derive_state_is_shared_across_calls_and_dropped_once(
     assert_eq!(first, vec![(15,)]);
     let second: Vec<(i64,)> = conn.exec_rows("SELECT ctx_multiply(10)");
     assert_eq!(second, vec![(30,)]);
+    // A call with a wrong number of arguments does not reach the function.
+    assert_eq!(
+        conn.execute("SELECT ctx_multiply()")
+            .unwrap_err()
+            .to_string(),
+        "wrong number of arguments to function ctx_multiply()"
+    );
     assert_eq!(CTX_CALL_COUNT.load(AtomicOrdering::SeqCst), 2);
 
     // No destructor has fired while the registration is still live.
