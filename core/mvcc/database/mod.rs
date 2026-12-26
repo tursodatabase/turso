@@ -5670,9 +5670,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // backing table is on-disk corruption, surfaced as a hard
                     // bootstrap failure rather than a misleading "sequence does
                     // not exist" on the next nextval.
-                    return_if_io!(
-                        bootstrap_conn.load_sequence_descriptors_via_sql_nonblock(load_st)
-                    );
+                    return_if_io!(bootstrap_conn
+                        .load_sequence_descriptors_via_sql_nonblock(crate::MAIN_DB_ID, load_st));
                     *st = BootstrapState::SyncAutoincrement {
                         sync_st: crate::connection::SyncAutoincrementState::default(),
                     };
@@ -7503,8 +7502,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if connection.schema.read().schema_version > connection.db.schema.lock().schema_version
             {
                 // Connection made schema changes during tx and rolled back -> revert connection-local schema.
-                *connection.schema.write() = connection.db.clone_schema();
-                connection.bump_prepare_context_generation();
+                connection.install_committed_schema();
             }
         }
 

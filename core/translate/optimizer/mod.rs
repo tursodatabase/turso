@@ -935,10 +935,11 @@ fn transform_match_to_fts_match(
         })?;
     }
 
+    // SQLite refuses such a MATCH only when it runs the query.
     if match_without_fts {
-        return Err(LimboError::ParseError(
+        return Err(resolver.codegen_check_error(LimboError::ParseError(
             "unable to use function MATCH in the requested context".to_string(),
-        ));
+        )));
     }
 
     Ok(())

@@ -743,10 +743,13 @@ fn finish_in_subquery_plan(
     // or x IN (SELECT ...)
     let lhs_columns = in_operand_columns(lhs)?;
     let lhs_column_count = lhs_columns.len();
+    // SQLite checks the number of columns when it codes the IN.
     if lhs_column_count != result_columns.len() {
-        crate::bail_parse_error!(
-            "sub-select returns {} columns - expected {lhs_column_count}",
-            result_columns.len()
+        return Err(
+            resolver.codegen_check_error(crate::LimboError::ParseError(format!(
+                "sub-select returns {} columns - expected {lhs_column_count}",
+                result_columns.len()
+            ))),
         );
     }
     // "x IN (SELECT y ...)" compares x and y like "x = y" does, so

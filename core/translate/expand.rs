@@ -1581,6 +1581,7 @@ pub(super) fn function_scan_table(
         is_droppable: false,
         innocuous: true,
         ident_rules: resolver.schema().ident_rules(),
+        connector: None,
     }));
     Ok(JoinedTable {
         op: Operation::Scan(Scan::VirtualTable {

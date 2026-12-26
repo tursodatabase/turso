@@ -21,6 +21,8 @@ A virtual table delegates row storage and retrieval to a module. The module dete
 
 An INSERT into a writable virtual table reads its rows from `VALUES`, a `SELECT` or `DEFAULT VALUES`, as for an ordinary table. It cannot have an `ON CONFLICT` (UPSERT) clause. Its `RETURNING` clause is computed from the values that the INSERT passes to the module, before the module writes the row, as in SQLite. So `rowid` is `-1` unless the INSERT gives one, `*` leaves out hidden columns, and a subquery does not see the new row. UPDATE and DELETE on a virtual table cannot have a `RETURNING` clause.
 
+ALTER TABLE of any table loads the schema of its database again, as in SQLite. Then each module connects its virtual tables again, so a module loses the rows that it keeps only in its table object.
+
 ### Clauses
 
 | Clause | Description |

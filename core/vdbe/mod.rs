@@ -1363,6 +1363,14 @@ pub struct ProgramState {
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
     /// are reset to this value.
     fk_deferred_violations_when_stmt_started: crate::connection::DeferredFkViolations,
+    /// For a write statement with a statement journal inside an explicit
+    /// transaction, the schema changes of the connection when the statement
+    /// began. If it fails, its rollback puts back the pages with the old
+    /// schema cookie, and then the connection loads again from them the
+    /// schemas that the statement changed. SQLite loads a schema again when
+    /// the next statement finds that the cookie in the file differs from the
+    /// cookie of the schema in memory (OP_Transaction).
+    schema_changes_at_start: Option<crate::connection::SchemaChanges>,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1398,6 +1406,10 @@ pub struct ProgramState {
     /// the error path rolls back the MVCC tx and restores `Pending` so the
     /// snapshot is taken at the first SUCCESSFUL statement instead.
     pub(crate) pending_fresh_tx: Option<(usize, bool)>,
+    /// The views that the CheckViews instruction before a RENAME COLUMN
+    /// could not prepare, each with the index of its database and the
+    /// message of its error, for the CheckViews after it.
+    views_unprepared_before_change: Vec<(usize, String, String)>,
 }
 
 /// Lets an `arc_swap::Cache` follow the MvStore slot of a database.
@@ -1490,6 +1502,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: Default::default(),
+            schema_changes_at_start: None,
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
             dialect_array_loops: None,
@@ -1515,6 +1528,7 @@ impl ProgramState {
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
+            views_unprepared_before_change: Vec::new(),
         }
     }
 
@@ -1735,6 +1749,7 @@ impl ProgramState {
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
         self.fk_deferred_violations_when_stmt_started = Default::default();
+        self.schema_changes_at_start = None;
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
@@ -1770,6 +1785,7 @@ impl ProgramState {
             subprogram_stmt_cache.clear();
         }
         self.pending_fresh_tx = None;
+        self.views_unprepared_before_change.clear();
     }
 
     /// The sequence counter of cursor `cursor_id`. The first call makes a
@@ -2196,7 +2212,7 @@ impl ProgramState {
     /// while FK bookkeeping still needs cleanup.
     fn end_statement(
         &mut self,
-        connection: &Connection,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
@@ -2220,6 +2236,7 @@ impl ProgramState {
                 "write statement kept changes that never reached its materialized views"
             );
         }
+        let schema_changes_at_start = self.schema_changes_at_start.take();
         // If begin_statement was never called, no savepoint/FK cleanup needed.
         if !self.has_stmt_transaction {
             return Ok(());
@@ -2323,6 +2340,15 @@ impl ProgramState {
                 // Mirrors SQLite's vdbeCloseStatement (vdbeaux.c:3243-3246).
                 connection
                     .restore_deferred_fk_violations(self.fk_deferred_violations_when_stmt_started);
+
+                // This comes after the counters are restored: a load that
+                // fails rolls back the transaction, which clears them.
+                let pager_err = match (pager_err, schema_changes_at_start) {
+                    (None, Some(at_start)) => connection
+                        .reload_schemas_after_statement_rollback(pager, at_start)
+                        .err(),
+                    (pager_err, _) => pager_err,
+                };
 
                 match pager_err {
                     Some(e) => Err(e),

@@ -4062,9 +4062,18 @@ pub(crate) fn describe_violated_key(conn: &Connection, mut error: LimboError) ->
                 Some(violated) => index.engine_name.as_deref() == Some(violated.name.as_str()),
                 // A rowid table's key has no index in core's schema.
                 None => index.engine_name.is_none(),
-            })
-            .expect("the index of a key has a class row");
-        violation.constraint_name = Some(index.relname.clone());
+            });
+        violation.constraint_name = match (index, &violation.index) {
+            (Some(index), _) => Some(index.relname.clone()),
+            // A statement that fails in a transaction block loads the schema
+            // again before its error comes here, so the index that CREATE
+            // UNIQUE INDEX made has no class row any more. An index that
+            // CREATE INDEX made has the name of its class row in core's
+            // schema. The index of a constraint has the name of the
+            // constraint in the violation.
+            (None, Some(violated)) => Some(violated.name.as_str().to_string()),
+            (None, None) => panic!("the key of a rowid table has a class row"),
+        };
     }
     let table = schema
         .get_table(namespace, table)

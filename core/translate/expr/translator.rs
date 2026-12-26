@@ -2448,10 +2448,16 @@ fn translate_raise_expr(
         unreachable!("translate_raise_expr expects Expr::Raise");
     };
     let in_trigger = program.trigger.is_some();
+    // SQLite refuses a RAISE outside a trigger only when it codes the query.
+    let outside_trigger = || {
+        resolver.codegen_check_error(crate::LimboError::ParseError(
+            "RAISE() may only be used within a trigger-program".to_string(),
+        ))
+    };
     match resolve_type {
         ResolveType::Ignore => {
             if !in_trigger {
-                crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
+                return Err(outside_trigger());
             }
             // RAISE(IGNORE): halt the trigger subprogram and skip the triggering row
             program.emit_insn(Insn::Halt {
@@ -2464,7 +2470,7 @@ fn translate_raise_expr(
         }
         ResolveType::Fail | ResolveType::Abort | ResolveType::Rollback => {
             if !in_trigger && *resolve_type != ResolveType::Abort {
-                crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
+                return Err(outside_trigger());
             }
 
             let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);

@@ -2295,3 +2295,106 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         "expected missing-table error, got: {err}"
     );
 }
+
+/// The row of a TEMP trigger does not name the database of its table. DROP
+/// TABLE main.t and DROP TRIGGER remove the TEMP trigger of main.t from the
+/// schema, and an interrupt can then stop the statement in a transaction.
+/// The load after the failed statement puts the trigger back from its row.
+/// It must give the trigger the database that it had, and not the TEMP table
+/// of the same name. A CREATE TEMP TRIGGER that an interrupt stops after it
+/// added the trigger to the schema leaves no trigger.
+#[test]
+fn interrupted_statement_keeps_the_table_of_a_temp_trigger() {
+    for statement in [
+        "DROP TABLE main.t",
+        "DROP TRIGGER tr",
+        "CREATE TEMP TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (-new.a); END",
+    ] {
+        let mut interrupted = 0;
+        for stop_at in 1u64.. {
+            let db = TempDatabase::new_empty();
+            let conn = db.connect_limbo();
+            conn.execute("CREATE TABLE t(a)").unwrap();
+            conn.execute("CREATE TABLE log(a)").unwrap();
+            conn.execute(
+                "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END",
+            )
+            .unwrap();
+            conn.execute("CREATE TEMP TABLE t(a)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            let steps = std::sync::atomic::AtomicU64::new(0);
+            conn.set_progress_handler(
+                1,
+                Some(Box::new(move || {
+                    steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == stop_at
+                })),
+            );
+            let result = conn.execute(statement);
+            conn.set_progress_handler(0, None);
+            if result.is_ok() {
+                break;
+            }
+            interrupted += 1;
+            let at = format!("{statement}: interrupt at step {stop_at}");
+            assert!(!conn.get_auto_commit(), "{at}");
+            conn.execute("INSERT INTO temp.t VALUES (1)").unwrap();
+            conn.execute("INSERT INTO main.t VALUES (2)").unwrap();
+            let log: Vec<(i64,)> = conn.exec_rows("SELECT a FROM log");
+            assert_eq!(log, vec![(2,)], "{at}");
+            conn.execute("COMMIT").unwrap();
+        }
+        assert!(interrupted > 0, "{statement}");
+    }
+}
+
+/// `interrupt()` stops a statement in a transaction after it changed the
+/// temp schema. The interrupt also stops the load of the schema after the
+/// failed statement, so the whole transaction rolls back. The rollback must
+/// give back the temp schema from before the transaction, as SQLite does,
+/// also when the statement stopped before it marked the temp schema as
+/// changed.
+#[test]
+fn interrupted_temp_schema_statement_keeps_the_temp_schema() {
+    for statement in [
+        "DROP TABLE temp.k",
+        "ALTER TABLE temp.k ADD COLUMN c",
+        "CREATE TEMP TABLE k2(x)",
+    ] {
+        let mut interrupted = 0;
+        for stop_at in 1u64.. {
+            let db = TempDatabase::new_empty();
+            let conn = db.connect_limbo();
+            conn.execute("CREATE TEMP TABLE k(a INTEGER PRIMARY KEY AUTOINCREMENT, b)")
+                .unwrap();
+            conn.execute("INSERT INTO temp.k(b) VALUES (10)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            let steps = std::sync::atomic::AtomicU64::new(0);
+            let interrupter = conn.clone();
+            conn.set_progress_handler(
+                1,
+                Some(Box::new(move || {
+                    if steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == stop_at {
+                        interrupter.interrupt();
+                    }
+                    false
+                })),
+            );
+            let result = conn.execute(statement);
+            conn.set_progress_handler(0, None);
+            if result.is_ok() {
+                break;
+            }
+            interrupted += 1;
+            let at = format!("{statement}: interrupt at step {stop_at}");
+            if !conn.get_auto_commit() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+            let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM temp.k");
+            assert_eq!(rows, vec![(1, 10)], "{at}");
+            conn.execute("INSERT INTO temp.k(b) VALUES (20)").unwrap();
+            let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM temp.k ORDER BY a");
+            assert_eq!(rows, vec![(1, 10), (2, 20)], "{at}");
+        }
+        assert!(interrupted > 0, "{statement}");
+    }
+}

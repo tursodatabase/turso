@@ -1,0 +1,654 @@
+@database :memory:
+
+# As in SQLite, RENAME COLUMN checks that each view still compiles after the
+# rename, also in the main database. A rename that makes a column of a view
+# ambiguous fails. The error text of Turso is not the text of SQLite, so the
+# pattern checks only the name of the view and the cause.
+test rename-column-that-makes-a-view-ambiguous-fails {
+    CREATE TABLE t(x);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT c FROM t, u;
+    ALTER TABLE t RENAME COLUMN x TO c;
+}
+expect error {
+    view v\b.*ambiguous column name: c
+}
+
+test rename-column-works-when-the-views-still-compile {
+    CREATE TABLE t(x);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1);
+    INSERT INTO u VALUES (2);
+    CREATE VIEW v AS SELECT x, c FROM t, u;
+    ALTER TABLE t RENAME COLUMN x TO y;
+    SELECT * FROM v;
+}
+expect {
+    1|2
+}
+
+# SQLite's rename test resolves only the names of each view. A view that
+# cannot be compiled for another reason, such as a function that the
+# connection does not have, an unknown collation, or a misused aggregate,
+# does not stop the rename, and the rename changes its SQL.
+test rename-column-works-while-a-view-does-not-compile {
+    CREATE TABLE t(a, b);
+    CREATE VIEW f AS SELECT nofunc(1);
+    CREATE VIEW g AS SELECT nofunc(a) FROM t;
+    CREATE VIEW h AS SELECT a FROM t ORDER BY a COLLATE nocoll;
+    CREATE VIEW m AS SELECT a FROM t WHERE count(*) > 0;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT name FROM pragma_table_info('t');
+    SELECT name FROM sqlite_schema WHERE type = 'view' AND sql LIKE '%q%' ORDER BY name;
+}
+expect {
+    q
+    b
+    g
+    h
+    m
+}
+
+# A view whose names do not resolve stops the rename, as in SQLite, also when
+# its names did not resolve before the rename.
+test rename-column-fails-while-a-view-reads-a-missing-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(y);
+    CREATE VIEW gone AS SELECT * FROM x;
+    DROP TABLE x;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    view gone\b.*no such table
+}
+
+# The binder does not resolve some column names that SQLite resolves, as
+# `main.v0.b` of a view `v0`. A view whose column name fails with the same
+# error before and after the rename is not broken by it, so it does not stop
+# the rename, as on main.
+test rename-column-works-while-a-view-has-a-column-name-that-fails-before-the-rename {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v0 AS SELECT b FROM t;
+    CREATE VIEW v AS SELECT main.v0.b FROM v0;
+    CREATE TABLE o(x);
+    ALTER TABLE o RENAME COLUMN x TO z;
+    SELECT name FROM pragma_table_info('o');
+}
+expect {
+    z
+}
+
+test rename-column-that-breaks-a-using-join-of-a-view-fails {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    CREATE VIEW j AS SELECT * FROM t JOIN u USING (a);
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    cannot join using column
+}
+
+# DROP COLUMN checks the views in the same way as RENAME COLUMN. A view that
+# cannot be compiled for another reason than its names does not stop the
+# drop, as in SQLite.
+test drop-column-works-while-a-view-does-not-compile {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE o(x);
+    CREATE VIEW v AS SELECT nofunc(x) FROM o;
+    CREATE VIEW f AS SELECT nofunc(1);
+    CREATE VIEW g AS SELECT nofunc(a) FROM t;
+    CREATE VIEW h AS SELECT a FROM t ORDER BY a COLLATE nocoll;
+    CREATE VIEW m AS SELECT a FROM t WHERE count(*) > 0;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+# A view that reads the dropped column stops the drop, also when it cannot be
+# compiled for another reason.
+test drop-column-that-a-view-with-an-unknown-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW g AS SELECT nofunc(a) FROM t;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    view g\b.*no such column: a
+}
+
+# As SQLite's rename test, the check resolves the names of a view after a
+# call that cannot be compiled: a call of a function that the connection does
+# not have, also in a subquery, or a call with a wrong number of arguments.
+test drop-column-that-a-view-reads-after-an-unknown-function-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT nofunc(a) FROM t WHERE c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-subquery-of-a-view-reads-after-an-unknown-function-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT (SELECT nofunc(a) FROM t WHERE c > 0) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-view-reads-after-a-call-with-wrong-arguments-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT abs(1, 2) FROM t WHERE c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test rename-column-that-makes-a-name-after-an-unknown-function-ambiguous-fails {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS SELECT nofunc(1) FROM t, u WHERE c > 0;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    view v\b.*ambiguous column name: c
+}
+
+# The check also resolves the names in each part of a call that cannot be
+# compiled: its ORDER BY, FILTER and window, also a named window. SQLite's
+# rename test does not check the call, and it resolves these names too.
+test drop-column-that-the-filter-of-an-unknown-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT nofunc(a) FILTER (WHERE c > 0) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-the-window-of-an-unknown-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT nofunc(a) OVER (PARTITION BY c) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-the-order-by-of-an-unknown-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT nofunc(a ORDER BY c) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-named-window-of-an-unknown-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT nofunc(a) OVER w FROM t WINDOW w AS (ORDER BY c);
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-the-window-of-a-function-that-is-not-a-window-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT abs(a) OVER (ORDER BY c) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-the-filter-of-a-misused-window-function-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT row_number() FILTER (WHERE c > 0) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-the-filter-of-a-misused-aggregate-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT a FROM t WHERE max(a) FILTER (WHERE c > 0) > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+# As SQLite's rename test resolves each name of a view, a view that reads the
+# dropped column stops the drop also when another error of the view comes
+# first, and when a statement does not compile the part that reads the
+# column, such as an unused WINDOW.
+test drop-column-that-a-view-reads-after-a-function-that-is-not-a-window-function-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT abs(a) OVER () FROM t WHERE c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-view-reads-after-a-window-function-without-over-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT row_number() FROM t WHERE c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-view-reads-after-a-misused-aggregate-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT a FROM t WHERE sum(a) > 0 AND c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+# SQLite's rename test does not look up the window of a call, so the check
+# resolves the names after a window name that no WINDOW clause defines too.
+test drop-column-that-a-view-reads-after-an-unknown-window-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT sum(a) OVER nowin, c FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-an-unused-window-of-a-view-reads-fails {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT a FROM t WINDOW w AS (ORDER BY c);
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+# RENAME COLUMN resolves these names in the same way.
+test rename-column-that-makes-a-name-after-a-misused-call-ambiguous-fails {
+    CREATE TABLE t(a, c);
+    CREATE TABLE u(x);
+    CREATE VIEW v AS SELECT abs(a) OVER () FROM t, u WHERE x > 0;
+    ALTER TABLE t RENAME COLUMN c TO x;
+}
+expect error {
+    view v\b.*ambiguous column name: x
+}
+
+test rename-column-that-makes-a-name-of-an-unused-window-ambiguous-fails {
+    CREATE TABLE t(a, c);
+    CREATE TABLE u(x);
+    CREATE VIEW v AS SELECT a FROM t, u WINDOW w AS (ORDER BY x);
+    ALTER TABLE t RENAME COLUMN c TO x;
+}
+expect error {
+    view v\b.*ambiguous column name: x
+}
+
+test rename-column-that-makes-a-name-after-an-unknown-window-ambiguous-fails {
+    CREATE TABLE t(a, c);
+    CREATE TABLE u(x);
+    CREATE VIEW v AS SELECT sum(a) OVER nowin, x FROM t, u;
+    ALTER TABLE t RENAME COLUMN c TO x;
+}
+expect error {
+    view v\b.*ambiguous column name: x
+}
+
+# Such views do not stop the drop of a column that they do not read.
+test drop-column-works-while-a-view-with-a-misused-call-does-not-read-it {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT abs(a) OVER () FROM t WHERE b > 0;
+    CREATE VIEW w AS SELECT a FROM t WHERE sum(a) > 0;
+    CREATE VIEW x AS SELECT sum(a) OVER nowin FROM t;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+# A view that reads the table only through * does not name the column, so it
+# does not stop the drop. It loses the column, as in SQLite.
+test drop-column-works-while-a-view-reads-the-table-through-a-star {
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES (1, 2, 3);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM w;
+}
+expect {
+    1|3
+}
+
+# The drop resolves the names of a view after the change, as SQLite's
+# rename test does. So a name that then names an alias of the result, or a
+# column of an enclosing query, does not stop the drop.
+test drop-column-works-while-a-view-name-then-names-an-alias {
+    CREATE TABLE t(a, c);
+    INSERT INTO t VALUES ('X', 1), ('x', 2), ('Y', 3);
+    CREATE VIEW v AS SELECT lower(a) AS c, count(*) FROM t GROUP BY c;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM v ORDER BY 1;
+}
+expect {
+    x|2
+    y|1
+}
+
+test drop-column-works-while-a-subquery-name-then-names-a-column-of-the-enclosing-query {
+    CREATE TABLE t(a, c);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (7);
+    CREATE VIEW v AS SELECT (SELECT c FROM t) FROM u;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM v;
+}
+expect {
+    7
+}
+
+test drop-column-works-while-view-names-then-name-aliases-in-other-clauses {
+    CREATE TABLE t(a, c);
+    INSERT INTO t VALUES ('x', 3);
+    CREATE VIEW v1 AS SELECT a AS c FROM t WHERE c > '';
+    CREATE VIEW v2 AS SELECT a AS c, count(*) FROM t GROUP BY a HAVING c > '';
+    CREATE VIEW v3 AS SELECT a AS c FROM t ORDER BY c || '';
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+}
+expect {
+    x
+    x|1
+    x
+}
+
+test drop-column-named-rowid-works-while-a-view-then-reads-the-rowid {
+    CREATE TABLE t(a, rowid);
+    INSERT INTO t VALUES (1, 3);
+    CREATE VIEW v AS SELECT rowid FROM t;
+    ALTER TABLE t DROP COLUMN rowid;
+    SELECT * FROM v;
+}
+expect {
+    1
+}
+
+test drop-column-works-while-an-unused-window-then-names-an-alias {
+    CREATE TABLE t(a, c);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT a AS c FROM t WINDOW w AS (ORDER BY c);
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM v;
+}
+expect {
+    1
+}
+
+test drop-column-works-while-an-unused-window-names-an-alias-with-a-subquery {
+    CREATE TABLE t(a, c);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT (SELECT 5) AS x, a FROM t WINDOW w AS (ORDER BY x);
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM v;
+}
+expect {
+    5|1
+}
+
+# After a call that it refuses, the binder resolves each name of the
+# statement, also in a subquery and after the ON clause of a join, as SQLite's
+# rename test does. So the dropped column stops the drop.
+test drop-column-that-a-view-reads-after-a-refused-call-in-a-from-subquery-fails {
+    CREATE TABLE t(a, c);
+    CREATE VIEW v AS SELECT x FROM (SELECT nofn(a) AS x FROM t) WHERE (SELECT c FROM t) > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test drop-column-that-a-view-reads-after-a-refused-call-in-an-on-clause-fails {
+    CREATE TABLE t(a, c);
+    CREATE TABLE u(b);
+    CREATE VIEW v AS SELECT b FROM u JOIN t ON nofn(u.b) WHERE t.c > 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: t.c
+}
+
+# A view whose names do not resolve stops the drop, as in SQLite.
+test drop-column-fails-while-a-view-reads-a-missing-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(y);
+    CREATE VIEW gone AS SELECT * FROM x;
+    DROP TABLE x;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    view gone\b.*no such table
+}
+
+# Any other error of a view stops the drop, as in SQLite, also when the view
+# does not read the table, because the drop cannot then check the names of
+# the view.
+test drop-column-fails-while-a-view-has-a-compound-select-with-different-numbers-of-columns {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT t.c FROM t, (SELECT 1 UNION SELECT 1, 2) AS u;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*SELECTs to the left and right of UNION do not have the same number of result columns
+}
+
+test drop-column-fails-while-a-view-of-another-table-has-an-error {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW u AS SELECT 1 UNION SELECT 1, 2;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view u\b.*SELECTs to the left and right of UNION do not have the same number of result columns
+}
+
+# SQLite's rename test also finds an INDEXED BY of an index that does not
+# exist, and a misused row value, after the names of a view resolve. So such a
+# view stops the drop, as on main and in SQLite, also when it does not read
+# the table.
+test drop-column-fails-while-a-view-has-an-indexed-by-of-a-missing-index {
+    CREATE TABLE t(a, c);
+    CREATE VIEW v AS SELECT a FROM t INDEXED BY i;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such index: i
+}
+
+test drop-column-fails-while-a-view-has-a-misused-row-value {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE o(x, y);
+    CREATE VIEW v AS SELECT x FROM o WHERE (x, y) = (1, 2, 3);
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*row value misused
+}
+
+test drop-column-fails-while-a-view-has-a-misused-row-value-in-between {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE o(x, y);
+    CREATE VIEW v AS SELECT x FROM o WHERE (x, y) BETWEEN 1 AND 2;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*row value misused
+}
+
+# SQLite's rename test does not code a view, so it does not find an error
+# that SQLite finds only when it runs the view. Such a view does not stop the
+# drop, also when the drop makes the error, as ORDER BY 2 of a view that
+# reads the table with *.
+test drop-column-works-while-it-puts-an-order-by-number-of-a-temp-view-past-the-last-column {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT * FROM t ORDER BY 2;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test drop-column-works-while-temp-views-have-errors-that-sqlite-finds-when-it-runs-them {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(p, q);
+    CREATE TEMP VIEW v1 AS SELECT a FROM t GROUP BY 2;
+    CREATE TEMP VIEW v2 AS SELECT a FROM t WHERE a IN (SELECT a, b FROM t);
+    CREATE TEMP VIEW v3 AS SELECT a FROM t WHERE a IN t;
+    CREATE TEMP VIEW v4 AS SELECT (a, b) FROM t;
+    CREATE TEMP VIEW v5 AS SELECT a MATCH 'x' FROM t;
+    CREATE TEMP VIEW v6 AS SELECT a COLLATE nocol FROM t;
+    CREATE TEMP VIEW v7 AS SELECT raise(ignore) FROM t;
+    CREATE TEMP VIEW v8 AS SELECT a FROM t WHERE a IN ((1, 2)) ORDER BY (a, b);
+    CREATE VIEW v9 AS SELECT (SELECT a, b FROM t) FROM t LIMIT (1, 2);
+    CREATE TEMP VIEW v10 AS SELECT a FROM t WHERE a MATCH 'x';
+    CREATE TEMP VIEW v11 AS SELECT a FROM t WHERE NOT (a MATCH 'x') OR a = 1;
+    CREATE TEMP VIEW v12 AS SELECT a FROM t WHERE RAISE(IGNORE);
+    ALTER TABLE z DROP COLUMN q;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    p
+}
+
+# As in SQLite, a database name before the name of a view names the
+# database of the view, so such a name does not stop the drop.
+test drop-column-works-while-a-temp-view-names-a-column-of-a-view-with-its-database {
+    CREATE TABLE t(a);
+    CREATE TABLE z(p, q);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP VIEW w AS SELECT main.v.a FROM v;
+    ALTER TABLE z DROP COLUMN q;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    p
+}
+
+# SQLite finds a column number of ORDER BY below 1, and row values of
+# different sizes in a comparison, when it resolves names. Such a view stops
+# the drop, also when an error that SQLite finds only when it runs the view
+# comes before it.
+test drop-column-fails-while-a-temp-view-has-an-order-by-number-below-1 {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT a FROM t ORDER BY 0;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test drop-column-fails-while-a-temp-view-compares-row-values-after-a-row-value-result-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT (a, b) FROM t WHERE a IN (SELECT a, b FROM t) AND (a, b) = 1;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*row value misused
+}
+
+# A call with the wrong number of arguments is a call that SQLite's rename
+# test does not check, so such a view does not stop the drop.
+test drop-column-works-while-a-view-calls-a-function-with-wrong-arguments {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW w AS SELECT abs(a, b) FROM t;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+# SQLite's rename test checks the second argument of likelihood(), and it
+# refuses an aggregate in GROUP BY. In that test, a window function without
+# OVER is an aggregate. Such a view stops the drop, also of a column of
+# another table, as in SQLite and on main.
+test drop-column-fails-while-a-view-calls-likelihood-with-no-probability {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT (SELECT likelihood(a, 2)) FROM t;
+    CREATE TABLE o(x, y);
+    ALTER TABLE o DROP COLUMN y;
+}
+expect error {
+    view v\b.*second argument to likelihood\(\) must be a constant between 0.0 and 1.0
+}
+
+test drop-column-fails-while-a-view-groups-by-a-window-function-without-over {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t GROUP BY abs(row_number());
+    CREATE TABLE o(x, y);
+    ALTER TABLE o DROP COLUMN y;
+}
+expect error {
+    view v\b.*(aggregate functions are not allowed in the GROUP BY clause|misuse of window function row_number)
+}
+
+test drop-column-works-while-a-view-groups-by-a-window-function-with-over {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t GROUP BY row_number() OVER ();
+    CREATE VIEW w AS SELECT likelihood(a, 0.5) FROM t WHERE row_number() > 0;
+    CREATE TABLE o(x, y);
+    ALTER TABLE o DROP COLUMN y;
+    SELECT name FROM pragma_table_info('o');
+}
+expect {
+    x
+}
+
+# A TEMP view can read a table of any database, so the check reads the views
+# of temp too, as SQLite does. A drop of a column that a TEMP view reads
+# fails, also when the table is in another database.
+test drop-column-fails-while-a-temp-view-reads-the-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT c FROM t;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view v\b.*no such column: c
+}
+
+test rename-column-fails-when-it-makes-a-temp-view-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(q);
+    CREATE TEMP VIEW v AS SELECT a FROM t, u;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    view v\b.*ambiguous column name: q
+}
+
+test drop-column-fails-while-a-temp-view-reads-a-missing-table {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW w AS SELECT * FROM nosuch;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    view w\b.*no such table: nosuch
+}

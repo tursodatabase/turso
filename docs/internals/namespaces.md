@@ -65,7 +65,7 @@ The resolver (`core/translate/emitter/mod.rs`) turns a written name into a `Name
 Once resolved, the namespace travels with the object through the planner and into the bytecode:
 
 - `JoinedTable` and `OuterQueryReference` in `core/translate/plan.rs` have a `namespace: NamespaceRef`, so two tables named `users` in two schemas are different tables in a plan.
-- The opcodes that change the schema in memory (`DropTable`, `DropView`, `DropIndex`, `DropTrigger`, `DropSequence`, `AddNamespace`, `DropNamespace`, `RenameTable`, `DropColumn`, `AddColumnData`, `AlterColumnData`) and the sequence opcodes have a `namespace: NamespaceId` next to the database id.
+- The opcodes that change the schema in memory (`DropTable`, `DropView`, `DropIndex`, `DropTrigger`, `DropSequence`, `AddNamespace`, `DropNamespace`, `RenameTable`), `CheckViews` and the sequence opcodes have a `namespace: NamespaceId` next to the database id.
 - A foreign key records the namespace of its parent table (`ForeignKey::parent_namespace`), so a table of one schema can reference a table of another, and the checks that find the foreign keys referencing a table scan every namespace.
 - Analyze statistics are keyed by `(NamespaceId, table name)`.
 
