@@ -411,7 +411,7 @@ impl Future for Execute {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         loop {
-            match self.stmt.step(0, cx)? {
+            match self.stmt.step(false, cx)? {
                 Poll::Ready(Some(_)) => continue,
                 Poll::Ready(None) => {
                     let n_change = self.stmt.inner.lock().unwrap().n_change();
@@ -424,10 +424,14 @@ impl Future for Execute {
 }
 
 impl Statement {
-    fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
+    /// Steps the statement. If `read_row` is false, a returned [`Row`] has no values.
+    fn step(&self, read_row: bool, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
+                // The step can prepare the statement again after a schema change, and that
+                // can change the number of columns.
+                let columns = if read_row { stmt.column_count() } else { 0 };
                 let mut values = smallvec::SmallVec::with_capacity(columns);
                 for i in 0..columns {
                     let value = stmt.row_value(i)?;
