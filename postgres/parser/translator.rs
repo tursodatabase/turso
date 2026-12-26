@@ -9738,15 +9738,18 @@ fn function_name(
     let names = extract_key_columns(names)?;
     // PostgreSQL encodes a system function name (`pg_catalog.extract` for
     // `EXTRACT(...)`) as one string holding the dot, so a single part with
-    // exactly one dot splits into schema and name — for SQL-syntax calls
-    // only. A written `"a.b"(...)` keeps the refusal below.
+    // exactly one dot splits into schema and name — for SQL-syntax calls,
+    // and for a `pg_catalog` schema part (the deparser prints stored
+    // expressions back as `"pg_catalog.extract"(...)`, which re-parses as
+    // one dotted part). A written `"a.b"(...)` keeps the refusal below.
     let single_dotted: Option<(String, String)> = match names.as_slice() {
-        [name] if sql_syntax_call => name
+        [name] => name
             .split_once(QUALIFIED_FUNCTION_NAME_SEPARATOR)
             .filter(|(schema, func)| {
                 !schema.is_empty()
                     && !func.is_empty()
                     && !func.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+                    && (sql_syntax_call || *schema == "pg_catalog")
             })
             .map(|(schema, func)| (schema.to_string(), func.to_string())),
         _ => None,
