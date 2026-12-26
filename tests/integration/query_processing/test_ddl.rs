@@ -1066,3 +1066,123 @@ fn view_that_joins_a_view_on_a_column_outside_its_list_does_not_stop_the_open() 
     assert!(conn.execute("SELECT * FROM w").is_err());
     conn.execute("DROP VIEW w").unwrap();
 }
+
+/// The schema load reads the rows of `sqlite_schema` in rowid order, and the
+/// row of a view can come before the row of a table or a view that it reads,
+/// as after DROP TABLE and CREATE TABLE of the table. The load builds each
+/// view after all rows, so the view gets the columns that it reads, as in
+/// SQLite. Before, the view got one column named `*`. Views that read each
+/// other in a cycle do not stop the load, as in SQLite: only a statement that
+/// reads them fails.
+#[test]
+fn view_before_the_rows_that_it_reads_gets_their_columns_at_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_before_its_table.db");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE t(a, b)",
+            "CREATE VIEW v AS SELECT * FROM t",
+            "CREATE VIEW w AS SELECT * FROM v",
+            "DROP VIEW v",
+            "CREATE VIEW v AS SELECT * FROM t",
+            "DROP TABLE t",
+            "CREATE TABLE t(a, b)",
+            "CREATE VIEW c2 AS SELECT 1 AS x",
+            "CREATE VIEW c1 AS SELECT * FROM c2",
+            "DROP VIEW c2",
+            "CREATE VIEW c2 AS SELECT * FROM c1",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    for view in ["v", "w"] {
+        let columns: Vec<(String,)> =
+            conn.exec_rows(&format!("SELECT name FROM pragma_table_info('{view}')"));
+        assert_eq!(columns, vec![("a".into(),), ("b".into(),)], "{view}");
+    }
+    conn.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+    let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT * FROM w");
+    assert_eq!(rows, vec![(1, 2)]);
+    assert!(conn.execute("SELECT * FROM c1").is_err());
+}
+
+/// As in SQLite, a view that cannot be read does not stop the open: only a
+/// statement that reads the view fails. After `t2` is made, the NATURAL join
+/// of `v` finds two columns named `a`. After `t4` is made again without `a`,
+/// the USING column of `u` is missing.
+#[test]
+fn view_that_cannot_be_read_does_not_stop_the_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_that_cannot_be_read.db");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE t1(a)",
+            "CREATE TABLE t3(a)",
+            "CREATE VIEW v AS SELECT * FROM t1, t2 NATURAL FULL JOIN t3",
+            "CREATE TABLE t2(a)",
+            "CREATE TABLE t4(a)",
+            "CREATE VIEW u AS SELECT * FROM t1 JOIN t4 USING (a)",
+            "DROP TABLE t4",
+            "CREATE TABLE t4(b)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT 7");
+    assert_eq!(rows, vec![(7,)]);
+    for (view, error) in [
+        ("v", "ambiguous reference to a in USING()"),
+        (
+            "u",
+            "cannot join using column a - column not present in both tables",
+        ),
+    ] {
+        let Err(actual) = conn.execute(format!("SELECT * FROM {view}")) else {
+            panic!("SELECT * FROM {view} must fail");
+        };
+        assert!(actual.to_string().contains(error), "{view}: {actual}");
+        conn.execute(format!("DROP VIEW {view}")).unwrap();
+    }
+}
+
+/// As in SQLite, two schema rows for one view make the schema malformed, also
+/// when the case of their names differs.
+#[test]
+fn two_rows_for_one_view_stop_the_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("two_rows_for_one_view.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE VIEW v AS SELECT 1 AS x;
+             PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_schema
+              VALUES ('view', 'V', 'V', 0, 'CREATE VIEW V AS SELECT 2 AS x');",
+        )
+        .unwrap();
+    drop(sqlite);
+    let result = Database::open_file_with_flags(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    );
+    let Err(LimboError::DuplicateTable(error)) = result else {
+        panic!("the open must fail with a duplicate view");
+    };
+    assert_eq!(error, "view V already exists");
+}
