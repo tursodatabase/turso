@@ -76,8 +76,17 @@ Renaming a column updates all references to the column in:
 - Indexes that reference the column (including expression indexes)
 - The `weights` option of FTS indexes
 - Triggers that reference the column
+- Views that reference the column
 - CHECK constraints that reference the column
 - Foreign key constraint definitions
+
+A view or a trigger can also read the column through another view or a subquery. A column of that view or subquery that has the name of the renamed column takes the new name, and the references to it change too. A column that an alias or a column list names keeps its name, as in SQLite. SQLite does not change a view or a trigger that reads the column through another view, and refuses the rename. In a trigger, a column of a subquery in a FROM clause can also take the new name from `NEW`, `OLD` or a column of an outer SELECT, as `new.a` in `(SELECT new.a) AS s`. A name of the column through that subquery, such as `s.a`, then names no column, and the rename fails, as in SQLite.
+
+The rename finds the table of each name of a view or a trigger as SQLite does. A name with a database qualifier, such as `main.t.a`, names a column of a table of that database only. A TEMP view or trigger reads a table without a database qualifier from temp, else from main. A CTE hides a table with the same name in each SELECT inside the SELECT of its WITH clause, and in the SELECT of each CTE of that clause: of an earlier CTE, and its own SELECT, which the recursive SELECT of a recursive CTE reads. A subquery in a FROM clause reads the tables of the SELECTs around its SELECT, and the SELECT of a CTE reads the tables of the SELECTs around the SELECT of its WITH clause. A subquery in an UPDATE, a DELETE or the DO UPDATE of an upsert of a trigger reads the table of that statement. A name of a column that a NATURAL join or a USING clause shares names the column of the leftmost table that has it, or of the rightmost table after a RIGHT JOIN. A FULL JOIN merges these columns into one value, and the rename keeps a name of that value. As in SQLite, a name without a table name in WHERE, GROUP BY, HAVING, ORDER BY, a WINDOW clause or an ON term names a result alias of its SELECT when no table of that SELECT has the column, before the tables of the SELECTs around it, also in a subquery there. The rename keeps such a name.
+
+In a TEMP view, a name of a column of a table of an attached database keeps its name when it has no table name, such as `a` in `SELECT a FROM aux1.t`, because the rename does not know the columns of that table. SQLite renames it.
+
+An ORDER BY term of a view or trigger that names an alias of the result keeps its name, as in SQLite. A term that names a column of a `*` takes the new name when that column takes it and no column has the old name after the rename, so that the term still sorts by the same column. SQLite keeps such a term and refuses the rename, because the term then names no column. When another column still has the old name, the term stays, as in SQLite, and then sorts by that column.
 
 ### Restrictions
 
@@ -85,8 +94,17 @@ A column rename fails if:
 
 - The column does not exist in the table.
 - The new column name conflicts with an existing column in the same table.
-- A trigger on the table uses a qualified reference (e.g., `table_name.column_name`) to the column in its body.
-- A trigger's WHEN clause references the column.
+- A trigger's WHEN clause names the column without `NEW.` or `OLD.`, and no FROM item of a subquery around that name has the column. SQLite also refuses such a name, because it refers to no column.
+- A view or a trigger reads the column through a view, a subquery or a CTE that already has another column with the new name. A name of the renamed column would then read that other column. SQLite refuses this rename too, because it does not change a name that reads the column through a view or a subquery.
+- A view or a trigger names the column through a view, a subquery or a CTE, and with the new name, that name would read another column. This occurs when:
+  - A NATURAL join joins that item on the column, which it would no longer do, or on the new name, which it did not do before.
+  - Another FROM item comes first in the lookup of the new name, as `w` with a column `c` in `(SELECT max(d) FROM w WHERE c > a)` when `a` is renamed to `c`.
+  - Two FROM items would have the new name.
+
+  SQLite does not change such a name, so it refuses most of these renames too. But SQLite accepts the rename when the name has no qualifier and the other side of the NATURAL join has a column with the old name. The name then reads that column, as `a` in `SELECT a FROM v NATURAL JOIN u` when `u` has a column `a`.
+- A view or a trigger names the column through a view, a subquery or a CTE, and another name of that view or trigger already has the new name and would read another column after the rename. An example is `d` in `SELECT (SELECT max(v.a + d) FROM v) FROM u` when the column `a` of `v` takes the name `d`. SQLite refuses this rename too, because it does not change `v.a`.
+- The new name makes a name ambiguous: a name of the column, as `a` in `SELECT a FROM t, w` when `w` has a column with the new name, or a name that already has the new name, as `c` in `SELECT c FROM t, w` when `w` has a column `c`. SQLite refuses this rename too. Unlike SQLite, the rename also fails for such a name in a CTE that no SELECT reads. SQLite does not read that CTE, so it renames the column.
+- A USING clause of a view or a trigger names the column, and a side of the join would not have the column after the rename, because the rename does not change the names of a USING clause, as in SQLite. As in SQLite, the joined table must have the column, and one table on the left of the join. So the rename fails when the joined table reads the column from the renamed table, or from a view, a subquery or a CTE whose column takes the new name, or when each table on the left that has the column reads it so. Unlike SQLite, the rename also fails for such a USING clause in a CTE that no SELECT reads. SQLite does not read that CTE, so it renames the column.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
@@ -214,6 +232,10 @@ A column cannot be dropped if any of the following conditions are true:
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
 When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
+
+A trigger can also read the column through a view, as `SELECT b FROM v` when `v` is `SELECT * FROM t`. The drop then fails, as in SQLite. A trigger that reads only other columns of a view does not stop the drop.
+
+As in SQLite, after the drop, a name of the column in a SELECT of a trigger can name a result alias of that SELECT when no table of the SELECT has the column. This is true in WHERE, GROUP BY, HAVING, ORDER BY, a WINDOW clause and an ON term. The drop then succeeds. As in SQLite, the drop fails when such a name names the alias of a window function outside ORDER BY, or when a GROUP BY term is the alias of an aggregate.
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
