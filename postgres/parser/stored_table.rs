@@ -14,59 +14,105 @@ use crate::{parse_stored_table, ParseError};
 pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, ParseError> {
     let mut create = stored_create_table(stored)?;
     let mut parsed = parse_stored_table(statement)?;
-    let cmd = match parsed.protobuf.stmts.as_mut_slice() {
+    let cmds = match parsed.protobuf.stmts.as_mut_slice() {
         [raw] => match raw.stmt.as_mut().and_then(|stmt| stmt.node.as_mut()) {
-            Some(NodeEnum::AlterTableStmt(alter)) => match alter.cmds.as_mut_slice() {
-                [Node {
-                    node: Some(NodeEnum::AlterTableCmd(cmd)),
-                }] => Some(cmd),
-                _ => None,
-            },
+            Some(NodeEnum::AlterTableStmt(alter)) => Some(&mut alter.cmds),
             _ => None,
         },
         _ => None,
     };
-    let Some(cmd) = cmd else {
+    let Some(cmds) = cmds else {
         return Err(ParseError::internal_error(format!(
             "the change of a stored table is not one ALTER TABLE command: {statement}"
         )));
     };
-    match AlterTableType::try_from(cmd.subtype) {
-        Ok(AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint) => {
-            let Some(definition) = cmd.def.take() else {
-                return Err(ParseError::internal_error(
-                    "ALTER TABLE ADD has no definition",
-                ));
-            };
-            create.table_elts.push(*definition);
-        }
-        Ok(AlterTableType::AtDropColumn) => {
-            let columns = create.table_elts.len();
-            create
-                .table_elts
-                .retain(|element| match element.node.as_ref() {
-                    Some(NodeEnum::ColumnDef(column)) => column.colname != cmd.name,
-                    // PostgreSQL drops a foreign key with one of its columns.
-                    Some(NodeEnum::Constraint(constraint)) => {
-                        constraint.contype != ConstrType::ConstrForeign as i32
-                            || !constraint
-                                .fk_attrs
-                                .iter()
-                                .any(|key| string_value(key) == Some(cmd.name.as_str()))
+    if cmds.is_empty() {
+        return Err(ParseError::internal_error(format!(
+            "the change of a stored table is not one ALTER TABLE command: {statement}"
+        )));
+    }
+    // One ALTER TABLE with several subcommands runs as one statement per
+    // subcommand (see the translator's split into postreqs), and each run
+    // rewrites the stored text from the original statement. Applying every
+    // subcommand each time must therefore be idempotent: a column or
+    // constraint the stored text already has is not added again, and a
+    // dropped column that is already gone is not an error. A single
+    // subcommand keeps the strict errors.
+    let single = cmds.len() == 1;
+    for node in cmds.iter_mut() {
+        let Some(Node {
+            node: Some(NodeEnum::AlterTableCmd(cmd)),
+        }) = Some(node)
+        else {
+            return Err(ParseError::internal_error(format!(
+                "the change of a stored table is not one ALTER TABLE command: {statement}"
+            )));
+        };
+        match AlterTableType::try_from(cmd.subtype) {
+            Ok(AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint) => {
+                let Some(definition) = cmd.def.take() else {
+                    return Err(ParseError::internal_error(
+                        "ALTER TABLE ADD has no definition",
+                    ));
+                };
+                let already_present = match definition.node.as_ref() {
+                    Some(NodeEnum::ColumnDef(column)) => {
+                        create
+                            .table_elts
+                            .iter()
+                            .any(|element| match element.node.as_ref() {
+                                Some(NodeEnum::ColumnDef(existing)) => {
+                                    existing.colname == column.colname
+                                }
+                                _ => false,
+                            })
                     }
-                    _ => true,
-                });
-            if create.table_elts.len() == columns {
-                return Err(ParseError::internal_error(format!(
-                    "the stored text of the table has no column \"{}\"",
-                    cmd.name
-                )));
+                    Some(NodeEnum::Constraint(constraint)) => {
+                        !constraint.conname.is_empty()
+                            && create
+                                .table_elts
+                                .iter()
+                                .any(|element| match element.node.as_ref() {
+                                    Some(NodeEnum::Constraint(existing)) => {
+                                        existing.conname == constraint.conname
+                                    }
+                                    _ => false,
+                                })
+                    }
+                    _ => false,
+                };
+                if !already_present {
+                    create.table_elts.push(*definition);
+                }
             }
-        }
-        _ => {
-            return Err(ParseError::not_supported(
-                "this ALTER TABLE command for the stored text of a table",
-            ))
+            Ok(AlterTableType::AtDropColumn) => {
+                let columns = create.table_elts.len();
+                create
+                    .table_elts
+                    .retain(|element| match element.node.as_ref() {
+                        Some(NodeEnum::ColumnDef(column)) => column.colname != cmd.name,
+                        // PostgreSQL drops a foreign key with one of its columns.
+                        Some(NodeEnum::Constraint(constraint)) => {
+                            constraint.contype != ConstrType::ConstrForeign as i32
+                                || !constraint
+                                    .fk_attrs
+                                    .iter()
+                                    .any(|key| string_value(key) == Some(cmd.name.as_str()))
+                        }
+                        _ => true,
+                    });
+                if create.table_elts.len() == columns && single {
+                    return Err(ParseError::internal_error(format!(
+                        "the stored text of the table has no column \"{}\"",
+                        cmd.name
+                    )));
+                }
+            }
+            _ => {
+                return Err(ParseError::not_supported(
+                    "this ALTER TABLE command for the stored text of a table",
+                ))
+            }
         }
     }
     print_create_table(create)
@@ -537,6 +583,21 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn alter_stored_table_applies_multiple_subcommands_idempotently() {
+        // A multi-subcommand ALTER runs once per subcommand against the
+        // original statement text, so applying it twice must not duplicate
+        // the added column.
+        let stored = format!("CREATE TABLE {T} (id int PRIMARY KEY)");
+        let statement = "ALTER TABLE t ADD COLUMN a int, ADD COLUMN b text";
+        let once = alter_stored_table(&stored, statement).unwrap();
+        assert_eq!(
+            once,
+            format!("CREATE TABLE {T} (id int PRIMARY KEY, a int, b text)")
+        );
+        assert_eq!(alter_stored_table(&once, statement).unwrap(), once);
     }
 
     #[test]
