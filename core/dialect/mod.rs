@@ -93,6 +93,8 @@ pub enum UpdateClause {
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
     pub connection: &'a Arc<Connection>,
+    /// The byte limits of the statement that calls the function.
+    pub limits: crate::SqlLimits,
     pub io: &'a dyn IO,
     /// The statement's clock: every function of one step sees the same time.
     pub clock: &'a dyn Clock,

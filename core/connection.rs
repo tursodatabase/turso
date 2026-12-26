@@ -39,8 +39,8 @@ use crate::{
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
     EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
-    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
-    WalAutoActions, WallClockInstant,
+    QueryMode, Result, Schema, SqlLimits, Statement, SyncMode, TransactionMode, Trigger, Value,
+    VirtualTable, WalAutoActions, WallClockInstant,
 };
 use crate::{is_memory_like, turso_assert};
 use crate::{MAIN_DB_ID, TEMP_DB_ID};
@@ -727,6 +727,8 @@ pub struct Connection {
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     query_timeout_ms: AtomicU64,
+    /// Byte limits for values and rows that this connection produces.
+    sql_limits: RwLock<SqlLimits>,
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
     interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
@@ -980,6 +982,7 @@ impl Connection {
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
+            sql_limits: RwLock::new(SqlLimits::new()),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             full_column_names: CompiledFlag::new(false),
@@ -5095,6 +5098,18 @@ impl Connection {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
         }
+    }
+
+    /// Set the byte limits that this connection applies to the values and
+    /// rows that its statements produce. A `None` field restores the engine
+    /// default. The engine's maximum value size still applies.
+    pub fn set_sql_limits(&self, limits: SqlLimits) {
+        *self.sql_limits.write() = limits;
+    }
+
+    /// Return the byte limits of this connection.
+    pub fn get_sql_limits(&self) -> SqlLimits {
+        *self.sql_limits.read()
     }
 
     /// Sets the maximum duration a statement is allowed to run.

@@ -66,6 +66,8 @@ mod functions;
 mod incremental;
 mod incremental_blob;
 pub use incremental_blob::Blob;
+mod limits;
+pub use limits::SqlLimits;
 mod info;
 #[cfg(all(feature = "json", not(any(feature = "fuzz", feature = "bench"))))]
 mod json;

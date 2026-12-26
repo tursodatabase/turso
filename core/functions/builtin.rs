@@ -4,8 +4,10 @@
 use crate::dialect::ScalarFuncContext;
 use crate::functions::datetime::exec_date_time_function;
 use crate::functions::math::{exec_gcd, exec_lcm};
-use crate::functions::printf::exec_printf;
-use crate::functions::string::{exec_lpad, exec_repeat, exec_rpad};
+use crate::functions::printf::exec_printf_values_with_limit;
+use crate::functions::string::{
+    exec_lpad_with_limit, exec_repeat_with_limit, exec_rpad_with_limit,
+};
 use crate::info;
 #[cfg(feature = "json")]
 use crate::json;
@@ -394,6 +396,7 @@ pub fn call_builtin_scalar(
     args: &[Register],
 ) -> crate::Result<Value> {
     let connection = context.connection;
+    let limit = context.limits.value_bytes();
     match func {
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {
             unreachable!("{func} is compiled to jumps, not Function")
@@ -411,16 +414,18 @@ pub fn call_builtin_scalar(
             let Value::Text(cast_type) = args[1].get_value() else {
                 unreachable!("Cast with non-text type");
             };
-            Ok(args[0].get_value().exec_cast(cast_type.as_str())?)
+            Ok(args[0]
+                .get_value()
+                .exec_cast_with_limit(cast_type.as_str(), limit)?)
         }
         ScalarFunc::Changes => Ok(Value::from_i64(connection.changes.load(Ordering::SeqCst))),
         ScalarFunc::Char => Ok(Value::exec_char(args.iter().map(|reg| reg.get_value()))),
-        ScalarFunc::Concat => Ok(Value::exec_concat_strings(
-            args.iter().map(|reg| reg.get_value()),
-        )),
-        ScalarFunc::ConcatWs => Ok(Value::exec_concat_ws(
-            args.iter().map(|reg| reg.get_value()),
-        )),
+        ScalarFunc::Concat => {
+            Value::exec_concat_strings_with_limit(args.iter().map(|reg| reg.get_value()), limit)
+        }
+        ScalarFunc::ConcatWs => {
+            Value::exec_concat_ws_with_limit(args.iter().map(|reg| reg.get_value()), limit)
+        }
         ScalarFunc::Glob => {
             if args.len() != 2 {
                 mark_unlikely();
@@ -441,10 +446,15 @@ pub fn call_builtin_scalar(
             };
             Ok(Value::from_i64(matches as i64))
         }
-        ScalarFunc::Instr => Ok(match args[0].get_value().exec_instr(args[1].get_value()) {
-            Value::Numeric(Numeric::Integer(i)) => Value::from_i64(i),
-            _ => Value::Null,
-        }),
+        ScalarFunc::Instr => Ok(
+            match args[0]
+                .get_value()
+                .exec_instr_with_limit(args[1].get_value(), limit)?
+            {
+                Value::Numeric(Numeric::Integer(i)) => Value::from_i64(i),
+                _ => Value::Null,
+            },
+        ),
         ScalarFunc::LastInsertRowid => Ok(Value::from_i64(connection.last_insert_rowid())),
         ScalarFunc::Like => {
             let pattern_value = args[0].get_value();
@@ -560,20 +570,21 @@ pub fn call_builtin_scalar(
             let result = match func {
                 ScalarFunc::Sign => reg_value.exec_sign(),
                 ScalarFunc::Abs => Some(reg_value.exec_abs()?),
-                ScalarFunc::Lower => reg_value.exec_lower(),
-                ScalarFunc::Upper => reg_value.exec_upper(),
+                ScalarFunc::Lower => reg_value.exec_lower_with_limit(limit)?,
+                ScalarFunc::Upper => reg_value.exec_upper_with_limit(limit)?,
                 ScalarFunc::Length => Some(reg_value.exec_length()),
                 ScalarFunc::OctetLength => Some(reg_value.exec_octet_length()),
                 ScalarFunc::Subtype => Some(reg_value.exec_subtype()),
                 ScalarFunc::Typeof => Some(reg_value.exec_typeof()),
                 ScalarFunc::Unicode => Some(reg_value.exec_unicode()),
                 ScalarFunc::Unistr => Some(reg_value.exec_unistr()?),
-                ScalarFunc::Quote => Some(reg_value.exec_quote()),
-                ScalarFunc::UnistrQuote => Some(reg_value.exec_unistr_quote()),
-                ScalarFunc::RandomBlob => {
-                    Some(reg_value.exec_randomblob(|dest| context.io.fill_bytes(dest))?)
-                }
-                ScalarFunc::ZeroBlob => Some(reg_value.exec_zeroblob()?),
+                ScalarFunc::Quote => Some(reg_value.exec_quote_with_limit(limit)?),
+                ScalarFunc::UnistrQuote => Some(reg_value.exec_unistr_quote_with_limit(limit)?),
+                ScalarFunc::RandomBlob => Some(
+                    reg_value
+                        .exec_randomblob_with_limit(|dest| context.io.fill_bytes(dest), limit)?,
+                ),
+                ScalarFunc::ZeroBlob => Some(reg_value.exec_zeroblob_with_limit(limit)?),
                 ScalarFunc::Soundex => Some(reg_value.exec_soundex()),
                 _ => unreachable!(),
             };
@@ -582,7 +593,7 @@ pub fn call_builtin_scalar(
                 None => Value::Null,
             })
         }
-        ScalarFunc::Hex => Ok(args[0].get_value().exec_hex()),
+        ScalarFunc::Hex => args[0].get_value().exec_hex_with_limit(limit),
         ScalarFunc::Unhex => {
             let ignored_chars = if args.len() == 2 { args.get(1) } else { None };
             Ok(args[0]
@@ -614,21 +625,21 @@ pub fn call_builtin_scalar(
         )),
         ScalarFunc::Trim => {
             let pattern_value = if args.len() == 2 { args.get(1) } else { None };
-            Ok(args[0]
+            args[0]
                 .get_value()
-                .exec_trim(pattern_value.map(|x| x.get_value())))
+                .exec_trim_checked(pattern_value.map(|x| x.get_value()), limit)
         }
         ScalarFunc::LTrim => {
             let pattern_value = if args.len() == 2 { args.get(1) } else { None };
-            Ok(args[0]
+            args[0]
                 .get_value()
-                .exec_ltrim(pattern_value.map(|x| x.get_value())))
+                .exec_ltrim_checked(pattern_value.map(|x| x.get_value()), limit)
         }
         ScalarFunc::RTrim => {
             let pattern_value = if args.len() == 2 { args.get(1) } else { None };
-            Ok(args[0]
+            args[0]
                 .get_value()
-                .exec_rtrim(pattern_value.map(|x| x.get_value())))
+                .exec_rtrim_checked(pattern_value.map(|x| x.get_value()), limit)
         }
         ScalarFunc::Round => {
             assert!(args.len() == 1 || args.len() == 2);
@@ -663,11 +674,12 @@ pub fn call_builtin_scalar(
             } else {
                 None
             };
-            Ok(Value::exec_substring(
+            Value::exec_substring_with_limit(
                 args[0].get_value(),
                 args[1].get_value(),
                 length_value.map(|x| x.get_value()),
-            )?)
+                limit,
+            )
         }
         ScalarFunc::Date
         | ScalarFunc::Time
@@ -697,13 +709,21 @@ pub fn call_builtin_scalar(
         ))),
         ScalarFunc::Replace => {
             assert_eq!(args.len(), 3);
-            Ok(Value::exec_replace(
+            Value::exec_replace_with_limit(
                 args[0].get_value(),
                 args[1].get_value(),
                 args[2].get_value(),
-            )?)
+                limit,
+            )
         }
-        ScalarFunc::Printf => exec_printf(args),
+        ScalarFunc::Printf => exec_printf_values_with_limit(
+            args[0].get_value(),
+            &args[1..]
+                .iter()
+                .map(|arg| arg.get_value())
+                .collect::<Vec<_>>(),
+            limit,
+        ),
         ScalarFunc::TableColumnsJsonArray => {
             assert_eq!(args.len(), 1);
             #[cfg(not(feature = "json"))]
@@ -992,7 +1012,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::Repeat => {
             check_arg_count(args, 2)?;
-            exec_repeat(args[0].get_value(), args[1].get_value())
+            exec_repeat_with_limit(args[0].get_value(), args[1].get_value(), limit)
         }
         ScalarFunc::Lpad => {
             let fill = if args.len() >= 3 {
@@ -1000,7 +1020,7 @@ pub fn call_builtin_scalar(
             } else {
                 None
             };
-            exec_lpad(args[0].get_value(), args[1].get_value(), fill)
+            exec_lpad_with_limit(args[0].get_value(), args[1].get_value(), fill, limit)
         }
         ScalarFunc::Rpad => {
             let fill = if args.len() >= 3 {
@@ -1008,7 +1028,7 @@ pub fn call_builtin_scalar(
             } else {
                 None
             };
-            exec_rpad(args[0].get_value(), args[1].get_value(), fill)
+            exec_rpad_with_limit(args[0].get_value(), args[1].get_value(), fill, limit)
         }
     }
 }

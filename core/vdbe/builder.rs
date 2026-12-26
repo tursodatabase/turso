@@ -1501,7 +1501,6 @@ impl ProgramBuilder {
         if matches!(insn, Insn::Function { .. }) {
             self.emitted_function_call = true;
         }
-
         match &insn {
             Insn::Halt {
                 err_code, on_error, ..

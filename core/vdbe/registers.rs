@@ -12,6 +12,8 @@ use crate::{Numeric, Value};
 pub(crate) struct Registers {
     values: Box<[Register]>,
     nan_policy: NanPolicy,
+    /// The value limit of the statement that decodes into these registers.
+    value_limit: usize,
 }
 
 impl Registers {
@@ -19,11 +21,16 @@ impl Registers {
         Self {
             values: (0..count).map(|_| Register::Value(Value::Null)).collect(),
             nan_policy,
+            value_limit: crate::SqlLimits::new().value_bytes(),
         }
     }
 
     pub(crate) fn nan_policy(&self) -> NanPolicy {
         self.nan_policy
+    }
+
+    pub(super) fn set_value_limit(&mut self, limit: usize) {
+        self.value_limit = limit;
     }
 
     pub(crate) fn resize(&mut self, count: usize) {
@@ -103,7 +110,7 @@ impl Registers {
     ) -> crate::Result<bool> {
         let nan_policy = self.nan_policy;
         Ok(ValueIterator::new(payload)?
-            .nth_into_register(column, &mut self.values[dest], nan_policy)
+            .nth_into_register(column, &mut self.values[dest], nan_policy, self.value_limit)
             .transpose()?
             .is_some())
     }
@@ -121,6 +128,7 @@ impl Registers {
             column,
             &mut self.values[dests],
             nan_policy,
+            self.value_limit,
         )
     }
 
@@ -133,7 +141,13 @@ impl Registers {
         dest: usize,
     ) -> crate::Result<()> {
         let nan_policy = self.nan_policy;
-        decode_serial_type_into_register(serial_type, data, &mut self.values[dest], nan_policy)
+        decode_serial_type_into_register(
+            serial_type,
+            data,
+            &mut self.values[dest],
+            nan_policy,
+            self.value_limit,
+        )
     }
 
     /// Decode one column of a record held in a register into a distinct
@@ -150,12 +164,13 @@ impl Registers {
         dest: usize,
     ) -> crate::Result<bool> {
         let nan_policy = self.nan_policy;
+        let value_limit = self.value_limit;
         let (source, dests) = self.read_and_write(source, dest..dest + 1);
         let Register::Record(record) = source else {
             crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
         };
         Ok(ValueIterator::new(record.get_payload())?
-            .nth_into_register(column, &mut dests[0], nan_policy)
+            .nth_into_register(column, &mut dests[0], nan_policy, value_limit)
             .transpose()?
             .is_some())
     }
@@ -171,12 +186,17 @@ impl Registers {
         dests: std::ops::Range<usize>,
     ) -> crate::Result<usize> {
         let nan_policy = self.nan_policy;
+        let value_limit = self.value_limit;
         let (source, dests) = self.read_and_write(source, dests);
         let Register::Record(record) = source else {
             crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
         };
-        ValueIterator::new(record.get_payload())?
-            .decode_into_registers_after(column, dests, nan_policy)
+        ValueIterator::new(record.get_payload())?.decode_into_registers_after(
+            column,
+            dests,
+            nan_policy,
+            value_limit,
+        )
     }
 
     // Only the decoders above can borrow unguarded outputs. Each gives this

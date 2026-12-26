@@ -54,6 +54,7 @@ pub use value::Value;
 
 pub use params::params_from_iter;
 pub use params::IntoParams;
+pub use turso_core::SqlLimits;
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -85,6 +86,7 @@ macro_rules! assert_send_sync {
 pub(crate) use assert_send_sync;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("SQL conversion failure: `{0}`")]
     ToSqlConversionFailure(BoxError),
@@ -98,6 +100,8 @@ pub enum Error {
     BusySnapshot(String),
     #[error("{0}")]
     Interrupt(String),
+    #[error("{0}")]
+    TooBig(String),
     #[error("{0}")]
     Error(String),
     #[error("{0}")]
@@ -118,6 +122,9 @@ pub enum Error {
     /// example a non-integer value written to an INTEGER PRIMARY KEY column.
     #[error("{0}")]
     Mismatch(String),
+    /// The driver cannot perform this operation.
+    #[error("{0}")]
+    Unsupported(String),
     /// A statement of a [`batch`](crate::Connection::batch) failed.
     /// Carries the zero-based index of the failing statement within the
     /// batch, the underlying error, and the per-statement results.
@@ -149,6 +156,7 @@ impl From<turso_sdk_kit::rsapi::TursoError> for Error {
         match value {
             turso_sdk_kit::rsapi::TursoError::Busy(err) => Error::Busy(err),
             turso_sdk_kit::rsapi::TursoError::BusySnapshot(err) => Error::BusySnapshot(err),
+            turso_sdk_kit::rsapi::TursoError::TooBig(err) => Error::TooBig(err),
             turso_sdk_kit::rsapi::TursoError::Interrupt(err) => Error::Interrupt(err),
             turso_sdk_kit::rsapi::TursoError::Error(err) => Error::Error(err),
             turso_sdk_kit::rsapi::TursoError::Misuse(err) => Error::Misuse(err),
