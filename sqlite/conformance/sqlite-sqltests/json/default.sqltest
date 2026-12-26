@@ -1574,6 +1574,19 @@ expect {
     2|2|5
 }
 
+test json_error_position_missing_separator_after_comment {
+    SELECT json_error_position('[1 /* c */ 2]'),
+           json_error_position('[1 /* c */'),
+           json_error_position('\{"a":1 /* c */ x'),
+           json_error_position('\{"a":1' || char(160)),
+           json_error_position('{"a" /* c */ 1}'),
+           json_error_position('\{"a" /* c */'),
+           json_error_position('{"a" /* c */ x}');
+}
+expect {
+    4|4|8|7|6|6|14
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),

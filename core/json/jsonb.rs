@@ -1853,10 +1853,11 @@ impl Jsonb {
                 return Err(parse_error("Object key must be a string", key_start));
             }
 
-            pos = skip_whitespace_tracking(input, pos, info);
+            let key_end;
+            (key_end, pos) = skip_whitespace_before_separator(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", pos));
+                self.deserialize_value(input, key_end, pos, depth + 1, info)?;
+                return Err(parse_error("Expected : after object key", key_end));
             }
             pos += 1; // consume ':'
 
@@ -1865,16 +1866,12 @@ impl Jsonb {
             pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
             first = false;
 
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
-                _ => {
-                    return Err(parse_error("Should be , or }", pos));
-                }
+            let value_end;
+            (value_end, pos) = skip_whitespace_before_separator(input, pos, info);
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b'}') => break,
+                _ => return Err(parse_error("Should be , or }", value_end)),
             }
         }
 
@@ -1912,16 +1909,12 @@ impl Jsonb {
             pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
             first = false;
 
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
-                _ => {
-                    return Err(parse_error("Should be , or ]", pos));
-                }
+            let value_end;
+            (value_end, pos) = skip_whitespace_before_separator(input, pos, info);
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b']') => break,
+                _ => return Err(parse_error("Should be , or ]", value_end)),
             }
         }
 
@@ -4825,6 +4818,26 @@ fn json5_whitespace_len(input: &[u8]) -> usize {
         [0xef, 0xbb, 0xbf, ..] => 3,
         _ => 0,
     }
+}
+
+/// Skips the whitespace between a key or value and the `:`, `,` or bracket
+/// after it. Returns the offset after the whitespace that plain JSON allows,
+/// at which SQLite reports a missing separator, and the offset after comments
+/// and JSON5 whitespace too.
+#[inline(always)]
+fn skip_whitespace_before_separator(
+    input: &[u8],
+    mut pos: usize,
+    info: &mut ParseInfo,
+) -> (usize, usize) {
+    // Fast path for non-whitespace, non-comment
+    if pos >= input.len() || WS_TABLE[input[pos] as usize] == 0 {
+        return (pos, pos);
+    }
+    while pos < input.len() && WS_TABLE[input[pos] as usize] & 1 != 0 {
+        pos += 1;
+    }
+    (pos, skip_whitespace_tracking(input, pos, info))
 }
 
 /// The common case is no whitespace at all, so the check for it must
