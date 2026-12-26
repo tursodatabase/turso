@@ -276,6 +276,17 @@ expect {
     3|3|2|7
 }
 
+# Text after a complete value is reported at the start of the input and not
+# at the text.
+test json_error_position_reports_text_after_value_at_start {
+    SELECT json_error_position('true_'), json_error_position('true 0'),
+           json_error_position('[1] x'), json_error_position(' [1]]'),
+           json_error_position('1 /* c */ 2'), json_error_position(CAST('{"a":1} x' AS BLOB));
+}
+expect {
+    1|1|1|1|1|1
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),

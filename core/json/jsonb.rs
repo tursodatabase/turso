@@ -2659,12 +2659,11 @@ impl Jsonb {
         // Skip any trailing whitespace
         pos = skip_whitespace_tracking(input, pos, &mut info);
 
-        // Check for any non-whitespace characters after the JSON value
+        // Check for any non-whitespace characters after the JSON value. The
+        // error is at the start of the input and not at `pos`: SQLite sets a
+        // position only for an error in the value (jsonConvertTextToBlob).
         if pos < input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected input after json".to_string(),
-                location: Some(pos),
-            });
+            return Err(parse_error("Unexpected input after json", 0));
         }
 
         Ok(info)
