@@ -327,3 +327,16 @@ async def test_timeout_sets_busy_timeout_in_milliseconds(timeout, busy_timeout):
     cursor = await conn.execute("PRAGMA busy_timeout")
     assert await cursor.fetchall() == [(busy_timeout,)]
     await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cursor_description_matches_rows_after_schema_change():
+    async with turso.aio.connect(":memory:") as conn:
+        await conn.execute("CREATE TABLE t (a, other, b)")
+        await conn.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')")
+        await conn.commit()
+        cursor = await conn.execute("SELECT * FROM t")
+        await conn.execute("ALTER TABLE t DROP COLUMN other")
+
+        assert await cursor.fetchone() == ("a0", "b0")
+        assert [column[0] for column in cursor.description] == ["a", "b"]
