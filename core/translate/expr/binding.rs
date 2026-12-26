@@ -4210,8 +4210,9 @@ pub(crate) fn validate_function_tail(
 
 /// The clause that SQLite reports on a call that has FILTER (`has_filter`),
 /// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
-/// aggregate or a window function. `is_found` is whether SQLite finds the
-/// function. None when the call has none of these clauses.
+/// aggregate or a window function. `is_found` is whether the engine finds a
+/// function of that name for the call: a function of the dialect or an
+/// extension function. None when the call has none of these clauses.
 fn refused_clause(
     is_found: bool,
     has_filter: bool,
