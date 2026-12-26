@@ -298,7 +298,11 @@ pub(super) fn translate_pragma(
             | PragmaName::QuickCheck => query_pragma(
                 pragma,
                 resolver,
-                Some(*value),
+                // SQLite accepts ON, DELETE and DEFAULT as unquoted table or index names.
+                Some(match *value {
+                    Expr::Literal(Literal::Keyword(word)) => Expr::Name(ast::Name::exact(word)),
+                    expr => expr,
+                }),
                 pager,
                 connection,
                 namespace,
