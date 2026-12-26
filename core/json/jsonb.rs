@@ -1780,7 +1780,7 @@ impl Jsonb {
                 pos += 1; // consume '['
                 pos = self.deserialize_array(input, pos, depth + 1, info)?;
             }
-            b't' | b'f' | b'n' | b'N' => {
+            b't' | b'f' | b'n' | b'N' | b'q' | b'Q' | b's' | b'S' => {
                 pos = self.deserialize_literal(input, pos, info)?;
             }
             b'"' => {
@@ -4776,8 +4776,8 @@ pub(super) struct ParseInfo {
 }
 
 /// The element type and the length of the name at the start of `input`, if it
-/// is a JSON literal or NaN, which SQLite reads as NULL. No letter or digit can
-/// follow the name.
+/// is a JSON literal, or NaN, QNaN or SNaN, which SQLite reads as NULL. No
+/// letter or digit can follow the name.
 #[inline(always)]
 fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
     let (element_type, len) = match input {
@@ -4785,6 +4785,10 @@ fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
         [b'f', b'a', b'l', b's', b'e', ..] => (ElementType::FALSE, 5),
         [b'n', b'u', b'l', b'l', ..] => (ElementType::NULL, 4),
         [b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => (ElementType::NULL, 3),
+        // QNaN and SNaN
+        [b'q' | b'Q' | b's' | b'S', b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => {
+            (ElementType::NULL, 4)
+        }
         _ => return None,
     };
     let ends = !input.get(len).is_some_and(u8::is_ascii_alphanumeric);

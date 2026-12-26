@@ -1534,12 +1534,13 @@ expect {
 }
 
 test json_error_position_names {
-    SELECT json_error_position('[nullx]'),
+    SELECT json_error_position('[QNaN,sNaN,nan]'),
+           json_error_position('[nullx]'),
            json_error_position('[true1]'),
            json_error_position('[NaN0]');
 }
 expect {
-    2|2|2
+    0|2|2|2
 }
 
 test json_error_position_leading_zero {
