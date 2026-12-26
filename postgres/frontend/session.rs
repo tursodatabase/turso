@@ -1773,6 +1773,30 @@ impl DeferredOperation {
                         }
                         grant_commands(conn, stmt)?
                     }
+                    FrontendStmt::CreateDatabase(name) => {
+                        // As in PostgreSQL, the statement cannot run inside a transaction
+                        // block, and naming the database this server already serves is a
+                        // duplicate. Any other name is accepted as a no-op: tursopg serves
+                        // one database file, and a connection naming the new database is
+                        // served that same file. Clients such as DBOS check pg_database and
+                        // create the system database when it is missing, then connect to it
+                        // by name.
+                        if !conn.get_auto_commit() {
+                            return Err(sqlstate_error(
+                                ERRCODE_ACTIVE_SQL_TRANSACTION,
+                                "CREATE DATABASE cannot run inside a transaction block",
+                                None,
+                            ));
+                        }
+                        if *name == crate::catalog::current_database_name(conn) {
+                            return Err(sqlstate_error(
+                                "42P04",
+                                format!("database \"{name}\" already exists"),
+                                None,
+                            ));
+                        }
+                        return Ok(None);
+                    }
                     FrontendStmt::Set(_)
                     | FrontendStmt::SetTransaction
                     | FrontendStmt::Show(_)
@@ -2835,7 +2859,8 @@ fn try_prepare_special(
         | FrontendStmt::Grant(_)
         | FrontendStmt::Prepare(_)
         | FrontendStmt::Deallocate(_)
-        | FrontendStmt::TypeCatalog(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::TypeCatalog(_)
+        | FrontendStmt::CreateDatabase(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(
                 pg_conn,
@@ -2981,6 +3006,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
             Action::Create,
             Object::Database(catalog::current_database_name(conn)),
         ),
+        FrontendStmt::CreateDatabase(name) => {
+            PermissionDenied::privilege(Action::Create, Object::Database(name.clone()))
+        }
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }

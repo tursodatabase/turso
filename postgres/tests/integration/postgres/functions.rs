@@ -837,7 +837,6 @@ fn test_pg_builtin_settings_validate_all_entry_points(db: TempDatabase) {
         ("extra_float_digits", "3", "1", "0"),
         ("statement_timeout", "0", "0", "100"),
         ("lock_timeout", "0", "0", "1"),
-        ("idle_in_transaction_session_timeout", "0", "0", "1"),
         ("transaction_timeout", "0", "0", "1"),
         ("row_security", "false", "off", "on"),
         ("quote_all_identifiers", "false", "off", "on"),
@@ -880,6 +879,38 @@ fn test_pg_builtin_settings_validate_all_entry_points(db: TempDatabase) {
             [canonical]
         );
     }
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_idle_in_transaction_session_timeout_is_stored(db: TempDatabase) {
+    // A real setting, unlike the fixed pg_dump stubs: any non-negative
+    // millisecond value is stored and reported (enforcement is not
+    // implemented). Clients such as DBOS set it on every pooled connection.
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_text(&conn, "SHOW idle_in_transaction_session_timeout"),
+        ["0"]
+    );
+    conn.execute("SET idle_in_transaction_session_timeout = 60000")
+        .unwrap();
+    assert_eq!(
+        query_text(
+            &conn,
+            "SELECT current_setting('idle_in_transaction_session_timeout')"
+        ),
+        ["60000"]
+    );
+    let error = conn
+        .execute("SET idle_in_transaction_session_timeout = -1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid value for parameter"), "{error}");
+    conn.execute("RESET idle_in_transaction_session_timeout")
+        .unwrap();
+    assert_eq!(
+        query_text(&conn, "SHOW idle_in_transaction_session_timeout"),
+        ["0"]
+    );
 }
 
 #[turso_macros::test(mvcc)]

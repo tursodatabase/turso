@@ -8476,6 +8476,10 @@ pub enum FrontendStmt {
     /// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE. The frontend writes the
     /// pg_type rows itself.
     TypeCatalog(crate::type_stmt::PgTypeCatalogStmt),
+    /// CREATE DATABASE, with the new database's name. tursopg serves one database file (named
+    /// by its file stem), so the frontend accepts the statement as a no-op instead of
+    /// translating it; a connection that names the new database is served the same file.
+    CreateDatabase(String),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -8541,7 +8545,20 @@ pub fn frontend_stmt(
     if let Some(stmt) = crate::copy::try_extract_copy_to_stdout(sql, parse_result)? {
         return Ok(Some(FrontendStmt::CopyTo(stmt)));
     }
+    if let Some(name) = try_extract_create_database(parse_result) {
+        return Ok(Some(FrontendStmt::CreateDatabase(name)));
+    }
     Ok(None)
+}
+
+/// The name of a CREATE DATABASE statement, when the statement is one.
+fn try_extract_create_database(parse_result: &ParseResult) -> Option<String> {
+    let (pg_query::NodeRef::CreatedbStmt(stmt), ..) =
+        parse_result.protobuf.nodes().first().cloned()?
+    else {
+        return None;
+    };
+    Some(stmt.dbname.clone())
 }
 
 /// A CREATE FUNCTION statement for a function written in SQL.
@@ -9638,9 +9655,11 @@ mod tests {
                 FrontendStmt::Prepare(_) => "prepare",
                 FrontendStmt::Deallocate(_) => "deallocate",
                 FrontendStmt::TypeCatalog(_) => "type catalog",
+                FrontendStmt::CreateDatabase(_) => "create database",
             })
         };
         for (sql, want) in [
+            ("CREATE DATABASE foo", "create database"),
             ("CREATE TYPE mood AS ENUM ('ok')", "type catalog"),
             ("DROP TYPE mood", "type catalog"),
             ("DROP DOMAIN other.d", "type catalog"),

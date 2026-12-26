@@ -458,6 +458,12 @@ pub(crate) enum ConfigParameter {
     /// Whether CREATE FUNCTION checks the body of the function, as in
     /// PostgreSQL. It is on by default.
     CheckFunctionBodies,
+    /// `idle_in_transaction_session_timeout`, in milliseconds. The value is stored and
+    /// reported as PostgreSQL reports it, but the timeout itself is not enforced yet:
+    /// no session is terminated for sitting idle in a transaction. Clients such as DBOS
+    /// set it on every pooled connection as a safety net, so refusing any nonzero value
+    /// would refuse their connections outright.
+    IdleInTransactionSessionTimeout,
     Fixed(&'static FixedParameter),
 }
 
@@ -477,6 +483,8 @@ pub(crate) fn find_parameter(name: &str) -> Option<Parameter<'_>> {
         ConfigParameter::TimeZone
     } else if name.eq_ignore_ascii_case("check_function_bodies") {
         ConfigParameter::CheckFunctionBodies
+    } else if name.eq_ignore_ascii_case("idle_in_transaction_session_timeout") {
+        ConfigParameter::IdleInTransactionSessionTimeout
     } else if let Some(parameter) = FIXED_PARAMETERS
         .iter()
         .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
@@ -523,6 +531,37 @@ impl ConfigParameter {
                 });
                 Ok(value.unwrap_or(CHECK_FUNCTION_BODIES_DEFAULT).to_owned())
             }
+            Self::IdleInTransactionSessionTimeout => {
+                let value = value
+                    .map(|value| {
+                        let milliseconds: i64 = value.trim().parse().map_err(|_| {
+                            crate::error::sqlstate_error(
+                                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+                                format!(
+                                    "invalid value for parameter \"{}\": \"{value}\"",
+                                    self.name()
+                                ),
+                                None,
+                            )
+                        })?;
+                        if milliseconds < 0 {
+                            return Err(crate::error::sqlstate_error(
+                                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+                                format!(
+                                    "invalid value for parameter \"{}\": \"{value}\"",
+                                    self.name()
+                                ),
+                                None,
+                            ));
+                        }
+                        Ok(milliseconds.to_string())
+                    })
+                    .transpose()?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set(self.name(), value.clone(), scope);
+                });
+                Ok(value.unwrap_or_else(|| IDLE_IN_TRANSACTION_SESSION_TIMEOUT_DEFAULT.to_owned()))
+            }
             Self::Fixed(parameter) => {
                 if let Some(value) = value {
                     parameter.validate(value)?;
@@ -552,6 +591,10 @@ impl ConfigParameter {
                 .context::<PgSessionState>()
                 .and_then(|state| state.setting(self.name()))
                 .unwrap_or_else(|| CHECK_FUNCTION_BODIES_DEFAULT.to_owned()),
+            Self::IdleInTransactionSessionTimeout => conn
+                .context::<PgSessionState>()
+                .and_then(|state| state.setting(self.name()))
+                .unwrap_or_else(|| IDLE_IN_TRANSACTION_SESSION_TIMEOUT_DEFAULT.to_owned()),
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
     }
@@ -563,6 +606,7 @@ impl ConfigParameter {
             Self::ApplicationName => "application_name",
             Self::TimeZone => "TimeZone",
             Self::CheckFunctionBodies => "check_function_bodies",
+            Self::IdleInTransactionSessionTimeout => "idle_in_transaction_session_timeout",
             Self::Fixed(parameter) => parameter.name,
         }
     }
@@ -581,6 +625,10 @@ impl ConfigParameter {
 /// The value of check_function_bodies in a session that did not set it, as
 /// in PostgreSQL.
 const CHECK_FUNCTION_BODIES_DEFAULT: &str = "on";
+
+/// The value of idle_in_transaction_session_timeout in a session that did
+/// not set it: 0, disabled, as in PostgreSQL.
+const IDLE_IN_TRANSACTION_SESSION_TIMEOUT_DEFAULT: &str = "0";
 
 pub(crate) struct FixedParameter {
     name: &'static str,
@@ -681,11 +729,6 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
     },
     FixedParameter {
         name: "lock_timeout",
-        value: "0",
-        validation: FixedValidation::Exact,
-    },
-    FixedParameter {
-        name: "idle_in_transaction_session_timeout",
         value: "0",
         validation: FixedValidation::Exact,
     },
