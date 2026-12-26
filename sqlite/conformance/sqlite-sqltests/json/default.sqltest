@@ -1509,6 +1509,17 @@ expect {
     553965393939|553965393939|7B652D3965393939
 }
 
+test jsonb_number_with_a_plus_sign {
+    SELECT hex(jsonb('+1')), hex(jsonb('[+12,{"a":+0}]')), hex(jsonb('+1e5')), hex(jsonb('+1.5')),
+           hex(jsonb('+.5')), hex(jsonb('+5.')), hex(jsonb('+0x1F'));
+    SELECT json_valid(jsonb('+1'), 8), json_error_position(jsonb('[+1]')),
+           json_valid('+1'), json_valid('+1', 2), json('[+1,+1e5,+1.5,+.5]');
+}
+expect {
+    1331|8B2331324C17611330|35316535|35312E35|262E35|26352E|4430783146
+    1|0|0|1|[1,1e5,1.5,0.5]
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),

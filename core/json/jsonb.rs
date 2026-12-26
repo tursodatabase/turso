@@ -2298,7 +2298,8 @@ impl Jsonb {
         // Handle sign
         if pos < input.len() && (input[pos] == b'-' || input[pos] == b'+') {
             if input[pos] == b'+' {
-                is_json5 = true;
+                // The payload has no '+', so the element type does not depend on it.
+                info.has_json5 = true;
                 pos += 1;
             } else {
                 self.data.push(input[pos]);
