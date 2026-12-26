@@ -1001,27 +1001,53 @@ fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
     if analyzed.inlinable_calls == 0 {
         return Ok(());
     }
-    inline_sql_function_bodies(expr)?;
-    crate::translate::catalog::check_inlined_depth(expr)
+    inline_bodies_below(expr, 0, false)
+}
+
+/// Inlines the bodies in `expr`, which `depth` expressions hold, and fails when a part of a call
+/// with its body in place is [MAX_INLINE_DEPTH](crate::translate::catalog::MAX_INLINE_DEPTH)
+/// levels below the top of the expression. The levels above the call, the levels of its
+/// arguments and the levels of its body count. The other parts of the expression do not count.
+/// `in_call` is whether `expr` is a part of such a call.
+fn inline_bodies_below(expr: &mut Expr, depth: usize, in_call: bool) -> Result<()> {
+    let in_call = inline_body_in_place(expr)? || in_call;
+    // The check comes before the walk goes deeper, so the walk calls itself for at most
+    // MAX_INLINE_DEPTH levels of a call.
+    if in_call && depth >= crate::translate::catalog::MAX_INLINE_DEPTH {
+        return Err(crate::translate::catalog::inlined_too_deep());
+    }
+    for_each_child_mut(expr, &mut |child| {
+        inline_bodies_below(child, depth + 1, in_call)
+    })
 }
 
 /// Inlines the body of each [ast::Typed::InlinableCall] of `expr`: puts argument n in place of
 /// each `$n` of the body, and the body in place of the call.
 fn inline_sql_function_bodies(expr: &mut Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
-        // A body can be an inlinable call or a parameter itself, as when `f(x)` is `SELECT g(x)`
-        // or `SELECT x`. The walk then goes into the arguments, which can hold calls too.
-        while let Expr::Typed(typed) = node {
-            let ast::Typed::InlinableCall { call, body } = &mut **typed else {
-                break;
-            };
-            let mut body = std::mem::take(body);
-            put_arguments_in_body(&mut body, std::mem::take(call_arguments_mut(call)))?;
-            *node = body;
-        }
+        // The walk then goes into the arguments, which can hold calls too.
+        inline_body_in_place(node)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Puts the body of `node`, when it is an [ast::Typed::InlinableCall], in place of the call,
+/// with argument n in place of each `$n`. Returns whether `node` was such a call.
+fn inline_body_in_place(node: &mut Expr) -> Result<bool> {
+    let mut inlined = false;
+    // A body can be an inlinable call or a parameter itself, as when `f(x)` is `SELECT g(x)` or
+    // `SELECT x`.
+    while let Expr::Typed(typed) = node {
+        let ast::Typed::InlinableCall { call, body } = &mut **typed else {
+            break;
+        };
+        let mut body = std::mem::take(body);
+        put_arguments_in_body(&mut body, std::mem::take(call_arguments_mut(call)))?;
+        *node = body;
+        inlined = true;
+    }
+    Ok(inlined)
 }
 
 /// The arguments of the `call` of an [ast::Typed::InlinableCall].
@@ -1408,11 +1434,7 @@ fn wrap_as_inlinable_call(
         &body,
         crate::translate::catalog::MAX_INLINE_DEPTH.saturating_sub(depth),
     )? {
-        return Err(LimboError::NotSupported(format!(
-            "an expression that is nested more than {} levels deep after the calls of SQL \
-             functions in it are inlined is not supported",
-            crate::translate::catalog::MAX_INLINE_DEPTH
-        )));
+        return Err(crate::translate::catalog::inlined_too_deep());
     }
     let mut body_depth = 0;
     while crate::translate::catalog::is_deeper_than(&body, body_depth + 1)? {
@@ -2155,8 +2177,9 @@ fn bind_typed_aggregate(
     }));
     if binding.inlinable_calls > 0 {
         // add_aggregate_of_query copies the call into the query's aggregate list, and stage 2
-        // does not inline that copy. Example: the body of `f` in `sum(f(x))`.
-        inline_sql_function_bodies(expr)?;
+        // does not inline that copy. Example: the body of `f` in `sum(f(x))`. The step that
+        // computes the aggregate compiles the arguments, so their depth starts at the call.
+        inline_bodies_below(expr, 0, false)?;
     }
     // The copy does not get the collations that the clause's finish sets later, so set them
     // here. They come only from the arguments, so the later finish sets the same ones.

@@ -2694,6 +2694,35 @@ expect @tursopg error {
     an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
 }
 
+# Each body is 40 levels deep, so six nested calls make an expression of
+# 240 levels, which is too deep for tursopg. The walk that puts the bodies
+# in place stops at the limit and does not overflow the stack.
+@compat-gap "syntax:create-function"
+test nested-calls-of-a-function-whose-body-is-deep {
+    CREATE FUNCTION h40(x int) RETURNS int LANGUAGE sql AS 'SELECT {{repeat:40:abs(}}x{{repeat:40:)}}';
+    SELECT h40(h40(h40(h40(h40(h40(-1))))));
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+}
+
+@compat-gap "syntax:create-function"
+test nested-calls-of-a-function-whose-body-is-deep-in-an-aggregate {
+    CREATE FUNCTION h40(x int) RETURNS int LANGUAGE sql AS 'SELECT {{repeat:40:abs(}}x{{repeat:40:)}}';
+    SELECT max(h40(h40(h40(h40(h40(h40(-1)))))));
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+}
+
 test call-nested-deeply-of-a-function-whose-body-nests-calls {
     CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))';
     SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(h0(-1)))))))))))))))))))));
@@ -3580,9 +3609,8 @@ expect @tursopg error {
     function twice stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
 }
 
-# The condition is a chain of 60 OR terms. Without the call, tursopg runs
-# the same condition.
-@compat-gap "syntax:create-function"
+# The condition is a chain of 60 OR terms. Only the levels above the call
+# and the levels of its body count toward the limit of tursopg.
 test deep-condition-with-a-call-of-a-sql-function {
     CREATE TABLE notes (id int PRIMARY KEY, tenant int);
     INSERT INTO notes VALUES (1, 1), (2, 2);
@@ -3592,9 +3620,17 @@ test deep-condition-with-a-call-of-a-sql-function {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+
+# The arguments of an aggregate call are computed on their own, so the
+# levels above the aggregate call do not count either.
+test deep-condition-with-a-call-of-a-sql-function-in-an-aggregate {
+    CREATE TABLE notes (id int PRIMARY KEY, tenant int);
+    INSERT INTO notes VALUES (1, 1), (2, 2);
+    CREATE FUNCTION cur() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1';
+    SELECT max(tenant + cur()) = 3 AND (count(*) = 0{{repeat:59: OR count(*) = 2}}) FROM notes;
+}
+expect {
+    t
 }
 
 test statement-with-1001-calls-of-a-function {
