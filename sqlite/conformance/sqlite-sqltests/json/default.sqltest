@@ -1587,6 +1587,16 @@ expect {
     4|4|8|7|6|6|14
 }
 
+test json_error_position_blob_counts_characters {
+    SELECT json_error_position(CAST('["é",x]' AS BLOB)),
+           json_error_position(x'5B228080222C785D'),
+           json_error_position(x'5B22FF222C785D'),
+           json_error_position(CAST('["é"]' AS BLOB));
+}
+expect {
+    6|5|6|0
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),
