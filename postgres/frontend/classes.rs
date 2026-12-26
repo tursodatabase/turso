@@ -1444,6 +1444,44 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column(program, ctx, column, class)?;
                 }
             }
+            // The constraint's pg_constraint row goes, its backing index's
+            // class row with it for a UNIQUE/PK, and the table row is
+            // recomputed (relchecks, NOT NULL columns of a dropped PK).
+            CatalogCmd::DropConstraint(constraint) => {
+                if ctx.database_id != MAIN_DB_ID {
+                    return Ok(());
+                }
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(constraint.namespace, constraint.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    crate::constraints::emit_dropped_constraint_named(
+                        program,
+                        ctx.schema,
+                        i64::from(class.oid),
+                        constraint.constraint_name,
+                    )?;
+                    let is_unique = constraint.table.unique_sets.iter().any(|set| {
+                        set.constraint_name.as_deref() == Some(constraint.constraint_name)
+                    });
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        if is_unique {
+                            rows.dropped_relation_by_relname(
+                                program,
+                                constraint.namespace,
+                                constraint.constraint_name,
+                            )?;
+                        }
+                        let columns = rows.columns_of(constraint.namespace, constraint.name);
+                        rows.changed_table(
+                            program,
+                            constraint.namespace,
+                            constraint.name,
+                            constraint.table,
+                            &columns,
+                        )?;
+                    }
+                }
+            }
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
@@ -2445,6 +2483,37 @@ impl<'a> ClassRowWriter<'a> {
         else {
             return Ok(());
         };
+        self.dropped_class(program, class, namespace, name)
+    }
+
+    /// Deletes the class row of a relation by its PostgreSQL name. The index
+    /// of a UNIQUE/PK constraint has the constraint's name in pg_class but an
+    /// automatic engine name, so [Self::dropped_relation] cannot find it.
+    fn dropped_relation_by_relname(
+        &self,
+        program: &mut ProgramBuilder,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> turso_core::Result<()> {
+        let Some(class) =
+            class_catalog(self.schema).and_then(|catalog| catalog.get_by_relname(namespace, name))
+        else {
+            return Ok(());
+        };
+        let engine_name = class
+            .engine_name
+            .clone()
+            .unwrap_or_else(|| name.to_string());
+        self.dropped_class(program, class, namespace, &engine_name)
+    }
+
+    fn dropped_class(
+        &self,
+        program: &mut ProgramBuilder,
+        class: &RelationClass,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> turso_core::Result<()> {
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
         attributes::emit_drop_attributes(program, self.schema, class.oid)?;
         if class.relkind == RelationKind::Sequence {

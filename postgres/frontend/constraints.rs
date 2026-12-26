@@ -634,6 +634,25 @@ pub(crate) fn emit_dropped_column(
     emit_drop_constraints(program, schema, dropped)
 }
 
+/// Emits the deletion of the pg_constraint rows of the constraints named
+/// `name` on the table with oid `table_oid` (ALTER TABLE ... DROP CONSTRAINT).
+pub(crate) fn emit_dropped_constraint_named(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    table_oid: i64,
+    name: &str,
+) -> Result<()> {
+    let Some(constraints) = constraint_catalog(schema) else {
+        return Ok(());
+    };
+    let dropped = constraints
+        .of_table(table_oid)
+        .filter(|constraint| constraint.name == name)
+        .map(|constraint| constraint.oid)
+        .collect();
+    emit_drop_constraints(program, schema, dropped)
+}
+
 /// `conindid` of the row of the foreign key `fk` of the table `child` of
 /// `namespace`: the oid of the index that the key depends on. None when the
 /// key has no row or no index.

@@ -550,3 +550,37 @@ fn chosen_names_of_foreign_keys_of_create_table_are_kept_after_reopen(db: TempDa
     assert_eq!(names, "zc_x_fkey ; zc_x_fkey1 ; zc_x_fkey2");
     assert_eq!(rows(&conn, query), names);
 }
+
+#[turso_macros::test]
+fn dropped_constraint_is_gone_after_reopen(db: TempDatabase) {
+    // GIVEN: a table with a named UNIQUE constraint enforced.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE t (a int, b int, CONSTRAINT t_ab_key UNIQUE (a, b));
+         INSERT INTO t VALUES (1, 1);",
+    )
+    .unwrap();
+    assert!(conn.execute("INSERT INTO t VALUES (1, 1)").is_err());
+
+    // WHEN: the constraint is dropped, and dropped again with IF EXISTS.
+    conn.execute("ALTER TABLE t DROP CONSTRAINT t_ab_key")
+        .unwrap();
+    conn.execute("ALTER TABLE t DROP CONSTRAINT IF EXISTS t_ab_key")
+        .unwrap();
+    // THEN: duplicates are allowed, and dropping a missing constraint
+    // without IF EXISTS fails.
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    assert!(conn
+        .execute("ALTER TABLE t DROP CONSTRAINT t_ab_key")
+        .is_err());
+    let query =
+        "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND conname = 't_ab_key'";
+    assert_eq!(rows(&conn, query), "");
+    drop(conn);
+
+    // WHEN: the database is reopened, THEN: the drop is kept.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(rows(&conn, query), "");
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+}

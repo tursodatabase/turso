@@ -1434,7 +1434,7 @@ impl PostgreSQLTranslator {
         if alter.missing_ok {
             return Err(ParseError::not_supported("ALTER TABLE IF EXISTS"));
         }
-        if cmd.missing_ok {
+        if cmd.missing_ok && subtype != AlterTableType::AtDropConstraint {
             return Err(ParseError::not_supported(format!(
                 "ALTER TABLE {} IF [NOT] EXISTS",
                 alter_subtype_name(subtype)
@@ -1484,6 +1484,10 @@ impl PostgreSQLTranslator {
                 ast::AlterTableBody::AddColumn(col)
             }
             AlterTableType::AtDropColumn => ast::AlterTableBody::DropColumn(exact_name(&cmd.name)),
+            AlterTableType::AtDropConstraint => ast::AlterTableBody::DropConstraint {
+                name: exact_name(&cmd.name),
+                if_exists: cmd.missing_ok,
+            },
             AlterTableType::AtAlterColumnType => {
                 // ALTER TABLE t ALTER COLUMN c TYPE new_type
                 // Map to AlterColumn with the new column definition

@@ -1582,6 +1582,15 @@ impl WriteSql for AlterTableBody {
                 s.keyword("ADD")?;
                 constraint.write_sql(s, context)
             }
+            Self::DropConstraint { name, if_exists } => {
+                s.keyword("DROP")?;
+                s.keyword("CONSTRAINT")?;
+                if *if_exists {
+                    s.keyword("IF")?;
+                    s.keyword("EXISTS")?;
+                }
+                name.write_sql(s, context)
+            }
             Self::OwnerTo { role, .. } => {
                 s.text("OWNER")?;
                 s.keyword("TO")?;

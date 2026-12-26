@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    DropColumn, NewOwner, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames,
-    TableChange, TempTriggerOfRenamedTable,
+    DropColumn, DropConstraint, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, StoredNames, TableChange, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -590,6 +590,21 @@ pub(super) fn translate_alter_table(
                 btree,
                 &table_indexes,
                 constraint,
+                input,
+                stored_names,
+                schema_version,
+            )?;
+        }
+        ast::AlterTableBody::DropConstraint { name, if_exists } => {
+            translate_drop_constraint(
+                program,
+                resolver,
+                connection,
+                namespace,
+                btree,
+                &table_indexes,
+                name.as_str(),
+                if_exists,
                 input,
                 stored_names,
                 schema_version,
@@ -2153,6 +2168,161 @@ fn translate_add_constraint(
     Ok(())
 }
 
+/// ALTER TABLE ... DROP CONSTRAINT name: removes the named UNIQUE, PRIMARY
+/// KEY, FOREIGN KEY or CHECK constraint, destroying a UNIQUE/PK constraint's
+/// automatic index. The stored text is rewritten and reloaded exactly as for
+/// ADD CONSTRAINT, and the AddConstraint instruction then installs the loaded
+/// constraint lists wholesale.
+#[expect(clippy::too_many_arguments)]
+fn translate_drop_constraint(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    mut btree: BTreeTable,
+    table_indexes: &[Arc<Index>],
+    constraint_name: &str,
+    if_exists: bool,
+    input: &str,
+    stored_names: StoredNames,
+    schema_version: u32,
+) -> Result<()> {
+    let database_id = namespace.database_id;
+    let rules = resolver.schema().ident_rules();
+    let matches = |stored: &Option<String>| {
+        stored
+            .as_deref()
+            .is_some_and(|name| normalize_ident(rules, name) == constraint_name)
+    };
+    let unique_position = btree
+        .unique_sets
+        .iter()
+        .position(|set| matches(&set.constraint_name));
+    let foreign_key_position = btree
+        .foreign_keys
+        .iter()
+        .position(|fk| matches(&fk.constraint_name));
+    let check_position = btree
+        .check_constraints
+        .iter()
+        .position(|check| matches(&check.name));
+    if unique_position.is_none() && foreign_key_position.is_none() && check_position.is_none() {
+        if if_exists {
+            return Ok(());
+        }
+        crate::bail_parse_error!(
+            "constraint \"{}\" for table \"{}\" does not exist",
+            constraint_name,
+            btree.name.as_str()
+        );
+    }
+    // A UNIQUE or PRIMARY KEY constraint that another table's foreign key
+    // references cannot go away under it (PostgreSQL: DROP CONSTRAINT without
+    // CASCADE refuses dependent objects).
+    if let Some(position) = unique_position {
+        let set = &btree.unique_sets[position];
+        let referenced = resolver.with_schema(database_id, |schema| {
+            schema.all_tables().any(|table| {
+                let Table::BTree(other) = table.as_ref() else {
+                    return false;
+                };
+                other.foreign_keys.iter().any(|fk| {
+                    fk.parent_namespace == namespace.id
+                        && fk.parent_table.as_str() == btree.name.as_str()
+                        && (fk.parent_columns.is_empty()
+                            || fk.parent_columns.len() == set.columns.len())
+                })
+            })
+        });
+        if referenced {
+            crate::bail_parse_error!(
+                "cannot drop constraint \"{}\" because other objects depend on it",
+                constraint_name
+            );
+        }
+    }
+    // The automatic index of a dropped UNIQUE/PK set, matched by its columns.
+    let dropped_index = unique_position.and_then(|position| {
+        let set = &btree.unique_sets[position];
+        let positions: Vec<usize> = set
+            .columns
+            .iter()
+            .filter_map(|column| btree.get_column(&column.name).map(|(index, _)| index))
+            .collect();
+        table_indexes
+            .iter()
+            .find(|index| {
+                index
+                    .name
+                    .as_str()
+                    .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+                    && index.columns.len() == positions.len()
+                    && index
+                        .columns
+                        .iter()
+                        .zip(&positions)
+                        .all(|(column, position)| column.pos_in_table == *position)
+            })
+            .cloned()
+    });
+
+    resolver.typing.keep_written_calls();
+    let statement = statement_with_call_schemas(input, resolver)?;
+    let stored_change = TableChange::Alter {
+        statement: &statement,
+        names: stored_names,
+    };
+    let loaded = rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?;
+    let loaded = loaded.unwrap_or_else(|| btree.clone());
+
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
+    resolver.catalog.dialect.catalog().emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::DropConstraint(DropConstraint {
+            namespace: namespace.id,
+            name: &btree.name.key(),
+            table: &btree,
+            constraint_name,
+            statement: input,
+        }),
+    )?;
+    cmd_context.close_sqlite_schema_cursor(program);
+
+    if let Some(index) = &dropped_index {
+        program.emit_insn(Insn::Destroy {
+            db: database_id,
+            root: index.root_page,
+            former_root_reg: 0,
+            is_temp: 0,
+        });
+        program.emit_insn(Insn::DropIndex {
+            index: index.clone(),
+            db: database_id,
+            namespace: namespace.id,
+        });
+    }
+    program.emit_insn(Insn::SetCookie {
+        db: database_id,
+        cookie: Cookie::SchemaVersion,
+        value: schema_version as i32 + 1,
+        p5: 0,
+    });
+    program.emit_insn(Insn::AddConstraint {
+        data: Box::new(AddConstraintData {
+            db: database_id,
+            namespace: namespace.id,
+            table: btree.name.as_str().to_owned(),
+            unique_sets: loaded.unique_sets.clone(),
+            foreign_keys: loaded.foreign_keys.clone(),
+            check_constraints: loaded.check_constraints.clone(),
+            automatic_index: None,
+            dialect_sql: btree.dialect_sql.clone(),
+        }),
+    });
+    Ok(())
+}
+
 /// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
 /// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
 /// reports it as 0A000.
@@ -2568,6 +2738,9 @@ fn reject_alter_of_view(
         }
         ast::AlterTableBody::DropColumn(_) => {
             crate::bail_parse_error!("cannot drop column from view \"{view_name}\"")
+        }
+        ast::AlterTableBody::DropConstraint { .. } => {
+            crate::bail_parse_error!("cannot drop constraint from view \"{view_name}\"")
         }
         // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
         // ROW LEVEL SECURITY gives for a view.

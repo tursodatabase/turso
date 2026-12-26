@@ -266,6 +266,7 @@ pub enum CatalogCmd<'a> {
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
     AddConstraint(AddConstraint<'a>),
+    DropConstraint(DropConstraint<'a>),
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
@@ -540,6 +541,19 @@ pub struct AddConstraint<'a> {
     pub automatic_index: Option<&'a AutomaticIndex>,
     /// The set of a new UNIQUE constraint, one of the sets of `table`.
     pub unique_set: Option<&'a UniqueSet>,
+    pub statement: &'a str,
+}
+
+/// A table that loses a named constraint. `table` is the table as it was,
+/// with the constraint; the catalog removes the constraint's rows (and its
+/// backing index's row, for a UNIQUE or PRIMARY KEY constraint).
+#[derive(Debug, Clone, Copy)]
+pub struct DropConstraint<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    /// The name of the dropped constraint.
+    pub constraint_name: &'a str,
     pub statement: &'a str,
 }
 

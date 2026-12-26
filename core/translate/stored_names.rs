@@ -49,6 +49,7 @@ pub(super) fn bind_names_in_stored_expressions(
             ast::AlterTableBody::RenameTo(_)
             | ast::AlterTableBody::RenameColumn { .. }
             | ast::AlterTableBody::DropColumn(_)
+            | ast::AlterTableBody::DropConstraint { .. }
             | ast::AlterTableBody::AddConstraint(_)
             | ast::AlterTableBody::OwnerTo { .. }
             | ast::AlterTableBody::EnableRowSecurity

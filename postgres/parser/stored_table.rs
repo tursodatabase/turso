@@ -85,6 +85,40 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
                     create.table_elts.push(*definition);
                 }
             }
+            Ok(AlterTableType::AtDropConstraint) => {
+                let before = create.table_elts.len();
+                let mut removed = 0usize;
+                create
+                    .table_elts
+                    .retain(|element| match element.node.as_ref() {
+                        Some(NodeEnum::Constraint(constraint)) => {
+                            let drop = constraint.conname == cmd.name;
+                            removed += drop as usize;
+                            !drop
+                        }
+                        Some(NodeEnum::ColumnDef(column)) => true,
+                        _ => true,
+                    });
+                // A column-level constraint of the same name goes with it.
+                for element in create.table_elts.iter_mut() {
+                    if let Some(NodeEnum::ColumnDef(column)) = element.node.as_mut() {
+                        let before = column.constraints.len();
+                        column.constraints.retain(|node| match node.node.as_ref() {
+                            Some(NodeEnum::Constraint(constraint)) => {
+                                constraint.conname != cmd.name
+                            }
+                            _ => true,
+                        });
+                        removed += before - column.constraints.len();
+                    }
+                }
+                if create.table_elts.len() == before && removed == 0 && single {
+                    return Err(ParseError::internal_error(format!(
+                        "the stored text of the table has no constraint \"{}\"",
+                        cmd.name
+                    )));
+                }
+            }
             Ok(AlterTableType::AtDropColumn) => {
                 let columns = create.table_elts.len();
                 create

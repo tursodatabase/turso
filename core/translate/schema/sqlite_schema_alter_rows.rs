@@ -3,7 +3,8 @@
 
 use crate::ast;
 use crate::dialect::{
-    AddColumn, AddConstraint, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable,
+    AddColumn, AddConstraint, AlterColumn, CmdContext, DropColumn, DropConstraint, RenameColumn,
+    RenameTable,
 };
 use crate::function::{AlterTableFunc, Func, FuncCtx};
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -242,6 +243,24 @@ pub(super) fn emit_drop_column_rows(
 
 /// Stores the `CREATE TABLE` text of a table with its new constraint, and
 /// the row of the automatic index of a new UNIQUE constraint.
+/// DROP CONSTRAINT rewrites the table's stored SQL like ADD CONSTRAINT does;
+/// the dropped constraint's automatic index row is removed by the DROP INDEX
+/// the statement emits for it.
+pub(super) fn emit_drop_constraint_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    constraint: &DropConstraint<'_>,
+) -> Result<()> {
+    emit_update_of_table_sql(
+        program,
+        ctx,
+        constraint.namespace,
+        constraint.name,
+        constraint.table,
+        constraint.statement,
+    )
+}
+
 pub(super) fn emit_add_constraint_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,

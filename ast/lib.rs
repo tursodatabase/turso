@@ -1798,6 +1798,15 @@ pub enum AlterTableBody {
     /// `ADD [CONSTRAINT name] constraint`: a new table constraint. A frontend
     /// translates its own ADD CONSTRAINT into this.
     AddConstraint(NamedTableConstraint),
+    /// `DROP CONSTRAINT name`: remove the named constraint (and its backing
+    /// index, for a UNIQUE or PRIMARY KEY constraint). `if_exists` makes a
+    /// missing constraint a no-op instead of an error.
+    DropConstraint {
+        /// The constraint name, as written.
+        name: Name,
+        /// `IF EXISTS` was written.
+        if_exists: bool,
+    },
     /// `OWNER TO`: the relation's new owning role. Not SQLite syntax; a
     /// frontend with roles translates its own OWNER TO into this.
     OwnerTo {
