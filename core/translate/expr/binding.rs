@@ -3540,7 +3540,8 @@ fn not_valid_in_schema(
     // date.c), so resolve.c accepts them here. A call fails only when it reads
     // the clock or the time zone at run time (sqlite3NotPureFunc).
     if deterministic_only
-        && !matches!(func, Func::Agg(_) | Func::Window(_))
+        && !func.is_aggregate()
+        && !matches!(func, Func::Window(_))
         && !func.is_deterministic()
         && !matches!(func, Func::Scalar(scalar) if scalar.is_date_time_function())
     {
