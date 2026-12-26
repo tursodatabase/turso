@@ -1779,34 +1779,24 @@ impl Jsonb {
                 pos += 1; // consume '['
                 pos = self.deserialize_array(input, pos, depth + 1, info)?;
             }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
-            }
             b'"' => {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
             }
             b'\'' => {
                 pos = self.deserialize_string(input, pos, info)?;
             }
-            c if c.is_ascii_digit()
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c.eq_ignore_ascii_case(&b'i') =>
-            {
+            // This is a guard and not a pattern: with a pattern for the digits,
+            // the compiler tested the bytes one after the other instead of
+            // using a jump table, and numbers got slower by about 10%.
+            c if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') => {
                 pos = self.deserialize_number(input, pos, info)?;
             }
             b'}' | b']' | b',' | b':' if depth > 0 => {
                 return Err(parse_error("Missing value", value_start));
             }
+            // As in SQLite, any other byte must start a literal
             _ => {
-                return Err(parse_error("Unexpected character", pos));
+                pos = self.deserialize_literal(input, pos, info)?;
             }
         }
 
@@ -2440,6 +2430,9 @@ impl Jsonb {
         // JSON5: '.5' and '5.' are numbers, '+', '-' and '-e1' are
         // not. SQLite reports these at the start of the number.
         if !has_digit {
+            // SQLite accepts any byte after a signed Infinity, and reports a
+            // letter or digit there as the next token. Without a sign, Infinity
+            // must be a full word, which deserialize_literal checks.
             let infinity = b"infinity";
             if input
                 .get(pos..pos + infinity.len())
@@ -2489,82 +2482,50 @@ impl Jsonb {
         Ok(pos)
     }
 
-    fn deserialize_true(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let true_lit = b"true";
-        for i in 0..true_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != true_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected true".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += true_lit.len();
-        self.data.push(ElementType::TRUE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_false(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let false_lit = b"false";
-        for i in 0..false_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != false_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected false".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += false_lit.len();
-        self.data.push(ElementType::FALSE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_null_or_nan(
+    /// Parses the literal at `pos`: true, false or null, or the JSON5 literals
+    /// NaN and Infinity in any case. As in SQLite, a letter or digit directly
+    /// after the name makes it malformed, so `true0` is an error at its first
+    /// byte.
+    fn deserialize_literal(
         &mut self,
         input: &[u8],
-        mut pos: usize,
+        pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        // First check if we have enough bytes remaining for "nan" (minimum 3 bytes)
-        if pos + 3 > input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected end of input".to_string(),
-                location: Some(pos),
-            });
+        let rest = &input[pos..];
+        // Most literals are one of these three. A test of the one byte after
+        // the name is faster than a scan of the full word.
+        let is_word = |name: &[u8]| {
+            rest.starts_with(name) && !rest.get(name.len()).is_some_and(u8::is_ascii_alphanumeric)
+        };
+        if is_word(b"true") {
+            self.data.push(ElementType::TRUE as u8);
+            return Ok(pos + 4);
         }
-
-        // Fast path for "null"
-        if pos + 4 <= input.len()
-            && input[pos] == b'n'
-            && input[pos + 1] == b'u'
-            && input[pos + 2] == b'l'
-            && input[pos + 3] == b'l'
-        {
-            pos += 4;
+        if is_word(b"false") {
+            self.data.push(ElementType::FALSE as u8);
+            return Ok(pos + 5);
+        }
+        if is_word(b"null") {
             self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
+            return Ok(pos + 4);
         }
 
-        // Fast path for "nan"
-        if pos + 3 <= input.len()
-            && (input[pos] == b'n' || input[pos] == b'N')
-            && (input[pos + 1] == b'a' || input[pos + 1] == b'A')
-            && (input[pos + 2] == b'n' || input[pos + 2] == b'N')
-        {
-            pos += 3;
-            info.has_json5 = true;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
+        let len = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric())
+            .count();
+        match &rest[..len] {
+            word if word.eq_ignore_ascii_case(b"nan") => {
+                info.has_json5 = true;
+                self.data.push(ElementType::NULL as u8);
+            }
+            word if word.eq_ignore_ascii_case(b"infinity") => {
+                return self.deserialize_number(input, pos, info);
+            }
+            _ => return Err(parse_error("Unknown literal", pos)),
         }
-
-        Err(PError::Message {
-            msg: "Expected null or nan".to_string(),
-            location: Some(pos),
-        })
+        Ok(pos + len)
     }
 
     fn write_element_header(

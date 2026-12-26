@@ -256,6 +256,29 @@ expect {
     2|1|4|1|2
 }
 
+# A letter or digit directly after a literal makes the literal malformed,
+# and the error is at its first character. After any other character, the
+# literal is complete and the error is at that character.
+test json_error_position_reports_literal_with_letter_or_digit_after_it {
+    SELECT json_error_position('true0'), json_error_position('[true0]'),
+           json_error_position('[nullx]'), json_error_position('[1,falsea]'),
+           json_error_position('{"a":NaN0}'), json_error_position('[Infinityx]'),
+           json_error_position('{"a" nullx}'), json_error_position('[true_]'),
+           json_error_position('[nullé]'), json_error_position('[true/**/]');
+}
+expect {
+    1|2|2|4|6|2|6|6|6|0
+}
+
+# Infinity with a sign does not have this rule: the letter after it is
+# reported as the next token.
+test json_error_position_reports_letter_after_signed_infinity {
+    SELECT json_error_position('[-Infinityx]'), json_error_position('[+infinity0]');
+}
+expect {
+    11|11
+}
+
 # Infinity cannot follow the digit 0. A sign with no number or Infinity after
 # it is reported at the sign.
 test json_infinity_after_zero_is_malformed {
