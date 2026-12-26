@@ -3635,7 +3635,7 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
 /// Whether `expr` or an expression in it has an OVER clause, as SQLite's
 /// EP_Win. Unlike [is_window_function_call], it does not look at which
 /// function is called.
-fn contains_over_clause(expr: &Expr) -> bool {
+pub(in crate::translate) fn contains_over_clause(expr: &Expr) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
         if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
