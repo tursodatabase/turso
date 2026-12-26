@@ -3873,24 +3873,26 @@ fn bind_subquery(
     } else {
         crate::translate::plan::QueryDestination::Unset
     };
-    let plan = crate::translate::select::bind_select_arms(
-        select.body.select,
-        select.body.compounds,
-        select.with,
-        select.order_by,
-        select.limit,
-        resolver,
-        binder,
-        &outer_query_refs,
-        &BindScope {
-            subquery_reads_aggregate: Some(&reads),
-            ..*scope
-        }
-        .nested(),
-        query_destination,
-        connection,
-        crate::dialect::ResultListUse::Query,
-    )?;
+    let plan = binder.with_expression_subquery(|binder| {
+        crate::translate::select::bind_select_arms(
+            select.body.select,
+            select.body.compounds,
+            select.with,
+            select.order_by,
+            select.limit,
+            resolver,
+            binder,
+            &outer_query_refs,
+            &BindScope {
+                subquery_reads_aggregate: Some(&reads),
+                ..*scope
+            }
+            .nested(),
+            query_destination,
+            connection,
+            crate::dialect::ResultListUse::Query,
+        )
+    })?;
     let column_count = plan.select_result_columns().len();
     resolver.typing.set_subquery_columns(subquery_id, &plan);
     let query_type = if is_exists {

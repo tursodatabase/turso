@@ -2586,6 +2586,7 @@ fn parse_view_table(
             )
         })
     })?;
+    check_view_column_list(view, &view_plan, binder, connection)?;
     add_view_table(
         table_references,
         resolver,
@@ -2595,6 +2596,42 @@ fn parse_view_table(
         table_name,
         maybe_alias,
     )
+}
+
+/// As in SQLite, a view whose column list has another number of columns than
+/// its body cannot be read, as after a table that the body reads gets more or
+/// fewer columns. As in SQLite, the check of the views after ALTER TABLE does
+/// not test it, see [crate::Connection::check_views].
+///
+/// SQLite gives the error when it generates the code of a query that reads
+/// the view in its FROM clause. SQLite generates the code of each FROM clause
+/// of a statement, also through views and subqueries in FROM, but not always
+/// the code of a subquery of an expression: in `WHERE 1 OR EXISTS (SELECT *
+/// FROM v)`, the EXISTS has no code. So a read in a subquery of an expression
+/// is not tested, and the view then has the columns of its body.
+#[inline(never)]
+fn check_view_column_list(
+    view: &View,
+    view_plan: &Plan,
+    binder: &BindContext<'_>,
+    connection: &crate::Connection,
+) -> Result<()> {
+    if view.explicit_columns.is_empty()
+        || binder.in_expression_subquery()
+        || connection.is_checking_views()
+    {
+        return Ok(());
+    }
+    let body_columns = view_plan.select_result_columns().len();
+    if view.explicit_columns.len() != body_columns {
+        crate::bail_parse_error!(
+            "expected {} columns for '{}' but got {}",
+            view.explicit_columns.len(),
+            view.name,
+            body_columns
+        );
+    }
+    Ok(())
 }
 
 /// Adds the plan of a view to `table_references` as a subquery. This function

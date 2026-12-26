@@ -993,3 +993,76 @@ fn view_that_cannot_be_read_does_not_stop_the_open_of_a_sqlite_file() {
         conn.execute(format!("DROP VIEW {view}")).unwrap();
     }
 }
+
+/// As in SQLite, a view with a column list has the columns of the list, also
+/// when its body gives another number of columns, as after a table that the
+/// view reads gets more or fewer columns. Then the columns of the list have
+/// no type. Before, the view lost names of the list or got columns of the
+/// body that are not in the list.
+#[test]
+fn view_with_a_column_list_has_the_columns_of_the_list_at_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_with_a_column_list.db");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE t(a INTEGER)",
+            "CREATE VIEW more(x) AS SELECT * FROM t",
+            "CREATE TABLE u(a INTEGER, b TEXT)",
+            "CREATE VIEW fewer(x, y) AS SELECT * FROM u",
+            "CREATE TABLE s(a INTEGER)",
+            "CREATE VIEW kept(x) AS SELECT * FROM s",
+            "ALTER TABLE t ADD COLUMN b TEXT",
+            "DROP TABLE u",
+            "CREATE TABLE u(a INTEGER)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.close().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let columns = |view: &str| -> Vec<(String, String)> {
+        conn.exec_rows(&format!(
+            "SELECT name, type FROM pragma_table_info('{view}')"
+        ))
+    };
+    assert_eq!(columns("more"), vec![("x".into(), "".into())]);
+    assert_eq!(
+        columns("fewer"),
+        vec![("x".into(), "".into()), ("y".into(), "".into())]
+    );
+    assert_eq!(columns("kept"), vec![("x".into(), "INTEGER".into())]);
+}
+
+/// A file that SQLite made can have a view with a column list whose body has
+/// another number of columns, and a view that joins it on a column outside
+/// the list. As in SQLite, the file opens, and only a statement that reads
+/// such a view fails.
+#[test]
+fn view_that_joins_a_view_on_a_column_outside_its_list_does_not_stop_the_open() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("view_joins_outside_list.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a, b);
+             CREATE VIEW v(x) AS SELECT * FROM t;
+             CREATE VIEW w AS SELECT * FROM v JOIN t USING (b);",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+    assert_eq!(rows, vec![(0,)]);
+    let Err(error) = conn.execute("SELECT * FROM v") else {
+        panic!("SELECT * FROM v must fail");
+    };
+    assert_eq!(error.to_string(), "expected 1 columns for 'v' but got 2");
+    assert!(conn.execute("SELECT * FROM w").is_err());
+    conn.execute("DROP VIEW w").unwrap();
+}

@@ -807,6 +807,9 @@ pub struct Connection {
     /// Internal helper statements used during reload must not recursively
     /// trigger another schema reparse on the same connection.
     schema_reparse_in_progress: AtomicBool,
+    /// True while ALTER TABLE checks that the views still compile, see
+    /// [Connection::check_views].
+    checking_views: AtomicBool,
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
@@ -1012,6 +1015,7 @@ impl Connection {
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
             schema_reparse_in_progress: AtomicBool::new(false),
+            checking_views: AtomicBool::new(false),
             prepare_context_generation: AtomicU64::new(0),
             session_role: role,
             current_role: RwLock::new(role),
@@ -1047,6 +1051,22 @@ impl Connection {
 
     pub(crate) fn schema_reparse_in_progress(&self) -> bool {
         self.schema_reparse_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Runs `check`, which prepares reads of views to find the views that an
+    /// ALTER TABLE broke. As in SQLite's check of the schema after ALTER
+    /// TABLE, a read of a view in `check` does not refuse a view whose column
+    /// list and body have different numbers of columns.
+    pub(crate) fn check_views<T>(&self, check: impl FnOnce() -> T) -> T {
+        let was_checking = self.checking_views.swap(true, Ordering::SeqCst);
+        let result = check();
+        self.checking_views.store(was_checking, Ordering::SeqCst);
+        result
+    }
+
+    /// Whether ALTER TABLE checks the views, see [Self::check_views].
+    pub(crate) fn is_checking_views(&self) -> bool {
+        self.checking_views.load(Ordering::SeqCst)
     }
 
     pub(crate) fn empty_temp_schema(&self) -> Arc<Schema> {

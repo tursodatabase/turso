@@ -1,0 +1,165 @@
+@database :memory:
+
+# A view with a column list has the columns of the list. When a table that
+# the body reads gets another number of columns, the list and the body have
+# different numbers of columns. As in SQLite, a statement that reads such a
+# view in a FROM clause fails.
+
+test select-from-view-whose-list-has-fewer-columns-than-its-body {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN b;
+    SELECT * FROM v;
+}
+expect error {
+    expected 1 columns for 'v' but got 2
+}
+
+test select-column-from-view-whose-list-has-more-columns-than-its-body {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v(x, y) AS SELECT * FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT x FROM v;
+}
+expect error {
+    expected 2 columns for 'v' but got 1
+}
+
+# SQLite gives the error when it generates the code of a query that reads
+# the view in its FROM clause, also through another view, a CTE or a
+# subquery in FROM.
+test select-from-subquery-of-view-whose-list-and-body-differ {
+    CREATE TABLE t(a);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN b;
+    SELECT 1 FROM (SELECT * FROM v);
+}
+expect error {
+    expected 1 columns for 'v' but got 2
+}
+
+test select-from-cte-that-reads-view-whose-list-and-body-differ {
+    CREATE TABLE t(a);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN b;
+    WITH c AS (SELECT * FROM v) SELECT * FROM c;
+}
+expect error {
+    expected 1 columns for 'v' but got 2
+}
+
+test select-from-view-that-reads-view-whose-list-and-body-differ {
+    CREATE TABLE t(a);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    ALTER TABLE t ADD COLUMN b;
+    SELECT * FROM w;
+}
+expect error {
+    expected 1 columns for 'v' but got 2
+}
+
+# SQLite does not generate code for some subqueries of expressions. These
+# statements read the view in such a subquery, and they do not fail.
+test where-1-or-exists-reads-view-whose-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    SELECT 2 WHERE 1 OR EXISTS (SELECT * FROM v);
+}
+expect {
+    2
+}
+
+test where-0-and-exists-reads-view-whose-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    SELECT 2 WHERE 0 AND EXISTS (SELECT * FROM v);
+}
+expect {
+}
+
+test order-by-in-exists-reads-view-whose-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    SELECT 5 WHERE EXISTS (SELECT 1 ORDER BY (SELECT * FROM v));
+}
+expect {
+    5
+}
+
+test iif-and-filter-read-view-whose-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    SELECT iif(1 OR EXISTS (SELECT * FROM v), 8, 9),
+           count(*) FILTER (WHERE 1 OR EXISTS (SELECT * FROM v))
+    FROM t;
+}
+expect {
+    8|1
+}
+
+test select-from-view-whose-list-matches-its-body {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v(x, y) AS SELECT * FROM t;
+    SELECT x, y FROM v;
+}
+expect {
+    1|2
+}
+
+# ALTER TABLE checks that the views still compile, but as in SQLite, it does
+# not check that the list and the body of a view have the same number of
+# columns. So DROP COLUMN and RENAME COLUMN work while such a view exists,
+# also when another view reads it, and DROP COLUMN can make the numbers
+# different.
+test drop-column-works-while-a-view-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TABLE z(q, s);
+    ALTER TABLE z DROP COLUMN q;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    s
+}
+
+test drop-column-can-make-a-view-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v(x, y) AS SELECT * FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM t;
+}
+expect {
+    1
+}
+
+test rename-column-of-a-temp-table-works-while-a-temp-view-list-and-body-differ {
+    CREATE TEMP TABLE t(a, b);
+    CREATE TEMP VIEW v(x) AS SELECT * FROM t;
+    CREATE TEMP TABLE z(q, s);
+    ALTER TABLE z RENAME COLUMN q TO r;
+    INSERT INTO z(r, s) VALUES (1, 2);
+    SELECT r, s FROM z;
+}
+expect {
+    1|2
+}
+
+# The check still finds a dropped column that a view reads, also when the
+# view reads a view whose list and body differ.
+test drop-column-fails-for-a-view-that-reads-the-column-and-a-view-whose-list-and-body-differ {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v(x) AS SELECT * FROM t;
+    CREATE TABLE u(c, d);
+    CREATE VIEW w AS SELECT v.*, u.d FROM v, u;
+    ALTER TABLE u DROP COLUMN d;
+}
+expect error {
+    view w\b.*no such column
+}
