@@ -17,7 +17,7 @@ use crate::translate::schema::sqlite_schema_rows::{
 };
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::update::translate_update_for_schema_change;
-use crate::util::escape_sql_string_literal;
+use crate::util::{escape_sql_string_literal, quote_identifier};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result, TEMP_DB_ID};
@@ -647,7 +647,8 @@ struct StoredSqlUpdate<'a> {
 }
 
 /// The name of `sqlite_schema` in SQL text, qualified with the database
-/// name for the temp database and for an attached one.
+/// name for the temp database and for an attached one. The name is quoted,
+/// because the alias of ATTACH can be any name, such as "my db".
 fn schema_table_name_for_db(resolver: &Resolver, database_id: usize) -> String {
     if database_id == crate::MAIN_DB_ID {
         SQLITE_TABLEID.to_string()
@@ -657,6 +658,6 @@ fn schema_table_name_for_db(resolver: &Resolver, database_id: usize) -> String {
         let db_name = resolver
             .namespace_name(database_id)
             .unwrap_or_else(|| "main".to_string());
-        format!("{db_name}.{SQLITE_TABLEID}")
+        format!("{}.{SQLITE_TABLEID}", quote_identifier(&db_name))
     }
 }

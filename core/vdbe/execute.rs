@@ -45,7 +45,9 @@ use crate::types::{
     ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
-use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
+use crate::util::{
+    escape_sql_string_literal, normalize_ident, quote_identifier, trim_ascii_whitespace,
+};
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
 };
@@ -14630,12 +14632,13 @@ pub(super) fn op_parse_schema(
     let previous_auto_commit = conn.auto_commit.load(Ordering::SeqCst);
     conn.auto_commit.store(false, Ordering::SeqCst);
 
-    // For attached databases, qualify the sqlite_schema table with the database name
+    // For attached databases, qualify the sqlite_schema table with the database name.
+    // The name is quoted, because the alias of ATTACH can be any name, such as "my db".
     let schema_table = if *db != crate::MAIN_DB_ID {
         let db_name = conn
             .namespace_name(*db)
             .unwrap_or_else(|| "main".to_string());
-        format!("{db_name}.sqlite_schema")
+        format!("{}.sqlite_schema", quote_identifier(&db_name))
     } else {
         SCHEMA_TABLE_NAME.to_string()
     };
