@@ -351,7 +351,7 @@ impl Limbo {
         let quiet = opts.quiet || !IsTerminal::is_terminal(&std::io::stdin());
         let config = Config::for_output_mode(opts.output_mode);
         let mut app = Self {
-            prompt: PROMPT.to_string(),
+            prompt: database_prompt(&db_file),
             io,
             writer: Some(get_writer(&opts.output)),
             conn,
@@ -485,7 +485,7 @@ impl Limbo {
     }
 
     pub(crate) fn reset_input(&mut self) {
-        self.prompt = PROMPT.to_string();
+        self.prompt = database_prompt(&self.opts.db_file);
         self.input_buff.clear();
         self.read_state = CompletionScanner::default();
     }
@@ -2383,6 +2383,19 @@ fn fetch_single_i64(rows: &mut turso_core::Statement) -> anyhow::Result<i64> {
     result.ok_or_else(|| anyhow!("query did not return a row"))
 }
 
+fn database_prompt(name: &str) -> String {
+    let name = database_name_without_query(name);
+    let path = name.strip_prefix("file:").unwrap_or(name);
+    match std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    {
+        Some(":memory:") | None => PROMPT.to_string(),
+        // A file name can contain control characters. Keep them out of the terminal.
+        Some(file) => format!("turso [{}]> ", file.replace(char::is_control, "?")),
+    }
+}
+
 /// Returns the database name `name` without its URI query, for messages.
 /// The query can hold the encryption key, which a message must not show.
 pub(crate) fn database_name_without_query(name: &str) -> &str {
@@ -2908,6 +2921,20 @@ mod tests {
             normalize_db_path("a%#?b.db?mode=ro".into()),
             "file:a%25%23%3Fb.db?mode=ro"
         );
+    }
+
+    #[test]
+    fn prompt_shows_the_file_without_its_directory_or_uri_options() {
+        for (name, prompt) in [
+            (":memory:", "turso> "),
+            ("file::memory:?cache=shared", "turso> "),
+            ("dir/notes.db", "turso [notes.db]> "),
+            ("file:notes.db?mode=ro", "turso [notes.db]> "),
+            ("dir/notes#2.db?mode=ro", "turso [notes#2.db]> "),
+            ("dir/tab\tline\n.db", "turso [tab?line?.db]> "),
+        ] {
+            assert_eq!(database_prompt(name), prompt);
+        }
     }
 
     #[test]

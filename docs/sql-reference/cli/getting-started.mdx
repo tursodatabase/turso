@@ -42,12 +42,14 @@ echo "SELECT sqlite_version();" | tursodb -q
 
 When launched without a SQL argument, the shell provides an interactive REPL with command history and syntax highlighting.
 
+The prompt shows the current database file name, for example `turso [mydata.db]>`. It omits the directory and URI options. Use `.open` to switch files. The default in-memory database keeps the `turso>` prompt.
+
 ### Multi-line Input
 
 Unfinished statements (missing semicolons, unbalanced parentheses) automatically continue on the next line. The prompt indicates nesting depth:
 
 ```
-tursodb> SELECT *
+turso [mydata.db]> SELECT *
    ...>   FROM employees
    ...>   WHERE department = 'Engineering';
 ```
