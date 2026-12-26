@@ -4,6 +4,7 @@ use crate::alloc::{
 };
 use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
+use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::index_layouts::IndexLayouts;
@@ -4758,16 +4759,6 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
-/// The rows of the dialect's state tables ([crate::dialect::SchemaFacts::state_tables])
-/// that [MvStore::build_schema_from_rows] builds the dialect state from.
-enum DialectStateRows<'a> {
-    /// The rows that one transaction of the logical log changes. The connection's dialect
-    /// state has the rows of the file and of earlier transactions.
-    Changes(&'a [crate::dialect::SchemaStateRow]),
-    /// All rows at a snapshot.
-    All(&'a [crate::dialect::SchemaStateRow]),
-}
-
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -4992,29 +4983,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .collect()
     }
 
-    fn rehydrate_table_valued_functions(
-        schema: &mut Schema,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
-    ) {
-        for vtab in table_valued_functions {
-            let normalized_name = crate::util::normalize_ident(schema.ident_rules(), &vtab.name);
-            if !schema.has_table(NamespaceId::ROOT, &normalized_name) {
-                schema.insert_table(
-                    NamespaceId::ROOT,
-                    normalized_name,
-                    Arc::new(Table::Virtual(vtab.clone())),
-                );
-            }
-        }
-    }
-
     fn rehydrate_connection_table_valued_functions(
         &self,
         connection: &Arc<Connection>,
         table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<()> {
         connection.with_schema_mut(|schema| {
-            Self::rehydrate_table_valued_functions(schema, table_valued_functions);
+            schema.add_table_valued_functions(table_valued_functions);
         })?;
         *connection.db.schema.lock() = connection.schema.read().clone();
         Ok(())
@@ -10164,7 +10139,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         schema_rows_after
                             .iter()
                             .map(|(rowid, record)| (*rowid, record.get_payload())),
-                        DialectStateRows::Changes(&state_rows),
+                        StateRows::Changes(&state_rows),
                         self.global_schema_cookie().unwrap_or(cookie),
                         &ctx.preserved_table_valued_functions,
                     )?,
@@ -10604,86 +10579,46 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map(|header| header.schema_cookie.get())
     }
 
-    /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record).
-    /// The dialect state comes from `state_rows`.
+    /// Builds a `Schema` from `sqlite_schema` records, given as (rowid, record), and from
+    /// `state_rows`. The catalog of the connection's dialect builds it.
     fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
-        state_rows: DialectStateRows<'_>,
+        state_rows: StateRows<'_>,
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
-        let mut fresh = connection.db.new_schema()?;
-        fresh.schema_version = schema_cookie;
-        Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        // The dialect state comes before the tables, because a table can have a column of
-        // a type that only the dialect state has.
-        let dialect = connection.dialect();
-        match state_rows {
-            DialectStateRows::Changes(rows) => {
-                fresh
-                    .dialect_schema
-                    .clone_from(&connection.schema.read().dialect_schema);
-                if !rows.is_empty() {
-                    dialect.apply_schema_state_rows(&mut fresh, rows)?;
-                }
-            }
-            // A dialect without state tables has no state that rows give.
-            DialectStateRows::All(rows) if dialect.facts().schema.state_tables.is_empty() => {
-                turso_assert!(
-                    rows.is_empty(),
-                    "a dialect without state tables has no state rows"
-                );
-                fresh
-                    .dialect_schema
-                    .clone_from(&connection.schema.read().dialect_schema);
-            }
-            DialectStateRows::All(rows) => dialect.apply_schema_state_rows(&mut fresh, rows)?,
-        }
-        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
-        let syms = connection.syms.read();
-        let mv_store = connection.db.get_mv_store().clone();
-
         let mut schema_rows: Vec<(i64, &[u8])> = schema_rows.into_iter().collect();
         schema_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
-        for (_, record) in schema_rows {
-            let row = SqliteSchemaRow::from_record_bytes(record)?;
-            // A negative root is a not-yet-materialized placeholder. If a (passive) checkpoint
-            // has since materialized this object, resolve to its real positive root so the
-            // rebuilt schema reflects the btree page — otherwise integrity_check skips the
-            // negative root and reports its materialized page as orphaned ("never used").
-            let root_page = self.resolve_root_page(row.root_page);
-            let attached_resolver = |alias: &str| -> Option<usize> {
-                connection
-                    .current_qualifiers()
-                    .database_id(&crate::util::normalize_ident(
-                        connection.ident_rules(),
-                        alias,
-                    ))
-            };
-            fresh.handle_schema_row(
-                row.row_type,
-                row.name,
-                row.table_name,
-                root_page,
-                row.sql,
-                &syms,
-                &mut unbuilt,
-                &attached_resolver,
-                connection.dialect().as_ref(),
-            )?;
-        }
-        fresh.populate_views_then_indices(
-            &connection.dialect(),
-            &syms,
-            unbuilt,
-            mv_store.is_some(),
-            // Recovery is part of an open, and the open's load steps run after it.
-            crate::schema::StoredBindFailure::of_load(connection.dialect().as_ref()),
-        )?;
-
-        Ok(Arc::new(fresh))
+        let rows = schema_rows
+            .into_iter()
+            .map(|(_, record)| {
+                let row = SqliteSchemaRow::from_record_bytes(record)?;
+                Ok(StoredSchemaRow {
+                    kind: row.row_type,
+                    name: row.name,
+                    table_name: row.table_name,
+                    // A negative root is a not-yet-materialized placeholder. If a (passive)
+                    // checkpoint has since materialized this object, resolve to its real
+                    // positive root so the rebuilt schema reflects the btree page — otherwise
+                    // integrity_check skips the negative root and reports its materialized
+                    // page as orphaned ("never used").
+                    root_page: self.resolve_root_page(row.root_page),
+                    definition: row.sql,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dialect = connection.dialect();
+        dialect.catalog().build_schema(
+            connection,
+            &StoredSchema {
+                rows: &rows,
+                state_rows,
+                schema_cookie,
+                table_valued_functions: preserved_table_valued_functions,
+            },
+        )
     }
 
     pub fn set_checkpoint_threshold(&self, threshold: i64) {

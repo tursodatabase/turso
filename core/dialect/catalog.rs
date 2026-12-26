@@ -3,6 +3,7 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
+use crate::dialect::SchemaStateRow;
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
     schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
@@ -16,6 +17,7 @@ use crate::{
     },
     util::renamed_automatic_index_name,
     vdbe::{builder::ProgramBuilder, insn::Insn},
+    vtab::VirtualTable,
     Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
@@ -60,6 +62,69 @@ pub trait Catalog: Send + Sync {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         Vec::new()
     }
+
+    /// Builds the schema that `stored` describes, for `connection`. MVCC calls it for
+    /// each transaction of the logical log that changes the schema, and for each passive
+    /// checkpoint. It must not run SQL, because neither caller can run a statement.
+    // FIXME: the catalog must also put `stored.schema_cookie` and
+    // `stored.table_valued_functions` into the schema. No stored row describes them,
+    // and they are not decisions of a catalog. A catalog that does not add the functions
+    // loses `generate_series` after log recovery, with no error. A catalog outside core
+    // cannot add them, because `Schema::add_table_valued_functions` is not public.
+    // Only the catalog of SQLite builds a schema now, and each other catalog forwards to
+    // it, so no database is affected. Before a catalog outside core builds a schema
+    // itself, let the caller make the schema with these two parts and give it to this
+    // method as `&mut Schema`. When each frontend adds its own table-valued functions
+    // to a new schema, the list of functions is not needed here at all.
+    fn build_schema(
+        &self,
+        connection: &crate::sync::Arc<Connection>,
+        stored: &StoredSchema<'_>,
+    ) -> Result<crate::sync::Arc<Schema>>;
+}
+
+/// The stored rows that describe a schema, and the parts of the schema that no row
+/// describes. [`Catalog::build_schema`] builds the schema from them.
+#[derive(Clone, Copy, turso_macros::KeepVisibility)]
+pub struct StoredSchema<'a> {
+    /// The rows of `sqlite_schema`, in the order of their rowids.
+    pub rows: &'a [StoredSchemaRow<'a>],
+    /// The rows of the dialect's state tables
+    /// ([`SchemaFacts::state_tables`](crate::dialect::SchemaFacts::state_tables)).
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub state_rows: StateRows<'a>,
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub schema_cookie: u32,
+    /// The table-valued functions of the schema.
+    #[keep_visibility("a catalog outside core reads it to build the schema")]
+    pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+}
+
+/// A row of `sqlite_schema`. That table has the root page of each B-tree, so each table
+/// and each index has a row there in every dialect.
+#[derive(Debug, Clone, Copy, turso_macros::KeepVisibility)]
+pub struct StoredSchemaRow<'a> {
+    /// `table`, `index`, `view` or `trigger`.
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub table_name: &'a str,
+    /// The root page of the B-tree of the object, or the MVCC id of a B-tree that no
+    /// checkpoint has written. 0 for an object without a B-tree.
+    #[keep_visibility("a catalog outside core reads it to build the object")]
+    pub root_page: i64,
+    /// The text that the dialect stored for the object. None if it stored none.
+    #[keep_visibility("a catalog outside core reads it to build the object")]
+    pub definition: Option<&'a str>,
+}
+
+/// The rows of the dialect's state tables that [`Catalog::build_schema`] gets.
+#[derive(Debug, Clone, Copy)]
+pub enum StateRows<'a> {
+    /// The rows that one transaction of the logical log changes. The schema of the
+    /// connection has the state of the rows of the file and of earlier transactions.
+    Changes(&'a [SchemaStateRow]),
+    /// All rows at a snapshot.
+    All(&'a [SchemaStateRow]),
 }
 
 /// The statement that a [`Catalog`] emits bytecode for. `schema` is the schema of

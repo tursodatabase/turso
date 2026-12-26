@@ -1,12 +1,15 @@
-//! Bytecode that writes rows of `sqlite_schema`.
+//! Bytecode that writes rows of `sqlite_schema`, and the schema that its rows describe.
 
 use crate::ast;
+use crate::dialect::catalog::{StateRows, StoredSchema};
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
     CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
     DropSequence, DropTable, DropTrigger, DropView, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::{Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
+use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
     emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
@@ -23,7 +26,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{CaptureDataChangesExt, Result};
+use crate::{turso_assert, CaptureDataChangesExt, Connection, Result};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -86,6 +89,76 @@ impl Catalog for SqliteCatalog {
                 )
             }
         }
+    }
+
+    /// Builds each object from the text of its row, which the dialect of `connection`
+    /// reads.
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &StoredSchema<'_>,
+    ) -> Result<Arc<Schema>> {
+        let mut fresh = connection.db.new_schema()?;
+        fresh.schema_version = stored.schema_cookie;
+        fresh.add_table_valued_functions(stored.table_valued_functions);
+        // The dialect state comes before the tables, because a table can have a column of
+        // a type that only the dialect state has.
+        let dialect = connection.dialect();
+        match stored.state_rows {
+            StateRows::Changes(rows) => {
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+                if !rows.is_empty() {
+                    dialect.apply_schema_state_rows(&mut fresh, rows)?;
+                }
+            }
+            // A dialect without state tables has no state that rows give.
+            StateRows::All(rows) if dialect.facts().schema.state_tables.is_empty() => {
+                turso_assert!(
+                    rows.is_empty(),
+                    "a dialect without state tables has no state rows"
+                );
+                fresh
+                    .dialect_schema
+                    .clone_from(&connection.schema.read().dialect_schema);
+            }
+            StateRows::All(rows) => dialect.apply_schema_state_rows(&mut fresh, rows)?,
+        }
+        let mut unbuilt = UnbuiltViewsAndIndexes::default();
+        let syms = connection.syms.read();
+        let mv_store = connection.db.get_mv_store().clone();
+        let attached_resolver = |alias: &str| -> Option<usize> {
+            connection
+                .current_qualifiers()
+                .database_id(&crate::util::normalize_ident(
+                    connection.ident_rules(),
+                    alias,
+                ))
+        };
+        for row in stored.rows {
+            fresh.handle_schema_row(
+                row.kind,
+                row.name,
+                row.table_name,
+                row.root_page,
+                row.definition,
+                &syms,
+                &mut unbuilt,
+                &attached_resolver,
+                dialect.as_ref(),
+            )?;
+        }
+        fresh.populate_views_then_indices(
+            &dialect,
+            &syms,
+            unbuilt,
+            mv_store.is_some(),
+            // Recovery is part of an open, and the open's load steps run after it.
+            StoredBindFailure::of_load(dialect.as_ref()),
+        )?;
+
+        Ok(Arc::new(fresh))
     }
 }
 

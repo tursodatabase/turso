@@ -39,7 +39,7 @@ pub use catalog::{
     CreateVirtualTable, Dependent, DependentObject, DialectCatalog, DropColumn, DropFunction,
     DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView, GrantedPrivilege,
     NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    RewrittenView, StateRows, StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
 pub use facts::{

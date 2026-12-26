@@ -1921,6 +1921,25 @@ impl Schema {
         }
     }
 
+    /// Adds each table-valued function of `table_valued_functions` whose name no table
+    /// of the schema has. A table-valued function has no row in `sqlite_schema`, so a
+    /// schema that is built from the rows does not have it.
+    pub(crate) fn add_table_valued_functions(
+        &mut self,
+        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+    ) {
+        for vtab in table_valued_functions {
+            let normalized_name = normalize_ident(self.ident_rules, &vtab.name);
+            if !self.has_table(NamespaceId::ROOT, &normalized_name) {
+                self.insert_table(
+                    NamespaceId::ROOT,
+                    normalized_name,
+                    Arc::new(Table::Virtual(vtab.clone())),
+                );
+            }
+        }
+    }
+
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
