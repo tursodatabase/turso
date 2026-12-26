@@ -1534,13 +1534,24 @@ expect {
 }
 
 test json_error_position_names {
-    SELECT json_error_position('[QNaN,sNaN,nan]'),
+    SELECT json_error_position('inf'),
+           json_error_position('[INF,-inf,+Infinity]'),
+           json_error_position('[QNaN,sNaN,nan]'),
+           json_error_position('[infx]'),
            json_error_position('[nullx]'),
            json_error_position('[true1]'),
-           json_error_position('[NaN0]');
+           json_error_position('[NaN0]'),
+           json_error_position('[1,-ix]');
 }
 expect {
-    0|2|2|2
+    0|0|0|2|2|2|2|4
+}
+
+test jsonb_short_infinity_and_nan_names {
+    SELECT hex(jsonb('inf')), hex(jsonb('-inf')), hex(jsonb('[QNaN,SNaN]')), json_valid('inf'), json_valid('inf', 2);
+}
+expect {
+    553965393939|652D3965393939|2B0000|0|1
 }
 
 test json_error_position_leading_zero {

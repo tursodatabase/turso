@@ -14,7 +14,6 @@ const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
-const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
 /// With this space, that reservation does not allocate for most documents. For
@@ -1780,22 +1779,17 @@ impl Jsonb {
                 pos += 1; // consume '['
                 pos = self.deserialize_array(input, pos, depth + 1, info)?;
             }
-            b't' | b'f' | b'n' | b'N' | b'q' | b'Q' | b's' | b'S' => {
-                pos = self.deserialize_literal(input, pos, info)?;
-            }
             b'"' => {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
             }
             b'\'' => {
                 pos = self.deserialize_string(input, pos, info)?;
             }
-            c if c.is_ascii_digit()
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c.eq_ignore_ascii_case(&b'i') =>
-            {
+            b'0'..=b'9' | b'-' | b'+' | b'.' => {
                 pos = self.deserialize_number(input, pos, info)?;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' => {
+                pos = self.deserialize_literal(input, pos, info)?;
             }
             b'}' | b']' | b',' | b':' if depth > 0 => {
                 return Err(parse_error("Missing value", value_start));
@@ -2280,6 +2274,15 @@ impl Jsonb {
         mut pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
+        if let [sign @ (b'-' | b'+'), unsigned @ ..] = &input[pos..] {
+            if let Some(len) = infinity_len(unsigned) {
+                info.has_json5 = true;
+                let text: &[u8] = if *sign == b'-' { b"-9e999" } else { b"9e999" };
+                self.push_infinity(text, unsigned.len() - len)?;
+                return Ok(pos + 1 + len);
+            }
+        }
+
         let num_start = self.len();
         let text_start = pos;
         let mut len = 0;
@@ -2360,52 +2363,6 @@ impl Jsonb {
                     location: Some(text_start + 1),
                 });
             }
-        }
-
-        // Check for Infinity
-        if pos < input.len() && (input[pos] == b'I' || input[pos] == b'i') {
-            // Try to match "Infinity"
-            let infinity = b"infinity";
-            let mut i = 0;
-
-            while i < infinity.len() && pos + i < input.len() {
-                if input[pos + i].to_ascii_lowercase() != infinity[i] {
-                    return Err(PError::Message {
-                        msg: "Invalid number".to_string(),
-                        location: Some(pos),
-                    });
-                }
-                i += 1;
-            }
-
-            if i < infinity.len() {
-                return Err(PError::Message {
-                    msg: "incomplete infinity".to_string(),
-                    location: Some(pos),
-                });
-            }
-
-            pos += infinity.len();
-
-            info.has_json5 = true;
-
-            // Store Infinity as the payload text 9e999, like SQLite. A
-            // leading-plus number such as +9e999 stores the same
-            // payload; both meanings render as 9e999 and extract as an
-            // infinite REAL, so they never need to be told apart.
-            self.data.extend_from_slice(b"9e999");
-            self.write_element_header(
-                num_start,
-                ElementType::FLOAT,
-                len + INFINITY_CHAR_COUNT as usize,
-                false,
-            )
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
-
-            return Ok(pos);
         }
 
         // Regular number parsing
@@ -2515,7 +2472,7 @@ impl Jsonb {
         Ok(pos)
     }
 
-    /// Parses a value that is a name, such as `true` or `NaN`.
+    /// Parses a value that is a name, such as `true` or `Infinity`.
     fn deserialize_literal(
         &mut self,
         input: &[u8],
@@ -2526,11 +2483,31 @@ impl Jsonb {
             return Err(parse_error("Unexpected character", pos));
         };
         let end = pos + len;
+        if element_type == ElementType::FLOAT {
+            info.has_json5 = true;
+            self.push_infinity(b"9e999", input.len() - end)?;
+            return Ok(end);
+        }
         if element_type == ElementType::NULL && &input[pos..end] != b"null" {
             info.has_json5 = true;
         }
         self.data.push(element_type as u8);
         Ok(end)
+    }
+
+    /// Appends an infinity as the number `text`, like SQLite. `text` can be
+    /// longer than its input, so the function reserves space again for the
+    /// `remaining` input bytes, which the parser pushes with no check of the
+    /// capacity (see [Self::start_container]).
+    #[inline(never)]
+    fn push_infinity(&mut self, text: &[u8], remaining: usize) -> PResult<()> {
+        self.data
+            .try_reserve(1 + text.len() + remaining + PARSE_CAPACITY_SLACK)
+            .map_err(TryReserveError::from)?;
+        self.data
+            .push(ElementType::FLOAT as u8 | ((text.len() as u8) << 4));
+        self.data.extend_from_slice(text);
+        Ok(())
     }
 
     fn write_element_header(
@@ -4776,8 +4753,8 @@ pub(super) struct ParseInfo {
 }
 
 /// The element type and the length of the name at the start of `input`, if it
-/// is a JSON literal, or NaN, QNaN or SNaN, which SQLite reads as NULL. No
-/// letter or digit can follow the name.
+/// is a JSON literal or one of the names that SQLite reads as NULL or as an
+/// infinity. No letter or digit can follow the name.
 #[inline(always)]
 fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
     let (element_type, len) = match input {
@@ -4789,10 +4766,23 @@ fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
         [b'q' | b'Q' | b's' | b'S', b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => {
             (ElementType::NULL, 4)
         }
+        [b'i' | b'I', ..] => (ElementType::FLOAT, infinity_len(input)?),
         _ => return None,
     };
     let ends = !input.get(len).is_some_and(u8::is_ascii_alphanumeric);
     ends.then_some((element_type, len))
+}
+
+/// The length of `inf` or `infinity`, in any case, at the start of `input`.
+#[inline(always)]
+fn infinity_len(input: &[u8]) -> Option<usize> {
+    let [b'i' | b'I', b'n' | b'N', b'f' | b'F', rest @ ..] = input else {
+        return None;
+    };
+    let is_long = rest
+        .get(..5)
+        .is_some_and(|rest| rest.eq_ignore_ascii_case(b"inity"));
+    Some(if is_long { 8 } else { 3 })
 }
 
 fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
@@ -5239,6 +5229,15 @@ mod tests {
                 .chunks(4)
                 .all(|member| member == [0x17, b'k', 0x13, b'1']));
         }
+    }
+
+    #[test]
+    fn infinity_longer_than_its_input_keeps_space_for_the_rest() {
+        // The input is short, so that the growth of the buffer leaves no
+        // space that hides a missing reservation.
+        let json = Jsonb::from_str("[inf,-inf,1]").unwrap();
+        assert!(json.data.capacity() - json.len() >= PARSE_CAPACITY_SLACK);
+        assert_eq!(json.to_string().unwrap(), "[9e999,-9e999,1]");
     }
 
     #[test]
