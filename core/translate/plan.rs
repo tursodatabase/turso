@@ -533,6 +533,7 @@ pub(super) enum SubqueryEvalPhase {
     Loop(usize),
     /// Evaluate inside the row body so an unmatched-right scan runs it again.
     RowOutput,
+    WindowOutput,
     GroupedOutput,
     UngroupedAggregateOutput,
     PreWrite,
@@ -2113,6 +2114,23 @@ impl OuterQueryReference {
     /// Returns the columns of the table that this outer query reference refers to.
     pub(super) fn columns(&self) -> &[Column] {
         self.table.columns()
+    }
+
+    /// The columns and rowid that a subquery reads from this table.
+    pub(super) fn read_columns(&self) -> impl Iterator<Item = Expr> + '_ {
+        let table = self.internal_id;
+        self.col_used_mask
+            .iter()
+            .map(move |column| Expr::Column {
+                database: None,
+                table,
+                column,
+                is_rowid_alias: self.columns()[column].is_rowid_alias(),
+            })
+            .chain(self.rowid_referenced.then_some(Expr::RowId {
+                database: None,
+                table,
+            }))
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -4845,6 +4863,9 @@ pub struct Window {
     /// whose coerced frames disagree are split into separate `Window`
     /// instances by the planner.
     pub frame: Frame,
+    /// Columns that correlated subqueries read from the buffered row and
+    /// their positions in the source subquery.
+    pub(super) subquery_columns: Vec<(Expr, usize)>,
     /// All window functions associated with this window.
     pub functions: Vec<WindowFunction>,
 }
@@ -4870,6 +4891,7 @@ impl Window {
                 })
                 .collect(),
             frame,
+            subquery_columns: vec![],
             functions: vec![],
         })
     }
@@ -4883,6 +4905,7 @@ impl Window {
             deduplicated_partition_by_len: None,
             order_by: bound.order_by,
             frame,
+            subquery_columns: vec![],
             functions: vec![],
         }
     }

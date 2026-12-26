@@ -2800,6 +2800,13 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             _ => false,
         } || aggregate_subquery_ids.contains(&subquery.internal_id);
         subquery.eval_phase = match subquery.origin {
+            // A window can buffer several rows before it returns the first.
+            // Run the correlated right side of IN for the row being returned.
+            SubqueryOrigin::SelectList | SubqueryOrigin::SelectOrderBy
+                if plan.window.is_some() && subquery.correlated =>
+            {
+                SubqueryEvalPhase::WindowOutput
+            }
             // The unmatched-rows pass of a RIGHT or FULL JOIN enters the row
             // body directly, skipping the loops where a correlated subquery
             // would otherwise run. So such a subquery runs in the row body,
@@ -2959,20 +2966,7 @@ pub(super) fn columns_read_by_subqueries(
             {
                 continue;
             }
-            for column in outer_ref.col_used_mask.iter() {
-                columns.push(ast::Expr::Column {
-                    database: None,
-                    table,
-                    column,
-                    is_rowid_alias: outer_ref.columns()[column].is_rowid_alias(),
-                });
-            }
-            if outer_ref.rowid_referenced {
-                columns.push(ast::Expr::RowId {
-                    database: None,
-                    table,
-                });
-            }
+            columns.extend(outer_ref.read_columns());
         }
     }
     columns
