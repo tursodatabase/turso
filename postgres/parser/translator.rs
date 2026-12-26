@@ -2197,6 +2197,29 @@ impl PostgreSQLTranslator {
             .first()
             .ok_or_else(|| ParseError::internal_error("DROP missing object name"))?;
 
+        // DROP TRIGGER name ON table: the object list is the trigger's name
+        // followed by the table's (qualified) name. Core drops a trigger by
+        // its name alone, which is unique on its table.
+        if remove_type == ObjectType::ObjectTrigger {
+            let Some(Node::List(list)) = &obj_node.node else {
+                return Err(ParseError::sqlstate(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "DROP TRIGGER: unexpected object format",
+                ));
+            };
+            let names = extract_key_columns(&list.items)?;
+            let [trigger, ..] = names.as_slice() else {
+                return Err(ParseError::internal_error("DROP TRIGGER: empty name list"));
+            };
+            if names.len() > 3 {
+                return Err(ParseError::not_supported("a cross-database reference"));
+            }
+            return Ok(ast::Stmt::DropTrigger {
+                if_exists: drop.missing_ok,
+                trigger_name: ast::QualifiedName::single(exact_name(trigger.clone())),
+            });
+        }
+
         let qualified_name = match &obj_node.node {
             Some(Node::List(list)) => {
                 let names = extract_key_columns(&list.items)?;
@@ -12700,6 +12723,13 @@ mod tests {
     fn fail_closed_drop_cascade() {
         assert_not_supported("DROP TABLE t CASCADE", "CASCADE");
         assert_translates("DROP TABLE t RESTRICT");
+        assert_not_supported("DROP TRIGGER tr ON t CASCADE", "CASCADE");
+    }
+
+    #[test]
+    fn drop_trigger_on_table_translates() {
+        assert_translates("DROP TRIGGER tr ON t");
+        assert_translates("DROP TRIGGER IF EXISTS tr ON sch.t");
     }
 
     #[test]
