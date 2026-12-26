@@ -384,6 +384,9 @@ pub struct AlterColumnData {
     pub(crate) rewritten_triggers: Vec<(NamespaceRef, String, String)>,
     pub(crate) renamed_index_methods:
         Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    /// The statement as written, for a SET/DROP DEFAULT: the stored text of
+    /// a dialect table is rewritten from it at execution. None otherwise.
+    pub(crate) statement: Option<String>,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).

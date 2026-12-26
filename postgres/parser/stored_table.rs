@@ -85,6 +85,57 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
                     create.table_elts.push(*definition);
                 }
             }
+            Ok(AlterTableType::AtColumnDefault) => {
+                // SET DEFAULT carries the new default in the command's
+                // ColumnDef; DROP DEFAULT has none. Either way the column's
+                // raw_default is replaced and its cooked form dropped.
+                // SET DEFAULT carries the default expression itself as the
+                // command's definition; DROP DEFAULT has none.
+                let new_default = match cmd.def.as_ref().map(|def| def.as_ref()) {
+                    Some(def) => match &def.node {
+                        Some(NodeEnum::ColumnDef(column_def)) => column_def.raw_default.clone(),
+                        Some(_) => Some(Box::new(def.clone())),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let mut found = false;
+                for element in create.table_elts.iter_mut() {
+                    if let Some(NodeEnum::ColumnDef(column)) = element.node.as_mut() {
+                        if column.colname != cmd.name {
+                            continue;
+                        }
+                        found = true;
+                        column.constraints.retain(|node| match node.node.as_ref() {
+                            Some(NodeEnum::Constraint(constraint)) => {
+                                constraint.contype != ConstrType::ConstrDefault as i32
+                            }
+                            _ => true,
+                        });
+                        // The deparser prints DEFAULT from a ConstrDefault
+                        // constraint; a bare raw_default prints as USING.
+                        column.raw_default = None;
+                        column.cooked_default = None;
+                        if let Some(default) = &new_default {
+                            column.constraints.push(pg_query::protobuf::Node {
+                                node: Some(NodeEnum::Constraint(Box::new(
+                                    pg_query::protobuf::Constraint {
+                                        contype: ConstrType::ConstrDefault as i32,
+                                        raw_expr: Some(default.clone()),
+                                        ..Default::default()
+                                    },
+                                ))),
+                            });
+                        }
+                    }
+                }
+                if !found && single {
+                    return Err(ParseError::internal_error(format!(
+                        "the stored text of the table has no column \"{}\"",
+                        cmd.name
+                    )));
+                }
+            }
             Ok(AlterTableType::AtDropConstraint) => {
                 let before = create.table_elts.len();
                 let mut removed = 0usize;
@@ -96,7 +147,7 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
                             removed += drop as usize;
                             !drop
                         }
-                        Some(NodeEnum::ColumnDef(column)) => true,
+                        Some(NodeEnum::ColumnDef(_column)) => true,
                         _ => true,
                     });
                 // A column-level constraint of the same name goes with it.

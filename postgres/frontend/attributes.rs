@@ -245,6 +245,7 @@ const ATTRELID_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attrelid")
 const ATTNAME_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attname");
 const ATTNUM_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attnum");
 const ATTACL_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attacl");
+const ATTHASDEF_COLUMN: usize = column_position(PgAttribute::COLUMNS, "atthasdef");
 
 /// The query that reads the stored rows of `pg_attribute` in the order of
 /// their keys, or None when the database has no such table.
@@ -851,6 +852,18 @@ pub(crate) fn renamed(column: ColumnRef, name: &str) -> AttributeChange {
     (
         column,
         vec![(ATTNAME_COLUMN, Value::build_text(name.to_string()))],
+    )
+}
+
+/// The change that sets `atthasdef` of the column `column` (ALTER COLUMN
+/// ... SET/DROP DEFAULT).
+pub(crate) fn has_default_changed(column: ColumnRef, has_default: bool) -> AttributeChange {
+    (
+        column,
+        vec![(
+            ATTHASDEF_COLUMN,
+            Value::from_i64(if has_default { 1 } else { 0 }),
+        )],
     )
 }
 

@@ -512,6 +512,9 @@ pub struct AlterColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub definition: &'a ast::ColumnDefinition,
+    /// The table after the change, when the statement already built it (a
+    /// SET/DROP DEFAULT light path), for the rows that read the new column.
+    pub post_table: Option<&'a BTreeTable>,
 }
 
 /// A table that gets a new last column. `table` is the table with it.

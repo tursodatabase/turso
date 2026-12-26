@@ -189,6 +189,20 @@ pub(super) fn emit_alter_column_rows(
     ctx: &CmdContext<'_>,
     column: &AlterColumn<'_>,
 ) -> Result<()> {
+    // A SET/DROP DEFAULT carries no type: only the table's stored SQL changes.
+    if column.definition.col_type.is_none() {
+        if let Some(post_table) = column.post_table {
+            return emit_update_of_table_sql(
+                program,
+                ctx,
+                column.namespace,
+                column.table,
+                post_table,
+                "",
+            );
+        }
+        return Ok(());
+    }
     let namespace = NamespaceRef {
         database_id: ctx.database_id,
         id: column.namespace,

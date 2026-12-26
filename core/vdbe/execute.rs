@@ -17110,6 +17110,7 @@ pub(super) fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
+        statement,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -17130,10 +17131,28 @@ pub(super) fn op_alter_column(
         // definition is only the new name, which is not the definition of a
         // column. A typed dialect refuses a column with no type.
         let new_column = (!*rename).then(|| {
-            table
-                .btree()
-                .expect("only btree tables can be altered")
-                .column_for_alter(
+            let btree = table.btree().expect("only btree tables can be altered");
+            // A definition with no type and at most a DEFAULT constraint is a
+            // SET/DROP DEFAULT: keep the column, change only its default.
+            if definition.col_type.is_none()
+                && definition.constraints.iter().all(|constraint| {
+                    matches!(
+                        constraint.constraint,
+                        crate::ast::ColumnConstraint::Default(_)
+                    )
+                })
+            {
+                let mut column = btree.columns()[*column_index].clone();
+                column.default = definition.constraints.iter().find_map(|constraint| {
+                    match &constraint.constraint {
+                        crate::ast::ColumnConstraint::Default(expr) => Some(expr.clone()),
+                        _ => None,
+                    }
+                });
+                column.default_bound = None;
+                Ok(column)
+            } else {
+                btree.column_for_alter(
                     *column_index,
                     definition,
                     crate::schema::ColumnTyping {
@@ -17143,6 +17162,7 @@ pub(super) fn op_alter_column(
                         usage_role: &crate::UsageRole::none(),
                     },
                 )
+            }
         });
         (old_column_name, new_column)
     });
@@ -17259,10 +17279,23 @@ pub(super) fn op_alter_column(
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
-                        turso_assert!(
-                            btree.dialect_sql.is_none(),
-                            "ALTER COLUMN is refused for a table whose text the dialect wrote"
-                        );
+                        // A SET/DROP DEFAULT (no type in the definition)
+                        // rewrites the dialect's stored text from the
+                        // statement, as the rename path does for its change.
+                        if definition.col_type.is_none() {
+                            if let Some(statement) = statement {
+                                let stored_change = crate::dialect::TableChange::Alter {
+                                    statement,
+                                    names: crate::translate::stored_names::StoredNames::AsWritten,
+                                };
+                                btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                            }
+                        } else {
+                            turso_assert!(
+                                btree.dialect_sql.is_none(),
+                                "ALTER COLUMN is refused for a table whose text the dialect wrote"
+                            );
+                        }
                         btree.columns_mut()[*column_index] = new_column.clone();
                     }
                 }

@@ -575,8 +575,8 @@ impl PostgreSQLTranslator {
                 }
                 Node::Constraint(constraint) => {
                     reject_constraint_attributes(constraint)?;
-                    let contype =
-                        ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+                    let contype = pg_query::protobuf::ConstrType::try_from(constraint.contype)
+                        .unwrap_or(ConstrType::Undefined);
                     match contype {
                         ConstrType::ConstrPrimary => {
                             let pk_cols = extract_key_columns(&constraint.keys)?;
@@ -845,7 +845,8 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_constraint_attributes(constraint)?;
-            let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+            let contype = pg_query::protobuf::ConstrType::try_from(constraint.contype)
+                .unwrap_or(ConstrType::Undefined);
             match contype {
                 ConstrType::ConstrPrimary => {
                     is_primary_key = true;
@@ -1555,15 +1556,32 @@ impl PostgreSQLTranslator {
                     "ALTER TABLE ... ALTER COLUMN ... TYPE",
                 ));
             }
-            // FIXME(pg-alter-column): SET/DROP DEFAULT and SET/DROP NOT NULL change one column.
-            // Core refuses ALTER COLUMN of a table whose text the dialect stores, and the
-            // translator does not have the old column definition. Core ALTER COLUMN for such a
-            // table and the stored definition in the translator replace these refusals.
+            // SET/DROP DEFAULT changes only the column's default. It becomes an
+            // AlterColumn whose definition carries no type and at most a DEFAULT
+            // constraint: core reads that as "keep the column, change its
+            // default". SET/DROP NOT NULL still change more than the default
+            // (FIXME(pg-alter-column) below).
             AlterTableType::AtColumnDefault => {
-                return Err(ParseError::sqlstate(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER COLUMN SET/DROP DEFAULT is not supported",
-                ));
+                let mut constraints = Vec::new();
+                if let Some(def_node) = &cmd.def {
+                    // SET DEFAULT: the definition is the default expression itself.
+                    if def_node.node.is_some() {
+                        constraints.push(ast::NamedColumnConstraint {
+                            name: None,
+                            constraint: ast::ColumnConstraint::Default(Box::new(
+                                self.translate_expr(def_node)?,
+                            )),
+                        });
+                    }
+                }
+                ast::AlterTableBody::AlterColumn {
+                    old: exact_name(&cmd.name),
+                    new: ast::ColumnDefinition {
+                        col_name: exact_name(&cmd.name),
+                        col_type: None,
+                        constraints,
+                    },
+                }
             }
             AlterTableType::AtDropNotNull => {
                 return Err(ParseError::sqlstate(
@@ -1641,7 +1659,8 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::NamedTableConstraint, ParseError> {
         use pg_query::protobuf::ConstrType;
 
-        let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+        let contype = pg_query::protobuf::ConstrType::try_from(constraint.contype)
+            .unwrap_or(ConstrType::Undefined);
         if !matches!(
             contype,
             ConstrType::ConstrUnique | ConstrType::ConstrForeign | ConstrType::ConstrCheck
@@ -1972,7 +1991,8 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_constraint_attributes(constraint)?;
-            let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+            let contype = pg_query::protobuf::ConstrType::try_from(constraint.contype)
+                .unwrap_or(ConstrType::Undefined);
             let constraint_ast = match contype {
                 ConstrType::ConstrNotnull => {
                     record_not_null_name(&mut not_null_conname, constraint)?;
@@ -6877,7 +6897,9 @@ fn validate_generated_columns<'a>(
             validate_generation_expression(expr, &table)?;
         }
         for constraint in &constraints {
-            if ConstrType::try_from(constraint.contype) == Ok(ConstrType::ConstrForeign) {
+            if pg_query::protobuf::ConstrType::try_from(constraint.contype)
+                == Ok(ConstrType::ConstrForeign)
+            {
                 reject_foreign_key_actions_on_generated_column(constraint)?;
             }
         }
@@ -9380,7 +9402,8 @@ fn reject_constraint_attributes(
 ) -> Result<(), ParseError> {
     use pg_query::protobuf::ConstrType;
 
-    let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+    let contype = pg_query::protobuf::ConstrType::try_from(constraint.contype)
+        .unwrap_or(ConstrType::Undefined);
     // FIXME(pg-ri-triggers): PostgreSQL checks a DEFERRABLE key at COMMIT, names the key
     // that fails and rolls back. Core counts deferred violations without the key, and a
     // failed COMMIT keeps the transaction open. A queue of key checks run at COMMIT replaces this.
@@ -11361,14 +11384,10 @@ mod tests {
 
     #[test]
     fn test_alter_table_set_default_unsupported() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()";
-        let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
-        assert!(
-            err.to_string().contains("not supported"),
-            "expected unsupported error, got: {err}"
-        );
+        // SET DEFAULT translates to a default-only AlterColumn; SET NOT NULL
+        // is still refused.
+        assert_translates("ALTER TABLE users ALTER COLUMN created_at SET DEFAULT now()");
+        assert_translates("ALTER TABLE users ALTER COLUMN created_at DROP DEFAULT");
     }
 
     /// Extract the WHERE clause of a translated single SELECT.

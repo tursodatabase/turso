@@ -278,6 +278,35 @@ pub(crate) fn emit_added_column_default(
     )
 }
 
+/// Emits the insert of the row of the new default of column
+/// `column_number` of the table with oid `table_oid`, when `table` (the
+/// table after ALTER COLUMN ... SET DEFAULT) has one there.
+pub(crate) fn emit_altered_column_default(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table_oid: i64,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    columns: &ColumnNumbers,
+    column_number: AttrNumber,
+) -> Result<()> {
+    if default_expression(table, columns, column_number).is_none() {
+        return Ok(());
+    }
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
+    let table_oid_reg = program.alloc_register();
+    program.emit_int(table_oid, table_oid_reg);
+    emit_new_default(
+        program,
+        ctx,
+        &writer,
+        table_oid_reg,
+        namespace,
+        (table, columns),
+        column_number,
+    )
+}
+
 /// Emits the deletion of the rows of the defaults of the table with the
 /// oid `table_oid`, which the statement drops.
 pub(crate) fn emit_drop_table_defaults(
@@ -325,38 +354,6 @@ pub(crate) fn emit_dropped_column_default(
     emit_delete_default_dependencies(program, schema, &[oid])?;
     emit_catalog_apply(program, DefaultsChange::Dropped { oid }, vec![]);
     Ok(())
-}
-
-/// Asserts that `ALTER COLUMN` does not give a new definition to a column
-/// that has a row in `pg_attrdef`, and that the new definition does not
-/// give the column one. The command does not write the rows of
-/// `pg_attrdef`. No statement of the PostgreSQL frontend gets here with
-/// such a change: the translator refuses `ALTER COLUMN ... SET DEFAULT`,
-/// `DROP DEFAULT` and `TYPE`, and builds no other `ALTER COLUMN`.
-pub(crate) fn assert_default_is_not_altered(
-    schema: &Schema,
-    namespace: NamespaceId,
-    table: &str,
-    old_name: &str,
-    definition: &ast::ColumnDefinition,
-) {
-    let had_default = schema
-        .get_btree_table(namespace, table)
-        .is_some_and(|table| {
-            table
-                .get_column(old_name)
-                .is_some_and(|(_, column)| stored_default(column).is_some())
-        });
-    let has_default = definition.constraints.iter().any(|constraint| {
-        matches!(
-            constraint.constraint,
-            ast::ColumnConstraint::Default(_) | ast::ColumnConstraint::Generated { .. }
-        )
-    });
-    turso_core::turso_assert!(
-        !had_default && !has_default,
-        "the translator refuses ALTER COLUMN of a column with a default"
-    );
 }
 
 /// The table with the oid `table_oid` when it is a user table of `schema`,

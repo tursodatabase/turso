@@ -605,3 +605,40 @@ fn alter_table_add_and_drop_column_if_exists(db: TempDatabase) {
         .execute("ALTER TABLE t ADD COLUMN b int, ADD COLUMN IF NOT EXISTS c int")
         .is_err());
 }
+
+#[turso_macros::test]
+fn alter_column_set_and_drop_default(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a int, b int DEFAULT 1)")
+        .unwrap();
+    // SET DEFAULT replaces the default for later inserts.
+    conn.execute("ALTER TABLE t ALTER COLUMN b SET DEFAULT 42")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (1)").unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM t"), "1|42");
+    // DROP DEFAULT removes it: the column becomes nullable with no default.
+    conn.execute("ALTER TABLE t ALTER COLUMN b DROP DEFAULT")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (2)").unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT a, b IS NULL FROM t ORDER BY a"),
+        "1|0 ; 2|1"
+    );
+    drop(conn);
+
+    // The changes are kept after reopening.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        rows(&conn, "SELECT a, b IS NULL FROM t ORDER BY a"),
+        "1|0 ; 2|1"
+    );
+    conn.execute("ALTER TABLE t ALTER COLUMN b SET DEFAULT 7")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (3)").unwrap();
+    assert_eq!(rows(&conn, "SELECT b FROM t WHERE a = 3"), "7");
+    // A missing column is still an error.
+    assert!(conn
+        .execute("ALTER TABLE t ALTER COLUMN nosuch SET DEFAULT 1")
+        .is_err());
+}

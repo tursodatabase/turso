@@ -1288,13 +1288,48 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::AlterColumn(column) => {
                 if writes_class_rows(ctx)? {
-                    crate::attrdefs::assert_default_is_not_altered(
-                        ctx.schema,
-                        column.namespace,
-                        column.table,
-                        column.old_name,
-                        column.definition,
-                    );
+                    // SET/DROP DEFAULT carries no type: replace the column's
+                    // pg_attrdef row (delete the old, insert the new).
+                    if column.definition.col_type.is_none() {
+                        if let (Some(class), Some(post_table)) = (
+                            class_catalog(ctx.schema).and_then(|catalog| {
+                                catalog.get_by_name(column.namespace, column.table)
+                            }),
+                            column.post_table,
+                        ) {
+                            if let Some(btree) =
+                                ctx.schema.get_btree_table(column.namespace, column.table)
+                            {
+                                if let Some((position, _)) = btree.get_column(column.old_name) {
+                                    let column_number = class.columns.number(position);
+                                    crate::attrdefs::emit_dropped_column_default(
+                                        program,
+                                        ctx.schema,
+                                        class.oid,
+                                        column_number,
+                                    )?;
+                                    crate::attrdefs::emit_altered_column_default(
+                                        program,
+                                        ctx,
+                                        class.oid,
+                                        column.namespace,
+                                        post_table,
+                                        &class.columns,
+                                        column_number,
+                                    )?;
+                                    crate::attributes::emit_update_attributes(
+                                        program,
+                                        ctx.schema,
+                                        class.oid,
+                                        vec![crate::attributes::has_default_changed(
+                                            crate::attributes::ColumnRef::Number(column_number),
+                                            post_table.columns()[position].default.is_some(),
+                                        )],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                 }
                 rename_column_in_class_rows(
                     program,
@@ -1457,7 +1492,7 @@ impl Catalog for PostgresCatalog {
                     crate::constraints::emit_dropped_constraint_named(
                         program,
                         ctx.schema,
-                        i64::from(class.oid),
+                        class.oid,
                         constraint.constraint_name,
                     )?;
                     let is_unique = constraint.table.unique_sets.iter().any(|set| {

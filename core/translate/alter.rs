@@ -1386,9 +1386,18 @@ pub(super) fn translate_alter_table(
             let col_name;
             let rename;
 
+            // A SET/DROP DEFAULT definition: no type, at most a DEFAULT
+            // constraint. It keeps the column and changes only its default,
+            // which the light path below handles even for a table whose text
+            // the dialect stores.
+            let mut default_only = false;
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
+                    default_only = new.col_type.is_none()
+                        && new.constraints.iter().all(|constraint| {
+                            matches!(constraint.constraint, ast::ColumnConstraint::Default(_))
+                        });
+                    if btree.dialect_sql.is_some() && !default_only {
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -1421,6 +1430,73 @@ pub(super) fn translate_alter_table(
                     "no such column: \"{from}\""
                 )));
             };
+
+            if default_only {
+                // SET/DROP DEFAULT: rewrite the stored text, install the
+                // column with its default changed, and update the catalog
+                // rows of the default. No row or index is rewritten: the
+                // column's type and layout do not change.
+                let old_column = btree.columns()[column_index].clone();
+                if old_column.is_generated() || old_column.identity.is_some() {
+                    crate::bail_parse_error!(
+                        "column \"{}\" is a generated column",
+                        old_column.name
+                    );
+                }
+                let mut new_column = old_column.clone();
+                new_column.default = definition.constraints.iter().find_map(|constraint| {
+                    match &constraint.constraint {
+                        ast::ColumnConstraint::Default(expr) => Some(expr.clone()),
+                        _ => None,
+                    }
+                });
+                new_column.default_bound = None;
+                resolver.typing.keep_written_calls();
+                let statement = statement_with_call_schemas(input, resolver)?;
+                let stored_change = TableChange::Alter {
+                    statement: &statement,
+                    names: stored_names,
+                };
+                rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?;
+                btree.columns_mut()[column_index] = new_column;
+                let normalized_table_name =
+                    normalize_ident(resolver.schema().ident_rules(), table_name);
+                let cmd_context = CmdContext::new(connection, resolver, database_id);
+                resolver.catalog.dialect.catalog().emit(
+                    program,
+                    &cmd_context,
+                    &CatalogCmd::AlterColumn(AlterColumn {
+                        namespace: namespace.id,
+                        table: &normalized_table_name,
+                        written_table_name: table_name,
+                        old_name: &old_column.name,
+                        written_old_name: from,
+                        definition: &definition,
+                        post_table: Some(&btree),
+                    }),
+                )?;
+                cmd_context.close_sqlite_schema_cursor(program);
+                program.emit_insn(Insn::SetCookie {
+                    db: database_id,
+                    cookie: Cookie::SchemaVersion,
+                    value: schema_version as i32 + 1,
+                    p5: 0,
+                });
+                program.emit_insn(Insn::AlterColumn {
+                    data: Box::new(crate::vdbe::insn::AlterColumnData {
+                        db: database_id,
+                        namespace: namespace.id,
+                        table: table_name.to_owned(),
+                        column_index,
+                        definition: definition.clone(),
+                        rename: false,
+                        rewritten_triggers: Vec::new(),
+                        renamed_index_methods: Vec::new(),
+                        statement: Some(statement.to_string()),
+                    }),
+                });
+                return Ok(());
+            }
 
             if !crate::schema::ident::same(resolver.schema().ident_rules(), col_name, from)
                 && btree.get_column(col_name).is_some()
@@ -1832,6 +1908,7 @@ pub(super) fn translate_alter_table(
                     old_name: old_column_name,
                     written_old_name: from,
                     definition: &definition,
+                    post_table: altered_table.as_ref(),
                 })
             };
             resolver
@@ -1929,6 +2006,7 @@ pub(super) fn translate_alter_table(
                     rename,
                     rewritten_triggers: triggers_to_rewrite,
                     renamed_index_methods,
+                    statement: None,
                 }),
             });
         }
@@ -2315,7 +2393,7 @@ fn translate_drop_constraint(
             table: btree.name.as_str().to_owned(),
             unique_sets: loaded.unique_sets.clone(),
             foreign_keys: loaded.foreign_keys.clone(),
-            check_constraints: loaded.check_constraints.clone(),
+            check_constraints: loaded.check_constraints,
             automatic_index: None,
             dialect_sql: btree.dialect_sql.clone(),
         }),
