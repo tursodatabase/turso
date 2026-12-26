@@ -2043,7 +2043,22 @@ impl PostgreSQLTranslator {
             .ok_or_else(|| ParseError::internal_error("CREATE INDEX missing table name"))?;
         let tbl_name = exact_name(&relation.relname);
 
-        if !idx.access_method.is_empty() && !idx.access_method.eq_ignore_ascii_case("btree") {
+        // A GIN index on one plain column becomes a B-tree index on that
+        // column: the containment queries it exists for (@>, <@, ?) still run,
+        // by scanning, and stay correct; only the plan differs (`pg_index`
+        // reports btree, not gin). Other GIN forms stay refused.
+        let plain_gin = idx.access_method.eq_ignore_ascii_case("gin") && {
+            use pg_query::protobuf::node::Node;
+            idx.index_params.len() == 1
+                && matches!(
+                    &idx.index_params[0].node,
+                    Some(Node::IndexElem(elem)) if !elem.name.is_empty() && elem.expr.is_none()
+                )
+        };
+        if !idx.access_method.is_empty()
+            && !idx.access_method.eq_ignore_ascii_case("btree")
+            && !plain_gin
+        {
             let error =
                 ParseError::not_supported(format!("CREATE INDEX ... USING {}", idx.access_method));
             return Err(if ["hash", "brin"].contains(&idx.access_method.as_str()) {
@@ -12634,7 +12649,10 @@ mod tests {
 
     #[test]
     fn fail_closed_index_access_method() {
-        assert_not_supported("CREATE INDEX i ON t USING gin (a)", "USING gin");
+        // GIN on one plain column becomes a B-tree index on that column.
+        assert_translates("CREATE INDEX i ON t USING gin (a)");
+        assert_not_supported("CREATE INDEX i ON t USING gin (a, b)", "USING gin");
+        assert_not_supported("CREATE INDEX i ON t USING gin ((a || b))", "USING gin");
         assert_not_supported("CREATE INDEX i ON t USING hash (a)", "USING hash");
         assert_translates("CREATE INDEX i ON t USING btree (a)");
     }
