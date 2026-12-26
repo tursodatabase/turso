@@ -328,12 +328,20 @@ def _reject_stdlib_row_factory(rf: Any) -> None:
         raise TypeError("sqlite3.Row is not supported as a row_factory on turso connections; use turso.Row instead")
 
 
+def _describe(stmt: PyTursoStatement) -> tuple[tuple[str, None, None, None, None, None, None], ...]:
+    """
+    Build the DB-API description of the statement's current result columns.
+    The first step can prepare the statement again after a schema change, and
+    that can change the columns.
+    """
+    return tuple((name, None, None, None, None, None, None) for name in stmt.columns())
+
+
 @dataclass
 class _Prepared:
     stmt: PyTursoStatement
     tail_index: int
     has_columns: bool
-    column_names: tuple[str, ...]
 
 
 # Connection goes FIRST
@@ -461,7 +469,7 @@ class Connection:
         stmt, tail_idx = opt
         # Determine whether statement returns columns (rows)
         try:
-            columns = tuple(stmt.columns())
+            has_cols = len(stmt.columns()) > 0
         except Exception as exc:  # noqa: BLE001
             # Clean up statement before re-raising
             try:
@@ -469,8 +477,7 @@ class Connection:
             except Exception:
                 pass
             raise _map_turso_exception(exc)
-        has_cols = len(columns) > 0
-        return _Prepared(stmt=stmt, tail_index=tail_idx, has_columns=has_cols, column_names=columns)
+        return _Prepared(stmt=stmt, tail_index=tail_idx, has_columns=has_cols)
 
     def _raise_if_multiple_statements(self, sql: str, tail_index: int) -> None:
         """
@@ -782,10 +789,7 @@ class Connection:
                 rows = []
                 while _step_once_with_io(stmt, self.extra_io) == Status.Row:
                     rows.append(tuple(stmt.row()))  # type: ignore[call-arg]
-                description = tuple(
-                    (name, None, None, None, None, None, None) for name in prepared.column_names
-                )
-                result = BatchResult(rows=rows, description=description, rowcount=-1, lastrowid=None)
+                result = BatchResult(rows=rows, description=_describe(stmt), rowcount=-1, lastrowid=None)
             else:
                 execution = _run_execute_with_io(stmt, self.extra_io)
                 lastrowid = None
@@ -1002,7 +1006,7 @@ class Cursor:
                 self._active_has_rows = True
                 self._active_may_write = may_write
                 # Set description immediately (even if there are no rows)
-                self._description = tuple((name, None, None, None, None, None, None) for name in prepared.column_names)
+                self._description = _describe(stmt)
                 # For statements that return rows, DB-API specifies rowcount is -1
                 self._rowcount = -1
                 # Do not compute lastrowid here
