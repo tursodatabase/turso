@@ -981,35 +981,10 @@ fn json_document_to_db_type(
 }
 
 pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
-    match json.as_value_ref() {
-        ValueRef::Text(t) => {
-            // Like SQLite, text parsed as a JSON document stops at the
-            // first NUL.
-            let text = t.as_str();
-            let text = sqlite_text_prefix(text);
-            match Jsonb::from_str(text) {
-                Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
-                    if let Some(loc) = location {
-                        // The parser reports a byte offset, but SQLite
-                        // reports the position in characters (jsonErrorFunc
-                        // counts the non-continuation bytes before the
-                        // error), which differs for multibyte UTF-8 input.
-                        let byte_offset = loc.min(text.len());
-                        let char_offset = text.as_bytes()[..byte_offset]
-                            .iter()
-                            .filter(|&&b| !(0x80..0xC0).contains(&b))
-                            .count();
-                        Ok(Value::from_i64(char_offset as i64 + 1))
-                    } else {
-                        Err(crate::error::LimboError::InternalError(
-                            "failed to determine json error position".into(),
-                        ))
-                    }
-                }
-                Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
-            }
-        }
+    let text = match json.as_value_ref() {
+        // Like SQLite, text parsed as a JSON document stops at the
+        // first NUL.
+        ValueRef::Text(t) => Cow::Borrowed(sqlite_text_prefix(t.as_str())),
         ValueRef::Blob(blob) => {
             // SQLite classifies the raw blob: one that looks like
             // JSONB reports the byte offset of its first malformed
@@ -1022,16 +997,32 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                 return Ok(Value::from_i64(jsonb_error_position(blob) as i64));
             }
             let zero_pos = first_nul(blob).unwrap_or(blob.len());
-            match Jsonb::from_str(&String::from_utf8_lossy(&blob[..zero_pos])) {
-                Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
-                    Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
-                }
-                Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+            String::from_utf8_lossy(&blob[..zero_pos])
+        }
+        ValueRef::Null => return Ok(Value::Null),
+        _ => return Ok(Value::from_i64(0)),
+    };
+    match Jsonb::from_str(&text) {
+        Ok(_) => Ok(Value::from_i64(0)),
+        Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
+            if let Some(loc) = location {
+                // The parser reports a byte offset, but SQLite
+                // reports the position in characters (jsonErrorFunc
+                // counts the non-continuation bytes before the
+                // error), which differs for multibyte UTF-8 input.
+                let byte_offset = loc.min(text.len());
+                let char_offset = text.as_bytes()[..byte_offset]
+                    .iter()
+                    .filter(|&&b| !(0x80..0xC0).contains(&b))
+                    .count();
+                Ok(Value::from_i64(char_offset as i64 + 1))
+            } else {
+                Err(crate::error::LimboError::InternalError(
+                    "failed to determine json error position".into(),
+                ))
             }
         }
-        ValueRef::Null => Ok(Value::Null),
-        _ => Ok(Value::from_i64(0)),
+        Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
     }
 }
 

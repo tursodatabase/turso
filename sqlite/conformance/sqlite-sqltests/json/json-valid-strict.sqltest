@@ -1110,6 +1110,16 @@ expect {
     0
 }
 
+# In a blob that is read as text, the position counts characters and not
+# bytes, also after a byte that is not UTF-8.
+test json_error_position_blob_counts_characters {
+    SELECT json_error_position(CAST('["é",x]' AS BLOB)), json_error_position('["é",x]'),
+           json_error_position(x'5B22FF222C785D');
+}
+expect {
+    6|6|6
+}
+
 # A single-quoted string that contains an unescaped " is a TEXT5 element, also
 # when an escape comes before or after the ". JSONB with a " in a TEXT or TEXTJ
 # element is malformed. An escaped " does not need TEXT5.
