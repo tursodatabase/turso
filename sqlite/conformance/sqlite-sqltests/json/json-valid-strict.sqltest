@@ -746,6 +746,18 @@ expect {
     553965393939|553965393939|652D3965393939
 }
 
+# The plus sign is JSON5 but it is not stored, so the element has the type of
+# the number without it: INT (3) or FLOAT (5). Only a hexadecimal number is
+# INT5 (4), and only a dot with no digit on one side is FLOAT5 (6).
+test json5_plus_sign_does_not_change_the_element_type {
+    SELECT hex(jsonb('+1')), hex(jsonb('+1.5')), hex(jsonb('+0x1')),
+           hex(jsonb('+.5')), hex(jsonb('+5.')),
+           json(jsonb('+123')), json_valid('+1'), json_valid('+1', 2);
+}
+expect {
+    1331|35312E35|34307831|262E35|26352E|123|0|1
+}
+
 # A leading-plus overflow number is an ordinary JSON5 number, not the
 # Infinity literal: its text must survive rendering unchanged even
 # though its value is infinite.

@@ -2297,7 +2297,8 @@ impl Jsonb {
         // Handle sign
         if pos < input.len() && (input[pos] == b'-' || input[pos] == b'+') {
             if input[pos] == b'+' {
-                is_json5 = true;
+                // The plus sign is JSON5, but the element does not store it
+                info.has_json5 = true;
                 pos += 1;
             } else {
                 self.data.push(input[pos]);
@@ -2454,14 +2455,10 @@ impl Jsonb {
         }
 
         // Determine the appropriate element type
-        let element_type = if is_float {
-            if is_json5 {
-                ElementType::FLOAT5
-            } else {
-                ElementType::FLOAT
-            }
-        } else if is_json5 {
-            ElementType::INT5
+        let element_type = if is_json5 {
+            ElementType::FLOAT5
+        } else if is_float {
+            ElementType::FLOAT
         } else {
             ElementType::INT
         };
