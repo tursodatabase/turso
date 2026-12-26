@@ -80,10 +80,13 @@ const SCHEMA = [
   'CREATE INDEX ib ON b (y);',
   'CREATE INDEX id ON d (z);',
 ];
+const NON_ASCII = ["INSERT INTO t VALUES ('é');", "INSERT INTO t VALUES ('€');",
+  "INSERT INTO t VALUES ('😀');", 'INSERT INTO t VALUES (2);'];
 
 test.each([
   ['leading newline', `\n${SCHEMA.join('\n')}\n`, SCHEMA],
   ['no leading whitespace', SCHEMA.join('\n'), SCHEMA],
+  ['non-ASCII text', NON_ASCII.join(' '), NON_ASCII],
 ])('exec runs each statement once and in order: %s', async (_name, sql, statements) => {
   const executed: string[] = [];
   // Like the native method, tailIdx counts the UTF-8 bytes of the argument.
