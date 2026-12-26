@@ -4270,3 +4270,43 @@ test alter-table-drop-column-keeps-trigger-that-names-an-alias-where-sqlite-allo
 expect {
     1
 }
+
+# As SQLite's sqlite3ProcessJoin finds it, each side of a USING clause must
+# have each column of the clause. So a drop of a column that a USING clause of
+# a trigger names fails, as in SQLite. In SQLite's check, the table of an
+# UPDATE is on the left of its FROM items, so its column can be the left side
+# of the USING clause.
+test alter-table-drop-column-refuses-trigger-with-a-using-clause-of-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger g after drop column: cannot join using column a - column not present in both tables
+}
+
+test alter-table-drop-column-keeps-trigger-with-a-using-clause-of-another-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT m FROM k JOIN t USING (a); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+}
+
+test alter-table-drop-column-keeps-trigger-whose-update-table-has-the-using-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE k(a, m);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN UPDATE k SET m = 1 FROM t JOIN k AS k2 USING (a); END;
+    ALTER TABLE t DROP COLUMN a;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    b
+}
