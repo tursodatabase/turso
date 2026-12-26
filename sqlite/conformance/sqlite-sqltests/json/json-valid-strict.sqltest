@@ -266,6 +266,16 @@ expect {
     0|0|3|2
 }
 
+# A digit after a leading zero is reported at the second character of the
+# number: the digit, or the zero when the number has a sign.
+test json_error_position_reports_leading_zero {
+    SELECT json_error_position('[05]'), json_error_position('[-05]'),
+           json_error_position('+012'), json_error_position('{"a":-00.5}');
+}
+expect {
+    3|3|2|7
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),
