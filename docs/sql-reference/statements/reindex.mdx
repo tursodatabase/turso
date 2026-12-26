@@ -28,6 +28,8 @@ REINDEX [schema-name.]index-name;
 
 When a single unqualified name is given, Turso resolves it in the order **collation → table → index**: if the name matches a collation sequence, all indexes using that collation are rebuilt; otherwise it is treated as a table or index name.
 
+A collation registered on the connection takes precedence over a table or index with the same name. If it overrides `NOCASE`, `RTRIM`, `BINARY`, or a locale collation, `REINDEX` still rebuilds indexes that use that schema collation. For a custom name with no matching schema collation, there are no indexes to rebuild. To rebuild a table or index with the same name, qualify the name with its schema.
+
 ## Examples
 
 ```sql

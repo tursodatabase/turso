@@ -937,8 +937,17 @@ fn resolve_reindex_targets(
 
     let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
-        let collation = CollationSeq::new(&normalized_name).ok();
+        let collation = resolver
+            .resolve_collation(&normalized_name)
+            .map(CollationSeq::Text)
+            .ok();
         if let Some(collation) = &collation {
+            if collation.is_custom() {
+                // An override does not change the collation stored in the schema.
+                return Ok(CollationSeq::new(&normalized_name)
+                    .map(|d| collect_reindex_targets_by_collation(resolver, connection, &d))
+                    .unwrap_or_default());
+            }
             let targets = collect_reindex_targets_by_collation(resolver, connection, collation);
             if !targets.is_empty()
                 || !matches!(collation, CollationSeq::Text(TextCollation::Locale(_)))

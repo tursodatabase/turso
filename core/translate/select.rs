@@ -13,7 +13,7 @@ use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::bind::BindContext;
-use crate::translate::collate::{CollationSeq, TextCollation};
+use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::{
@@ -2563,7 +2563,7 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
             let (col_idx, _) =
                 resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
-            let collation = TextCollation::new(collation_name.as_str())?;
+            let collation = resolver.resolve_collation(collation_name.as_str())?;
             return Ok((col_idx, Some(CollationSeq::Text(collation))));
         }
         // Case 1: Numeric column reference (e.g., ORDER BY 1). As in SQLite's

@@ -613,6 +613,8 @@ SELECT id, 'return' AS source FROM returns;
 
 ORDER BY applies to the entire combined result set and must appear after the last SELECT.
 
+In SQLite syntax, an explicit `COLLATE` in this `ORDER BY` looks up the collation on the connection first. This also applies to the `ORDER BY` that sets the order of the queue in a recursive CTE.
+
 ```sql
 SELECT name FROM customers
 UNION
