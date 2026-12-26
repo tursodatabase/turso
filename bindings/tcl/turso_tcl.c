@@ -564,7 +564,7 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
         "trace_v2", "profile", "unlock_notify", "enable_load_extension",
         "config", "erase", "bind_fallback", "collation_needed",
         "backup", "restore", "incrblob", "serialize", "deserialize",
-        "copy",
+        "copy", "complete",
         NULL
     };
     enum {
@@ -577,7 +577,7 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
         CMD_TRACE_V2, CMD_PROFILE, CMD_UNLOCK_NOTIFY, CMD_ENABLE_LOAD_EXTENSION,
         CMD_CONFIG, CMD_ERASE, CMD_BIND_FALLBACK, CMD_COLLATION_NEEDED,
         CMD_BACKUP, CMD_RESTORE, CMD_INCRBLOB, CMD_SERIALIZE, CMD_DESERIALIZE,
-        CMD_COPY
+        CMD_COPY, CMD_COMPLETE
     };
     int cmdIdx;
     if (tdb->progress_pending && !tdb->in_progress_cb) {
@@ -817,6 +817,19 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
 
     case CMD_VERSION:
         Tcl_SetResult(interp, (char *)sqlite3_libversion(), TCL_STATIC);
+        return TCL_OK;
+
+    /* ---- complete SQL ---- */
+
+    case CMD_COMPLETE:
+        /* True when SQL ends with a complete statement (sqlite3_complete),
+         * as in upstream tclsqlite.c. */
+        if (objc != 3) {
+            Tcl_WrongNumArgs(interp, 2, objv, "SQL");
+            return TCL_ERROR;
+        }
+        Tcl_SetObjResult(interp, Tcl_NewBooleanObj(
+            sqlite3_complete(Tcl_GetString(objv[2]))));
         return TCL_OK;
 
     /* Subcommands of the upstream binding that Turso has no engine support
