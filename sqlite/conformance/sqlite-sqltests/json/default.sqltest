@@ -1597,6 +1597,21 @@ expect {
     6|5|6|0
 }
 
+test json_text_nesting_limit {
+    WITH t(n) AS (VALUES (500), (501), (1000), (1001), (1002)),
+         j(n, x) AS (SELECT n, replace(printf('%*s', n, ''), ' ', '[') || replace(printf('%*s', n, ''), ' ', ']') FROM t)
+    SELECT n, json_error_position(x), json_valid(x), json_error_position(CAST(x AS BLOB)) FROM j;
+    SELECT json_error_position(replace(printf('%1001s', ''), ' ', '[ '));
+}
+expect {
+    500|0|1|0
+    501|0|1|0
+    1000|0|1|0
+    1001|1001|0|1001
+    1002|1001|0|1001
+    2001
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),

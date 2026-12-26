@@ -1762,10 +1762,6 @@ impl Jsonb {
         depth: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", value_start));
         }
@@ -1792,7 +1788,7 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
+            return Err(parse_error("Too deep", pos - 1));
         }
         if self.data.capacity() - self.data.len() < 50 {
             self.data.reserve(self.data.capacity());
@@ -1832,27 +1828,20 @@ impl Jsonb {
                 return Err(parse_error("Missing object key", pos));
             } else {
                 let msg = "Object key must be a string";
-                return Err(self.unexpected_value_error(
-                    input,
-                    key_start,
-                    pos,
-                    depth + 1,
-                    info,
-                    msg,
-                ));
+                return Err(self.unexpected_value_error(input, key_start, pos, depth, info, msg));
             }
 
             let key_end;
             (key_end, pos) = skip_whitespace_before_separator(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
                 let msg = "Expected : after object key";
-                return Err(self.unexpected_value_error(input, key_end, pos, depth + 1, info, msg));
+                return Err(self.unexpected_value_error(input, key_end, pos, depth, info, msg));
             }
             pos += 1; // consume ':'
 
             let value_start = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
+            pos = self.deserialize_value(input, value_start, pos, depth, info)?;
             first = false;
 
             let value_end;
@@ -1898,7 +1887,7 @@ impl Jsonb {
         info: &mut ParseInfo,
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
+            return Err(parse_error("Too deep", pos - 1));
         }
 
         let header_pos = self
@@ -1915,7 +1904,7 @@ impl Jsonb {
                 }
                 break;
             }
-            pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
+            pos = self.deserialize_value(input, element_start, pos, depth, info)?;
             first = false;
 
             let value_end;
@@ -5964,6 +5953,34 @@ world""#,
 
         // Should fail due to exceeding depth limit
         assert!(Jsonb::from_str(&deep_json).is_err());
+    }
+
+    #[test]
+    fn text_nests_as_many_containers_as_sqlite() {
+        // Rendering 1000 levels in a debug build needs more stack than a test
+        // thread has.
+        let check = || {
+            for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+                let nested = |n: usize| open.repeat(n) + "1" + &close.repeat(n);
+                let deepest = nested(MAX_JSON_DEPTH);
+                let jsonb = Jsonb::from_str(&deepest).unwrap();
+                assert_eq!(jsonb.to_string().unwrap(), deepest);
+
+                // SQLite reports the bracket of the first container that is too deep.
+                let Err(PError::Message { location, .. }) =
+                    Jsonb::from_str(&nested(MAX_JSON_DEPTH + 1))
+                else {
+                    panic!("{open} is too deep");
+                };
+                assert_eq!(location, Some(open.len() * MAX_JSON_DEPTH));
+            }
+        };
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
