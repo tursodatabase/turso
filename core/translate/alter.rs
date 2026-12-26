@@ -24,9 +24,9 @@ use super::{
 use crate::{
     schema::alter_table::{
         check_name_of_new_column, check_renamed_name, find_from_item, item_qualifier,
-        order_by_term_looks_up_names, rename_identifiers, rewrite_check_expr_table_refs,
-        rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas, FoundFromItem, NewNameChecks,
-        RenameFromItem, RenamedName,
+        order_by_term_looks_up_names, rename_identifiers, result_alias_item,
+        rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs, rewrite_views_in_schemas,
+        FoundFromItem, NewNameChecks, RenameFromItem, RenamedName,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -3560,6 +3560,18 @@ impl TargetQualifiers {
         Ok(self.with_from_items(&items))
     }
 
+    /// These qualifiers with the result aliases of a SELECT with the result
+    /// columns `columns` as the innermost scope, see [result_alias_item]. For
+    /// a clause of the SELECT where a name can name an alias, the FROM items
+    /// of the SELECT come before them.
+    fn with_result_aliases(&self, rules: &dyn IdentRules, columns: &[ast::ResultColumn]) -> Self {
+        let mut qualifiers = self.clone();
+        qualifiers
+            .scopes
+            .extend(result_alias_item(rules, columns).map(|item| vec![item]));
+        qualifiers
+    }
+
     /// The qualifiers of a SELECT with the FROM items `items`, inside the
     /// SELECTs that these qualifiers are of.
     fn with_from_items(&self, items: &[RenameFromItem]) -> Self {
@@ -3764,7 +3776,11 @@ impl TriggerColumnRename<'_> {
                 }
 
                 if let Some(from_clause) = from {
-                    self.joined_tables(from_clause, &TargetQualifiers::default())?;
+                    self.joined_tables(
+                        from_clause,
+                        &TargetQualifiers::default(),
+                        &TargetQualifiers::default(),
+                    )?;
                 }
             }
             ast::TriggerCmd::Insert {
@@ -3992,6 +4008,28 @@ impl TriggerColumnRename<'_> {
             })
             .collect();
         let body_target_qualifiers = &select_target_qualifiers[0];
+        // The qualifiers of each SELECT of the compound with its result
+        // aliases, without its FROM items, see [result_alias_item].
+        let rules = self.resolver.schema().ident_rules();
+        let select_alias_qualifiers: Vec<TargetQualifiers> =
+            crate::schema::alter_table::one_selects(&select.body)
+                .map(|one_select| match one_select {
+                    ast::OneSelect::Select { columns, .. } => {
+                        outer_target_qualifiers.with_result_aliases(rules, columns)
+                    }
+                    ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
+                })
+                .collect();
+        // The qualifiers of the clauses of each SELECT of the compound after
+        // its result columns, where a name can also name a result alias.
+        let select_clause_qualifiers: Vec<TargetQualifiers> = select_items
+            .iter()
+            .zip(&select_alias_qualifiers)
+            .map(|(items, alias_qualifiers)| match items {
+                Some(items) => alias_qualifiers.with_from_items(items),
+                None => outer_target_qualifiers.clone(),
+            })
+            .collect();
 
         if let Some(ref mut with_clause) = select.with {
             for cte in &mut with_clause.ctes {
@@ -3999,22 +4037,15 @@ impl TriggerColumnRename<'_> {
             }
         }
 
-        self.one_select(
-            &mut select.body.select,
-            outer_target_qualifiers,
-            body_target_qualifiers,
-        )?;
-
-        for (compound, visible_target_qualifiers) in select
-            .body
-            .compounds
-            .iter_mut()
-            .zip(&select_target_qualifiers[1..])
+        for (index, one_select) in
+            crate::schema::alter_table::one_selects_mut(&mut select.body).enumerate()
         {
             self.one_select(
-                &mut compound.select,
+                one_select,
                 outer_target_qualifiers,
-                visible_target_qualifiers,
+                &select_alias_qualifiers[index],
+                &select_target_qualifiers[index],
+                &select_clause_qualifiers[index],
             )?;
         }
 
@@ -4041,7 +4072,7 @@ impl TriggerColumnRename<'_> {
                 checks_new_names: self.checks_new_names
                     && self.mode.rewritten_name().is_none_or(|new_col_norm| {
                         order_by_term_looks_up_names(
-                            self.resolver.schema().ident_rules(),
+                            rules,
                             &select.body,
                             select_items[index].as_deref().unwrap_or_default(),
                             &sorted_col.expr,
@@ -4052,7 +4083,9 @@ impl TriggerColumnRename<'_> {
                     }),
                 ..*self
             };
-            rename.expr(&mut sorted_col.expr, None, &select_target_qualifiers[index])?;
+            // As in SQLite, a name of the term can name a result alias of its
+            // SELECT.
+            rename.expr(&mut sorted_col.expr, None, &select_clause_qualifiers[index])?;
         }
 
         if let Some(ref mut limit) = select.limit {
@@ -4266,13 +4299,19 @@ impl TriggerColumnRename<'_> {
 
     /// Renames the references in `one_select`, a SELECT inside the SELECTs
     /// with the qualifiers `outer_target_qualifiers`.
-    /// `visible_target_qualifiers` has the qualifiers of its expressions,
-    /// with its FROM items too.
+    /// `alias_target_qualifiers` has these with its result aliases, for its
+    /// ON terms and the arguments of its table-valued functions.
+    /// `visible_target_qualifiers` has the qualifiers of its result columns,
+    /// with its FROM items too, and `clause_target_qualifiers` those of the
+    /// clauses after them, where a name can also name a result alias, as in
+    /// SQLite's lookupName, see [result_alias_item].
     fn one_select(
         &self,
         one_select: &mut ast::OneSelect,
         outer_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
         visible_target_qualifiers: &TargetQualifiers,
+        clause_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         match one_select {
             ast::OneSelect::Select {
@@ -4290,11 +4329,15 @@ impl TriggerColumnRename<'_> {
                 }
 
                 if let Some(ref mut from_clause) = from {
-                    self.joined_tables(from_clause, outer_target_qualifiers)?;
+                    self.joined_tables(
+                        from_clause,
+                        outer_target_qualifiers,
+                        alias_target_qualifiers,
+                    )?;
                 }
 
                 if let Some(ref mut where_expr) = where_clause {
-                    self.expr(where_expr, None, visible_target_qualifiers)?;
+                    self.expr(where_expr, None, clause_target_qualifiers)?;
                 }
 
                 for expr in distinctness
@@ -4306,15 +4349,15 @@ impl TriggerColumnRename<'_> {
 
                 if let Some(ref mut group_by) = group_by {
                     for expr in &mut group_by.exprs {
-                        self.expr(expr, None, visible_target_qualifiers)?;
+                        self.expr(expr, None, clause_target_qualifiers)?;
                     }
                     if let Some(ref mut having_expr) = group_by.having {
-                        self.expr(having_expr, None, visible_target_qualifiers)?;
+                        self.expr(having_expr, None, clause_target_qualifiers)?;
                     }
                 }
 
                 for window_def in window_clause {
-                    self.window(&mut window_def.window, visible_target_qualifiers)?;
+                    self.window(&mut window_def.window, clause_target_qualifiers)?;
                 }
             }
             ast::OneSelect::Values(values) => {
@@ -4328,10 +4371,17 @@ impl TriggerColumnRename<'_> {
         Ok(())
     }
 
+    /// Renames the references in `from_clause`, a FROM clause of a SELECT
+    /// inside the SELECTs with the qualifiers `visible_target_qualifiers`.
+    /// Its ON terms and the arguments of its table-valued functions read
+    /// `alias_target_qualifiers`, which can also have the result aliases of
+    /// the SELECT, as in SQLite, which reads an ON term as a part of the
+    /// WHERE clause.
     fn joined_tables(
         &self,
         from_clause: &mut ast::FromClause,
         visible_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
         // The names of each ON term, and of each LATERAL subquery or
         // table-valued function, resolve with the FROM items from before the
@@ -4342,25 +4392,27 @@ impl TriggerColumnRename<'_> {
         for (join_index, join) in from_clause.joins.iter().enumerate() {
             self.check_using_columns(from_clause, join_index, visible_target_qualifiers)?;
             let table_target_qualifiers = match join.table.as_ref() {
-                ast::SelectTable::Select { lateral: true, .. }
-                | ast::SelectTable::TableCall(..) => Some(
+                ast::SelectTable::Select { lateral: true, .. } => Some(
                     visible_target_qualifiers.with_from_clause(from_clause, join_index, self)?,
                 ),
+                ast::SelectTable::TableCall(..) => {
+                    Some(alias_target_qualifiers.with_from_clause(from_clause, join_index, self)?)
+                }
                 _ => None,
             };
             let on_target_qualifiers = match join.constraint {
-                Some(ast::JoinConstraint::On(_)) => {
-                    Some(visible_target_qualifiers.with_from_clause(
-                        from_clause,
-                        join_index + 1,
-                        self,
-                    )?)
-                }
+                Some(ast::JoinConstraint::On(_)) => Some(
+                    alias_target_qualifiers.with_from_clause(from_clause, join_index + 1, self)?,
+                ),
                 _ => None,
             };
             join_target_qualifiers.push((table_target_qualifiers, on_target_qualifiers));
         }
-        self.select_table(&mut from_clause.select, visible_target_qualifiers)?;
+        let first_target_qualifiers = match from_clause.select.as_ref() {
+            ast::SelectTable::TableCall(..) => alias_target_qualifiers,
+            _ => visible_target_qualifiers,
+        };
+        self.select_table(&mut from_clause.select, first_target_qualifiers)?;
         for (join, (table_target_qualifiers, on_target_qualifiers)) in
             from_clause.joins.iter_mut().zip(join_target_qualifiers)
         {
@@ -4414,8 +4466,14 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Select { select, .. } => {
                 self.select(select, outer_target_qualifiers)?;
             }
+            // A group in parentheses is a SELECT of its own, which does not
+            // see the result aliases of the SELECT around it.
             ast::SelectTable::Sub(from_clause, _) => {
-                self.joined_tables(from_clause, outer_target_qualifiers)?;
+                self.joined_tables(
+                    from_clause,
+                    outer_target_qualifiers,
+                    outer_target_qualifiers,
+                )?;
             }
             ast::SelectTable::TableCall(_, args, _, _) => {
                 for arg in args {
