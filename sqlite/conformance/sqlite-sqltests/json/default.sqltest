@@ -1533,6 +1533,15 @@ expect {
     1|0|0|1|[1,1e5,1.5,0.5]
 }
 
+test json_error_position_names {
+    SELECT json_error_position('[nullx]'),
+           json_error_position('[true1]'),
+           json_error_position('[NaN0]');
+}
+expect {
+    2|2|2
+}
+
 test json_error_position_leading_zero {
     SELECT json_error_position('01'),
            json_error_position('-01'),

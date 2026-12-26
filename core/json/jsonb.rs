@@ -4776,7 +4776,8 @@ pub(super) struct ParseInfo {
 }
 
 /// The element type and the length of the name at the start of `input`, if it
-/// is a JSON literal or NaN, which SQLite reads as NULL.
+/// is a JSON literal or NaN, which SQLite reads as NULL. No letter or digit can
+/// follow the name.
 #[inline(always)]
 fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
     let (element_type, len) = match input {
@@ -4786,7 +4787,8 @@ fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
         [b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => (ElementType::NULL, 3),
         _ => return None,
     };
-    Some((element_type, len))
+    let ends = !input.get(len).is_some_and(u8::is_ascii_alphanumeric);
+    ends.then_some((element_type, len))
 }
 
 fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
