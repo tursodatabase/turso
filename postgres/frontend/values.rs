@@ -257,10 +257,14 @@ pub(crate) fn bound_value(
     check_parameter_type(oid, connection)?;
     match value {
         Value::Null => Ok(Value::Null),
-        Value::Blob(_) if oid == BYTEAOID => Ok(value),
+        // A blob is the stored datum of bytea — and of every array type,
+        // whose values this frontend stores as blobs too (a wire binary
+        // text[] parameter arrives here as the blob `array_recv` made).
+        Value::Blob(_) if oid == BYTEAOID || is_array_type(oid, connection) => Ok(value),
         Value::Blob(_) => {
             // FIXME(pg-bind): the embedded API has no typed binary format, so a blob means only
-            // bytea. A binary format read by the type's receive function replaces this refusal.
+            // bytea or an array datum. A binary format read by the type's receive function
+            // replaces this refusal.
             Err(unsupported(format!(
                 "a blob bound to a parameter of type {} is not supported",
                 type_name(oid, connection)?
@@ -289,6 +293,12 @@ pub(crate) fn bound_value(
         }
         Value::Text(text) => text_value(text.as_str(), ty, connection),
     }
+}
+
+/// Whether `oid` is an array type: its receive function is `array_recv`.
+fn is_array_type(oid: Oid, connection: &Arc<Connection>) -> bool {
+    PgProc::by_oid(type_functions(oid, connection).receive)
+        .is_some_and(|proc_| proc_.proname == "array_recv")
 }
 
 /// The stored value of type `ty` from wire binary `bytes`, read by the type's receive function.

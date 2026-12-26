@@ -1,5 +1,32 @@
+use super::cross_schema_foreign_keys::rows;
 use crate::common::{query_output_texts, TempDatabase};
+use std::num::NonZero;
 use turso_core::{Numeric, StepResult, Value};
+
+/// A wire binary `text[]` parameter (declared OID 1009) binds into a
+/// `text[]` column: `array_recv` makes the blob datum the frontend stores
+/// for arrays, and `bound_value` accepts it for an array type.
+#[turso_macros::test]
+fn binary_text_array_parameter(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a text[])").unwrap();
+    // PostgreSQL array binary format for {"a", "bb"}: 1 dimension, no
+    // nulls, element type text (25), dimension 2, lower bound 1, then
+    // length-prefixed elements.
+    let mut bytes = Vec::new();
+    for word in [1i32, 0, 25, 2, 1] {
+        bytes.extend_from_slice(&word.to_be_bytes());
+    }
+    for element in ["a", "bb"] {
+        bytes.extend_from_slice(&(element.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(element.as_bytes());
+    }
+    let mut stmt = conn.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    stmt.bind_binary_as_at(NonZero::new(1).unwrap(), &bytes, 1009)
+        .unwrap();
+    stmt.run_collect_rows().unwrap();
+    assert_eq!(rows(&conn, "SELECT a::text FROM t"), "{a,bb}");
+}
 
 #[test]
 fn postgres_cannot_attach_a_sqlite_database() {
