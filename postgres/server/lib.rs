@@ -1013,7 +1013,6 @@ fn bind_portal_parameters<S: Clone>(
         portal.parameter_len(),
         "parameter",
     )?;
-    let types = turso_pg::TextType::of_parameters(stmt);
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
         // Portal parameter i corresponds to PostgreSQL $N where N = i + 1.
         // Look up the internal index that the bytecode compiler assigned to $N.
@@ -1021,9 +1020,13 @@ fn bind_portal_parameters<S: Clone>(
         let idx = stmt
             .parameter_index(&pg_param_name)
             .unwrap_or_else(|| NonZero::new(i + 1).expect("parameter index must be non-zero"));
-        let ty = types.get(idx.get() - 1).copied();
-        // FIXME(pg-typer-hooks): PostgreSQL types the statement with the types that Parse
-        // declares. The typer cannot take them, so a different declared type is refused.
+        // PostgreSQL types the statement with the types that Parse declares, and reads each
+        // value with the declared type's input (text) or receive (binary) function. The
+        // typer cannot take the declared types yet (FIXME(pg-typer-hooks)), so where the
+        // declared type differs from the typer's — sqlx declares `varchar` for a `&str`,
+        // where the typer infers `text` — binary values are decoded with the declared
+        // type's receive function and then converted to the parameter's type by the bind.
+        // Text values are bound as text and converted to the parameter's type, as before.
         let declared = portal
             .statement
             .parameter_types
@@ -1031,20 +1034,12 @@ fn bind_portal_parameters<S: Clone>(
             .and_then(|declared| declared.as_ref())
             .map(Type::oid)
             .filter(|oid| *oid != 0);
-        if let (Some(declared), Some(ty)) = (declared, ty) {
-            if declared != ty.id.0 {
-                return Err(wire_error(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "parameter ${} is declared with a type that is not the type that the statement gives it; this is not supported",
-                        i + 1
-                    ),
-                ));
-            }
-        }
         match bytes {
             None => stmt.bind_at(idx, Value::Null),
-            Some(bytes) if binary => stmt.bind_binary_at(idx, bytes),
+            Some(bytes) if binary => match declared {
+                Some(declared_oid) => stmt.bind_binary_as_at(idx, bytes, declared_oid),
+                None => stmt.bind_binary_at(idx, bytes),
+            },
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes).map_err(|_| {
                     wire_error(
@@ -1052,7 +1047,10 @@ fn bind_portal_parameters<S: Clone>(
                         "invalid byte sequence for encoding \"UTF8\"".to_string(),
                     )
                 })?;
-                stmt.bind_at(idx, Value::build_text(text.to_owned()))
+                match declared {
+                    Some(declared_oid) => stmt.bind_text_as_at(idx, text.to_owned(), declared_oid),
+                    None => stmt.bind_at(idx, Value::build_text(text.to_owned())),
+                }
             }
         }
         .map_err(pg_error)?;
@@ -1730,8 +1728,12 @@ mod tests {
             ),
             // OID 0: `SELECT $1` types the parameter as text, and textrecv refuses the NUL bytes.
             (vec![None], b"\0\0\0\x2a", Err("22021")),
-            // FIXME(pg-typer-hooks): PostgreSQL types `SELECT $1` with the declared type.
-            // tursopg refuses a declared type that differs from the typer's.
+            // PostgreSQL types `SELECT $1` with the declared type: the binary bytes are
+            // read by that type's receive function, then converted to the type the
+            // statement gives the parameter — but only within the parameter type's
+            // family. The typer gives `SELECT $1` the type text, so a declared
+            // bytea, int8 or timestamptz value is refused (0A000); in a typed
+            // context (a column comparison) it converts to the column's type.
             (vec![Some(Type::BYTEA)], b"\\x41", Err("0A000")),
             (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", Err("0A000")),
             (

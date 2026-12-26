@@ -165,6 +165,24 @@ pub enum StatementResultKind {
     CopyOut,
 }
 
+/// The family a type OID belongs to, for [Statement::bind_binary_as_at]:
+/// the representative OID of the family, or the OID itself for types in a
+/// family of one (every array type but `text[]`'s kin, user types).
+/// A declared type converts to the parameter's type only within a family.
+fn oid_family(oid: u32) -> u32 {
+    use crate::functions::lsyscache::*;
+    match oid {
+        // "char", name, text, bpchar, varchar
+        18 | NAMEOID => TEXTOID,
+        1042 | 1043 => TEXTOID,
+        INT2OID | INT4OID | INT8OID | OIDOID => INT8OID,
+        700 => FLOAT8OID,
+        TIMESTAMPOID => TIMESTAMPTZOID,
+        3802 => 114,
+        other => other,
+    }
+}
+
 pub struct Statement {
     result_kind: StatementResultKind,
     pub(crate) inner: turso_core::Statement,
@@ -644,6 +662,60 @@ impl Statement {
             None => value,
         };
         self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// Binds wire text `text` to parameter `index`, declared as
+    /// `declared_oid`, converted to the type the statement gives the
+    /// parameter. The declared type must not choose the parameter's type:
+    /// another family's declared type is refused (see
+    /// [Self::bind_binary_as_at]).
+    pub fn bind_text_as_at(
+        &mut self,
+        index: NonZero<usize>,
+        text: String,
+        declared_oid: u32,
+    ) -> Result<()> {
+        self.check_declared_family(index, declared_oid)?;
+        self.bind_at(index, Value::build_text(text))
+    }
+
+    /// Refuses a declared type of another family than the parameter's type.
+    /// The declared type types the value's bytes, but it must not choose
+    /// the parameter's type: where the statement gives the parameter a type
+    /// of another family (an integer declared for a text parameter), refuse,
+    /// as tursopg did before declared-type decoding existed. Within a
+    /// family (varchar declared, text inferred) the bind converts.
+    fn check_declared_family(&self, index: NonZero<usize>, declared_oid: u32) -> Result<()> {
+        if let Some(ty) = self.parameter_type(index)? {
+            if oid_family(declared_oid) != oid_family(ty.id.0) {
+                return Err(crate::environment::unsupported(format!(
+                    "parameter ${index} is declared with a type that is not the type that the statement gives it; this is not supported"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds wire binary `bytes` to parameter `index`, read by the receive function of the
+    /// type the client declared for the parameter in Parse, then converted to the type the
+    /// statement gives the parameter. This is what PostgreSQL does: the declared type types
+    /// the parameter, so a client that declares the type of the value it sends (sqlx declares
+    /// `varchar` for a `&str`, where the typer infers `text`) binds correctly even when the
+    /// declared and inferred types differ.
+    pub fn bind_binary_as_at(
+        &mut self,
+        index: NonZero<usize>,
+        bytes: &[u8],
+        declared_oid: u32,
+    ) -> Result<()> {
+        self.check_declared_family(index, declared_oid)?;
+        let ty = ast::DialectType {
+            id: ast::TypeId(declared_oid),
+            modifier: ast::TypeMod(-1),
+        };
+        let value = crate::values::binary_value(bytes, ty, self.connection())?;
+        self.bind_at(index, value)
     }
 
     /// Binds wire binary `bytes` to parameter `index`, read by the type's receive function.
