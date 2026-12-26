@@ -66,15 +66,21 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     };
 
     // PostgreSQL accepts the statement from here on.
-    if !is_sql {
+    let is_plpgsql = language == "plpgsql";
+    if !is_sql && !is_plpgsql {
         return Err(ParseError::not_supported(format!("LANGUAGE {language}")));
     }
-    match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
-        Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"));
+    // A PL/pgSQL body is stored as written and interpreted when the function
+    // is called (frontend/plpgsql), so the SQL-body restrictions below (one
+    // SELECT of one expression, no RETURN/BEGIN ATOMIC form) do not apply.
+    if is_sql {
+        match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
+            Some(Node::ReturnStmt(_)) => {
+                return Err(ParseError::not_supported("a RETURN function body"));
+            }
+            Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
+            None => {}
         }
-        Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
-        None => {}
     }
     if options.contains_key("transform") {
         return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
@@ -86,12 +92,16 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         check_body_statements(statements)?;
     }
     for parameter in &parameters {
-        check_parameter_features(parameter)?;
+        check_parameter_features(parameter, is_plpgsql)?;
     }
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
-    check_option_features(&stmt.options, !parameters.is_empty())
+    // STRICT with parameters needs the executor to skip the body on a NULL
+    // argument, which an inlined SQL function cannot do; a PL/pgSQL call is
+    // not inlined, so the interpreter applies it.
+    let strict_needs_no_parameters = is_sql && !parameters.is_empty();
+    check_option_features(&stmt.options, strict_needs_no_parameters)
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -352,7 +362,10 @@ fn check_parameter_name(
     Ok(())
 }
 
-fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseError> {
+fn check_parameter_features(
+    parameter: &FunctionParameter,
+    allow_default: bool,
+) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
             return Err(ParseError::not_supported("an OUT parameter"));
@@ -370,7 +383,7 @@ fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseEr
         | FunctionParameterMode::FuncParamDefault
         | FunctionParameterMode::Undefined => {}
     }
-    if parameter.defexpr.is_some() {
+    if parameter.defexpr.is_some() && !allow_default {
         return Err(ParseError::not_supported(
             "a function parameter with a DEFAULT",
         ));

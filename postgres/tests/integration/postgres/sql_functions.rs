@@ -210,7 +210,6 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     for sql in [
-        "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
         "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1'",
@@ -243,6 +242,13 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
         ),
         [[Value::from_i64(0)]]
     );
+
+    // A PL/pgSQL function can be defined (its body is interpreted at call
+    // time); the call itself is refused until the interpreter runs it.
+    conn.execute("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'")
+        .unwrap();
+    assert_eq!(sqlstate_of(&conn, "SELECT f()"), "0A000");
+    conn.execute("DROP FUNCTION f()").unwrap();
 
     // A function with the same name and number of arguments as another but
     // with other argument types would be a second function in PostgreSQL.

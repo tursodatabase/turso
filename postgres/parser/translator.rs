@@ -8618,8 +8618,12 @@ pub struct SqlFunctionDefinition {
     /// The body as written, PostgreSQL's `pg_proc.prosrc`.
     pub source: String,
     /// The one expression that the body selects, as written. It has no cast to the return
-    /// type: the typer checks it against the return type.
+    /// type: the typer checks it against the return type. A PL/pgSQL function has no such
+    /// expression (`plpgsql_source` holds its body instead); this is then a placeholder
+    /// NULL that is never inlined or executed.
     pub body: ast::Expr,
+    /// The body as written when the function is in PL/pgSQL, None for a SQL function.
+    pub plpgsql_source: Option<String>,
     pub hints: FunctionPlannerHints,
 }
 
@@ -8653,6 +8657,10 @@ pub struct SqlFunctionParameter {
     pub name: Option<String>,
     /// The type as written. PostgreSQL checks its modifiers, then ignores them.
     pub ty: ast::Type,
+    /// The DEFAULT expression as written, when the parameter has one. Only a
+    /// PL/pgSQL function may have one so far; the interpreter evaluates it
+    /// when a call omits the argument.
+    pub default: Option<ast::Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8770,6 +8778,7 @@ fn sql_function_definition(
     let translator = PostgreSQLTranslator::new();
     let return_type = translator.translate_type_name(return_type)?;
     let mut source = None;
+    let mut language = String::new();
     let mut volatility = FunctionVolatility::Volatile;
     let mut hints = FunctionPlannerHints::default();
     for option in &create.options {
@@ -8777,6 +8786,7 @@ fn sql_function_definition(
             continue;
         };
         match option.defname.as_str() {
+            "language" => language = def_elem_string_val(option).unwrap_or_default(),
             "as" => source = Some(function_source(option)?),
             "volatility" => {
                 volatility = match def_elem_string_val(option).as_deref() {
@@ -8810,13 +8820,29 @@ fn sql_function_definition(
         }
     }
     let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
-    let body = translator.translate_function_body(&source)?;
+    // A PL/pgSQL body is not one expression: it is stored as written and
+    // interpreted at call time. `body` is then a placeholder that no caller
+    // may inline or execute (the typer's sql_function_body refuses it first).
+    let (body, plpgsql_source) = if language == "plpgsql" {
+        // `NULL::rettype` types as the return type, so the body's type checks
+        // pass; it is never executed or inlined.
+        (
+            ast::Expr::Cast {
+                expr: Box::new(ast::Expr::Literal(ast::Literal::Null)),
+                type_name: Some(return_type.clone()),
+            },
+            Some(source.clone()),
+        )
+    } else {
+        (translator.translate_function_body(&source)?, None)
+    };
     Ok(SqlFunctionDefinition {
         parameters,
         return_type,
         volatility,
         source,
         body,
+        plpgsql_source,
         hints,
     })
 }
@@ -8828,9 +8854,16 @@ fn sql_function_parameter(
         .arg_type
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("function parameter has no type"))?;
+    let translator = PostgreSQLTranslator::new();
+    let default = parameter
+        .defexpr
+        .as_ref()
+        .map(|expr| translator.translate_expr(expr))
+        .transpose()?;
     Ok(SqlFunctionParameter {
         name: (!parameter.name.is_empty()).then(|| parameter.name.clone()),
-        ty: PostgreSQLTranslator::new().translate_type_name(type_name)?,
+        ty: translator.translate_type_name(type_name)?,
+        default,
     })
 }
 

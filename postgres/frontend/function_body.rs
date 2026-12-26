@@ -20,6 +20,11 @@ pub(crate) fn sql_body(
     function: ast::FunctionId,
 ) -> Result<Option<SqlFunctionBody>> {
     if let Some(function) = catalog.sql_function(function.0) {
+        // A PL/pgSQL function is interpreted at call time by the runtime's
+        // scalar port, never inlined.
+        if function.definition.is_plpgsql() {
+            return Ok(None);
+        }
         return Ok(Some(SqlFunctionBody {
             name: function.name.clone(),
             body: function.definition.body().clone(),

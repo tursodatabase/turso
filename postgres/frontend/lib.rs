@@ -28,6 +28,7 @@ mod indexes;
 mod namespace;
 mod oids;
 mod open;
+mod plpgsql;
 mod policies;
 mod refusal;
 mod roles;

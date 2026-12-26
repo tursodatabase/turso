@@ -265,6 +265,14 @@ fn aggregate_code_of(row: &'static PgProc) -> Result<Code> {
     })
 }
 
+/// Whether `function` is a user PL/pgSQL function, interpreted at call time
+/// instead of inlined.
+fn is_plpgsql(catalog: &PgCatalog, function: Oid) -> bool {
+    catalog
+        .sql_function(function)
+        .is_some_and(|f| f.definition.is_plpgsql())
+}
+
 /// [turso_core::dialect::DialectTyper::scalar_func] for `function`.
 pub(crate) fn scalar_code(
     typer: &PgTyper,
@@ -273,6 +281,9 @@ pub(crate) fn scalar_code(
     match code_of(typer.catalog(), function.0)? {
         Code::Port(row, PortFn::Scalar(port)) => Ok(Arc::new(PortFunc { row, port })),
         Code::Port(_, PortFn::Backend(function)) => Ok(Arc::new(BackendFunc(function))),
+        Code::Sql if is_plpgsql(typer.catalog(), function.0) => {
+            Ok(Arc::new(crate::plpgsql::PlpgsqlFunc::new(function.0)))
+        }
         // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. Core has
         // no hook that takes the body of the chosen function.
         Code::Sql => Err(unsupported("a call of an SQL function is not supported")),
@@ -297,6 +308,9 @@ pub(crate) fn set_code(
         Code::Port(_, PortFn::Backend(function)) => {
             Ok(Arc::new(OneValue(Arc::new(BackendFunc(function)))))
         }
+        Code::Sql if is_plpgsql(typer.catalog(), function.0) => Ok(Arc::new(OneValue(Arc::new(
+            crate::plpgsql::PlpgsqlFunc::new(function.0),
+        )))),
         // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. Core has
         // no hook that takes the body of the chosen function.
         Code::Sql => Err(unsupported(

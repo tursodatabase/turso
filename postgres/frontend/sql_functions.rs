@@ -69,8 +69,11 @@ pub(crate) struct Definition {
     /// The body as written.
     pub(crate) source: String,
     /// The body, with `$n` wherever it reads parameter n by number or name. The typer adds the
-    /// casts to the parameter and return types.
+    /// casts to the parameter and return types. For a PL/pgSQL function this is a placeholder:
+    /// the body is interpreted at call time from `plpgsql_source`, never inlined.
     body: ast::Expr,
+    /// The PL/pgSQL body as written, when the function is in PL/pgSQL.
+    plpgsql_source: Option<String>,
     pub(crate) hints: FunctionPlannerHints,
 }
 
@@ -179,7 +182,16 @@ pub(crate) fn create_statement(
     // PostgreSQL checks the types after the existing-function checks, then the body.
     let has_polymorphic_argument =
         typer.check_sql_function_types(definition.return_type, &definition.argument_types)?;
-    check_body_does_not_call_itself(&definition.body, &schema_name, &stmt.name, argument_count)?;
+    // A PL/pgSQL body is not inlined, so a call to itself cannot loop at
+    // compile time the way an inlined SQL function would.
+    if !definition.is_plpgsql() {
+        check_body_does_not_call_itself(
+            &definition.body,
+            &schema_name,
+            &stmt.name,
+            argument_count,
+        )?;
+    }
     if let Some(existing) = existing {
         refuse_replace_of_function_that_an_index_uses(conn, &schema, existing)?;
     }
@@ -851,6 +863,12 @@ impl Definition {
         &self.body
     }
 
+    /// Whether the function is in PL/pgSQL: its body is interpreted at call
+    /// time, never inlined, and `body` above is a placeholder.
+    pub(crate) fn is_plpgsql(&self) -> bool {
+        self.plpgsql_source.is_some()
+    }
+
     /// Checks a CREATE FUNCTION definition, looks up its types with `typer`, and numbers the
     /// parameters that the body reads by name.
     fn new(parsed: SqlFunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
@@ -884,6 +902,7 @@ impl Definition {
             volatility,
             source,
             mut body,
+            plpgsql_source,
             hints,
         } = parsed;
         assert_eq!(
@@ -944,6 +963,7 @@ impl Definition {
             volatility,
             source,
             body,
+            plpgsql_source,
             hints,
         })
     }
