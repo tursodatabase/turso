@@ -68,6 +68,20 @@ pub trait Catalog: Send + Sync {
         Vec::new()
     }
 
+    /// The tables that hold the rows of this catalog that a schema needs before its other
+    /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
+    /// `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and gives their
+    /// rows to [`Catalog::apply_state_rows`] before it builds the other tables
+    /// ([crate::schema::SchemaRowsPart]). MVCC log recovery gives it the rows of these
+    /// tables that a transaction of the log changes.
+    fn state_tables(&self) -> &'static [&'static str];
+
+    /// Applies rows of [`Catalog::state_tables`] to the dialect's state of `schema`.
+    /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
+    /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
+    /// empty.
+    fn apply_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
+
     /// Builds the schema that `stored` describes, for `connection`. MVCC calls it for
     /// each transaction of the logical log that changes the schema, and for each passive
     /// checkpoint. It must not run SQL, because neither caller can run a statement.
@@ -94,8 +108,7 @@ pub trait Catalog: Send + Sync {
 pub struct StoredSchema<'a> {
     /// The rows of `sqlite_schema`, in the order of their rowids.
     pub rows: &'a [StoredSchemaRow<'a>],
-    /// The rows of the dialect's state tables
-    /// ([`SchemaFacts::state_tables`](crate::dialect::SchemaFacts::state_tables)).
+    /// The rows of the state tables of the catalog ([`Catalog::state_tables`]).
     #[keep_visibility("a catalog outside core reads it to build the schema")]
     pub state_rows: StateRows<'a>,
     #[keep_visibility("a catalog outside core reads it to build the schema")]
@@ -122,7 +135,7 @@ pub struct StoredSchemaRow<'a> {
     pub definition: Option<&'a str>,
 }
 
-/// The rows of the dialect's state tables that [`Catalog::build_schema`] gets.
+/// The rows of [`Catalog::state_tables`] that [`Catalog::build_schema`] gets.
 #[derive(Debug, Clone, Copy)]
 pub enum StateRows<'a> {
     /// The rows that one transaction of the logical log changes. The schema of the

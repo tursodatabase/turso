@@ -315,14 +315,6 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
-    }
-
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,
@@ -663,7 +655,7 @@ impl Dialect for PostgresDialect {
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
+    /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -675,7 +667,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
+    /// ([`turso_core::Catalog::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,

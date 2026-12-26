@@ -4621,7 +4621,7 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// The table ids of [`crate::dialect::SchemaFacts::state_tables`]. None before the first
+    /// The table ids of [`crate::dialect::Catalog::state_tables`]. None before the first
     /// frame reads them.
     state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
@@ -10078,7 +10078,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             // A frame can write a `CREATE TYPE` and a table with a column of that type, so
             // the frame's schema gets the state rows that the frame writes.
-            let state_tables = connection.dialect().facts().schema.state_tables;
+            let state_tables = connection.dialect().catalog().state_tables();
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {
                 if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {

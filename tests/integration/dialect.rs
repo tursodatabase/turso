@@ -9475,25 +9475,8 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn facts(&self) -> &DialectFacts {
-        const FACTS: DialectFacts = DialectFacts {
-            schema: SchemaFacts {
-                state_tables: &["st"],
-                ..SQLITE_FACTS.schema
-            },
-            ..SQLITE_FACTS
-        };
-        &FACTS
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut turso_core::schema::Schema,
-        rows: &[SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.iter().all(|row| row.table == "st"));
-        schema.dialect_schema = Some(Arc::new(rows.len()));
-        Ok(())
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &CatalogWithAStateTable
     }
 
     fn parse_table_sql(
@@ -9508,6 +9491,26 @@ impl Dialect for DialectWithAStateTable {
             ));
         }
         turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page)
+    }
+}
+
+/// The catalog of [`DialectWithAStateTable`]. It stores what SQLite's stores.
+struct CatalogWithAStateTable;
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for CatalogWithAStateTable {
+    fn state_tables(&self) -> &'static [&'static str] {
+        &["st"]
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        rows: &[SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.iter().all(|row| row.table == "st"));
+        schema.dialect_schema = Some(Arc::new(rows.len()));
+        Ok(())
     }
 }
 

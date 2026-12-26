@@ -1,7 +1,6 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
 use crate::namespace::PUBLIC_NAMESPACE;
-use crate::schema_state::RECOVERED_TABLES;
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
     ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
@@ -90,7 +89,6 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         supports_namespaces: true,
         catalog_namespace_name: Some("pg_catalog"),
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
-        state_tables: RECOVERED_TABLES,
         registers_engine_table_modules: false,
         binds_names_at_create: true,
     },
