@@ -1758,7 +1758,7 @@ impl Jsonb {
         &mut self,
         input: &[u8],
         value_start: usize,
-        mut pos: usize,
+        pos: usize,
         depth: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
@@ -1771,35 +1771,17 @@ impl Jsonb {
         }
 
         match input[pos] {
-            b'{' => {
-                pos += 1; // consume '{'
-                pos = self.deserialize_obj(input, pos, depth + 1, info)?;
-            }
-            b'[' => {
-                pos += 1; // consume '['
-                pos = self.deserialize_array(input, pos, depth + 1, info)?;
-            }
-            b'"' => {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            }
-            b'\'' => {
-                pos = self.deserialize_string(input, pos, info)?;
-            }
-            b'0'..=b'9' | b'-' | b'+' | b'.' => {
-                pos = self.deserialize_number(input, pos, info)?;
-            }
-            b'a'..=b'z' | b'A'..=b'Z' => {
-                pos = self.deserialize_literal(input, pos, info)?;
-            }
+            b'{' => self.deserialize_obj(input, pos + 1, depth + 1, info),
+            b'[' => self.deserialize_array(input, pos + 1, depth + 1, info),
+            b'"' => self.deserialize_double_quoted(input, pos, info),
+            b'\'' => self.deserialize_string(input, pos, info),
+            b'0'..=b'9' | b'-' | b'+' | b'.' => self.deserialize_number(input, pos, info),
+            b'a'..=b'z' | b'A'..=b'Z' => self.deserialize_literal(input, pos, info),
             b'}' | b']' | b',' | b':' if depth > 0 => {
-                return Err(parse_error("Missing value", value_start));
+                Err(parse_error("Missing value", value_start))
             }
-            _ => {
-                return Err(parse_error("Unexpected character", pos));
-            }
+            _ => Err(parse_error("Unexpected character", pos)),
         }
-
-        Ok(pos)
     }
 
     fn deserialize_obj(
@@ -1849,15 +1831,22 @@ impl Jsonb {
             } else if matches!(c, b']' | b',' | b':') {
                 return Err(parse_error("Missing object key", pos));
             } else {
-                self.deserialize_value(input, key_start, pos, depth + 1, info)?;
-                return Err(parse_error("Object key must be a string", key_start));
+                let msg = "Object key must be a string";
+                return Err(self.unexpected_value_error(
+                    input,
+                    key_start,
+                    pos,
+                    depth + 1,
+                    info,
+                    msg,
+                ));
             }
 
             let key_end;
             (key_end, pos) = skip_whitespace_before_separator(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, key_end, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", key_end));
+                let msg = "Expected : after object key";
+                return Err(self.unexpected_value_error(input, key_end, pos, depth + 1, info, msg));
             }
             pos += 1; // consume ':'
 
@@ -1879,6 +1868,26 @@ impl Jsonb {
         self.finish_container(header_pos, ElementType::OBJECT)
             .map_err(|_| parse_error("Failed to write header", pos))?;
         Ok(pos)
+    }
+
+    /// Returns the error for a value at `pos` where an object needs a key or a
+    /// `:`. If the value is malformed, this is the error in the value, as in
+    /// SQLite. Otherwise it is `msg` at `value_start`.
+    #[cold]
+    #[inline(never)]
+    fn unexpected_value_error(
+        &mut self,
+        input: &[u8],
+        value_start: usize,
+        pos: usize,
+        depth: usize,
+        info: &mut ParseInfo,
+        msg: &str,
+    ) -> PError {
+        match self.deserialize_value(input, value_start, pos, depth, info) {
+            Ok(_) => parse_error(msg, value_start),
+            Err(err) => err,
+        }
     }
 
     fn deserialize_array(
