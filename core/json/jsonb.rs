@@ -2565,12 +2565,12 @@ impl Jsonb {
     }
 
     fn from_str(input: &str) -> PResult<Self> {
-        Ok(Self::from_str_tracking(input)?.0)
+        Ok(Self::from_str_tracking(input.as_bytes())?.0)
     }
 
-    pub(super) fn from_str_tracking(input: &str) -> PResult<(Self, ParseInfo)> {
+    pub(super) fn from_str_tracking(input: &[u8]) -> PResult<(Self, ParseInfo)> {
         let mut result = Self::new(input.len() + PARSE_CAPACITY_SLACK)?;
-        let info = result.parse_reserved(input.as_bytes())?;
+        let info = result.parse_reserved(input)?;
         Ok((result, info))
     }
 
@@ -4944,7 +4944,7 @@ mod tests {
     use super::*;
 
     fn parse_has_json5(input: &str) -> bool {
-        let (_, info) = Jsonb::from_str_tracking(input).unwrap();
+        let (_, info) = Jsonb::from_str_tracking(input.as_bytes()).unwrap();
         info.has_json5
     }
 
@@ -5275,7 +5275,7 @@ mod tests {
             "[true,null,[0]]",
         ];
         for input in inputs {
-            let (jsonb, _) = Jsonb::from_str_tracking(input).unwrap();
+            let (jsonb, _) = Jsonb::from_str_tracking(input.as_bytes()).unwrap();
             assert_eq!(
                 jsonb.data.capacity(),
                 input.len() + PARSE_CAPACITY_SLACK,

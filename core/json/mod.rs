@@ -139,7 +139,7 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
     let zero_pos = first_nul(slice).unwrap_or(slice.len());
     let truncated = &slice[..zero_pos];
     let str = utf8_lossy(truncated);
-    Jsonb::from_str_tracking(&str).map_err(Into::into)
+    Jsonb::from_str_tracking(str.as_bytes()).map_err(Into::into)
 }
 
 fn malformed_json_error(error: JsonError) -> LimboError {
