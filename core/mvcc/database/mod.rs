@@ -6,6 +6,7 @@ use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
+use crate::mvcc::index_layouts::IndexLayouts;
 use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -10030,21 +10031,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .unwrap_or_else(|| i64::from(index_id))
         };
 
-        let find_index_info =
-            |schema: &Schema, root_page: i64| -> Result<Option<Arc<IndexInfo>>, TryReserveError> {
-                schema
-                    .all_indexes()
-                    .find(|idx| idx.root_page == root_page)
-                    .map(|idx| {
-                        IndexInfo::new_from_index_in(idx.as_ref(), self.alloc.clone()).map(Arc::new)
-                    })
-                    .transpose()
-            };
-
-        let schema_has_index_root = |schema: &Schema, root_page: i64| -> bool {
-            schema.all_indexes().any(|idx| idx.root_page == root_page)
-        };
-
         let parsed_op_commit_ts = |op: &ParsedOp| match op {
             ParsedOp::UpsertTable { commit_ts, .. }
             | ParsedOp::DeleteTable { commit_ts, .. }
@@ -10201,12 +10187,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
                     match parsed_op {
                         ParsedOp::UpsertIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(schema_after, root_page)
+                            !schema_after.has_index(root_page_for_index(*table_id))
                         }
                         ParsedOp::DeleteIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(&current_schema, root_page)
+                            !current_schema.has_index(root_page_for_index(*table_id))
                         }
                         _ => false,
                     }
@@ -10220,10 +10204,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
 
                     let root_page = root_page_for_index(index_id);
-                    let before = find_index_info(&current_schema, root_page)?;
+                    let before =
+                        current_schema.index_key_layout_in(root_page, self.alloc.clone())?;
                     let after = schema_after
                         .as_ref()
-                        .map(|schema| find_index_info(schema, root_page))
+                        .map(|schema| schema.index_key_layout_in(root_page, self.alloc.clone()))
                         .transpose()?
                         .flatten();
 
@@ -10258,6 +10243,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             "Index with root page {root_page} not found in {expected_schema} schema while recovering logical log",
                         ))
                     })?;
+                    let index_info = Arc::new(index_info);
                     index_infos.insert((index_id, op_kind), index_info.clone());
                     Ok(index_info)
                 };
