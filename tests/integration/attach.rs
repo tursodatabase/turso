@@ -1477,12 +1477,14 @@ fn attach_autovacuum_full_stays_writable() {
     let aux = dir.path().join("aux_full.db");
     let db = attach_enabled_db(DatabaseOpts::new().with_autovacuum(true));
     let conn = db.connect_limbo();
-    conn.execute(format!("ATTACH '{}' AS aux", aux.display())).unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", aux.display()))
+        .unwrap();
     conn.execute("PRAGMA aux.auto_vacuum=FULL").unwrap();
     conn.execute("CREATE TABLE aux.t(x)").unwrap();
     conn.execute("INSERT INTO aux.t VALUES (1)").unwrap();
     conn.execute("DETACH aux").unwrap();
-    conn.execute(format!("ATTACH '{}' AS aux", aux.display())).unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", aux.display()))
+        .unwrap();
     let mode: Vec<(i64,)> = conn.exec_rows("PRAGMA aux.auto_vacuum");
     assert_eq!(mode, vec![(1,)]);
     conn.execute("INSERT INTO aux.t VALUES (2)").unwrap();
