@@ -2067,8 +2067,12 @@ impl PostgreSQLTranslator {
                 error
             });
         }
-        if !idx.index_including_params.is_empty() {
-            return Err(ParseError::not_supported("CREATE INDEX ... INCLUDE").with_hint("Remove the INCLUDE clause. On an index that is not UNIQUE you can instead add the columns to the end of the index key."));
+        if !idx.index_including_params.is_empty() && idx.unique {
+            // INCLUDE columns are not part of a UNIQUE index's key in
+            // PostgreSQL; making them trailing keys (below) would weaken it.
+            return Err(ParseError::not_supported(
+                "CREATE INDEX ... INCLUDE on a UNIQUE index",
+            ));
         }
         if idx.nulls_not_distinct {
             return Err(ParseError::not_supported("NULLS NOT DISTINCT"));
@@ -2088,7 +2092,30 @@ impl PostgreSQLTranslator {
             )
         };
 
-        let (columns, where_clause) = self.translate_index_parts(idx)?;
+        let (mut columns, where_clause) = self.translate_index_parts(idx)?;
+
+        // INCLUDE columns ride along as trailing keys of a non-UNIQUE index:
+        // prefix ranges and ordering are unchanged, and index-only scans can
+        // still read them from the index. (`pg_index.indnkeyatts` then counts
+        // them as keys, where PostgreSQL does not.)
+        for param_node in &idx.index_including_params {
+            let Some(pg_query::protobuf::node::Node::IndexElem(elem)) = &param_node.node else {
+                return Err(ParseError::internal_error(
+                    "CREATE INDEX: unexpected INCLUDE element",
+                ));
+            };
+            reject_index_elem_clauses(elem, "CREATE INDEX")?;
+            if elem.name.is_empty() || elem.expr.is_some() {
+                return Err(ParseError::not_supported(
+                    "CREATE INDEX ... INCLUDE of an expression",
+                ));
+            }
+            columns.push(ast::SortedColumn {
+                expr: Box::new(ast::Expr::Id(exact_name(&elem.name))),
+                order: None,
+                nulls: None,
+            });
+        }
 
         Ok(ast::Stmt::CreateIndex {
             unique: idx.unique,
@@ -12682,7 +12709,9 @@ mod tests {
 
     #[test]
     fn fail_closed_index_include() {
-        assert_not_supported("CREATE INDEX i ON t (a) INCLUDE (b)", "INCLUDE");
+        // Non-UNIQUE INCLUDE columns become trailing keys; UNIQUE stays refused.
+        assert_translates("CREATE INDEX i ON t (a) INCLUDE (b)");
+        assert_not_supported("CREATE UNIQUE INDEX i ON t (a) INCLUDE (b)", "INCLUDE");
     }
 
     #[test]
