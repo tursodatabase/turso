@@ -1279,29 +1279,13 @@ struct CatalogWithAStep {
     table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for CatalogWithAStep {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
         vec![Box::new(LooksForTheTable {
             queried: false,
             table_seen_by_each_load: self.table_seen_by_each_load.clone(),
         })]
-    }
-
-    fn build_schema(
-        &self,
-        connection: &Arc<Connection>,
-        stored: &turso_core::StoredSchema<'_>,
-    ) -> Result<Arc<turso_core::schema::Schema>> {
-        turso_core::SqliteCatalog.build_schema(connection, stored)
     }
 }
 
@@ -1363,16 +1347,8 @@ struct NotesSchemaBuilds {
     builds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesSchemaBuilds {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn build_schema(
         &self,
         connection: &Arc<Connection>,
@@ -1442,6 +1418,7 @@ struct NotesCommands {
     commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesCommands {
     fn emit(
         &self,
@@ -1509,14 +1486,6 @@ impl turso_core::Catalog for NotesCommands {
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
-    fn build_schema(
-        &self,
-        connection: &Arc<Connection>,
-        stored: &turso_core::StoredSchema<'_>,
-    ) -> Result<Arc<turso_core::schema::Schema>> {
-        turso_core::SqliteCatalog.build_schema(connection, stored)
     }
 }
 

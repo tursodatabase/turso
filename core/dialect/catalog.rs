@@ -24,6 +24,11 @@ use std::{cell::Cell, sync::Arc};
 
 /// Where a dialect stores the objects of a database. DDL translation
 /// creates and fills the B-trees; the catalog stores what describes them.
+///
+/// A catalog that does a part of its work as another catalog does it writes the
+/// methods where it differs, and forwards the others to that catalog with
+/// `#[turso_macros::delegate(to = ..)]`.
+#[turso_macros::delegatable(module = crate::dialect::catalog)]
 pub trait Catalog: Send + Sync {
     /// Emits the bytecode that stores `cmd`, in the transaction of the
     /// statement being compiled.
