@@ -1839,7 +1839,12 @@ impl Jsonb {
             }
             if c == b'"' {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
-            } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
+            } else if c == b'\'' {
+                pos = self.deserialize_string(input, pos, info)?;
+            } else if (c == b'\\' || is_json5_id_char(c, true))
+                // A name such as `true` is a value, not an unquoted key.
+                && literal_at(&input[pos..]).is_none()
+            {
                 pos = self.deserialize_string(input, pos, info)?;
             } else if matches!(c, b']' | b',' | b':') {
                 return Err(parse_error("Missing object key", pos));

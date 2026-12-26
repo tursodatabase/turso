@@ -1547,6 +1547,17 @@ expect {
     0|0|0|2|2|2|2|4
 }
 
+test json_error_position_name_as_unquoted_key {
+    SELECT json_error_position('{true:1}'),
+           json_error_position('{ null:1}'),
+           json_error_position('{"a":1, inf:1}'),
+           json_error_position('{nan:1}'),
+           json_error_position('{truex:1,nulls:2,info:3,NaN0:4}');
+}
+expect {
+    2|2|8|2|0
+}
+
 test jsonb_short_infinity_and_nan_names {
     SELECT hex(jsonb('inf')), hex(jsonb('-inf')), hex(jsonb('[QNaN,SNaN]')), json_valid('inf'), json_valid('inf', 2);
 }
