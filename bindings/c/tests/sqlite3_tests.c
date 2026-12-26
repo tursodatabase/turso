@@ -32,6 +32,7 @@ void test_sqlite3_prepare_no_statements();
 void test_sqlite3_close_with_unfinalized_stmt();
 void test_sqlite3_open_v2_flags();
 void test_sqlite3_db_readonly();
+void test_sqlite3_sleep();
 
 int allocated = 0;
 
@@ -63,6 +64,7 @@ int main(void)
     test_sqlite3_close_with_unfinalized_stmt();
     test_sqlite3_open_v2_flags();
     test_sqlite3_db_readonly();
+    test_sqlite3_sleep();
     return 0;
 }
 
@@ -1406,4 +1408,11 @@ void test_sqlite3_db_readonly()
 
     sqlite3_close(db);
     printf("test_sqlite3_db_readonly test passed\n");
+}
+
+void test_sqlite3_sleep()
+{
+    assert(sqlite3_sleep(10) == 10);
+    assert(sqlite3_sleep(0) == 0);
+    printf("sqlite3_sleep test passed\n");
 }

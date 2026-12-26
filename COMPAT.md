@@ -794,7 +794,7 @@ Modifiers:
 | sqlite3_threadsafe     | ✅ Yes     | Returns 1 |
 | sqlite3_complete       | ✅ Yes     |         |
 | sqlite3_interrupt      | ✅ Yes     |         |
-| sqlite3_sleep          | ❌ No      | Stub    |
+| sqlite3_sleep          | ✅ Yes     |         |
 | sqlite3_randomness     | ❌ No      |         |
 | sqlite3_get_table      | ✅ Yes     |         |
 | sqlite3_free_table     | ✅ Yes     |         |
