@@ -3430,10 +3430,7 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::UndefinedFunction(format!(
-            "no such function: {}",
-            name.as_str()
-        ))),
+        Ok(None) => Some(resolver.catalog.unresolved_function_error(name.as_str())),
         Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) => likelihood_probability_error(&args[1]),
         Ok(Some(_)) => None,
     }
@@ -3485,7 +3482,7 @@ fn check_schema_expr_node(
     not_valid_in_schema(expr, kind, &|name, argc| {
         let func = resolver.catalog.resolve_function(name, argc)?;
         if func.is_none() && !stored_schema {
-            crate::bail_error!(UndefinedFunction, "no such function: {name}");
+            return Err(resolver.catalog.unresolved_function_error(name));
         }
         Ok(func)
     })

@@ -221,6 +221,15 @@ test mode-requires-within-group {
 expect error {
 }
 
+# Without WITHIN GROUP the value is an argument, so this call has one too few.
+@setup nums
+test percentile-cont-wrong-argument-count {
+    SELECT percentile_cont(0.5) FROM t;
+}
+expect error {
+    wrong number of arguments to function percentile_cont()
+}
+
 # WITHIN GROUP is rejected for ordinary aggregates.
 @setup nums
 test within-group-rejected-for-sum {

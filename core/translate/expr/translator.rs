@@ -880,7 +880,7 @@ fn translate_function_call_expr(
     }
     let args_count = args.len();
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
-        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
+        return Err(resolver.catalog.unresolved_function_error(name.as_str()));
     };
     let collation = if func.needs_collation() {
         first_collation(
@@ -1616,7 +1616,7 @@ fn translate_function_call_star_expr(
     let func_type = resolver.resolve_function(name.as_str(), args_count)?;
 
     if func_type.is_none() {
-        crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
+        return Err(resolver.catalog.unresolved_function_error(name.as_str()));
     }
 
     let func = func_type.unwrap();

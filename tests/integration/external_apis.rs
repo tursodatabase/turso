@@ -265,6 +265,48 @@ fn scalar_derive_state_is_shared_across_calls_and_dropped_once(
 }
 
 #[turso_macros::test]
+fn scalar_with_wrong_argument_count_is_not_called(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let counters = Arc::new(CallbackCounters::default());
+    register_context_scalar(
+        &conn,
+        "managed_score",
+        1,
+        true,
+        boxed_scalar_context(1, counters.clone()),
+        managed_score,
+        Some(drop_scalar_context),
+        None,
+    )?;
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE TABLE d(a, b DEFAULT (managed_score()))")?;
+
+    for sql in [
+        "SELECT managed_score()",
+        "SELECT managed_score(*)",
+        "SELECT managed_score(1, 2)",
+        "SELECT managed_score() FILTER (WHERE 1)",
+        "SELECT a FROM t WHERE managed_score()",
+        "SELECT EXISTS (SELECT managed_score())",
+        "INSERT INTO d(a) VALUES (1)",
+        "CREATE TABLE c(a CHECK (managed_score()))",
+        "CREATE INDEX i ON t(managed_score(a, a))",
+        "CREATE TABLE g(a, b AS (managed_score(a, a)))",
+    ] {
+        assert_eq!(
+            conn.execute(sql).unwrap_err().to_string(),
+            "wrong number of arguments to function managed_score()",
+            "{sql}"
+        );
+    }
+    assert_eq!(counters.calls.load(AtomicOrdering::SeqCst), 0);
+
+    let score: Vec<(i64,)> = conn.exec_rows("SELECT managed_score(7)");
+    assert_eq!(score, vec![(7,)]);
+    Ok(())
+}
+
+#[turso_macros::test]
 fn sql_extension_loading_is_disabled_by_default(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
 
