@@ -1483,6 +1483,25 @@ expect {
     6|4|2|6|2|3|6|6|4|2
 }
 
+test json_error_position_unclosed_comment {
+    SELECT json_error_position('1 /*'),
+           json_error_position('/* c'),
+           json_error_position('/*/ 1'),
+           json_error_position('[/* c ]'),
+           json_error_position('{/* c }'),
+           json_error_position('1 /**/');
+}
+expect {
+    1|1|1|2|2|0
+}
+
+test json_rejects_unclosed_comment {
+    SELECT json('[1] /*');
+}
+expect error {
+    malformed JSON
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),

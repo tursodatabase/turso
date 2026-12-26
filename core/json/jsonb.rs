@@ -4920,15 +4920,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
                 }
                 b'*' => {
                     // Block comment - skip until "*/"
+                    let Some(comment_len) =
+                        input[pos + 2..].windows(2).position(|end| end == b"*/")
+                    else {
+                        // The caller reports the slash as an error.
+                        break;
+                    };
                     info.has_json5 = true;
-                    pos += 2;
-                    while pos + 1 < len {
-                        if input[pos] == b'*' && input[pos + 1] == b'/' {
-                            pos += 2;
-                            break;
-                        }
-                        pos += 1;
-                    }
+                    pos += 2 + comment_len + 2;
                 }
                 _ => {
                     // Not a comment
