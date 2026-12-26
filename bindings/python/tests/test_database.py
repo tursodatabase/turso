@@ -332,6 +332,35 @@ def test_cursor_description(provider):
 
 
 @pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+@pytest.mark.parametrize(
+    "alter",
+    [
+        "ALTER TABLE t DROP COLUMN other",
+        "ALTER TABLE t ADD COLUMN extra DEFAULT 'e'",
+        "ALTER TABLE t RENAME COLUMN other TO renamed",
+    ],
+)
+def test_cursor_description_matches_rows_after_schema_change(provider, alter):
+    conn = connect(provider, ":memory:")
+    conn.execute("CREATE TABLE t (a, other, b)")
+    conn.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')")
+    conn.commit()
+    conn.row_factory = sqlite3.Row if provider == "sqlite3" else turso.Row
+    cursor = conn.execute("SELECT * FROM t")
+    conn.execute(alter)
+
+    row = cursor.fetchone()
+    assert len(cursor.description) == len(row)
+    assert [column[0] for column in cursor.description] == row.keys()
+    assert (row["a"], row["b"]) == ("a0", "b0")
+    if provider == "turso":
+        # Turso runs the SELECT at the first fetch, sqlite3 at execute()
+        current = conn.execute("SELECT * FROM t").fetchone()
+        assert (row.keys(), tuple(row)) == (current.keys(), tuple(current))
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
 def test_cursor_rowcount_insert(provider):
     conn = connect(provider, ":memory:")
     cursor = conn.cursor()
@@ -2570,6 +2599,24 @@ def test_batch_preserves_rollback_failure_on_primary_error():
 
     conn._exec_ddl_only = execute_transaction_sql
     conn.rollback()
+    conn.close()
+
+
+def test_batch_describes_the_rows_after_schema_change():
+    conn = _batch_connection()
+    prepare_first = conn._prepare_first
+
+    # Another process can change the schema between the prepare and the first step
+    def prepare_then_alter(sql):
+        prepared = prepare_first(sql)
+        conn._exec_ddl_only("ALTER TABLE t_batch ADD COLUMN extra DEFAULT 'e'")
+        return prepared
+
+    conn.batch(["INSERT INTO t_batch (name) VALUES ('Alice')"])
+    conn._prepare_first = prepare_then_alter
+    [result] = conn.batch(["SELECT * FROM t_batch"])
+    assert [column[0] for column in result.description] == ["id", "name", "extra"]
+    assert result.rows == [(1, "Alice", "e")]
     conn.close()
 
 

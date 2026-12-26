@@ -298,12 +298,7 @@ class Database {
           if (args !== undefined) {
             bindParams(stmt, [args]);
           }
-          const cols = stmt.columns();
-          const columnNames = cols.map((c) => c.name);
-          const columnTypes = cols.map((c) => c.type ?? "");
-          if (columnNames.length > 0) {
-            stmt.raw(raw);
-          }
+          stmt.raw(raw);
 
           const totalChangesBefore = this.db.totalChanges();
           const rows: any[] = [];
@@ -321,6 +316,11 @@ class Database {
                 rows.push(stmt.row());
               }
             }
+            // The first step can prepare the statement again after a schema
+            // change, and that can change the columns.
+            const cols = stmt.columns();
+            const columnNames = cols.map((c) => c.name);
+            const columnTypes = cols.map((c) => c.type ?? "");
             const rowsAffected = columnNames.length > 0
               ? 0
               : this.db.totalChanges() !== totalChangesBefore ? this.db.changes() : 0;

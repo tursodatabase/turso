@@ -211,7 +211,6 @@ class Cursor:
 
         # Cursor attributes (DB-API)
         self.arraysize: int = 1
-        self._description: Optional[tuple[tuple[str, None, None, None, None, None, None], ...]] = None
         self._lastrowid: Optional[int] = None
         self._rowcount: int = -1
         self._closed: bool = False
@@ -247,46 +246,45 @@ class Cursor:
         self._closed = True
 
     # Internal helpers for updating cached metadata after execute-like calls
-    def _update_meta_cache(self, description, lastrowid, rowcount) -> None:
-        self._description = description
+    def _update_meta_cache(self, lastrowid, rowcount) -> None:
         self._lastrowid = lastrowid
         self._rowcount = rowcount if rowcount is not None else -1
 
     async def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] = ()) -> "Cursor":
         self._ensure_open()
 
-        def _exec() -> tuple[Any, Any, Any]:
+        def _exec() -> tuple[Any, Any]:
             # Perform the execute and collect metadata
             cur = self._bcursor  # type: ignore[assignment]
             cur.execute(sql, parameters)
-            return (cur.description, cur.lastrowid, cur.rowcount)
+            return (cur.lastrowid, cur.rowcount)
 
-        description, lastrowid, rowcount = await self._connection._run(_exec)
-        self._update_meta_cache(description, lastrowid, rowcount)
+        lastrowid, rowcount = await self._connection._run(_exec)
+        self._update_meta_cache(lastrowid, rowcount)
         return self
 
     async def executemany(self, sql: str, parameters: Iterable[Sequence[Any] | Mapping[str, Any]]) -> "Cursor":
         self._ensure_open()
 
-        def _execm() -> tuple[Any, Any, Any]:
+        def _execm() -> tuple[Any, Any]:
             cur = self._bcursor  # type: ignore[assignment]
             cur.executemany(sql, parameters)
-            return (cur.description, cur.lastrowid, cur.rowcount)
+            return (cur.lastrowid, cur.rowcount)
 
-        description, lastrowid, rowcount = await self._connection._run(_execm)
-        self._update_meta_cache(description, lastrowid, rowcount)
+        lastrowid, rowcount = await self._connection._run(_execm)
+        self._update_meta_cache(lastrowid, rowcount)
         return self
 
     async def executescript(self, sql_script: str) -> "Cursor":
         self._ensure_open()
 
-        def _execs() -> tuple[Any, Any, Any]:
+        def _execs() -> tuple[Any, Any]:
             cur = self._bcursor  # type: ignore[assignment]
             cur.executescript(sql_script)
-            return (cur.description, cur.lastrowid, cur.rowcount)
+            return (cur.lastrowid, cur.rowcount)
 
-        description, lastrowid, rowcount = await self._connection._run(_execs)
-        self._update_meta_cache(description, lastrowid, rowcount)
+        lastrowid, rowcount = await self._connection._run(_execs)
+        self._update_meta_cache(lastrowid, rowcount)
         return self
 
     async def fetchone(self) -> Any:
@@ -321,7 +319,8 @@ class Cursor:
     # Properties reflecting DB-API attributes of the last executed statement
     @property
     def description(self) -> tuple[tuple[str, None, None, None, None, None, None], ...] | None:
-        return self._description
+        # Not cached: the first fetch can change it, after a schema change
+        return None if self._bcursor is None else self._bcursor.description
 
     @property
     def lastrowid(self) -> int | None:
