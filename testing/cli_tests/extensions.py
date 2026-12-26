@@ -691,6 +691,7 @@ def test_ipaddr():
         lambda res: "2001:db8::1/128" == res,
         "ipnetwork function returns the network for IPv6",
     )
+    check_wrong_argument_count(turso, {"ipcontains": 2, "ipfamily": 1, "iphost": 1, "ipmasklen": 1, "ipnetwork": 1})
     turso.quit()
 
 
