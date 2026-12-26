@@ -1563,8 +1563,33 @@ impl WriteSql for AlterTableBody {
                 s.keyword("ALTER")?;
                 s.keyword("COLUMN")?;
                 old.write_sql(s, context)?;
-                s.keyword("TO")?;
-                new.write_sql(s, context)
+                // A definition with no type and at most a DEFAULT constraint
+                // is a SET/DROP DEFAULT, which the TO form cannot say.
+                if new.col_type.is_none()
+                    && new.constraints.iter().all(|constraint| {
+                        matches!(constraint.constraint, ColumnConstraint::Default(_))
+                    })
+                {
+                    match new.constraints.iter().find_map(|constraint| {
+                        match &constraint.constraint {
+                            ColumnConstraint::Default(expr) => Some(expr),
+                            _ => None,
+                        }
+                    }) {
+                        Some(expr) => {
+                            s.keyword("SET")?;
+                            s.keyword("DEFAULT")?;
+                            expr.write_sql(s, context)
+                        }
+                        None => {
+                            s.keyword("DROP")?;
+                            s.keyword("DEFAULT")
+                        }
+                    }
+                } else {
+                    s.keyword("TO")?;
+                    new.write_sql(s, context)
+                }
             }
             Self::RenameColumn { old, new } => {
                 s.keyword("RENAME")?;
