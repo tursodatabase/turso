@@ -332,6 +332,35 @@ def test_cursor_description(provider):
 
 
 @pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+@pytest.mark.parametrize(
+    "alter",
+    [
+        "ALTER TABLE t DROP COLUMN other",
+        "ALTER TABLE t ADD COLUMN extra DEFAULT 'e'",
+        "ALTER TABLE t RENAME COLUMN other TO renamed",
+    ],
+)
+def test_cursor_description_matches_rows_after_schema_change(provider, alter):
+    conn = connect(provider, ":memory:")
+    conn.execute("CREATE TABLE t (a, other, b)")
+    conn.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')")
+    conn.commit()
+    conn.row_factory = sqlite3.Row if provider == "sqlite3" else turso.Row
+    cursor = conn.execute("SELECT * FROM t")
+    conn.execute(alter)
+
+    row = cursor.fetchone()
+    assert len(cursor.description) == len(row)
+    assert [column[0] for column in cursor.description] == row.keys()
+    assert (row["a"], row["b"]) == ("a0", "b0")
+    if provider == "turso":
+        # Turso runs the SELECT at the first fetch, sqlite3 at execute()
+        current = conn.execute("SELECT * FROM t").fetchone()
+        assert (row.keys(), tuple(row)) == (current.keys(), tuple(current))
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
 def test_cursor_rowcount_insert(provider):
     conn = connect(provider, ":memory:")
     cursor = conn.cursor()

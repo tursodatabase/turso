@@ -862,6 +862,7 @@ class Cursor:
         self._active_stmt: Optional[PyTursoStatement] = None
         self._active_has_rows: bool = False
         self._active_may_write: bool = False
+        self._active_stepped: bool = False
         self._buffered_rows: deque[tuple[Any, ...]] = deque()
         self._description: Optional[tuple[tuple[str, None, None, None, None, None, None], ...]] = None
         self._lastrowid: Optional[int] = None
@@ -915,6 +916,7 @@ class Cursor:
         self._active_stmt = None
         self._active_has_rows = False
         self._active_may_write = False
+        self._active_stepped = False
         self._buffered_rows.clear()
         self._description = None
         self._rowcount = -1
@@ -1129,6 +1131,9 @@ class Cursor:
             return None
         try:
             status = _step_once_with_io(self._active_stmt, self._connection.extra_io)
+            if not self._active_stepped:
+                self._active_stepped = True
+                self._description = _describe(self._active_stmt)
             if status == Status.Row:
                 row_tuple = tuple(self._active_stmt.row())  # type: ignore[call-arg]
                 return row_tuple
