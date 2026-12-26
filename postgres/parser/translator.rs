@@ -222,6 +222,15 @@ impl PostgreSQLTranslator {
         if let NodeRef::CreateStmt(create) = &node.0 {
             return self.translate_create_table_with_prereqs(create);
         }
+        // ALTER TABLE with several subcommands: each subcommand is a statement of its
+        // own here — the first is the command, the rest run after it as postreqs, in
+        // the order PostgreSQL applies them. Inside an explicit transaction the
+        // sequence is atomic with the block, as one statement would be.
+        if let NodeRef::AlterTableStmt(alter) = &node.0 {
+            if alter.cmds.len() > 1 {
+                return self.translate_alter_table_multi(alter);
+            }
+        }
 
         let cmd = match node.0 {
             NodeRef::ExplainStmt(explain) => self.translate_explain(explain)?,
@@ -1327,6 +1336,31 @@ impl PostgreSQLTranslator {
             using_sql,
             check_sql,
         })))
+    }
+
+    /// An ALTER TABLE with several subcommands, split into one statement per
+    /// subcommand: the first becomes the command and the rest its postreqs.
+    fn translate_alter_table_multi(
+        &self,
+        alter: &pg_query::protobuf::AlterTableStmt,
+    ) -> Result<TranslateResult, ParseError> {
+        let mut stmts = Vec::with_capacity(alter.cmds.len());
+        for cmd in &alter.cmds {
+            let mut one = alter.clone();
+            one.cmds = vec![cmd.clone()];
+            stmts.push(self.translate_alter_table(&one)?);
+        }
+        let mut stmts = stmts.into_iter();
+        let first = stmts
+            .next()
+            .ok_or_else(|| ParseError::internal_error("ALTER TABLE: missing commands"))?;
+        Ok(TranslateResult {
+            prereqs: vec![],
+            cmd: ast::Cmd::Stmt(first),
+            postreqs: stmts.collect(),
+            serial_sequences: vec![],
+            chosen_constraint_names: self.chosen_constraint_names.take(),
+        })
     }
 
     fn translate_alter_table(
@@ -12199,11 +12233,15 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_alter_table_multiple_subcommands() {
-        assert_not_supported(
-            "ALTER TABLE t ADD COLUMN a int, ADD COLUMN b int",
-            "multiple subcommands",
-        );
+    fn alter_table_multiple_subcommands_split_into_postreqs() {
+        // One statement per subcommand: the first is the command, the rest run
+        // after it as postreqs, in order.
+        let parsed = crate::parse("ALTER TABLE t ADD COLUMN a int, ADD COLUMN b int").unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .translate_with_prereqs(&parsed)
+            .unwrap();
+        assert_eq!(translated.postreqs.len(), 1, "{translated:?}");
+        assert_translates("ALTER TABLE t ADD COLUMN a int, DROP COLUMN b");
     }
 
     #[test]
