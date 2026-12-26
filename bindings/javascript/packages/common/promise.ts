@@ -807,12 +807,7 @@ async function executeBatch(
       if (args !== undefined) {
         bindParams(nativeStmt, [args]);
       }
-      const cols = nativeStmt.columns();
-      const columnNames = cols.map((c) => c.name);
-      const columnTypes = cols.map((c) => c.type ?? "");
-      if (columnNames.length > 0) {
-        nativeStmt.raw(raw);
-      }
+      nativeStmt.raw(raw);
 
       const totalChangesBefore = native.totalChanges();
       const rowidBefore = native.lastInsertRowid();
@@ -833,6 +828,11 @@ async function executeBatch(
           }
           rows.push(nativeStmt.row());
         }
+        // The first step can prepare the statement again after a schema
+        // change, and that can change the columns.
+        const cols = nativeStmt.columns();
+        const columnNames = cols.map((c) => c.name);
+        const columnTypes = cols.map((c) => c.type ?? "");
         const rowsAffected = columnNames.length > 0
           ? 0
           : native.totalChanges() !== totalChangesBefore ? native.changes() : 0;
