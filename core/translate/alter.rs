@@ -5117,10 +5117,13 @@ impl DropColumnCheck<'_> {
         // As in SQLite, a name in the SELECT or in its CTEs can name a CTE of
         // the WITH clause.
         self.push_ctes(&select.with);
+        let read = read_ctes(self.resolver.schema().ident_rules(), select, with_clause);
         let bad = with_clause
             .ctes
             .iter()
-            .try_fold(None, |bad, cte| match bad {
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .try_fold(None, |bad, (cte, _)| match bad {
                 Some(bad) => Ok(Some(bad)),
                 None => self.select(&cte.select, &[]),
             })
@@ -5917,6 +5920,89 @@ impl DropColumnCheck<'_> {
             })
         })
     }
+}
+
+/// Whether a SELECT reads each CTE of `with_clause`, the WITH clause of
+/// `select`: the body of `select`, or the SELECT of a CTE that a SELECT
+/// reads. SQLite resolves the names of a CTE only when a SELECT reads it, so
+/// a CTE that no SELECT reads does not stop a drop of a column.
+fn read_ctes(rules: &dyn IdentRules, select: &ast::Select, with_clause: &ast::With) -> Vec<bool> {
+    let names: Vec<String> = with_clause
+        .ctes
+        .iter()
+        .map(|cte| normalize_ident(rules, cte.tbl_name.as_str()))
+        .collect();
+    // The names of the tables that a SELECT reads without a database name.
+    // The CTEs of its own WITH clauses are no such tables.
+    let tables_read = |select: &ast::Select| -> Vec<String> {
+        let mut tables: Vec<String> = crate::schema::view::referenced_tables(rules, select)
+            .into_iter()
+            .filter_map(|(database, table)| database.is_none().then_some(table))
+            .collect();
+        tables.extend(in_tables(rules, select));
+        tables
+    };
+    let mut body = select.clone();
+    body.with = None;
+    let mut read = vec![false; names.len()];
+    let mut pending = vec![tables_read(&body)];
+    while let Some(tables) = pending.pop() {
+        for (index, name) in names.iter().enumerate() {
+            if !read[index] && tables.contains(name) {
+                read[index] = true;
+                pending.push(tables_read(&with_clause.ctes[index].select));
+            }
+        }
+    }
+    read
+}
+
+/// The names of the tables that `select` reads as `x IN t`, without a
+/// database name. As in [crate::schema::view::referenced_tables], which
+/// gives the tables of the FROM clauses, a CTE of a WITH clause inside
+/// `select` is no such table.
+fn in_tables(rules: &dyn IdentRules, select: &ast::Select) -> Vec<String> {
+    struct InTables<'a> {
+        rules: &'a dyn IdentRules,
+        /// The names of the CTEs of each WITH clause around the walk.
+        ctes_in_scope: Vec<Vec<String>>,
+        tables: Vec<String>,
+    }
+
+    impl crate::util::AstVisitor for InTables<'_> {
+        fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+            if let ast::Expr::InTable { rhs, .. } = expr {
+                let table = normalize_ident(self.rules, rhs.name.as_str());
+                let is_cte = self.ctes_in_scope.iter().flatten().any(|cte| *cte == table);
+                if rhs.namespace.is_none() && !is_cte {
+                    self.tables.push(table);
+                }
+            }
+            Ok(WalkControl::Continue)
+        }
+
+        fn enter_with(&mut self, with: &ast::With) {
+            self.ctes_in_scope.push(
+                with.ctes
+                    .iter()
+                    .map(|cte| normalize_ident(self.rules, cte.tbl_name.as_str()))
+                    .collect(),
+            );
+        }
+
+        fn leave_with(&mut self) {
+            self.ctes_in_scope.pop();
+        }
+    }
+
+    let mut in_tables = InTables {
+        rules,
+        ctes_in_scope: Vec::new(),
+        tables: Vec::new(),
+    };
+    crate::util::visit_select(select, &mut in_tables)
+        .expect("collecting the tables of a query cannot fail");
+    in_tables.tables
 }
 
 /// `columns`, the names of the columns of a FROM item, and each of them with

@@ -4310,3 +4310,75 @@ test alter-table-drop-column-keeps-trigger-whose-update-table-has-the-using-colu
 expect {
     b
 }
+
+# SQLite resolves the names of a CTE only when a SELECT reads it, also
+# through another CTE. So a CTE that no SELECT reads does not stop the drop
+# of a column that it names, in the body or in the WHEN clause of a trigger.
+# A CTE with the same name in a subquery hides the CTE around it.
+test alter-table-drop-column-keeps-trigger-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT 1; END;
+    CREATE TRIGGER h AFTER INSERT ON u WHEN (WITH c AS (SELECT b FROM t) SELECT 1) = 1 BEGIN INSERT INTO log VALUES (2); END;
+    CREATE TEMP TRIGGER i AFTER INSERT ON u WHEN (WITH c AS (SELECT b FROM t) SELECT 1) = 1 BEGIN INSERT INTO log VALUES (3); END;
+    CREATE TRIGGER j AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT * FROM (WITH c AS (SELECT 4) SELECT * FROM c); END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO u VALUES (1);
+    SELECT name FROM pragma_table_info('t');
+    SELECT y FROM log ORDER BY y;
+}
+expect {
+    a
+    1
+    2
+    3
+    4
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-a-cte-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t), d AS (SELECT * FROM c) SELECT 1 FROM d; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+# As in SQLite, `x IN c` reads the CTE `c`. A CTE with the same name in a
+# subquery hides the CTE around it.
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-an-in-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN WITH c AS (SELECT b FROM t) SELECT 2 IN c; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
+test alter-table-drop-column-keeps-trigger-with-an-in-of-a-cte-of-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN WITH c AS (SELECT b FROM t) SELECT (WITH c AS (SELECT 5) SELECT 2 IN c); END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM t;
+}
+expect {
+    1
+}
+
+test alter-table-drop-column-refuses-trigger-with-a-cte-that-a-subquery-reads {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(y);
+    CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log WITH c AS (SELECT b FROM t) SELECT (SELECT count(*) FROM c); END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
