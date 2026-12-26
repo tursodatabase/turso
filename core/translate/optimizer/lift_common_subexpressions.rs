@@ -291,8 +291,8 @@ fn literal_can_be_copied(literal: &crate::ast::Literal) -> bool {
         Literal::Numeric(_)
             | Literal::String(_)
             | Literal::Blob(_)
-            | Literal::True
-            | Literal::False
+            | Literal::True(_)
+            | Literal::False(_)
     )
 }
 

@@ -2050,3 +2050,63 @@ test upsert-target-with-fewer-columns-than-repeated-key {
 expect error {
     ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
 }
+
+# Main wrote `true` as `TRUE` in the schema, so a partial index of a file from
+# main can spell TRUE in another way than the statement. The target matches the
+# index whatever the spelling, as on main.
+@cross-check-integrity
+@skip-if sqlite "sqlite3 compares the spelling of TRUE, so the target does not match the index"
+test upsert-target-matches-a-partial-index-that-spells-true-in-another-way {
+    CREATE TABLE q(a INT, b INT);
+    CREATE UNIQUE INDEX q_a ON q(a) WHERE b = TRUE;
+    INSERT INTO q VALUES (1, 1);
+    INSERT INTO q VALUES (1, 1) ON CONFLICT(a) WHERE b = true DO UPDATE SET b = 5;
+    SELECT a, b FROM q;
+}
+expect {
+    1|5
+}
+
+# Main wrote `x IN ()` as 0 and `x NOT IN ()` as 1 in the schema, which have
+# the values of FALSE and TRUE. An upsert target with an empty IN list matches
+# such an index of a file from main, as on main.
+@cross-check-integrity
+@skip-if sqlite "sqlite3 does not match FALSE with 0 or TRUE with 1"
+test upsert-target-with-an-empty-in-list-matches-an-index-that-main-wrote {
+    CREATE TABLE q(a INT, b INT);
+    CREATE UNIQUE INDEX q_a ON q(a, (0));
+    CREATE TABLE p(a INT, b INT);
+    CREATE UNIQUE INDEX p_a ON p(a) WHERE 1;
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q VALUES (1, 5) ON CONFLICT(a, (b IN ())) DO UPDATE SET b = 6;
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO p VALUES (1, 7) ON CONFLICT(a) WHERE b NOT IN () DO UPDATE SET b = 8;
+    SELECT a, b FROM q;
+    SELECT a, b FROM p;
+}
+expect {
+    1|6
+    1|8
+}
+
+# `b IS FALSE` tests whether b is false, and `b IS 0` compares b with 0, so
+# they are different expressions: `'a' IS FALSE` is 1 and `'a' IS 0` is 0.
+test upsert-target-is-false-does-not-match-an-index-on-is-0 {
+    CREATE TABLE q(a INT, b);
+    CREATE UNIQUE INDEX q_a ON q(a) WHERE b IS 0;
+    INSERT INTO q VALUES (1, 0) ON CONFLICT(a) WHERE b IS FALSE DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test query-with-is-false-does-not-read-a-partial-index-on-is-0 {
+    CREATE TABLE q(a INT, b);
+    CREATE INDEX q_a ON q(a) WHERE b IS 0;
+    INSERT INTO q VALUES (1, 0), (2, 'abc'), (3, 1);
+    SELECT a FROM q WHERE b IS FALSE AND a > 0 ORDER BY a;
+}
+expect {
+    1
+    2
+}

@@ -1042,9 +1042,9 @@ pub enum Literal {
     /// `NULL`
     Null,
     /// `TRUE` - SQLite boolean literal (equivalent to 1 but semantically distinct for IS TRUE)
-    True,
+    True(BoolSpelling),
     /// `FALSE` - SQLite boolean literal (equivalent to 0 but semantically distinct for IS FALSE)
-    False,
+    False(BoolSpelling),
     /// `CURRENT_DATE`
     CurrentDate,
     /// `CURRENT_TIME`
@@ -1068,9 +1068,54 @@ impl Literal {
             | Self::String(_)
             | Self::Blob(_)
             | Self::Null
-            | Self::True
-            | Self::False => false,
+            | Self::True(_)
+            | Self::False(_) => false,
         }
+    }
+}
+
+/// The spelling of a `TRUE` or `FALSE` literal: which of its letters are
+/// lowercase. SQLite keeps the text of such a literal, and two of them are the
+/// same expression only when their texts are the same (sqlite3ExprCompare).
+/// So `TRUE` is not `true`, and the `false` that SQLite's parser builds for
+/// `x IN ()` is not `FALSE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoolSpelling(u8);
+
+impl BoolSpelling {
+    /// Each letter in uppercase, as in `TRUE` and `FALSE`.
+    pub const UPPERCASE: Self = Self(0);
+
+    /// The spelling of `word`, which is `true` or `false` in any case. Bit `i`
+    /// is set when letter `i` is lowercase.
+    pub fn of(word: &[u8]) -> Self {
+        Self(
+            word.iter()
+                .take(8)
+                .enumerate()
+                .fold(0, |lowercase, (index, &byte)| {
+                    if byte.is_ascii_lowercase() {
+                        lowercase | 1 << index
+                    } else {
+                        lowercase
+                    }
+                }),
+        )
+    }
+
+    /// `word`, which is `TRUE` or `FALSE`, in this spelling.
+    fn spell(self, word: &str) -> String {
+        word.bytes()
+            .enumerate()
+            .map(|(index, byte)| {
+                if index < 8 && self.0 & 1 << index != 0 {
+                    byte.to_ascii_lowercase() as char
+                } else {
+                    byte.to_ascii_uppercase() as char
+                }
+            })
+            .collect()
     }
 }
 

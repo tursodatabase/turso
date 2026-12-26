@@ -1174,8 +1174,8 @@ fn constant_literal(constant: &str) -> Option<ast::Literal> {
     }
     match constant {
         "NULL" => Some(ast::Literal::Null),
-        "true" => Some(ast::Literal::True),
-        "false" => Some(ast::Literal::False),
+        "true" => Some(ast::Literal::True(ast::BoolSpelling::UPPERCASE)),
+        "false" => Some(ast::Literal::False(ast::BoolSpelling::UPPERCASE)),
         _ => {
             let number = constant
                 .bytes()
@@ -1196,7 +1196,10 @@ mod tests {
         use ast::Literal::{False, Null, Numeric, String as Str, True};
         assert_eq!(
             constant_list("'{}', false"),
-            Some(vec![Str("'{}'".into()), False])
+            Some(vec![
+                Str("'{}'".into()),
+                False(ast::BoolSpelling::UPPERCASE)
+            ])
         );
         assert_eq!(
             constant_list("0, 0, 0.0"),
@@ -1208,7 +1211,10 @@ mod tests {
         );
         assert_eq!(
             constant_list("true, 'use_json_null'"),
-            Some(vec![True, Str("'use_json_null'".into())])
+            Some(vec![
+                True(ast::BoolSpelling::UPPERCASE),
+                Str("'use_json_null'".into())
+            ])
         );
         assert_eq!(constant_list("NULL"), Some(vec![Null]));
         assert_eq!(

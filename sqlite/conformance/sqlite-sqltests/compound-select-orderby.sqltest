@@ -1151,3 +1151,824 @@ expect {
     B
     a
 }
+
+# SQLite's parser keeps no node for parentheses, so a compound ORDER BY term
+# in parentheses names an output column or a column position, as the term
+# without them does.
+@setup schema
+test compound-order-by-alias-in-parentheses {
+    SELECT a AS n FROM t1 UNION ALL SELECT x FROM t3 ORDER BY (n);
+}
+expect {
+    1
+    1
+    2
+    3
+    4
+    5
+    5
+    10
+}
+
+@setup schema
+test compound-order-by-alias-of-a-later-select-in-parentheses {
+    SELECT a FROM t1 UNION ALL SELECT x AS n FROM t3 ORDER BY ((n)) DESC;
+}
+expect {
+    10
+    5
+    5
+    4
+    3
+    2
+    1
+    1
+}
+
+@setup schema
+test compound-order-by-column-position-in-parentheses {
+    SELECT a, b FROM t1 UNION ALL SELECT x, y FROM t3 ORDER BY (2);
+}
+expect {
+    1|alpha
+    1|apple
+    2|banana
+    3|cherry
+    4|date
+    5|echo
+    5|elderberry
+    10|zulu
+}
+
+@setup schema
+test compound-order-by-alias-in-parentheses-with-collate {
+    SELECT b AS n FROM t1 UNION ALL SELECT 'Fig' ORDER BY (n) COLLATE NOCASE;
+}
+expect {
+    apple
+    banana
+    cherry
+    date
+    elderberry
+    Fig
+}
+
+# A COLLATE of a result column does not keep a term from matching the
+# column, as in SQLite's sqlite3ExprCompare. The term can have its own
+# COLLATE and parentheses. NOCASE sorts `b` before `C`.
+test compound-order-by-term-matches-a-result-column-with-collate {
+    CREATE TABLE s(c);
+    INSERT INTO s VALUES ('b'), ('A');
+    SELECT c COLLATE NOCASE FROM s UNION ALL SELECT 'C' ORDER BY (c COLLATE NOCASE);
+    SELECT c COLLATE NOCASE FROM s UNION ALL SELECT 'C' ORDER BY c COLLATE NOCASE;
+    SELECT c COLLATE NOCASE FROM s UNION ALL SELECT 'C' ORDER BY c;
+}
+expect {
+    A
+    b
+    C
+    A
+    b
+    C
+    A
+    b
+    C
+}
+
+# As SQLite's resolveAsName, a name matches a result column by its name only
+# when an alias or a `*` gives it that name. Else the name resolves in the
+# FROM clause of the SELECT, where `a` is `p.a`, so the rows sort by the
+# second column.
+test compound-order-by-name-without-alias-resolves-in-the-from-clause {
+    CREATE TABLE p(a);
+    CREATE TABLE r(a);
+    INSERT INTO p VALUES (1), (3);
+    INSERT INTO r VALUES (3);
+    SELECT r.a, p.a FROM p LEFT JOIN r USING (a) UNION ALL SELECT 2, 0 ORDER BY (a);
+    SELECT r.a, p.a FROM p LEFT JOIN r USING (a) UNION ALL SELECT 2, 0 ORDER BY a;
+}
+expect {
+    2|0
+    |1
+    3|3
+    2|0
+    |1
+    3|3
+}
+
+# A name that two tables of the FROM clause have matches no column, also in
+# parentheses.
+test compound-order-by-ambiguous-name-matches-no-column {
+    CREATE TABLE p(a);
+    SELECT x.a FROM p x, p y UNION ALL SELECT 2 ORDER BY a;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-ambiguous-name-in-parentheses-matches-no-column {
+    CREATE TABLE p(a);
+    SELECT x.a FROM p x, p y UNION ALL SELECT 2 ORDER BY (a);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As SQLite's sqlite3ExprCompare, the match compares the operands of an
+# expression in the order written: `a+1` matches the column `a+1`, not `1+a`.
+test compound-order-by-term-matches-operands-in-the-order-written {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(1, 10), (3, 30);
+    SELECT 1+a, a+1 FROM t UNION ALL SELECT 0, 9 ORDER BY a+1;
+    SELECT a=1, 1=a FROM t UNION ALL SELECT 5, 0 ORDER BY 1=a, 1;
+    SELECT a*b, b*a FROM t UNION ALL SELECT 100, 1 ORDER BY b*a;
+}
+expect {
+    2|2
+    4|4
+    0|9
+    0|0
+    5|0
+    1|1
+    100|1
+    10|10
+    90|90
+}
+
+test compound-order-by-term-with-swapped-operands-matches-no-column {
+    CREATE TABLE t(a);
+    SELECT 1+a FROM t UNION ALL SELECT 0 ORDER BY a+1;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As in SQLite, a column that is an alias of the rowid is the rowid. So `id`
+# matches a result column `rowid`, and `rowid` matches a result column `id`,
+# also inside a larger expression and in a view.
+test compound-order-by-rowid-alias-matches-rowid {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    INSERT INTO k VALUES(1, 'b'), (3, 'A');
+    SELECT rowid, v FROM k UNION ALL SELECT 2, 'c' ORDER BY id;
+    SELECT id, v FROM k UNION ALL SELECT 2, 'c' ORDER BY rowid;
+    SELECT id + 1, v FROM k UNION ALL SELECT 3, 'c' ORDER BY rowid + 1;
+    SELECT v, rowid FROM k UNION ALL SELECT 'c', 2 ORDER BY (k.id) DESC;
+    CREATE VIEW vv AS SELECT rowid, v FROM k UNION ALL SELECT 2, 'c' ORDER BY id;
+    SELECT * FROM vv;
+}
+expect {
+    1|b
+    2|c
+    3|A
+    1|b
+    2|c
+    3|A
+    2|b
+    3|c
+    4|A
+    A|3
+    c|2
+    b|1
+    1|b
+    2|c
+    3|A
+}
+
+# As in SQLite, a term with a subquery matches no result column:
+# sqlite3ExprCompare never matches such an expression. `x IN t` reads the
+# table t with a subquery, also in the FILTER of an aggregate call.
+test compound-order-by-term-with-a-subquery-in-a-filter-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(2),(1);
+    CREATE TABLE u(p);
+    SELECT max(a) FROM t UNION ALL SELECT 1 ORDER BY max(a) FILTER (WHERE a IN u);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-in-a-table-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(2),(1);
+    CREATE TABLE u(p);
+    SELECT a FROM t UNION ALL SELECT 1 ORDER BY a IN u;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As in SQLite, a term can call an aggregate function. It matches a result
+# column that is the same call, and no other one.
+test compound-order-by-aggregate-term-matches-a-result-column {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    INSERT INTO k VALUES(1, 'b'), (3, 'A');
+    SELECT count(*) FROM k UNION ALL SELECT 1 ORDER BY count(*);
+    SELECT max(id) FROM k UNION ALL SELECT 1 ORDER BY max(id);
+    SELECT max(id), v FROM k GROUP BY v UNION ALL SELECT 2, 'c' ORDER BY max(id) DESC;
+}
+expect {
+    1
+    2
+    1
+    3
+    3|A
+    2|c
+    1|b
+}
+
+test compound-order-by-other-aggregate-call-matches-no-column {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    SELECT count(*) FROM k UNION ALL SELECT 1 ORDER BY count(v);
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds the same call for `count()` and `count(*)`, so each
+# matches the other.
+test compound-order-by-count-matches-count-star {
+    CREATE TABLE k(id INTEGER PRIMARY KEY, v);
+    INSERT INTO k VALUES(1, 'b'), (3, 'A');
+    SELECT count(*) FROM k UNION ALL SELECT 0 ORDER BY count();
+    SELECT count() FROM k UNION ALL SELECT 9 ORDER BY count(*);
+}
+expect {
+    0
+    2
+    2
+    9
+}
+
+# SQLite's parser builds the same expression for `a IS NULL` and `a ISNULL`,
+# and for `a IS NOT NULL`, `a NOT NULL` and `a NOTNULL` (binaryToUnaryIfNull).
+# So each matches the other.
+test compound-order-by-is-null-matches-isnull {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (NULL), (2);
+    SELECT a IS NULL FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+    SELECT a ISNULL FROM t UNION ALL SELECT 5 ORDER BY a IS NULL;
+    SELECT a IS NOT NULL FROM t UNION ALL SELECT 5 ORDER BY a NOTNULL;
+    SELECT a NOT NULL FROM t UNION ALL SELECT 5 ORDER BY a IS NOT NULL;
+    SELECT a IS (NULL) FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+    SELECT a IS NOT DISTINCT FROM NULL FROM t UNION ALL SELECT 5 ORDER BY a ISNULL;
+}
+expect {
+    0
+    0
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    0
+    1
+    5
+}
+
+# SQLite keeps an integer literal that fits in 32 bits as its value, so `0x2`,
+# `0_2` and `2` are the same. It compares another number by its text without
+# digit separators.
+test compound-order-by-integer-literals-match-by-value {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+0x2;
+    SELECT a+0x2 FROM t UNION ALL SELECT 0 ORDER BY a+0_2;
+    SELECT a+3000000000 FROM t UNION ALL SELECT 0 ORDER BY a+3_000_000_000;
+}
+expect {
+    0
+    3
+    4
+    5
+    0
+    3
+    4
+    5
+    0
+    3000000001
+    3000000002
+    3000000003
+}
+
+# SQLite's parser builds `a NOT IN (1)`, `a NOT BETWEEN 1 AND 2` and
+# `a NOT LIKE p` as NOT over the test without NOT. A sign before a unary plus
+# takes the place of the plus, so `-+a` and `-(+a)` are `-a`. So each of these
+# terms matches the result column.
+test compound-order-by-not-forms-and-unary-plus-match-as-in-sqlite {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a NOT IN (1) FROM t UNION ALL SELECT 5 ORDER BY NOT (a IN (1));
+    SELECT NOT (a IN (1)) FROM t UNION ALL SELECT 5 ORDER BY a NOT IN (1);
+    SELECT a NOT BETWEEN 1 AND 2 FROM t UNION ALL SELECT 5 ORDER BY NOT a BETWEEN 1 AND 2;
+    SELECT a NOT LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY NOT a LIKE '1';
+    SELECT -a FROM t UNION ALL SELECT 9 ORDER BY -+a;
+    SELECT -a FROM t UNION ALL SELECT 9 ORDER BY -(+a);
+    SELECT +a FROM t UNION ALL SELECT 9 ORDER BY ++a;
+}
+expect {
+    0
+    1
+    1
+    5
+    0
+    1
+    1
+    5
+    0
+    0
+    1
+    5
+    0
+    1
+    1
+    5
+    -3
+    -2
+    -1
+    9
+    -3
+    -2
+    -1
+    9
+    1
+    2
+    3
+    9
+}
+
+# NOT and `~` keep the unary plus under them in SQLite's parser, so `NOT +a`
+# is not `NOT a`, and `~+a` is not `~a`.
+test compound-order-by-not-keeps-a-unary-plus {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT NOT a, NOT +a FROM t UNION ALL SELECT 9, -1 ORDER BY NOT +a;
+}
+expect {
+    9|-1
+    0|0
+    0|0
+}
+
+test compound-order-by-bitwise-not-over-a-unary-plus-matches-no-column {
+    CREATE TABLE t(a);
+    SELECT ~a FROM t UNION ALL SELECT 9 ORDER BY ~+a;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds `a ISNULL` only for a NULL that is written. With the
+# alias `n` of a NULL result column, `a IS n` is not `a ISNULL`, so the term
+# matches the third column of the second SELECT.
+test compound-order-by-is-over-an-alias-of-null-is-no-null-test {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT NULL AS n, a IS NULL, 5 FROM t UNION ALL SELECT 1, 9, a IS n FROM (SELECT 0 AS a, 0 AS n) ORDER BY a IS n;
+}
+expect {
+    1|9|1
+    |0|5
+    |0|5
+}
+
+# SQLite keeps the spelling of TRUE and FALSE, and two of them are the same
+# expression only when they have the same spelling (sqlite3ExprCompare). The
+# FALSE that SQLite's parser builds for `a IN ()` is in lowercase.
+test compound-order-by-true-and-false-match-the-same-spelling {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    SELECT TRUE, true FROM t UNION ALL SELECT 5, -1 ORDER BY true;
+    SELECT a IN (), FALSE FROM t UNION ALL SELECT 5, -1 ORDER BY FALSE;
+    SELECT a IN (), false FROM t UNION ALL SELECT 5, -1 ORDER BY false;
+}
+expect {
+    5|-1
+    1|1
+    1|1
+    5|-1
+    0|0
+    0|0
+    0|0
+    0|0
+    5|-1
+}
+
+# `a NOT IN ()` is TRUE, which is no column position and matches no result
+# column.
+test compound-order-by-empty-in-list-is-no-column-position {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a FROM t UNION ALL SELECT 5 ORDER BY +(a NOT IN ());
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds `a LIKE p ESCAPE e` as the call `like(p, a, e)`, and
+# GLOB, MATCH and REGEXP in the same way. So a term with the call matches a
+# result column with the operator, and the other way around.
+test compound-order-by-like-matches-the-call-of-like {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES ('1'), ('2');
+    SELECT a LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY like('1', a);
+    SELECT like('1', a) FROM t UNION ALL SELECT 5 ORDER BY a LIKE '1';
+    SELECT a NOT GLOB '1' FROM t UNION ALL SELECT 5 ORDER BY NOT glob('1', a);
+    SELECT a LIKE '1' ESCAPE 'x' FROM t UNION ALL SELECT 5 ORDER BY like('1', a, 'x');
+}
+expect {
+    0
+    1
+    5
+    0
+    1
+    5
+    0
+    1
+    5
+    0
+    1
+    5
+}
+
+test compound-order-by-like-does-not-match-a-call-with-other-arguments {
+    CREATE TABLE t(a);
+    SELECT a LIKE '1' FROM t UNION ALL SELECT 5 ORDER BY like(a, '1');
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds `x IN (c)` for one constant `c` as `x = +c`, and
+# `x NOT IN (c)` as `NOT (x = +c)`. So a term with one form matches a result
+# column with the other.
+test compound-order-by-in-list-of-one-constant-matches-an-equality {
+    SELECT a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +1;
+    SELECT a = +1, 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a IN (1);
+    SELECT a NOT IN (1), 5 FROM (SELECT 2 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY NOT (a = +1);
+    SELECT a IN (abs(-1)), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +abs(-1);
+}
+expect {
+    0|9
+    1|5
+    0|9
+    1|5
+    0|9
+    1|5
+    0|9
+    1|5
+}
+
+# The parser builds the term as written, before an alias takes the place of
+# its name. So `a IN (p)` stays an IN list when `p` is the alias of a constant
+# result column, and does not match a column `a IN (1)` of that SELECT. It
+# matches the column `a IN (p)` of the next SELECT.
+test compound-order-by-in-list-of-an-alias-of-a-constant-stays-a-list {
+    SELECT 1 AS p, a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 1, 9, a IN (p) FROM (SELECT 1 AS a, 0 AS p) ORDER BY a IN (p);
+}
+expect {
+    1|9|0
+    1|1|5
+}
+
+test compound-order-by-in-list-of-a-call-that-is-not-constant-matches-no-equality {
+    SELECT a IN (random()), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = +random();
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-in-list-of-one-constant-matches-no-equality-without-plus {
+    SELECT a IN (1), 5 FROM (SELECT 1 AS a) UNION ALL SELECT 0, 9 FROM (SELECT 1 AS a) ORDER BY a = 1;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# SQLite's parser builds the result columns as written. A name in double
+# quotes is a name there, which is no constant for the IN rule, also when the
+# binder makes it a string because no column has the name. So `b IN ("x")`
+# stays an IN list in the result column and in the term, and they match, but
+# `b IN ('x')` is an equality and matches neither of them.
+setup dqs_dml_on {
+    .dbconfig dqs_dml on
+}
+
+@backend cli
+@setup dqs_dml_on
+test compound-order-by-in-list-of-a-name-in-double-quotes-stays-a-list {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    SELECT b IN ("x") FROM t UNION ALL SELECT -7 ORDER BY b IN ("x");
+    CREATE VIEW v AS SELECT b IN ("x") AS k FROM t UNION ALL SELECT -7 ORDER BY b IN ("x");
+    SELECT * FROM v;
+    SELECT 'x' AS p, b IN ("x") FROM t UNION ALL SELECT 1, 9 ORDER BY b IN (p);
+}
+expect {
+    -7
+    0
+    1
+    -7
+    0
+    1
+    x|0
+    x|1
+    1|9
+}
+
+@backend cli
+@setup dqs_dml_on
+test compound-order-by-in-list-of-a-name-in-double-quotes-matches-no-equality {
+    CREATE TABLE t(a, b);
+    SELECT b IN ("x") FROM t UNION ALL SELECT -7 ORDER BY b IN ('x');
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-float-literal-matches-no-integer-literal {
+    CREATE TABLE t(a);
+    SELECT a+2 FROM t UNION ALL SELECT 0 ORDER BY a+2.0;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-integer-beyond-32-bits-matches-only-the-same-text {
+    CREATE TABLE t(a);
+    SELECT a+4294967296 FROM t UNION ALL SELECT 0 ORDER BY a+0x100000000;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As in SQLite's sqlite3ExprCompare, a number that is no integer of 32 bits,
+# a blob and the type of a CAST match only with the same text. So each term
+# sorts by the second column, which has its spelling. The sums are no whole
+# numbers, because the JS backend prints a REAL 2.0 as 2.
+test compound-order-by-number-blob-and-cast-type-match-only-the-same-text {
+    SELECT a+1.5, a+1.50 FROM (SELECT 1 AS a) UNION ALL SELECT 9, 0 ORDER BY a+1.50;
+    SELECT a+2.5e-1, a+0.25 FROM (SELECT 1 AS a) UNION ALL SELECT 99, 0 ORDER BY a+0.25;
+    SELECT CAST(a AS TEXT), CAST(a AS text) FROM (SELECT 1 AS a) UNION ALL SELECT 'z', '0' ORDER BY CAST(a AS text);
+    SELECT hex(x'ab'), hex(x'AB') UNION ALL SELECT '0', 'Z' ORDER BY hex(x'AB');
+}
+expect {
+    9|0
+    2.5|2.5
+    99|0
+    1.25|1.25
+    z|0
+    1|1
+    AB|AB
+    0|Z
+}
+
+# The size of the type of a CAST is part of its text too.
+test compound-order-by-cast-type-with-another-size-matches-no-column {
+    SELECT CAST(a AS VARCHAR(5)) FROM (SELECT 1 AS a) UNION ALL SELECT 'z' ORDER BY CAST(a AS VARCHAR(6));
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As in SQLite's resolveOrderByTermToExprList, a term names only the tables of
+# its SELECT. In a subquery, a column of the enclosing query matches no result
+# column, also inside an aggregate call.
+test compound-order-by-aggregate-of-an-enclosing-query-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT (SELECT 1 UNION SELECT 2 ORDER BY max(t.a)) FROM t;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-column-of-an-enclosing-query-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT (SELECT t.a UNION SELECT 2 ORDER BY t.a) FROM t;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As SQLite's NC_UEList in resolveOrderByTermToExprList, a name in a larger
+# term that is no column of the SELECT can name an alias of its result
+# columns, and stands for the expression of the alias. So `x+1` matches the
+# column `a+1` when `x` is the alias of `a`.
+test compound-order-by-alias-inside-a-term-matches-the-column-of-its-expression {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a AS x, a+1 FROM t UNION ALL SELECT 0, 7 ORDER BY x+1;
+}
+expect {
+    1|2
+    2|3
+    3|4
+    0|7
+}
+
+# The first SELECT that resolves the term decides, as in SQLite. Here it is
+# the first SELECT, through the alias `x`, and not the second one, whose FROM
+# clause has a column `x`.
+test compound-order-by-alias-inside-a-term-in-an-earlier-select-decides {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT a AS x, 0, a+1 FROM t UNION ALL SELECT x+1, 1, 2 FROM (SELECT 5 AS x) ORDER BY x+1, 2;
+}
+expect {
+    1|0|2
+    6|1|2
+    2|0|3
+    3|0|4
+}
+
+# A column of the FROM clause comes before an alias with its name, as in
+# SQLite. So `a+1` is the table column `a` plus 1.
+test compound-order-by-column-inside-a-term-before-an-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(1, 30), (3, 10), (2, 20);
+    SELECT b AS a, a+1 FROM t UNION ALL SELECT 0, 0 ORDER BY a+1;
+}
+expect {
+    0|0
+    30|2
+    20|3
+    10|4
+}
+
+# The term can call an aggregate function, so it can name the alias of one.
+test compound-order-by-alias-of-an-aggregate-inside-a-term {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (3), (2);
+    SELECT count(*) AS c, count(*)+1 FROM t UNION ALL SELECT 5, 0 ORDER BY c+1;
+}
+expect {
+    5|0
+    3|4
+}
+
+# A subquery never equals a result column, and the term cannot call a window
+# function. So a term that names the alias of either matches no column, as in
+# SQLite.
+test compound-order-by-alias-of-a-subquery-inside-a-term-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT (SELECT 1) AS s, 2 FROM t UNION ALL SELECT 5, 6 ORDER BY s+1;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+test compound-order-by-alias-of-a-window-function-inside-a-term-matches-no-column {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    SELECT row_number() OVER () AS r, row_number() OVER () + 1 FROM t UNION ALL SELECT 1, 2 ORDER BY r+1;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# The alias `a` names the second column, so `(a)` sorts by it and not by the
+# table column `a`, which the first column reads.
+@setup schema
+test compound-order-by-alias-in-parentheses-before-a-table-column {
+    SELECT a AS x, b AS a FROM t1 UNION ALL SELECT 9, '0' ORDER BY (a);
+}
+expect {
+    9|0
+    1|apple
+    2|banana
+    3|cherry
+    4|date
+    5|elderberry
+}
+
+# SQLite's parser merges a sign with the unary plus under it as written,
+# before an alias takes the place of its name. So with `+a AS x`, `-x` is
+# `-(+a)` in the first SELECT, which matches no result column there, and the
+# second SELECT decides the term. When no other SELECT resolves the term, it
+# matches no column.
+test compound-order-by-sign-over-the-alias-of-a-unary-plus {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 5);
+    SELECT +a AS x, -a FROM t UNION ALL SELECT -x, b FROM (SELECT a AS x, b FROM t) ORDER BY -x;
+}
+expect {
+    -2|5
+    -1|10
+    1|-1
+    2|-2
+}
+
+test compound-order-by-sign-over-the-alias-of-a-unary-plus-matches-no-column {
+    CREATE TABLE t(a, b);
+    SELECT -a AS y, +a AS x FROM t UNION ALL SELECT 0, 7 ORDER BY -x;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As SQLite's sqlite3ExprIsInteger, a column position can be under any
+# number of unary signs, parentheses and COLLATE, and can be a hexadecimal
+# literal or have digit separators.
+@setup schema
+test compound-order-by-column-position-with-unary-plus {
+    SELECT a, b FROM t1 UNION ALL SELECT 9, '0' ORDER BY +2;
+}
+expect {
+    9|0
+    1|apple
+    2|banana
+    3|cherry
+    4|date
+    5|elderberry
+}
+
+@setup schema
+test compound-order-by-column-position-under-signs-parentheses-and-collate {
+    SELECT a, b FROM t1 UNION ALL SELECT 9, '0' ORDER BY (+(2)) COLLATE NOCASE DESC;
+}
+expect {
+    5|elderberry
+    4|date
+    3|cherry
+    2|banana
+    1|apple
+    9|0
+}
+
+@setup schema
+test compound-order-by-column-position-with-two-minus-signs {
+    SELECT a, b FROM t1 UNION ALL SELECT 9, '0' ORDER BY -(-2);
+}
+expect {
+    9|0
+    1|apple
+    2|banana
+    3|cherry
+    4|date
+    5|elderberry
+}
+
+@setup schema
+test compound-order-by-hexadecimal-column-position {
+    SELECT a, b FROM t1 UNION ALL SELECT 9, '0' ORDER BY 0x2;
+}
+expect {
+    9|0
+    1|apple
+    2|banana
+    3|cherry
+    4|date
+    5|elderberry
+}
+
+@setup schema
+test compound-order-by-column-position-with-digit-separator {
+    SELECT a, b FROM t1 UNION ALL SELECT 9, '0' ORDER BY 0_2 DESC;
+}
+expect {
+    5|elderberry
+    4|date
+    3|cherry
+    2|banana
+    1|apple
+    9|0
+}
+
+test compound-order-by-hexadecimal-integer-beyond-i32-does-not-match {
+    SELECT 1 UNION SELECT 2 ORDER BY 0x80000000;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# As SQLite's resolveOutOfRangeError, the error names the number of the
+# term, and not the position that it gives.
+test compound-order-by-out-of-range-names-the-term {
+    SELECT 1, 9 UNION ALL SELECT 2, 3 ORDER BY 1, -(2);
+}
+expect error {
+    2nd ORDER BY term out of range - should be between 1 and 2
+}
+
+test compound-order-by-out-of-range-position-names-the-first-term {
+    SELECT 1, 9 UNION ALL SELECT 2, 3 ORDER BY 5;
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 2
+}

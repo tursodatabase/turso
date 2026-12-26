@@ -4159,8 +4159,8 @@ expect error {
     RAISE\(\) may only be used within a trigger-program
 }
 
-# The parser replaces `x IN ()` with 0 and `x NOT IN ()` with 1, so the RAISE
-# in them is never compiled.
+# The parser replaces `x IN ()` with FALSE and `x NOT IN ()` with TRUE, so the
+# RAISE in them is never compiled.
 test gencol_raise_in_empty_in_list {
     CREATE TABLE t1(a, b AS (RAISE(IGNORE) IN ()), c AS (RAISE(FAIL, 'x') NOT IN ()));
     INSERT INTO t1(a) VALUES (1);

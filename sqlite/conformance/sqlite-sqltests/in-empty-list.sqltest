@@ -1,0 +1,86 @@
+@database :memory:
+
+# As in SQLite's parser, `x IN ()` is FALSE and `x NOT IN ()` is TRUE, also
+# when x is a row value, as `(abs(a), b)`. These conditions read such a row
+# value.
+test empty-in-list-of-a-row-value-in-a-condition {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    SELECT a FROM t WHERE (abs(a), b) NOT IN ();
+    SELECT a FROM t WHERE NOT ((abs(a), b) IN ());
+    SELECT a FROM t WHERE ((abs(a), b) IN ()) OR a = 1;
+    SELECT CASE WHEN (abs(a), b) NOT IN () THEN 'y' END FROM t;
+    SELECT iif((abs(a), b) NOT IN (), 'y', 'n') FROM t;
+    SELECT count(*) FILTER (WHERE (abs(a), b) NOT IN ()) FROM t;
+    SELECT a FROM t GROUP BY a HAVING (abs(a), b) NOT IN ();
+    SELECT t.a FROM t JOIN t AS u ON (abs(u.a), u.b) NOT IN () ORDER BY 1;
+}
+expect {
+    1
+    3
+    1
+    3
+    1
+    y
+    y
+    y
+    y
+    2
+    1
+    3
+    1
+    1
+    3
+    3
+}
+
+test empty-in-list-of-a-row-value-in-update-and-delete {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    UPDATE t SET b = 9 WHERE (abs(a), b) NOT IN ();
+    SELECT b FROM t;
+    DELETE FROM t WHERE (abs(a), b) NOT IN ();
+    SELECT count(*) FROM t;
+}
+expect {
+    9
+    9
+    0
+}
+
+# The constant also replaces an x that calls a function, as on main. SQLite
+# keeps such an x, because the call can be an aggregate. A table from main can
+# have a CHECK constraint whose call names no column, and it still works.
+@skip-if sqlite "sqlite3 keeps the call, so it refuses the CHECK constraint"
+test empty-in-list-drops-a-call-that-names-no-column-in-a-check {
+    CREATE TABLE g(a, CHECK (abs(nocol) NOT IN ()));
+    INSERT INTO g VALUES (1);
+    SELECT a FROM g;
+}
+expect {
+    1
+}
+
+test empty-in-list-of-an-aggregate-in-where {
+    CREATE TABLE t(b);
+    SELECT count(*) FROM t WHERE max(b) NOT IN ();
+}
+expect {
+    0
+}
+
+# An AND or an OR runs its right operand, as in SQLite and on main, also when
+# the left operand decides the value. So an error of that operand stays.
+test and-runs-the-right-operand-after-false {
+    SELECT 0 AND json('bad');
+}
+expect error {
+    malformed JSON
+}
+
+test or-with-a-row-value-is-an-error {
+    SELECT 1 OR (1, 2);
+}
+expect error {
+    row value misused
+}

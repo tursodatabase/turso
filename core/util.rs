@@ -303,17 +303,41 @@ fn check_ident_equivalency(ident1: &str, ident2: &str) -> bool {
     strip_quotes(ident1).eq_ignore_ascii_case(strip_quotes(ident2))
 }
 
-fn check_literal_equivalency(lhs: &Literal, rhs: &Literal) -> bool {
+/// Whether two literals are the same value. The spelling of TRUE and FALSE,
+/// of a number and of a blob counts only with `spelling_counts`, as in
+/// SQLite's sqlite3ExprCompare, where `TRUE` is not `true`, FALSE is not 0,
+/// and `1.0` is not `1.00`. Elsewhere it does not count, so that an upsert target can match an index of a file from main:
+/// main wrote `true` as `TRUE` in the schema, and `x IN ()` and
+/// `x NOT IN ()` as the numbers 0 and 1. FALSE and TRUE have the values 0
+/// and 1. Only as a truth test, on the right of IS, do they differ from
+/// these numbers, and [exprs_match] does not let such a test match a number.
+fn check_literal_equivalency(lhs: &Literal, rhs: &Literal, spelling_counts: bool) -> bool {
     match (lhs, rhs) {
-        (Literal::Numeric(n1), Literal::Numeric(n2)) => cmp_numeric_strings(n1, n2),
+        (Literal::False(_), Literal::Numeric(n)) | (Literal::Numeric(n), Literal::False(_)) => {
+            !spelling_counts && n == "0"
+        }
+        (Literal::True(_), Literal::Numeric(n)) | (Literal::Numeric(n), Literal::True(_)) => {
+            !spelling_counts && n == "1"
+        }
+        (Literal::Numeric(n1), Literal::Numeric(n2)) => {
+            if spelling_counts {
+                n1 == n2
+            } else {
+                cmp_numeric_strings(n1, n2)
+            }
+        }
         (Literal::String(s1), Literal::String(s2)) => s1 == s2,
         (Literal::Blob(b1), Literal::Blob(b2)) => {
-            ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            if spelling_counts {
+                b1 == b2
+            } else {
+                ast::blob_literal_hex(b1).eq_ignore_ascii_case(ast::blob_literal_hex(b2))
+            }
         }
         (Literal::Keyword(k1), Literal::Keyword(k2)) => check_ident_equivalency(k1, k2),
         (Literal::Null, Literal::Null) => true,
-        (Literal::True, Literal::True) => true,
-        (Literal::False, Literal::False) => true,
+        (Literal::True(left), Literal::True(right)) => !spelling_counts || left == right,
+        (Literal::False(left), Literal::False(right)) => !spelling_counts || left == right,
         (Literal::CurrentDate, Literal::CurrentDate) => true,
         (Literal::CurrentTime, Literal::CurrentTime) => true,
         (Literal::CurrentTimestamp, Literal::CurrentTimestamp) => true,
@@ -588,12 +612,20 @@ pub(crate) fn try_capture_parameters_column_agnostic(
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
 pub(crate) fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, true, None)
+    exprs_match(expr1, expr2, true, None, false)
 }
 
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
 pub(crate) fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, false, None)
+    exprs_match(expr1, expr2, false, None, false)
+}
+
+/// Like [exprs_are_equivalent_as_written], but the spelling of TRUE and
+/// FALSE, of numbers, of blobs and of the type of a CAST counts too, as in
+/// SQLite's sqlite3ExprCompare: `TRUE` is not `true`, `1.0` is not `1.00`,
+/// and `CAST(a AS text)` is not `CAST(a AS TEXT)`.
+pub(crate) fn exprs_are_same_as_written(expr1: &Expr, expr2: &Expr) -> bool {
+    exprs_match(expr1, expr2, false, None, true)
 }
 
 /// Like [exprs_are_equivalent], with `schema_expr`, a stored schema
@@ -605,7 +637,7 @@ pub(crate) fn schema_expr_is_equivalent(
     table: TableInternalId,
     expr: &Expr,
 ) -> bool {
-    exprs_match(schema_expr, expr, true, Some(table))
+    exprs_match(schema_expr, expr, true, Some(table), false)
 }
 
 /// When `self_table` is set, the columns of SELF_TABLE in `expr1` are columns
@@ -615,9 +647,10 @@ fn exprs_match(
     expr2: &Expr,
     operands_can_swap: bool,
     self_table: Option<TableInternalId>,
+    spelling_counts: bool,
 ) -> bool {
     let options_match = |e1: &Option<Box<Expr>>, e2: &Option<Box<Expr>>| match (e1, e2) {
-        (Some(e1), Some(e2)) => exprs_match(e1, e2, operands_can_swap, self_table),
+        (Some(e1), Some(e2)) => exprs_match(e1, e2, operands_can_swap, self_table, spelling_counts),
         (None, None) => true,
         _ => false,
     };
@@ -637,14 +670,25 @@ fn exprs_match(
             },
         ) => {
             not1 == not2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                && exprs_match(start1, start2, operands_can_swap, self_table)
-                && exprs_match(end1, end2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table, spelling_counts)
+                && exprs_match(
+                    start1,
+                    start2,
+                    operands_can_swap,
+                    self_table,
+                    spelling_counts,
+                )
+                && exprs_match(end1, end2, operands_can_swap, self_table, spelling_counts)
         }
         (Expr::Binary(lhs1, op1, rhs1), Expr::Binary(lhs2, op2, rhs2)) => {
             op1 == op2
-                && ((exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                    && exprs_match(rhs1, rhs2, operands_can_swap, self_table))
+                // `x IS FALSE` tests whether x is false, and `x IS 0` compares
+                // x with 0, so `'a' IS FALSE` is 1 and `'a' IS 0` is 0.
+                && !(matches!(op1, ast::Operator::Is | ast::Operator::IsNot)
+                    && expr::truth_test_rhs(rhs1).is_some()
+                        != expr::truth_test_rhs(rhs2).is_some())
+                && ((exprs_match(lhs1, lhs2, operands_can_swap, self_table, spelling_counts)
+                    && exprs_match(rhs1, rhs2, operands_can_swap, self_table, spelling_counts))
                     || (operands_can_swap
                         && op1.is_commutative()
                         // `=` and `<>` compare with the collation of the left
@@ -653,8 +697,8 @@ fn exprs_match(
                         && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
                             && can_have_collation(lhs1)
                             && can_have_collation(rhs1))
-                        && exprs_match(lhs1, rhs2, operands_can_swap, self_table)
-                        && exprs_match(rhs1, lhs2, operands_can_swap, self_table)))
+                        && exprs_match(lhs1, rhs2, operands_can_swap, self_table, spelling_counts)
+                        && exprs_match(rhs1, lhs2, operands_can_swap, self_table, spelling_counts)))
         }
         (
             Expr::Case {
@@ -671,8 +715,8 @@ fn exprs_match(
             options_match(base1, base2)
                 && pairs1.len() == pairs2.len()
                 && pairs1.iter().zip(pairs2).all(|((w1, t1), (w2, t2))| {
-                    exprs_match(w1, w2, operands_can_swap, self_table)
-                        && exprs_match(t1, t2, operands_can_swap, self_table)
+                    exprs_match(w1, w2, operands_can_swap, self_table, spelling_counts)
+                        && exprs_match(t1, t2, operands_can_swap, self_table, spelling_counts)
                 })
                 && options_match(else1, else2)
         }
@@ -686,15 +730,18 @@ fn exprs_match(
                 type_name: type2,
             },
         ) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
                 && match (type1, type2) {
+                    // sqlite3ExprCompare compares the text of the type, so
+                    // its size counts too.
+                    (Some(t1), Some(t2)) if spelling_counts => t1 == t2,
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
                 }
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
                 && collation1
                     .as_str()
                     .eq_ignore_ascii_case(collation2.as_str())
@@ -725,7 +772,13 @@ fn exprs_match(
                         && columns1.iter().zip(columns2).all(|(c1, c2)| {
                             c1.order == c2.order
                                 && c1.nulls == c2.nulls
-                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap, self_table)
+                                && exprs_match(
+                                    &c1.expr,
+                                    &c2.expr,
+                                    operands_can_swap,
+                                    self_table,
+                                    spelling_counts,
+                                )
                         })
                 };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
@@ -734,7 +787,7 @@ fn exprs_match(
                 && args1
                     .iter()
                     .zip(args2)
-                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table, spelling_counts))
                 && sorted_columns_match(order1, order2)
                 && sorted_columns_match(within1, within2)
                 && options_match(&filter1.filter_clause, &filter2.filter_clause)
@@ -757,35 +810,54 @@ fn exprs_match(
                 && filter1.over_clause == filter2.over_clause
         }
         (Expr::NotNull(expr1), Expr::NotNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
         }
         (Expr::IsNull(expr1), Expr::IsNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
         }
-        (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
+        (Expr::Literal(lit1), Expr::Literal(lit2)) => {
+            check_literal_equivalency(lit1, lit2, spelling_counts)
+        }
         // Typed nodes match only when they are the same node. Their spelling never varies.
-        (Expr::Typed(typed1), Expr::Typed(typed2)) => {
-            typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
-        }
+        (Expr::Typed(typed1), Expr::Typed(typed2)) => typed_nodes_match(
+            typed1,
+            typed2,
+            operands_can_swap,
+            self_table,
+            spelling_counts,
+        ),
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
-            op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
+            op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table, spelling_counts)
         }
         (Expr::Parameter(val), Expr::Parameter(val2)) => val == val2,
         (Expr::Parenthesized(exprs1), Expr::Parenthesized(exprs2)) => {
             exprs1.len() == exprs2.len()
-                && exprs1
-                    .iter()
-                    .zip(exprs2)
-                    .all(|(e1, e2)| exprs_match(e1, e2, operands_can_swap, self_table))
+                && exprs1.iter().zip(exprs2).all(|(e1, e2)| {
+                    exprs_match(e1, e2, operands_can_swap, self_table, spelling_counts)
+                })
         }
         // Two arms, not one, because `self_table` applies only to the first
         // expression.
         (Expr::Parenthesized(exprs1), expr2) => {
-            exprs1.len() == 1 && exprs_match(&exprs1[0], expr2, operands_can_swap, self_table)
+            exprs1.len() == 1
+                && exprs_match(
+                    &exprs1[0],
+                    expr2,
+                    operands_can_swap,
+                    self_table,
+                    spelling_counts,
+                )
         }
         (expr1, Expr::Parenthesized(exprs2)) => {
-            exprs2.len() == 1 && exprs_match(expr1, &exprs2[0], operands_can_swap, self_table)
+            exprs2.len() == 1
+                && exprs_match(
+                    expr1,
+                    &exprs2[0],
+                    operands_can_swap,
+                    self_table,
+                    spelling_counts,
+                )
         }
         (Expr::Qualified(tn1, cn1), Expr::Qualified(tn2, cn2)) => {
             check_ident_equivalency(tn1.as_str(), tn2.as_str())
@@ -809,12 +881,12 @@ fn exprs_match(
             },
         ) => {
             *not1 == *not2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table, spelling_counts)
                 && rhs1.len() == rhs2.len()
                 && rhs1
                     .iter()
                     .zip(rhs2.iter())
-                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table, spelling_counts))
         }
         (
             Expr::Column {
@@ -857,7 +929,7 @@ fn exprs_match(
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {
-                        exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                        exprs_match(lhs1, lhs2, operands_can_swap, self_table, spelling_counts)
                     }
                     (None, None) => true,
                     _ => false,
@@ -881,8 +953,8 @@ fn exprs_match(
         ) => {
             not1 == not2
                 && op1 == op2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                && exprs_match(rhs1, rhs2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table, spelling_counts)
+                && exprs_match(rhs1, rhs2, operands_can_swap, self_table, spelling_counts)
                 && options_match(escape1, escape2)
         }
         (
@@ -927,6 +999,7 @@ fn typed_nodes_match(
     typed2: &ast::Typed,
     operands_can_swap: bool,
     self_table: Option<TableInternalId>,
+    spelling_counts: bool,
 ) -> bool {
     if !typed1.same_apart_from_children(typed2) {
         return false;
@@ -939,7 +1012,15 @@ fn typed_nodes_match(
         && children1
             .into_iter()
             .zip(children2)
-            .all(|(child1, child2)| exprs_match(child1, child2, operands_can_swap, self_table))
+            .all(|(child1, child2)| {
+                exprs_match(
+                    child1,
+                    child2,
+                    operands_can_swap,
+                    self_table,
+                    spelling_counts,
+                )
+            })
 }
 
 /// The table that a column of `table` in the first expression of
@@ -1468,6 +1549,19 @@ pub(crate) fn parse_negated_numeric_literal(text: &str) -> Result<Value> {
         Some(unsigned) => parse_numeric_literal(unsigned),
         None => parse_numeric_literal(&format!("-{text}")),
     }
+}
+
+/// `n` as an English ordinal, such as `1st`, `2nd` or `11th`, as SQLite's
+/// `%r` format writes the number of a term in an error message.
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }
 
 /// The value of a decimal or hex numeric literal. Text that is neither is an error.

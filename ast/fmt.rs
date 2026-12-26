@@ -1114,8 +1114,8 @@ impl WriteSql for Literal {
             Self::Blob(ref blob) => s.blob_literal(blob),
             Self::Keyword(ref str) => s.text(str), // TODO validate that this is a keyword
             Self::Null => s.keyword("NULL"),
-            Self::True => s.text("TRUE"),
-            Self::False => s.text("FALSE"),
+            Self::True(spelling) => s.text(&spelling.spell("TRUE")),
+            Self::False(spelling) => s.text(&spelling.spell("FALSE")),
             Self::CurrentDate => s.text("CURRENT_DATE"),
             Self::CurrentTime => s.text("CURRENT_TIME"),
             Self::CurrentTimestamp => s.text("CURRENT_TIMESTAMP"),
