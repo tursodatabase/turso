@@ -199,12 +199,17 @@ json_error_position(json_text)
 
 **Returns:** INTEGER -- character position of the first error (1-based), or 0 if valid.
 
+If text follows a complete JSON value, the result is not the position of that text. As in SQLite, it is the last position that the parser stored while it read the value, or 1 if it stored none.
+
 ```sql
 SELECT json_error_position('{"a":1}');
 -- 0
 
 SELECT json_error_position('{"a":}');
 -- 6
+
+SELECT json_error_position('1 2');
+-- 1
 ```
 
 ---

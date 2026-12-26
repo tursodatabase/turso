@@ -1810,6 +1810,7 @@ impl Jsonb {
             }
             let c = input[pos];
             if c == b'}' {
+                info.last_stored_offset = pos;
                 if !first {
                     info.has_json5 = true;
                 }
@@ -1823,6 +1824,7 @@ impl Jsonb {
                 // A name such as `true` is a value, not an unquoted key.
                 && literal_at(&input[pos..]).is_none()
             {
+                info.last_stored_offset = pos;
                 pos = self.deserialize_string(input, pos, info)?;
             } else if matches!(c, b']' | b',' | b':') {
                 return Err(parse_error("Missing object key", pos));
@@ -1899,6 +1901,7 @@ impl Jsonb {
             let element_start = pos;
             pos = skip_whitespace_tracking(input, pos, info);
             if pos < input.len() && input[pos] == b']' {
+                info.last_stored_offset = pos;
                 if !first {
                     info.has_json5 = true;
                 }
@@ -2600,10 +2603,10 @@ impl Jsonb {
 
         // Check for any non-whitespace characters after the JSON value
         if pos < input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected input after json".to_string(),
-                location: Some(pos),
-            });
+            return Err(parse_error(
+                "Unexpected input after json",
+                info.last_stored_offset,
+            ));
         }
 
         Ok(info)
@@ -4746,6 +4749,13 @@ pub(super) fn unescape_string(input: &str) -> String {
 #[derive(Debug, Default)]
 pub(super) struct ParseInfo {
     pub(super) has_json5: bool,
+    /// The last offset that SQLite's parser stores in JsonParse.iErr while it
+    /// reads a valid value, or 0. SQLite reports it as the error position when
+    /// text follows the top-level value. The parser stores the offset of an
+    /// unquoted key, of the bracket that closes an empty container or follows a
+    /// trailing comma, and of a separator or bracket after a comment or JSON5
+    /// whitespace.
+    last_stored_offset: usize,
 }
 
 /// The element type and the length of the name at the start of `input`, if it
@@ -4835,7 +4845,11 @@ fn skip_whitespace_before_separator(
     while pos < input.len() && WS_TABLE[input[pos] as usize] & 1 != 0 {
         pos += 1;
     }
-    (pos, skip_whitespace_tracking(input, pos, info))
+    let separator = skip_whitespace_tracking(input, pos, info);
+    if separator != pos {
+        info.last_stored_offset = separator;
+    }
+    (pos, separator)
 }
 
 /// The common case is no whitespace at all, so the check for it must

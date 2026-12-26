@@ -1612,6 +1612,38 @@ expect {
     2001
 }
 
+test json_error_position_text_after_top_level_value {
+    SELECT json_error_position('1 2'),
+           json_error_position('"a""a"'),
+           json_error_position('null x'),
+           json_error_position(' [1] x'),
+           json_error_position('{"a":1}\}'),
+           json_error_position('1 /* c */ 2'),
+           json_error_position('1 /*');
+}
+expect {
+    1|1|1|1|1|1|1
+}
+
+# SQLite reports the last offset that its parser stored in the top-level value.
+test json_error_position_text_after_top_level_value_with_stored_offset {
+    SELECT json_error_position('{} {}'),
+           json_error_position('[1,]x'),
+           json_error_position('{"a":1,}x'),
+           json_error_position('{"é":[],"b":1} x'),
+           json_error_position('{a:1,bc:2} x'),
+           json_error_position('{"a"/**/:1} x'),
+           json_error_position('{"a":1 /**/ ,"b":2} x'),
+           json_error_position('{"a":1 /**/ } x'),
+           json_error_position('[1 /**/ ,2] x'),
+           json_error_position('[1' || char(160) || '] x'),
+           json_error_position('[/**/1, /**/2 ] x'),
+           json_error_position(replace(printf('%600s', ''), ' ', '[') || replace(printf('%600s', ''), ' ', ']') || ' x');
+}
+expect {
+    2|4|8|7|6|9|13|13|9|4|1|601
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),
