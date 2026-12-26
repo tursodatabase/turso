@@ -4131,6 +4131,14 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
+                // Translate checks only the statements of the user, and a
+                // statement on another thread can pass that check just before
+                // the first encryption PRAGMA runs. A write of the main
+                // database starts here, so check again. PRAGMA journal_mode
+                // writes page 1 without this instruction and checks itself.
+                if write && is_main_db {
+                    conn.check_encryption_setup_complete()?;
+                }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
                 turso_assert!(
                     active_writers <= 1,
@@ -19025,6 +19033,19 @@ pub(super) fn op_max_pgcnt(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub(super) fn op_set_encryption(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(SetEncryption { setting }, insn);
+    connection.set_encryption_pragma(setting.clone())?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 /// State machine for PRAGMA journal_mode changes
 #[derive(Debug, Clone, Copy, Default)]
 pub enum OpJournalModeSubState {
@@ -19237,6 +19258,10 @@ fn op_journal_mode_inner(
                     return Err(LimboError::ReadOnly.into());
                 }
 
+                // The change writes page 1 without a Transaction instruction,
+                // so it checks the encryption setup itself.
+                connection.check_encryption_setup_complete()?;
+
                 // CDC capture is connection-level state that feeds off the
                 // current journal mode's write path. Changing the mode while
                 // capture is active silently stops capture while the capture
@@ -19380,6 +19405,8 @@ fn op_journal_mode_inner(
                     .page_ref
                     .as_ref()
                     .expect("page_ref should be set");
+                // On a new database, this is the first write of page 1.
+                pager.start_page1_write();
                 let completion = begin_write_btree_page(pager, page, None)?;
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
