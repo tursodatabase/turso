@@ -4556,13 +4556,21 @@ fn qualifier_names_table(
 }
 
 /// A schema name that matches the table's own database is already satisfied,
-/// so the table can then be matched by its alias.
+/// so the table can then be matched by its alias. As in SQLite, which reads a
+/// view in FROM as a table of its database, this is also true for a view.
 fn database_id_to_match(
     table: &Table,
     table_namespace: NamespaceRef,
     namespace: Option<NamespaceRef>,
 ) -> Option<usize> {
-    if namespace == Some(table_namespace) && matches!(table, Table::BTree(_) | Table::Virtual(_)) {
+    let names_own_database = match table {
+        Table::BTree(_) | Table::Virtual(_) => namespace == Some(table_namespace),
+        Table::FromClauseSubquery(subquery) => {
+            subquery.view_namespace.is_some() && namespace == subquery.view_namespace
+        }
+        _ => false,
+    };
+    if names_own_database {
         None
     } else {
         namespace.map(|namespace| namespace.database_id)

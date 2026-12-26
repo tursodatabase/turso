@@ -4722,6 +4722,7 @@ impl TryClone for FromClauseSubquery {
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
+            view_namespace: self.view_namespace,
             rules: self.rules,
         })
     }
@@ -6553,6 +6554,10 @@ pub struct FromClauseSubquery {
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,
+    /// The namespace of the view whose body this subquery is, when the FROM
+    /// clause reads a view. As in SQLite, a database name before the name of
+    /// the view names that database, as `main` in `main.v.a`.
+    pub(crate) view_namespace: Option<NamespaceRef>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
 }
