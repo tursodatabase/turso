@@ -2394,7 +2394,7 @@ impl Jsonb {
             self.data.extend_from_slice(b"9e999");
             self.write_element_header(
                 num_start,
-                ElementType::FLOAT5,
+                ElementType::FLOAT,
                 len + INFINITY_CHAR_COUNT as usize,
                 false,
             )
@@ -5756,9 +5756,9 @@ mod tests {
         let parsed = Jsonb::from_str("-Infinity").unwrap();
         assert_eq!(parsed.to_string().unwrap(), "-9e999");
 
-        // Verify correct type
+        // SQLite stores the payload -9e999 as FLOAT, not as FLOAT5
         let header = JsonbHeader::from_slice(0, &parsed.data).unwrap().0;
-        assert!(matches!(header.0, ElementType::FLOAT5));
+        assert!(matches!(header.0, ElementType::FLOAT));
     }
 
     #[test]

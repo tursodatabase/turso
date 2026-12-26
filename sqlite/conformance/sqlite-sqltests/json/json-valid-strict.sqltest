@@ -727,6 +727,15 @@ expect {
     9e999|{"x":-9e999}|{"x":9e999}|9.0e+999
 }
 
+# jsonb() stores the text 9e999 in a FLOAT element (type 5), which is
+# canonical JSON, not in a FLOAT5 element (type 6).
+test json5_infinity_is_stored_as_float {
+    SELECT hex(jsonb('Infinity')), hex(jsonb('+Infinity')), hex(jsonb('-Infinity'));
+}
+expect {
+    553965393939|553965393939|652D3965393939
+}
+
 # A leading-plus overflow number is an ordinary JSON5 number, not the
 # Infinity literal: its text must survive rendering unchanged even
 # though its value is infinite.
