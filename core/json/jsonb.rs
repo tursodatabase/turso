@@ -1780,14 +1780,8 @@ impl Jsonb {
                 pos += 1; // consume '['
                 pos = self.deserialize_array(input, pos, depth + 1, info)?;
             }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
+            b't' | b'f' | b'n' | b'N' => {
+                pos = self.deserialize_literal(input, pos, info)?;
             }
             b'"' => {
                 pos = self.deserialize_double_quoted(input, pos, info)?;
@@ -2521,82 +2515,22 @@ impl Jsonb {
         Ok(pos)
     }
 
-    fn deserialize_true(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let true_lit = b"true";
-        for i in 0..true_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != true_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected true".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += true_lit.len();
-        self.data.push(ElementType::TRUE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_false(&mut self, input: &[u8], mut pos: usize) -> PResult<usize> {
-        let false_lit = b"false";
-        for i in 0..false_lit.len() {
-            if pos + i >= input.len() || input[pos + i] != false_lit[i] {
-                return Err(PError::Message {
-                    msg: "Expected false".to_string(),
-                    location: Some(pos),
-                });
-            }
-        }
-
-        pos += false_lit.len();
-        self.data.push(ElementType::FALSE as u8);
-
-        Ok(pos)
-    }
-
-    fn deserialize_null_or_nan(
+    /// Parses a value that is a name, such as `true` or `NaN`.
+    fn deserialize_literal(
         &mut self,
         input: &[u8],
-        mut pos: usize,
+        pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        // First check if we have enough bytes remaining for "nan" (minimum 3 bytes)
-        if pos + 3 > input.len() {
-            return Err(PError::Message {
-                msg: "Unexpected end of input".to_string(),
-                location: Some(pos),
-            });
-        }
-
-        // Fast path for "null"
-        if pos + 4 <= input.len()
-            && input[pos] == b'n'
-            && input[pos + 1] == b'u'
-            && input[pos + 2] == b'l'
-            && input[pos + 3] == b'l'
-        {
-            pos += 4;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
-        }
-
-        // Fast path for "nan"
-        if pos + 3 <= input.len()
-            && (input[pos] == b'n' || input[pos] == b'N')
-            && (input[pos + 1] == b'a' || input[pos + 1] == b'A')
-            && (input[pos + 2] == b'n' || input[pos + 2] == b'N')
-        {
-            pos += 3;
+        let Some((element_type, len)) = literal_at(&input[pos..]) else {
+            return Err(parse_error("Unexpected character", pos));
+        };
+        let end = pos + len;
+        if element_type == ElementType::NULL && &input[pos..end] != b"null" {
             info.has_json5 = true;
-            self.data.push(ElementType::NULL as u8);
-            return Ok(pos);
         }
-
-        Err(PError::Message {
-            msg: "Expected null or nan".to_string(),
-            location: Some(pos),
-        })
+        self.data.push(element_type as u8);
+        Ok(end)
     }
 
     fn write_element_header(
@@ -4839,6 +4773,20 @@ pub(super) fn unescape_string(input: &str) -> String {
 #[derive(Debug, Default)]
 pub(super) struct ParseInfo {
     pub(super) has_json5: bool,
+}
+
+/// The element type and the length of the name at the start of `input`, if it
+/// is a JSON literal or NaN, which SQLite reads as NULL.
+#[inline(always)]
+fn literal_at(input: &[u8]) -> Option<(ElementType, usize)> {
+    let (element_type, len) = match input {
+        [b't', b'r', b'u', b'e', ..] => (ElementType::TRUE, 4),
+        [b'f', b'a', b'l', b's', b'e', ..] => (ElementType::FALSE, 5),
+        [b'n', b'u', b'l', b'l', ..] => (ElementType::NULL, 4),
+        [b'n' | b'N', b'a' | b'A', b'n' | b'N', ..] => (ElementType::NULL, 3),
+        _ => return None,
+    };
+    Some((element_type, len))
 }
 
 fn is_unquoted_key_char(input: &[u8], pos: usize) -> bool {
