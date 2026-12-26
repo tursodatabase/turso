@@ -275,7 +275,7 @@ export class Database {
         }
 
         // Move to next statement
-        remaining = sql.substring(result.tailIdx).trim();
+        remaining = remaining.substring(result.tailIdx).trim();
       }
     } finally {
       this._execLock.release();

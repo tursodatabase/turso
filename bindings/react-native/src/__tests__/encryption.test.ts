@@ -70,3 +70,41 @@ test('plaintext nullable URLs preserve the bootstrap default and explicit overri
       expect.objectContaining({ remoteUrl: null, bootstrapIfEmpty: bootstrapIfEmpty ?? true }));
   }
 });
+
+const SCHEMA = [
+  'CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER);',
+  'CREATE TABLE b (id INTEGER, y INTEGER);',
+  'CREATE TABLE c (id INTEGER);',
+  'CREATE TABLE d (id INTEGER, z TEXT);',
+  'CREATE INDEX ia ON a (x);',
+  'CREATE INDEX ib ON b (y);',
+  'CREATE INDEX id ON d (z);',
+];
+
+test.each([
+  ['leading newline', `\n${SCHEMA.join('\n')}\n`, SCHEMA],
+  ['no leading whitespace', SCHEMA.join('\n'), SCHEMA],
+])('exec runs each statement once and in order: %s', async (_name, sql, statements) => {
+  const executed: string[] = [];
+  // Like the native method, tailIdx counts the UTF-8 bytes of the argument.
+  const prepareFirst = (text: string) => {
+    const statement = text.slice(0, text.indexOf(';') + 1);
+    // Fail at the first wrong slice, because a wrong tail can make exec() loop forever.
+    expect(statement).toBe(statements[executed.length]);
+    return {
+      tailIdx: new TextEncoder().encode(statement).length,
+      statement: {
+        execute: () => { executed.push(statement); return { status: TursoStatus.DONE, rowsChanged: 0 }; },
+        reset: () => {},
+        finalize: () => TursoStatus.DONE,
+      },
+    };
+  };
+  vi.stubGlobal('__TursoProxy', {
+    newDatabase: () => ({ open: () => {}, connect: () => ({ prepareFirst, lastInsertRowid: () => 0 }) }),
+  });
+  const db = new Database({ path: 'local.db' });
+  await db.connect();
+  await db.exec(sql);
+  expect(executed).toEqual(statements);
+});
