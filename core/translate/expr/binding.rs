@@ -3521,10 +3521,17 @@ fn not_valid_in_schema(
             args,
             distinctness: _distinctness,
             order_by: _order_by,
-            within_group: _within_group,
+            within_group,
             filter_over: _filter_over,
             schema_expr: _schema_expr,
-        } => (name, args.as_slice()),
+        } => {
+            // A call with WITHIN GROUP is an aggregate, which is refused as a
+            // misuse when it is bound.
+            if !within_group.is_empty() {
+                return Ok(());
+            }
+            (name, args.as_slice())
+        }
         Expr::FunctionCallStar {
             name,
             filter_over: _filter_over,

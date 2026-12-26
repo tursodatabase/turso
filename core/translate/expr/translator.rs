@@ -867,12 +867,17 @@ fn translate_function_call_expr(
         args,
         filter_over,
         order_by: _,
-        within_group: _,
+        within_group,
         schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
+    // A call with WITHIN GROUP is an aggregate that no query computes. Refuse it
+    // before the lookup, because `args` does not have the WITHIN GROUP value.
+    if !within_group.is_empty() {
+        crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str());
+    }
     let args_count = args.len();
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
         crate::bail_error!(UndefinedFunction, "no such function: {}", name.as_str());
