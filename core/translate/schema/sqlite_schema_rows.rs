@@ -1,30 +1,29 @@
 //! Bytecode that writes rows of `sqlite_schema`.
 
+use crate::ast;
 use crate::dialect::{
-    Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView, CreateSequence,
-    CreateTable, CreateView, DropIndex, DropSequence, DropTable, DropView, TableText,
+    AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
+    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
+    DropSequence, DropTable, DropTrigger, DropView, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::BTreeTable;
-use crate::storage::pager::CreateBTreeFlags;
-use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
-    emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns, prepare_cdc_if_necessary,
+    emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
     OperationMode, Resolver,
 };
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::schema::sqlite_schema_alter_rows::{
-    emit_add_column_rows, emit_alter_column_rows, emit_drop_column_rows, emit_rename_column_rows,
-    emit_rename_table_rows,
+    emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
+    emit_rename_column_rows, emit_rename_table_rows,
 };
-use crate::translate::schema::{emit_schema_cookie, SQLITE_TABLEID};
+use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
 use crate::translate::ProgramBuilder;
+use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{CaptureDataChangesExt, Result, MAIN_DB_ID};
-use turso_parser::ast;
+use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
+use crate::{CaptureDataChangesExt, Result};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -57,6 +56,35 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
+            CatalogCmd::AddConstraint(constraint) => {
+                emit_add_constraint_rows(program, ctx, constraint)
+            }
+            CatalogCmd::CreateTrigger(trigger) => emit_create_trigger_row(program, ctx, trigger),
+            CatalogCmd::DropTrigger(trigger) => {
+                emit_delete_trigger_row(program, ctx, trigger);
+                Ok(())
+            }
+            CatalogCmd::CreateVirtualTable(table) => {
+                emit_create_virtual_table_row(program, ctx, table)
+            }
+            CatalogCmd::CreateSchema(_) | CatalogCmd::DropSchema(_) => {
+                Err(crate::LimboError::InternalError(
+                    "this catalog does not store namespaces".to_string(),
+                ))
+            }
+            // A SQLite database has no functions that users define in SQL.
+            CatalogCmd::CreateFunction(_) => {
+                crate::bail_parse_error!("CREATE FUNCTION is not supported")
+            }
+            CatalogCmd::DropFunction(_) => {
+                crate::bail_parse_error!("DROP FUNCTION is not supported")
+            }
+            CatalogCmd::DialectCatalog(statement) => {
+                unreachable!(
+                    "SQLite writes no statement that only a dialect knows: {}",
+                    statement.sql
+                )
+            }
         }
     }
 }
@@ -73,7 +101,8 @@ fn emit_create_table_rows(
         database_id: ctx.database_id,
         id: table.namespace,
     };
-    let stored_name = resolver.mangle_name(namespace, table.name);
+    // SQLite stores the name with the case that the statement gave it.
+    let stored_name = resolver.mangle_name(namespace, table.written_name.as_str());
     let sql = table_sql(resolver, namespace, table)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
@@ -94,20 +123,44 @@ fn emit_create_table_rows(
         table.root_reg,
         Some(sql),
     )?;
-    for index in table.automatic_indexes {
+    emit_automatic_index_rows(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        &stored_name,
+        &resolver.mangle_name(namespace, table.name),
+        table.automatic_indexes,
+    )
+}
+
+/// Writes the sqlite_schema row of each automatic index in `indexes`. Each row
+/// names the table `stored_name`, with the letter case of its CREATE statement.
+/// The index names in `indexes` contain `normalized_stored_name`, and the rows
+/// have `stored_name` in its place.
+pub(super) fn emit_automatic_index_rows(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    sqlite_schema_cursor_id: usize,
+    stored_name: &str,
+    normalized_stored_name: &str,
+    indexes: &[AutomaticIndex],
+) -> Result<()> {
+    for index in indexes {
+        let index_name =
+            renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
+                .expect("an automatic index name starts with the name of its table");
         emit_schema_entry(
             program,
             resolver,
             sqlite_schema_cursor_id,
             None,
             SchemaEntryType::Index,
-            &index.name,
-            &stored_name,
+            &index_name,
+            stored_name,
             index.root_reg,
             None,
         )?;
     }
-
     Ok(())
 }
 
@@ -150,12 +203,17 @@ fn emit_create_index_row(
         database_id: ctx.database_id,
         id: index.namespace,
     };
-    let stored_name = resolver.mangle_name(namespace, index.name);
-    let sql = canonical_create_index_sql(
-        index.statement,
-        resolver.name_in_sql(namespace, index.written_name),
-        resolver.name_in_sql(namespace, index.written_table),
-    );
+    // SQLite stores the index name as the statement wrote it, and the
+    // table name as the CREATE statement of the table wrote it.
+    let stored_name = resolver.mangle_name(namespace, index.written_name.as_str());
+    let idx_name = resolver.name_in_sql(namespace, index.written_name);
+    let tbl_name = resolver.name_in_sql(namespace, index.written_table);
+    let sql = canonical_create_index_sql(index.statement, idx_name.clone(), tbl_name.clone());
+    // The resolver's dialect parsed the statement, as for a table ([table_sql]).
+    let sql = resolver
+        .catalog
+        .dialect
+        .format_index_sql(index, sql, &idx_name, &tbl_name)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     let cdc_table = prepare_cdc_if_necessary(
@@ -171,7 +229,7 @@ fn emit_create_index_row(
         cdc_table.map(|x| x.0),
         SchemaEntryType::Index,
         &stored_name,
-        &resolver.mangle_name(namespace, index.table),
+        &resolver.mangle_name(namespace, index.declared_table),
         index.root_reg,
         Some(sql),
     )?;
@@ -274,7 +332,7 @@ pub(crate) fn emit_delete_sequence_backing_table_row(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
     program.preassign_label_to_next_insn(skip_delete_label);
@@ -285,6 +343,11 @@ pub(crate) fn emit_delete_sequence_backing_table_row(
         is_index: false,
     });
     program.preassign_label_to_next_insn(end_loop_label);
+}
+
+/// The collation that compares the names in the rows of the schema table.
+fn name_collation(ctx: &CmdContext<'_>) -> CollationSeq {
+    ctx.resolver.schema().ident_rules().collation()
 }
 
 /// Deletes the row of an index.
@@ -346,7 +409,7 @@ fn emit_delete_index_row(
         rhs: dest_reg,
         target_pc: next_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
 
     // read type of table
@@ -373,33 +436,20 @@ fn emit_delete_index_row(
     program.preassign_label_to_next_insn(label_once_end);
 
     if let Some((cdc_cursor_id, _)) = cdc_table {
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(emit_cdc_full_record(
-                program,
-                resolver,
-                sqlite_table.columns(),
-                sqlite_schema_cursor_id,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            sqlite_table.columns(),
+            sqlite_schema_cursor_id,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
     }
 
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
 
@@ -485,7 +535,7 @@ fn emit_delete_rows_of_table(
         rhs: table_reg,
         target_pc: next_label,
         flags: crate::vdbe::insn::CmpInsFlags::default(),
-        collation: crate::translate::collate::CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
     program.emit_insn(Insn::RowId {
         cursor_id: sqlite_schema_cursor_id_0,
@@ -506,33 +556,20 @@ fn emit_delete_rows_of_table(
             flags: crate::vdbe::insn::CmpInsFlags::default(),
             collation: crate::translate::collate::CollationSeq::for_internal_values(),
         });
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(crate::translate::emitter::emit_cdc_full_record(
-                program,
-                resolver,
-                schema_table.columns(),
-                sqlite_schema_cursor_id_0,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            schema_table.columns(),
+            sqlite_schema_cursor_id_0,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
         program.preassign_label_to_next_insn(skip_cdc_label);
     }
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id_0,
-        table_name: SQLITE_TABLEID.to_string(),
+        table_name: SQLITE_TABLEID.into(),
         is_part_of_update: false,
     });
 
@@ -589,8 +626,8 @@ fn emit_delete_temp_triggers_on_table(
         });
 
         if !trigger_names_to_drop.is_empty() {
-            let temp_schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-            program.begin_write_on_database(crate::TEMP_DB_ID, temp_schema_cookie)?;
+            let temp_schema_cookie =
+                program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?;
             let temp_cursor = open_sqlite_schema_for_write(program, resolver, crate::TEMP_DB_ID);
             // Hoist the literal trigger names + `"trigger"` type
             // string into constant registers before the loop.
@@ -627,7 +664,8 @@ fn emit_delete_temp_triggers_on_table(
             });
 
             // Cascade-check name (column 1) against each trigger we
-            // want to drop. First match jumps to the delete label.
+            // want to drop. First match jumps to the delete label. The
+            // name column keeps the case that CREATE TRIGGER gave the name.
             let temp_name_reg = program.alloc_register();
             program.emit_column_or_rowid(temp_cursor, 1, temp_name_reg);
             for name_reg in &name_regs {
@@ -636,7 +674,7 @@ fn emit_delete_temp_triggers_on_table(
                     rhs: *name_reg,
                     target_pc: temp_delete_label,
                     flags: crate::vdbe::insn::CmpInsFlags::default(),
-                    collation: crate::translate::collate::CollationSeq::for_internal_values(),
+                    collation: name_collation(ctx),
                 });
             }
             // No name matched — skip the delete.
@@ -646,7 +684,7 @@ fn emit_delete_temp_triggers_on_table(
             program.preassign_label_to_next_insn(temp_delete_label);
             program.emit_insn(Insn::Delete {
                 cursor_id: temp_cursor,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(temp_next_label);
@@ -657,6 +695,15 @@ fn emit_delete_temp_triggers_on_table(
                 is_index: false,
             });
             program.preassign_label_to_next_insn(temp_end_label);
+            // As in SQLite's `sqlite3DropTriggerPtr`. This also tells
+            // ROLLBACK to restore the temp triggers that `DropTable`
+            // removes from the in-memory temp schema.
+            program.emit_insn(Insn::SetCookie {
+                db: crate::TEMP_DB_ID,
+                cookie: Cookie::SchemaVersion,
+                value: (temp_schema_cookie + 1) as i32,
+                p5: 0,
+            });
         }
     }
     Ok(())
@@ -673,7 +720,7 @@ fn emit_create_view_row(
         database_id: ctx.database_id,
         id: view.namespace,
     };
-    let stored_name = resolver.mangle_name(namespace, view.name);
+    let stored_name = resolver.mangle_name(namespace, view.written_name.as_str());
     let sql = create_view_sql(
         "VIEW",
         &resolver
@@ -711,7 +758,7 @@ fn emit_create_materialized_view_row(
         database_id: ctx.database_id,
         id: view.namespace,
     };
-    let stored_name = resolver.mangle_name(namespace, view.name);
+    let stored_name = resolver.mangle_name(namespace, view.written_name.as_str());
     let sql = create_view_sql(
         "MATERIALIZED VIEW",
         &view.written_name.as_ident(),
@@ -769,7 +816,9 @@ fn emit_drop_view_row(
     });
     program.preassign_label_to_next_insn(loop_start_label);
 
-    // Column 0 is type, column 1 is name.
+    // Column 0 is type, column 1 is name. The name column keeps the case
+    // that CREATE VIEW gave the name, so compare it without case, as the
+    // deletes of the rows of tables and indexes do.
     let col0_reg = program.alloc_register();
     let col1_reg = program.alloc_register();
 
@@ -790,7 +839,7 @@ fn emit_drop_view_row(
         rhs: view_name_reg,
         target_pc: skip_delete_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
+        collation: name_collation(ctx),
     });
     program.emit_insn(Insn::RowId {
         cursor_id: sqlite_schema_cursor_id,
@@ -798,7 +847,7 @@ fn emit_drop_view_row(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
 
@@ -834,62 +883,140 @@ fn create_view_sql(
     format!("CREATE {view_kind} {view_name} AS {select_stmt}")
 }
 
-/// Creates one of the engine's own tables in the main database the first
-/// time it is used: a new B-tree, its row in `sqlite_schema`, and the table
-/// in the in-memory schema. Returns the table and the root page that the new
-/// B-tree will have.
-///
-/// `SetCookie` is what marks the transaction as having changed the schema,
-/// so that a rollback restores the connection schema (see
-/// `Pager::rollback`). It has to precede `ParseSchema`: if a later
-/// instruction fails, the schema would otherwise keep the table while the
-/// rollback removed its page.
-pub(crate) fn emit_create_internal_table(
+/// Writes the row of a new trigger.
+fn emit_create_trigger_row(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    table_name: &str,
-    create_sql: &str,
-) -> Result<InternalTable> {
-    let root_reg = program.alloc_register();
-    program.emit_insn(Insn::CreateBtree {
-        db: MAIN_DB_ID,
-        root: root_reg,
-        flags: CreateBTreeFlags::new_table(),
-    });
-    let schema_cursor_id = open_sqlite_schema_for_write(program, resolver, MAIN_DB_ID);
+    ctx: &CmdContext<'_>,
+    trigger: &CreateTrigger<'_>,
+) -> Result<()> {
+    let resolver = ctx.resolver;
+    let namespace = NamespaceRef {
+        database_id: ctx.database_id,
+        id: trigger.namespace,
+    };
+    let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     emit_schema_entry(
         program,
         resolver,
-        schema_cursor_id,
+        sqlite_schema_cursor_id,
+        // Changes of triggers are not captured.
         None,
-        SchemaEntryType::Table,
-        table_name,
-        table_name,
-        root_reg,
-        Some(create_sql.to_string()),
-    )?;
-    let table = Arc::new(BTreeTable::from_stored_sql(
-        resolver.catalog.dialect.as_ref(),
-        create_sql,
+        SchemaEntryType::Trigger,
+        // SQLite stores both names as the statement wrote them.
+        &resolver.mangle_name(namespace, trigger.name),
+        &resolver.mangle_name(trigger.table_namespace, trigger.table),
+        // A trigger has no B-tree.
         0,
-        false,
-    )?);
-    emit_schema_cookie(resolver, program);
-    program.emit_insn(Insn::ParseSchema {
-        db: MAIN_DB_ID,
-        where_clause: Some(format!("tbl_name = '{table_name}' AND type != 'trigger'")),
-        trigger_target_database_id: None,
-    });
-    Ok(InternalTable {
-        table,
-        root_page: RegisterOrLiteral::Register(root_reg),
-    })
+        Some(trigger.sql.to_string()),
+    )
 }
 
-/// A table that [`emit_create_internal_table`] creates.
-pub(crate) struct InternalTable {
-    pub(crate) table: Arc<BTreeTable>,
-    pub(crate) root_page: RegisterOrLiteral<i64>,
+/// Deletes the row of a trigger.
+fn emit_delete_trigger_row(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    trigger: &DropTrigger<'_>,
+) {
+    let namespace = NamespaceRef {
+        database_id: ctx.database_id,
+        id: trigger.namespace,
+    };
+    let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
+
+    let search_loop_label = program.allocate_label();
+    let skip_non_trigger_label = program.allocate_label();
+    let done_label = program.allocate_label();
+    let rewind_done_label = program.allocate_label();
+
+    program.emit_insn(Insn::Rewind {
+        cursor_id: sqlite_schema_cursor_id,
+        pc_if_empty: rewind_done_label,
+    });
+
+    program.preassign_label_to_next_insn(search_loop_label);
+
+    let type_reg = program.alloc_register();
+    let name_reg = program.alloc_register();
+    program.emit_insn(Insn::Column {
+        cursor_id: sqlite_schema_cursor_id,
+        column: 0,
+        dest: type_reg,
+        default: None,
+    });
+    program.emit_insn(Insn::Column {
+        cursor_id: sqlite_schema_cursor_id,
+        column: 1,
+        dest: name_reg,
+        default: None,
+    });
+
+    let type_str_reg = program.emit_string8_new_reg("trigger".to_string());
+    program.emit_insn(Insn::Ne {
+        lhs: type_reg,
+        rhs: type_str_reg,
+        target_pc: skip_non_trigger_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+
+    // The name column keeps the case that CREATE TRIGGER gave the name.
+    let trigger_name_str_reg =
+        program.emit_string8_new_reg(ctx.resolver.mangle_name(namespace, trigger.name));
+    program.emit_insn(Insn::Ne {
+        lhs: name_reg,
+        rhs: trigger_name_str_reg,
+        target_pc: skip_non_trigger_label,
+        flags: CmpInsFlags::default(),
+        collation: name_collation(ctx),
+    });
+
+    program.emit_insn(Insn::Delete {
+        cursor_id: sqlite_schema_cursor_id,
+        table_name: SQLITE_TABLEID.into(),
+        is_part_of_update: false,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: done_label,
+    });
+
+    program.preassign_label_to_next_insn(skip_non_trigger_label);
+    program.emit_insn(Insn::Next {
+        cursor_id: sqlite_schema_cursor_id,
+        pc_if_next: search_loop_label,
+        fullscan: false,
+        is_index: false,
+    });
+
+    program.preassign_label_to_next_insn(done_label);
+    program.preassign_label_to_next_insn(rewind_done_label);
+}
+
+/// Writes the row of a new virtual table.
+fn emit_create_virtual_table_row(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table: &CreateVirtualTable<'_>,
+) -> Result<()> {
+    let resolver = ctx.resolver;
+    let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
+    let cdc_table = prepare_cdc_if_necessary(
+        program,
+        resolver.schema(),
+        ctx.database_id,
+        Some(SQLITE_TABLEID),
+    )?;
+    emit_schema_entry(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        cdc_table.map(|x| x.0),
+        SchemaEntryType::Table,
+        table.name,
+        table.name,
+        // A virtual table has no B-tree.
+        0,
+        Some(table.sql.to_string()),
+    )
 }
 
 /// Opens `sqlite_schema` of the given database for writing and returns the
@@ -934,8 +1061,8 @@ pub(crate) fn emit_open_sqlite_schema_cursor(
 /// `sqlite_schema` is at the first page of every database.
 const SQLITE_SCHEMA_ROOT_PAGE: i64 = 1;
 
-#[allow(clippy::too_many_arguments)]
-pub fn emit_schema_entry(
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn emit_schema_entry(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     sqlite_schema_cursor_id: usize,
@@ -992,7 +1119,7 @@ pub fn emit_schema_entry(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new(),
-        table_name: tbl_name.to_string(),
+        table_name: tbl_name.into(),
     });
 
     if let Some(cdc_table_cursor_id) = cdc_table_cursor_id {
@@ -1018,7 +1145,7 @@ pub fn emit_schema_entry(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum SchemaEntryType {
+pub(crate) enum SchemaEntryType {
     Table,
     Index,
     View,

@@ -1,0 +1,52 @@
+# PostgreSQL stops the evaluation of AND at the first false operand and of
+# OR at the first true operand, also outside a WHERE clause. tursopg
+# computes both operands of AND, OR and BETWEEN in a result column, so an
+# error in the second operand occurs. The differential fuzzer found these
+# gaps. PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+setup zero {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (0);
+}
+
+@compat-gap "syntax:and"
+@setup zero
+test and-in-a-result-column-stops-at-false {
+    SELECT a > 0 AND 1 / a > 0 FROM t;
+}
+expect {
+    f
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+@compat-gap "syntax:or"
+@setup zero
+test or-in-a-result-column-stops-at-true {
+    SELECT a = 0 OR 1 / a > 0 FROM t;
+}
+expect {
+    t
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}
+
+# PostgreSQL makes x BETWEEN y AND z into x >= y AND x <= z.
+@compat-gap "syntax:between"
+@setup zero
+test between-in-a-result-column-stops-at-the-lower-bound {
+    SELECT 5 BETWEEN 10 AND 1 / a FROM t;
+}
+expect {
+    f
+}
+@sqlstate 22012
+expect @tursopg error {
+    division by zero
+}

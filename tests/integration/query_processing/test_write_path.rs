@@ -1,4 +1,4 @@
-use crate::assertions::NULL;
+use crate::assertions::{AssertProgram, NULL};
 use crate::common::{
     self, compute_dbhash, limbo_exec_rows, maybe_setup_tracing, rusqlite_integrity_check, ExecRows,
 };
@@ -609,17 +609,24 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     )?;
     conn.execute("CREATE TABLE plain_parent(id INTEGER PRIMARY KEY)")?;
     conn.execute(
-        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, \
+        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, \
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
+    conn.execute("CREATE TABLE no_fks(id INTEGER PRIMARY KEY)")?;
+    // Look only at the main program, because an FK action program can have its
+    // own RowSetAdd. EXPLAIN lists the main program first, and its addresses are
+    // the row numbers. The FK action programs that follow start again at
+    // address 0.
     let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
         limbo_exec_rows(
             conn,
             &format!("EXPLAIN DELETE FROM {table} WHERE {where_clause}"),
         )
         .iter()
-        .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
+        .enumerate()
+        .take_while(|(addr, row)| row[0] == RValue::Integer(*addr as i64))
+        .any(|(_, row)| row[1] == RValue::Text("RowSetAdd".to_string()))
     };
 
     assert!(!delete_uses_rowset(&conn, "parent", "id > 5"));
@@ -635,7 +642,13 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
         "parent",
         "id = 1 + (random() & 1)"
     ));
-    assert!(!delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    // Like SQLite, a DELETE from any parent or child table collects the rowids
+    // first, also for NO ACTION and RESTRICT keys, unless the WHERE clause
+    // finds at most one row.
+    assert!(delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    assert!(delete_uses_rowset(&conn, "plain_child", "id > 5"));
+    assert!(!delete_uses_rowset(&conn, "plain_child", "u = 5"));
+    assert!(!delete_uses_rowset(&conn, "no_fks", "id > 5"));
 
     conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;
     conn.execute("INSERT INTO child(id, pid) VALUES (1, 1), (2, 2)")?;
@@ -646,6 +659,56 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
 
     conn.execute("CREATE TRIGGER parent_delete AFTER DELETE ON parent BEGIN SELECT 1; END")?;
     assert!(delete_uses_rowset(&conn, "parent", "id = 1"));
+    Ok(())
+}
+
+/// The foreign keys that reference a table apply in the reverse of the order
+/// of the child tables in `sqlite_schema`, as in SQLite. The order must be the
+/// same after the schema is read from the file again. Here `c1` was created
+/// again, so it is the newest table, and the renamed `c9` keeps its place as
+/// the oldest one.
+#[turso_macros::test(mvcc)]
+fn test_fk_actions_keep_their_order_after_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    for sql in [
+        "CREATE TABLE log(x)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE c0(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c2(a REFERENCES p(id) ON DELETE CASCADE)",
+        "DROP TABLE c1",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "ALTER TABLE c0 RENAME TO c9",
+        "CREATE TRIGGER t9 AFTER DELETE ON c9 BEGIN INSERT INTO log VALUES ('c9'); END",
+        "CREATE TRIGGER t1 AFTER DELETE ON c1 BEGIN INSERT INTO log VALUES ('c1'); END",
+        "CREATE TRIGGER t2 AFTER DELETE ON c2 BEGIN INSERT INTO log VALUES ('c2'); END",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c9 VALUES (1), (2)",
+        "INSERT INTO c1 VALUES (1), (2)",
+        "INSERT INTO c2 VALUES (1), (2)",
+    ] {
+        conn.execute(sql)?;
+    }
+    let order_of_actions = |conn: &Arc<Connection>, parent_id: i64| -> Vec<(String,)> {
+        conn.execute("DELETE FROM log").unwrap();
+        conn.execute(format!("DELETE FROM p WHERE id = {parent_id}"))
+            .unwrap();
+        conn.exec_rows("SELECT x FROM log ORDER BY rowid")
+    };
+    let sqlite_order = vec![
+        ("c1".to_string(),),
+        ("c2".to_string(),),
+        ("c9".to_string(),),
+    ];
+
+    assert_eq!(order_of_actions(&conn, 1), sqlite_order);
+    drop(conn);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    assert_eq!(order_of_actions(&conn, 2), sqlite_order);
     Ok(())
 }
 
@@ -734,7 +797,7 @@ impl ConnectionPlan {
         }
     }
 
-    pub fn is_finished(&self) -> bool {
+    fn is_finished(&self) -> bool {
         matches!(self.state, ConnectionState::Done)
     }
 }
@@ -857,7 +920,7 @@ fn test_wal_bad_frame(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 dbg!(&error);
                 let panic_msg = error.downcast_ref::<LimboError>().unwrap();
                 let msg = match panic_msg {
-                    LimboError::ParseError(message) => message,
+                    LimboError::UndefinedTable(message) => message,
                     _ => panic!("Unexpected panic message: {panic_msg}"),
                 };
 
@@ -910,7 +973,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
         Ok(_) => panic!("Expected error but query succeeded."),
         Err(error) => {
             let error_msg = match error {
-                LimboError::ParseError(msg) => msg,
+                LimboError::UndefinedColumn(msg) => msg,
                 _ => panic!("Unexpected {error}"),
             };
 
@@ -922,7 +985,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
 }
 
 #[turso_macros::test()]
-pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
+fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -940,7 +1003,7 @@ pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn delete_eq_correct(limbo: TempDatabase) {
+fn delete_eq_correct(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -959,7 +1022,7 @@ pub fn delete_eq_correct(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn upsert_conflict(limbo: TempDatabase) {
+fn upsert_conflict(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -1006,7 +1069,7 @@ fn insert_continues_sqlite_created_mixed_case_autoincrement_sequence() -> anyhow
 }
 
 #[turso_macros::test]
-pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
+fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
     // Regression: qualified column refs in RETURNING (e.g. "users"."id")
     // failed with `no such table: users` when the table was created with
     // quoted identifiers, because INSERT stored the joined-table identifier
@@ -1025,8 +1088,22 @@ pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
     .is_equal_to(vec![row![1, "ret"]]);
 }
 
+#[turso_macros::test(
+    init_sql = "CREATE TABLE t(a INT, b INT, v INT GENERATED ALWAYS AS (a*2+b) VIRTUAL, c TEXT, d INT);"
+)]
+fn insert_select_temp_table_names_the_rowid_column(limbo: TempDatabase) {
+    // A value for the rowid has no column in the table. Its column of the
+    // ephemeral table gets the name that the column list gives it.
+    let conn = limbo.connect_limbo();
+    assert_that!(limbo_exec_rows(
+        &conn,
+        "EXPLAIN INSERT INTO t(rowid, d) SELECT rowid + 10, a FROM t",
+    ))
+    .has_comment_containing("=ephemeral(t).rowid");
+}
+
 #[turso_macros::test]
-pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
+fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
     let conn = limbo
         .db
@@ -1079,7 +1156,7 @@ pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
+fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
     let conn = limbo
         .db
@@ -1123,7 +1200,7 @@ pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
+fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1156,7 +1233,7 @@ pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) {
+fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1201,7 +1278,7 @@ pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) 
 }
 
 #[turso_macros::test]
-pub fn concurrent_rollback_and_insert_over_single_connection(limbo: TempDatabase) {
+fn concurrent_rollback_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1288,7 +1365,7 @@ fn test_unique_complex_key() {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_autocommit(limbo: TempDatabase) {
+fn test_conflict_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1314,7 +1391,7 @@ pub fn test_conflict_autocommit(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
+fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1342,7 +1419,7 @@ pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_inside_txn(limbo: TempDatabase) {
+fn test_conflict_inside_txn(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1380,9 +1457,7 @@ pub fn test_conflict_inside_txn(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_savepoint_rollback_uses_current_wal_snapshot(
-    limbo: TempDatabase,
-) -> anyhow::Result<()> {
+fn test_savepoint_rollback_uses_current_wal_snapshot(limbo: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     let conn1 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     let conn2 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
@@ -1416,7 +1491,7 @@ pub fn test_savepoint_rollback_uses_current_wal_snapshot(
 }
 
 #[test]
-pub fn test_reopen_database_wal_restart() {
+fn test_reopen_database_wal_restart() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1460,7 +1535,7 @@ pub fn test_reopen_database_wal_restart() {
 /// It is slightly fragile and can be removed if it will be unclear how to maintain it
 ///
 /// Here, we simulate BusySnapshot condition when during IO in between of begin_read_tx and begin_write_tx, another connection commited some change
-pub fn test_busy_snapshot_immediate() {
+fn test_busy_snapshot_immediate() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1507,7 +1582,7 @@ pub fn test_busy_snapshot_immediate() {
 /// It is slightly fragile and can be removed if it will be unclear how to maintain it
 ///
 /// Here, we simulate BusySnapshot condition when transaction upgraded in the middle, but since its started another connection commited changes
-pub fn test_busy_snapshot_txn_upgrade() {
+fn test_busy_snapshot_txn_upgrade() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1544,7 +1619,7 @@ pub fn test_busy_snapshot_txn_upgrade() {
 ///
 /// Here, we check that page cache will not be reused for last checkpoint because it is stale (insert happened since last statement over connection)
 /// The tricky part is that auto-checkpoint happens in between which can result in reuse of a page if checkpoint epoch do not properly incremented during auto-checkpoint
-pub fn test_auto_checkpoint_restart() {
+fn test_auto_checkpoint_restart() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1586,7 +1661,7 @@ pub fn test_auto_checkpoint_restart() {
 }
 
 #[test]
-pub fn test_wal_truncate_checkpoint() {
+fn test_wal_truncate_checkpoint() {
     let mut stop = false;
     for interrupt_at in 1.. {
         tracing::info!("interrupt_at: {}", interrupt_at);
@@ -1638,7 +1713,7 @@ pub fn test_wal_truncate_checkpoint() {
 }
 
 #[test]
-pub fn test_empty_wal_truncate_checkpoint() {
+fn test_empty_wal_truncate_checkpoint() {
     let mut stop = false;
     for interrupt_at in 1.. {
         tracing::info!("interrupt_at: {}", interrupt_at);
@@ -1688,7 +1763,7 @@ pub fn test_empty_wal_truncate_checkpoint() {
 }
 
 #[test]
-pub fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
+fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1735,7 +1810,7 @@ pub fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
 }
 
 #[test]
-pub fn test_mvcc_writer_stale_snapshot_after_schema_updated() {
+fn test_mvcc_writer_stale_snapshot_after_schema_updated() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -2260,7 +2335,7 @@ fn test_update_pk_on_attached_table_with_unique_index(tmp_db: TempDatabase) -> a
 /// should remain unchanged. Previously this caused count(*) to return 0.
 /// The bug reproduces when MVCC is enabled *after* table creation and inserts.
 #[test]
-pub fn test_mvcc_update_set_self_does_not_delete_rows() {
+fn test_mvcc_update_set_self_does_not_delete_rows() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -2447,7 +2522,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     let instructions = &statement.get_program().insns;
     let clears = instructions
         .iter()
-        .filter_map(|(instruction, _)| match instruction {
+        .filter_map(|instruction| match instruction {
             Insn::ClearBtree { count, .. } => Some(*count),
             _ => None,
         })
@@ -2465,7 +2540,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     assert!(
         instructions
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::Delete { .. })),
+            .all(|instruction| !matches!(instruction, Insn::Delete { .. })),
         "a whole-table delete must not emit the row-at-a-time Delete opcode"
     );
 
@@ -2531,7 +2606,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
                 .get_program()
                 .insns
                 .iter()
-                .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+                .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
             "{sql} must process rows individually"
         );
     }
@@ -2548,7 +2623,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "DELETE triggers require the row loop"
     );
 
@@ -2563,7 +2638,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "foreign-key actions require the row loop"
     );
 }

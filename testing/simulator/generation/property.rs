@@ -23,8 +23,8 @@ use sql_generation::{
     },
 };
 use strum::IntoEnumIterator;
+use turso_core::ast::{self, Distinctness};
 use turso_core::{LimboError, Numeric, types};
-use turso_parser::ast::{self, Distinctness};
 
 use crate::{
     common::print_diff,
@@ -291,7 +291,7 @@ impl Property {
     /// interactions construct a list of interactions, which is an executable representation of the property.
     /// the requirement of property -> `vec<interaction>` conversion emerges from the need to serialize the property,
     /// and `interaction` cannot be serialized directly.
-    pub(crate) fn interactions(
+    pub(super) fn interactions(
         &self,
         connection_index: usize,
         id: NonZeroUsize,
@@ -2758,7 +2758,7 @@ impl PropertyDiscriminants {
             .collect()
     }
 
-    pub const fn requirements(&self) -> QueryCapabilities {
+    const fn requirements(&self) -> QueryCapabilities {
         match self {
             PropertyDiscriminants::InsertValuesSelect => {
                 QueryCapabilities::SELECT.union(QueryCapabilities::INSERT)

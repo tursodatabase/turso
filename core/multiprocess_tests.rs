@@ -1184,3 +1184,188 @@ fn read_header(conn: &Arc<Connection>) -> (u32, i32) {
     pager.end_read_tx();
     header
 }
+
+#[test]
+fn database_open_reads_main_file_when_wal_is_empty_but_tshm_claims_frames() {
+    reopen_after_wal_lost_frames("coordination-empty-wal-reopen.db", false, false);
+}
+
+#[test]
+fn database_open_reads_main_file_when_wal_is_empty_but_overflowed_tshm_claims_frames() {
+    reopen_after_wal_lost_frames("coordination-empty-wal-overflowed-reopen.db", true, false);
+}
+
+#[test]
+fn database_open_reads_wal_frames_that_remain_when_tshm_claims_more_frames() {
+    reopen_after_wal_lost_frames("coordination-short-wal-reopen.db", false, true);
+}
+
+/// Commits two transactions after a checkpoint, closes the database, truncates
+/// the WAL file to drop both transactions (or only the last one when
+/// `keep_first_commit` is set) while the -tshm file still describes them, and
+/// checks that a reopen reads only what the WAL file and the main file have.
+fn reopen_after_wal_lost_frames(file_name: &str, mark_overflowed: bool, keep_first_commit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(file_name);
+    let db_path_str = db_path.to_str().unwrap();
+    let wal_path = format!("{db_path_str}-wal");
+    let io: Arc<dyn IO> = multiprocess_test_io();
+
+    let db_a = open_multiprocess_db(io.clone(), db_path_str).unwrap();
+    let conn_a = db_a
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    commit_new_pages(&conn_a, 1);
+    commit_user_version(&conn_a, 1);
+    run_checkpoint(
+        &conn_a,
+        CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        },
+    );
+    let header_in_main_file = read_header(&conn_a);
+    commit_new_pages(&conn_a, 3);
+    let header_after_first_commit = read_header(&conn_a);
+    let frames_of_first_commit = wal_max_frame(&conn_a);
+    commit_user_version(&conn_a, 2);
+    assert!(wal_max_frame(&conn_a) > frames_of_first_commit);
+    assert_ne!(read_header(&conn_a), header_after_first_commit);
+    assert_ne!(header_after_first_commit, header_in_main_file);
+    if mark_overflowed {
+        db_a.shared_wal_coordination()
+            .unwrap()
+            .unwrap()
+            .mark_frame_index_overflowed_for_tests();
+    }
+
+    drop(conn_a);
+    drop(db_a);
+    remove_file_from_database_registry(db_path_str);
+
+    let (wal_len, expected_frames, expected_header) = if keep_first_commit {
+        let frame_size = (storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE + 4096) as u64;
+        (
+            storage::sqlite3_ondisk::WAL_HEADER_SIZE as u64 + frames_of_first_commit * frame_size,
+            frames_of_first_commit,
+            header_after_first_commit,
+        )
+    } else {
+        (0, 0, header_in_main_file)
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap()
+        .set_len(wal_len)
+        .unwrap();
+
+    let db_b = open_multiprocess_db(io, db_path_str).unwrap();
+    let conn_b = db_b
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(wal_max_frame(&conn_b), expected_frames);
+    assert_eq!(read_header(&conn_b), expected_header);
+}
+
+const MULTIPROCESS_DEAD_WRITER_CHILD_TEST: &str =
+    "multiprocess_tests::multiprocess_dead_writer_child_process";
+
+/// Child roles for `new_writer_after_killed_writer_with_uncommitted_frames_commits`.
+/// `spill` appends uncommitted frames (the page cache spills them to the WAL),
+/// reports readiness and waits until the parent terminates it. `commit` is the
+/// next writer: one write transaction that must commit.
+#[test]
+fn multiprocess_dead_writer_child_process() {
+    let Some(db_path) = std::env::var_os("TURSO_MULTIPROCESS_DB_PATH") else {
+        return;
+    };
+    let role = std::env::var("TURSO_MULTIPROCESS_ROLE").unwrap();
+    let io: Arc<dyn IO> = multiprocess_test_io();
+    let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    match role.as_str() {
+        "spill" => {
+            let ready_file = std::env::var_os("TURSO_MULTIPROCESS_READY_FILE")
+                .map(std::path::PathBuf::from)
+                .unwrap();
+            let pager = conn.pager.load();
+            pager.begin_read_tx().unwrap();
+            pager
+                .io
+                .block(|| pager.begin_write_tx(conn.wal_auto_actions()))
+                .unwrap();
+            // More new pages than the page cache holds, so it spills dirty
+            // pages to the WAL before any commit.
+            for _ in 0..8000 {
+                pager.io.block(|| pager.allocate_page()).unwrap();
+            }
+            std::fs::write(&ready_file, b"ready").unwrap();
+            // Never released: the parent terminates this process.
+            wait_for_file(&ready_file.with_extension("never"));
+        }
+        "commit" => commit_new_pages(&conn, 1),
+        other => panic!("unknown role {other}"),
+    }
+}
+
+/// A writer terminated after its page cache spilled uncommitted frames leaves
+/// their entries in the shared frame index, above the published max_frame. The
+/// next writer must discard them instead of tripping the monotonic-frame assert.
+#[test]
+fn new_writer_after_killed_writer_with_uncommitted_frames_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("mp-dead-writer.db");
+    let db_path_str = db_path.to_str().unwrap();
+    let ready_file = dir.path().join("spilled");
+
+    let io: Arc<dyn IO> = multiprocess_test_io();
+    let db = open_multiprocess_db(io, db_path_str).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    commit_new_pages(&conn, 1);
+    let header_before = read_header(&conn);
+    let wal_len_before = std::fs::metadata(format!("{db_path_str}-wal"))
+        .unwrap()
+        .len();
+
+    let spawn = |role: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .arg(MULTIPROCESS_DEAD_WRITER_CHILD_TEST)
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("TURSO_MULTIPROCESS_DB_PATH", &db_path)
+            .env("TURSO_MULTIPROCESS_READY_FILE", &ready_file)
+            .env("TURSO_MULTIPROCESS_ROLE", role)
+            .spawn()
+            .unwrap()
+    };
+
+    let mut victim = spawn("spill");
+    wait_for_file(&ready_file);
+    victim.kill().unwrap();
+    let status = victim.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+    #[cfg(not(unix))]
+    assert!(!status.success());
+    let wal_len_after = std::fs::metadata(format!("{db_path_str}-wal"))
+        .unwrap()
+        .len();
+    assert!(
+        wal_len_after > wal_len_before,
+        "precondition: the terminated writer must have appended uncommitted frames"
+    );
+
+    let status = spawn("commit").wait().unwrap();
+    assert!(status.success(), "next writer failed: {status:?}");
+    // The next writer's page is the only growth: none of the terminated
+    // writer's pages became visible.
+    assert_eq!(
+        read_header(&conn),
+        (header_before.0 + 1, header_before.1),
+        "database size and user version after the next writer"
+    );
+}

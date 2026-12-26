@@ -9,7 +9,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use turso_core::io::{FileId, FileSyncType};
 use turso_core::{
     Buffer, Clock, Completion, ConnectOpts, Connection, Database, Dialect, File, FromValueRow,
-    MemoryIO, MonotonicInstant, OpenFlags, Row, SessionRole, WallClockInstant, IO,
+    MemoryIO, OpenFlags, Row, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -65,15 +65,8 @@ struct TestIo {
     io: Arc<dyn IO>,
 }
 
-impl Clock for TestIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.io.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.io.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.io)]
+impl Clock for TestIo {}
 
 impl IO for TestIo {
     // we don't sleep in test io in order to make tests faster
@@ -794,15 +787,8 @@ impl SyncCountingIo {
     }
 }
 
-impl Clock for SyncCountingIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for SyncCountingIo {}
 
 impl IO for SyncCountingIo {
     fn open_file(

@@ -1,0 +1,157 @@
+# format() writes its arguments with the output function of their types.
+
+@database :memory:
+
+test format-writes-arguments-with-the-conversions {
+    SELECT format('%s|%I|%L', 1.5::float8, 'A b', NULL);
+}
+expect {
+    1.5|"A b"|NULL
+}
+
+test format-writes-a-boolean-with-its-output-function {
+    SELECT format('%s', true), format('%L', true), format('%I', true);
+}
+expect {
+    t|'t'|t
+}
+
+test format-writes-floats-with-their-output-function {
+    SELECT format('%s', 1e20::float8), format('%s', 1.5::float4);
+}
+expect {
+    1e+20|1.5
+}
+
+test format-writes-arrays-as-array-literals {
+    SELECT format('%s', ARRAY[1,2]), format('%L', ARRAY['a','b']);
+}
+expect {
+    {1,2}|'{a,b}'
+}
+
+test format-numbers-select-arguments-by-position {
+    SELECT format('%2$s %1$s', 'a', 'b'), format('%1$s%1$s', 'ab');
+}
+expect {
+    b a|abab
+}
+
+test format-pads-to-a-width {
+    SELECT '[' || format('%-5s|%5s', 'ab', 'cd') || ']';
+}
+expect {
+    [ab   |   cd]
+}
+
+test format-counts-characters-for-the-width {
+    SELECT '[' || format('%5s', 'é') || ']';
+}
+expect {
+    [    é]
+}
+
+test format-takes-the-width-from-an-argument {
+    SELECT '[' || format('%*s', 5, 'x') || '][' || format('%-*s', 5, 'x') || '][' || format('%*s', -5, 'x') || '][' || format('%1$*2$s', 'x', 4) || ']';
+}
+expect {
+    [    x][x    ][x    ][   x]
+}
+
+test format-reads-a-text-argument-as-the-width {
+    SELECT '[' || format('%*s', '3', 'y') || ']';
+}
+expect {
+    [  y]
+}
+
+test format-reads-a-text-width-as-integer-input-does {
+    SELECT '[' || format('%*s', '0x3'::text, 'x') || '][' || format('%*s', '1_0'::text, 'x') || ']';
+}
+expect {
+    [  x][         x]
+}
+
+test format-takes-a-null-width-as-zero {
+    SELECT '[' || format('%*s', NULL, 'x') || ']';
+}
+expect {
+    [x]
+}
+
+test format-quotes-identifiers-and-literals {
+    SELECT format('%L', 'it''s'), format('%I', 'Select'), format('%I', 'a"b'), format('%I', 'ab c');
+}
+expect {
+    'it''s'|"Select"|"a""b"|"ab c"
+}
+
+test format-writes-null-as-empty-null-or-an-error {
+    SELECT format('%s|%L', NULL, NULL);
+}
+expect {
+    |NULL
+}
+
+test format-doubles-a-percent-sign {
+    SELECT format('%s%%', 'x');
+}
+expect {
+    x%
+}
+
+test format-of-a-null-format-is-null {
+    SELECT format(NULL) IS NULL;
+}
+expect {
+    t
+}
+
+test format-of-a-string-without-conversions {
+    SELECT format('plain');
+}
+expect {
+    plain
+}
+
+test format-with-too-few-arguments {
+    SELECT format('%s %s', 'a');
+}
+@sqlstate 22023
+expect error {}
+
+test format-with-an-unterminated-specifier {
+    SELECT format('%5');
+}
+@sqlstate 22023
+expect error {}
+
+test format-with-an-unknown-conversion {
+    SELECT format('%d', 1);
+}
+@sqlstate 22023
+expect error {}
+
+test format-with-argument-zero {
+    SELECT format('%0$s', 1);
+}
+@sqlstate 22023
+expect error {}
+
+test format-of-a-null-identifier {
+    SELECT format('%I', NULL);
+}
+@sqlstate 22004
+expect error {}
+
+test format-width-out-of-range {
+    SELECT format('%99999999999s', 1);
+}
+@sqlstate 22003
+expect error {}
+
+test format-width-that-is-not-an-integer {
+    SELECT format('%*s', 'x', 'y');
+}
+@sqlstate 22P02
+expect error {}

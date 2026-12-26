@@ -1,0 +1,176 @@
+# CREATE TABLE AS and SELECT INTO with a column whose type is not a type of
+# SQLite
+#
+# PostgreSQL keeps the type of each result column in the new table, with its
+# type modifier. tursopg does the same for the types that it stores. The tests
+# with a `@compat-gap` label are the cases that tursopg still refuses with
+# 0A000.
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current answer. When tursopg gives the
+# PostgreSQL answer, the tursopg run fails with "gap fixed": then delete only
+# `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+test ctas-timestamptz-column {
+    CREATE TABLE t (id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2024-03-05 12:34:56.789+02');
+    CREATE TABLE c AS SELECT ts FROM t;
+    SELECT count(*) FROM c WHERE ts = '2024-03-05 12:34:56.789+02' AND NOT ts < '2024-03-05 11:00:00+01';
+}
+expect {
+    1
+}
+
+test ctas-timestamptz-column-rejects-invalid-input {
+    CREATE TABLE t (ts timestamptz);
+    CREATE TABLE c AS SELECT ts FROM t;
+    INSERT INTO c VALUES ('not a time');
+}
+@sqlstate 22007
+expect error {}
+
+@compat-gap "syntax:create table as with custom type"
+test ctas-domain-over-timestamptz-column {
+    CREATE DOMAIN ts_dom AS timestamptz;
+    CREATE TABLE t (ts ts_dom);
+    INSERT INTO t VALUES ('2024-03-05 12:34:56+02');
+    CREATE TABLE c AS SELECT ts FROM t;
+    SELECT count(*) FROM c WHERE ts = '2024-03-05 10:34:56+00';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test ctas-timestamp-column {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('2024-03-05 12:34:56');
+    CREATE TABLE c AS SELECT ts FROM t;
+    SELECT count(*) FROM c WHERE ts = '2024-03-05 12:34:56.000';
+}
+expect {
+    1
+}
+
+test ctas-now {
+    CREATE TABLE c AS SELECT now() AS n;
+    SELECT count(*) FROM c WHERE n <= now();
+}
+expect {
+    1
+}
+
+test ctas-cast-to-timestamptz {
+    CREATE TABLE c AS SELECT '2024-03-05 12:34:56.789+02'::timestamptz AS ts;
+    SELECT count(*) FROM c WHERE ts = '2024-03-05 10:34:56.789+00';
+}
+expect {
+    1
+}
+
+test select-into-timestamptz-column {
+    CREATE TABLE t (ts timestamptz);
+    INSERT INTO t VALUES ('2024-03-05 12:34:56+02');
+    SELECT ts INTO c FROM t;
+    SELECT count(*) FROM c WHERE ts = '2024-03-05 10:34:56+00';
+}
+expect {
+    1
+}
+
+test ctas-with-no-data-timestamptz-column {
+    CREATE TABLE t (ts timestamptz);
+    CREATE TABLE c AS SELECT ts FROM t WITH NO DATA;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test ctas-coalesce-timestamptz-column {
+    CREATE TABLE t (ts timestamptz);
+    INSERT INTO t VALUES (NULL);
+    CREATE TABLE c AS SELECT coalesce(ts, now()) AS ts FROM t;
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+}
+
+# Result columns of the types integer and text.
+test ctas-builtin-columns {
+    CREATE TABLE t (id int, name text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TABLE c AS SELECT id, name, id + 1 AS next_id, length(name) AS len FROM t;
+    SELECT id, name, next_id, len FROM c;
+}
+expect {
+    1|a|2|1
+}
+
+# The name check comes before the column check, as in PostgreSQL.
+test ctas-if-not-exists-existing-table-skips-column-check {
+    CREATE TABLE t (ts timestamptz);
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c AS SELECT ts FROM t;
+    SELECT 'ok';
+}
+expect {
+    ok
+}
+
+test ctas-values-timestamptz {
+    CREATE TABLE c AS VALUES (CAST('2024-01-05 10:00:00+02' AS timestamptz));
+    SELECT count(*) FROM c WHERE column1 = '2024-01-05 08:00:00+00';
+}
+expect {
+    1
+}
+
+# A timestamptz column that comes from a VALUES list in a subquery.
+test ctas-values-subquery-timestamptz {
+    CREATE TABLE c AS SELECT * FROM (VALUES ('2024-03-05 12:34:56+02'::timestamptz)) v(x);
+    SELECT count(*) FROM c WHERE x = '2024-03-05 10:34:56+00';
+}
+expect {
+    1
+}
+
+test ctas-cte-over-values-timestamptz {
+    CREATE TABLE c AS WITH v(x) AS (VALUES ('2024-03-05 12:34:56+02'::timestamptz)) SELECT x FROM v;
+    SELECT count(*) FROM c WHERE x = '2024-03-05 10:34:56+00';
+}
+expect {
+    1
+}
+
+# The copy keeps varchar(3) and refuses a longer value.
+test ctas-varchar-length-limit {
+    CREATE TABLE t (s varchar(3));
+    CREATE TABLE c AS SELECT s FROM t;
+    INSERT INTO c VALUES ('abcd');
+}
+@sqlstate 22001
+expect error {}
+
+test ctas-condition-column {
+    CREATE TABLE c AS SELECT 1 < 2 AS x;
+    SELECT x FROM c;
+}
+expect {
+    t
+}
+
+test ctas-name-column {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('abc');
+    CREATE TABLE c AS SELECT n FROM t;
+    SELECT n[0] FROM c;
+}
+expect {
+    a
+}

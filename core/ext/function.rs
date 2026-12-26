@@ -10,8 +10,21 @@ use turso_ext::ValueDestructor;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::normalize_ident(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name).into_owned();
         self.native_extensions.functions.push(Arc::new(function));
+        self
+    }
+
+    /// Registers `function` under the dialect's function id `id`, for the
+    /// typed calls of that id. A call by name does not find it.
+    pub fn extension_function_by_id(
+        mut self,
+        id: crate::ast::FunctionId,
+        function: ExternalFunc,
+    ) -> Self {
+        self.native_extensions
+            .functions_by_id
+            .push((id, Arc::new(function)));
         self
     }
 }
@@ -30,26 +43,9 @@ impl ExternalFunc {
                 arity,
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
-                receives_argument_types: false,
                 function: Arc::new(function),
             },
         })
-    }
-
-    /// Makes each call also get the type name of each argument, such as
-    /// `boolean[]` or `integer`, as one more text argument per argument, after
-    /// them. A function that writes values whose stored form doesn't tell
-    /// their type, such as a boolean stored as 1, uses this.
-    pub fn receiving_argument_types(mut self) -> Self {
-        let ExtFunc::NativeScalar {
-            receives_argument_types,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can receive its argument types");
-        };
-        *receives_argument_types = true;
-        self
     }
 
     pub fn new_native_aggregate<F: AggregateFunction + 'static>(
@@ -111,7 +107,7 @@ impl ExtFunc {
 
     pub(crate) fn step_aggregate(
         &self,
-        registers: &mut [Register],
+        registers: &mut crate::vdbe::registers::Registers,
         acc_reg: usize,
         start_reg: usize,
     ) -> IOResultOr<()> {
@@ -121,10 +117,14 @@ impl ExtFunc {
                     .iter()
                     .map(|arg| arg.get_value().try_clone())
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::native_ext::step_aggregate(&mut registers[acc_reg], function.as_ref(), &args)
+                crate::native_ext::step_aggregate(
+                    &mut registers.write(acc_reg),
+                    function.as_ref(),
+                    &args,
+                )
             }
             Self::Aggregate { .. } => {
-                let aggregate = self.c_aggregate(&mut registers[acc_reg]).clone();
+                let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
                 let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
@@ -146,7 +146,7 @@ impl ExtFunc {
                     if let Some(destructor) = aggregate.aggregate_destructor {
                         unsafe { destructor(aggregate.state as usize) };
                     }
-                    registers[acc_reg].set_null();
+                    registers.set_null(acc_reg);
                     return Err(err.into());
                 }
                 Ok(IOResult::Done(()))
@@ -189,7 +189,7 @@ impl ExtFunc {
             else {
                 unreachable!("C aggregate requires C callbacks");
             };
-            *accumulator = Register::Aggregate(AggContext::External(ExternalAggState {
+            *accumulator = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
                 context: *context,
                 state: unsafe { init(*context) },
                 argc: (*argc).max(0) as usize,
@@ -197,7 +197,7 @@ impl ExtFunc {
                 finalize_fn: *finalize,
                 aggregate_destructor: *aggregate_destructor,
                 value_destructor: *value_destructor,
-            }));
+            })));
         }
         let Register::Aggregate(AggContext::External(aggregate)) = accumulator else {
             unreachable!("C aggregate requires C accumulator state");

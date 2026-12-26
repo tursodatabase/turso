@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/turso.png" alt="Turso Database" width="800"/>
+  <img src=".github/assets/turso.png" alt="Turso Database" width="800"/>
   <h1 align="center">Turso Database</h1>
 </p>
 
@@ -478,11 +478,9 @@ terms or conditions.
 
 Thanks to all the partners of Turso!
 
-<a href="https://antithesis.com/"><img src="assets/antithesis.jpg" width="400"></a>
+<a href="https://antithesis.com/"><img src=".github/assets/antithesis.jpg" width="400"></a>
 
-<a href="https://blacksmith.sh"><img src="assets/blacksmith.svg" width="400"></a>
-
-<a href="https://nyrkio.com/"><img src="assets/turso-nyrkio.png" width="400"></a>
+<a href="https://blacksmith.sh"><img src=".github/assets/blacksmith.svg" width="400"></a>
 
 ## Contributors
 

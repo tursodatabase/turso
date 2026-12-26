@@ -28,7 +28,7 @@ use crate::{
 };
 
 impl InteractionPlan {
-    pub fn generator<'a>(
+    pub(crate) fn generator<'a>(
         &'a mut self,
         rng: &'a mut impl rand::Rng,
     ) -> impl InteractionPlanIterator {
@@ -44,7 +44,7 @@ impl InteractionPlan {
     }
 
     /// Appends a new [Interactions] and outputs the next set of [Interaction] to take
-    pub fn generate_next_interaction(
+    fn generate_next_interaction(
         &mut self,
         rng: &mut impl rand::Rng,
         env: &mut SimulatorEnv,
@@ -147,7 +147,7 @@ impl InteractionPlan {
     }
 }
 
-pub struct PlanGenerator<'a, R: rand::Rng> {
+struct PlanGenerator<'a, R: rand::Rng> {
     plan: &'a mut InteractionPlan,
     peek: Option<Interaction>,
     /// Connection of the COMMIT that was last returned ahead of `peek`.
@@ -208,7 +208,8 @@ impl<'a, R: rand::Rng> PlanGenerator<'a, R> {
                     };
 
                     let queries = possible_queries(conn_ctx.tables());
-                    let query_distr = QueryDistribution::new(queries, &remaining_, false);
+                    let query_distr =
+                        QueryDistribution::new(queries, &remaining_, false, env.profile.mvcc);
 
                     let query_gen = property.get_extensional_query_gen_function();
 
@@ -326,7 +327,7 @@ impl<'a, R: rand::Rng> InteractionPlanIterator for PlanGenerator<'a, R> {
 }
 
 impl Interactions {
-    pub(crate) fn interactions(&self, id: NonZeroUsize) -> Vec<Interaction> {
+    fn interactions(&self, id: NonZeroUsize) -> Vec<Interaction> {
         let ret = match &self.interactions {
             InteractionsType::Property(property) => {
                 property.interactions(self.connection_index, id)
@@ -384,9 +385,9 @@ impl ArbitraryFrom<(&SimulatorEnv, &InteractionStats, usize)> for Interactions {
         );
 
         let queries = possible_queries(conn_ctx.tables());
-        let allow_checkpoints =
-            !env.profile.mvcc && !matches!(env.type_, SimulationType::Differential);
-        let query_distr = QueryDistribution::new(queries, &remaining_, allow_checkpoints);
+        let allow_checkpoints = !matches!(env.type_, SimulationType::Differential);
+        let query_distr =
+            QueryDistribution::new(queries, &remaining_, allow_checkpoints, env.profile.mvcc);
 
         #[expect(clippy::type_complexity)]
         let mut choices: Vec<(u32, Box<dyn Fn(&mut R) -> Interactions>)> = vec![

@@ -17,6 +17,8 @@ tursodb [OPTIONS] [DATABASE] [SQL]
 | `DATABASE` | `:memory:` | Path to a SQLite database file. If omitted, an in-memory database is created |
 | `SQL` | — | SQL statement to execute. If provided, the shell runs the query and exits |
 
+`DATABASE` can also be a `file:` URI, such as `file:data.db?mode=ro`. A path that ends with `?key=value` parameters is also read as a URI. In such a path, all characters before the last `?`, including `%` and `#`, are part of the file name. For a URI, `tursodb` does not use the `--vfs` and `--readonly` options.
+
 ### Examples
 
 ```bash
@@ -119,6 +121,8 @@ tursodb --readonly production.db "INSERT INTO users VALUES (1, 'test');"
 
 Start a Model Context Protocol server instead of the interactive shell. This allows AI assistants and other MCP clients to interact with the database via JSON-RPC.
 
+The `open_database` tool of the server reads a database name as the `.open` command does, and opens the database with the options given on the command line, such as `--experimental-encryption`. Its messages show the name without the URI parameters, because they can hold the encryption key.
+
 ```bash
 tursodb --mcp mydata.db
 ```
@@ -130,6 +134,46 @@ Start a sync server for database replication, listening at the given address.
 ```bash
 tursodb --sync-server 0.0.0.0:8080 mydata.db
 ```
+
+Bootstrap includes checkpointed database pages, and both plaintext and encrypted
+servers write portable MVCC changes for subsequent pulls. Before serving an
+existing MVCC database with recovery-only log frames, run
+`PRAGMA wal_checkpoint(TRUNCATE)` on it. Enabling portable changes affects new
+transactions; it does not rewrite existing log frames.
+
+### `--sync-encryption-cipher <CIPHER>` and `--sync-encryption-key-file <PATH>`
+
+Serve encrypted databases with the sample sync server. Both options are required
+together and require `--sync-server`. The key file contains the hex-encoded cloud
+database key. Encryption is enabled automatically; use a database path rather
+than a `file:` URI.
+
+```bash
+tursodb --sync-server 127.0.0.1:8080 \
+  --sync-encryption-cipher aes256gcm \
+  --sync-encryption-key-file ./cloud-key.hex mydata.db
+```
+
+Core's AES-GCM and AEGIS ciphers are supported. Clients supply the same cipher and
+the base64 encoding of the cloud key through their remote encryption settings.
+Their local encryption key can differ. Both SQL pipeline and pull requests must
+include a valid `x-turso-encryption-key`. Pull requests also require
+`x-turso-encryption-cipher`; SQL pipeline requests may omit it, using the server's
+configured cipher. A supplied cipher must match that configuration. Missing
+required headers, incorrect credentials, or duplicate headers return HTTP 400
+before opening a database or executing SQL. A plaintext server rejects these
+headers.
+
+This also works with `--sync-dir`: every database uses the configured cipher and
+cloud key, including databases created on demand. Encrypted sync supports full
+page bootstrap, WAL page updates, and portable MVCC logical updates. Filtered
+bootstrap is rejected. The sample server retains its single-generation MVCC
+limitation; it does not provide the production server's retained-generation
+storage or checkpoint transitions.
+
+The sample server speaks HTTP. Use loopback for local tests, or terminate HTTPS
+in front of it when sending encryption credentials over a network. Database
+encryption does not encrypt HTTP requests or responses.
 
 ### `--sync-dir <PATH>`
 
@@ -179,7 +223,6 @@ Experimental features may have incomplete implementations or known limitations. 
 | Flag | Description |
 |------|-------------|
 | `--experimental-views` | Enable views (`CREATE VIEW` / `CREATE MATERIALIZED VIEW`) |
-| `--experimental-custom-types` | Enable custom types (`CREATE TYPE` / `DROP TYPE` / `CREATE DOMAIN` / `DROP DOMAIN`) |
 | `--experimental-encryption` | Enable at-rest database encryption |
 | `--experimental-index-method` | Enable custom index methods. Necessary for FTS and sparse vector indexes |
 | `--experimental-autovacuum` | Enable automatic database vacuuming |
@@ -198,8 +241,8 @@ Generated columns (`GENERATED ALWAYS AS`) are no longer experimental and do not 
 </Info>
 
 ```bash
-# Enable views, custom types, and in-place VACUUM
-tursodb --experimental-views --experimental-custom-types --experimental-vacuum mydata.db
+# Enable views and in-place VACUUM
+tursodb --experimental-views --experimental-vacuum mydata.db
 ```
 
 ## Other Flags

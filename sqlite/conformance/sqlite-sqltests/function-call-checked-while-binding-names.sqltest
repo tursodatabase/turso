@@ -1,0 +1,291 @@
+@database :memory:
+
+# SQLite checks each function call when it resolves names (resolve.c,
+# resolveExprStep for TK_FUNCTION): the function must exist, take that many
+# arguments, and the second argument of likelihood() must be a constant
+# between 0.0 and 1.0. So it reports these errors also for an expression that
+# it never evaluates, such as a result column or the ORDER BY of EXISTS.
+# resolveExprStep reports the error of the function before the errors in its
+# arguments, and the last error wins. A "no such column" error stops the walk.
+
+setup tables {
+    CREATE TABLE t(a INTEGER, b INTEGER);
+    CREATE TABLE t2(x INTEGER, y TEXT);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL);
+    INSERT INTO t2 VALUES (1, 'p'), (2, 'q'), (5, 'r');
+}
+
+@setup tables
+test exists-aggregate-result-column-no-such-function {
+    SELECT EXISTS (SELECT max(a), nosuchfn(a) FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-aggregate-result-column-wrong-number-of-arguments {
+    SELECT EXISTS (SELECT max(a), abs(1, 2) FROM t);
+}
+expect error {
+    wrong number of arguments to function abs()
+}
+
+@setup tables
+test exists-aggregate-result-column-no-such-window-function {
+    SELECT EXISTS (SELECT max(a), nosuchfn(a) OVER () FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-aggregate-result-column-likelihood-not-a-probability {
+    SELECT EXISTS (SELECT max(a), likelihood(a, 2) FROM t);
+}
+expect error {
+    second argument to likelihood\(\) must be a constant between 0\.0 and 1\.0
+}
+
+@setup tables
+test exists-aggregate-result-column-error-in-in-subquery {
+    SELECT EXISTS (SELECT max(a), a IN (SELECT nosuchfn(x) FROM t2) FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-aggregate-result-column-error-in-scalar-subquery {
+    SELECT EXISTS (SELECT max(a), (SELECT nosuchfn(x) FROM t2) FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-result-column-no-such-function {
+    SELECT EXISTS (SELECT nosuchfn(a) FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-result-column-wrong-number-of-arguments {
+    SELECT EXISTS (SELECT abs(1, 2) FROM t);
+}
+expect error {
+    wrong number of arguments to function abs()
+}
+
+@setup tables
+test exists-result-column-likelihood-integer-is-not-a-probability {
+    SELECT EXISTS (SELECT likelihood(a, 1) FROM t);
+}
+expect error {
+    second argument to likelihood\(\) must be a constant between 0\.0 and 1\.0
+}
+
+@setup tables
+test exists-order-by-no-such-function {
+    SELECT EXISTS (SELECT 1 FROM t ORDER BY nosuchfn(a));
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test exists-group-by-query-order-by-no-such-function {
+    SELECT EXISTS (SELECT max(a) FROM t GROUP BY b ORDER BY nosuchfn(b));
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test aggregate-filter-no-such-function-in-exists {
+    SELECT EXISTS (SELECT count(*) FILTER (WHERE nosuchfn(a)) FROM t);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test no-such-column-wins-over-no-such-function {
+    SELECT nosuchfn(nosuchcol) FROM t;
+}
+expect error {
+    no such column: nosuchcol
+}
+
+@setup tables
+test last-function-error-wins-wrong-number {
+    SELECT nosuchfn(1) + abs(1, 2) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs()
+}
+
+@setup tables
+test last-function-error-wins-no-such-function {
+    SELECT abs(1, 2) + nosuchfn(1) FROM t;
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test likelihood-with-a-probability {
+    SELECT likelihood(a, 0.5) FROM t WHERE a = 1;
+}
+expect {
+    1
+}
+
+# After an error, resolveExprStep stops the walk at each node that is not a
+# function call (resolve.c:1451). A function call continues after an error in
+# its arguments (resolve.c:1303). So the error of a later call wins only when
+# no other node is between the two calls.
+@setup tables
+test error-order-call-after-plus {
+    SELECT abs(1, 2) + (nosuchfn(1) * 1) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs()
+}
+
+@setup tables
+test error-order-name-after-plus {
+    SELECT nosuchfn(1) + (nosuchcol * 1) FROM t;
+}
+expect error {
+    no such function: nosuchfn
+}
+
+# SQLite resolves the whole WHERE expression in one walk, before it splits
+# the expression at AND.
+@setup tables
+test error-order-where-and {
+    SELECT a FROM t WHERE max(a) AND nosuchfn(1);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+# SQLite reports the misuse of an aggregate in WHERE when it codes the query
+# (expr.c, TK_AGG_FUNCTION with no AggInfo), after it resolves every name of
+# the statement. So an error of a function call in WHERE comes first.
+@setup tables
+test where-no-such-function-before-aggregate-misuse {
+    SELECT count(*) FROM t WHERE nosuchfn(1) AND count(*);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test where-no-such-function-before-min-max-aggregate-misuse {
+    SELECT max(a) FROM t WHERE nosuchfn(1) AND max(a);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test where-wrong-number-of-arguments-before-aggregate-misuse {
+    SELECT max(a) FROM t WHERE abs(1, 2) + max(a);
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+# The terms of a window's PARTITION BY and ORDER BY are function arguments
+# for this rule: the walk continues after an error, and the last error wins.
+@setup tables
+test window-order-by-last-function-error-wins {
+    SELECT sum(a) OVER (ORDER BY nosuchfn(1), abs(1, 2)) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+@setup tables
+test window-partition-by-then-order-by-last-function-error-wins {
+    SELECT sum(a) OVER (PARTITION BY nosuchfn(1) ORDER BY abs(1, 2)) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+# SQLite resolves the window of a call only when there is no error yet
+# (resolve.c, TK_FUNCTION with pWin and nErr == 0).
+@setup tables
+test window-not-resolved-after-an-error {
+    SELECT abs(1, 2) + row_number() OVER (ORDER BY nosuchfn(1)) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+@setup tables
+test aggregate-order-by-last-function-error-wins {
+    SELECT group_concat(a ORDER BY nosuchfn(1), abs(1, 2)) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+# A name error stops the walk only at nodes that are not function calls.
+@setup tables
+test function-error-after-no-such-column-in-other-call {
+    SELECT abs(nosuchcol) + abs(1, 2, 3) FROM t;
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+# A misuse in a subquery is a coding error of the subquery, so a name error
+# later in the statement comes first.
+@setup tables
+test name-error-after-subquery-with-aggregate-misuse {
+    SELECT (SELECT count(*) FROM t WHERE count(*)), nosuchfn(1);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test limit-error-after-aggregate-in-order-by {
+    SELECT a FROM t ORDER BY min(a) LIMIT nosuchfn(1);
+}
+expect error {
+    no such function: nosuchfn
+}
+
+# SQLite copies a named window into each call that uses it, and resolves the
+# copy with the window of the call (sqlite3WindowUpdate). So the errors in a
+# named window follow the same rules, in the order of the calls.
+@setup tables
+test named-window-order-by-last-function-error-wins {
+    SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY nosuchfn(1), abs(1, 2));
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}
+
+@setup tables
+test named-window-not-resolved-after-an-earlier-error {
+    SELECT nosuchfn(1), sum(a) OVER w FROM t WINDOW w AS (ORDER BY abs(1, 2));
+}
+expect error {
+    no such function: nosuchfn
+}
+
+@setup tables
+test chained-named-window-last-function-error-wins {
+    SELECT a, sum(a) OVER w2 FROM t WINDOW w1 AS (PARTITION BY nosuchfn(1)), w2 AS (w1 ORDER BY abs(1, 2));
+}
+expect error {
+    wrong number of arguments to function abs\(\)
+}

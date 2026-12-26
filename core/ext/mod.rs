@@ -45,7 +45,7 @@ pub use vtab_xconnect::{execute, prepare_stmt};
 /// The context passed to extensions to register with Core
 /// along with the function pointers
 #[repr(C)]
-pub struct ExtensionCtx {
+struct ExtensionCtx {
     syms: *mut SymbolTable,
     schema: *mut c_void,
     /// We must bump the prepare context generation so prepared statements
@@ -56,7 +56,7 @@ pub struct ExtensionCtx {
     dialect: Arc<dyn crate::dialect::Dialect>,
 }
 
-pub(crate) unsafe extern "C" fn register_vtab_module(
+unsafe extern "C" fn register_vtab_module(
     ctx: *mut c_void,
     name: *const c_char,
     module: VTabModuleImpl,
@@ -81,7 +81,7 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
 
     unsafe {
         let syms = &mut *ext_ctx.syms;
-        syms.vtab_modules.insert(name_str.clone(), vmodule.into());
+        Arc::make_mut(&mut syms.vtab_modules).insert(name_str.clone(), vmodule.into());
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -105,7 +105,7 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
 
 #[derive(Clone)]
 pub struct VTabImpl {
-    pub module_kind: VTabKind,
+    pub(crate) module_kind: VTabKind,
     pub implementation: ModuleImplementation,
 }
 
@@ -122,7 +122,7 @@ pub(crate) unsafe fn register_scalar_function(
     unsafe { add_scalar_function(ctx, name, -1, false, 0, func, None, None, return_type) }
 }
 
-pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
+unsafe extern "C" fn register_scalar_function_with_options(
     ctx: *mut c_void,
     name: *const c_char,
     argc: i32,
@@ -147,7 +147,7 @@ pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 unsafe fn add_scalar_function(
     ctx: *mut c_void,
     name: *const c_char,
@@ -164,7 +164,7 @@ unsafe fn add_scalar_function(
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::normalize_ident(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let function = match ExternalFunc::new_scalar(
@@ -182,9 +182,7 @@ unsafe fn add_scalar_function(
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms)
-            .functions
-            .insert(name_str, Arc::new(function));
+        Arc::make_mut(&mut (*ext_ctx.syms).functions).insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -192,21 +190,21 @@ unsafe fn add_scalar_function(
     ResultCode::OK
 }
 
-pub(crate) unsafe extern "C" fn unregister_function(
-    ctx: *mut c_void,
-    name: *const c_char,
-) -> ResultCode {
+unsafe extern "C" fn unregister_function(ctx: *mut c_void, name: *const c_char) -> ResultCode {
     if ctx.is_null() || name.is_null() {
         return ResultCode::InvalidArgs;
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::normalize_ident(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        if (*ext_ctx.syms).functions.remove(&name_str).is_none() {
+        if Arc::make_mut(&mut (*ext_ctx.syms).functions)
+            .remove(&name_str)
+            .is_none()
+        {
             return ResultCode::NotFound;
         }
         if !ext_ctx.prepare_context_generation.is_null() {
@@ -216,7 +214,7 @@ pub(crate) unsafe extern "C" fn unregister_function(
     ResultCode::OK
 }
 
-pub(crate) unsafe extern "C" fn register_aggregate_function(
+unsafe extern "C" fn register_aggregate_function(
     ctx: *mut c_void,
     name: *const c_char,
     args: i32,
@@ -233,7 +231,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::normalize_ident(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let function = match ExternalFunc::new_aggregate(
@@ -250,9 +248,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms)
-            .functions
-            .insert(name_str, Arc::new(function));
+        Arc::make_mut(&mut (*ext_ctx.syms).functions).insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -263,7 +259,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
 impl Database {
     #[cfg(feature = "fs")]
     #[allow(clippy::arc_with_non_send_sync, dead_code)]
-    pub fn open_with_vfs(
+    pub(crate) fn open_with_vfs(
         &self,
         path: &str,
         vfs: &str,
@@ -294,21 +290,7 @@ impl Database {
 
     /// Register any built-in extensions that can be stored on the Database so we do not have
     /// to register these once-per-connection, and the connection can just extend its symbol table
-    pub fn register_global_builtin_extensions(&self) -> Result<(), String> {
-        {
-            let mut syms = self.builtin_syms.write();
-            syms.index_methods.insert(
-                TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME.to_string(),
-                Arc::new(VectorSparseInvertedIndexMethod),
-            );
-            syms.index_methods.insert(
-                BACKING_BTREE_INDEX_METHOD_NAME.to_string(),
-                Arc::new(BackingBtreeIndexMethod),
-            );
-            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-            syms.index_methods
-                .insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
-        }
+    pub(crate) fn register_global_builtin_extensions(&self) -> Result<(), String> {
         let syms = self.builtin_syms.data_ptr();
         // Pass the mutex pointer and the appropriate handler
         let schema_mutex_ptr =
@@ -334,15 +316,46 @@ impl Database {
             },
         };
 
-        #[cfg(feature = "uuid")]
-        crate::uuid::register_extension(&mut ext_api);
+        // The built-in index methods, and the functions that these extensions
+        // register, are the same for every database. Thus they are registered
+        // one time for each process, in a symbol table of their own, and the
+        // databases share its maps. A database that changes a map gets its own
+        // copy.
+        static BUILTINS: std::sync::OnceLock<SymbolTable> = std::sync::OnceLock::new();
+        let builtins = BUILTINS.get_or_init(|| {
+            let mut builtins = SymbolTable::new();
+            let index_methods = Arc::make_mut(&mut builtins.index_methods);
+            index_methods.insert(
+                TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME.to_string(),
+                Arc::new(VectorSparseInvertedIndexMethod),
+            );
+            index_methods.insert(
+                BACKING_BTREE_INDEX_METHOD_NAME.to_string(),
+                Arc::new(BackingBtreeIndexMethod),
+            );
+            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+            index_methods.insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
+            // The registration writes to the symbol table of the context.
+            unsafe { (*ctx).syms = &mut builtins };
+            #[cfg(feature = "uuid")]
+            crate::uuid::register_extension(&mut ext_api);
+            #[cfg(feature = "time")]
+            crate::time::register_extension(&mut ext_api);
+            #[cfg(feature = "percentile")]
+            crate::percentile::register_extension(&mut ext_api);
+            crate::regexp::register_extension(&mut ext_api);
+            unsafe { (*ctx).syms = syms };
+            assert!(
+                builtins.vtab_modules.is_empty(),
+                "a shared built-in extension registered a module, which needs the schema of each database"
+            );
+            builtins
+        });
+        self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
-        crate::series::register_extension(&mut ext_api);
-        #[cfg(feature = "time")]
-        crate::time::register_extension(&mut ext_api);
-        #[cfg(feature = "percentile")]
-        crate::percentile::register_extension(&mut ext_api);
-        crate::regexp::register_extension(&mut ext_api);
+        if self.dialect().facts().schema.registers_engine_table_modules {
+            crate::series::register_extension(&mut ext_api);
+        }
         #[cfg(feature = "fs")]
         {
             let vfslist = add_builtin_vfs_extensions(Some(ext_api)).map_err(|e| e.to_string())?;

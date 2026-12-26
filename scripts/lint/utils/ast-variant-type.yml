@@ -1,0 +1,5 @@
+# Shared matcher: the type path of a struct pattern on an ast::Expr or ast::Stmt variant.
+id: ast-variant-type
+language: rust
+rule:
+  regex: '(^|::)(Expr|Stmt)::\w+$'

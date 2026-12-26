@@ -15,13 +15,13 @@
 pub mod alter_table;
 pub mod create_index;
 pub mod create_table;
-pub mod create_table_as;
+mod create_table_as;
 pub mod create_trigger;
 pub mod cte;
 pub mod delete;
-pub mod drop_index;
-pub mod drop_table;
-pub mod drop_trigger;
+mod drop_index;
+mod drop_table;
+mod drop_trigger;
 pub mod expression;
 pub mod function;
 pub mod generator;
@@ -31,11 +31,11 @@ pub mod result;
 pub mod schema;
 pub mod select;
 pub mod statement;
-pub mod transaction;
+mod transaction;
 pub mod update;
-pub mod utility;
+mod utility;
 pub mod value;
-pub mod view;
+mod view;
 
 // Re-export main types for convenience
 pub use alter_table::{

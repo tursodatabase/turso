@@ -2,7 +2,7 @@
 //! TODO: for now just generating [ast::Literal], but want to also generate Columns and any
 //! arbitrary [ast::Expr]
 
-use turso_parser::ast::{self, Expr};
+use turso_core::ast::{self, Expr};
 
 use crate::{
     generation::{
@@ -121,7 +121,7 @@ impl ArbitraryFromMaybe<(&Vec<&SimValue>, bool)> for BitNotValue {
 // TODO: have some more complex generation with columns names here as well
 impl SimplePredicate {
     /// Generates a true [ast::Expr::Unary] [SimplePredicate] from a [TableContext] for some values in the table
-    pub fn true_unary<R: rand::Rng + ?Sized, C: GenerationContext, T: TableContext>(
+    pub(super) fn true_unary<R: rand::Rng + ?Sized, C: GenerationContext, T: TableContext>(
         rng: &mut R,
         context: &C,
         _table: &T,
@@ -187,7 +187,7 @@ impl SimplePredicate {
     }
 
     /// Generates a false [ast::Expr::Unary] [SimplePredicate] from a [TableContext] for a row in the table
-    pub fn false_unary<R: rand::Rng + ?Sized, C: GenerationContext, T: TableContext>(
+    pub(super) fn false_unary<R: rand::Rng + ?Sized, C: GenerationContext, T: TableContext>(
         rng: &mut R,
         context: &C,
         _table: &T,

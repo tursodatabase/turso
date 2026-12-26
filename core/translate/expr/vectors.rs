@@ -25,7 +25,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Register { .. } => 1,
+        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => 1,
         Expr::Case {
             base,
             when_then_pairs,
@@ -71,6 +71,15 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::DoublyQualified(..) => 1,
         Expr::Exists(_) => 1, // EXISTS returns a single boolean value (0 or 1)
+        // The typer already rejected a row where one value is needed, so the parts are not checked.
+        Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::Row { args, .. } => args.len(),
+            _ => 1,
+        },
+        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
+            ast::Unresolved::Row(args) => args.len(),
+            _ => 1,
+        },
         Expr::FunctionCall { args, .. } => {
             for arg in args.iter() {
                 let evs_arg = expr_vector_size(arg)?;
@@ -148,7 +157,6 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::Parenthesized(exprs) => exprs.len(),
         Expr::Qualified(..) => 1,
-        Expr::FieldAccess { .. } => 1,
         Expr::Raise(..) => 1,
         Expr::Subquery(_) => {
             crate::bail_parse_error!("Scalar subquery is not supported in this context")
@@ -160,15 +168,12 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Variable(_) => 1,
+        Expr::Parameter(_) => 1,
         Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { .. } => 1,
-            SubqueryType::In { .. } => 1,
+            SubqueryType::In { .. } | SubqueryType::Array { .. } => 1,
             SubqueryType::RowValue { num_regs, .. } => *num_regs,
         },
         Expr::Default => 1,
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
     })
 }

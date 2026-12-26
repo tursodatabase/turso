@@ -2,22 +2,23 @@
 //! translation writes through, and what the dialect's bytecode tells the
 //! in-memory schema once the command is stored.
 
+use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
             alloc_sqlite_schema_cursor, emit_open_sqlite_schema_cursor,
             open_sqlite_schema_for_write,
         },
+        sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
     vdbe::{builder::ProgramBuilder, insn::Insn},
-    Connection, LimboError, Result, Value,
+    Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
-use turso_parser::ast::{self, Grantee, Privilege, RoleSpec};
 
 /// Where a dialect stores the objects of a database. DDL translation
 /// creates and fills the B-trees; the catalog stores what describes them.
@@ -45,6 +46,19 @@ pub trait Catalog: Send + Sync {
     ) -> Result<()> {
         let _ = (program, ctx);
         Err(statement.not_supported())
+    }
+
+    /// Steps that read this catalog's own tables while a schema is loaded.
+    /// The loader runs them after its own steps, at open and at reload.
+    ///
+    /// The engine has no table for namespaces. A catalog that accepts
+    /// [`CatalogCmd::CreateSchema`] stores the namespaces in a table of its
+    /// own, reads their `(id, name)` rows in a step, and gives them to
+    /// [`Schema::load_namespace_names`]. The catalog of a dialect that
+    /// supports namespaces must have such a step: the views of the schema
+    /// rows are built only when the namespaces have their names.
+    fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
+        Vec::new()
     }
 }
 
@@ -80,6 +94,86 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Binds and types a domain CHECK constraint and returns the first error. Example: the
+    /// `VALUE > 0` of `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`. A user function call
+    /// must name its schema, as in a table CHECK.
+    pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
+        crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
+    }
+
+    /// Binds and types a domain's DEFAULT and returns the first error. `column` has the domain's
+    /// name and base type, as in PostgreSQL's cookDefault. Example: `CREATE DOMAIN d AS int
+    /// DEFAULT true` fails. A user function call must name its schema, as in a domain CHECK.
+    pub fn check_domain_default(
+        &self,
+        mut default: ast::Expr,
+        column: &crate::schema::Column,
+    ) -> Result<()> {
+        use crate::translate::expr::{bind_column_default, DefaultBind};
+        bind_column_default(&mut default, DefaultBind::Definition, column, self.resolver)
+    }
+
+    /// Binds and types an expression that the statement will store, and keeps each SQL
+    /// function call as a call. Catalogs read it to find dependencies, such as `f` in
+    /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's
+    /// resolver, because the schema does not have the expression yet.
+    pub fn analyze_new_expression(
+        &self,
+        namespace: NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let mut expr = expr.clone();
+        let namespace = NamespaceRef {
+            database_id: self.database_id,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(
+            &mut expr,
+            what,
+            namespace,
+            self.resolver,
+        )?;
+        Ok(expr)
+    }
+
+    /// Emits the bytecode that takes the next value of the sequence `name`
+    /// of `namespace` in the main database, and returns the register that
+    /// holds the value.
+    ///
+    /// Under MVCC a statement that changes the schema makes its transaction
+    /// exclusive when it opens `sqlite_schema`, and that fails if another
+    /// transaction committed after this one began. The sequence commits a
+    /// transaction of its own when the outer one is not exclusive. So the
+    /// cursor of `sqlite_schema` is opened first: the outer transaction is
+    /// then exclusive, and the value is written in it. A rollback of that
+    /// transaction gives the value back, which is safe because no other
+    /// transaction can take a value in the meantime.
+    pub fn emit_sequence_nextval(
+        &self,
+        program: &mut ProgramBuilder,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Result<usize> {
+        let sequence = self.schema.get_sequence(namespace, name).ok_or_else(|| {
+            LimboError::InternalError(format!("the database has no sequence \"{name}\""))
+        })?;
+        self.sqlite_schema_cursor(program);
+        let value_reg = program.alloc_register();
+        emit_disk_read_nextval(
+            program,
+            self.resolver,
+            NamespaceRef {
+                database_id: MAIN_DB_ID,
+                id: namespace,
+            },
+            name,
+            sequence,
+            value_reg,
+        )?;
+        Ok(value_reg)
     }
 
     /// The statement's cursor for writing `sqlite_schema` of the database
@@ -171,10 +265,22 @@ pub enum CatalogCmd<'a> {
     AlterColumn(AlterColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
+    AddConstraint(AddConstraint<'a>),
+    CreateTrigger(CreateTrigger<'a>),
+    DropTrigger(DropTrigger<'a>),
+    CreateVirtualTable(CreateVirtualTable<'a>),
+    CreateSchema(CreateSchema<'a>),
+    DropSchema(DropSchema<'a>),
+    CreateFunction(CreateFunction<'a>),
+    DropFunction(DropFunction<'a>),
+    DialectCatalog(DialectCatalog<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
-/// B-tree and of the B-trees of its automatic indexes.
+/// B-tree and of the B-trees of its automatic indexes. `table` is the table
+/// that the statement creates, as the schema will hold it after loading it,
+/// with two differences: it has no root page yet, and its name still has the
+/// prefix of its namespace. Use `name` for the table's name.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateTable<'a> {
     pub namespace: NamespaceId,
@@ -183,6 +289,7 @@ pub struct CreateTable<'a> {
     pub temporary: bool,
     pub if_not_exists: bool,
     pub body: &'a ast::CreateTableBody,
+    pub table: &'a BTreeTable,
     pub text: TableText<'a>,
     pub root_reg: usize,
     pub automatic_indexes: &'a [AutomaticIndex],
@@ -212,6 +319,14 @@ pub enum DependentObject {
         namespace: NamespaceId,
         name: String,
     },
+    /// A foreign key of the table `table` of `namespace`, another table,
+    /// that references the relation. `constraint` is the name of the key as
+    /// the dialect shows it.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        constraint: String,
+    },
 }
 
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
@@ -232,7 +347,16 @@ pub struct CreateIndex<'a> {
     pub written_name: &'a ast::Name,
     pub table: &'a str,
     pub written_table: &'a ast::Name,
+    /// The name of the table as its CREATE statement wrote it. The row of
+    /// the index stores it in tbl_name, as in SQLite.
+    pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The statement text, in the dialect's syntax.
+    pub input: &'a str,
+    /// The index as the engine resolved the statement: which key is a
+    /// column of the table and which is an expression. Its root page is not
+    /// known yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -251,6 +375,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -326,7 +454,7 @@ impl<'a> RenameTable<'a> {
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
         self.indexes.iter().filter_map(|index| {
             let new_name = renamed_automatic_index_name(
-                &index.name,
+                index.name.as_str(),
                 self.stored_old_name,
                 self.stored_new_name,
             )?;
@@ -391,6 +519,27 @@ pub struct AddColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The new column as the statement defines it, with the names of its
+    /// constraints.
+    pub definition: &'a ast::ColumnDefinition,
+    pub statement: &'a str,
+}
+
+/// A table that gets a new constraint. `table` is the table with the new
+/// constraint. A new UNIQUE constraint has an automatic index that enforces it.
+/// The statement creates the storage of that index before it gives this command
+/// to the catalog.
+#[derive(Debug, Clone, Copy)]
+pub struct AddConstraint<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    /// The name of the new constraint, None when the statement gave none.
+    pub constraint_name: Option<&'a str>,
+    /// The automatic index of a new UNIQUE constraint.
+    pub automatic_index: Option<&'a AutomaticIndex>,
+    /// The set of a new UNIQUE constraint, one of the sets of `table`.
+    pub unique_set: Option<&'a UniqueSet>,
     pub statement: &'a str,
 }
 
@@ -400,7 +549,80 @@ pub struct DropColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The position that the dropped column had in the table.
+    pub column_index: usize,
     pub statement: &'a str,
+}
+
+/// A new trigger on `table`. A trigger of the temp database can be on a
+/// table of another database, so the table comes with its own database.
+/// `name` and `table` are the names as the statement wrote them.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateTrigger<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table_namespace: NamespaceRef,
+    pub table: &'a str,
+    pub sql: &'a str,
+}
+
+/// A trigger that the statement drops.
+#[derive(Debug, Clone, Copy)]
+pub struct DropTrigger<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+}
+
+/// A new virtual table of the main database. It has no B-tree: its module
+/// stores it.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateVirtualTable<'a> {
+    pub name: &'a str,
+    pub sql: &'a str,
+}
+
+/// A new namespace of the main database. The catalog stores the namespace
+/// and puts its id, which is not 0, into the register `id_reg`.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateSchema<'a> {
+    pub id_reg: usize,
+    pub name: &'a str,
+}
+
+/// A namespace that the statement drops. The statement has dropped its
+/// objects already.
+#[derive(Debug, Clone, Copy)]
+pub struct DropSchema<'a> {
+    pub id: NamespaceId,
+    pub name: &'a str,
+}
+
+/// A function that a user defines, which `CREATE [OR REPLACE] FUNCTION`
+/// creates or replaces. The engine does not store functions: a catalog that
+/// stores none refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateFunction<'a> {
+    pub or_replace: bool,
+    pub name: &'a ast::QualifiedName,
+    pub argument_count: usize,
+    /// The text of the statement in the frontend's syntax.
+    pub sql: &'a str,
+}
+
+/// The functions that `DROP FUNCTION` names. A catalog that stores no
+/// functions refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct DropFunction<'a> {
+    pub if_exists: bool,
+    pub functions: &'a [ast::FunctionSignature],
+}
+
+/// A statement about an object that only the dialect's catalog knows, such as
+/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
+#[derive(Debug, Clone, Copy)]
+pub struct DialectCatalog<'a> {
+    /// The statement text, in the frontend's syntax.
+    pub sql: &'a str,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.
@@ -419,6 +641,14 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
+        privileges: &'a [GrantedPrivilege],
+        grantees: &'a [Grantee],
+    },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
@@ -479,6 +709,9 @@ impl AccessStatement<'_> {
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
             }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
+            }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()
             }
@@ -508,6 +741,17 @@ pub struct RelationName {
     pub name: String,
 }
 
+/// A privilege that a `GRANT` gives on relations or a `REVOKE` takes away,
+/// as PostgreSQL's `AccessPriv` has it: on the columns `columns` of each
+/// relation, or on the whole of each relation when there are none. The
+/// column names are normalized. The dialect checks that each relation has
+/// the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<String>,
+}
+
 /// What a statement's bytecode did to the dialect's tables. The dialect
 /// puts one in [`Insn::CatalogApply`](crate::Insn::CatalogApply) after the
 /// instructions that write the rows.
@@ -516,6 +760,18 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
     /// are the values of the registers the instruction names, in the same
     /// order.
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()>;
+}
+
+/// Whether [`Insn::CatalogApply`](crate::Insn::CatalogApply) binds stored expressions
+/// again after the change. Example: `CREATE OR REPLACE FUNCTION f` changes the body that a
+/// bound `DEFAULT f(1)` has inlined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundExpressions {
+    /// The change does not touch what a bound expression reads.
+    Keep,
+    /// Bind every stored expression again ([`Schema::bind_schema_expressions_again`]).
+    /// If one fails, the instruction fails and the schema stays as it was.
+    BindAgain,
 }
 
 /// Whom a relation belongs to after an [`AccessStatement::ChangeOwner`].

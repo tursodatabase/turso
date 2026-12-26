@@ -1,4 +1,5 @@
-pub mod alloc;
+mod alloc;
+mod changes_file;
 pub mod client_proto;
 pub mod database_replay_generator;
 pub mod database_sync_engine;
@@ -9,6 +10,8 @@ pub mod database_tape;
 pub mod errors;
 pub mod io_operations;
 pub mod server_proto;
+mod sync_cipher;
+pub mod sync_encryption;
 pub mod types;
 pub mod wal_session;
 
@@ -30,17 +33,17 @@ mod tests {
     }
 
     #[allow(dead_code)]
-    pub fn seed_u64() -> u64 {
+    pub(crate) fn seed_u64() -> u64 {
         seed().parse().unwrap_or(0)
     }
 
     #[allow(dead_code)]
-    pub fn seed() -> String {
+    fn seed() -> String {
         std::env::var("SEED").unwrap_or("0".to_string())
     }
 
     #[allow(dead_code)]
-    pub fn deterministic_runtime_from_seed<F: std::future::Future<Output = ()>>(
+    fn deterministic_runtime_from_seed<F: std::future::Future<Output = ()>>(
         seed: &[u8],
         f: impl Fn() -> F,
     ) {
@@ -55,7 +58,7 @@ mod tests {
     }
 
     #[allow(dead_code)]
-    pub fn deterministic_runtime<F: std::future::Future<Output = ()>>(f: impl Fn() -> F) {
+    fn deterministic_runtime<F: std::future::Future<Output = ()>>(f: impl Fn() -> F) {
         let seed = seed();
         deterministic_runtime_from_seed(seed.as_bytes(), f);
     }

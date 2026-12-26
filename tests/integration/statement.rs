@@ -1,11 +1,14 @@
+use crate::common::TempDatabase;
 use std::sync::Arc;
 use std::task::Waker;
+use tempfile::TempDir;
 use turso_core::security::roles::SessionRole;
 use turso_core::vdbe::{ProgramExecutionState, StepResult};
 use turso_core::ConnectOpts;
 use turso_core::ConstraintKind;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::ErrorAction;
 use turso_core::LimboError;
 use turso_core::MemoryIO;
 use turso_core::OpenFlags;
@@ -88,15 +91,27 @@ fn public_reset_preserves_sqlite_foreign_key_error() {
 }
 
 /// RAISE and a constraint's own ON CONFLICT clause halt with their own
-/// resolve type, and the error still reports the halt's result code.
+/// action, and the error still reports the halt's result code. A RAISE error
+/// is a Raise error, and a failed constraint stays a constraint violation
+/// whatever its action.
 #[test]
-fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
-    for (sql, message, extended_code) in [
-        ("INSERT INTO raise_abort VALUES (1)", "nope", 1811),
+fn errors_with_their_own_action_keep_the_extended_result_code() {
+    let is_raise_abort: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::Raise(ErrorAction::Abort, _));
+    let is_violation: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::ConstraintViolation(_));
+    for (sql, message, extended_code, has_expected_variant) in [
+        (
+            "INSERT INTO raise_abort VALUES (1)",
+            "nope",
+            1811,
+            is_raise_abort,
+        ),
         (
             "INSERT INTO unique_rollback VALUES (1)",
             "UNIQUE constraint failed: unique_rollback.a",
             2067,
+            is_violation,
         ),
     ] {
         let conn = constraint_test_connection();
@@ -110,7 +125,7 @@ fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
                 Ok(result) => panic!("expected constraint error, got {result:?}: {sql}"),
             }
         };
-        assert!(matches!(error, LimboError::Raise(..)), "{sql}: {error:?}");
+        assert!(has_expected_variant(&error), "{sql}: {error:?}");
         assert_eq!(error.to_string(), message, "{sql}");
         assert_eq!(error.sqlite_result_code(), 19, "{sql}");
         assert_eq!(error.sqlite_extended_result_code(), extended_code, "{sql}");
@@ -333,7 +348,7 @@ fn test_expanded_sql() {
     // Unbound parameters render as NULL; markers inside string
     // literals and comments are untouched.
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -344,19 +359,19 @@ fn test_expanded_sql() {
     stmt.bind_at(3.try_into().unwrap(), Value::from_slice(&[1, 2]).unwrap())
         .unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
 
     // Bindings survive reset; clear_bindings reverts them to NULL.
     stmt.reset().unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
     stmt.clear_bindings();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -369,7 +384,26 @@ fn test_expanded_sql() {
         .unwrap();
     stmt.bind_at(4.try_into().unwrap(), Value::from_i64(9))
         .unwrap();
-    assert_eq!(stmt.expanded_sql(), "SELECT 7, 'x', 7, 9");
+    assert_eq!(turso_sqlite::expanded_sql(&stmt), "SELECT 7, 'x', 7, 9");
+}
+
+#[test]
+fn a_bound_nan_is_null() {
+    let conn = open_test_connection().unwrap();
+    let mut stmt = conn.prepare("SELECT ?1, typeof(?1)").unwrap();
+    for bits in [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0001] {
+        stmt.bind_at(1.try_into().unwrap(), Value::from_f64(f64::from_bits(bits)))
+            .unwrap();
+        assert_eq!(
+            turso_sqlite::expanded_sql(&stmt),
+            "SELECT NULL, typeof(NULL)"
+        );
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::Null, Value::build_text("null")]]
+        );
+        stmt.reset().unwrap();
+    }
 }
 
 #[test]
@@ -391,7 +425,10 @@ fn test_tcl_style_parameter_names_bind_and_expand() {
     stmt.bind_at(y, Value::build_text("two")).unwrap();
     stmt.bind_at(k, Value::from_i64(3)).unwrap();
 
-    assert_eq!(stmt.expanded_sql(), "SELECT 1, 'two', 3, 1, '$::x'");
+    assert_eq!(
+        turso_sqlite::expanded_sql(&stmt),
+        "SELECT 1, 'two', 3, 1, '$::x'"
+    );
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
         rows,
@@ -617,6 +654,84 @@ fn stmt_status_run_counts_trigger_and_foreign_key_action_programs() {
     assert_eq!(delete.stmt_status(StatementStatusCounter::Run), 3);
 }
 
+/// The dispatch loop moves its step counts into the metrics of the
+/// statement at each periodic check, and the interval of the progress
+/// handler sets how often these checks run. So the step counts must not
+/// depend on this interval. The statements read pages from the file, so
+/// some instructions wait for IO. One statement fails, and one is
+/// interrupted after its first row.
+#[test]
+fn vm_step_counts_do_not_depend_on_the_progress_handler_interval() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("vm_step_counts.db");
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO t SELECT value, printf('%.500d', value) FROM generate_series(1, 1000)",
+        )
+        .unwrap();
+    }
+    let counts = |stmt: &turso_core::Statement| {
+        let metrics = stmt.metrics();
+        (
+            metrics.vm_steps,
+            metrics.insn_executed,
+            stmt.stmt_status(StatementStatusCounter::VmStep),
+        )
+    };
+    let mut expected = None;
+    for interval in [0, 1, 7, 255, 256, 1000] {
+        // A new database for each interval, so that each run reads the
+        // pages from the file and waits for the same IO.
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        if interval > 0 {
+            conn.set_progress_handler(interval, Some(Box::new(|| false)));
+        }
+
+        let mut scan = conn
+            .prepare("SELECT count(*), sum(length(y)) FROM t")
+            .unwrap();
+        scan.run_ignore_rows().unwrap();
+
+        let mut failing = conn
+            .prepare("SELECT abs(CASE WHEN x = 600 THEN -9223372036854775808 ELSE x END) FROM t")
+            .unwrap();
+        let error = failing.run_ignore_rows().unwrap_err();
+        assert!(matches!(error, LimboError::IntegerOverflow), "{error:?}");
+
+        let mut interrupted = conn.prepare("SELECT y FROM t").unwrap();
+        let mut rows = 0;
+        loop {
+            match interrupted.step().unwrap() {
+                StepResult::Row => {
+                    rows += 1;
+                    if rows == 1 {
+                        interrupted.interrupt();
+                    }
+                }
+                StepResult::Interrupt => break,
+                StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                    interrupted._io().step().unwrap();
+                }
+                result => panic!("expected a row or an interrupt, got {result:?}"),
+            }
+        }
+        assert_eq!(rows, 1);
+
+        let all = [counts(&scan), counts(&failing), counts(&interrupted)];
+        match &expected {
+            None => expected = Some(all),
+            Some(expected) => {
+                assert_eq!(&all, expected, "progress handler interval {interval}")
+            }
+        }
+    }
+}
+
 #[test]
 fn test_metrics_include_subprogram_writes() {
     let conn = open_test_connection().unwrap();
@@ -695,7 +810,10 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         .collect();
     assert_eq!(rows, expected);
 
-    let metrics = stmt.metrics().hash_join;
+    let metrics = stmt
+        .metrics()
+        .hash_join
+        .expect("the statement ran a hash join");
     assert!(metrics.spill_chunks > 0, "build did not spill: {metrics:?}");
     assert!(
         metrics.grace_partitions_processed > 0,

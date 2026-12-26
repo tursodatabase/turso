@@ -1,9 +1,9 @@
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
-use turso_parser::ast::{
+use turso_core::ast::{
     self,
-    fmt::{BlankContext, ToTokens},
+    fmt::{BlankContext, WriteSql},
 };
 
 use crate::model::table::{SimValue, Table, TableContext};
@@ -48,7 +48,7 @@ impl Predicate {
         }
     }
 
-    pub fn or(predicates: Vec<Predicate>) -> Self {
+    pub(crate) fn or(predicates: Vec<Predicate>) -> Self {
         if predicates.is_empty() {
             Self::false_()
         } else if predicates.len() == 1 {
@@ -83,7 +83,7 @@ impl Predicate {
         Self(ast::Expr::Literal(val.into()))
     }
 
-    pub fn parens(self) -> Self {
+    pub(crate) fn parens(self) -> Self {
         let expr = ast::Expr::Parenthesized(vec![Box::new(self.0)]);
         Self(expr)
     }

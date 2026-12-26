@@ -7,10 +7,7 @@ pub(crate) mod vtab;
 
 use crate::alloc::TryClone;
 use crate::json::error::Error as JsonError;
-pub use crate::json::ops::{
-    json_insert, json_patch, json_remove, json_replace, jsonb_insert, jsonb_patch, jsonb_remove,
-    jsonb_replace,
-};
+pub use crate::json::ops::{json_edit, json_patch, json_remove};
 use crate::json::path::{json_path, JsonPath, PathElement};
 use crate::numeric::{str_to_i64, Numeric};
 use crate::types::{
@@ -21,9 +18,10 @@ use crate::vdbe::value::{first_nul, sqlite_text_prefix};
 use crate::{LimboError, ValueRef};
 use cache::CachedJsonPath;
 pub use cache::JsonCacheCell;
+pub use jsonb::PathOperationMode;
 use jsonb::{
     find_path_element, jsonb_error_position, unescape_string, utf8_lossy, validate_jsonb,
-    ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget, SetOperation,
+    ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget,
 };
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -48,7 +46,7 @@ pub enum OutputVariant {
     String,
 }
 
-pub fn get_json(json_value: &Value, indent: Option<&str>) -> crate::Result<Value> {
+pub(crate) fn get_json(json_value: &Value, indent: Option<&str>) -> crate::Result<Value> {
     match json_value {
         Value::Text(ref t) if t.subtype == TextSubtype::Json && indent.is_none() => {
             // optimization: once we know the subtype is a valid JSON, we do not have
@@ -86,7 +84,7 @@ pub fn jsonb(json_value: &Value, cache: &JsonCacheCell) -> crate::Result<Value> 
             .get_or_insert_with(json_value, json_conv_fn)
             .map_err(|error| match error {
                 LimboError::OutOfMemory => LimboError::OutOfMemory,
-                _ => LimboError::ParseError("malformed JSON".to_string()),
+                _ => LimboError::MalformedJson,
             })?;
     Ok(Value::Blob(jsonbin.data()))
 }
@@ -101,16 +99,16 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     let (header, header_len) = JsonbHeader::from_slice(cursor, data)?;
     let element_len = header_len
         .checked_add(header.payload_size())
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     let end = cursor
         .checked_add(element_len)
         .filter(|end| *end <= data.len())
-        .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))?;
+        .ok_or(LimboError::MalformedJson)?;
     debug_assert_eq!(end - cursor, element_len);
     Ok(element_len)
 }
 
-pub fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
+pub(crate) fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
     let mut json = Jsonb::from_raw_data(data)?;
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type)?;
@@ -147,7 +145,7 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
 fn malformed_json_error(error: JsonError) -> LimboError {
     match error {
         JsonError::OutOfMemory => LimboError::OutOfMemory,
-        JsonError::Message { .. } => LimboError::ParseError("malformed JSON".to_string()),
+        JsonError::Message { .. } | JsonError::Malformed { .. } => LimboError::MalformedJson,
     }
 }
 
@@ -198,7 +196,7 @@ fn looks_like_jsonb_blob(slice: &[u8]) -> bool {
     true
 }
 
-pub fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Result<Jsonb> {
+pub(crate) fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Result<Jsonb> {
     match val {
         ValueRef::Text(text) => {
             let res = if text.subtype == TextSubtype::Json || matches!(strict, Conv::Strict) {
@@ -304,15 +302,13 @@ pub(crate) fn ensure_blob_arg_is_jsonb(value: ValueRef<'_>) -> crate::Result<()>
     Ok(())
 }
 
-pub fn curry_convert_dbtype_to_jsonb(
-    strict: Conv,
-) -> impl FnOnce(ValueRef) -> crate::Result<Jsonb> {
+fn curry_convert_dbtype_to_jsonb(strict: Conv) -> impl FnOnce(ValueRef) -> crate::Result<Jsonb> {
     move |val| convert_dbtype_to_jsonb(val, strict)
 }
 
 /// Returns [convert_ref_dbtype_into_jsonb] for `strict`, for
 /// [JsonCacheCell::with_jsonb].
-pub fn curry_convert_dbtype_into_jsonb(
+fn curry_convert_dbtype_into_jsonb(
     strict: Conv,
 ) -> impl FnOnce(ValueRef, &mut Jsonb) -> crate::Result<()> {
     move |val, json| convert_ref_dbtype_into_jsonb(val, strict, json)
@@ -347,7 +343,9 @@ fn convert_ref_dbtype_into_jsonb(
     Ok(())
 }
 
-pub fn json_array<I, E, V>(values: I) -> crate::Result<Value>
+/// Implements json_array, with `output` ElementType, and jsonb_array, with
+/// `output` Binary.
+pub fn json_array<I, E, V>(values: I, output: OutputVariant) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -363,26 +361,7 @@ where
     }
     json.finalize_unsafe(ElementType::ARRAY)?;
 
-    json_string_to_db_type(json, ElementType::ARRAY, OutputVariant::ElementType)
-}
-
-pub fn jsonb_array<I, E, V>(values: I) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let values = values.into_iter();
-    let mut json = Jsonb::make_empty_array(values.len())?;
-
-    for value in values {
-        let value = value.as_value_ref();
-        ensure_blob_arg_is_jsonb(value)?;
-        json.append_sql_value(value, Conv::NotStrict)?;
-    }
-    json.finalize_unsafe(ElementType::ARRAY)?;
-
-    json_string_to_db_type(json, ElementType::ARRAY, OutputVariant::Binary)
+    json_string_to_db_type(json, ElementType::ARRAY, output)
 }
 
 pub fn json_array_length(
@@ -409,94 +388,9 @@ pub fn json_array_length(
         .map_or(Value::Null, |len| Value::from_i64(len as i64)))
 }
 
-pub fn json_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(second, Conv::SetValue)?;
-            let mut op = SetOperation::new(value);
-            let _ = json.operate_on_path(&path, &mut op);
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::String)
-}
-
-pub fn jsonb_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(second, Conv::SetValue)?;
-            let mut op = SetOperation::new(value);
-            let _ = json.operate_on_path(&path, &mut op);
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::Binary)
-}
-
 /// Implements the -> operator. Always returns a proper JSON value.
 /// <https://sqlite.org/json1.html#the_and_operators>
-pub fn json_arrow_extract(
+pub(crate) fn json_arrow_extract(
     value: impl AsValueRef,
     path: impl AsValueRef,
     json_cache: &JsonCacheCell,
@@ -514,7 +408,7 @@ pub fn json_arrow_extract(
 
 /// Implements the ->> operator. Always returns a SQL representation of the JSON subcomponent.
 /// <https://sqlite.org/json1.html#the_and_operators>
-pub fn json_arrow_shift_extract(
+pub(crate) fn json_arrow_shift_extract(
     value: impl AsValueRef,
     path: impl AsValueRef,
     json_cache: &JsonCacheCell,
@@ -565,9 +459,9 @@ fn read_path_element<R>(
         let Some(path) = cached_json_path(json_cache, path, strict_path)? else {
             return Ok(None);
         };
-        match find_path_element(json.as_bytes(), &path) {
-            Ok(Some(target)) => read(FoundElement::InDocument(json, target)).map(Some),
-            _ => Ok(None),
+        match find_path_element(json.as_bytes(), &path)? {
+            Some(target) => read(FoundElement::InDocument(json, target)).map(Some),
+            None => Ok(None),
         }
     })
 }
@@ -623,11 +517,14 @@ fn find_in_blob(blob: &[u8], path: &JsonPath) -> InBlob {
 
 /// Extracts a JSON value from a JSON object or array.
 /// If there's only a single path, the return value might be either a TEXT or a database type.
+/// Implements json_extract, with `container_output` ElementType, and
+/// jsonb_extract, with `container_output` Binary.
 /// <https://sqlite.org/json1.html#the_json_extract_function>
 pub fn json_extract<I, E, V>(
     value: impl AsValueRef,
     paths: I,
     json_cache: &JsonCacheCell,
+    container_output: OutputVariant,
 ) -> crate::Result<Value>
 where
     V: AsValueRef,
@@ -638,33 +535,7 @@ where
     if let ValueRef::Null = value {
         return Ok(Value::Null);
     }
-    extract_paths(
-        value,
-        paths.into_iter(),
-        json_cache,
-        OutputVariant::ElementType,
-    )
-}
-
-pub fn jsonb_extract<I, E, V>(
-    value: &Value,
-    paths: I,
-    json_cache: &JsonCacheCell,
-) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V> + Clone,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    if let Value::Null = value {
-        return Ok(Value::Null);
-    }
-    extract_paths(
-        value.as_value_ref(),
-        paths.into_iter(),
-        json_cache,
-        OutputVariant::Binary,
-    )
+    extract_paths(value, paths.into_iter(), json_cache, container_output)
 }
 
 /// The result of json_extract and jsonb_extract for `value`: with one path,
@@ -747,10 +618,7 @@ where
                 InBlob::Malformed => return Ok(None),
             }
         } else {
-            match find_path_element(json, &path) {
-                Ok(Some(target)) => Some(&json[target.start..target.end]),
-                _ => None,
-            }
+            find_path_element(json, &path)?.map(|target| &json[target.start..target.end])
         };
         match element {
             Some(element) => result.append_to_array_unsafe(element),
@@ -774,7 +642,7 @@ where
 ///   - If it is `OutputVariant::ElementType` and the `element_type` is text, the result has a subtype of `TextSubtype::Text`, with the outer quotes removed.
 ///   - If it is `OutputVariant::String` and the `element_type` is text, the result has a subtype of `TextSubtype::Text`.
 ///   - If the `element_type` is not text, the flag is ignored.
-pub fn json_string_to_db_type(
+pub(crate) fn json_string_to_db_type(
     json: Jsonb,
     element_type: ElementType,
     flag: OutputVariant,
@@ -790,7 +658,7 @@ pub fn json_string_to_db_type(
 
 /// Like [json_string_to_db_type], for a document that the caller keeps. Only
 /// `OutputVariant::Binary` copies the document.
-pub(crate) fn json_ref_to_db_type(
+fn json_ref_to_db_type(
     json: &Jsonb,
     element_type: ElementType,
     flag: OutputVariant,
@@ -880,7 +748,7 @@ fn scalar_to_db_type(
     if element_type == ElementType::TEXT5 {
         return Some(
             jsonb::scalar_payload(element)
-                .ok_or_else(|| LimboError::ParseError("malformed JSON".to_string()))
+                .ok_or(LimboError::MalformedJson)
                 .map(|payload| Value::Text(Text::new(unescape_string(&utf8_lossy(payload))))),
         );
     }
@@ -992,7 +860,7 @@ pub fn json_type(
         }
         let json = convert_dbtype_to_jsonb(value, Conv::Strict)?;
 
-        if let Ok(Some(target)) = find_path_element(json.as_bytes(), &path) {
+        if let Some(target) = find_path_element(json.as_bytes(), &path)? {
             let element_type = json.element_type_at(target.start)?;
             Ok(Value::Text(Text::new(String::from(element_type))))
         } else {
@@ -1060,7 +928,7 @@ fn cached_json_path<'a>(
 }
 
 /// Like SQLite, a BLOB path is read as text, and the path ends at the first NUL.
-pub(crate) fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
+fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
     match path {
         ValueRef::Text(t) => Some(Cow::Borrowed(sqlite_text_prefix(t.as_str()))),
         ValueRef::Blob(b) => Some(String::from_utf8_lossy(
@@ -1097,7 +965,7 @@ fn json_edit_path<'a>(
     cached_json_path(json_cache, path, true)
 }
 
-pub fn json_document_to_db_type(
+fn json_document_to_db_type(
     json: Jsonb,
     element_type: ElementType,
     output: OutputVariant,
@@ -1121,7 +989,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
             let text = sqlite_text_prefix(text);
             match Jsonb::from_str(text) {
                 Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. }) => {
+                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
                     if let Some(loc) = location {
                         // The parser reports a byte offset, but SQLite
                         // reports the position in characters (jsonErrorFunc
@@ -1156,7 +1024,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
             let zero_pos = first_nul(blob).unwrap_or(blob.len());
             match Jsonb::from_str(&String::from_utf8_lossy(&blob[..zero_pos])) {
                 Ok(_) => Ok(Value::from_i64(0)),
-                Err(JsonError::Message { location, .. }) => {
+                Err(JsonError::Message { location, .. } | JsonError::Malformed { location }) => {
                     Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
@@ -1167,10 +1035,12 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
     }
 }
 
+/// Implements json_object, with `output` String, and jsonb_object, with `output` Binary.
+///
 /// Constructs a JSON object from a list of values that represent key-value pairs.
 /// The number of values must be even, and the first value of each pair (which represents the map key)
 /// must be a TEXT value. The second value of each pair can be any JSON value (which represents the map value)
-pub fn json_object<I, E, V>(values: I) -> crate::Result<Value>
+pub fn json_object<I, E, V>(values: I, output: OutputVariant) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -1210,60 +1080,17 @@ where
 
     json.finalize_unsafe(ElementType::OBJECT)?;
 
-    json_string_to_db_type(json, ElementType::OBJECT, OutputVariant::String)
-}
-
-pub fn jsonb_object<I, E, V>(values: I) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut values = values.into_iter();
-    if values.len() % 2 != 0 {
-        return Err(LimboError::SqlError(
-            "json_object() requires an even number of arguments".to_string(),
-        ));
-    }
-    let mut json = Jsonb::make_empty_obj(values.len() * 50)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while values.len() > 1 {
-        let first = values.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "values should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let first = first.as_value_ref();
-        if first.value_type() != ValueType::Text {
-            return Err(LimboError::SqlError(
-                "json_object() labels must be TEXT".to_string(),
-            ));
-        }
-        json.append_sql_value(first, Conv::ToString)?;
-
-        let second = values.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "values should have second element in loop".to_string(),
-            )
-        })?;
-        ensure_blob_arg_is_jsonb(second.as_value_ref())?;
-        json.append_sql_value(second.as_value_ref(), Conv::NotStrict)?;
-    }
-
-    json.finalize_unsafe(ElementType::OBJECT)?;
-
-    json_string_to_db_type(json, ElementType::OBJECT, OutputVariant::Binary)
+    json_string_to_db_type(json, ElementType::OBJECT, output)
 }
 
 /// json_valid() flag: X is text that is strict RFC 8259 JSON.
 pub const JSON_VALID_FLAG_TEXT_STRICT: i64 = 0x01;
 /// json_valid() flag: X is text that is JSON5.
-pub const JSON_VALID_FLAG_TEXT_JSON5: i64 = 0x02;
+const JSON_VALID_FLAG_TEXT_JSON5: i64 = 0x02;
 /// json_valid() flag: X is a blob that superficially looks like JSONB.
-pub const JSON_VALID_FLAG_BLOB_PROBABLE: i64 = 0x04;
+const JSON_VALID_FLAG_BLOB_PROBABLE: i64 = 0x04;
 /// json_valid() flag: X is a blob that is valid JSONB.
-pub const JSON_VALID_FLAG_BLOB_STRICT: i64 = 0x08;
+const JSON_VALID_FLAG_BLOB_STRICT: i64 = 0x08;
 
 /// Implements json_valid(X, Y). Y is a bitmask of the JSON_VALID_FLAG_*
 /// constants picking which representations count as valid, and X is
@@ -1426,7 +1253,7 @@ mod tests {
 
         assert!(matches!(
             jsonb(&invalid, &cache),
-            Err(LimboError::ParseError(message)) if message == "malformed JSON"
+            Err(LimboError::MalformedJson)
         ));
 
         let valid = Value::build_text(r#"{"key":"value"}"#);
@@ -1574,7 +1401,7 @@ mod tests {
         let json = Value::Text(Text::json("\"value2\"".to_string()));
         let input = [text, json, Value::from_i64(1), Value::from_f64(1.1)];
 
-        let result = json_array(&input).unwrap();
+        let result = json_array(&input, OutputVariant::ElementType).unwrap();
         if let Value::Text(res) = result {
             assert_eq!(res.as_str(), "[\"value1\",\"value2\",1,1.1]");
             assert_eq!(res.subtype, TextSubtype::Json);
@@ -1589,7 +1416,7 @@ mod tests {
         let neg_infinity = Value::from_f64(f64::NEG_INFINITY);
         let input = [Value::from_i64(1), infinity, neg_infinity];
 
-        let result = json_array(&input).unwrap();
+        let result = json_array(&input, OutputVariant::ElementType).unwrap();
         if let Value::Text(res) = result {
             assert_eq!(res.as_str(), "[1,9.0e+999,-9.0e+999]");
             assert_eq!(res.subtype, TextSubtype::Json);
@@ -1604,7 +1431,7 @@ mod tests {
         let key = Value::build_text("k");
         let input = [key, infinity];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         if let Value::Text(res) = result {
             assert_eq!(res.as_str(), r#"{"k":9.0e+999}"#);
             assert_eq!(res.subtype, TextSubtype::Json);
@@ -1619,7 +1446,7 @@ mod tests {
         let key = Value::build_text("k");
         let input = [key, neg_infinity];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         if let Value::Text(res) = result {
             assert_eq!(res.as_str(), r#"{"k":-9.0e+999}"#);
             assert_eq!(res.subtype, TextSubtype::Json);
@@ -1656,7 +1483,7 @@ mod tests {
     fn test_json_array_empty() {
         let input: [Value; 0] = [];
 
-        let result = json_array(input).unwrap();
+        let result = json_array(input, OutputVariant::ElementType).unwrap();
         if let Value::Text(res) = result {
             assert_eq!(res.as_str(), "[]");
             assert_eq!(res.subtype, TextSubtype::Json);
@@ -1671,7 +1498,7 @@ mod tests {
 
         let input = [blob];
 
-        let result = json_array(&input);
+        let result = json_array(&input, OutputVariant::ElementType);
 
         match result {
             Ok(_) => panic!("Expected error for blob input"),
@@ -1804,6 +1631,7 @@ mod tests {
             Value::build_text("{\"a\":2}"),
             &[Value::build_text("$.x")],
             &json_cache,
+            OutputVariant::ElementType,
         );
 
         match result {
@@ -1814,7 +1642,12 @@ mod tests {
     #[test]
     fn test_json_extract_null_path() {
         let json_cache = JsonCacheCell::new();
-        let result = json_extract(Value::build_text("{\"a\":2}"), &[Value::Null], &json_cache);
+        let result = json_extract(
+            Value::build_text("{\"a\":2}"),
+            &[Value::Null],
+            &json_cache,
+            OutputVariant::ElementType,
+        );
 
         match result {
             Ok(Value::Null) => (),
@@ -1829,6 +1662,7 @@ mod tests {
             Value::build_text("{\"a\":2}"),
             &[Value::from_f64(1.1)],
             &json_cache,
+            OutputVariant::ElementType,
         );
 
         match result {
@@ -1892,7 +1726,7 @@ mod tests {
         let value = Value::build_text("value");
         let input = [key, value];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -1925,7 +1759,7 @@ mod tests {
             null_value,
         ];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -1941,7 +1775,7 @@ mod tests {
         let value = Value::Text(Text::json(r#"{"json":"value"}"#.to_string()));
         let input = [key, value];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -1954,7 +1788,7 @@ mod tests {
         let value = Value::Text(Text::new(r#"{"json":"value"}"#));
         let input = [key, value];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -1968,10 +1802,10 @@ mod tests {
         let input = [key, value];
 
         let parent_key = Value::build_text("parent_key");
-        let parent_value = json_object(&input).unwrap();
+        let parent_value = json_object(&input, OutputVariant::String).unwrap();
         let parent_input = [parent_key, parent_value];
 
-        let result = json_object(&parent_input).unwrap();
+        let result = json_object(&parent_input, OutputVariant::String).unwrap();
 
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
@@ -1985,7 +1819,7 @@ mod tests {
         let value = Value::build_text("value");
         let input = [key.clone(), value.clone(), key, value];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -1996,7 +1830,7 @@ mod tests {
     fn test_json_object_empty() {
         let input: [Value; 0] = [];
 
-        let result = json_object(&input).unwrap();
+        let result = json_object(&input, OutputVariant::String).unwrap();
         let Value::Text(json_text) = result else {
             panic!("Expected Value::Text");
         };
@@ -2009,7 +1843,7 @@ mod tests {
         let value = Value::build_text("value");
         let input = [key, value];
 
-        match json_object(&input) {
+        match json_object(&input, OutputVariant::String) {
             Ok(_) => panic!("Expected error for non-TEXT key"),
             Err(e) => assert!(e.to_string().contains("labels must be TEXT")),
         }
@@ -2021,7 +1855,7 @@ mod tests {
         let value = Value::build_text("value");
         let input = [key.clone(), value, key];
 
-        assert!(json_object(&input).is_err());
+        assert!(json_object(&input, OutputVariant::String).is_err());
     }
 
     #[test]
@@ -2045,7 +1879,7 @@ mod tests {
 
         for (key, value, expected) in cases {
             let input = [Value::build_text(key), Value::build_text(value)];
-            let result = json_object(&input).unwrap();
+            let result = json_object(&input, OutputVariant::String).unwrap();
             let Value::Text(json_text) = result else {
                 panic!("Expected Value::Text");
             };
@@ -2187,13 +2021,15 @@ mod tests {
     #[test]
     fn test_json_set_field_empty_object() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.field"),
                 Value::build_text("value"),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2204,13 +2040,15 @@ mod tests {
     #[test]
     fn test_json_set_replace_field() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text(r#"{"field":"old_value"}"#),
                 Value::build_text("$.field"),
                 Value::build_text("new_value"),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2224,13 +2062,15 @@ mod tests {
     #[test]
     fn test_json_set_set_deeply_nested_key() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.object.doesnt.exist"),
                 Value::build_text("value"),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2244,13 +2084,15 @@ mod tests {
     #[test]
     fn test_json_set_add_value_to_empty_array() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("[]"),
                 Value::build_text("$[0]"),
                 Value::build_text("value"),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2261,13 +2103,15 @@ mod tests {
     #[test]
     fn test_json_set_add_value_to_nonexistent_array() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.some_array[0]"),
                 Value::from_i64(123),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2281,13 +2125,15 @@ mod tests {
     #[test]
     fn test_json_set_add_value_to_array() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("[123]"),
                 Value::build_text("$[1]"),
                 Value::from_i64(456),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2298,13 +2144,15 @@ mod tests {
     #[test]
     fn test_json_set_add_value_to_array_out_of_bounds() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("[123]"),
                 Value::build_text("$[200]"),
                 Value::from_i64(456),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2315,13 +2163,15 @@ mod tests {
     #[test]
     fn test_json_set_replace_value_in_array() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("[123]"),
                 Value::build_text("$[0]"),
                 Value::from_i64(456),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2332,9 +2182,11 @@ mod tests {
     #[test]
     fn test_json_set_null_path() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[Value::build_text("{}"), Value::Null, Value::from_i64(456)],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2345,7 +2197,7 @@ mod tests {
     #[test]
     fn test_json_set_multiple_keys() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("[123]"),
                 Value::build_text("$[0]"),
@@ -2354,6 +2206,8 @@ mod tests {
                 Value::from_i64(789),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2364,13 +2218,15 @@ mod tests {
     #[test]
     fn test_json_set_add_array_in_nested_object() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.object[0].field"),
                 Value::from_i64(123),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2384,13 +2240,15 @@ mod tests {
     #[test]
     fn test_json_set_add_array_in_array_in_nested_object() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.object[0][0]"),
                 Value::from_i64(123),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());
@@ -2401,7 +2259,7 @@ mod tests {
     #[test]
     fn test_json_set_add_array_in_array_in_nested_object_out_of_bounds() {
         let json_cache = JsonCacheCell::new();
-        let result = json_set(
+        let result = json_edit(
             &[
                 Value::build_text("{}"),
                 Value::build_text("$.object[123].another"),
@@ -2410,6 +2268,8 @@ mod tests {
                 Value::build_text("value"),
             ],
             &json_cache,
+            PathOperationMode::Upsert,
+            OutputVariant::String,
         );
 
         assert!(result.is_ok());

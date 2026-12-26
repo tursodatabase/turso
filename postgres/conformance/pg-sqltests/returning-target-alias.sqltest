@@ -1,0 +1,96 @@
+@database :memory:
+
+# In PostgreSQL, the alias of an UPDATE or DELETE target hides the table
+# name, also in RETURNING. SQLite resolves RETURNING through the table name
+# (see sqlite/conformance/sqlite-sqltests/returning.sqltest).
+
+setup data {
+    CREATE TABLE t(a INT, b INT);
+    CREATE TABLE u(a INT);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO u VALUES (1), (1), (2);
+}
+
+@setup data
+test delete-returning-names-target-by-alias {
+    DELETE FROM t AS x WHERE a = 1 RETURNING x.a, a, x.b, (SELECT count(*) FROM u WHERE u.a = x.a);
+}
+expect {
+    1|1|10|2
+}
+
+@setup data
+test delete-returning-cannot-name-aliased-target-by-table-name {
+    DELETE FROM t AS x WHERE a = 1 RETURNING t.a;
+}
+@sqlstate 42P01
+expect error {}
+
+@setup data
+test update-returning-names-target-by-alias {
+    UPDATE t AS x SET b = 11 WHERE a = 1 RETURNING x.a, b, x.b, (SELECT count(*) FROM u WHERE u.a = x.a);
+}
+expect {
+    1|11|11|2
+}
+
+@setup data
+test update-returning-cannot-name-aliased-target-by-table-name {
+    UPDATE t AS x SET b = 11 WHERE a = 1 RETURNING t.a;
+}
+@sqlstate 42P01
+expect error {}
+
+# RETURNING reads the FROM entry of the target, so a target without an alias
+# can be named with its schema. SQLite refuses `main.t.a` in RETURNING.
+
+@setup data
+test update-returning-names-target-with-schema {
+    UPDATE t SET b = 11 WHERE a = 1 RETURNING public.t.b, (SELECT public.t.a);
+}
+expect {
+    11|1
+}
+
+@setup data
+test delete-returning-names-target-with-schema {
+    DELETE FROM t WHERE a = 1 RETURNING public.t.b;
+}
+expect {
+    10
+}
+
+@setup data
+test insert-returning-names-target-with-schema {
+    INSERT INTO t VALUES (3, 30) RETURNING public.t.b;
+}
+expect {
+    30
+}
+
+setup keyed {
+    CREATE TABLE k(a INT PRIMARY KEY, b INT);
+    INSERT INTO k VALUES (1, 2);
+}
+
+@setup keyed
+test upsert-do-update-names-target-with-schema {
+    INSERT INTO k VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = public.k.b + 1 RETURNING public.k.b;
+}
+expect {
+    3
+}
+
+# `excluded` is an alias, which a name with a schema does not find.
+# PostgreSQL reports an invalid reference to a FROM-clause entry.
+@setup keyed
+@compat-gap "syntax:on-conflict"
+test upsert-do-update-cannot-name-excluded-with-schema {
+    INSERT INTO k VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = public.excluded.b;
+}
+@sqlstate 42P01
+expect error {}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: public.excluded.b
+}

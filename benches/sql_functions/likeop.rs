@@ -197,6 +197,48 @@ fn like_many_percent_wildcards(bencher: Bencher) {
     });
 }
 
+#[turso_macros::divan_bench]
+fn like_contains_long_text(bencher: Bencher) {
+    let pattern = "%quixotic-umbrella%";
+    let text = "x".repeat(4096) + "quixotic-umbrella";
+    bencher.bench_local(|| {
+        black_box(Value::exec_like(
+            black_box(pattern),
+            black_box(&text),
+            Some('\\'),
+        ))
+        .unwrap()
+    });
+}
+
+#[turso_macros::divan_bench]
+fn like_contains_long_text_not_found(bencher: Bencher) {
+    let pattern = "%quixotic-umbrella%";
+    let text = "x".repeat(4096);
+    bencher.bench_local(|| {
+        black_box(Value::exec_like(
+            black_box(pattern),
+            black_box(&text),
+            Some('\\'),
+        ))
+        .unwrap()
+    });
+}
+
+#[turso_macros::divan_bench]
+fn like_multi_segment_long_text(bencher: Bencher) {
+    let pattern = "%express%packages%";
+    let text = "x".repeat(2048) + "express" + &"y".repeat(2048) + "packages";
+    bencher.bench_local(|| {
+        black_box(Value::exec_like(
+            black_box(pattern),
+            black_box(&text),
+            Some('\\'),
+        ))
+        .unwrap()
+    });
+}
+
 // =============================================================================
 // GLOB Pattern Matching Benchmarks
 // =============================================================================
@@ -314,6 +356,13 @@ fn glob_many_star_wildcards(bencher: Bencher) {
     let pattern = "*quick*fox*lazy*";
     let text = "The quick brown fox jumps over the lazy dog";
     bencher.bench_local(|| black_box(Value::exec_glob(black_box(pattern), black_box(text))));
+}
+
+#[turso_macros::divan_bench]
+fn glob_contains_long_text(bencher: Bencher) {
+    let pattern = "*quixotic-umbrella*";
+    let text = "x".repeat(4096) + "quixotic-umbrella";
+    bencher.bench_local(|| black_box(Value::exec_glob(black_box(pattern), black_box(&text))));
 }
 
 // =============================================================================

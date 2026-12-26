@@ -1,7 +1,9 @@
 use super::*;
 
-pub fn maybe_apply_affinity(col_type: Type, target_register: usize, program: &mut ProgramBuilder) {
-    if col_type == Type::Real {
+/// Converts an integer read from `column` to a real when the column has SQLite's REAL type. A
+/// typed dialect column keeps the stored value, because only the dialect's functions convert it.
+pub fn maybe_apply_affinity(column: &Column, target_register: usize, program: &mut ProgramBuilder) {
+    if column.value_type().is_none() && column.ty() == Type::Real {
         program.emit_insn(Insn::RealAffinity {
             register: target_register,
         })
@@ -47,7 +49,13 @@ pub fn as_binary_components(
             }
             Ok(Some((lhs.as_ref(), (*operator).into(), rhs.as_ref())))
         }
-        ast::Expr::Like { lhs, not, rhs, .. } => Ok(Some((
+        ast::Expr::Like {
+            lhs,
+            not,
+            rhs,
+            op: _op,
+            escape: _escape,
+        } => Ok(Some((
             lhs.as_ref(),
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
@@ -56,16 +64,138 @@ pub fn as_binary_components(
     }
 }
 
+/// The operands and the operator of the comparison `expr`: a binary
+/// comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`, IS, IS NOT), or a typed call
+/// that gives the same result as one. Each optimizer pass that reads a
+/// comparison reads it here, so that it sees both forms.
+pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
+    match expr {
+        ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
+            Some((lhs.as_ref(), *operator, rhs.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// The operator, operands and collation of `expr`, when it is a typed dialect's binary
+/// operator call.
+pub(crate) fn as_typed_operator(
+    expr: &ast::Expr,
+) -> Option<(ast::OperatorId, &ast::Expr, &ast::Expr, ast::CollationId)> {
+    let ast::Expr::Typed(typed) = expr else {
+        return None;
+    };
+    match typed.as_ref() {
+        ast::Typed::Op {
+            operator,
+            args,
+            input_collation,
+            ..
+        } => match args.as_slice() {
+            [lhs, rhs] => Some((*operator, lhs, rhs, *input_collation)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `scalar op ANY (ARRAY[element, ...])`, which is how a typed dialect writes `scalar IN (element,
+/// ...)`.
+pub(crate) struct TypedAnyOfList<'a> {
+    pub(super) operator: ast::OperatorId,
+    pub(super) scalar: &'a ast::Expr,
+    pub(super) elements: &'a [ast::Expr],
+    /// The collation that the operator's function uses.
+    pub(super) input_collation: ast::CollationId,
+}
+
+/// The parts of `expr` when it is `scalar op ANY (ARRAY[element, ...])` with a 1-D array.
+pub(crate) fn as_typed_any_of_list(expr: &ast::Expr) -> Option<TypedAnyOfList<'_>> {
+    let ast::Expr::Typed(typed) = expr else {
+        return None;
+    };
+    let ast::Typed::ScalarArrayOp {
+        operator,
+        any: true,
+        scalar,
+        array: ast::Expr::Typed(array),
+        input_collation,
+        ..
+    } = typed.as_ref()
+    else {
+        return None;
+    };
+    match array.as_ref() {
+        ast::Typed::Array {
+            elements,
+            multidims: false,
+            ..
+        } => Some(TypedAnyOfList {
+            operator: *operator,
+            scalar,
+            elements,
+            input_collation: *input_collation,
+        }),
+        _ => None,
+    }
+}
+
+/// The left operand and the values of an IN list: SQLite's `x IN (value, ...)`, or the form that
+/// [as_typed_any_of_list] reads.
+pub(crate) fn in_list_operands(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&ast::Expr>)> {
+    match expr {
+        // The caller reads NOT from its constraint.
+        ast::Expr::InList {
+            lhs,
+            not: _not,
+            rhs,
+        } => Some((
+            lhs.as_ref(),
+            rhs.iter().map(|value| value.as_ref()).collect(),
+        )),
+        _ => as_typed_any_of_list(expr).map(|list| (list.scalar, list.elements.iter().collect())),
+    }
+}
+
 /// Recursively unwrap parentheses from an expression
 /// e.g. (((t.x > 5))) -> t.x > 5
 pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     match expr {
-        ast::Expr::Column { .. } => Ok(expr),
+        ast::Expr::Column {
+            database: _database,
+            table: _table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => Ok(expr),
         ast::Expr::Parenthesized(exprs) => match exprs.len() {
             1 => unwrap_parens(exprs.first().unwrap()),
             _ => Ok(expr), // If the expression is e.g. (x, y), as used in e.g. (x, y) IN (SELECT ...), return as is.
         },
         _ => Ok(expr),
+    }
+}
+
+/// Returns the fields of the left side of `lhs IN (subquery)`, or `lhs` alone.
+/// Example: `a` and `b` for `(a, b)`, or for the typed row node of `ROW(a, b)`.
+pub(crate) fn in_operand_columns(lhs: &ast::Expr) -> Result<Vec<&ast::Expr>> {
+    Ok(match unwrap_parens(lhs)? {
+        ast::Expr::Parenthesized(exprs) => exprs.iter().map(|e| e.as_ref()).collect(),
+        ast::Expr::Typed(node) => match node.as_ref() {
+            ast::Typed::Row { args, .. } => args.iter().collect(),
+            _ => vec![lhs],
+        },
+        expr => vec![expr],
+    })
+}
+
+/// The name, as written, of `expr` if it is a column reference: `X` in
+/// `t.X`, `(X)` or `X COLLATE nocase`.
+pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {
+    match skip_parens_and_collate(expr) {
+        ast::Expr::Id(name)
+        | ast::Expr::Qualified(_, name)
+        | ast::Expr::DoublyQualified(_, _, name) => Some(name),
+        _ => None,
     }
 }
 
@@ -81,12 +211,23 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
 /// evaluator, the condition emitter, and the index-seek guard in the
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
-    match expr {
+    match skip_parens_and_collate(expr) {
         ast::Expr::Literal(ast::Literal::True) => Some(true),
         ast::Expr::Literal(ast::Literal::False) => Some(false),
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => truth_test_rhs(&exprs[0]),
-        ast::Expr::Collate(inner, _) => truth_test_rhs(inner),
         _ => None,
+    }
+}
+
+/// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
+/// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
+/// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.
+pub fn skip_parens_and_collate(mut expr: &ast::Expr) -> &ast::Expr {
+    loop {
+        match expr {
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => expr = &exprs[0],
+            ast::Expr::Collate(inner, _) => expr = inner,
+            _ => return expr,
+        }
     }
 }
 

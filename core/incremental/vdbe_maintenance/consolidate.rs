@@ -1,12 +1,12 @@
 use super::stream::{open_ephemeral_delta, EphemeralDelta};
 use crate::alloc::TursoIteratorExt;
+use crate::ast::SortOrder;
 use crate::schema::PseudoCursorType;
 use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
-use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, SorterOpenData};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, Insn, SorterOpenData};
 use crate::Result;
-use turso_parser::ast::SortOrder;
 
 /// A delta in which every distinct row appears once, with the sum of its
 /// weights, and no row has weight zero.
@@ -151,8 +151,6 @@ pub(super) fn consolidate_delta(
     let group_weight_reg = group_start + output.weight_column;
     let weight_reg = program.alloc_register();
     let zero_reg = program.alloc_register();
-    let output_rowid_reg = program.alloc_register();
-    let output_record_reg = program.alloc_register();
     let flush_return_reg = program.alloc_register();
     program.emit_int(0, group_open_reg);
     program.emit_int(0, zero_reg);
@@ -267,25 +265,7 @@ pub(super) fn consolidate_delta(
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg: output_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(group_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(output_record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: output_rowid_reg,
-        record_reg: output_record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, group_start);
     program.preassign_label_to_next_insn(flush_return_label);
     program.emit_insn(Insn::Return {
         return_reg: flush_return_reg,

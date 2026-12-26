@@ -64,6 +64,102 @@ fn indexed_average_for_one_outer_row_stays_a_subquery() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keep the index search when the search uses a unique key of the outer
+/// table. All calls together then read each inner row at most one time, while
+/// group-first reads every inner row to build its grouped table.
+#[test]
+fn indexed_count_per_unique_outer_key_stays_a_subquery() -> anyhow::Result<()> {
+    let database = TempDatabase::new_with_rusqlite(
+        "CREATE TABLE outer_rows(id INTEGER PRIMARY KEY, code INT UNIQUE)",
+    );
+    let connection = database.connect_limbo();
+    connection.execute("CREATE TABLE inner_rows(outer_id INT, code INT)")?;
+    connection.execute("CREATE INDEX inner_rows_outer_id ON inner_rows(outer_id)")?;
+    connection.execute("CREATE INDEX inner_rows_code ON inner_rows(code)")?;
+
+    let unique_key_queries = [
+        (
+            "SELECT id FROM outer_rows o
+             WHERE id % 100 = 0
+               AND (SELECT count(*) FROM inner_rows i WHERE i.outer_id = o.id) >= 3",
+            "inner_rows_outer_id (outer_id=?)",
+        ),
+        (
+            "SELECT (SELECT count(*) FROM inner_rows i WHERE i.code = o.code)
+             FROM outer_rows o",
+            "inner_rows_code (code=?)",
+        ),
+    ];
+    for (query, search) in unique_key_queries {
+        assert_that!(explain(&connection, query))
+            .named(format!("query plan of {query}"))
+            .has_step_containing("CORRELATED")
+            .has_step_containing(search)
+            .has_no_step_containing("scalar_subquery");
+    }
+    Ok(())
+}
+
+/// The cost comparison still decides when the correlated form can read more
+/// rows than group-first, or when statistics give the comparison real input.
+#[test]
+fn cost_comparison_decides_outside_the_unique_key_case() -> anyhow::Result<()> {
+    let database = TempDatabase::new_with_rusqlite(
+        "CREATE TABLE outer_rows(
+             id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, a INT, b INT, k INT, g INT,
+             UNIQUE(a, b))",
+    );
+    let connection = database.connect_limbo();
+    for sql in [
+        "CREATE UNIQUE INDEX outer_rows_code_binary ON outer_rows(code COLLATE BINARY)",
+        "CREATE UNIQUE INDEX outer_rows_k ON outer_rows(k) WHERE k > 0",
+        "CREATE TABLE inner_rows(outer_id INT, code TEXT COLLATE NOCASE, a INT, k INT, status INT)",
+        "CREATE INDEX inner_rows_outer_id ON inner_rows(outer_id)",
+        "CREATE INDEX inner_rows_code ON inner_rows(code)",
+        "CREATE INDEX inner_rows_a ON inner_rows(a)",
+        "CREATE INDEX inner_rows_k ON inner_rows(k)",
+        "CREATE TABLE analyzed_inner(outer_id INT)",
+        "CREATE INDEX analyzed_inner_outer_id ON analyzed_inner(outer_id)",
+        "INSERT INTO analyzed_inner VALUES (1), (2), (3)",
+        "ANALYZE analyzed_inner",
+        "CREATE TABLE groups(g INT)",
+    ] {
+        connection.execute(sql)?;
+    }
+
+    let count_in_where = |inner: &str, link: &str| {
+        format!(
+            "SELECT id FROM outer_rows o
+             WHERE id % 100 = 0 AND (SELECT count(*) FROM {inner} i WHERE {link}) >= 3"
+        )
+    };
+    let queries = [
+        // The unique index uses BINARY, but the search uses NOCASE, so 'a'
+        // and 'A' search for the same rows.
+        count_in_where("inner_rows", "i.code = o.code"),
+        // `a` alone is not unique.
+        count_in_where("inner_rows", "i.a = o.a"),
+        // A partial index is unique only for some rows.
+        count_in_where("inner_rows", "i.k = o.k"),
+        // The search does not use `status = 7`, but group-first can.
+        count_in_where("inner_rows", "i.outer_id = o.id AND i.status = 7"),
+        // ANALYZE stored a row count for the inner table.
+        count_in_where("analyzed_inner", "i.outer_id = o.id"),
+        // The middle query runs once for each row of `groups`.
+        "SELECT (SELECT count(*) FROM outer_rows o
+                 WHERE o.g = x.g
+                   AND (SELECT count(*) FROM inner_rows i WHERE i.outer_id = o.id) >= 3)
+         FROM groups x"
+            .to_string(),
+    ];
+    for query in queries {
+        assert_that!(explain(&connection, &query))
+            .named(format!("query plan of {query}"))
+            .has_step_containing("scalar_subquery");
+    }
+    Ok(())
+}
+
 /// A TPC-H Q2 query should compute its minimum values once.
 #[test]
 fn minimum_over_a_join_becomes_a_joined_table() -> anyhow::Result<()> {
@@ -160,6 +256,40 @@ fn indexed_correlated_exists_uses_a_semi_join() -> anyhow::Result<()> {
     assert_that!(details)
         .has_no_step_containing("CORRELATED")
         .has_step_containing("inner_rows_outer_id (outer_id=?)");
+    Ok(())
+}
+
+/// A comparison of `count(*)` with 0 or 1 that only asks whether a row
+/// matches becomes a semi-join or an anti-join that keeps the index search.
+/// A SQLite CAST in the inner WHERE cannot fail, so it keeps the rewrite.
+#[test]
+fn count_comparison_uses_a_semi_or_anti_join() -> anyhow::Result<()> {
+    let database =
+        TempDatabase::new_with_rusqlite("CREATE TABLE outer_rows(id INTEGER PRIMARY KEY)");
+    let connection = database.connect_limbo();
+    connection.execute("CREATE TABLE inner_rows(outer_id INT, value INT)")?;
+    connection.execute("CREATE INDEX inner_rows_outer_id ON inner_rows(outer_id)")?;
+
+    let count = "(SELECT count(*) FROM inner_rows i WHERE i.outer_id = o.id)";
+    let count_with_cast = "(SELECT count(*) FROM inner_rows i
+                            WHERE i.outer_id = o.id AND CAST(i.value AS INTEGER) > 2)";
+    for test in [
+        format!("{count} > 0"),
+        format!("1 <= {count}"),
+        format!("0 < {count}"),
+        format!("{count} = 0"),
+        format!("{count} <= 0"),
+        format!("{count_with_cast} > 0"),
+    ] {
+        let query = format!("SELECT id FROM outer_rows o WHERE id % 100 = 0 AND {test}");
+        assert_that!(explain(&connection, &query))
+            .named(format!("query plan of {query}"))
+            .has_no_step_containing("CORRELATED")
+            .has_no_step_containing("scalar_subquery")
+            // Join-first, the fallback, reads the inner table with a LEFT JOIN.
+            .has_no_step_containing("LEFT-JOIN")
+            .has_step_containing("inner_rows_outer_id (outer_id=?)");
+    }
     Ok(())
 }
 

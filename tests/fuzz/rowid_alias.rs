@@ -9,7 +9,7 @@ use sql_generation::{
         table::{Column, ColumnType, Table},
     },
 };
-use turso_parser::ast::ColumnConstraint;
+use turso_core::ast::ColumnConstraint;
 
 fn rng_from_time_or_env() -> (ChaCha8Rng, u64) {
     let seed = if let Ok(seed_str) = std::env::var("FUZZ_SEED") {
@@ -68,7 +68,7 @@ fn convert_to_no_rowid_alias(create_sql: &str) -> String {
 
 #[test]
 #[ignore]
-pub fn rowid_alias_differential_fuzz() {
+fn rowid_alias_differential_fuzz() {
     let (mut rng, seed) = rng_from_time_or_env();
     tracing::info!("rowid_alias_differential_fuzz seed: {}", seed);
 

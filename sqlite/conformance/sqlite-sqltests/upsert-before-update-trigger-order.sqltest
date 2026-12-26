@@ -1,0 +1,115 @@
+@database :memory:
+
+# ON CONFLICT DO UPDATE fires the BEFORE UPDATE triggers before it checks the
+# new row, as UPDATE does. The trigger changes column c of the row in the
+# table, and the CHECK reads the new value of c.
+test upsert-check-reads-column-that-before-trigger-changed {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, CHECK (b < c));
+    INSERT INTO t VALUES (1, 1, 10);
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN UPDATE t SET c = 3 WHERE a = new.a; END;
+    INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = 5;
+}
+expect error {
+    CHECK constraint failed: b < c
+}
+
+# The SET value fails the CHECK with the old value of c, but the trigger
+# changes c first.
+test upsert-check-passes-after-before-trigger-changes-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, CHECK (b < c));
+    INSERT INTO t VALUES (1, 1, 10);
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN UPDATE t SET c = 30 WHERE a = new.a; END;
+    INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET b = 20;
+    SELECT * FROM t;
+}
+expect {
+    1|20|30
+}
+
+test upsert-before-trigger-fires-before-not-null-check {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = NULL;
+}
+expect error {
+    trigger ran
+}
+
+test upsert-before-trigger-fires-before-check {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b CHECK (b >= 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = -1;
+}
+expect error {
+    trigger ran
+}
+
+# The trigger deletes the row, so the DO UPDATE does not write it, and does
+# not check the SET value.
+test upsert-before-trigger-deletes-row-before-check {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b CHECK (b >= 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN DELETE FROM t WHERE a = new.a; END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = -1;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# The trigger reads the generated column from the SET value. The row gets the
+# generated column from the value of c that the trigger wrote.
+test upsert-generated-column-reads-column-that-before-trigger-changed {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, g AS (b + c) STORED);
+    INSERT INTO t(a, b, c) VALUES (1, 1, 1);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN INSERT INTO log VALUES (new.g, new.c); UPDATE t SET c = 100 WHERE a = new.a; END;
+    INSERT INTO t(a, b, c) VALUES (1, 2, 2) ON CONFLICT (a) DO UPDATE SET b = 10;
+    SELECT a, b, c, g FROM t;
+    SELECT x, y FROM log;
+}
+expect {
+    1|10|100|110
+    11|1
+}
+
+# The table has no INTEGER PRIMARY KEY, so the rowid is not a column of the
+# table.
+test upsert-before-trigger-strict-table-set-rowid {
+    CREATE TABLE t(a INT PRIMARY KEY, b INT) STRICT;
+    INSERT INTO t VALUES (1, 1);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET rowid = 5, b = 3;
+    SELECT rowid, a, b FROM t;
+    SELECT x FROM log;
+}
+expect {
+    5|1|3
+    3
+}
+
+# The types of the generated columns are checked before the triggers fire,
+# as in UPDATE. On a STRICT table, a generated value of a wrong type fails
+# before the trigger can raise its own error or delete the row.
+test upsert-checks-generated-column-type-before-trigger {
+    CREATE TABLE t(a INT PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) STORED) STRICT;
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 10;
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}
+
+test upsert-checks-generated-column-type-before-trigger-deletes-row {
+    CREATE TABLE t(a INT PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) STORED) STRICT;
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN DELETE FROM t WHERE a = new.a; END;
+    INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 10;
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}

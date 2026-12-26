@@ -20,6 +20,7 @@ var (
 	ErrTursoDatabaseFull = errors.New("turso: database is full")
 	ErrTursoNotADb       = errors.New("turso: not a database")
 	ErrTursoCorrupt      = errors.New("turso: database is corrupt")
+	ErrTursoMismatch     = errors.New("turso: datatype mismatch")
 )
 
 // DefaultBusyTimeout is the default busy timeout in milliseconds (5 seconds).
@@ -44,6 +45,7 @@ const (
 	TURSO_DATABASE_FULL TursoStatusCode = 131
 	TURSO_NOTADB        TursoStatusCode = 132
 	TURSO_CORRUPT       TursoStatusCode = 133
+	TURSO_MISMATCH      TursoStatusCode = 135
 )
 
 type TursoType int32
@@ -256,6 +258,8 @@ func statusToError(status TursoStatusCode, msg string) error {
 		base = ErrTursoNotADb
 	case TURSO_CORRUPT:
 		base = ErrTursoCorrupt
+	case TURSO_MISMATCH:
+		base = ErrTursoMismatch
 	default:
 		// for unknown error codes, fallback to generic
 		base = ErrTursoGeneric

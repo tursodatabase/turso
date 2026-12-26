@@ -73,3 +73,29 @@ test default-in-where-errors {
 }
 expect error {
 }
+
+test default-in-the-first-values-list-of-a-compound-source-errors {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 10);
+    INSERT INTO t VALUES (1, DEFAULT) UNION ALL VALUES (2, 2);
+}
+expect error {
+    DEFAULT is only valid in INSERT VALUES
+}
+
+test default-in-a-later-values-list-of-a-compound-source-errors {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 10);
+    INSERT INTO t SELECT 1, 1 UNION ALL VALUES (2, DEFAULT);
+}
+expect error {
+    DEFAULT is only valid in INSERT VALUES
+}
+
+test default-in-each-row-of-multi-row-values {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 10, b INTEGER DEFAULT 20);
+    INSERT INTO t VALUES (1, DEFAULT, 1), (2, 2, DEFAULT);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10|1
+    2|2|20
+}

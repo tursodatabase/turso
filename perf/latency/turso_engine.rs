@@ -11,7 +11,7 @@ use turso::{Builder, Database, Value};
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     // One OS thread per connection, each with its own single-threaded tokio
     // runtime, mirroring the SQLite driver. A shared multi-thread runtime
     // does not work here: with the syscall IO backend nothing in a

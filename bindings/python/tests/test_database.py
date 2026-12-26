@@ -2604,3 +2604,16 @@ def test_batch_rejects_invalid_mode_and_statements():
     with pytest.raises(turso.ProgrammingError, match="one statement at a time"):
         conn.batch(["SELECT 1; SELECT 2"])
     conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_datatype_mismatch_raises_integrity_error(provider):
+    # CPython's sqlite3 raises IntegrityError for SQLITE_MISMATCH.
+    conn = connect(provider, ":memory:")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")
+    conn.execute("INSERT INTO t VALUES (1, 1)")
+    with pytest.raises(Exception) as excinfo:
+        conn.execute("UPDATE t SET id = NULL")
+    assert type(excinfo.value).__name__ == "IntegrityError"
+    assert "datatype mismatch" in str(excinfo.value)
+    conn.close()

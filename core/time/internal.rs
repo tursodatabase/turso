@@ -70,7 +70,7 @@ pub enum TimeField {
 }
 
 #[derive(strum_macros::Display, strum_macros::EnumString)]
-pub enum TimeRoundField {
+pub(super) enum TimeRoundField {
     #[strum(to_string = "millennium")]
     Millennium,
     #[strum(to_string = "century")]
@@ -115,12 +115,12 @@ impl Time {
         Self { inner: Utc::now() }
     }
 
-    pub fn into_blob(self) -> Value {
+    pub(super) fn into_blob(self) -> Value {
         let blob: [u8; 13] = self.into();
         Value::from_blob(blob.to_vec())
     }
 
-    pub fn fmt_iso(&self, offset_sec: i32) -> Result<String> {
+    pub(super) fn fmt_iso(&self, offset_sec: i32) -> Result<String> {
         if offset_sec == 0 {
             if self.inner.nanosecond() == 0 {
                 return Ok(self.inner.format("%FT%TZ").to_string());
@@ -140,37 +140,9 @@ impl Time {
         }
     }
 
-    pub fn fmt_datetime(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%F %T";
-
-        if offset_sec == 0 {
-            return Ok(self.inner.format(fmt).to_string());
-        }
-        // I do not see how this can error
-        let offset = &FixedOffset::east_opt(offset_sec).ok_or(TimeError::InvalidFormat)?;
-
-        let timezone_date = self.inner.with_timezone(offset);
-
-        Ok(timezone_date.format(fmt).to_string())
-    }
-
-    pub fn fmt_date(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%F";
-
-        if offset_sec == 0 {
-            return Ok(self.inner.format(fmt).to_string());
-        }
-        // I do not see how this can error
-        let offset = &FixedOffset::east_opt(offset_sec).ok_or(TimeError::InvalidFormat)?;
-
-        let timezone_date = self.inner.with_timezone(offset);
-
-        Ok(timezone_date.format(fmt).to_string())
-    }
-
-    pub fn fmt_time(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%T";
-
+    /// The time in the timezone `offset_sec` seconds east of UTC, formatted
+    /// with the chrono format string `fmt`.
+    pub fn fmt(&self, offset_sec: i32, fmt: &str) -> Result<String> {
         if offset_sec == 0 {
             return Ok(self.inner.format(fmt).to_string());
         }
@@ -183,12 +155,12 @@ impl Time {
     }
 
     /// Adjust the datetime to the offset
-    pub fn from_datetime(dt: DateTime<Utc>) -> Self {
+    pub(super) fn from_datetime(dt: DateTime<Utc>) -> Self {
         Self { inner: dt }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn time_date(
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn time_date(
         year: i32,
         month: i32,
         day: i64,
@@ -297,7 +269,7 @@ impl Time {
         }
     }
 
-    pub fn time_add_date(self, years: i32, months: i32, days: i64) -> Result<Self> {
+    pub(super) fn time_add_date(self, years: i32, months: i32, days: i64) -> Result<Self> {
         let mut dt: NaiveDateTime = self.into();
 
         match years.cmp(&0) {
@@ -339,49 +311,43 @@ impl Time {
         Ok(dt.into())
     }
 
-    pub fn get_second(&self) -> i64 {
+    pub(super) fn get_second(&self) -> i64 {
         self.inner.second() as i64
     }
 
-    pub fn get_nanosecond(&self) -> i64 {
+    pub(super) fn get_nanosecond(&self) -> i64 {
         self.inner.timestamp_subsec_nanos() as i64
     }
 
-    pub fn to_unix(&self) -> i64 {
+    pub(super) fn to_unix(&self) -> i64 {
         self.inner.timestamp()
     }
 
-    pub fn to_unix_milli(&self) -> i64 {
+    pub(super) fn to_unix_milli(&self) -> i64 {
         self.inner.timestamp_millis()
     }
 
-    pub fn to_unix_micro(&self) -> i64 {
+    pub(super) fn to_unix_micro(&self) -> i64 {
         self.inner.timestamp_micros()
     }
 
-    pub fn to_unix_nano(&self) -> Option<i64> {
+    pub(super) fn to_unix_nano(&self) -> Option<i64> {
         self.inner.timestamp_nanos_opt()
     }
 
-    pub fn add_duration(&self, d: Duration) -> Option<Self> {
+    pub(super) fn add_duration(&self, d: Duration) -> Option<Self> {
         self.inner
             .checked_add_signed(d.inner)
             .map(|inner| Self { inner })
     }
 
-    pub fn sub_duration(&self, d: Duration) -> Self {
-        Self {
-            inner: self.inner - d.inner,
-        }
-    }
-
-    pub fn trunc_duration(&self, d: Duration) -> Result<Self> {
+    pub(super) fn trunc_duration(&self, d: Duration) -> Result<Self> {
         Ok(Self {
             inner: self.inner.duration_trunc(d.inner)?,
         })
     }
 
-    pub fn trunc_field(&self, field: TimeRoundField) -> Result<Option<Self>> {
+    pub(super) fn trunc_field(&self, field: TimeRoundField) -> Result<Option<Self>> {
         use TimeRoundField::*;
 
         let year: i32;
@@ -484,13 +450,13 @@ impl Time {
         Ok(Some(ret))
     }
 
-    pub fn round_duration(&self, d: Duration) -> Result<Self> {
+    pub(super) fn round_duration(&self, d: Duration) -> Result<Self> {
         Ok(Self {
             inner: self.inner.duration_round(d.inner)?,
         })
     }
 
-    pub fn time_get(&self, field: TimeField) -> Value {
+    pub(super) fn time_get(&self, field: TimeField) -> Value {
         use TimeField::*;
 
         match field {

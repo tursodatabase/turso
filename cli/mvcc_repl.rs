@@ -42,7 +42,7 @@ use turso_core::{
 };
 use turso_sqlite::SqliteDialect;
 
-pub fn run(path: &str, passive_checkpoint: bool) -> anyhow::Result<()> {
+pub(crate) fn run(path: &str, passive_checkpoint: bool) -> anyhow::Result<()> {
     let interactive_stdin = std::io::IsTerminal::is_terminal(&std::io::stdin());
     if interactive_stdin {
         println!("MVCC REPL");

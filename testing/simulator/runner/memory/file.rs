@@ -45,18 +45,18 @@ impl IOTracker {
     }
 }
 
-pub struct MemorySimFile {
+pub(super) struct MemorySimFile {
     // TODO: maybe have a pending queue which is fast to append
     // and then we just do a mem swap the pending with the callback to minimize lock contention on callback queue
-    pub(super) callbacks: CallbackQueue,
+    callbacks: CallbackQueue,
     pub(super) state: Arc<RefCell<FileState>>,
     // TODO: add fault map later here
     pub(super) closed: Cell<bool>,
     generation: Arc<AtomicU64>,
     opened_generation: u64,
     io_tracker: RefCell<IOTracker>,
-    pub rng: RefCell<ChaCha8Rng>,
-    pub latency_probability: u8,
+    rng: RefCell<ChaCha8Rng>,
+    latency_probability: u8,
     clock: Arc<SimulatorClock>,
     fault: Cell<bool>,
 }
@@ -87,7 +87,7 @@ impl MemorySimFile {
         }
     }
 
-    pub fn inject_fault(&self, fault: bool) {
+    pub(super) fn inject_fault(&self, fault: bool) {
         self.fault.set(fault);
     }
 
@@ -120,7 +120,7 @@ impl MemorySimFile {
         !self.closed.get() && self.opened_generation == self.generation.load(Ordering::Acquire)
     }
 
-    pub fn stats_table(&self) -> String {
+    pub(super) fn stats_table(&self) -> String {
         let io_tracker = self.io_tracker.borrow();
         let sum_calls = io_tracker.total_calls();
         let stats_table = [

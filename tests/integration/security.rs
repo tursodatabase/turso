@@ -1,9 +1,9 @@
 use std::sync::Arc;
+use turso_core::ast;
 use turso_core::security::roles::SessionRole;
 use turso_core::Connection;
 use turso_core::Database;
 use turso_core::MemoryIO;
-use turso_parser::ast;
 use turso_sqlite::SqliteDialect;
 
 #[test]
@@ -174,7 +174,7 @@ fn dialect_without_roles_refuses_role_owner_privilege_and_row_security_statement
         })
     };
     let privileges_on_table = || ast::GrantObjects::Relations {
-        privileges: vec![ast::Privilege::Select],
+        privileges: vec![ast::Privilege::Select.into()],
         on_sequences: false,
         relations: vec![table()],
     };

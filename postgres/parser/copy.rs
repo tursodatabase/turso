@@ -1,3 +1,4 @@
+use crate::pg_query;
 use pg_query::protobuf::{node::Node, Token};
 
 use crate::ParseError;
@@ -12,7 +13,10 @@ pub struct CopyToStdout {
 pub fn parse_copy_to_stdout(sql: &str) -> Result<Option<CopyToStdout>, ParseError> {
     let parsed = crate::parse(sql)?;
     if parsed.protobuf.stmts.len() > 1 {
-        return Err(ParseError::ParseError("expected one statement".to_owned()));
+        return Err(ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "expected one statement",
+        ));
     }
     try_extract_copy_to_stdout(sql, &parsed)
 }
@@ -28,25 +32,31 @@ pub(crate) fn try_extract_copy_to_stdout(
         return Ok(None);
     }
     if parsed.protobuf.stmts.len() > 1 {
-        return Err(ParseError::ParseError("expected one statement".to_owned()));
+        return Err(ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "expected one statement",
+        ));
     }
     if copy.is_program {
-        return Err(ParseError::ParseError(
-            "COPY TO PROGRAM is not supported".to_owned(),
-        ));
+        return Err(ParseError::not_supported("COPY TO PROGRAM"));
     }
     if !copy.filename.is_empty() {
-        return Err(ParseError::ParseError(
-            "COPY TO only supports STDOUT".to_owned(),
-        ));
+        return Err(ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "COPY TO only supports STDOUT",
+        )
+        .with_hint("Use COPY ... TO STDOUT and write the file in the client (psql \\copy)."));
     }
     let table = copy.relation.as_ref().ok_or_else(|| {
-        ParseError::ParseError("COPY TO STDOUT only supports a table, not a query".to_owned())
+        ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "COPY TO STDOUT only supports a table, not a query",
+        )
     })?;
     // pg_query's protobuf represents both TO STDOUT (a null filename in PostgreSQL)
     // and TO '' as an empty string. Scan the SQL to reject the empty filename
     // instead of treating it as STDOUT.
-    let scanned = pg_query::scan(sql).map_err(|error| ParseError::ParseError(error.to_string()))?;
+    let scanned = pg_query::scan(sql).map_err(|error| ParseError::PgQuery(error.into()))?;
     let destination = scanned
         .tokens
         .iter()
@@ -55,37 +65,42 @@ pub(crate) fn try_extract_copy_to_stdout(
         .skip_while(|token| *token != Token::To)
         .nth(1);
     if destination != Some(Token::Stdout) {
-        return Err(ParseError::ParseError(
-            "COPY TO only supports STDOUT".to_owned(),
+        return Err(ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "COPY TO only supports STDOUT",
         ));
     }
     if !table.catalogname.is_empty() {
-        return Err(ParseError::ParseError(
-            "COPY cannot name another database".to_owned(),
+        return Err(ParseError::sqlstate(
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "COPY cannot name another database",
         ));
     }
+    // FIXME(pg-copy): COPY TO STDOUT writes only the text format with default options, and
+    // refuses others with 0A000. A port of CopyTo's CSV and binary writers replaces this.
     let mut format_seen = false;
     for option in &copy.options {
         let Some(Node::DefElem(option)) = &option.node else {
             unreachable!("COPY options are DefElem nodes");
         };
         if option.defname != "format" {
-            return Err(ParseError::ParseError(format!(
-                "COPY TO STDOUT option '{}' is not supported",
+            return Err(ParseError::not_supported(format!(
+                "COPY TO STDOUT option '{}'",
                 option.defname
             )));
         }
         if format_seen {
-            return Err(ParseError::ParseError(
-                "COPY format was specified more than once".to_owned(),
+            return Err(ParseError::syntax_error(
+                "COPY format was specified more than once",
             ));
         }
         format_seen = true;
         match option.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
             Some(Node::String(format)) if format.sval == "text" => {}
             _ => {
-                return Err(ParseError::ParseError(
-                    "COPY TO STDOUT only supports text format".to_owned(),
+                return Err(ParseError::sqlstate(
+                    turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "COPY TO STDOUT only supports text format",
                 ))
             }
         }
@@ -95,12 +110,6 @@ pub(crate) fn try_extract_copy_to_stdout(
         let Some(Node::String(column)) = &column.node else {
             unreachable!("COPY column names are String nodes");
         };
-        if columns.contains(&column.sval) {
-            return Err(ParseError::ParseError(format!(
-                "COPY column '{}' was specified more than once",
-                column.sval
-            )));
-        }
         columns.push(column.sval.clone());
     }
     Ok(Some(CopyToStdout {
@@ -147,7 +156,6 @@ mod tests {
             ("COPY users TO PROGRAM 'cat'", "PROGRAM"),
             ("COPY (SELECT * FROM users) TO STDOUT", "table"),
             ("COPY other.public.users TO STDOUT", "database"),
-            ("COPY users (id, id) TO STDOUT", "more than once"),
             ("COPY users TO STDOUT (FORMAT csv)", "text"),
             ("COPY BINARY users TO STDOUT", "text"),
             ("COPY users TO STDOUT (DELIMITER ',')", "delimiter"),

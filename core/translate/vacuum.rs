@@ -1,10 +1,9 @@
 //! Translation of VACUUM statements to VDBE bytecode.
 
+use crate::ast::{Expr, Name, SubqueryType};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_vector_size, translate_expr, BindingBehavior,
-};
-use crate::translate::plan::{EvalAt, TableReferences};
+use crate::translate::expr::{expr_vector_size, translate_expr, BindScope};
+use crate::translate::plan::EvalAt;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -12,7 +11,6 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, Result, TEMP_DB_ID};
 use crate::{sync::Arc, LimboError};
-use turso_parser::ast::{Expr, Name, SubqueryType};
 
 /// Translate a VACUUM statement into VDBE bytecode.
 ///
@@ -27,7 +25,7 @@ use turso_parser::ast::{Expr, Name, SubqueryType};
 ///
 /// # Returns
 /// The modified program builder on success
-pub fn translate_vacuum(
+pub(super) fn translate_vacuum(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     schema_name: Option<&Name>,
@@ -37,29 +35,26 @@ pub fn translate_vacuum(
     let schema_name = schema_name.map_or_else(|| "main".to_string(), |n| n.as_str().to_string());
     match into {
         Some(dest_expr) => {
-            if connection.get_database_id_by_name(&schema_name)? == TEMP_DB_ID {
+            let source_db_id = connection.get_database_id_by_name(&schema_name)?;
+            if source_db_id == TEMP_DB_ID {
                 return Ok(());
             }
             let mut dest_expr = dest_expr.clone();
-            bind_and_rewrite_expr(
-                &mut dest_expr,
-                Some(&mut TableReferences::new(vec![], vec![])),
-                None,
-                resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
-            )?;
             let mut subqueries = Vec::new();
             plan_subqueries_in_expr_without_from_clause(
                 program,
                 &mut subqueries,
                 &mut dest_expr,
+                &BindScope::default(),
                 resolver,
                 &connection,
             )?;
             match &dest_expr {
                 Expr::SubqueryResult {
                     query_type: SubqueryType::RowValue { num_regs, .. },
-                    ..
+                    subquery_id: _subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
                 } if *num_regs != 1 => {
                     bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
                 }
@@ -80,6 +75,9 @@ pub fn translate_vacuum(
             }
             let dest_reg = program.alloc_register();
             translate_expr(program, None, &dest_expr, dest_reg, resolver)?;
+            // The statements that VacuumInto runs to read the source are nested, so they do
+            // not start a transaction. This one must, before VacuumInto reads anything.
+            program.begin_read_on_database(source_db_id, resolver)?;
             program.emit_insn(Insn::VacuumInto {
                 schema_name,
                 dest_reg,

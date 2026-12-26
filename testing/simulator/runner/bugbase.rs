@@ -22,35 +22,35 @@ const RUNS_PATH: &str = "runs.json";
 
 /// A bug is a run that has been identified as buggy.
 #[derive(Clone)]
-pub struct Bug {
+pub(crate) struct Bug {
     /// The seed of the bug.
-    pub seed: u64,
+    pub(crate) seed: u64,
 
     /// The plan of the bug.
     /// TODO: currently plan is only saved to the .sql file, and that is not deserializable yet
     /// so we cannot always store an interaction plan here
-    pub plan: Option<InteractionPlan>,
+    plan: Option<InteractionPlan>,
 
     /// The shrunk plan of the bug, if any.
-    pub shrunk_plan: Option<InteractionPlan>,
+    shrunk_plan: Option<InteractionPlan>,
 
     /// The runs of the bug.
-    pub runs: Vec<BugRun>,
+    pub(crate) runs: Vec<BugRun>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct BugRun {
+pub(crate) struct BugRun {
     /// Commit hash of the current version of Limbo.
-    pub hash: String,
+    hash: String,
     /// Timestamp of the run.
     #[serde(with = "chrono::serde::ts_seconds")]
-    pub timestamp: DateTime<Utc>,
+    timestamp: DateTime<Utc>,
     /// Error message of the run.
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
     /// Options
-    pub cli_options: SimulatorCLI,
+    pub(crate) cli_options: SimulatorCLI,
     /// Whether the run was a shrunk run.
-    pub shrunk: bool,
+    shrunk: bool,
 }
 
 impl Bug {
@@ -87,7 +87,7 @@ impl Bug {
         Ok(())
     }
 
-    pub fn last_cli_opts(&self) -> SimulatorCLI {
+    pub(crate) fn last_cli_opts(&self) -> SimulatorCLI {
         self.runs.last().unwrap().cli_options.clone()
     }
 }
@@ -177,7 +177,7 @@ impl BugBase {
         Ok(bug)
     }
 
-    pub fn load_bugs(&self) -> anyhow::Result<Vec<Bug>> {
+    pub(crate) fn load_bugs(&self) -> anyhow::Result<Vec<Bug>> {
         let seeds = self.bugs.keys().copied().collect::<Vec<_>>();
 
         seeds
@@ -230,7 +230,7 @@ impl BugBase {
         bug.save_to_path(&path)
     }
 
-    pub fn get_or_load_bug(&mut self, seed: u64) -> anyhow::Result<Option<&mut Bug>> {
+    pub(crate) fn get_or_load_bug(&mut self, seed: u64) -> anyhow::Result<Option<&mut Bug>> {
         // Check if the bug exists and is loaded
         let needs_loading = match self.bugs.get(&seed) {
             Some(Some(_)) => false,  // Already loaded
@@ -306,7 +306,7 @@ impl BugBase {
 impl BugBase {
     #[expect(dead_code)]
     /// Get the path to the bug base directory.
-    pub(crate) fn path(&self) -> &PathBuf {
+    fn path(&self) -> &PathBuf {
         &self.path
     }
 
@@ -318,14 +318,14 @@ impl BugBase {
 }
 
 impl BugBase {
-    pub(crate) fn get_current_commit_hash() -> anyhow::Result<String> {
+    fn get_current_commit_hash() -> anyhow::Result<String> {
         let git_dir = find_git_dir(current_dir()?).with_context(|| "should be a git repo")?;
         let hash =
             resolve_head(&git_dir).with_context(|| "should be able to get the commit hash")?;
         Ok(hash)
     }
 
-    pub(crate) fn get_limbo_project_dir() -> anyhow::Result<PathBuf> {
+    fn get_limbo_project_dir() -> anyhow::Result<PathBuf> {
         let git_dir = find_git_dir(current_dir()?).with_context(|| "should be a git repo")?;
         let workdir = git_dir
             .parent()

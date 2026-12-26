@@ -1,0 +1,108 @@
+@database :memory:
+
+# Regression tests for https://github.com/tursodatabase/turso/issues/11351
+#
+# A constraint error names the table as the CREATE TABLE statement wrote
+# its name, as SQLite does.
+#
+# The runner matches an error pattern without case. Each pattern starts with
+# (?-i), which makes the match exact.
+
+test not-null-error-on-insert-keeps-table-name-case {
+    CREATE TABLE Foo(a NOT NULL, b UNIQUE);
+    INSERT INTO Foo VALUES(NULL, 1);
+}
+expect error {
+    (?-i)NOT NULL constraint failed: Foo\.a
+}
+
+test not-null-error-on-update-keeps-table-name-case {
+    CREATE TABLE Foo(a NOT NULL, b UNIQUE);
+    INSERT INTO Foo VALUES(1, 1);
+    UPDATE foo SET a = NULL;
+}
+expect error {
+    (?-i)NOT NULL constraint failed: Foo\.a
+}
+
+test unique-error-on-insert-keeps-table-name-case {
+    CREATE TABLE Foo(a NOT NULL, b UNIQUE);
+    INSERT INTO Foo VALUES(1, 1);
+    INSERT INTO foo VALUES(1, 1);
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.b
+}
+
+test unique-error-on-update-keeps-table-name-case {
+    CREATE TABLE Foo(a NOT NULL, b UNIQUE);
+    INSERT INTO Foo VALUES(1, 1), (2, 2);
+    UPDATE foo SET b = 1 WHERE a = 2;
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.b
+}
+
+test rowid-primary-key-error-on-insert-keeps-table-name-case {
+    CREATE TABLE Foo(a INTEGER PRIMARY KEY, b);
+    INSERT INTO Foo VALUES(1, 1);
+    INSERT INTO foo VALUES(1, 1);
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.a
+}
+
+test rowid-primary-key-error-on-update-keeps-table-name-case {
+    CREATE TABLE Foo(a INTEGER PRIMARY KEY, b);
+    INSERT INTO Foo VALUES(1, 1), (2, 2);
+    UPDATE foo SET a = 1 WHERE a = 2;
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.a
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test primary-key-error-without-rowid-keeps-table-name-case {
+    CREATE TABLE Foo(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    INSERT INTO Foo VALUES(1, 1);
+    INSERT INTO foo VALUES(1, 1);
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.a, Foo\.b
+}
+
+test unique-error-in-upsert-keeps-table-name-case {
+    CREATE TABLE Foo(a INTEGER PRIMARY KEY, b UNIQUE);
+    INSERT INTO Foo VALUES(1, 1), (2, 2);
+    INSERT INTO foo VALUES(2, 9) ON CONFLICT(a) DO UPDATE SET b = 1;
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Foo\.b
+}
+
+test not-null-error-in-upsert-keeps-table-name-case {
+    CREATE TABLE Foo(a INTEGER PRIMARY KEY, b NOT NULL);
+    INSERT INTO Foo VALUES(1, 1);
+    INSERT INTO foo VALUES(1, 9) ON CONFLICT(a) DO UPDATE SET b = NULL;
+}
+expect error {
+    (?-i)NOT NULL constraint failed: Foo\.b
+}
+
+test unique-error-after-rename-has-new-table-name {
+    CREATE TABLE r(x, y TEXT PRIMARY KEY);
+    INSERT INTO r VALUES(1, 2);
+    ALTER TABLE r RENAME TO Rr;
+    INSERT INTO Rr VALUES(5, 2);
+}
+expect error {
+    (?-i)UNIQUE constraint failed: Rr\.y
+}
+
+test strict-type-error-keeps-table-name-case {
+    CREATE TABLE Foo(a INT) STRICT;
+    INSERT INTO foo VALUES('x');
+}
+expect error {
+    (?-i)cannot store TEXT value in INT column Foo\.a
+}

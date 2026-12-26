@@ -1,0 +1,72 @@
+@database :memory:
+
+# SQLite collects the rowids first and updates the rows in rowid order only
+# when a trigger fires for the UPDATE. A TEMP trigger for another statement
+# kind, or an UPDATE OF trigger on a column that the UPDATE does not assign,
+# leaves the UPDATE to write the rows in the order of the index that the
+# WHERE clause uses. The order decides which row OR IGNORE keeps.
+
+test update-or-ignore-temp-delete-trigger-updates-in-index-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    CREATE TEMP TRIGGER tr AFTER DELETE ON t BEGIN SELECT 1; END;
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|10|2.5
+    2|30|1.25
+}
+
+test update-or-ignore-temp-insert-trigger-updates-in-index-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|10|2.5
+    2|30|1.25
+}
+
+test update-or-ignore-temp-update-of-other-column-trigger-updates-in-index-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    CREATE TEMP TRIGGER tr AFTER UPDATE OF m ON t BEGIN SELECT 1; END;
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|10|2.5
+    2|30|1.25
+}
+
+test update-or-ignore-temp-update-trigger-updates-lowest-rowid-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    CREATE TEMP TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END;
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|30|2.5
+    2|20|1.25
+}
+
+test update-or-ignore-temp-update-of-assigned-column-trigger-updates-lowest-rowid-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    CREATE TEMP TRIGGER tr AFTER UPDATE OF u ON t BEGIN SELECT 1; END;
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|30|2.5
+    2|20|1.25
+}

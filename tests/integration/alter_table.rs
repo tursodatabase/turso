@@ -1,3 +1,4 @@
+use turso_core::ast;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::alter_table::{
     rewrite_select_table_refs, rewrite_view_sql_for_column_rename,
@@ -5,7 +6,6 @@ use turso_core::schema::alter_table::{
 use turso_core::schema::view::ViewColumnSchema;
 use turso_core::schema::BTreeTable;
 use turso_core::schema::Schema;
-use turso_parser::ast;
 
 fn schema_with_tables(create_table_sqls: &[&str]) -> Schema {
     let mut schema = Schema::new();
@@ -63,7 +63,7 @@ pub(crate) fn column_names(columns: &ViewColumnSchema) -> Vec<String> {
         .flat_columns()
         .unwrap()
         .iter()
-        .map(|column| column.name.clone().unwrap())
+        .map(|column| column.name.clone())
         .collect()
 }
 
@@ -255,7 +255,12 @@ fn test_rewrite_trigger_cmd_table_refs_cte_branch() {
         panic!("expected SELECT trigger command");
     };
 
-    rewrite_select_table_refs(select, "old", "new");
+    rewrite_select_table_refs(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        select,
+        "old",
+        "new",
+    );
 
     let Some(with_clause) = &select.with else {
         panic!("expected WITH clause");
@@ -291,7 +296,12 @@ fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
         panic!("expected SELECT trigger command");
     };
 
-    rewrite_select_table_refs(select, "old", "new");
+    rewrite_select_table_refs(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        select,
+        "old",
+        "new",
+    );
 
     let ast::OneSelect::Select { columns, .. } = &select.body.select else {
         panic!("expected SELECT core");

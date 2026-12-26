@@ -133,7 +133,7 @@ test('implicit connect', async () => {
 })
 
 test('on-disk db large inserts', async () => {
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     const db1 = await connect(path);
     await (await db1.prepare("CREATE TABLE t(x)")).run();
     await (await db1.prepare("INSERT INTO t VALUES (randomblob(10 * 4096 + 0))")).run();
@@ -162,7 +162,7 @@ test('on-disk db large inserts', async () => {
 // Root cause: on the browser main thread OPFS completions are delivered only
 // when control returns to the JS event loop, and `IO::step()` is a no-op there.
 // When the page cache fills mid-transaction the pager spills dirty pages to the
-// WAL, and `WalFile::append_frames_vectored` (core/storage/wal.rs) awaits that
+// WAL, and `WalFile::write_frames_before_commit` (core/storage/wal.rs) awaits that
 // write with a *synchronous* `io.drain_completions(...)` instead of yielding
 // `StepResult::IO`. That loop spins forever on the main thread — the hang.
 //
@@ -171,7 +171,7 @@ test('on-disk db large inserts', async () => {
 // the cache can hold. While the bug is present it hangs and fails via the
 // per-test timeout; it passes once the spill write becomes non-blocking.
 test('on-disk db cache spill during large write (OPFS insert hang repro)', { timeout: 60_000 }, async () => {
-    const path = `spill-${(Math.random() * 10000) | 0}.db`;
+    const path = `spill-${crypto.randomUUID()}.db`;
     const db = await connect(path);
     await db.exec("PRAGMA cache_size=200");
     await db.exec("PRAGMA cache_spill=ON");
@@ -199,7 +199,7 @@ test('on-disk db cache spill during large write (OPFS insert hang repro)', { tim
 })
 
 test('on-disk db', async () => {
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     const db1 = await connect(path);
     await db1.exec("CREATE TABLE t(x)");
     await db1.exec("INSERT INTO t VALUES (1), (2), (3)");
@@ -374,5 +374,18 @@ test('a whole number binds as INTEGER only inside the int64 range', async () => 
     expect(await stmt.get(2 ** 64)).toEqual({ type: "real", above_max: 1 });
     expect(await stmt.get(2 ** 63 - 1024)).toEqual({ type: "integer", above_max: 0 });
     expect(await stmt.get(-(2 ** 63))).toEqual({ type: "integer", above_max: 0 });
+    await db.close();
+})
+
+test('undefined binds as NULL and a value with no SQLite type is refused', async () => {
+    const db = await connect(":memory:");
+    const stmt = await db.prepare("SELECT typeof(?) AS a, typeof(?) AS b");
+    expect(await stmt.get(1, undefined)).toEqual({ a: "integer", b: "null" });
+    expect(await stmt.get([undefined, 1])).toEqual({ a: "null", b: "integer" });
+    for (const value of [new Date(0), { a: 1 }, new Map(), new ArrayBuffer(2), () => 1, Symbol("s")]) {
+        const error = await stmt.get(1, value).catch((e) => e);
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toBe("SQLite3 can only bind numbers, strings, bigints, buffers, and null");
+    }
     await db.close();
 })

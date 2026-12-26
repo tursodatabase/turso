@@ -1,9 +1,13 @@
 //! Generation context with RNG and coverage.
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
 use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use crate::ast::{Literal, Stmt};
+use crate::known_gap::KnownGap;
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -13,7 +17,126 @@ pub struct ScopedTable {
     pub table: Table,
     /// The qualifier used to prefix column references: either an alias (e.g. "t0")
     /// or the table name when no alias is assigned.
-    pub qualifier: String,
+    pub(crate) qualifier: String,
+}
+
+/// The transaction state that the statements generated so far leave the
+/// connection in. The generator reads it so that every transaction statement
+/// it emits is valid: no COMMIT without a transaction, no BEGIN inside one, and
+/// no RELEASE or ROLLBACK TO of a savepoint that does not exist.
+#[derive(Debug, Clone, Default)]
+pub struct TransactionState {
+    open: bool,
+    /// Whether SAVEPOINT, not BEGIN, opened the transaction. Then releasing
+    /// the outermost savepoint commits the transaction.
+    opened_by_savepoint: bool,
+    /// The open savepoints, outermost first.
+    savepoints: Vec<OpenSavepoint>,
+    /// The number used in the next savepoint name, so that names are unique.
+    next_savepoint_number: usize,
+    /// Whether `PRAGMA defer_foreign_keys` can be ON. The engines turn it off
+    /// when a transaction ends, and also after a statement in autocommit
+    /// mode, which this state does not see. So outside a transaction the
+    /// value can be ON when the engines have it OFF. In a transaction, only
+    /// a generated PRAGMA changes it. A COMMIT or RELEASE that fails leaves
+    /// the transaction and the pragma as they were, though `apply` took the
+    /// statement as the end of the transaction; [`Self::set_open`] then sets
+    /// the value to ON.
+    defers_foreign_keys: bool,
+}
+
+/// A savepoint that the transaction has open.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenSavepoint {
+    pub(crate) name: String,
+    /// Whether `PRAGMA defer_foreign_keys` could be ON when the savepoint
+    /// started (see [`KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite`]).
+    pub(crate) started_while_deferring: bool,
+}
+
+impl TransactionState {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn savepoints(&self) -> &[OpenSavepoint] {
+        &self.savepoints
+    }
+
+    pub(crate) fn defers_foreign_keys(&self) -> bool {
+        self.defers_foreign_keys
+    }
+
+    /// A savepoint name that no earlier SAVEPOINT used.
+    pub fn new_savepoint_name(&mut self) -> String {
+        let name = format!("sp{}", self.next_savepoint_number);
+        self.next_savepoint_number += 1;
+        name
+    }
+
+    /// Update the state for a generated statement, assuming it succeeds.
+    pub fn apply(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Begin => {
+                self.open = true;
+                self.opened_by_savepoint = false;
+            }
+            Stmt::Commit | Stmt::Rollback(None) => self.close(),
+            Stmt::Rollback(Some(name)) => {
+                // ROLLBACK TO keeps the named savepoint open and removes the
+                // newer ones. It does not change PRAGMA defer_foreign_keys.
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
+                    self.savepoints.truncate(position + 1);
+                }
+            }
+            Stmt::Savepoint(name) => {
+                if !self.open {
+                    self.open = true;
+                    self.opened_by_savepoint = true;
+                }
+                self.savepoints.push(OpenSavepoint {
+                    name: name.clone(),
+                    started_while_deferring: self.defers_foreign_keys,
+                });
+            }
+            Stmt::Release(name) => {
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
+                    self.savepoints.truncate(position);
+                }
+                if self.savepoints.is_empty() && self.opened_by_savepoint {
+                    self.close();
+                }
+            }
+            Stmt::PragmaDeferForeignKeys(Some(on)) => self.defers_foreign_keys = *on,
+            _ => {}
+        }
+    }
+
+    /// Set whether the connection has a transaction open. A statement can end
+    /// a transaction without a generated COMMIT or ROLLBACK, for example
+    /// through a conflict resolved with ROLLBACK, so a caller that executes
+    /// the statements calls this before generating each one.
+    pub fn set_open(&mut self, open: bool) {
+        if !open {
+            self.close();
+        } else if !self.open {
+            // A COMMIT or RELEASE failed, for example on deferred foreign key
+            // violations. The engines kept the transaction, and the pragma
+            // can still be ON.
+            self.open = true;
+            self.opened_by_savepoint = false;
+            self.defers_foreign_keys = true;
+        }
+    }
+
+    fn close(&mut self) {
+        if self.open {
+            self.defers_foreign_keys = false;
+        }
+        self.open = false;
+        self.opened_by_savepoint = false;
+        self.savepoints.clear();
+    }
 }
 
 /// Context for SQL generation.
@@ -32,7 +155,34 @@ pub struct Context {
     /// Counter for generating unique table aliases (t0, t1, t2, ...).
     alias_counter: usize,
     generated_correlated_subquery: bool,
+    /// A subquery expression (scalar, EXISTS or IN) was generated since the
+    /// last `take_generated_expression_subquery`.
+    generated_expression_subquery: bool,
+    transaction: TransactionState,
+    /// The most recent literals that INSERT values and UPDATE SET clauses
+    /// wrote to each column, keyed by table name and column name, newest
+    /// last, at most `STORED_LITERALS_PER_COLUMN` per column. A condition that
+    /// compares a column with one of them can match existing rows.
+    stored_literals: HashMap<(String, String), VecDeque<Literal>>,
+    /// The qualified names of the tables that an INSERT in a generated
+    /// trigger body writes. Such a body keeps its column list when the table
+    /// is dropped and created again with other columns.
+    trigger_insert_targets: HashSet<String>,
+    /// Whether the generator writes the body of a trigger now. The body
+    /// runs later, maybe in a transaction and for many rows of a statement.
+    writes_trigger_body: bool,
+    /// The declared type name of each column, such as `smallint` or
+    /// `varchar(8)`, keyed by qualified table name and column name. The schema
+    /// keeps only the type family, so value generation reads the range or
+    /// length limit of a column from here.
+    column_type_names: HashMap<(String, String), String>,
+    /// How often avoiding each known gap changed what the generator wrote,
+    /// so that a run shows what each avoidance costs in coverage.
+    avoided_gaps: BTreeMap<KnownGap, usize>,
 }
+
+/// How many stored literals the context keeps for each column.
+const STORED_LITERALS_PER_COLUMN: usize = 16;
 
 impl Context {
     /// Create a new context with a random seed.
@@ -51,11 +201,18 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            generated_expression_subquery: false,
+            trigger_insert_targets: HashSet::new(),
+            writes_trigger_body: false,
+            transaction: TransactionState::default(),
+            stored_literals: HashMap::new(),
+            column_type_names: HashMap::new(),
+            avoided_gaps: BTreeMap::new(),
         }
     }
 
     /// Get the current scope as a string.
-    pub fn current_scope(&self) -> &str {
+    pub(crate) fn current_scope(&self) -> &str {
         // Return a static string based on current origin
         match self.origin_stack.current() {
             Origin::Root => "root",
@@ -88,6 +245,8 @@ impl Context {
             Origin::RightJoin => "right_join",
             Origin::FullJoin => "full_join",
             Origin::CrossJoin => "cross_join",
+            Origin::CommaJoin => "comma_join",
+            Origin::CountStar => "count_star",
             Origin::NaturalJoin => "natural_join",
             Origin::ParenthesizedJoin => "parenthesized_join",
             Origin::CompoundUnion => "compound_union",
@@ -128,22 +287,22 @@ impl Context {
     }
 
     /// Get the current subquery depth.
-    pub fn subquery_depth(&self) -> usize {
+    pub(crate) fn subquery_depth(&self) -> usize {
         self.subquery_depth
     }
 
     /// Record an expression kind (automatically tracked by origin).
-    pub fn record(&mut self, kind: ExprKind) {
+    pub(crate) fn record(&mut self, kind: ExprKind) {
         self.coverage.record_expr(&self.origin_stack, kind);
     }
 
     /// Record a statement kind.
-    pub fn record_stmt(&mut self, kind: StmtKind) {
+    pub(crate) fn record_stmt(&mut self, kind: StmtKind) {
         self.coverage.record_stmt(kind);
     }
 
     /// Run the closure under the given scope. Should only be used for generation
-    pub fn scope<T>(&mut self, origin: Origin, func: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn scope<T>(&mut self, origin: Origin, func: impl FnOnce(&mut Self) -> T) -> T {
         self.enter_scope(origin);
         let t = func(self);
         self.exit_scope();
@@ -181,7 +340,7 @@ impl Context {
     ///
     /// `tables` is an iterator of `(Table, Option<String>)` pairs that are
     /// pushed into the new frame before `func` runs. Pass `[]` for an empty frame.
-    pub fn with_table_scope<T>(
+    pub(crate) fn with_table_scope<T>(
         &mut self,
         tables: impl IntoIterator<Item = (Table, Option<String>)>,
         func: impl FnOnce(&mut Self) -> T,
@@ -198,7 +357,7 @@ impl Context {
     /// Push a table into the current (topmost) scope frame.
     ///
     /// `alias` is used as the qualifier when present; otherwise the table name is used.
-    pub fn push_table(&mut self, table: Table, alias: Option<String>) {
+    pub(crate) fn push_table(&mut self, table: Table, alias: Option<String>) {
         let qualifier = alias.unwrap_or_else(|| table.name.clone());
         let scoped = ScopedTable { table, qualifier };
         if let Some(frame) = self.table_scope.last_mut() {
@@ -207,17 +366,17 @@ impl Context {
     }
 
     /// Returns the tables visible in the current (topmost) scope frame.
-    pub fn tables_in_scope(&self) -> &[ScopedTable] {
+    pub(crate) fn tables_in_scope(&self) -> &[ScopedTable] {
         self.table_scope.last().map_or(&[], |f| f.as_slice())
     }
 
     /// Returns true if more than one table is in the current scope (i.e. a join).
-    pub fn has_multiple_tables(&self) -> bool {
+    pub(crate) fn has_multiple_tables(&self) -> bool {
         self.tables_in_scope().len() > 1
     }
 
     /// Generate the next unique table alias (t0, t1, t2, ...).
-    pub fn next_table_alias(&mut self) -> String {
+    pub(crate) fn next_table_alias(&mut self) -> String {
         let alias = format!("t{}", self.alias_counter);
         self.alias_counter += 1;
         alias
@@ -225,7 +384,7 @@ impl Context {
 
     /// Returns the tables from the outer scope frame (one level up), if any.
     /// Useful for future correlated subquery support.
-    pub fn outer_tables(&self) -> Option<&[ScopedTable]> {
+    pub(crate) fn outer_tables(&self) -> Option<&[ScopedTable]> {
         if self.table_scope.len() >= 2 {
             Some(&self.table_scope[self.table_scope.len() - 2])
         } else {
@@ -233,12 +392,28 @@ impl Context {
         }
     }
 
-    pub fn record_correlated_subquery(&mut self) {
+    pub(crate) fn record_correlated_subquery(&mut self) {
         self.generated_correlated_subquery = true;
     }
 
     pub fn take_generated_correlated_subquery(&mut self) -> bool {
         std::mem::take(&mut self.generated_correlated_subquery)
+    }
+
+    pub(crate) fn record_expression_subquery(&mut self) {
+        self.generated_expression_subquery = true;
+    }
+
+    pub fn take_generated_expression_subquery(&mut self) -> bool {
+        std::mem::take(&mut self.generated_expression_subquery)
+    }
+
+    pub(crate) fn transaction(&self) -> &TransactionState {
+        &self.transaction
+    }
+
+    pub fn transaction_mut(&mut self) -> &mut TransactionState {
+        &mut self.transaction
     }
 
     /// Get a reference to the coverage data.
@@ -251,20 +426,133 @@ impl Context {
         std::mem::take(&mut self.coverage)
     }
 
+    /// Record that avoiding `gap` changed a choice of the generator: it
+    /// left out a candidate or replaced a value it had drawn. Recording does
+    /// not use the RNG.
+    pub(crate) fn record_avoided_gap(&mut self, gap: KnownGap) {
+        *self.avoided_gaps.entry(gap).or_default() += 1;
+    }
+
+    /// Remember that a generated trigger body inserts into `table`, a
+    /// qualified table name.
+    pub(crate) fn remember_trigger_insert_target(&mut self, table: String) {
+        self.trigger_insert_targets.insert(table);
+    }
+
+    /// Whether a generated trigger body inserts into `table`, a qualified
+    /// table name.
+    pub(crate) fn trigger_inserts_into(&self, table: &str) -> bool {
+        self.trigger_insert_targets.contains(table)
+    }
+
+    /// Run `func` while the generator writes the body of a trigger.
+    pub(crate) fn in_trigger_body<T>(&mut self, func: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.writes_trigger_body, true);
+        let result = func(self);
+        self.writes_trigger_body = outer;
+        result
+    }
+
+    /// Whether the generator writes the body of a trigger now.
+    pub(crate) fn writes_trigger_body(&self) -> bool {
+        self.writes_trigger_body
+    }
+
+    /// How often avoiding `gap` changed a choice of the generator.
+    pub fn avoided_gap_count(&self, gap: KnownGap) -> usize {
+        self.avoided_gaps.get(&gap).copied().unwrap_or(0)
+    }
+
     // RNG methods
 
     /// Generate a random boolean.
-    pub fn gen_bool(&mut self) -> bool {
+    pub(crate) fn gen_bool(&mut self) -> bool {
         self.rng.random()
     }
 
+    /// Record a literal that an INSERT or UPDATE writes to `column` of
+    /// `table`. Recording does not use the RNG, so it does not change which
+    /// statements a seed generates.
+    pub(crate) fn remember_stored_literal(&mut self, table: &str, column: &str, literal: &Literal) {
+        if matches!(literal, Literal::Null) {
+            return;
+        }
+        let stored = self
+            .stored_literals
+            .entry((table.to_string(), column.to_string()))
+            .or_default();
+        if stored.len() == STORED_LITERALS_PER_COLUMN {
+            stored.pop_front();
+        }
+        stored.push_back(literal.clone());
+    }
+
+    /// Pick one of the recent literals written to `column` of `table`, if any.
+    pub(crate) fn choose_stored_literal(&mut self, table: &str, column: &str) -> Option<Literal> {
+        let key = (table.to_string(), column.to_string());
+        let count = self.stored_literals.get(&key).map_or(0, VecDeque::len);
+        if count == 0 {
+            return None;
+        }
+        let index = self.gen_range(count);
+        self.stored_literals[&key].get(index).cloned()
+    }
+
+    /// Record the declared type name of `column` of the table with qualified
+    /// name `table`. CREATE TABLE and ALTER TABLE ADD COLUMN call this, and so
+    /// can a caller that reads the types of an existing database.
+    pub fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
+        self.column_type_names.insert(
+            (table.to_string(), column.to_string()),
+            type_name.to_string(),
+        );
+    }
+
+    /// The declared type name of `column` of the table with qualified name
+    /// `table`, if it is known.
+    pub(crate) fn column_type_name(&self, table: &str, column: &str) -> Option<&str> {
+        self.column_type_names
+            .get(&(table.to_string(), column.to_string()))
+            .map(String::as_str)
+    }
+
+    /// Move the recorded column type names of a renamed table.
+    pub(crate) fn rename_table_type_names(&mut self, old_table: &str, new_table: &str) {
+        let moved: Vec<((String, String), String)> = self
+            .column_type_names
+            .iter()
+            .filter(|((table, _), _)| table == old_table)
+            .map(|((_, column), type_name)| {
+                ((new_table.to_string(), column.clone()), type_name.clone())
+            })
+            .collect();
+        self.column_type_names
+            .retain(|(table, _), _| table != old_table);
+        self.column_type_names.extend(moved);
+    }
+
+    /// Move the recorded type name of a renamed column.
+    pub(crate) fn rename_column_type_name(
+        &mut self,
+        table: &str,
+        old_column: &str,
+        new_column: &str,
+    ) {
+        if let Some(type_name) = self
+            .column_type_names
+            .remove(&(table.to_string(), old_column.to_string()))
+        {
+            self.set_column_type_name(table, new_column, &type_name);
+        }
+    }
+
     /// Generate a random boolean with the given probability of being true.
-    pub fn gen_bool_with_prob(&mut self, prob: f64) -> bool {
+    pub(crate) fn gen_bool_with_prob(&mut self, prob: f64) -> bool {
         self.rng.random_bool(prob)
     }
 
     /// Generate a random usize in the range [0, max).
-    pub fn gen_range(&mut self, max: usize) -> usize {
+    pub(crate) fn gen_range(&mut self, max: usize) -> usize {
         if max == 0 {
             0
         } else {
@@ -273,7 +561,7 @@ impl Context {
     }
 
     /// Generate a random usize in the range [min, max].
-    pub fn gen_range_inclusive(&mut self, min: usize, max: usize) -> usize {
+    pub(crate) fn gen_range_inclusive(&mut self, min: usize, max: usize) -> usize {
         if min >= max {
             min
         } else {
@@ -282,7 +570,7 @@ impl Context {
     }
 
     /// Generate a random i64 in the given range.
-    pub fn gen_i64_range(&mut self, min: i64, max: i64) -> i64 {
+    pub(crate) fn gen_i64_range(&mut self, min: i64, max: i64) -> i64 {
         if min >= max {
             min
         } else {
@@ -291,7 +579,7 @@ impl Context {
     }
 
     /// Generate a random f64 in the given range.
-    pub fn gen_f64_range(&mut self, min: f64, max: f64) -> f64 {
+    pub(crate) fn gen_f64_range(&mut self, min: f64, max: f64) -> f64 {
         if min >= max {
             min
         } else {
@@ -300,7 +588,7 @@ impl Context {
     }
 
     /// Select a random element from a slice.
-    pub fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+    pub(crate) fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
         if items.is_empty() {
             None
         } else {
@@ -312,7 +600,7 @@ impl Context {
     /// Select a random index based on weights.
     ///
     /// Returns `None` if all weights are zero (no valid options).
-    pub fn weighted_index(&mut self, weights: &[u32]) -> Option<usize> {
+    pub(crate) fn weighted_index(&mut self, weights: &[u32]) -> Option<usize> {
         let total: u32 = weights.iter().sum();
         if total == 0 {
             return None;
@@ -333,7 +621,7 @@ impl Context {
     /// clamped to `1..=items.len()`.
     ///
     /// Returns elements in their original order (stable selection).
-    pub fn subsequence<T: Clone>(
+    pub(crate) fn subsequence<T: Clone>(
         &mut self,
         items: &[T],
         range: std::ops::RangeInclusive<usize>,
@@ -375,7 +663,7 @@ impl Context {
     ///
     /// Uses the anarchist readable name generator to create human-readable
     /// names like "happy_elephant" or "swift_falcon".
-    pub fn gen_readable_name(&mut self) -> String {
+    fn gen_readable_name(&mut self) -> String {
         readable_name_custom("_", &mut self.rng).replace('-', "_")
     }
 
@@ -386,7 +674,7 @@ impl Context {
     ///
     /// # Panics
     /// Panics if unable to find a unique name after 1,000,000 attempts.
-    pub fn gen_unique_name(
+    pub(crate) fn gen_unique_name(
         &mut self,
         prefix: &str,
         existing: &std::collections::HashSet<String>,
@@ -409,7 +697,7 @@ impl Context {
     ///
     /// # Panics
     /// Panics if unable to find a unique name after 1,000,000 attempts.
-    pub fn gen_unique_name_excluding(
+    pub(crate) fn gen_unique_name_excluding(
         &mut self,
         prefix: &str,
         existing: &std::collections::HashSet<String>,

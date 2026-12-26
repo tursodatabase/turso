@@ -1,9 +1,9 @@
+use crate::ast::{Expr, Operator, TableInternalId, UnaryOperator};
 use crate::{turso_assert, turso_assert_greater_than};
-use turso_parser::ast::{Expr, Operator, TableInternalId, UnaryOperator};
 
 use crate::{
     translate::{
-        expr::{unwrap_parens, unwrap_parens_owned},
+        expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
         plan::WhereTerm,
     },
     util::exprs_are_equivalent,
@@ -17,7 +17,7 @@ use super::AvailableIndexes;
 /// For `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)`, the planner
 /// can use `a.x IN (1, 2)` and `b.y IN (1, 2)` to search each table.
 /// The original `OR` remains because the new filters also accept `(1, 1)`.
-pub(crate) fn rewrite_or_terms(
+pub(super) fn rewrite_or_terms(
     where_clause: &mut Vec<WhereTerm>,
     available_indexes: &AvailableIndexes,
 ) -> Result<()> {
@@ -238,19 +238,31 @@ fn sole_indexed_column(
 /// The column can be on either side of `=`.
 /// The value must be a numeric, text, BLOB, or Boolean literal.
 fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary(lhs, Operator::Equals, rhs) = unwrap_parens(expr).ok()? else {
+    let (lhs, Operator::Equals, rhs) = as_comparison(unwrap_parens(expr).ok()?)? else {
         return None;
     };
 
     let lhs_expr = unwrap_parens(lhs).ok()?;
     let rhs_expr = unwrap_parens(rhs).ok()?;
     match (lhs_expr, rhs_expr) {
-        (column @ Expr::Column { .. }, value) if literal_expr_can_be_copied(value) => {
-            Some((column, rhs))
-        }
-        (value, column @ Expr::Column { .. }) if literal_expr_can_be_copied(value) => {
-            Some((column, lhs))
-        }
+        (
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+            value,
+        ) if literal_expr_can_be_copied(value) => Some((column, rhs)),
+        (
+            value,
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+        ) if literal_expr_can_be_copied(value) => Some((column, lhs)),
         _ => None,
     }
 }
@@ -261,7 +273,7 @@ fn literal_expr_can_be_copied(expr: &Expr) -> bool {
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, value) => {
             matches!(
                 unwrap_parens(value),
-                Ok(Expr::Literal(turso_parser::ast::Literal::Numeric(_)))
+                Ok(Expr::Literal(crate::ast::Literal::Numeric(_)))
             )
         }
         _ => false,
@@ -271,8 +283,8 @@ fn literal_expr_can_be_copied(expr: &Expr) -> bool {
 /// Selects the literal types that the rewrite copies into a new `IN` filter.
 ///
 /// `NULL` cannot satisfy `=`. The rewrite leaves all other literal types in the original expression.
-fn literal_can_be_copied(literal: &turso_parser::ast::Literal) -> bool {
-    use turso_parser::ast::Literal;
+fn literal_can_be_copied(literal: &crate::ast::Literal) -> bool {
+    use crate::ast::Literal;
 
     matches!(
         literal,
@@ -347,8 +359,8 @@ fn rebuild_or_expr_from_list(mut branches: Vec<Expr>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::{self, Expr, Literal, Operator, TableInternalId};
     use crate::translate::plan::{JoinOrigin, WhereTerm, WhereTermOrigin};
-    use turso_parser::ast::{self, Expr, Literal, Operator, TableInternalId};
 
     #[test]
     fn common_and_terms_move_out_of_two_or_branches() -> Result<()> {

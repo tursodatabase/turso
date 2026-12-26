@@ -1,0 +1,65 @@
+@database :memory:
+
+# An UPDATE that scans an index must collect its rowids first when a UNIQUE
+# constraint of the table has ON CONFLICT REPLACE. Otherwise the REPLACE delete
+# removes entries from the scanned index while the scan runs.
+
+@cross-check-integrity
+test update-index-scan-column-unique-replace-deletes-scanned-row {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE ON CONFLICT REPLACE, a);
+    CREATE INDEX ta ON t(a);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+    UPDATE t SET u = 3 WHERE a <= 2;
+    SELECT * FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    2|3|2
+    ok
+}
+
+@cross-check-integrity
+test update-index-scan-column-unique-replace-updates-each-row-once {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE ON CONFLICT REPLACE, a);
+    CREATE INDEX ta ON t(a);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+    UPDATE t SET u = u - 1 WHERE a >= 2;
+    SELECT * FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    2|1|2
+    3|2|3
+    ok
+}
+
+@cross-check-integrity
+test update-index-scan-table-unique-replace-updates-each-row-once {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u, a, UNIQUE(u) ON CONFLICT REPLACE);
+    CREATE INDEX ta ON t(a);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+    UPDATE t SET u = u - 1 WHERE a >= 2;
+    SELECT * FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    2|1|2
+    3|2|3
+    ok
+}
+
+@cross-check-integrity
+test update-index-scan-unique-replace-index-updates-each-row-once {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u, a);
+    CREATE UNIQUE INDEX tu ON t(u);
+    CREATE INDEX ta ON t(a);
+    INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+    UPDATE OR REPLACE t SET u = u - 1 WHERE a >= 2;
+    SELECT * FROM t;
+    PRAGMA integrity_check;
+}
+expect {
+    2|1|2
+    3|2|3
+    ok
+}

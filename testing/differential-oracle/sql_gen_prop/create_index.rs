@@ -18,9 +18,9 @@ use crate::select::OrderDirection;
 #[derive(Debug, Clone)]
 pub struct CreateIndexProfile {
     /// Maximum number of columns in an index.
-    pub max_columns: usize,
+    max_columns: usize,
     /// Probability (0–100) that an index column is an expression instead of a plain column.
-    pub expression_probability: u32,
+    expression_probability: u32,
 }
 
 impl Default for CreateIndexProfile {
@@ -58,13 +58,13 @@ pub enum IndexColumnKind {
 /// A column or expression in an index definition.
 #[derive(Debug, Clone)]
 pub struct IndexColumn {
-    pub kind: IndexColumnKind,
-    pub direction: Option<OrderDirection>,
+    kind: IndexColumnKind,
+    direction: Option<OrderDirection>,
 }
 
 impl IndexColumn {
     /// Returns true if this index column is an expression (not a plain column).
-    pub fn is_expression(&self) -> bool {
+    fn is_expression(&self) -> bool {
         matches!(self.kind, IndexColumnKind::Expression(_))
     }
 }
@@ -92,11 +92,11 @@ impl fmt::Display for IndexColumn {
 // "both errored" as a pass and the fuzzer would silently burn
 // its statement budget.
 pub struct CreateIndexStatement {
-    pub index_name: String,
-    pub table_name: String,
-    pub columns: Vec<IndexColumn>,
-    pub unique: bool,
-    pub if_not_exists: bool,
+    index_name: String,
+    table_name: String,
+    columns: Vec<IndexColumn>,
+    unique: bool,
+    if_not_exists: bool,
 }
 
 impl fmt::Display for CreateIndexStatement {

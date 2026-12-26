@@ -1,41 +1,33 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
+use crate::ast::{self, Expr, UnaryOperator};
+use crate::dialect::{DialectOrdering, KeyRequirement};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
-use smallvec::SmallVec;
-use turso_parser::ast::{Expr, UnaryOperator};
 
 use crate::{
     function::ExternalCollation,
-    schema::Schema,
     sync::{Arc, LazyLock, RwLock, Weak},
     translate::{
         catalog::CatalogContext,
         emitter::Resolver,
-        expr::{
-            expr_type::{query_column_type, type_of, type_ordering, ExprType},
-            row_value_component_expr, row_value_len,
-        },
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
     },
-    type_ordering::TypeOrdering,
     types::ValueRef,
-    vdbe::hash_table::normalized_f64_bits,
     LimboError, Numeric, Result,
 };
 
 /// How two values compare.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum CollationSeq {
     /// SQLite's comparison: values of different kinds order as NULL, numbers,
     /// text, blobs; numbers compare numerically, blobs byte by byte, and two
     /// texts with the text collation.
     Text(TextCollation),
-    /// The order of a custom type, such as numeric's order by value. It
-    /// decides how every pair of values compares. A comparison gets it when an
-    /// operand's type has an order.
-    Type(TypeOrdering),
+    /// Compares two non-NULL keys with the typed dialect's comparison function.
+    /// The call can fail, so use [Self::try_compare].
+    Dialect(Arc<DialectOrdering>),
 }
 
 /// How two texts compare under SQLite's comparison.
@@ -71,7 +63,7 @@ struct CustomCollations {
 impl CollationSeq {
     pub const BINARY: Self = Self::Text(TextCollation::Binary);
     pub const NOCASE: Self = Self::Text(TextCollation::NoCase);
-    pub const RTRIM: Self = Self::Text(TextCollation::Rtrim);
+    pub(crate) const RTRIM: Self = Self::Text(TextCollation::Rtrim);
 
     pub fn new(collation: &str) -> crate::Result<Self> {
         TextCollation::new(collation).map(Self::Text)
@@ -86,62 +78,8 @@ impl CollationSeq {
         Self::BINARY
     }
 
-    /// The value [Self::to_bits] never returns for a built-in or locale
-    /// collation, so stored bits can use it for "no collation".
-    pub const NO_COLLATION_BITS: u16 = 0;
-
-    /// A compact number for the collation, for storing it in column flags and
-    /// aggregate state. A custom collation has none and gets
-    /// [Self::NO_COLLATION_BITS].
     #[inline]
-    pub const fn to_bits(self) -> u16 {
-        match self {
-            Self::Text(TextCollation::Binary) => 1,
-            Self::Text(TextCollation::NoCase) => 2,
-            Self::Text(TextCollation::Rtrim) => 3,
-            Self::Text(TextCollation::Locale(id)) => id.to_bits(),
-            Self::Text(TextCollation::Custom(_)) => Self::NO_COLLATION_BITS,
-            Self::Type(ordering) => Self::FIRST_TYPE_ORDERING_BITS + ordering as u16,
-        }
-    }
-
-    /// Type orderings take the numbers from here up to the first number of a
-    /// locale collation.
-    const FIRST_TYPE_ORDERING_BITS: u16 = 4;
-
-    /// The collation [Self::to_bits] turned into `bits`. Any other value,
-    /// including [Self::NO_COLLATION_BITS], is an error.
-    pub fn from_bits(bits: u16) -> Result<Self> {
-        match bits {
-            1 => Ok(Self::BINARY),
-            2 => Ok(Self::NOCASE),
-            3 => Ok(Self::RTRIM),
-            bits if (Self::FIRST_TYPE_ORDERING_BITS..LocaleCollationId::FIRST_STORAGE_BIT)
-                .contains(&bits) =>
-            {
-                let ordering = TypeOrdering::ALL
-                    .get(usize::from(bits - Self::FIRST_TYPE_ORDERING_BITS))
-                    .ok_or_else(|| {
-                        LimboError::InternalError(format!("no collation has the number {bits}"))
-                    })?;
-                Ok(Self::Type(*ordering))
-            }
-            bits if bits >= LocaleCollationId::FIRST_STORAGE_BIT
-                && LocaleCollationRegistry::global()
-                    .is_registered(LocaleCollationId::from_bits(bits)) =>
-            {
-                Ok(Self::Text(TextCollation::Locale(
-                    LocaleCollationId::from_bits(bits),
-                )))
-            }
-            bits => Err(LimboError::InternalError(format!(
-                "no collation has the number {bits}"
-            ))),
-        }
-    }
-
-    #[inline]
-    pub const fn is_custom(self) -> bool {
+    pub(crate) const fn is_custom(&self) -> bool {
         matches!(self, Self::Text(TextCollation::Custom(_)))
     }
 
@@ -149,48 +87,55 @@ impl CollationSeq {
     /// get the same hash. A custom collation is an arbitrary callback, so
     /// queries that compare with one must not use a hash table.
     #[inline]
-    pub const fn can_hash(self) -> bool {
-        !self.is_custom()
+    pub(crate) const fn can_hash(&self) -> bool {
+        !self.is_custom() && !matches!(self, Self::Dialect(_))
     }
 
-    pub fn name(self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Self::Text(collation) => collation.name(),
-            Self::Type(ordering) => ordering.name().to_string(),
+            Self::Dialect(ordering) => {
+                let function = ordering.order.compare;
+                let function = function.expect("a dialect order has a comparison function");
+                format!("function {}", function.0)
+            }
         }
     }
 
-    /// Orders two values. With a type's order, as the type orders them.
-    /// Otherwise values of different kinds order as NULL, numbers, text,
-    /// blobs, and two texts compare with the text collation.
+    /// Orders two values. Values of different kinds order as NULL, numbers,
+    /// text, blobs, and two texts compare with the text collation.
+    /// Panics for a typed dialect's order. Use [Self::try_compare] for it.
     #[inline(always)]
-    pub fn compare(self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
+    pub fn compare(&self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
         match (self, lhs, rhs) {
-            (Self::Type(ordering), _, _) => ordering.compare(lhs, rhs),
             (Self::Text(collation), ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
                 collation.compare_strings(lhs.as_str(), rhs.as_str())
             }
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
+            (Self::Dialect(_), _, _) => {
+                unreachable!("a dialect comparison can fail: use CollationSeq::try_compare")
+            }
         }
     }
 
-    /// [Self::compare] for the two sides of a comparison operator, which
-    /// fails where the type's [TypeOrdering::compare_operands] does.
+    /// [Self::compare] that returns a dialect comparison function's error.
     #[inline(always)]
-    pub fn compare_operands(self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
+    pub(crate) fn try_compare(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
         match self {
-            Self::Type(ordering) => ordering.compare_operands(lhs, rhs),
             Self::Text(_) => Ok(self.compare(lhs, rhs)),
+            Self::Dialect(ordering) => ordering.compare(lhs, rhs),
         }
     }
 
     /// Feeds `value` to `hasher` so that values that [Self::compare] calls
     /// equal hash the same. Integers hash like the equal REAL, so 10 and 10.0
     /// land in the same bucket.
-    pub fn hash_value(self, value: ValueRef, hasher: &mut impl Hasher) {
+    pub(crate) fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
         let collation = match self {
-            Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
+            Self::Dialect(_) => {
+                unreachable!("a hash table never has a dialect key: see CollationSeq::can_hash")
+            }
         };
         const NULL_HASH: u8 = 0;
         const INT_HASH: u8 = 1;
@@ -203,7 +148,7 @@ impl CollationSeq {
                 let f = i as f64;
                 if (f as i64) == i && f.is_finite() {
                     hasher.write_u8(FLOAT_HASH);
-                    hasher.write(&normalized_f64_bits(f).to_le_bytes());
+                    hasher.write(&crate::Double::new(f).canonical_bits().to_le_bytes());
                 } else {
                     // The REAL would lose precision, so no REAL can equal this integer.
                     hasher.write_u8(INT_HASH);
@@ -212,7 +157,7 @@ impl CollationSeq {
             }
             ValueRef::Numeric(Numeric::Float(f)) => {
                 hasher.write_u8(FLOAT_HASH);
-                hasher.write(&normalized_f64_bits(f64::from(f)).to_le_bytes());
+                hasher.write(&f.canonical_bits().to_le_bytes());
             }
             ValueRef::Text(text) => {
                 hasher.write_u8(TEXT_HASH);
@@ -243,7 +188,7 @@ impl TextCollation {
         external
     }
 
-    pub const fn is_custom(self) -> bool {
+    pub(crate) const fn is_custom(self) -> bool {
         matches!(self, Self::Custom(_))
     }
 
@@ -257,7 +202,7 @@ impl TextCollation {
 
     /// The collation named in a COLLATE clause.
     pub fn new(collation: &str) -> crate::Result<Self> {
-        match crate::util::normalize_ident(collation).as_str() {
+        match crate::util::fold_ascii_case(collation).as_ref() {
             "binary" => return Ok(Self::Binary),
             "nocase" => return Ok(Self::NoCase),
             "rtrim" => return Ok(Self::Rtrim),
@@ -364,24 +309,13 @@ impl std::fmt::Display for CollationSeq {
 pub struct LocaleCollationId(u16);
 
 impl LocaleCollationId {
-    const FIRST_STORAGE_BIT: u16 =
-        CollationSeq::FIRST_TYPE_ORDERING_BITS + TypeOrdering::ALL.len() as u16;
-
     fn from_index(index: usize) -> Result<Self> {
-        if index > (u16::MAX - Self::FIRST_STORAGE_BIT) as usize {
+        if index > u16::MAX as usize {
             return Err(crate::LimboError::ParseError(
                 "too many locale collation sequences".to_string(),
             ));
         }
         Ok(Self(index as u16))
-    }
-
-    const fn from_bits(bits: u16) -> Self {
-        Self(bits - Self::FIRST_STORAGE_BIT)
-    }
-
-    const fn to_bits(self) -> u16 {
-        self.0 + Self::FIRST_STORAGE_BIT
     }
 }
 
@@ -456,10 +390,6 @@ impl LocaleCollationRegistry {
         })
     }
 
-    fn is_registered(&self, id: LocaleCollationId) -> bool {
-        (id.0 as usize) < self.collations.read().len()
-    }
-
     fn name(&self, id: LocaleCollationId) -> String {
         self.with_collation(id, |collation| collation.name.clone())
     }
@@ -491,7 +421,7 @@ impl LocaleCollationRegistry {
 ///    column; a column inside a function call, `||`, CASE or a subquery does
 ///    not. A column without a declared collation has BINARY.
 /// 3. Otherwise BINARY.
-pub fn comparison_collation(
+pub(super) fn comparison_collation(
     lhs: &Expr,
     rhs: &Expr,
     context: &ExprContext<'_, '_>,
@@ -502,15 +432,29 @@ pub fn comparison_collation(
 /// [comparison_collation] for `x IN (SELECT y ...)` and other comparisons
 /// whose operands belong to different queries, so each operand's columns are
 /// looked up in its own tables.
-pub fn comparison_collation_across_queries(
+fn comparison_collation_across_queries(
     lhs: &Expr,
     lhs_context: &ExprContext<'_, '_>,
     rhs: &Expr,
     rhs_context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
-    if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
-        return Ok(CollationSeq::Type(ordering));
+    if let Some(collation) = engine_order_of_typed_keys(
+        [(lhs, lhs_context), (rhs, rhs_context)],
+        KeyRequirement::Equality,
+    )? {
+        return Ok(collation);
     }
+    text_comparison_collation(lhs, lhs_context, rhs, rhs_context)
+}
+
+/// The text collation that `lhs` and `rhs` compare with, by rules 1 to 3 of
+/// [comparison_collation].
+fn text_comparison_collation(
+    lhs: &Expr,
+    lhs_context: &ExprContext<'_, '_>,
+    rhs: &Expr,
+    rhs_context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
     let catalog = lhs_context.catalog();
     let collation = if has_collate_operator(lhs) {
         expr_collation_if_any(lhs, lhs_context, catalog)?
@@ -528,11 +472,9 @@ pub fn comparison_collation_across_queries(
 }
 
 /// [comparison_collation_across_queries] for `x IN (SELECT ...)`, where the
-/// right operand is column `column` of `query`. The column's type is the one
-/// [query_column_type] gives it, which in a compound SELECT comes from every
-/// SELECT, not only from `rhs`, the column of the rightmost SELECT. `rhs`
-/// gives the text collation, as in SQLite.
-pub fn in_subquery_collation(
+/// right operand is column `column` of `query`. In a compound SELECT, the
+/// column of the rightmost SELECT gives the text collation, as in SQLite.
+pub(super) fn in_subquery_collation(
     lhs: &Expr,
     lhs_tables: Option<&TableReferences>,
     query: &Plan,
@@ -542,50 +484,62 @@ pub fn in_subquery_collation(
     let rhs = &query.select_result_columns()[column].expr;
     let lhs_context = ExprContext::new(lhs_tables, resolver);
     let rhs_context = ExprContext::new(Some(query.select_table_references()), resolver);
-    let types = [
-        type_of(lhs, &lhs_context.type_env()),
-        query_column_type(query, column, resolver),
-    ];
-    let has_collate = has_collate_operator(lhs) || has_collate_operator(rhs);
-    if let Some(ordering) = common_ordering(&types, resolver.schema(), has_collate)? {
-        return Ok(CollationSeq::Type(ordering));
+    if let Some(collation) = engine_order_of_typed_keys(
+        [(lhs, lhs_context), (rhs, rhs_context)],
+        KeyRequirement::Equality,
+    )? {
+        return Ok(collation);
     }
-    comparison_collation_across_queries(lhs, &lhs_context, rhs, &rhs_context)
+    text_comparison_collation(lhs, &lhs_context, rhs, &rhs_context)
 }
 
 /// The collation that `x IN (y1, ..., yN)` compares with. When x or any item
-/// has a type with an order, every comparison uses that order, so
-/// `'10.0' IN (n)` agrees with `'10.0' = n`. Otherwise the text collation is
-/// the one of x alone, as in SQLite.
-pub fn in_list_collation(
+/// has a dialect type with an order, every comparison uses that order.
+/// Otherwise the text collation is the one of x alone, as in SQLite.
+pub(super) fn in_list_collation(
     lhs: &Expr,
     rhs: &[Box<Expr>],
     context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
-    let operands = std::iter::once(lhs)
+    let keys = std::iter::once(lhs)
         .chain(rhs.iter().map(|item| item.as_ref()))
         .map(|expr| (expr, context));
-    if let Some(ordering) = common_type_ordering(operands)? {
-        return Ok(CollationSeq::Type(ordering));
+    if let Some(collation) = engine_order_of_typed_keys(keys, KeyRequirement::Equality)? {
+        return Ok(collation);
     }
     expr_text_collation(lhs, context, context.catalog()).map(CollationSeq::Text)
 }
 
 /// The collation of one expression, BINARY when it has none. Sort, grouping,
 /// DISTINCT, compound select, window partition and index keys use it. An
-/// expression whose type has an order uses that order.
-pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
-    if let Some(ordering) = common_type_ordering([(expr, context)])? {
-        return Ok(CollationSeq::Type(ordering));
+/// expression of a dialect type uses the order of that type.
+pub(super) fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
+    key_collation_for(expr, context, KeyRequirement::Equality)
+}
+
+/// [expr_collation] for a sort key. In a typed dialect, the key's type must have an order.
+/// Example: PostgreSQL rejects `ORDER BY x` when `x` is of type xml.
+pub(super) fn sort_key_collation(
+    expr: &Expr,
+    context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
+    key_collation_for(expr, context, KeyRequirement::Order)
+}
+
+fn key_collation_for(
+    expr: &Expr,
+    context: &ExprContext<'_, '_>,
+    need: KeyRequirement,
+) -> Result<CollationSeq> {
+    if let Some(ty) = context.dialect_type(expr)? {
+        return dialect_key_collation(context.catalog().typer(), ty, need);
     }
     expr_text_collation(expr, context, context.catalog()).map(CollationSeq::Text)
 }
 
 /// The text collation of an expression by SQLite's rules alone, BINARY when
-/// it has none. A subquery or view column stores it apart from the order of
-/// its type (see `Column::text_collation`), so that `CAST(col AS text)` in the
-/// outer query, whose type has no order, compares with the text collation.
-pub(crate) fn expr_text_collation(
+/// it has none.
+pub(super) fn expr_text_collation(
     expr: &Expr,
     metadata: &impl ExprProperties,
     catalog: &CatalogContext<'_>,
@@ -599,48 +553,205 @@ pub(crate) fn expr_text_collation(
 /// arguments with the collation of the first argument that has one (functions
 /// marked `SQLITE_FUNC_NEEDCOLL`), and a compound SELECT compares a result
 /// column with the collation of the leftmost SELECT whose column has one.
-/// Each expression comes with the context its columns refer to. As in
-/// [comparison_collation], an expression whose type has an order decides.
-pub fn first_collation<'a, 'c, 's: 'c>(
+/// Each expression comes with the context its columns refer to. An expression
+/// of a dialect type with an order decides first.
+pub(crate) fn first_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)> + Clone,
 ) -> Result<CollationSeq> {
-    if let Some(ordering) = common_type_ordering(exprs.clone())? {
-        return Ok(CollationSeq::Type(ordering));
+    if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyRequirement::Equality)? {
+        return Ok(collation);
     }
     first_text_collation(exprs).map(CollationSeq::Text)
 }
 
 /// The collation that column `column` of a compound SELECT compares with,
-/// where `arms` are its SELECTs, by the rule of [first_collation]: a SELECT
-/// whose column has an order decides, so `SELECT n FROM t UNION SELECT 10`
-/// compares in numeric order and keeps one of `10.00` and `10`. Otherwise the
-/// text collation of the leftmost SELECT whose column has one, as in SQLite's
+/// where `arms` are its SELECTs. A SELECT or a row of a VALUES list whose
+/// column has a dialect type with an order decides. Otherwise the text
+/// collation of the leftmost SELECT whose column has one, as in SQLite's
 /// `multiSelectCollSeq`.
-pub fn compound_column_collation(
+pub(super) fn compound_column_collation(
     arms: &[&SelectPlan],
     column: usize,
     resolver: &Resolver,
 ) -> Result<CollationSeq> {
-    first_collation(compound_column_exprs(arms, column, resolver))
+    let values = compound_column_exprs(arms, column, resolver);
+    if let Some(collation) = engine_order_of_typed_keys(values, KeyRequirement::Equality)? {
+        return Ok(collation);
+    }
+    first_text_collation(compound_result_column_exprs(arms, column, resolver))
+        .map(CollationSeq::Text)
 }
 
-/// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,
-/// where `arms` are its SELECTs. The COLLATE applies to the column of every
-/// SELECT, so it is an error when any of them has a type that takes none, as
-/// in a comparison.
-pub fn compound_order_by_collation(
-    arms: &[&SelectPlan],
+/// Sets the types of a compound query's result columns in a typed dialect: each column is
+/// cast to the common type of the SELECTs. Resolves the common type left to right:
+/// the first two arms, then that type and the third arm, and so on.
+/// Example: `SELECT 1::int8 UNION SELECT 2.5::float8` has a double precision column.
+pub(super) fn unify_compound_columns(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    use crate::dialect::ResultListUse;
+    let operators: Vec<ast::CompoundOperator> = left.iter().map(|(_, op)| *op).collect();
+    let mut arms: Vec<&mut SelectPlan> = left
+        .iter_mut()
+        .map(|(select, _)| select)
+        .chain([right_most])
+        .collect();
+    // A VALUES arm already has its column types.
+    for arm in arms.iter_mut().filter(|arm| arm.values.is_empty()) {
+        let SelectPlan {
+            result_columns,
+            table_references,
+            ..
+        } = &mut **arm;
+        typing.finish_result_list(
+            result_columns,
+            ResultListUse::SetOperationArm,
+            table_references,
+        )?;
+    }
+    let columns = arms[0].result_columns.len();
+    for column in 0..columns {
+        let names: Vec<Option<compact_str::CompactString>> = arms
+            .iter()
+            .map(|arm| {
+                arm.result_columns[column]
+                    .name(&arm.table_references)
+                    .map(Into::into)
+            })
+            .collect();
+        let mut common = None;
+        // The column type at each UNION, INTERSECT or EXCEPT that removes duplicates.
+        let mut key_types: Vec<ast::ValueType> = Vec::new();
+        for last in 1..arms.len() {
+            let place = unify_place(operators[last - 1]);
+            let mut inputs: Vec<&mut Expr> = Vec::new();
+            let mut tables: Vec<Option<&TableReferences>> = Vec::new();
+            for arm in arms[..=last].iter_mut() {
+                push_column_inputs(arm, column, &mut inputs, &mut tables);
+            }
+            let ty = typing.unify(&mut inputs, &tables, place)?;
+            if operators[last - 1] != ast::CompoundOperator::UnionAll {
+                key_types.push(ty);
+            }
+            common = Some(ty);
+        }
+        let common = common.expect("a set operation has two arms or more");
+        // FIXME(pg-setop-tree): PostgreSQL removes duplicates in each operation's own column type.
+        // We convert every arm to the last type first, so two different values can become equal:
+        // `bigint UNION bigint UNION ALL double precision`. A plan node per operation fixes this.
+        if key_types
+            .iter()
+            .any(|key| (key.ty.id, key.collation) != (common.ty.id, common.collation))
+        {
+            return Err(LimboError::NotSupported(
+                "a set operation that removes duplicates before a later set operation changes the type of the column"
+                    .to_string(),
+            ));
+        }
+        for (arm, name) in arms.iter_mut().zip(names) {
+            let SelectPlan {
+                result_columns,
+                table_references,
+                ..
+            } = &mut **arm;
+            let result_column = &mut result_columns[column];
+            result_column.value_type = Some(common);
+            // A column that is cast to the common type keeps its name.
+            // Example: `SELECT a FROM t UNION SELECT 1.5` has a column `a`.
+            if result_column.name(table_references) != name.as_deref() {
+                result_column.implicit_column_name = name;
+                result_column.name_source = crate::translate::plan::NameSource::Text;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the [crate::dialect::StatementTyper::unify] kind for the inputs of `operator`.
+pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyKind {
+    use crate::dialect::UnifyKind;
+    match operator {
+        ast::CompoundOperator::Union => UnifyKind::Union,
+        ast::CompoundOperator::UnionAll => UnifyKind::UnionAll,
+        ast::CompoundOperator::Intersect => UnifyKind::Intersect,
+        ast::CompoundOperator::Except => UnifyKind::Except,
+    }
+}
+
+/// Adds the expressions that give column `column` of `select` its values to `inputs`, and
+/// their tables to `tables`. A VALUES list adds the value of each row.
+pub(super) fn push_column_inputs<'a>(
+    select: &'a mut SelectPlan,
     column: usize,
-    explicit_collation: TextCollation,
-    resolver: &Resolver,
-) -> Result<CollationSeq> {
-    common_ordering_of(compound_column_exprs(arms, column, resolver), true)?;
-    Ok(CollationSeq::Text(explicit_collation))
+    inputs: &mut Vec<&'a mut Expr>,
+    tables: &mut Vec<Option<&'a TableReferences>>,
+) {
+    let SelectPlan {
+        result_columns,
+        table_references,
+        values,
+        ..
+    } = select;
+    if values.is_empty() {
+        inputs.push(&mut result_columns[column].expr);
+        tables.push(Some(&*table_references));
+    } else {
+        for row in values.iter_mut() {
+            inputs.push(&mut *row[column]);
+            tables.push(Some(&*table_references));
+        }
+    }
 }
 
-/// Column `column` of every SELECT in `arms`, each with the context its
-/// columns refer to.
+/// Casts each VALUES column to the common type of its values, with the typer.
+/// Example: `VALUES (1), (1.5)` has a numeric column.
+#[allow(clippy::vec_box)]
+pub(super) fn unify_values_columns(
+    values: &mut [Vec<Box<Expr>>],
+    result_columns: &mut [crate::translate::plan::ResultSetColumn],
+    table_references: &TableReferences,
+    typing: &crate::translate::typing::StatementTypingState,
+) -> Result<()> {
+    for (column, result_column) in result_columns.iter_mut().enumerate() {
+        let mut inputs: Vec<&mut Expr> = values
+            .iter_mut()
+            .filter_map(|row| row.get_mut(column))
+            .map(|value| &mut **value)
+            .collect();
+        let tables = vec![Some(table_references); inputs.len()];
+        let common = typing.unify(&mut inputs, &tables, crate::dialect::UnifyKind::Values)?;
+        for value in inputs {
+            typing.finish_expr(
+                value,
+                crate::dialect::ExprClauseKind::ValuesRow,
+                Some(table_references),
+            )?;
+        }
+        result_column.value_type = Some(common);
+    }
+    Ok(())
+}
+
+/// Column `column` of every SELECT in `arms`, every row of a VALUES list
+/// included, each with the context its columns refer to.
 fn compound_column_exprs<'a, 's>(
+    arms: &'a [&'a SelectPlan],
+    column: usize,
+    resolver: &'a Resolver<'s>,
+) -> impl Iterator<Item = (&'a Expr, ExprContext<'a, 's>)> + Clone + 'a {
+    arms.iter().flat_map(move |select| {
+        let context = ExprContext::new(Some(&select.table_references), resolver);
+        select.column_exprs(column).map(move |expr| (expr, context))
+    })
+}
+
+/// The result column `column` of every SELECT in `arms`, each with the context
+/// its columns refer to. The result columns of a VALUES list hold placeholders
+/// that have no collation, so a COLLATE in a row of a VALUES list does not
+/// decide the collation of a compound SELECT.
+fn compound_result_column_exprs<'a, 's>(
     arms: &'a [&'a SelectPlan],
     column: usize,
     resolver: &'a Resolver<'s>,
@@ -655,7 +766,7 @@ fn compound_column_exprs<'a, 's>(
 
 /// The text collation of the first expression that has one, BINARY when none
 /// has.
-pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
+fn first_text_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)>,
 ) -> Result<TextCollation> {
     for (expr, context) in exprs {
@@ -666,268 +777,98 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
     Ok(TextCollation::Binary)
 }
 
-/// The order that values compared with each other use when one of them has a
-/// type with an order. Text collations do not apply to such types, so an
-/// explicit COLLATE among them is an error, and so are two different orders:
-/// PostgreSQL has no operator that compares numeric with an array. An
-/// explicit COLLATE is also an error when any of the values has a custom type
-/// that takes no COLLATE, such as `d = '2024-01-02' COLLATE nocase` for a
-/// date column d.
-fn common_type_ordering<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
-    exprs: impl IntoIterator<Item = (&'a Expr, C)> + Clone,
-) -> Result<Option<TypeOrdering>> {
-    let has_collate = exprs
-        .clone()
-        .into_iter()
-        .any(|(expr, _)| has_collate_operator(expr));
-    common_ordering_of(exprs, has_collate)
+/// Returns the collation for keys of the dialect type `ty`: BINARY when
+/// [crate::dialect::KeyOrder::native_order] is true, else the type's comparison function.
+/// Fails when the type has no order of kind `need`. Example: `ORDER BY` on an xml column.
+pub(crate) fn dialect_key_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    need: KeyRequirement,
+) -> Result<CollationSeq> {
+    key_order_collation(typer, ty, typer.key_order(ty, need)?)
 }
 
-/// The one order among the types of `exprs`, as [common_type_ordering]
-/// decides it. `has_collate` says whether a COLLATE applies to the values.
-fn common_ordering_of<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
-    exprs: impl IntoIterator<Item = (&'a Expr, C)>,
-    has_collate: bool,
-) -> Result<Option<TypeOrdering>> {
-    // Most comparisons have two operands; keep their types off the heap.
-    let mut types: SmallVec<[ExprType; 2]> = SmallVec::new();
-    let mut schema = None;
-    for (expr, context) in exprs {
-        let context: ExprContext<'c, 's> = *context.borrow();
-        types.push(type_of(expr, &context.type_env()));
-        schema.get_or_insert(context.schema());
+/// [dialect_key_collation] for a caller that already has the type's `order`.
+pub(crate) fn key_order_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    order: crate::dialect::KeyOrder,
+) -> Result<CollationSeq> {
+    if order.native_order {
+        return Ok(CollationSeq::BINARY);
     }
-    match schema {
-        Some(schema) => common_ordering(&types, schema, has_collate),
+    // FIXME(pg-hash-opclass): PostgreSQL groups a type that has equality but no order (such as
+    // xid) with its hash functions. We find equal keys only through an order.
+    DialectOrdering::new(typer, ty, order)?
+        .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
+        .ok_or_else(no_native_comparison_error)
+}
+
+/// Returns BINARY when all `keys` have one dialect type that sorts by its stored value,
+/// and None in SQLite. Fails for any other typed keys.
+// FIXME(pg-opfamily): hand-codes PostgreSQL's pg_amop and pg_amproc choice for these keys.
+fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
+    keys: impl IntoIterator<Item = (&'a Expr, C)>,
+    need: KeyRequirement,
+) -> Result<Option<CollationSeq>> {
+    let mut common: Option<(ast::ValueType, &dyn crate::dialect::DialectTyper)> = None;
+    for (key, context) in keys {
+        let context: ExprContext<'c, 's> = *context.borrow();
+        let Some(ty) = context.dialect_type(key)? else {
+            return Ok(None);
+        };
+        match common {
+            Some((other, _)) if other != ty => return Err(no_native_comparison_error()),
+            _ => common = Some((ty, context.catalog().typer())),
+        }
+    }
+    match common {
+        Some((ty, typer)) => engine_order_collation(typer, ty, need).map(Some),
         None => Ok(None),
     }
 }
 
-/// The one order among values of `types`, as [common_type_ordering] decides
-/// it. `has_collate` says whether a COLLATE applies to the values. Every
-/// COLLATE that applies to a value is checked here, through [operand_order].
-fn common_ordering(
-    types: &[ExprType],
-    schema: &Schema,
-    has_collate: bool,
-) -> Result<Option<TypeOrdering>> {
-    let mut found: Option<(TypeOrdering, &ExprType)> = None;
-    let mut array_of_unknown_elements = None;
-    for ty in types {
-        let ordering = match operand_order(ty, schema, has_collate)? {
-            OperandOrder::None => continue,
-            OperandOrder::ArrayOfUnknownElements => {
-                array_of_unknown_elements.get_or_insert(ty);
-                continue;
-            }
-            OperandOrder::Type(ordering) => ordering,
-        };
-        match found {
-            None => found = Some((ordering, ty)),
-            Some((other, _)) if other == ordering => found = Some((ordering, ty)),
-            Some((_, other_ty)) => return Err(cannot_compare(other_ty, ty)),
-        }
+/// Returns BINARY when keys of the dialect type `ty` sort by their stored values, for
+/// example int4. Fails for any other type and when the type has no order.
+pub(super) fn engine_order_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    need: KeyRequirement,
+) -> Result<CollationSeq> {
+    if typer.key_order(ty, need)?.native_order {
+        return Ok(CollationSeq::BINARY);
     }
-    match (found, array_of_unknown_elements) {
-        (None, Some(_)) => Ok(Some(TypeOrdering::Array)),
-        (Some((other, other_ty)), Some(array_ty))
-            if !matches!(other, TypeOrdering::Array | TypeOrdering::TextArray) =>
-        {
-            Err(cannot_compare(other_ty, array_ty))
-        }
-        (found, _) => Ok(found.map(|(ordering, _)| ordering)),
-    }
+    Err(no_native_comparison_error())
 }
 
-/// How the values of a table or index column of type `ty` compare: the order
-/// of its type when it has one, otherwise the explicit COLLATE, if any. A type
-/// with its own order doesn't accept a COLLATE, and neither does a custom type
-/// that isn't text.
-pub(crate) fn key_collation(
-    explicit_collation: Option<TextCollation>,
-    ty: &ExprType,
-    schema: &Schema,
-) -> Result<Option<CollationSeq>> {
-    let ordering = common_ordering(
-        std::slice::from_ref(ty),
-        schema,
-        explicit_collation.is_some(),
-    )?;
-    Ok(match ordering {
-        Some(ordering) => Some(CollationSeq::Type(ordering)),
-        None => explicit_collation.map(CollationSeq::Text),
-    })
+pub(crate) fn no_native_comparison_error() -> LimboError {
+    LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }
 
-/// Fails when `operand`, the operand of a COLLATE operator, has a type that
-/// takes no COLLATE, such as `d COLLATE nocase` for a date d.
-pub(crate) fn check_collate_operand(operand: &Expr, context: &ExprContext<'_, '_>) -> Result<()> {
-    common_ordering_of([(operand, context)], true).map(|_| ())
-}
-
-/// Fails when `expr` itself, not counting its operands, applies a COLLATE to
-/// a type that takes none or compares two types with different orders. These
-/// are the errors that compiling `expr` would give, found by the same
-/// checks, so that `WHERE 0 AND d = 'x' COLLATE nocase` fails like
-/// `WHERE d = 'x' COLLATE nocase` for a date d.
-pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<()> {
-    match expr {
-        Expr::Collate(operand, _) => check_collate_operand(operand, context),
-        Expr::Binary(lhs, op, rhs) if op.is_comparison() => check_comparison(lhs, rhs, context),
-        // Compiled as `lhs >= start AND lhs <= end`.
-        Expr::Between {
-            lhs, start, end, ..
-        } => {
-            check_comparison(lhs, start, context)?;
-            check_comparison(lhs, end, context)
-        }
-        Expr::InList { lhs, rhs, .. } => {
-            let operands =
-                std::iter::once(lhs.as_ref()).chain(rhs.iter().map(|item| item.as_ref()));
-            common_type_ordering(operands.map(|expr| (expr, context)))?;
-            Ok(())
-        }
-        // Compiled as `base = when` for each WHEN.
-        Expr::Case {
-            base: Some(base),
-            when_then_pairs,
-            ..
-        } => when_then_pairs
-            .iter()
-            .try_for_each(|(when, _)| check_comparison(base, when, context)),
-        Expr::FunctionCall { name, args, .. } => {
-            let func = context
-                .catalog()
-                .resolve_function(name.as_str(), args.len())?;
-            if func.is_some_and(|func| func.needs_collation()) {
-                common_type_ordering(args.iter().map(|arg| (arg.as_ref(), context)))?;
-            }
-            Ok(())
-        }
-        // These compare a value with the values of a subquery, whose types are
-        // known only once it is planned. Planning it checks the comparison
-        // through [in_subquery_collation].
-        Expr::InSelect { .. } | Expr::InTable { .. } | Expr::SubqueryResult { .. } => Ok(()),
-        // These compare nothing with a collation.
-        Expr::Binary(..)
-        | Expr::Case { base: None, .. }
-        | Expr::Cast { .. }
-        | Expr::Column { .. }
-        | Expr::Default
-        | Expr::DoublyQualified(..)
-        | Expr::Exists(_)
-        | Expr::FieldAccess { .. }
-        | Expr::FunctionCallStar { .. }
-        | Expr::Id(_)
-        | Expr::IsNull(_)
-        | Expr::Like { .. }
-        | Expr::Literal(_)
-        | Expr::MergedColumn(_)
-        | Expr::Name(_)
-        | Expr::NotNull(_)
-        | Expr::Parenthesized(_)
-        | Expr::Qualified(..)
-        | Expr::Raise(..)
-        | Expr::Register { .. }
-        | Expr::RowId { .. }
-        | Expr::Subquery(_)
-        | Expr::Unary(..)
-        | Expr::Variable(_) => Ok(()),
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
-    }
-}
-
-/// The check of [check_expr_collation] for `lhs` compared with `rhs`. Row
-/// values, as in `(SELECT d, 1) = ('x' COLLATE nocase, 1)`, compare element by
-/// element, each pair with its own collation, split as code generation splits
-/// them.
-fn check_comparison(lhs: &Expr, rhs: &Expr, context: &ExprContext<'_, '_>) -> Result<()> {
-    let len = row_value_len(lhs)?.max(row_value_len(rhs)?);
-    if len > 1 {
-        for idx in 0..len {
-            let lhs = row_value_component_expr(lhs, idx)?;
-            let rhs = row_value_component_expr(rhs, idx)?;
-            check_comparison(&lhs, &rhs, context)?;
-        }
-        return Ok(());
-    }
-    common_type_ordering([(lhs, context), (rhs, context)])?;
-    Ok(())
-}
-
-/// Fails when values of `ty` take no COLLATE. As in PostgreSQL, only text
-/// types take one: `date`, `uuid` and a type with an integer base don't,
-/// `varchar` and a type with a text base do. No array takes one, because
-/// arrays compare element by element without a collation, so the COLLATE
-/// would be ignored. SQLite's own types all take one.
-fn check_type_accepts_collate(ty: &ExprType, schema: &Schema) -> Result<()> {
-    let accepts = match ty {
-        ExprType::Custom { type_def, .. } => schema.type_accepts_collate(type_def)?,
-        ExprType::Array { .. } => false,
-        ExprType::Builtin(_) | ExprType::Untyped | ExprType::Null => true,
-        // Nothing says the value is text, as in `(d * 2) COLLATE nocase` when no
-        // function runs `*` for a date d.
-        ExprType::Unknown => false,
-        // Checked again once the type is known: `(SELECT d) COLLATE nocase` is
-        // checked as a date when it is compiled.
-        ExprType::NotKnownYet => true,
-        // A COLLATE inside a row value, as in `(1, s COLLATE nocase) = (SELECT
-        // 1, 'a')`, applies to one of its values, and that value is checked as
-        // the operand of its own COLLATE.
-        ExprType::RowValue => true,
-    };
-    if accepts {
-        return Ok(());
-    }
-    Err(LimboError::ParseError(format!(
-        "collations are not supported by type {ty}"
-    )))
-}
-
-fn cannot_compare(a: &ExprType, b: &ExprType) -> LimboError {
-    LimboError::ParseError(format!("cannot compare type {a} with type {b}"))
-}
-
-/// The order a value brings to a comparison with other values.
-#[derive(Clone, Copy)]
-enum OperandOrder {
-    /// The value's type has no order.
-    None,
-    Type(TypeOrdering),
-    /// An array whose element type nothing declares, such as `ARRAY[x]` over a
-    /// column without a type. It compares with the order of the other values'
-    /// array type, or as an array of numbers when there is none.
-    ArrayOfUnknownElements,
-}
-
-/// The order a value of type `ty` brings to a comparison. `has_collate` says
-/// whether a COLLATE applies to the compared values; it is an error when `ty`
-/// takes none.
-fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<OperandOrder> {
-    if has_collate {
-        check_type_accepts_collate(ty, schema)?;
-    }
-    if ty.is_array_of_unknown_elements() {
-        return Ok(OperandOrder::ArrayOfUnknownElements);
-    }
-    Ok(match type_ordering(ty, schema) {
-        // The values compare in the type's order, which no COLLATE changes, so
-        // a COLLATE here would be ignored.
-        Some(_) if has_collate => {
-            return Err(LimboError::ParseError(format!(
-                "collations are not supported by type {ty}"
-            )))
-        }
-        Some(ordering) => OperandOrder::Type(ordering),
-        None => OperandOrder::None,
-    })
+/// Calls [crate::dialect::DialectChecks::check_schema_expression_is_immutable].
+/// Example: PostgreSQL fails `CREATE INDEX ON t ((random()))` with 42P17.
+///
+/// The binder of schema expressions calls this for a generated column, so
+/// each statement that binds one does the check. CREATE INDEX calls it for
+/// its expressions after it binds the names of all of them, because PostgreSQL
+/// reports an unknown name in one of them first.
+pub(super) fn check_schema_expr_is_immutable(
+    expr: &Expr,
+    kind: crate::translate::expr::SelfReference,
+    resolver: &Resolver,
+) -> Result<()> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_schema_expression_is_immutable(kind, &|| {
+            crate::translate::expr::expr_is_nondeterministic(expr, resolver)
+        })
 }
 
 /// The collation of one expression, or None when it has none (SQLite's
 /// `sqlite3ExprCollSeq`). A column has its declared collation, BINARY when it
-/// declares none, and so do a register and a variable that stand for a column
+/// declares none, and so do a register and a parameter that stand for a column
 /// (rewritten column references, a trigger's NEW.x and OLD.x). A value an index
 /// method provides in place of an expression it computes has none. CAST and unary `+` pass on the collation of their operand. A
 /// row value has the collation of its first element. Any other expression has
@@ -939,12 +880,19 @@ fn expr_collation_if_any(
     catalog: &CatalogContext<'_>,
 ) -> Result<Option<TextCollation>> {
     match expr {
-        Expr::Column { table, column, .. } => metadata.column_collation(*table, *column),
-        Expr::RowId { .. } => Ok(None),
-        Expr::Register { register, .. } => Ok(metadata.register_collation(*register)),
-        Expr::Variable(variable) => variable
-            .col_collation
-            .as_deref()
+        Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => metadata.column_collation(*table, *column),
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => Ok(None),
+        Expr::Register { register } => Ok(metadata.register_collation(*register)),
+        Expr::Parameter(parameter) => parameter
+            .collation()
             .map(|name| catalog.resolve_collation(name))
             .transpose(),
         Expr::MergedColumn(columns) => {
@@ -978,8 +926,29 @@ fn expr_collation_if_any(
 
 /// A column has its declared collation, BINARY when it declares none. A rowid
 /// alias (INTEGER PRIMARY KEY) is the rowid and has none, as in SQLite.
-pub(crate) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
+pub(super) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
     (!column.is_rowid_alias()).then(|| column.text_collation().unwrap_or(TextCollation::Binary))
+}
+
+/// Whether [expr_collation_if_any] can give the expression a collation. A
+/// column reference counts, bound or not, because a column without a
+/// declared collation still has BINARY.
+pub(crate) fn can_have_collation(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. }
+        | Expr::Id(_)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::DoublyQualified(..)
+        | Expr::Register { .. }
+        | Expr::MergedColumn(_) => true,
+        Expr::Parameter(parameter) => parameter.collation().is_some(),
+        Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
+            can_have_collation(expr)
+        }
+        Expr::Parenthesized(exprs) => exprs.first().is_some_and(|e| can_have_collation(e)),
+        _ => has_collate_operator(expr),
+    }
 }
 
 /// Whether the expression contains a COLLATE operator outside of a subquery
@@ -1033,8 +1002,11 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::IsNull(expr)
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
-        Expr::FieldAccess { base, .. } => f(base),
+        Expr::Typed(_) | Expr::Unresolved(_) => {
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("collation rules", expr.into())
+        }
         Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
+        Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
             rhs.iter().for_each(|item| f(item));
@@ -1054,13 +1026,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
                 f(escape);
             }
         }
-        Expr::Parenthesized(exprs) | Expr::Array { elements: exprs } => {
-            exprs.iter().for_each(|expr| f(expr))
-        }
-        Expr::Subscript { base, index } => {
-            f(base);
-            f(index);
-        }
+        Expr::Parenthesized(exprs) => exprs.iter().for_each(|expr| f(expr)),
         Expr::Raise(_, message) => {
             if let Some(message) = message {
                 f(message);
@@ -1078,7 +1044,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)
-        | Expr::Variable(_)
+        | Expr::Parameter(_)
         | Expr::Default => {}
     }
 }
@@ -1089,7 +1055,7 @@ mod tests {
     use crate::namespace::NamespaceRef;
     use crate::{sync::Arc, MAIN_DB_ID};
 
-    use turso_parser::ast::{Literal, Name, Operator, TableInternalId, UnaryOperator};
+    use crate::ast::{Literal, Name, Operator, TableInternalId, UnaryOperator};
 
     use crate::{
         schema::{BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Table, Type},
@@ -1118,27 +1084,6 @@ mod tests {
             TextCollation::Locale(_)
         ));
         assert!(TextCollation::new("compile_options").is_err());
-    }
-
-    #[test]
-    fn collation_bits_round_trip_and_unknown_bits_are_an_error() {
-        let locale = CollationSeq::new("fr-FR").unwrap();
-        for collation in [
-            CollationSeq::BINARY,
-            CollationSeq::NOCASE,
-            CollationSeq::RTRIM,
-            locale,
-        ]
-        .into_iter()
-        .chain(TypeOrdering::ALL.map(CollationSeq::Type))
-        {
-            assert_eq!(
-                CollationSeq::from_bits(collation.to_bits()).unwrap(),
-                collation
-            );
-        }
-        assert!(CollationSeq::from_bits(CollationSeq::NO_COLLATION_BITS).is_err());
-        assert!(CollationSeq::from_bits(u16::MAX).is_err());
     }
 
     #[test]
@@ -1262,7 +1207,8 @@ mod tests {
         assert_eq!(collseq_plus, Some(TextCollation::NoCase));
 
         // CAST(column AS TEXT)
-        let cast_ty = Some(turso_parser::ast::Type {
+        let cast_ty = Some(crate::ast::Type {
+            namespace: None,
             name: "TEXT".to_string(),
             size: None,
             array_dimensions: 0,
@@ -1463,10 +1409,11 @@ mod tests {
             })],
             order_by: std::vec![],
             within_group: std::vec![],
-            filter_over: turso_parser::ast::FunctionTail {
+            filter_over: crate::ast::FunctionTail {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert_eq!(
             comparison_collation(
@@ -1579,7 +1526,7 @@ mod tests {
     ) -> TableReferences {
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("foo".to_string()),
+            "foo".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1588,6 +1535,7 @@ mod tests {
             ColDef::default(),
         )];
         let table = Table::BTree(Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             0,
             "foo".to_string(),
             vec![],
@@ -1608,13 +1556,14 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "foo".to_string(),
+            identifier: "foo".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
             table,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
 
@@ -1628,7 +1577,7 @@ mod tests {
         let mut table_references = TableReferences::new_empty();
         // Left table t1(id=1)
         let columns = vec![Column::new(
-            Some("a".to_string()),
+            "a".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1646,13 +1595,15 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t1".to_string(),
                 vec![],
@@ -1667,7 +1618,7 @@ mod tests {
         });
         // Right table t2(id=2)
         let columns = vec![Column::new(
-            Some("b".to_string()),
+            "b".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1685,13 +1636,15 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t2".to_string(),
+            identifier: "t2".into(),
             has_alias: false,
             internal_id: TableInternalId::from(2),
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t2".to_string(),
                 vec![],
@@ -1710,10 +1663,10 @@ mod tests {
     fn get_table_references_single_table_rowid_alias_with_collation(
         collation: Option<TextCollation>,
     ) -> TableReferences {
-        use turso_parser::ast::SortOrder;
+        use crate::ast::SortOrder;
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -1734,14 +1687,16 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "bar".to_string(),
+            identifier: "bar".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "bar".to_string(),
                 vec![("id".to_string(), SortOrder::Asc)],
@@ -1754,5 +1709,183 @@ mod tests {
             ))),
         });
         table_references
+    }
+
+    #[derive(Clone, Debug)]
+    struct ArbCollateValue(crate::types::Value);
+
+    impl quickcheck::Arbitrary for ArbCollateValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            use crate::types::Value;
+            let tag = u8::arbitrary(g) % 8;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const INT_EDGES: [i64; 10] = [
+                        0,
+                        1,
+                        -1,
+                        1i64 << 53,
+                        (1i64 << 53) + 1,
+                        i64::MIN,
+                        i64::MIN + 1,
+                        i64::MAX - 1024,
+                        i64::MAX - 1,
+                        i64::MAX,
+                    ];
+                    Value::from_i64(*g.choose(&INT_EDGES).unwrap())
+                }
+                2 => Value::from_i64(i64::arbitrary(g)),
+                3 => {
+                    const FLOAT_EDGES: [f64; 10] = [
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        (1i64 << 53) as f64,
+                        i64::MIN as f64,
+                        i64::MAX as f64,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::NAN,
+                    ];
+                    Value::from_f64(*g.choose(&FLOAT_EDGES).unwrap())
+                }
+                4..=6 => {
+                    let len = match u8::arbitrary(g) % 4 {
+                        0 => usize::arbitrary(g) % 24,
+                        1 => 56 + (usize::arbitrary(g) % 16),
+                        2 => 120 + (usize::arbitrary(g) % 24),
+                        _ => usize::arbitrary(g) % 200,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 6 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            4 => 'Ä',
+                            _ => 'ä',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = usize::arbitrary(g) % 32;
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_collation_hash_agrees_with_compare(a: ArbCollateValue, b: ArbCollateValue) -> bool {
+        // Given two arbitrary SQLite values spanning int/float edges, NaNs, blobs, NULs, spaces, and UTF-8
+        use rapidhash::fast::RapidHasher;
+        use std::collections::hash_map::DefaultHasher;
+        let hash_default = |c: &CollationSeq, v: ValueRef| {
+            let mut h = DefaultHasher::new();
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+        let hash_rapid = |c: &CollationSeq, v: ValueRef| {
+            let mut h = RapidHasher::new(0x1234_5678_9abc_def0);
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+
+        // When comparing and hashing under BINARY, NOCASE, and RTRIM
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            if collation.compare(a.0.as_ref(), b.0.as_ref()).is_eq()
+                && (hash_default(&collation, a.0.as_ref())
+                    != hash_default(&collation, b.0.as_ref())
+                    || hash_rapid(&collation, a.0.as_ref()) != hash_rapid(&collation, b.0.as_ref()))
+            {
+                // Then equal values must always hash identically on both hashers
+                return false;
+            }
+        }
+        true
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_nocase_hash_matches_case_flips_and_nul_tails(
+        prefix_seed: std::vec::Vec<u8>,
+        tail_seed: std::vec::Vec<u8>,
+        flip_bits: std::vec::Vec<bool>,
+    ) -> bool {
+        // Given arbitrary mixed-case strings spanning multiple 64-byte chunks and optional embedded NULs
+        use rapidhash::fast::RapidHasher;
+        let mut s_orig = String::new();
+        let mut s_flipped = String::new();
+        for (idx, &b) in prefix_seed.iter().take(260).enumerate() {
+            let ch = match b % 5 {
+                0 => (b'a' + (b % 26)) as char,
+                1 => (b'A' + (b % 26)) as char,
+                2 => ' ',
+                3 => '0',
+                _ => 'é',
+            };
+            s_orig.push(ch);
+            let flip = flip_bits.get(idx).copied().unwrap_or(false);
+            if flip && ch.is_ascii_alphabetic() {
+                s_flipped.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+            } else {
+                s_flipped.push(ch);
+            }
+        }
+        let tail_len = tail_seed.len().min(80);
+        let mut nul_a = s_orig.clone();
+        let mut nul_b = s_flipped.clone();
+        nul_a.push('\0');
+        nul_b.push('\0');
+        for &b in &tail_seed[..tail_len] {
+            nul_a.push((b'a' + (b % 26)) as char);
+            nul_b.push((b'A' + ((b.wrapping_add(7)) % 26)) as char);
+        }
+
+        let hash_nocase = |s: &str| {
+            let mut h = RapidHasher::new(0);
+            let v = ValueRef::Text(crate::types::TextRef::new(
+                s,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.hash_value(v, &mut h);
+            h.finish()
+        };
+        let eq_nocase = |a: &str, b: &str| {
+            let va = ValueRef::Text(crate::types::TextRef::new(
+                a,
+                crate::types::TextSubtype::Text,
+            ));
+            let vb = ValueRef::Text(crate::types::TextRef::new(
+                b,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.compare(va, vb).is_eq()
+        };
+
+        // When comparing and hashing case-flipped pairs and equal-length post-NUL-divergent pairs
+        let direct_ok =
+            eq_nocase(&s_orig, &s_flipped) && hash_nocase(&s_orig) == hash_nocase(&s_flipped);
+        let nul_ok = eq_nocase(&nul_a, &nul_b) && hash_nocase(&nul_a) == hash_nocase(&nul_b);
+
+        // Then NOCASE equality and hashing agree on every pair
+        direct_ok && nul_ok
     }
 }

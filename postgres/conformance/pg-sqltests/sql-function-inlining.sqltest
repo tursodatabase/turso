@@ -1,0 +1,93 @@
+# A call of a function written in SQL is replaced by the body of the
+# function, as PostgreSQL's planner does (inline_function), after the typer
+# chose the function from pg_proc. A call that PostgreSQL does not inline,
+# and runs with the executor of SQL functions, is refused with 0A000.
+
+@database :memory:
+
+test sql-function-in-a-select-list-and-in-where {
+    CREATE FUNCTION add1(x int) RETURNS int AS $$ SELECT x + 1 $$ LANGUAGE sql;
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a, add1(a) FROM t WHERE add1(a) > 2 ORDER BY a;
+}
+expect {
+    2|3
+    3|4
+}
+
+test built-in-sql-function-of-the-concatenation-operator {
+    SELECT 'a' || 1, 1 || 'b', 'x' || 2.5;
+}
+expect {
+    a1|1b|x2.5
+}
+
+test sql-function-result-is-converted-to-the-return-type {
+    CREATE FUNCTION f(x int) RETURNS bigint AS $$ SELECT x * 2 $$ LANGUAGE sql;
+    SELECT f(3), pg_typeof(f(3));
+}
+expect {
+    6|bigint
+}
+
+# A parameter of the body has the collation of the call, as in PostgreSQL.
+# The two arguments have different collations, so the call has none, and the
+# body compares with the default collation. `x < y` itself fails.
+test parameters-of-the-body-have-the-collation-of-the-call {
+    CREATE TABLE t (x text COLLATE "C", y text COLLATE "POSIX");
+    INSERT INTO t VALUES ('a', 'b');
+    CREATE FUNCTION before(a text, b text) RETURNS bool LANGUAGE sql AS 'SELECT a < b';
+    SELECT x FROM t WHERE before(x, y);
+}
+expect {
+    a
+}
+
+test sql-function-reads-its-parameter-twice {
+    CREATE FUNCTION twice(t text) RETURNS text AS $$ SELECT t || t $$ LANGUAGE sql;
+    SELECT twice('ab'), twice(NULL) IS NULL;
+}
+expect {
+    abab|t
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-that-calls-itself {
+    CREATE FUNCTION g(x int) RETURNS int AS $$ SELECT g(x) $$ LANGUAGE sql;
+    SELECT g(1);
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function g that calls itself is not supported
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-that-reads-a-volatile-argument-twice {
+    CREATE FUNCTION h(x float8) RETURNS float8 AS $$ SELECT x + x $$ LANGUAGE sql;
+    SELECT h(random()) >= 0;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function h that reads a volatile argument more than once is not supported
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-whose-body-is-more-volatile-than-the-function {
+    CREATE FUNCTION r(x int) RETURNS float8 LANGUAGE sql IMMUTABLE AS 'SELECT random()';
+    SELECT r(1) >= 0;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call of the SQL function r whose body is more volatile than the function is not supported
+}

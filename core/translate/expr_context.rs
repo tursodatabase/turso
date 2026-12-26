@@ -1,12 +1,11 @@
-use turso_parser::ast::{Expr, TableInternalId};
+use crate::ast::{Expr, TableInternalId};
 
-use crate::{schema::Schema, vdbe::affinity::Affinity, LimboError, Result};
+use crate::{schema::BTreeTable, vdbe::affinity::Affinity, LimboError, Result};
 
 use super::{
     catalog::CatalogContext,
-    collate::{column_collation, expr_collation, CollationSeq, TextCollation},
+    collate::{column_collation, expr_collation, sort_key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::expr_type::TypeEnv,
     plan::TableReferences,
 };
 
@@ -25,13 +24,17 @@ pub(crate) trait ExprProperties<
     fn rowid_is_nonnull(&self, source: SourceId) -> bool;
     fn register_affinity(&self, register: usize) -> Option<Affinity>;
     fn register_collation(&self, register: usize) -> Option<TextCollation>;
-    fn subquery_affinity(&self, query: SubqueryId, result_reg: usize) -> Option<Affinity>;
+    /// The affinity of result column `column` of a subquery.
+    fn subquery_affinity(&self, query: SubqueryId, column: usize) -> Option<Affinity>;
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExprContext<'a, 'schema> {
     tables: TableMetadata<'a>,
     resolver: &'a Resolver<'schema>,
+    /// Set for an expression stored in the schema: its columns are those of
+    /// this table, in place of a statement's tables.
+    schema_table: Option<&'a BTreeTable>,
 }
 
 impl<'a, 'schema> ExprContext<'a, 'schema> {
@@ -42,6 +45,21 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         Self {
             tables: TableMetadata::new(tables),
             resolver,
+            schema_table: None,
+        }
+    }
+
+    /// The context of an expression stored in the schema, such as a generated
+    /// column or an index expression of `table`, whose columns are bound to
+    /// [crate::ast::TableInternalId::SELF_TABLE].
+    pub(super) fn over_schema_table(
+        table: &'a BTreeTable,
+        resolver: &'a Resolver<'schema>,
+    ) -> Self {
+        Self {
+            tables: TableMetadata::new(None),
+            resolver,
+            schema_table: Some(table),
         }
     }
 
@@ -49,18 +67,55 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         expr_collation(expr, self)
     }
 
-    /// What `type_of` needs to know the type of an expression here, such as
-    /// the custom type of a column.
-    pub(crate) fn type_env(&self) -> TypeEnv<'_> {
-        TypeEnv::new(self.tables.tables, self.resolver)
+    /// [Self::expr_collation] for a sort key.
+    pub(super) fn sort_key_collation(&self, expr: &Expr) -> Result<CollationSeq> {
+        sort_key_collation(expr, self)
     }
 
-    pub(crate) fn catalog(&self) -> &CatalogContext<'schema> {
+    /// The dialect type of the bound expression `expr`, or None without a typer.
+    pub(super) fn dialect_type(&self, expr: &Expr) -> Result<Option<crate::ast::ValueType>> {
+        // A schema expression reads the columns of its own table.
+        if let Some(schema_table) = self.schema_table {
+            return Ok(self.resolver.typing.schema_value_type(
+                expr,
+                self.tables.tables,
+                schema_table,
+            ));
+        }
+        self.resolver
+            .typing
+            .bound_value_type(expr, self.tables.tables, || self.resolver.self_table())
+    }
+
+    pub(super) fn catalog(&self) -> &'a CatalogContext<'schema> {
         &self.resolver.catalog
     }
 
-    pub(crate) fn schema(&self) -> &'a Schema {
-        self.resolver.schema()
+    pub(super) fn resolver(&self) -> &'a Resolver<'schema> {
+        self.resolver
+    }
+
+    /// Runs `f` on the B-tree table whose columns the references with `id` read. None when
+    /// `id` names no B-tree table.
+    pub(super) fn with_btree_table<T>(
+        &self,
+        id: TableInternalId,
+        f: impl FnOnce(&BTreeTable) -> T,
+    ) -> Option<T> {
+        if let Some(table) = self.schema_table {
+            return id.is_self_table().then(|| f(table));
+        }
+        if let Some((_, crate::schema::Table::BTree(table))) = self
+            .tables
+            .tables
+            .and_then(|tables| tables.find_table_by_internal_id(id))
+        {
+            return Some(f(table));
+        }
+        if id.is_self_table() {
+            return self.resolver.self_table().map(|table| f(&table));
+        }
+        None
     }
 }
 
@@ -86,8 +141,22 @@ impl ExprProperties for ExprContext<'_, '_> {
             let column = table
                 .columns()
                 .get(column)
-                .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+                .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
             return Ok(column_collation(column));
+        }
+        // A column that a register holds has the collation of the register.
+        // SQLite reads an upsert's `excluded.x` from a register with no
+        // collation (resolve.c lookupName, EXCLUDED_TABLE_NUMBER).
+        let column_expr = Expr::Column {
+            database: None,
+            table: source,
+            column,
+            is_rowid_alias: false,
+        };
+        if let Some(register) = self.resolver.resolve_cached_expr_reg(&column_expr) {
+            if let Some(register_column) = self.resolver.register_columns.get(&register) {
+                return Ok(register_column.collation);
+            }
         }
         self.tables.column_collation(source, column)
     }
@@ -114,9 +183,12 @@ impl ExprProperties for ExprContext<'_, '_> {
             .and_then(|column| column.collation)
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, result_reg: usize) -> Option<Affinity> {
-        let subquery = self.resolver.row_value_subqueries.get(query)?;
-        Some(subquery.column(result_reg)?.affinity)
+    fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
+        self.resolver
+            .subqueries
+            .row_value(query)?
+            .get(column)
+            .copied()
     }
 }
 
@@ -134,9 +206,7 @@ impl<'a> TableMetadata<'a> {
 impl ExprProperties for TableMetadata<'_> {
     fn column_affinity(&self, source: TableInternalId, column: usize) -> Option<Affinity> {
         let (_, table) = self.tables?.find_table_by_internal_id(source)?;
-        table
-            .get_column_at(column)
-            .map(|column| column.comparison_affinity())
+        table.get_column_at(column).map(|column| column.affinity())
     }
 
     fn column_collation(
@@ -158,10 +228,10 @@ impl ExprProperties for TableMetadata<'_> {
         let (_, table) = self
             .tables
             .and_then(|tables| tables.find_table_by_internal_id(source))
-            .ok_or_else(|| LimboError::ParseError("table not found".to_string()))?;
+            .ok_or_else(|| LimboError::UndefinedTable("table not found".to_string()))?;
         let column = table
             .get_column_at(column)
-            .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
+            .ok_or_else(|| LimboError::UndefinedColumn("column not found".to_string()))?;
         Ok(column_collation(column))
     }
 
@@ -197,7 +267,7 @@ impl ExprProperties for TableMetadata<'_> {
         None
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, _result_reg: usize) -> Option<Affinity> {
+    fn subquery_affinity(&self, query: TableInternalId, _column: usize) -> Option<Affinity> {
         self.tables?.scalar_subquery_affinity(query)
     }
 }

@@ -1,4 +1,4 @@
-use turso_parser::ast::{
+use turso_core::ast::{
     self, Expr, LikeOperator, Name, Operator, QualifiedName, Type, UnaryOperator,
 };
 
@@ -226,6 +226,7 @@ impl Arbitrary for Type {
     fn arbitrary<R: rand::Rng + ?Sized, C: GenerationContext>(rng: &mut R, _context: &C) -> Self {
         let name = pick(&["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"], rng).to_string();
         Self {
+            namespace: None,
             name,
             size: None, // TODO: come back later here
             array_dimensions: 0,

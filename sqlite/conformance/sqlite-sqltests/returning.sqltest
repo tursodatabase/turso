@@ -1044,6 +1044,27 @@ expect {
     3|2|5
 }
 
+# As for UPDATE, SQLite resolves RETURNING through the table name, not the
+# alias of the DELETE target.
+test delete-returning-may-not-reference-target-alias {
+    CREATE TABLE t (a INTEGER);
+    INSERT INTO t VALUES (1);
+    DELETE FROM t AS x RETURNING x.a;
+}
+expect error {
+    no such column: x.a
+}
+
+@cross-check-integrity
+test delete-returning-may-reference-base-table-name-when-aliased {
+    CREATE TABLE t (a INTEGER);
+    INSERT INTO t VALUES (1), (2);
+    DELETE FROM t AS x WHERE x.a = 2 RETURNING t.a, (SELECT t.a + 10);
+}
+expect {
+    2|12
+}
+
 # Arbitrary expressions not referencing columns
 @cross-check-integrity
 test delete-returning-literal {
@@ -2745,4 +2766,110 @@ test returning-subquery-affinity-with-trigger-subquery {
 expect {
     1
     1
+}
+
+# RETURNING reads the written row from registers (SQLite's NC_UBaseReg), so an
+# aggregate over a column of that row belongs to the subquery.
+@cross-check-integrity
+test returning-subquery-aggregates-returned-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    UPDATE t SET b = 1 RETURNING (SELECT sum(t.a));
+    DELETE FROM t WHERE a = 2 RETURNING (SELECT sum(t.a));
+    INSERT INTO t VALUES (3, 30) RETURNING (SELECT sum(t.a));
+    UPDATE t SET b = 1 RETURNING (SELECT sum(t.a) FROM u);
+    UPDATE t SET b = 2 FROM u WHERE u.x = t.a RETURNING (SELECT sum(t.a));
+}
+expect {
+    1
+    2
+    2
+    3
+    2
+    6
+    1
+}
+
+# The RETURNING row is found only by an unqualified table name (resolve.c
+# lookupName), so a name qualified with the database is not found.
+test returning-database-qualified-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    DELETE FROM t WHERE a = 1 RETURNING main.t.a;
+}
+expect error {
+    no such column: main.t.a
+}
+
+test returning-subquery-database-qualified-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    UPDATE t SET b = 0 WHERE a = 1 RETURNING t.a, (SELECT t.b + main.t.a);
+}
+expect error {
+    no such column: main.t.a
+}
+
+test returning-insert-database-qualified-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 30) RETURNING main.t.a;
+}
+expect error {
+    no such column: main.t.a
+}
+
+# SQLite expands the RETURNING list after it resolves its names
+# (sqlite3ExpandReturning), and the TABLE.* message replaces a name error.
+# So the TABLE.* error wins in any order of the terms.
+test returning-table-star-before-unknown-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3) RETURNING t.*, nosuch;
+}
+expect error {
+    RETURNING may not use "TABLE.\*" wildcards
+}
+
+test returning-table-star-after-unknown-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3) RETURNING nosuch, t.*;
+}
+expect error {
+    RETURNING may not use "TABLE.\*" wildcards
+}
+
+test update-returning-table-star-after-unknown-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3);
+    UPDATE t SET b = 4 RETURNING nosuch, t.*;
+}
+expect error {
+    RETURNING may not use "TABLE.\*" wildcards
+}
+
+test delete-returning-table-star-before-unknown-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3);
+    DELETE FROM t RETURNING t.*, nosuch;
+}
+expect error {
+    RETURNING may not use "TABLE.\*" wildcards
+}
+
+test returning-table-star-after-unknown-function {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3) RETURNING nosuch(a), t.*;
+}
+expect error {
+    RETURNING may not use "TABLE.\*" wildcards
+}
+
+# Without TABLE.*, the name error stays.
+test returning-star-then-unknown-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 3) RETURNING *, nosuch;
+}
+expect error {
+    no such column: nosuch
 }

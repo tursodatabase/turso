@@ -274,17 +274,17 @@ SELECT vector_extract(vector32('[1.5, 2.5, 3.5]'));
 
 ### vector_concat
 
-Concatenates two or more vectors into a single vector.
+Concatenates two vectors into a single vector.
 
 ```sql
-vector_concat(v1, v2, ...)
+vector_concat(v1, v2)
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `v1, v2, ...` | BLOB | Two or more vectors to concatenate. All vectors must be the same type. |
+| `v1, v2` | BLOB | The two vectors to concatenate. Both vectors must be the same type. |
 
-**Returns:** BLOB -- a new vector containing the dimensions of all input vectors in order.
+**Returns:** BLOB -- a new vector containing the dimensions of `v1` followed by the dimensions of `v2`.
 
 ```sql
 SELECT vector_extract(

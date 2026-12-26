@@ -43,6 +43,10 @@ pub enum Error {
     NotAdb(String),
     #[error("{0}")]
     Corrupt(String),
+    /// A value has the wrong type for the operation (SQLITE_MISMATCH), for
+    /// example a non-integer value written to an INTEGER PRIMARY KEY column.
+    #[error("{0}")]
+    Mismatch(String),
     /// The HTTP request itself failed: connection failure, timeout, or a
     /// non-200 response from the server (section 9.3).
     #[error("{0}")]
@@ -97,6 +101,8 @@ impl From<ProtoError> for Error {
             Error::NotAdb(e.message)
         } else if code.starts_with("SQLITE_CORRUPT") {
             Error::Corrupt(e.message)
+        } else if code.starts_with("SQLITE_MISMATCH") {
+            Error::Mismatch(e.message)
         } else {
             Error::Error(e.message)
         }
@@ -134,6 +140,14 @@ mod tests {
         assert!(matches!(
             Error::from(proto_error("SQLITE_CONSTRAINT_UNIQUE")),
             Error::Constraint(_)
+        ));
+    }
+
+    #[test]
+    fn mismatch_maps_to_its_own_variant() {
+        assert!(matches!(
+            Error::from(proto_error("SQLITE_MISMATCH")),
+            Error::Mismatch(_)
         ));
     }
 }

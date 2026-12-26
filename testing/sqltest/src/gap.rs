@@ -12,14 +12,16 @@
 //! expectations and counts them per label.
 
 use crate::backends::QueryResult;
-use crate::parser::ast::{Backend, Expectation, Skip, SkipCondition, TestCase, TestFile};
+use crate::parser::ast::{
+    Backend, Expectation, Requirement, Skip, SkipCondition, TestCase, TestFile,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// What a gap label names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum GapKind {
+enum GapKind {
     Function,
     Type,
     Operator,
@@ -28,7 +30,7 @@ pub enum GapKind {
 }
 
 impl GapKind {
-    pub const ALL: &'static [GapKind] = &[
+    const ALL: &'static [GapKind] = &[
         GapKind::Function,
         GapKind::Type,
         GapKind::Operator,
@@ -36,7 +38,7 @@ impl GapKind {
         GapKind::Syntax,
     ];
 
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             GapKind::Function => "function",
             GapKind::Type => "type",
@@ -58,7 +60,7 @@ const MAX_ANSWER_LEN: usize = 80;
 
 /// One line that describes the answer an expectation records, such as
 /// `2`, `1|t; 2|f`, `no rows` or `error 22003`.
-pub fn describe_expectation(expectation: &Expectation) -> String {
+pub(crate) fn describe_expectation(expectation: &Expectation) -> String {
     let text = match expectation {
         Expectation::Exact(rows) => describe_rows(trimmed(rows)),
         Expectation::Unordered(rows) => format!("{} (any order)", describe_rows(trimmed(rows))),
@@ -73,7 +75,7 @@ pub fn describe_expectation(expectation: &Expectation) -> String {
 
 /// One line that describes what a backend returned, in the form of
 /// [`describe_expectation`].
-pub fn describe_result(result: &QueryResult) -> String {
+pub(crate) fn describe_result(result: &QueryResult) -> String {
     let text = if result.is_error() {
         match &result.sqlstate {
             Some(sqlstate) => format!("error {sqlstate}"),
@@ -152,7 +154,7 @@ fn label_kind(label: &str) -> Result<GapKind, String> {
 /// How tursopg differs from PostgreSQL in a gap test. The runner derives it
 /// from the two expectations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum GapClass {
+enum GapClass {
     /// tursopg fails with any SQLSTATE and PostgreSQL returns rows. The user
     /// sees an error, not a wrong value.
     Refused,
@@ -165,14 +167,14 @@ pub enum GapClass {
 }
 
 impl GapClass {
-    pub const ALL: &'static [GapClass] = &[
+    const ALL: &'static [GapClass] = &[
         GapClass::Refused,
         GapClass::ErrorMismatch,
         GapClass::AcceptsInvalid,
         GapClass::Wrong,
     ];
 
-    pub fn of(postgres: &Expectation, tursopg: &Expectation) -> GapClass {
+    fn of(postgres: &Expectation, tursopg: &Expectation) -> GapClass {
         match (postgres, tursopg) {
             (Expectation::Error { .. }, Expectation::Error { .. }) => GapClass::ErrorMismatch,
             (Expectation::Error { .. }, _) => GapClass::AcceptsInvalid,
@@ -181,7 +183,7 @@ impl GapClass {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             GapClass::Refused => "refused",
             GapClass::ErrorMismatch => "error-mismatch",
@@ -198,8 +200,14 @@ impl fmt::Display for GapClass {
 }
 
 /// Checks the rules for a test with a `@compat-gap` decorator. `global_skip` are the
-/// `@skip-file` and `@skip-file-if` directives of its file.
-fn check_gap_test(test: &TestCase, label: &str, global_skip: &[Skip]) -> Result<(), String> {
+/// `@skip-file` and `@skip-file-if` directives of its file, and `global_requires` are
+/// its `@requires-file` directives.
+fn check_gap_test(
+    test: &TestCase,
+    label: &str,
+    global_skip: &[Skip],
+    global_requires: &[Requirement],
+) -> Result<(), String> {
     label_kind(label)?;
     let Some(tursopg) = test.expectations.overrides.get(&Backend::Tursopg) else {
         return Err(
@@ -236,8 +244,17 @@ fn check_gap_test(test: &TestCase, label: &str, global_skip: &[Skip]) -> Result<
                         .to_string(),
                 );
             }
-            Some(SkipCondition::Mvcc | SkipCondition::Sqlite) => {}
+            Some(SkipCondition::Mvcc | SkipCondition::Sqlite | SkipCondition::Debug) => {}
         }
+    }
+    // The postgres and tursopg backends have no capabilities, so a requirement
+    // skips the test on both, and `sqltest gaps` would count a gap that no run
+    // checks.
+    if let Some(requirement) = test.modifiers.requires.iter().chain(global_requires).next() {
+        return Err(format!(
+            "a @compat-gap test cannot have @requires or @requires-file ({}): the postgres and tursopg backends skip it, so no run checks the gap",
+            requirement.reason
+        ));
     }
     let postgres = &test.expectations.default;
     for (side, expectation) in [("default", postgres), ("@tursopg", tursopg)] {
@@ -301,28 +318,30 @@ pub(crate) fn check_tursopg_override(test: &TestCase) -> Result<(), String> {
 
 /// One gap test in a report.
 #[derive(Debug, Clone)]
-pub struct GapEntry {
-    pub file: PathBuf,
-    pub test: String,
-    pub label: String,
-    pub kind: GapKind,
-    pub class: GapClass,
+struct GapEntry {
+    file: PathBuf,
+    test: String,
+    label: String,
+    kind: GapKind,
+    class: GapClass,
     /// The answer PostgreSQL gives, from the default `expect` block.
-    pub postgres: String,
+    postgres: String,
     /// The answer tursopg gives, from the `expect @tursopg` block.
-    pub tursopg: String,
+    tursopg: String,
 }
 
 /// The gap tests of a set of test files. Each test counts
 /// once, however many databases its file runs it on.
 #[derive(Debug, Default)]
-pub struct GapReport {
-    pub gaps: Vec<GapEntry>,
+pub(crate) struct GapReport {
+    gaps: Vec<GapEntry>,
 }
 
 impl GapReport {
     /// The report of files that the gap lints accepted.
-    pub fn from_files<'a>(files: impl IntoIterator<Item = (&'a Path, &'a TestFile)>) -> Self {
+    pub(crate) fn from_files<'a>(
+        files: impl IntoIterator<Item = (&'a Path, &'a TestFile)>,
+    ) -> Self {
         let mut report = GapReport::default();
         for (path, file) in files {
             for test in &file.tests {
@@ -345,13 +364,13 @@ impl GapReport {
         report
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.gaps.is_empty()
     }
 
     /// The counts as Markdown tables: by kind, by class, by label (with the
     /// count of each class).
-    pub fn to_markdown(&self) -> String {
+    pub(crate) fn to_markdown(&self) -> String {
         let mut out = String::new();
         let total = self.gaps.len();
         out.push_str(&format!(
@@ -426,9 +445,9 @@ fn markdown_cell(text: &str) -> String {
 
 /// The gap lints for one test of a file: the rules of a `@compat-gap` test
 /// and of an `expect @tursopg` block without `@compat-gap`.
-pub fn lint_test(file: &TestFile, test: &TestCase) -> Result<(), String> {
+fn lint_test(file: &TestFile, test: &TestCase) -> Result<(), String> {
     match &test.gap {
-        Some(label) => check_gap_test(test, label, &file.global_skip),
+        Some(label) => check_gap_test(test, label, &file.global_skip, &file.global_requires),
         None => check_tursopg_override(test),
     }
 }
@@ -436,7 +455,9 @@ pub fn lint_test(file: &TestFile, test: &TestCase) -> Result<(), String> {
 /// The lint that the sqltest commands run on each test: the gap lints when
 /// `compat_gaps` is set (`--compat-gaps`), or else the parser's rejection of
 /// `@compat-gap`.
-pub fn lint(compat_gaps: bool) -> impl Fn(&TestFile, &TestCase) -> Result<(), String> + Sync {
+pub(crate) fn lint(
+    compat_gaps: bool,
+) -> impl Fn(&TestFile, &TestCase) -> Result<(), String> + Sync {
     move |file, test| {
         if compat_gaps {
             lint_test(file, test)
@@ -543,6 +564,19 @@ expect @tursopg {
         ))
         .expect_err("the file must not parse");
         assert!(format!("{err:?}").contains("postgres"), "{err:?}");
+    }
+
+    #[test]
+    fn lint_gap_that_requires_a_capability() {
+        assert_rejected(
+            &WRONG.replace("@compat-gap", "@requires strict \"x\"\n@compat-gap"),
+            "@requires",
+        );
+        let err = parse_with_gap_lints(&format!(
+            "@database :memory:\n@requires-file strict \"x\"\n{WRONG}"
+        ))
+        .expect_err("the file must not parse");
+        assert!(format!("{err:?}").contains("@requires-file"), "{err:?}");
     }
 
     #[test]

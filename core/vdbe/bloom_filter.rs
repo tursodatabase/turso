@@ -4,7 +4,6 @@ use std::hash::{Hash, Hasher};
 
 use crate::numeric::Numeric;
 use crate::types::{Value, ValueRef};
-use crate::vdbe::hash_table::normalized_f64_bits;
 
 /// Default number of expected items for bloom filter sizing.
 /// This is used when the expected count is not known ahead of time.
@@ -46,35 +45,24 @@ impl BloomFilter {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     /// Inserts an i64 value into the bloom filter.
-    pub fn insert_i64(&mut self, value: i64) {
+    fn insert_i64(&mut self, value: i64) {
         self.inner.insert(&value);
         self.count += 1;
     }
 
+    #[cfg(test)]
     #[inline]
     /// Checks if an i64 value might be in the bloom filter.
-    pub fn contains_i64(&self, value: i64) -> bool {
-        self.inner.contains(&value)
-    }
-
-    #[inline]
-    /// Inserts a byte slice into the bloom filter.
-    pub fn insert_bytes(&mut self, value: &[u8]) {
-        self.inner.insert(&value);
-        self.count += 1;
-    }
-
-    #[inline]
-    /// Checks if a byte slice might be in the bloom filter.
-    pub fn contains_bytes(&self, value: &[u8]) -> bool {
+    fn contains_i64(&self, value: i64) -> bool {
         self.inner.contains(&value)
     }
 
     /// Inserts a Value into the bloom filter.
     /// Safety NOTE: does not accept NULL values.
-    pub fn insert_value(&mut self, value: &Value) {
+    pub(super) fn insert_value(&mut self, value: &Value) {
         if !matches!(value, Value::Null) {
             let mut hasher = rapidhash::fast::RapidHasher::default();
             hash_value(&mut hasher, &value.as_ref());
@@ -85,7 +73,7 @@ impl BloomFilter {
     }
 
     /// Checks if a Value might be in the bloom filter.
-    pub fn contains_value(&self, value: &Value) -> bool {
+    pub(super) fn contains_value(&self, value: &Value) -> bool {
         if matches!(value, Value::Null) {
             return false;
         }
@@ -98,7 +86,7 @@ impl BloomFilter {
     /// Inserts multiple owned Values as a composite key into the bloom filter.
     /// This is because bloom filters only support a single value insertion, so to handle multi
     /// join-key situations we hash the composite key into a single u64 and then insert that
-    pub fn insert_values(&mut self, values: &[&Value]) {
+    pub(super) fn insert_values(&mut self, values: &[&Value]) {
         let mut hasher = rapidhash::fast::RapidHasher::default();
         for value in values {
             hash_value(&mut hasher, &value.as_ref());
@@ -109,7 +97,7 @@ impl BloomFilter {
     }
 
     /// Checks if multiple owned Values as a composite key might be in the bloom filter.
-    pub fn contains_values(&self, values: &[&Value]) -> bool {
+    pub(super) fn contains_values(&self, values: &[&Value]) -> bool {
         let mut hasher = rapidhash::fast::RapidHasher::default();
         for value in values {
             if matches!(value, Value::Null) {
@@ -122,12 +110,6 @@ impl BloomFilter {
         self.inner.contains(&hash)
     }
 
-    pub fn count(&self) -> usize {
-        self.count
-    }
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
     pub fn clear(&mut self) {
         self.inner.clear();
         self.count = 0;
@@ -175,7 +157,7 @@ fn hash_value<H: Hasher>(hasher: &mut H, value: &ValueRef) {
 /// numeric comparison semantics (e.g. 10 == 10.0, -0.0 == 0.0).
 fn hash_numeric<H: Hasher>(hasher: &mut H, f: f64) {
     const NUMERIC_TAG: u8 = 2;
-    let bits = normalized_f64_bits(f);
+    let bits = crate::Double::new(f).canonical_bits();
     NUMERIC_TAG.hash(hasher);
     bits.hash(hasher);
 }
@@ -184,6 +166,20 @@ fn hash_numeric<H: Hasher>(hasher: &mut H, f: f64) {
 mod bloomtests {
     use super::*;
     use crate::types::Text;
+
+    #[test]
+    fn nan_representations_have_no_bloom_false_negatives() {
+        let mut filter = BloomFilter::new();
+        filter.insert_value(&Value::from_f64(f64::NAN));
+        for bits in [
+            0x7ff8_0000_0000_0000u64,
+            0xfff8_0000_0000_0001,
+            0x7ff0_0000_0000_0001,
+            0x7fff_ffff_ffff_ffff,
+        ] {
+            assert!(filter.contains_value(&Value::from_f64(f64::from_bits(bits))));
+        }
+    }
 
     #[test]
     fn test_bloom_filter_i64() {

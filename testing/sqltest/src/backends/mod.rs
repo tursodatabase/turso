@@ -1,10 +1,8 @@
 pub mod cli;
-pub mod js;
+pub(crate) mod js;
 pub mod pg_connection;
-pub mod postgres;
-pub mod rust;
+pub(crate) mod postgres;
 pub mod tursopg;
-pub mod tursopg_embedded;
 
 use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
 use async_trait::async_trait;
@@ -22,10 +20,10 @@ pub trait DefaultDatabaseResolver: Send + Sync {
 
 /// Marker used to separate setup output from query output
 /// This marker is inserted between setup SQL and query SQL, then filtered out
-pub const SETUP_END_MARKER: &str = "__SETUP_END_MARKER_7f3a9b2c__";
+const SETUP_END_MARKER: &str = "__SETUP_END_MARKER_7f3a9b2c__";
 
 /// SQL to output the setup end marker
-pub const SETUP_END_MARKER_SQL: &str = "SELECT '__SETUP_END_MARKER_7f3a9b2c__';";
+const SETUP_END_MARKER_SQL: &str = "SELECT '__SETUP_END_MARKER_7f3a9b2c__';";
 
 /// Result from executing SQL
 #[derive(Debug, Clone)]
@@ -35,7 +33,7 @@ pub struct QueryResult {
     /// Error message if the query failed
     pub error: Option<String>,
     /// SQLSTATE of the error, from backends that speak the PostgreSQL wire protocol
-    pub sqlstate: Option<String>,
+    pub(crate) sqlstate: Option<String>,
 }
 
 impl QueryResult {
@@ -73,7 +71,7 @@ impl QueryResult {
 
     /// Filter out setup output by removing all rows up to and including the marker row.
     /// If no marker is found, returns self unchanged (for backward compatibility).
-    pub fn filter_setup_output(mut self) -> Self {
+    fn filter_setup_output(mut self) -> Self {
         if self.is_error() {
             return self;
         }
@@ -97,7 +95,7 @@ impl QueryResult {
 /// For memory databases, the path is None.
 pub struct DatabaseFileHandle {
     /// Path to the database file on disk, if any
-    pub path: Option<PathBuf>,
+    pub(crate) path: Option<PathBuf>,
     /// Keeps the temp file alive until this handle is dropped
     _temp_file: Option<NamedTempFile>,
 }
@@ -220,7 +218,7 @@ pub enum BackendError {
 }
 
 /// Parse pipe-separated list output into rows
-pub fn parse_list_output(output: &str) -> Vec<Vec<String>> {
+fn parse_list_output(output: &str) -> Vec<Vec<String>> {
     output
         .lines()
         .map(|line| {
@@ -232,6 +230,27 @@ pub fn parse_list_output(output: &str) -> Vec<Vec<String>> {
             }
         })
         .collect()
+}
+
+/// Return an error when a child process crashed instead of exiting: a Rust
+/// panic exits with status 101, and a panic with `panic = "abort"` (the release
+/// profile) or a segfault kills the process with a signal.
+///
+/// The exit status decides this, not the stderr text: sqlite3 and tursodb write
+/// every SQL error to stderr, and an error message can quote any text, including
+/// text that looks like a panic message.
+fn check_process_crash(status: std::process::ExitStatus, stderr: &str) -> Result<(), BackendError> {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    if status.code() == Some(101) || signal.is_some() {
+        return Err(BackendError::Execute(format!(
+            "process crashed ({status}): {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -277,5 +296,39 @@ mod tests {
         let output = "1|Alice\n2|Bob\n";
         let rows = parse_list_output(output);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[cfg(unix)]
+    fn wait_status(raw: i32) -> std::process::ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(raw)
+    }
+
+    const PANIC_STDERR: &str = "thread 'main' panicked at core/translate/expr/expr_type.rs:760:21:\n\
+        internal error: entered unreachable code: type \"varchar\" requires 1 parameter(s), got 2";
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_process_crash_panic_exit_status() {
+        // A wait status holds the exit code in bits 8..16.
+        let err = check_process_crash(wait_status(101 << 8), PANIC_STDERR).unwrap_err();
+        assert!(err.to_string().contains("process crashed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_process_crash_killed_by_signal() {
+        // SIGABRT, which `panic = "abort"` raises.
+        let err = check_process_crash(wait_status(6), PANIC_STDERR).unwrap_err();
+        assert!(err.to_string().contains("process crashed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_process_crash_sql_error_quoting_panic_text() {
+        // sqlite3 exits with status 1 after an SQL error whose message can quote
+        // text that looks like a panic message.
+        let stderr = "Parse error near line 1: no such table: a\nthread 'x' panicked at b";
+        assert!(check_process_crash(wait_status(1 << 8), stderr).is_ok());
+        assert!(check_process_crash(wait_status(0), stderr).is_ok());
     }
 }

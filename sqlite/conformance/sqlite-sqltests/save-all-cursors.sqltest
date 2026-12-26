@@ -12,8 +12,8 @@
 # "parent page is a leaf page, expected interior page".
 #
 # All cases below were verified red-first by neutralising
-# drive_pending_peer_save and invalidate_peer_cursors in the
-# btree.rs runtime — they then fail with the corruption error above.
+# drive_pending_peer_save (btree.rs) and CursorRegistry::invalidate_peers
+# (cursor_registry.rs) — they then fail with the corruption error above.
 
 # -----------------------------------------------------------------------------
 # Multi-partition variant of window-selfjoin-reset-sorter. Three distinct

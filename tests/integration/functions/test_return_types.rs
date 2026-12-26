@@ -81,12 +81,10 @@ fn results_have_the_declared_return_type(tmp_db: TempDatabase) {
 /// functions whose type is not a plain stored type.
 fn expected_typeof(declared: Option<ReturnType>) -> Option<&'static str> {
     match declared? {
-        ReturnType::Integer => Some("integer"),
+        // A function that answers a condition returns the integer 1 or 0.
+        ReturnType::Integer | ReturnType::Boolean => Some("integer"),
         ReturnType::Real => Some("real"),
         ReturnType::Text => Some("text"),
         ReturnType::Blob => Some("blob"),
-        // A custom type is stored as its base type and an array as text or
-        // a blob, so typeof() can't tell whether the declaration is right.
-        ReturnType::Custom(_) | ReturnType::Array => None,
     }
 }

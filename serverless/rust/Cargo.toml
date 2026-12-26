@@ -15,15 +15,34 @@ path = "lib.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["tls-aws-lc"]
+# Crypto provider for HTTPS. If both are on, aws-lc-rs is used. To use ring
+# only, turn off the default features. aws-lc-rs sends an X25519MLKEM768 key
+# share first. ring has no post-quantum key exchange.
+tls-aws-lc = ["reqwest/rustls-no-provider", "rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+tls-ring = ["reqwest/rustls-no-provider", "rustls/ring"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
 futures = { workspace = true }
-reqwest = { version = "0.13", features = ["json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "charset",
+    "http2",
+    "system-proxy",
+] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls = { version = "0.23", default-features = false }
+rustls-platform-verifier = "0.6"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }

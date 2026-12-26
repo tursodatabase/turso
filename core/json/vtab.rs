@@ -6,6 +6,7 @@ use std::result::Result;
 
 use turso_ext::{ConstraintOp, ConstraintUsage, ResultCode};
 
+use crate::ast;
 use crate::{
     json::{
         convert_dbtype_to_jsonb, convert_ref_dbtype_into_jsonb, curry_convert_dbtype_into_jsonb,
@@ -20,7 +21,6 @@ use crate::{
     vtab::{column_definition, InternalVirtualTable, InternalVirtualTableCursor},
     Connection, LimboError, Value, ValueRef,
 };
-use turso_parser::ast;
 
 use super::jsonb;
 
@@ -41,18 +41,18 @@ impl JsonTraversalMode {
     }
 }
 
-pub struct JsonVirtualTable {
+pub(crate) struct JsonVirtualTable {
     traversal_mode: JsonTraversalMode,
 }
 
 impl JsonVirtualTable {
-    pub fn json_each() -> Self {
+    pub(crate) fn json_each() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Each,
         }
     }
 
-    pub fn json_tree() -> Self {
+    pub(crate) fn json_tree() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Tree,
         }
@@ -205,7 +205,7 @@ impl std::fmt::Debug for JsonVirtualTable {
     }
 }
 
-pub struct JsonEachCursor {
+struct JsonEachCursor {
     rowid: i64,
     id: i64,
     root_offset: i64,
@@ -364,9 +364,7 @@ impl InternalVirtualTableCursor for JsonEachCursor {
                     if blob.is_some() {
                         convert_ref_dbtype_into_jsonb(document, Conv::Strict, &mut self.json)?;
                     }
-                    let target = find_path_element(self.json.as_bytes(), root_json_path)
-                        .ok()
-                        .flatten();
+                    let target = find_path_element(self.json.as_bytes(), root_json_path)?;
                     if let Some(target) = target {
                         self.json.keep_only_element(target);
                     }
@@ -939,7 +937,7 @@ impl InPlaceJsonPath {
         let inner = key_text
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(|| crate::LimboError::ParseError("malformed JSON".to_string()))?;
+            .ok_or(crate::LimboError::MalformedJson)?;
         if key.element_type()? != jsonb::ElementType::TEXT5 {
             self.last_name = jsonb::unescape_string(inner);
             self.last_element = LastElement::Name;
@@ -1055,7 +1053,9 @@ impl InPlaceJsonPath {
 
                 digit_count + bracket_count
             }
-            PathElement::BracketQuotedKey(key) => key.len() + 4, // ["..."]
+            PathElement::Malformed(_) => {
+                unreachable!("a lookup that reaches a malformed step finds nothing or fails")
+            }
         }
     }
 

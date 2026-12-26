@@ -109,23 +109,23 @@ pub struct FunctionDef {
     pub name: &'static str,
     /// The expected argument types. `None` means any type is accepted.
     /// For variadic functions, the last type is repeated.
-    pub arg_types: Vec<Option<DataType>>,
+    arg_types: Vec<Option<DataType>>,
     /// Minimum number of arguments.
-    pub min_args: usize,
+    pub(crate) min_args: usize,
     /// Maximum number of arguments.
-    pub max_args: usize,
+    pub(crate) max_args: usize,
     /// The return type. `None` means the return type depends on arguments.
-    pub return_type: Option<DataType>,
+    pub(crate) return_type: Option<DataType>,
     /// The function category.
     pub category: FunctionCategory,
     /// Whether this is an aggregate function.
-    pub is_aggregate: bool,
+    pub(crate) is_aggregate: bool,
     /// Whether this is a window function.
-    pub is_window: bool,
+    is_window: bool,
     /// Whether this function is deterministic (same inputs always give same output).
     pub is_deterministic: bool,
     /// Maximum value for integer arguments (for functions like ZEROBLOB that allocate memory).
-    pub int_arg_max: Option<i64>,
+    pub(crate) int_arg_max: Option<i64>,
 }
 
 impl FunctionDef {
@@ -154,7 +154,7 @@ impl FunctionDef {
     }
 
     /// Set typed arguments using DataType directly.
-    pub fn typed_args(mut self, types: &[DataType]) -> Self {
+    fn typed_args(mut self, types: &[DataType]) -> Self {
         self.arg_types = types.iter().map(|t| Some(*t)).collect();
         self.min_args = types.len();
         self.max_args = types.len();
@@ -162,7 +162,7 @@ impl FunctionDef {
     }
 
     /// Set the arity for variadic functions.
-    pub fn arity(mut self, min: usize, max: usize) -> Self {
+    fn arity(mut self, min: usize, max: usize) -> Self {
         self.min_args = min;
         self.max_args = max;
         self
@@ -175,7 +175,7 @@ impl FunctionDef {
     }
 
     /// Set the return type to match the first argument.
-    pub fn returns_first_arg_type(mut self) -> Self {
+    fn returns_first_arg_type(mut self) -> Self {
         self.return_type = None;
         self
     }
@@ -187,7 +187,7 @@ impl FunctionDef {
     }
 
     /// Mark as an aggregate function.
-    pub fn aggregate(mut self) -> Self {
+    fn aggregate(mut self) -> Self {
         self.is_aggregate = true;
         self.category = FunctionCategory::Aggregate;
         self
@@ -201,13 +201,13 @@ impl FunctionDef {
     }
 
     /// Mark as non-deterministic.
-    pub fn non_deterministic(mut self) -> Self {
+    fn non_deterministic(mut self) -> Self {
         self.is_deterministic = false;
         self
     }
 
     /// Set maximum value for integer arguments (for functions that allocate memory).
-    pub fn int_arg_max(mut self, max: i64) -> Self {
+    fn int_arg_max(mut self, max: i64) -> Self {
         self.int_arg_max = Some(max);
         self
     }
@@ -232,7 +232,7 @@ impl FunctionDef {
     }
 
     /// Get the expected type for argument at the given position.
-    pub fn expected_type_at(&self, pos: usize) -> Option<&DataType> {
+    pub(crate) fn expected_type_at(&self, pos: usize) -> Option<&DataType> {
         if pos < self.arg_types.len() {
             self.arg_types[pos].as_ref()
         } else if !self.arg_types.is_empty() && self.max_args > self.arg_types.len() {
@@ -247,17 +247,17 @@ impl FunctionDef {
 /// Profile for controlling function generation weights.
 #[derive(Debug, Clone)]
 pub struct FunctionProfile {
-    pub string_weight: u32,
-    pub math_weight: u32,
-    pub aggregate_weight: u32,
-    pub datetime_weight: u32,
-    pub type_weight: u32,
-    pub null_handling_weight: u32,
-    pub control_flow_weight: u32,
-    pub blob_weight: u32,
-    pub json_weight: u32,
-    pub window_weight: u32,
-    pub other_weight: u32,
+    pub(crate) string_weight: u32,
+    pub(crate) math_weight: u32,
+    pub(crate) aggregate_weight: u32,
+    pub(crate) datetime_weight: u32,
+    pub(crate) type_weight: u32,
+    pub(crate) null_handling_weight: u32,
+    pub(crate) control_flow_weight: u32,
+    pub(crate) blob_weight: u32,
+    pub(crate) json_weight: u32,
+    pub(crate) window_weight: u32,
+    pub(crate) other_weight: u32,
     pub allow_order_dependent_aggregates: bool,
 }
 
@@ -282,7 +282,7 @@ impl Default for FunctionProfile {
 
 impl FunctionProfile {
     /// Get the weight for a function category.
-    pub fn weight_for(&self, category: FunctionCategory) -> u32 {
+    fn weight_for(&self, category: FunctionCategory) -> u32 {
         match category {
             FunctionCategory::String => self.string_weight,
             FunctionCategory::Math => self.math_weight,
@@ -298,7 +298,7 @@ impl FunctionProfile {
         }
     }
 
-    pub fn enabled_operations(&self) -> impl Iterator<Item = (FunctionCategory, u32)> {
+    pub(crate) fn enabled_operations(&self) -> impl Iterator<Item = (FunctionCategory, u32)> {
         FunctionCategory::iter()
             .map(|cat| (cat, self.weight_for(cat)))
             .filter(|(_, w)| *w > 0)
@@ -313,7 +313,7 @@ impl FunctionProfile {
 #[derive(Debug, Clone)]
 pub struct ExtendedFunctionProfile {
     /// Base function profile.
-    pub base: FunctionProfile,
+    base: FunctionProfile,
     /// Maximum extra args for variadic functions beyond minimum.
     pub variadic_extra_args: usize,
     /// Maximum value for ZEROBLOB size.
@@ -335,7 +335,7 @@ impl Default for ExtendedFunctionProfile {
 
 impl ExtendedFunctionProfile {
     /// Builder method to create a minimal function profile.
-    pub fn minimal(self) -> Self {
+    pub(crate) fn minimal(self) -> Self {
         Self {
             base: self.base,
             variadic_extra_args: 2,
@@ -375,9 +375,9 @@ pub struct FunctionContext<'a> {
     /// Available columns for column references in arguments.
     pub columns: Option<&'a [crate::schema::ColumnDef]>,
     /// Whether aggregate functions are allowed.
-    pub allow_aggregates: bool,
+    allow_aggregates: bool,
     /// Whether window functions are allowed.
-    pub allow_windows: bool,
+    allow_windows: bool,
 }
 
 impl<'a> FunctionContext<'a> {
@@ -444,7 +444,7 @@ impl FunctionRegistry {
     }
 
     /// Add multiple functions to the registry.
-    pub fn register_all(mut self, funcs: impl IntoIterator<Item = FunctionDef>) -> Self {
+    pub(crate) fn register_all(mut self, funcs: impl IntoIterator<Item = FunctionDef>) -> Self {
         self.functions.extend(funcs);
         self
     }
@@ -455,14 +455,17 @@ impl FunctionRegistry {
     }
 
     /// Get functions in a specific category.
-    pub fn in_category(&self, category: FunctionCategory) -> impl Iterator<Item = &FunctionDef> {
+    pub(crate) fn in_category(
+        &self,
+        category: FunctionCategory,
+    ) -> impl Iterator<Item = &FunctionDef> {
         self.functions
             .iter()
             .filter(move |f| f.category == category)
     }
 
     /// Get functions that return a specific type.
-    pub fn functions_returning(
+    pub(crate) fn functions_returning(
         &self,
         data_type: Option<&DataType>,
     ) -> impl Iterator<Item = &FunctionDef> {
@@ -476,12 +479,12 @@ impl FunctionRegistry {
     }
 
     /// Get non-aggregate functions.
-    pub fn scalar_functions(&self) -> impl Iterator<Item = &FunctionDef> {
+    fn scalar_functions(&self) -> impl Iterator<Item = &FunctionDef> {
         self.functions.iter().filter(|f| !f.is_aggregate)
     }
 
     /// Get aggregate functions.
-    pub fn aggregate_functions(&self) -> impl Iterator<Item = &FunctionDef> {
+    fn aggregate_functions(&self) -> impl Iterator<Item = &FunctionDef> {
         self.functions.iter().filter(|f| f.is_aggregate)
     }
 
@@ -633,11 +636,10 @@ pub fn aggregate_functions() -> Vec<FunctionDef> {
     ]
 }
 
-pub fn aggregate_result_depends_on_input_order(name: &str) -> bool {
+pub(crate) fn aggregate_result_depends_on_input_order(name: &str) -> bool {
     [
         "GROUP_CONCAT",
         "STRING_AGG",
-        "ARRAY_AGG",
         "JSON_GROUP_ARRAY",
         "JSONB_GROUP_ARRAY",
         "JSON_GROUP_OBJECT",
@@ -811,7 +813,6 @@ mod tests {
         for name in [
             "GROUP_CONCAT",
             "STRING_AGG",
-            "ARRAY_AGG",
             "JSON_GROUP_ARRAY",
             "JSONB_GROUP_ARRAY",
             "JSON_GROUP_OBJECT",

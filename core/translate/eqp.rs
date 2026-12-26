@@ -5,7 +5,7 @@
 
 use std::fmt::{self, Display, Formatter, Write as _};
 
-use turso_parser::ast::SortOrder;
+use crate::ast::SortOrder;
 
 use crate::{
     schema::Index,
@@ -21,15 +21,15 @@ use crate::{
 pub struct EqpTable {
     pub name: String,
     /// `u` in `users AS u`
-    pub alias: Option<String>,
+    alias: Option<String>,
 }
 
 impl EqpTable {
-    pub(crate) fn from_joined(table: &JoinedTable) -> Self {
-        let name = table.table.get_name();
+    pub(super) fn from_joined(table: &JoinedTable) -> Self {
+        let name = table.table.legacy_name();
         Self {
-            name: name.to_string(),
-            alias: (name != table.identifier).then(|| table.identifier.clone()),
+            alias: (name != table.identifier).then(|| table.identifier.to_string()),
+            name,
         }
     }
 
@@ -51,8 +51,8 @@ impl EqpTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqpIndex {
     pub name: String,
-    pub covering: bool,
-    pub ephemeral: bool,
+    covering: bool,
+    ephemeral: bool,
 }
 
 /// How a table participates in the final join order (not necessarily how the query is written down).
@@ -69,7 +69,10 @@ pub enum EqpJoin {
 }
 
 impl EqpJoin {
-    pub fn from_join_info(join_info: Option<&JoinInfo>, in_outer_join_order: bool) -> Option<Self> {
+    pub(super) fn from_join_info(
+        join_info: Option<&JoinInfo>,
+        in_outer_join_order: bool,
+    ) -> Option<Self> {
         let info = join_info?;
         if in_outer_join_order && info.keeps_left_rows() {
             return Some(if info.is_full_outer() {
@@ -128,7 +131,7 @@ impl EqpRowSource {
 
 /// How a FROM-clause subquery (or CTE reference) is executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EqpSubqueryExec {
+pub(super) enum EqpSubqueryExec {
     /// Runs interleaved with the outer query, yielding one row at a time.
     Coroutine,
     /// Fully evaluated into an in-memory table before the outer query runs.
@@ -154,11 +157,11 @@ impl EqpSubqueryExec {
 /// FROM-clause subquery or CTE reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EqpSubquery {
-    pub exec: EqpSubqueryExec,
+    pub(super) exec: EqpSubqueryExec,
     /// Storing the id of the CTE here allows us to link together reads of the same CTE.
-    pub cte_id: Option<usize>,
+    pub(super) cte_id: Option<usize>,
     /// Is this a recursive CTE
-    pub recursive: bool,
+    pub(super) recursive: bool,
 }
 
 /// Which seek shape a SEARCH step uses.
@@ -265,6 +268,12 @@ pub enum EqpDetail {
     RightJoin {
         table: EqpTable,
     },
+    /// Fill the in-memory table of a FROM clause subquery or CTE before the
+    /// query reads it. The plan of the subquery's body is below this step.
+    Materialize {
+        cte_id: Option<usize>,
+        name: String,
+    },
     /// Materialize the build side of a hash join into an in-memory table.
     HashBuild {
         table: EqpTable,
@@ -370,6 +379,7 @@ impl Display for EqpDetail {
             Self::IndexMethod { method, .. } => write!(f, "QUERY INDEX METHOD {method}"),
             Self::HashJoin { table, .. } => write!(f, "HASH JOIN {}", table.name_with_alias()),
             Self::RightJoin { table } => write!(f, "RIGHT-JOIN {}", table.identifier()),
+            Self::Materialize { name, .. } => write!(f, "MATERIALIZE {name}"),
             Self::HashBuild { table, .. } => write!(
                 f,
                 "MATERIALIZE hash build input for {}",
@@ -409,7 +419,7 @@ impl Display for EqpDetail {
 
 /// Build the human-readable key constraints for an index seek,
 /// e.g. `["label=?", "fromId>?"]`.
-pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -> Vec<String> {
+pub(super) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -> Vec<String> {
     let mut parts = Vec::new();
     // Equality prefix constraints
     for (i, _constraint) in seek_def.prefix.iter().enumerate() {
@@ -473,14 +483,14 @@ pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -
 
 fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
     EqpIndex {
-        name: index.name.clone(),
+        name: index.name.as_str().to_string(),
         covering,
         ephemeral: index.ephemeral,
     }
 }
 
 /// Build the [EqpDetail] for a joined table.
-pub(crate) fn eqp_detail_for_table_op(
+pub(super) fn eqp_detail_for_table_op(
     table: &JoinedTable,
     join: Option<EqpJoin>,
     subquery: Option<EqpSubquery>,
@@ -563,7 +573,7 @@ pub(crate) fn eqp_detail_for_table_op(
                 .map(|b| {
                     b.index
                         .as_ref()
-                        .map(|i| i.name.clone())
+                        .map(|i| i.name.as_str().to_string())
                         .unwrap_or_else(|| "PRIMARY KEY".to_string())
                 })
                 .collect(),
@@ -589,7 +599,7 @@ pub(crate) fn eqp_detail_for_table_op(
     }
 }
 
-pub(crate) fn eqp_detail_for_rowid_search(
+pub(super) fn eqp_detail_for_rowid_search(
     table: &JoinedTable,
     join: Option<EqpJoin>,
     subquery: Option<EqpSubquery>,
@@ -609,10 +619,10 @@ pub(crate) fn eqp_detail_for_rowid_search(
 /// A CTE materialized before the main query runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqpCteMaterialization {
-    pub cte_id: usize,
+    pub(crate) cte_id: usize,
     pub name: String,
     /// Ids of the plan nodes (including nested ones) emitted while materializing this CTE.
-    pub node_ids: Vec<usize>,
+    pub(crate) node_ids: Vec<usize>,
 }
 
 fn json_escape_into(out: &mut String, s: &str) {
@@ -830,6 +840,13 @@ impl EqpDetail {
                 obj.str("type", "right_join");
                 Self::write_table_fields(&mut obj, table, None, None);
             }
+            Self::Materialize { cte_id, name } => {
+                obj.str("type", "materialize");
+                if let Some(cte_id) = cte_id {
+                    obj.num("cte_id", *cte_id);
+                }
+                obj.str("name", name);
+            }
             Self::HashBuild { table, estimate } => {
                 obj.str("type", "hash_build");
                 Self::write_table_fields(&mut obj, table, None, None);
@@ -879,7 +896,7 @@ impl EqpDetail {
 }
 
 /// Build the RIGHT-JOIN EQP row and the child row for its unmatched-row scan.
-pub(crate) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, EqpDetail) {
+pub(super) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, EqpDetail) {
     let eqp_table = EqpTable::from_joined(table);
     // The shared EQP formatter reads `JoinedTable::op`, so format a copy that
     // has the unmatched-row operation.
@@ -913,7 +930,7 @@ pub(crate) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, Eqp
 /// }
 /// ```
 /// `parent` refers to another node's `id`; `null` marks a root node.
-pub fn program_plan_json(program: &Program) -> String {
+pub(crate) fn program_plan_json(program: &Program) -> String {
     let mut out = String::with_capacity(1024);
     let mut top = JsonBuilder::new(&mut out);
     top.num("version", 1);
@@ -925,7 +942,7 @@ pub fn program_plan_json(program: &Program) -> String {
         .enumerate()
         .map(|(i, col)| match col.name(&program.table_references) {
             Some(name) => name.to_string(),
-            None => format!("column{}", i + 1),
+            None => crate::translate::plan::default_column_name(i),
         })
         .collect();
     top.str_array("result_columns", &column_names);
@@ -933,7 +950,7 @@ pub fn program_plan_json(program: &Program) -> String {
     let nodes = top.key("nodes");
     nodes.push('[');
     let mut first = true;
-    for (insn, _) in &program.insns {
+    for insn in &program.insns {
         let Insn::Explain { p1, p2, detail } = insn else {
             continue;
         };
@@ -953,10 +970,11 @@ pub fn program_plan_json(program: &Program) -> String {
     }
     nodes.push(']');
 
-    if !program.explain.cte_materializations.is_empty() {
+    let cte_materializations = program.explain.cte_materializations();
+    if !cte_materializations.is_empty() {
         let ctes = top.key("cte_materializations");
         ctes.push('[');
-        for (i, cte) in program.explain.cte_materializations.iter().enumerate() {
+        for (i, cte) in cte_materializations.iter().enumerate() {
             if i > 0 {
                 ctes.push(',');
             }

@@ -258,7 +258,7 @@ impl ToTokens for DatabaseFunction {
     }
 }
 
-pub fn test_macro_attribute(args: TokenStream, input: TokenStream) -> TokenStream {
+pub(crate) fn test_macro_attribute(args: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as ItemFn);
 
     let args = parse_macro_input!(args as Args);

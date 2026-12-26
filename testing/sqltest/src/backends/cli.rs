@@ -1,5 +1,6 @@
 use super::{
-    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend, parse_list_output,
+    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend,
+    check_process_crash, parse_list_output,
 };
 use crate::backends::DefaultDatabaseResolver;
 use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
@@ -16,7 +17,6 @@ use tokio::time::timeout;
 
 const TURSO_CLI_EXPERIMENTAL_FLAGS: &[&str] = &[
     "--experimental-views",
-    "--experimental-custom-types",
     "--experimental-attach",
     "--experimental-index-method",
     "--experimental-vacuum",
@@ -41,7 +41,7 @@ pub struct CliBackend {
 
 impl CliBackend {
     /// Create a new CLI backend with the given binary path
-    pub fn new(binary_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(binary_path: impl Into<PathBuf>) -> Self {
         let binary_path = binary_path.into();
         let is_sqlite = binary_path
             .file_name()
@@ -65,19 +65,22 @@ impl CliBackend {
     }
 
     /// Set the timeout for query execution
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     /// Set the default database resolver
-    pub fn with_default_db_resolver(mut self, resolver: Arc<dyn DefaultDatabaseResolver>) -> Self {
+    pub(crate) fn with_default_db_resolver(
+        mut self,
+        resolver: Arc<dyn DefaultDatabaseResolver>,
+    ) -> Self {
         self.default_db_resolver = Some(resolver);
         self
     }
 
     /// Enable MVCC mode (experimental journal mode)
-    pub fn with_mvcc(mut self, mvcc: bool) -> Self {
+    pub(crate) fn with_mvcc(mut self, mvcc: bool) -> Self {
         self.mvcc = mvcc;
         self
     }
@@ -99,7 +102,9 @@ impl SqlBackend for CliBackend {
     }
 
     fn capabilities(&self) -> HashSet<Capability> {
-        Capability::all_set()
+        let mut capabilities = Capability::all_set();
+        capabilities.remove(&Capability::CustomTypes);
+        capabilities
     }
 
     fn is_sqlite(&self) -> bool {
@@ -150,7 +155,7 @@ impl SqlBackend for CliBackend {
 }
 
 /// A database instance that executes SQL via CLI subprocess
-pub struct CliDatabaseInstance {
+struct CliDatabaseInstance {
     binary_path: PathBuf,
     working_dir: Option<PathBuf>,
     db_path: String,
@@ -224,10 +229,12 @@ impl CliDatabaseInstance {
     }
 
     fn normalize_sqlite_dot_command_output(dot_command: &str, stdout: &str) -> Vec<Vec<String>> {
+        // The command can have arguments, such as `.schema foo`.
+        let command = dot_command.split_whitespace().next().unwrap_or_default();
         stdout
             .lines()
             .filter(|line| !line.is_empty())
-            .map(|line| match dot_command {
+            .map(|line| match command {
                 ".tables" => vec![Self::collapse_repeated_spaces(line)],
                 ".schema" => vec![Self::normalize_sqlite_schema_line(line)],
                 _ => vec![line.to_string()],
@@ -321,6 +328,7 @@ impl CliDatabaseInstance {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let exit_success = output.status.success();
+        check_process_crash(output.status, &stderr)?;
 
         // Detect errors from output text
         let has_stderr_error =

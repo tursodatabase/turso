@@ -29,8 +29,8 @@ impl DeleteProfile {
 /// A DELETE statement.
 #[derive(Debug, Clone)]
 pub struct DeleteStatement {
-    pub table: String,
-    pub where_clause: Option<Expression>,
+    table: String,
+    where_clause: Option<Expression>,
 }
 
 impl fmt::Display for DeleteStatement {

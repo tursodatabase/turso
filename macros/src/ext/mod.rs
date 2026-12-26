@@ -15,7 +15,7 @@ pub use scalars::{derive_scalar, scalar};
 pub use vfs_derive::derive_vfs_module;
 pub use vtab_derive::derive_vtab_module;
 
-pub fn register_extension(input: TokenStream) -> TokenStream {
+pub(crate) fn register_extension(input: TokenStream) -> TokenStream {
     let input_ast = parse_macro_input!(input as RegisterExtensionInput);
     let RegisterExtensionInput {
         aggregates,
@@ -123,11 +123,11 @@ pub fn register_extension(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-pub(crate) struct RegisterExtensionInput {
-    pub aggregates: Vec<Ident>,
-    pub scalars: Vec<Ident>,
-    pub vtabs: Vec<Ident>,
-    pub vfs: Vec<Ident>,
+struct RegisterExtensionInput {
+    aggregates: Vec<Ident>,
+    scalars: Vec<Ident>,
+    vtabs: Vec<Ident>,
+    vfs: Vec<Ident>,
 }
 
 impl syn::parse::Parse for RegisterExtensionInput {
@@ -176,13 +176,13 @@ impl syn::parse::Parse for RegisterExtensionInput {
     }
 }
 
-pub(crate) struct ScalarInfo {
-    pub name: String,
-    pub alias: Option<String>,
+struct ScalarInfo {
+    name: String,
+    alias: Option<String>,
 }
 
 impl ScalarInfo {
-    pub fn new(name: String, alias: Option<String>) -> Self {
+    fn new(name: String, alias: Option<String>) -> Self {
         Self { name, alias }
     }
 }

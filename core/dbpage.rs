@@ -1,3 +1,4 @@
+use crate::ast;
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
 use crate::sync::RwLock;
@@ -7,9 +8,8 @@ use crate::{Connection, LimboError, Result, Value};
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_parser::ast;
 
-pub const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
+pub(crate) const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
 
 #[derive(Debug)]
 pub struct DbPageTable;
@@ -114,7 +114,7 @@ impl InternalVirtualTable for DbPageTable {
     }
 }
 
-pub struct DbPageCursor {
+struct DbPageCursor {
     pager: Arc<Pager>,
     pgno: i64,
     mx_pgno: i64,

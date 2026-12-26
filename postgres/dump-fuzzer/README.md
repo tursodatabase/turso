@@ -54,7 +54,7 @@ panic and cannot run the `fuzz` subcommand. Debug builds also support unwinding.
 The SQL Tests workflow runs the `PostgreSQL dump differential fuzzer` job on
 pull requests, pushes to main, and manual workflow dispatches. It checks the
 fuzzer and comparator, then runs 100 cases with an automatic seed, the compatible profile,
-and `--fail-fast` against PostgreSQL 18, the version in `postgres/version`. Known
+and `--fail-fast` against PostgreSQL 18.7, the version in `postgres/version`. Known
 failing opt-in features remain disabled. CI builds and checks the fuzzer with
 the `pg-dump-fuzzer` Cargo profile; the database server still uses the release
 profile.
@@ -112,6 +112,8 @@ make -C postgres/conformance fuzz-pgdump FUZZ_ARGS='--cases 100 --fail-fast --en
 | `grants` | Table GRANT and REVOKE |
 | `revokes` | REVOKE only; GRANT remains |
 | `default-privileges` | ALTER DEFAULT PRIVILEGES |
+| `sequences` | CREATE SEQUENCE, and the `nextval` and `setval` calls that move it |
+| `serial` | `SMALLSERIAL`, `SERIAL` and `BIGSERIAL` columns, and `DEFAULT` in their INSERT rows |
 
 Policies can be generated without RLS. Default privileges can be generated
 without table grants. Disabling a parent removes dependent statements so, for
@@ -344,7 +346,7 @@ progress, and database campaigns. Generation modules do not launch databases.
 ## Generated workloads
 
 The generator covers simple tables, indexes, data, and optional access-control
-statements. The reference server is PostgreSQL 18, the version in
+statements. The reference server is PostgreSQL 18.7, the version in
 `postgres/version`, which `with-postgres.sh` starts by default.
 
 | SQL surface | Generator coverage |
@@ -355,6 +357,8 @@ statements. The reference server is PostgreSQL 18, the version in
 | Default privileges | ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT on tables to PUBLIC |
 | Policies | CREATE POLICY for ALL/SELECT/INSERT/UPDATE/DELETE; PERMISSIVE/RESTRICTIVE; USING and WITH CHECK; ALTER/DROP POLICY |
 | RLS | ENABLE, FORCE, DISABLE ROW LEVEL SECURITY |
+| Sequences | 0–3 `CREATE SEQUENCE` statements, bare or with AS smallint, integer or bigint, START, INCREMENT, MINVALUE, MAXVALUE and CYCLE, each followed by 0–5 `nextval` or `setval` calls that stay in range |
+| Serial | `SMALLSERIAL`, `SERIAL` and `BIGSERIAL` columns; a primary key uses DEFAULT, other columns use DEFAULT or an integer of the column type |
 | Roles/membership | Not generated: roles are cluster-wide and pg_dump does not serialize role definitions; needs an isolated cluster plus pg_dumpall coverage |
 | Restore round-trip | Dumps compared; restore/runtime authorization testing remains separate work |
 
@@ -378,7 +382,7 @@ domains; strings include Unicode and control characters. NUL is removed because
 PostgreSQL text cannot contain it. Materialized text and row counts are bounded
 to keep database creation and shrinking practical.
 
-Partial/expression indexes, checks, serial/generated columns, enums,
+Partial/expression indexes, checks, generated and identity columns, enums,
 and views are not currently generated. Other SQL types,
 foreign keys, custom schemas, transactional migrations, and concurrent writers
 are not yet generated. PUBLIC policies exercise catalog serialization but do

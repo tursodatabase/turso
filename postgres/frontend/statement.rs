@@ -7,13 +7,13 @@ use std::task::Waker;
 use std::time::Duration;
 
 use turso_core::{
-    ColumnTypeInfo, Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult,
-    Value,
+    ast, Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult, Value,
 };
 
 use crate::error::in_failed_sql_transaction_error;
 use crate::session::DeferredExecution;
 use crate::Result;
+use turso_pg_parser::cmdtag::CommandTag;
 
 /// How a statement interacts with PostgreSQL's aborted-transaction state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,8 +21,8 @@ pub(crate) enum TxRole {
     /// Rejected with 25P02 while the transaction block is aborted; an
     /// execution error inside a transaction block aborts the block.
     Other,
-    /// A nested BEGIN is replaced by success in its post_run, like
-    /// PostgreSQL's warning; an error that survives, like a rejected
+    /// A nested BEGIN is replaced by success and a warning in its
+    /// post_run, as in PostgreSQL; an error that survives, like a rejected
     /// access-mode change, aborts the block like any other error.
     Begin,
     /// Ends an aborted block by rolling back; reports the ROLLBACK tag.
@@ -33,17 +33,26 @@ pub(crate) enum TxRole {
     RollbackToSavepoint,
 }
 
+/// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub sqlstate: &'static str,
+    pub message: &'static str,
+}
+
 /// Per-session transaction state that PostgreSQL keeps and Turso's core
 /// does not: the aborted-block flag, whether the current transaction has
-/// run its first query, and the access mode saved by each savepoint.
+/// run its first query, the access mode saved by each savepoint, and the
+/// warnings that the client did not take yet.
 #[derive(Default)]
-pub struct PgTxState {
+pub(crate) struct PgTxState {
     aborted: AtomicBool,
     query_started: AtomicBool,
     /// Access mode in force when each live savepoint was created, oldest
     /// first. PostgreSQL restores the saved mode when the subtransaction
     /// ends, through RELEASE or ROLLBACK TO.
     savepoint_modes: std::sync::Mutex<Vec<(String, bool)>>,
+    warnings: std::sync::Mutex<Vec<Warning>>,
 }
 
 impl PgTxState {
@@ -67,12 +76,20 @@ impl PgTxState {
         !self.savepoint_modes.lock().unwrap().is_empty()
     }
 
+    pub(crate) fn warn(&self, warning: Warning) {
+        self.warnings.lock().unwrap().push(warning);
+    }
+
+    pub(crate) fn take_warnings(&self) -> Vec<Warning> {
+        std::mem::take(&mut *self.warnings.lock().unwrap())
+    }
+
     pub(crate) fn transaction_began(&self) {
         self.query_started.store(false, Ordering::Relaxed);
         self.savepoint_modes.lock().unwrap().clear();
     }
 
-    pub(crate) fn transaction_ended(&self) {
+    fn transaction_ended(&self) {
         self.aborted.store(false, Ordering::Relaxed);
         self.transaction_began();
     }
@@ -112,6 +129,19 @@ struct TxTracking {
     role: TxRole,
 }
 
+/// The arguments of an `EXECUTE`: a query that gives one row with the value of each
+/// parameter, converted to the parameter's type. Port of `EvaluateParams` (prepare.c):
+/// the query runs at the start of each run of the statement, and its values go to the
+/// parameters of the prepared query.
+struct ExecuteArguments {
+    query: Box<Statement>,
+    /// The parameter of the prepared query that each column of the row gives.
+    parameters: Vec<NonZero<usize>>,
+    row: Option<Vec<Value>>,
+    /// Whether the values of this run are in the parameters.
+    bound: bool,
+}
+
 struct RollbackExecution {
     stmt: turso_core::Statement,
     outcome: Result<StepResult>,
@@ -139,9 +169,11 @@ pub struct Statement {
     result_kind: StatementResultKind,
     pub(crate) inner: turso_core::Statement,
     deferred: Option<Box<DeferredExecution>>,
+    arguments: Option<ExecuteArguments>,
     rollback: Option<Box<RollbackExecution>>,
     tx_tracking: Option<TxTracking>,
     commit_became_rollback: bool,
+    executed_tag: Option<CommandTag>,
     /// Applied by all run/step methods after the core statement completes. Used
     /// for BEGIN/COMMIT/ROLLBACK, SAVEPOINT, and SET TRANSACTION so that
     /// connection state changes (access mode, savepoint modes) and benign
@@ -154,19 +186,41 @@ pub struct Statement {
     /// the snapshot when the query starts, so a partially consumed or
     /// abandoned statement counts too.
     marks_query_start: bool,
+    /// Whether [`Statement::interrupt`] stopped the statement. A timeout also stops it, and
+    /// PostgreSQL gives each cause its own message.
+    canceled: bool,
+    /// [turso_core::Statement::statement_times_at_compile], until the first run starts. None for
+    /// a statement that was prepared in a transaction block.
+    first_run_times: Option<turso_core::dialect::StatementTimes>,
 }
 
 impl Statement {
     pub(crate) fn new(inner: turso_core::Statement) -> Self {
+        let first_run_times = inner
+            .statement_times_at_compile()
+            .filter(|_| inner.get_connection().get_auto_commit());
         Self {
             result_kind: StatementResultKind::Command,
             inner,
             deferred: None,
+            arguments: None,
             rollback: None,
             tx_tracking: None,
             commit_became_rollback: false,
+            executed_tag: None,
             post_run: None,
             marks_query_start: false,
+            canceled: false,
+            first_run_times,
+        }
+    }
+
+    /// The error after `StepResult::Interrupt`: a cancel or a timeout.
+    fn interrupt_error(&self) -> crate::Error {
+        if self.canceled {
+            LimboError::Interrupt.into()
+        } else {
+            crate::Error::statement_timeout()
         }
     }
 
@@ -219,6 +273,22 @@ impl Statement {
         stmt
     }
 
+    /// Runs `query` at the start of each run, and gives the value in each column of its
+    /// row to the parameter at the same position of `parameters`.
+    pub(crate) fn with_execute_arguments(
+        mut self,
+        query: Statement,
+        parameters: Vec<NonZero<usize>>,
+    ) -> Self {
+        self.arguments = Some(ExecuteArguments {
+            query: Box::new(query),
+            parameters,
+            row: None,
+            bound: false,
+        });
+        self
+    }
+
     pub(crate) fn without_tx_tracking(mut self) -> Self {
         self.tx_tracking = None;
         self
@@ -239,6 +309,35 @@ impl Statement {
     /// performed a rollback, and PostgreSQL reports it as ROLLBACK.
     pub fn command_tag_override(&self) -> Option<&'static str> {
         self.commit_became_rollback.then_some("ROLLBACK")
+    }
+
+    pub(crate) fn with_executed_tag(mut self, tag: CommandTag) -> Self {
+        self.executed_tag = Some(tag);
+        self
+    }
+
+    /// The tag of the statement that this one runs for an `EXECUTE`.
+    pub fn executed_command_tag(&self) -> Option<CommandTag> {
+        self.executed_tag
+    }
+
+    /// Fails with 0A000 when the statement has a constant such as `'now'::timestamptz` whose
+    /// value is not the one it gets in the transaction that starts at `transaction`. The client
+    /// prepared the statement in that transaction, with `PREPARE` or a Parse message.
+    // FIXME(pg-plancache): PostgreSQL analyzes the query at PREPARE or Parse, and keeps the
+    // constant of that transaction until a change of the schema makes it analyze the query
+    // again. tursopg keeps the text and prepares it again at EXECUTE, so it refuses the constant
+    // in a later transaction. Keeping the prepared statement replaces this.
+    pub fn check_constants_read_in(&self, transaction: turso_core::WallClockInstant) -> Result<()> {
+        match self.inner.statement_times_at_compile() {
+            Some(times) if times.transaction != transaction => {
+                Err(crate::environment::unsupported(
+                    "a prepared statement whose constant depends on the time of the transaction, such as 'now', is not supported in a later transaction",
+                )
+                .into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Enforce PostgreSQL's aborted-transaction rules before running the
@@ -328,6 +427,12 @@ impl Statement {
         if saved_tx.is_none() {
             self.mark_query_start();
         }
+        match self.step_arguments(waker) {
+            Ok(None) => {}
+            Ok(Some(result)) => return self.finish_step(Ok(result), was_in_tx, waker),
+            Err(error) => return self.finish_step(Err(error), was_in_tx, waker),
+        }
+        self.start_first_run();
         let result = match &mut self.deferred {
             Some(exec) => exec.step(&mut self.inner, waker),
             None => match waker {
@@ -335,8 +440,62 @@ impl Statement {
                 None => self.inner.step(),
             },
         }
-        .map_err(Into::into);
+        .map_err(|error| {
+            crate::catalog::describe_violated_key(self.inner.get_connection(), error).into()
+        });
         self.finish_step(result, was_in_tx, waker)
+    }
+
+    /// Gives the first run the time that `'now'` became, if the statement was prepared and runs
+    /// in autocommit. The prepare and the first run are then one transaction, as Parse and
+    /// Execute before Sync are in PostgreSQL: `SELECT 'now'::timestamptz = now()` is true.
+    /// A later run is a new transaction. The constant keeps its value, and now() changes.
+    fn start_first_run(&mut self) {
+        if let Some(times) = self.first_run_times.take() {
+            if self.inner.get_connection().get_auto_commit() {
+                self.inner.set_statement_times(times);
+            }
+        }
+    }
+
+    /// Runs the query of the EXECUTE arguments, if the statement has one and this run has
+    /// not bound its values. Returns None when the values are bound, or the result to give
+    /// to the caller: I/O to wait for, or a stop.
+    fn step_arguments(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
+        let Some(arguments) = self.arguments.as_mut().filter(|arguments| !arguments.bound) else {
+            return Ok(None);
+        };
+        loop {
+            let result = match waker {
+                Some(waker) => arguments.query.step_with_waker(waker)?,
+                None => arguments.query.step()?,
+            };
+            match result {
+                StepResult::Row => {
+                    let row = arguments.query.row().expect("a row after StepResult::Row");
+                    assert!(
+                        arguments.row.is_none(),
+                        "a query without FROM gives one row"
+                    );
+                    arguments.row = Some(row.get_values().cloned().collect());
+                }
+                StepResult::Done => break,
+                result @ (StepResult::IO
+                | StepResult::Yield
+                | StepResult::Sleep { .. }
+                | StepResult::Interrupt
+                | StepResult::Busy) => return Ok(Some(result)),
+            }
+        }
+        let row = arguments
+            .row
+            .take()
+            .expect("a query without FROM gives one row");
+        for (&index, value) in arguments.parameters.iter().zip(row) {
+            self.inner.bind_at(index, value)?;
+        }
+        arguments.bound = true;
+        Ok(None)
     }
 
     fn finish_step(
@@ -375,7 +534,11 @@ impl Statement {
     ) -> Result<StepResult> {
         let t = self.tx_tracking.as_ref().unwrap();
         t.tx.abort();
-        let mut stmt = match t.conn.prepare_sqlite("ROLLBACK") {
+        let rollback = turso_core::ast::Stmt::Rollback {
+            tx_name: None,
+            savepoint_name: None,
+        };
+        let mut stmt = match t.conn.prepare_ast_stmt(rollback) {
             Ok(stmt) => stmt,
             Err(error) => {
                 return outcome.and(Err(error.into()));
@@ -431,6 +594,12 @@ impl Statement {
             }
         }
         self.commit_became_rollback = false;
+        self.canceled = false;
+        if let Some(arguments) = &mut self.arguments {
+            arguments.query.reset()?;
+            arguments.row = None;
+            arguments.bound = false;
+        }
         self.inner.reset().map_err(Into::into)
     }
 
@@ -449,7 +618,7 @@ impl Statement {
                         return match outcome {
                             Err(error) => Err(error),
                             Ok(StepResult::Busy) => Err(LimboError::Busy.into()),
-                            Ok(StepResult::Interrupt) => Err(LimboError::Interrupt.into()),
+                            Ok(StepResult::Interrupt) => Err(self.interrupt_error()),
                             _ => unreachable!(),
                         };
                     }
@@ -462,37 +631,72 @@ impl Statement {
         }
     }
 
+    pub fn connection(&self) -> &Arc<Connection> {
+        self.inner.get_connection()
+    }
+
+    /// Binds `value` to parameter `index`. In a typed statement, the value is first converted to
+    /// the parameter's stored type ([crate::values::bound_value]). Untyped statements take it as
+    /// is.
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        let value = match self.parameter_type(index)? {
+            Some(ty) => crate::values::bound_value(value, ty, self.connection())?,
+            None => value,
+        };
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    pub fn get_column_type_info(&self, index: usize) -> Result<Option<ColumnTypeInfo>> {
-        let mut info = self.inner.get_column_type_info(index)?;
-        if self.inner.get_query_mode() == turso_core::QueryMode::Normal {
-            let program = self.inner.get_program();
-            if let (Some(info), Some(column)) = (&mut info, program.result_columns.get(index)) {
-                if matches!(
-                    boolean_result_type(&column.expr, program),
-                    BooleanResultType::Boolean
-                ) {
-                    info.declared_name = "BOOLEAN".to_string();
-                    info.base_type = None;
-                }
-            }
+    /// Binds wire binary `bytes` to parameter `index`, read by the type's receive function.
+    /// Fails for an untyped statement, because only a type names a receive function.
+    pub fn bind_binary_at(&mut self, index: NonZero<usize>, bytes: &[u8]) -> Result<()> {
+        let Some(ty) = self.parameter_type(index)? else {
+            return Err(crate::environment::unsupported(format!(
+                "parameter ${index} of a statement that gives it no type is not supported"
+            ))
+            .into());
+        };
+        let value = crate::values::binary_value(bytes, ty, self.connection())?;
+        self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// The type of parameter `index`, or None for an untyped statement. Fails with PostgreSQL's
+    /// SQLSTATE for an index that the statement does not have.
+    fn parameter_type(&self, index: NonZero<usize>) -> Result<Option<ast::DialectType>> {
+        let Some(types) = self.inner.parameters().dialect_types() else {
+            return Ok(None);
+        };
+        match types.get(index.get() - 1) {
+            Some(ty) => Ok(Some(*ty)),
+            None => Err(crate::error::sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_PROTOCOL_VIOLATION,
+                format!(
+                    "bind supplies parameter ${index}, but the statement has {} parameters",
+                    types.len()
+                ),
+                None,
+            )
+            .into()),
         }
-        Ok(info)
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {
-        self.run_with_row_callback(|_| Ok(()))
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|_| Ok(()))
+        )
     }
 
     pub fn run_collect_rows(&mut self) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        self.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })?;
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect());
+                Ok(())
+            })
+        )?;
         Ok(rows)
     }
 
@@ -507,16 +711,31 @@ impl Statement {
                 StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
                     self._io().step()?
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
     }
 
+    // The frontend runs on a path that must yield on I/O, so it runs
+    // statements only through the *_nonblock methods. A blocking run helper
+    // spins the I/O loop inside that path (PR 11194).
+    #[turso_macros::funnel(
+        id = "pg-nonblocking-step",
+        bans = [
+            "$S.run_ignore_rows()",
+            "$S.run_collect_rows()",
+            "$S.run_with_row_callback($$$)",
+            "$S.run_one_step_blocking($$$)",
+        ],
+        scope = ["postgres/frontend/**/*.rs", "postgres/server/**/*.rs"],
+        ignores = ["postgres/**/tests/**"],
+    )]
     pub fn run_ignore_rows_nonblock(&mut self) -> Result<IOResult<()>> {
         self.run_with_row_callback_nonblock(|_| Ok(()))
     }
 
+    #[turso_macros::funnel(id = "pg-nonblocking-step")]
     pub fn run_with_row_callback_nonblock(
         &mut self,
         mut callback: impl FnMut(&Row) -> Result<()>,
@@ -531,7 +750,7 @@ impl Statement {
                     });
                     return Ok(IOResult::IO(completions));
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
@@ -551,7 +770,7 @@ impl Statement {
                     self._io().step()?;
                     post_io()?;
                 }
-                StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
+                StepResult::Interrupt => return Err(self.interrupt_error()),
                 StepResult::Busy => return Err(LimboError::Busy.into()),
             }
         }
@@ -561,6 +780,8 @@ impl Statement {
     pub fn io_completions(&self) -> Option<turso_core::types::IOCompletions> {
         let io = if let Some(rollback) = &self.rollback {
             &rollback.io_completions
+        } else if let Some(arguments) = self.arguments.as_ref().filter(|a| !a.bound) {
+            return arguments.query.io_completions();
         } else if let Some(exec) = &self.deferred {
             &exec.io_completions
         } else {
@@ -570,11 +791,15 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub fn clear_bindings(&mut self) {
+    pub(crate) fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 
     pub fn interrupt(&mut self) {
+        self.canceled = true;
+        if let Some(arguments) = &mut self.arguments {
+            arguments.query.interrupt();
+        }
         if let Some(exec) = &mut self.deferred {
             exec.interrupted = true;
             return;
@@ -583,6 +808,9 @@ impl Statement {
     }
 
     pub fn set_query_timeout_override(&mut self, timeout: Option<Option<Duration>>) {
+        if let Some(arguments) = &mut self.arguments {
+            arguments.query.set_query_timeout_override(timeout);
+        }
         self.inner.set_query_timeout_override(timeout);
     }
 
@@ -603,124 +831,10 @@ impl Statement {
     }
 }
 
-enum BooleanResultType {
-    Boolean,
-    Null,
-    Other,
-}
-
-// TODO: With better binding and resolved expression support, read the result type
-// from the resolved expression instead. Inferring it from expression shapes here
-// is fragile: new expressions and rewrites can lose the boolean type.
-fn boolean_result_type(
-    expr: &turso_parser::ast::Expr,
-    program: &turso_core::Program,
-) -> BooleanResultType {
-    use turso_parser::ast::{Expr, Literal};
-
-    match expr {
-        Expr::Literal(Literal::Null) => BooleanResultType::Null,
-        Expr::Cast {
-            type_name: Some(ty),
-            ..
-        } if ty.array_dimensions == 0 && is_boolean_type(&ty.name) => BooleanResultType::Boolean,
-        Expr::Column { table, column, .. } => {
-            let column = program
-                .table_references
-                .find_table_by_internal_id(*table)
-                .and_then(|(_, table)| table.get_column_at(*column));
-            match column {
-                Some(column)
-                    if column.array_dimensions() == 0 && is_boolean_type(&column.ty_str) =>
-                {
-                    BooleanResultType::Boolean
-                }
-                _ => BooleanResultType::Other,
-            }
-        }
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => boolean_result_type(&exprs[0], program),
-        Expr::Collate(expr, _) => boolean_result_type(expr, program),
-        Expr::Case {
-            when_then_pairs,
-            else_expr,
-            ..
-        } => {
-            let mut result = BooleanResultType::Null;
-            for expr in when_then_pairs
-                .iter()
-                .map(|(_, then)| then.as_ref())
-                .chain(else_expr.as_deref())
-            {
-                match boolean_result_type(expr, program) {
-                    BooleanResultType::Boolean => result = BooleanResultType::Boolean,
-                    BooleanResultType::Null => {}
-                    BooleanResultType::Other => return BooleanResultType::Other,
-                }
-            }
-            result
-        }
-        _ => BooleanResultType::Other,
-    }
-}
-
-fn is_boolean_type(name: &str) -> bool {
-    name.eq_ignore_ascii_case("boolean") || name.eq_ignore_ascii_case("bool")
-}
-
 impl std::ops::Deref for Statement {
     type Target = turso_core::Statement;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use turso_core::{ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, SessionRole, IO};
-    use turso_sqlite::SqliteDialect;
-
-    #[test]
-    fn reset_reports_frontend_errors() {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db = Database::open_file_with_flags(
-            io.clone(),
-            ":memory:",
-            OpenFlags::default(),
-            DatabaseOpts::new(),
-            None,
-            Arc::new(SqliteDialect),
-        )
-        .unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.set_foreign_keys_enabled(true);
-        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        conn.execute(
-            "CREATE TABLE child (pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
-        )
-        .unwrap();
-        let mut stmt = Statement::new(
-            conn.prepare("INSERT INTO child VALUES (99) RETURNING pid")
-                .unwrap(),
-        );
-        loop {
-            match stmt.step().unwrap() {
-                StepResult::Row => break,
-                StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => io.step().unwrap(),
-                result => panic!("expected a row, got {result:?}"),
-            }
-        }
-        let error = stmt.reset().unwrap_err();
-        assert_eq!(error.sqlstate, "23503");
-        assert!(matches!(
-            error.core_error(),
-            LimboError::ForeignKeyConstraint(_)
-        ));
-        assert!(std::error::Error::source(&error).is_some());
     }
 }

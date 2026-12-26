@@ -1142,7 +1142,7 @@ async fn test_prepare_cached_reprepare_on_query_only_change() {
     conn.execute("PRAGMA query_only=1", ()).await.unwrap();
 
     let err = stmt.execute(vec![Value::Integer(1)]).await.unwrap_err();
-    assert!(err.to_string().to_ascii_lowercase().contains("query_only"));
+    assert!(matches!(err, Error::Readonly(_)), "{err}");
 
     let mut rows = conn.query("SELECT COUNT(*) FROM t", ()).await.unwrap();
     let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
@@ -3031,5 +3031,22 @@ async fn test_constraint_failure_with_its_own_conflict_resolution_is_constraint_
             }
             other => panic!("{failing}: expected a constraint error, got {other:?}"),
         }
+    }
+}
+
+/// SQLite reports a non-integer value written to an INTEGER PRIMARY KEY as
+/// SQLITE_MISMATCH, so the caller gets
+/// `Error::Mismatch`.
+#[tokio::test]
+async fn test_datatype_mismatch_is_mismatch_error() {
+    let conn = memory_connection().await;
+    conn.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1);",
+    )
+    .await
+    .unwrap();
+    match conn.execute("UPDATE t SET id = NULL", ()).await {
+        Err(Error::Mismatch(message)) => assert_eq!(message, "datatype mismatch"),
+        other => panic!("expected a datatype mismatch error, got {other:?}"),
     }
 }

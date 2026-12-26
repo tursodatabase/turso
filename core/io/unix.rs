@@ -83,12 +83,12 @@ impl IO for UnixIO {
     }
 }
 
-pub struct UnixFile {
+struct UnixFile {
     file: std::fs::File,
     path: String,
 }
 
-pub(crate) struct UnixSharedWalMapping {
+struct UnixSharedWalMapping {
     mapping_ptr: NonNull<u8>,
     mapping_len: usize,
     ptr: NonNull<u8>,
@@ -122,7 +122,7 @@ impl Drop for UnixSharedWalMapping {
     }
 }
 
-pub(crate) fn unix_shared_wal_lock_byte(
+pub(super) fn unix_shared_wal_lock_byte(
     fd: RawFd,
     offset: u64,
     exclusive: bool,
@@ -179,7 +179,7 @@ pub(crate) fn unix_shared_wal_lock_byte(
     }
 }
 
-pub(crate) fn unix_shared_wal_unlock_byte(
+pub(super) fn unix_shared_wal_unlock_byte(
     fd: RawFd,
     offset: u64,
     kind: SharedWalLockKind,
@@ -215,7 +215,7 @@ pub(crate) fn unix_shared_wal_unlock_byte(
     }
 }
 
-pub(crate) fn unix_shared_wal_map(
+pub(super) fn unix_shared_wal_map(
     offset: u64,
     len: usize,
     fd: RawFd,
@@ -395,7 +395,10 @@ impl File for UnixFile {
         }
 
         let total_size: usize = buffers.iter().map(|b| b.as_slice().len()).sum();
-        let mut iov: Vec<libc::iovec> = Vec::with_capacity(MAX_IOV);
+        // A buffer gives one iovec, unless it is longer than MAX_PWRITE_LEN.
+        // Thus the list rarely needs more room than one iovec for each buffer,
+        // and a write of a few pages does not allocate room for MAX_IOV iovecs.
+        let mut iov: Vec<libc::iovec> = Vec::with_capacity(buffers.len().min(MAX_IOV));
         let mut buf_idx = 0;
         let mut buf_offset = 0;
         let mut total_written = 0usize;
@@ -546,6 +549,8 @@ impl File for UnixFile {
 /// Append iovec entries for `buf` to `iovecs`, splitting `buf` into chunks of
 /// at most `MAX_PWRITE_LEN` bytes. Stops once `iovecs.len()` reaches `max_iovecs`.
 /// Returns the number of bytes consumed from `buf`.
+#[turso_macros::spec(ensures: |out| *out <= buf.len()
+    && iovecs.iter().all(|iovec| iovec.iov_len <= MAX_PWRITE_LEN))]
 fn buf_to_iovecs(buf: &[u8], iovecs: &mut Vec<libc::iovec>, max_iovecs: usize) -> usize {
     let mut slice = buf;
     while !slice.is_empty() && iovecs.len() < max_iovecs {

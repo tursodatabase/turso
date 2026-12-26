@@ -732,6 +732,11 @@ class TestErrorClassification:
         )
         assert isinstance(_classify_error(e), IntegrityError)
 
+    def test_mismatch_code(self):
+        # CPython's sqlite3 raises IntegrityError for SQLITE_MISMATCH.
+        e = ServerError("datatype mismatch", code="SQLITE_MISMATCH")
+        assert isinstance(_classify_error(e), IntegrityError)
+
     def test_code_wins_over_message_text(self):
         # The message echoes SQL text containing "unique"; the parse error
         # code must prevent misclassification as IntegrityError.

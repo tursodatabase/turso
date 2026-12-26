@@ -1,16 +1,17 @@
-use super::checkpoint::get_rows;
+use super::checkpoint::{get_rows, FixedYieldInjector};
 use super::database::MvccTestDb;
 use crate::mvcc::test_db::MvccTestDbNoConn;
 use std::sync::Arc;
 use turso_core::mvcc::clock::MvccClock;
 use turso_core::mvcc::database::*;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::types::IOResult;
 use turso_core::types::ImmutableRecord;
 use turso_core::Connection;
 use turso_core::Result;
 use turso_core::{ConnectOpts, LimboError};
 
-pub(crate) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
+pub(super) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
     let record =
         ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap();
     Row::new_table_row(RowID::new(table_id, RowKey::Int(id)), record.as_blob()).unwrap()
@@ -699,7 +700,7 @@ use turso_core::Value;
 
 use turso_core::ValueRef;
 
-pub(crate) fn commit_tx(
+pub(super) fn commit_tx(
     mv_store: Arc<
         turso_core::mvcc::MvStore<turso_core::mvcc::MvccClock, turso_core::alloc::DynAllocator>,
     >,
@@ -730,33 +731,61 @@ fn test_sequence_watermark_tracks_lowest_active_allocation() {
     let mv_store = db.get_mvcc_store();
     let pager = conn.get_pager();
 
-    mv_store.set_sequence_watermark("turso_cdc_pk_autoincrement", 13);
+    mv_store.set_sequence_watermark(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        "turso_cdc_pk_autoincrement",
+        13,
+    );
     let tx1 = mv_store.begin_tx(pager.clone()).unwrap();
     let tx2 = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            10,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx2, "turso_cdc_pk_autoincrement", 12)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx2,
+            "turso_cdc_pk_autoincrement",
+            12,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 11)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            11,
+        )
         .unwrap();
 
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(10)
     );
 
     commit_tx(mv_store.clone(), &conn, tx1).unwrap();
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(12)
     );
 
     mv_store.rollback_tx(tx2, pager, conn.as_ref(), turso_core::MAIN_DB_ID);
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(13)
     );
 }
@@ -769,7 +798,7 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
     let pager = conn.get_pager();
 
     conn.execute("CREATE SEQUENCE s").unwrap();
-    mv_store.set_sequence_watermark("s", 42);
+    mv_store.set_sequence_watermark(turso_core::schema::ident::SqliteIdentRules::get(), "s", 42);
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 
     assert_eq!(rows.len(), 1);
@@ -777,7 +806,12 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
 
     let tx_id = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx_id, "s", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx_id,
+            "s",
+            10,
+        )
         .unwrap();
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 
@@ -978,7 +1012,7 @@ fn test_short_version_chain_has_no_unused_capacity() {
     }
 }
 
-/// `drop_unused_row_versions_and_slots` removes emptied SkipMap entries.
+/// `drop_unused_row_versions_unlink_empty_at` removes emptied SkipMap entries.
 #[test]
 fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
     let db = MvccTestDb::new();
@@ -997,7 +1031,9 @@ fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
 
     // The slot-removing GC variant collects the garbage AND drops the slot.
     // No concurrent writers exist in this test, satisfying the caller contract.
-    let dropped = db.mvcc_store.drop_unused_row_versions_and_slots();
+    let dropped = db
+        .mvcc_store
+        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
     assert_eq!(dropped, 1);
     assert!(
         db.mvcc_store.rows.get(&row_id).is_none(),
@@ -1834,4 +1870,278 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
 
     let rows = get_rows(&updater_conn, "SELECT id, n FROM hot ORDER BY id");
     assert_eq!(rows, vec![vec![Value::from_i64(1), Value::from_i64(0)]]);
+}
+
+/// Writer A deletes key 1 and is Preparing in its COMMIT. Writer B begins after A's
+/// end_ts, so A's delete is in B's snapshot, and inserts key 1. B's COMMIT waits for A
+/// and then commits.
+#[test]
+fn insert_after_preparing_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(false, PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("new")]]
+    );
+}
+
+/// Same as above, but A aborts while B waits for it. B must abort too, or the table
+/// would hold two rows with id 1.
+#[test]
+fn insert_after_preparing_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(false, PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("old")]]
+    );
+}
+
+/// The row is checkpointed before A deletes it, so A's delete is a B-tree tombstone
+/// (begin: None, end: TxID(A)).
+#[test]
+fn insert_after_preparing_btree_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(true, PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("new")]]
+    );
+}
+
+#[test]
+fn insert_after_preparing_btree_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(true, PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("old")]]
+    );
+}
+
+/// A deletes the row with unique value 'u' and B inserts another row with 'u', so the
+/// conflict check runs on the unique index key.
+#[test]
+fn unique_insert_after_preparing_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_unique_insert_after_preparing_delete(PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(rows, vec![vec![Value::from_i64(2), Value::build_text("u")]]);
+}
+
+#[test]
+fn unique_insert_after_preparing_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_unique_insert_after_preparing_delete(PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::build_text("u")]]);
+}
+
+/// A deletes more B-tree-resident rows than `MVCC_COMMIT_BATCH_SIZE` and pauses
+/// between chunks of RewriteLiveVersions. A is Committed, but the tombstone of the
+/// last row still ends with TxID(A). B begins after A committed and inserts that row.
+#[test]
+fn insert_after_committed_btree_delete_with_txid_end_commits() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    let last = MVCC_COMMIT_BATCH_SIZE as i64 + 1;
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn_a
+        .execute(format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {last}) \
+             INSERT INTO t SELECT x, 'old' FROM c"
+        ))
+        .unwrap();
+    conn_a.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("DELETE FROM t").unwrap();
+    let tx_a = conn_a.get_mv_tx().unwrap().0;
+    let mvcc_store = db.get_mvcc_store();
+    let root_page = get_rows(
+        &conn_a,
+        "SELECT rootpage FROM sqlite_schema WHERE name = 't'",
+    )[0][0]
+        .as_int()
+        .unwrap();
+    let table_id = mvcc_store.get_table_id_from_root_page(root_page);
+    let last_row = RowID::new(table_id, RowKey::Int(last));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    loop {
+        let a_committed = matches!(
+            mvcc_store.tx_snapshot(tx_a).unwrap().state,
+            TransactionState::Committed(_)
+        );
+        if a_committed {
+            break;
+        }
+        match commit_a.step().unwrap() {
+            turso_core::StepResult::IO => commit_a._io().step().unwrap(),
+            turso_core::StepResult::Done => panic!("A finished its COMMIT without a pause"),
+            _ => {}
+        }
+    }
+    let last_row_versions = mvcc_store.rows.get(&last_row).unwrap();
+    assert_eq!(
+        last_row_versions
+            .value()
+            .read()
+            .iter()
+            .map(|v| (v.begin(), v.end()))
+            .collect::<Vec<_>>(),
+        vec![(None, Some(TxTimestampOrID::TxID(tx_a)))]
+    );
+
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_b
+        .execute(format!("INSERT INTO t VALUES ({last}, 'new')"))
+        .unwrap();
+    // B's COMMIT runs its conflict check first, then waits for A to release the
+    // commit lock.
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    let b_result = commit_b.step();
+    assert!(
+        matches!(b_result, Ok(turso_core::StepResult::IO)),
+        "B's COMMIT failed: {b_result:?}"
+    );
+    step_until_done(&mut commit_a).unwrap();
+    step_until_done(&mut commit_b).unwrap();
+
+    let rows = get_rows(&conn_a, "SELECT id, v FROM t");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(last), Value::build_text("new")]]
+    );
+}
+
+#[derive(Clone, Copy)]
+enum PreparingDeleteEnd {
+    Commit,
+    Abort,
+}
+
+fn commit_insert_after_preparing_delete(
+    checkpoint_before_delete: bool,
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    let setup: &[&str] = if checkpoint_before_delete {
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'old')",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        ]
+    } else {
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'old')",
+        ]
+    };
+    commit_write_after_preparing_delete(
+        setup,
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (1, 'new')",
+        a_end,
+    )
+}
+
+fn commit_unique_insert_after_preparing_delete(
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    commit_write_after_preparing_delete(
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+            "INSERT INTO t VALUES (1, 'u')",
+        ],
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (2, 'u')",
+        a_end,
+    )
+}
+
+/// Runs `setup`, then A runs `a_delete` in BEGIN CONCURRENT and pauses its COMMIT right
+/// after the conflict check, so A is Preparing. B begins, runs `b_write` and starts its
+/// COMMIT, which must wait for A. Then A commits or aborts and B's COMMIT finishes.
+/// Returns B's COMMIT result and the rows of `t`.
+fn commit_write_after_preparing_delete(
+    setup: &[&str],
+    a_delete: &str,
+    b_write: &str,
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    for sql in setup {
+        conn_a.execute(sql).unwrap();
+    }
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute(a_delete).unwrap();
+    let tx_a = conn_a.get_mv_tx().unwrap().0;
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::WaitForDependencies.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    let mvcc_store = db.get_mvcc_store();
+    let TransactionState::Preparing(a_end_ts) = mvcc_store.tx_snapshot(tx_a).unwrap().state else {
+        panic!("A should be Preparing");
+    };
+
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute(b_write).unwrap();
+    let tx_b = conn_b.get_mv_tx().unwrap().0;
+    assert!(mvcc_store.tx_snapshot(tx_b).unwrap().begin_ts > a_end_ts);
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    // B's conflict check passes and B waits for A.
+    assert!(matches!(
+        commit_b.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+    assert_eq!(mvcc_store.tx_snapshot(tx_b).unwrap().commit_dep_count, 1);
+
+    match a_end {
+        PreparingDeleteEnd::Commit => step_until_done(&mut commit_a).unwrap(),
+        PreparingDeleteEnd::Abort => {
+            drop(commit_a);
+            conn_a.close().unwrap();
+            assert!(mvcc_store.tx_snapshot(tx_a).is_none_or(|tx| matches!(
+                tx.state,
+                TransactionState::Aborted | TransactionState::Terminated
+            )));
+        }
+    }
+    let b_result = step_until_done(&mut commit_b);
+    drop(commit_b);
+    if b_result.is_err() {
+        conn_b.close().unwrap();
+    }
+
+    let observer = db.connect();
+    let rows = get_rows(&observer, "SELECT id, v FROM t ORDER BY id");
+    (b_result, rows)
+}
+
+fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
+    loop {
+        match stmt.step()? {
+            turso_core::StepResult::Done => return Ok(()),
+            turso_core::StepResult::IO => stmt._io().step()?,
+            _ => {}
+        }
+    }
 }

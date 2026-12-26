@@ -1,24 +1,22 @@
 //! Reading a schema from the database file: a list of steps, and one driver
 //! that runs the statements of each step.
 
-use crate::connection::{Connection, TransactionState};
+use crate::connection::Connection;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, StoredMaterializedView, TURSO_NAMESPACES_TABLE_NAME,
-    TURSO_TYPES_TABLE_NAME,
+    Schema, SchemaRowsPart, Sequence, SequencesByNamespace, StoredBindFailure,
+    UnbuiltViewsAndIndexes,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
 use crate::types::{IOResult, IOResultOr};
-use crate::util::UnparsedFromSqlIndex;
 use crate::vdbe::Row;
-use crate::{turso_assert, LimboError, Result, Statement, Value};
-use rustc_hash::FxHashMap as HashMap;
+use crate::{turso_assert, LimboError, Result, Statement};
 use std::collections::VecDeque;
 
 /// One part of reading a schema from the database file. A step runs
 /// statements against the schema read so far and puts their rows into it.
-pub(crate) trait LoadStep: Send {
+pub trait LoadStep: Send {
     /// The next statement of this step, or None when the step has no more.
     /// A step without statements does its work here.
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>>;
@@ -41,7 +39,9 @@ pub(crate) trait LoadStep: Send {
 }
 
 /// A statement of a [`LoadStep`].
-pub(crate) enum LoadQuery {
+pub struct LoadQuery(LoadQueryKind);
+
+enum LoadQueryKind {
     /// `SELECT * FROM sqlite_schema`, as
     /// [`Connection::prepare_schema_table_read`] prepares it without parsing
     /// SQL.
@@ -53,80 +53,60 @@ pub(crate) enum LoadQuery {
 }
 
 impl LoadQuery {
+    /// Reads `sqlite_schema`. Only the engine's own step uses it.
+    fn schema_table_read() -> Self {
+        Self(LoadQueryKind::SchemaTableRead)
+    }
+
     /// A read of an engine table, as
     /// [`Connection::prepare_engine_metadata_read`] prepares it.
-    pub(crate) fn engine_metadata_read(sql: impl Into<String>) -> Self {
-        Self::Sql {
+    pub fn engine_metadata_read(sql: impl Into<String>) -> Self {
+        Self(LoadQueryKind::Sql {
             sql: sql.into(),
             origin: StatementOrigin::EngineMetadataRead,
-        }
+        })
     }
 
     /// A helper statement, as [`Connection::prepare_internal`] prepares it.
-    pub(crate) fn internal_helper(sql: impl Into<String>) -> Self {
-        Self::Sql {
+    fn internal_helper(sql: impl Into<String>) -> Self {
+        Self(LoadQueryKind::Sql {
             sql: sql.into(),
             origin: StatementOrigin::InternalHelper,
-        }
+        })
     }
 }
 
 /// Where a statement of a [`LoadStep`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QueryFailure {
+pub enum QueryFailure {
     Prepare,
     Read,
 }
 
 /// A schema that is being read.
-pub(crate) struct SchemaLoad {
+pub struct SchemaLoad {
     /// The connection or the database may share this schema. A step that
     /// changes it then changes a copy, which [`Schema::try_make_mut`] makes.
     schema: Arc<Schema>,
     /// Indexes and materialized views of the schema rows. They are built
-    /// after the types are loaded, and None after that.
+    /// after the other schema rows, and None after that.
     unbuilt: Option<UnbuiltViewsAndIndexes>,
-    /// The CREATE TYPE statements of the custom types table.
-    type_sqls: Vec<String>,
-}
-
-struct UnbuiltViewsAndIndexes {
-    from_sql_indexes: crate::alloc::Vec<UnparsedFromSqlIndex>,
-    automatic_indices: HashMap<String, crate::alloc::Vec<(String, i64)>>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-    materialized_view_info: HashMap<String, StoredMaterializedView>,
 }
 
 impl SchemaLoad {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
         Self {
             schema,
-            unbuilt: Some(UnbuiltViewsAndIndexes::new()),
-            type_sqls: Vec::new(),
+            unbuilt: Some(UnbuiltViewsAndIndexes::default()),
         }
     }
 
-    pub(crate) fn schema(&self) -> &Schema {
+    pub fn schema(&self) -> &Schema {
         &self.schema
     }
 
-    pub(crate) fn schema_mut(&mut self) -> Result<&mut Schema> {
+    pub fn schema_mut(&mut self) -> Result<&mut Schema> {
         Ok(Schema::try_make_mut(&mut self.schema)?)
-    }
-}
-
-impl UnbuiltViewsAndIndexes {
-    fn new() -> Self {
-        Self {
-            from_sql_indexes:
-                <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(10)
-                    .expect(crate::alloc::ALLOC_ERR_MSG),
-            automatic_indices: HashMap::with_capacity_and_hasher(10, Default::default()),
-            dbsp_state_roots: HashMap::default(),
-            dbsp_state_index_roots: HashMap::default(),
-            materialized_view_info: HashMap::default(),
-        }
     }
 }
 
@@ -229,9 +209,9 @@ impl SchemaLoader {
                 }
                 self.current_step_schema_installed = true;
             }
-            let statement = match query {
-                LoadQuery::SchemaTableRead => conn.prepare_schema_table_read(),
-                LoadQuery::Sql { sql, origin } => conn.prepare_with_origin(&sql, origin),
+            let statement = match query.0 {
+                LoadQueryKind::SchemaTableRead => conn.prepare_schema_table_read(),
+                LoadQueryKind::Sql { sql, origin } => conn.prepare_with_origin(&sql, origin),
             }
             .map_err(|err| step.query_failed(QueryFailure::Prepare, err))?;
             self.statement = Some(Box::new(statement));
@@ -253,7 +233,7 @@ pub(crate) enum StepsFor {
         preserved_sequences: Option<SequencesByNamespace>,
     },
     /// A database is opened. `Schema::make_from_btree` has read the schema
-    /// rows with a cursor, and has built the sequences, custom types, views
+    /// rows with a cursor, and has built the sequences, views
     /// and indexes from them.
     Open,
 }
@@ -269,30 +249,49 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
         StepsFor::Open => (false, None),
     };
     let mut steps: Vec<Box<dyn LoadStep>> = Vec::new();
+    let dialect = conn.db.dialect();
     if reads_schema_rows {
-        steps.push(Box::new(SchemaRows::new(conn.clone())));
+        let first = SchemaRowsPart::first(dialect.as_ref());
+        steps.push(Box::new(SchemaRows::new(conn.clone(), first)));
+        if first == SchemaRowsPart::StateTables {
+            steps.push(Box::new(StateTableRows {
+                dialect: dialect.clone(),
+                tables: None,
+                reading: None,
+                rows: Vec::new(),
+            }));
+            steps.push(Box::new(SchemaRows::new(
+                conn.clone(),
+                SchemaRowsPart::OtherRows,
+            )));
+        }
     }
-    steps.push(Box::new(NamespaceNames::new(conn.clone())));
     if reads_schema_rows {
         steps.push(Box::new(Sequences::new(conn.clone(), preserved_sequences)));
-        steps.push(Box::new(CustomTypes::new(conn.clone())));
         steps.push(Box::new(ViewsAndIndexes::new(conn.clone())));
     }
-    steps.push(Box::new(DialectState::new(conn.clone())));
+    // The views of the schema rows wait for the names of the namespaces,
+    // which a step of the catalog reads.
+    steps.extend(dialect.catalog().load_steps());
+    if StoredBindFailure::of_load(dialect.as_ref()).is_none() {
+        steps.push(Box::new(StoredExpressions::new(conn.clone())));
+    }
     steps
 }
 
-/// Reads the schema rows: tables, views, triggers, and the indexes and
+/// Reads the schema rows of `part`: tables, views, triggers, and the indexes and
 /// materialized views that [`ViewsAndIndexes`] builds later.
 pub(crate) struct SchemaRows {
     conn: Arc<Connection>,
+    part: SchemaRowsPart,
     queried: bool,
 }
 
 impl SchemaRows {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
+    pub(crate) fn new(conn: Arc<Connection>, part: SchemaRowsPart) -> Self {
         Self {
             conn,
+            part,
             queried: false,
         }
     }
@@ -304,7 +303,7 @@ impl LoadStep for SchemaRows {
             return Ok(None);
         }
         self.queried = true;
-        Ok(Some(LoadQuery::SchemaTableRead))
+        Ok(Some(LoadQuery::schema_table_read()))
     }
 
     fn row(&mut self, load: &mut SchemaLoad, row: &Row) -> Result<()> {
@@ -317,13 +316,16 @@ impl LoadStep for SchemaRows {
         let attached_database_id = |name: &str| -> Option<usize> {
             self.conn
                 .qualifiers
-                .database_id(&crate::util::normalize_ident(name))
+                .database_id(&crate::util::normalize_ident(self.conn.ident_rules(), name))
         };
         let ty = row.get::<&str>(0)?;
         let name = row.get::<&str>(1)?;
         let table_name = row.get::<&str>(2)?;
         let root_page = row.get::<i64>(3)?;
         let sql = row.get::<&str>(4).ok();
+        if !self.part.has(self.conn.db.dialect().as_ref(), ty, name) {
+            return Ok(());
+        }
         Schema::try_make_mut(&mut load.schema)?.handle_schema_row(
             ty,
             name,
@@ -331,67 +333,61 @@ impl LoadStep for SchemaRows {
             root_page,
             sql,
             &self.conn.syms.read(),
-            &mut unbuilt.from_sql_indexes,
-            &mut unbuilt.automatic_indices,
-            &mut unbuilt.dbsp_state_roots,
-            &mut unbuilt.dbsp_state_index_roots,
-            &mut unbuilt.materialized_view_info,
+            unbuilt,
             &attached_database_id,
             self.conn.db.dialect().as_ref(),
         )
     }
 }
 
-/// Reads the names of the namespaces from the namespaces table.
-pub(crate) struct NamespaceNames {
-    conn: Arc<Connection>,
-    queried: bool,
-    rows: Vec<(i64, String)>,
+/// Reads every row of the dialect's state tables, which [`SchemaRows`] built, and gives
+/// them to [`crate::dialect::Dialect::apply_schema_state_rows`]. Part of the workaround
+/// of [`SchemaRowsPart`].
+struct StateTableRows {
+    dialect: Arc<dyn crate::dialect::Dialect>,
+    /// The state tables not read yet. None before the first call of `next_query`.
+    tables: Option<Vec<&'static str>>,
+    /// The table that the current statement reads.
+    reading: Option<&'static str>,
+    rows: Vec<crate::dialect::SchemaStateRow>,
 }
 
-impl NamespaceNames {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queried: false,
-            rows: Vec::new(),
-        }
-    }
-}
-
-impl LoadStep for NamespaceNames {
+impl LoadStep for StateTableRows {
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        // The names are loaded already in a schema without namespaces, and
-        // in one that the MVCC bootstrap read while the database was opened.
-        if self.queried || load.schema().namespace_names_loaded() {
-            return Ok(None);
-        }
-        self.queried = true;
-        // Under a dialect without namespaces, a table of that name is an
-        // ordinary table.
-        if load.schema().supports_namespaces()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"
+        let schema = load.schema();
+        let tables = self.tables.get_or_insert_with(|| {
+            self.dialect
+                .facts()
+                .schema
+                .state_tables
+                .iter()
+                .copied()
+                .filter(|table| schema.get_btree_table(NamespaceId::ROOT, table).is_some())
+                .collect()
+        });
+        if let Some(table) = tables.pop() {
+            self.reading = Some(table);
+            return Ok(Some(LoadQuery::engine_metadata_read(format!(
+                "SELECT rowid, * FROM {table}"
             ))));
         }
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &[])?;
+        self.dialect
+            .apply_schema_state_rows(load.schema_mut()?, &std::mem::take(&mut self.rows))?;
         Ok(None)
     }
 
     fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        self.rows
-            .push((row.get::<i64>(0)?, row.get::<&str>(1)?.to_string()));
+        let mut values = row.get_values().cloned();
+        let rowid = values
+            .next()
+            .and_then(|rowid| rowid.as_int())
+            .expect("the first column is the rowid");
+        self.rows.push(crate::dialect::SchemaStateRow {
+            table: self.reading.expect("a row belongs to a statement"),
+            rowid,
+            values: Some(values.collect()),
+        });
         Ok(())
-    }
-
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &self.rows)
     }
 }
 
@@ -478,7 +474,8 @@ impl LoadStep for Sequences {
             "the statement before must be read to its end"
         );
         while let Some((backing_table_name, mangled_name)) = backing_tables.get(self.current) {
-            let normalized = crate::util::normalize_ident(mangled_name);
+            let normalized =
+                crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
             let (namespace, sequence_name) = load.schema().demangle_name(&normalized);
             if load.schema().has_sequence(namespace, sequence_name) {
                 self.current += 1;
@@ -513,7 +510,7 @@ impl LoadStep for Sequences {
             .as_ref()
             .expect("set by the first call of next_query");
         let (backing_table_name, mangled_name) = &backing_tables[self.current];
-        let normalized = crate::util::normalize_ident(mangled_name);
+        let normalized = crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
         match std::mem::replace(&mut self.read, SequenceRead::NotStarted) {
             SequenceRead::Descriptor { row } => {
                 let (_, sequence_name) = load.schema().demangle_name(&normalized);
@@ -528,7 +525,11 @@ impl LoadStep for Sequences {
                 let watermark =
                     Connection::sequence_watermark_from_row(backing_table_name, &sequence, row)?;
                 if let Some(mv_store) = self.conn.db.get_mv_store().as_ref() {
-                    mv_store.set_sequence_watermark(&normalized, watermark);
+                    mv_store.set_sequence_watermark(
+                        self.conn.ident_rules(),
+                        &normalized,
+                        watermark,
+                    );
                 }
                 load.schema_mut()?
                     .insert_sequence_under_mangled_name(&normalized, Arc::new(sequence));
@@ -584,48 +585,7 @@ impl LoadStep for Sequences {
     }
 }
 
-/// Reads the CREATE TYPE statements from the custom types table.
-pub(crate) struct CustomTypes {
-    conn: Arc<Connection>,
-    queried: bool,
-}
-
-impl CustomTypes {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queried: false,
-        }
-    }
-}
-
-impl LoadStep for CustomTypes {
-    fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        if self.queried {
-            return Ok(None);
-        }
-        self.queried = true;
-        if self.conn.experimental_custom_types_enabled()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT name, sql FROM {TURSO_TYPES_TABLE_NAME}"
-            ))));
-        }
-        Ok(None)
-    }
-
-    fn row(&mut self, load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        load.type_sqls.push(row.get::<&str>(1)?.to_string());
-        Ok(())
-    }
-}
-
-/// Loads the custom types that [`CustomTypes`] read, then builds the
-/// materialized views and indexes that [`SchemaRows`] read. It has no
-/// statement of its own.
+/// Builds the materialized views and indexes that [`SchemaRows`] read. Runs no statement.
 pub(crate) struct ViewsAndIndexes {
     conn: Arc<Connection>,
 }
@@ -642,16 +602,12 @@ impl LoadStep for ViewsAndIndexes {
             .unbuilt
             .take()
             .expect("views and indexes are built once");
-        Schema::try_make_mut(&mut load.schema)?.populate_types_views_then_indices(
-            self.conn.db.dialect().as_ref(),
+        Schema::try_make_mut(&mut load.schema)?.populate_views_then_indices(
+            &self.conn.db.dialect(),
             &self.conn.syms.read(),
-            &load.type_sqls,
-            unbuilt.materialized_view_info,
-            unbuilt.dbsp_state_roots,
-            unbuilt.dbsp_state_index_roots,
-            unbuilt.from_sql_indexes,
-            unbuilt.automatic_indices,
+            unbuilt,
             self.conn.mv_store().is_some(),
+            StoredBindFailure::of_load(self.conn.db.dialect().as_ref()),
         )?;
         Ok(None)
     }
@@ -661,66 +617,31 @@ impl LoadStep for ViewsAndIndexes {
     }
 }
 
-/// Reads the dialect's own schema state, such as the PostgreSQL frontend's
-/// relation catalog, with the statements of
-/// [`Dialect::schema_state_queries`](crate::dialect::Dialect::schema_state_queries),
-/// and builds it with
-/// [`Dialect::build_schema_state`](crate::dialect::Dialect::build_schema_state).
-pub(crate) struct DialectState {
+/// The last load step: binds the stored expressions, for a dialect that binds them after
+/// its catalog steps ([`crate::dialect::SchemaFacts::binds_names_at_create`]).
+pub(crate) struct StoredExpressions {
     conn: Arc<Connection>,
-    /// The statements not started yet, or None before the first call of
-    /// `next_query`.
-    queries: Option<VecDeque<String>>,
-    /// The rows so far of the statement being read.
-    rows: Vec<Vec<Value>>,
-    /// The rows of each finished statement.
-    results: Vec<Vec<Vec<Value>>>,
 }
 
-impl DialectState {
+impl StoredExpressions {
     pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queries: None,
-            rows: Vec::new(),
-            results: Vec::new(),
-        }
+        Self { conn }
     }
 }
 
-impl LoadStep for DialectState {
+impl LoadStep for StoredExpressions {
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        let queries = self.queries.get_or_insert_with(|| {
-            self.conn
-                .db
-                .dialect()
-                .schema_state_queries(load.schema())
-                .into()
-        });
-        Ok(queries.pop_front().map(LoadQuery::engine_metadata_read))
+        Schema::try_make_mut(&mut load.schema)?.bind_schema_expressions(
+            &self.conn.db.dialect(),
+            &self.conn.syms.read(),
+            None,
+            StoredBindFailure::OfLoad,
+        )?;
+        Ok(None)
     }
 
-    fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        turso_assert!(
-            !matches!(self.conn.get_tx_state(), TransactionState::None),
-            "dialect schema state must be read in a transaction"
-        );
-        self.rows.push(row.get_values().cloned().collect());
-        Ok(())
-    }
-
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        self.results.push(std::mem::take(&mut self.rows));
-        let queries = self.queries.as_ref().expect("set by next_query");
-        if queries.is_empty() {
-            let state = self
-                .conn
-                .db
-                .dialect()
-                .build_schema_state(load.schema(), &self.results)?;
-            load.schema_mut()?.dialect_schema = Some(state);
-        }
-        Ok(())
+    fn row(&mut self, _load: &mut SchemaLoad, _row: &Row) -> Result<()> {
+        unreachable!("binding the stored expressions has no statement")
     }
 }
 
@@ -728,8 +649,10 @@ impl LoadStep for DialectState {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::namespace::NamespaceId;
     use crate::security::roles::SessionRole;
     use crate::sync::atomic::{AtomicBool, Ordering};
+    use crate::sync::Mutex;
     use crate::util::IOExt;
     use crate::{ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenOptions};
 
@@ -745,7 +668,7 @@ mod tests {
 
     impl LoadStep for NamesANamespace {
         fn next_query(&mut self, _load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-            let query = (!self.queried).then_some(LoadQuery::SchemaTableRead);
+            let query = (!self.queried).then(LoadQuery::schema_table_read);
             self.queried = true;
             Ok(query)
         }
@@ -770,7 +693,7 @@ mod tests {
 
     impl LoadStep for LooksForTheNamespace {
         fn next_query(&mut self, _load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-            let query = (!self.queried).then_some(LoadQuery::SchemaTableRead);
+            let query = (!self.queried).then(LoadQuery::schema_table_read);
             self.queried = true;
             Ok(query)
         }
@@ -850,5 +773,106 @@ mod tests {
         io.block(|| loader.run(&conn)).unwrap();
 
         assert!(Arc::ptr_eq(&loader.into_schema(), &shared));
+    }
+
+    /// A step that reads `sqlite_schema` and then stores `state` as the
+    /// dialect's state in the schema being loaded.
+    struct StoresADialectSchema {
+        queried: bool,
+        state: &'static str,
+    }
+
+    impl LoadStep for StoresADialectSchema {
+        fn next_query(&mut self, _load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
+            let query = (!self.queried).then(LoadQuery::schema_table_read);
+            self.queried = true;
+            Ok(query)
+        }
+
+        fn row(&mut self, _load: &mut SchemaLoad, _row: &Row) -> Result<()> {
+            Ok(())
+        }
+
+        fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
+            load.schema_mut()?.dialect_schema = Some(Arc::new(self.state));
+            Ok(())
+        }
+    }
+
+    /// A step that reads `sqlite_schema` and then notes which dialect state
+    /// the connection's schema has at that moment.
+    struct LooksAtTheDialectSchema {
+        conn: Arc<Connection>,
+        queried: bool,
+        seen: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    impl LoadStep for LooksAtTheDialectSchema {
+        fn next_query(&mut self, _load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
+            let query = (!self.queried).then(LoadQuery::schema_table_read);
+            self.queried = true;
+            Ok(query)
+        }
+
+        fn row(&mut self, _load: &mut SchemaLoad, _row: &Row) -> Result<()> {
+            Ok(())
+        }
+
+        fn end_of_rows(&mut self, _load: &mut SchemaLoad) -> Result<()> {
+            *self.seen.lock() = dialect_schema_text(&self.conn.schema.read());
+            Ok(())
+        }
+    }
+
+    fn dialect_schema_text(schema: &Schema) -> Option<&'static str> {
+        schema.dialect_schema.as_ref()?.downcast_ref().copied()
+    }
+
+    /// During a reload, one step can store a half-finished dialect state.
+    /// Statements that run later in the same reload must not see it. They
+    /// must still see the state from before the reload.
+    #[test]
+    fn a_statement_of_a_reload_sees_the_dialect_schema_loaded_before_the_reload() {
+        let io = Arc::new(MemoryIO::new());
+        let db =
+            Database::open_file(io.clone(), ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.with_schema_mut(|schema| {
+            schema.dialect_schema = Some(Arc::new("loaded before the reload"));
+        })
+        .unwrap();
+        let mut fresh =
+            crate::schema::builtin::schema_builder(crate::schema::ident::SqliteIdentRules::get())
+                .unwrap()
+                .build();
+        fresh.schema_version = conn.schema.read().schema_version;
+        let seen = Arc::new(Mutex::new(None));
+        let mut loader = SchemaLoader::new(
+            Arc::new(fresh),
+            vec![
+                Box::new(StoresADialectSchema {
+                    queried: false,
+                    state: "read in part",
+                }),
+                Box::new(LooksAtTheDialectSchema {
+                    conn: conn.clone(),
+                    queried: false,
+                    seen: seen.clone(),
+                }),
+            ],
+            SchemaInstall::ConnectionCopy,
+        );
+
+        // This database has no MVCC, so the connection keeps its own copy
+        // of the schema even though no reparse is running.
+        io.block(|| loader.run(&conn)).unwrap();
+
+        assert_eq!(*seen.lock(), Some("loaded before the reload"));
+        assert_eq!(
+            dialect_schema_text(&loader.into_schema()),
+            Some("read in part")
+        );
     }
 }

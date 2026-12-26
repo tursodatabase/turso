@@ -139,11 +139,11 @@ fn test_wal_frame_transfer_various_schema_changes(db: TempDatabase) {
     sync();
     assert!(matches!(
         conn2.prepare("SELECT * FROM t").err().unwrap(),
-        turso_core::LimboError::ParseError(error) if error == "no such table: t"
+        turso_core::LimboError::UndefinedTable(error) if error == "no such table: t"
     ));
     assert!(matches!(
         conn3.prepare("SELECT * FROM t").err().unwrap(),
-        turso_core::LimboError::ParseError(error) if error == "no such table: t"
+        turso_core::LimboError::UndefinedTable(error) if error == "no such table: t"
     ));
 
     conn1.execute("CREATE TABLE a(x)").unwrap();
@@ -342,6 +342,26 @@ fn test_wal_insert_frame_without_session_does_not_overwrite_committed_frames() {
     assert!(matches!(insert, Err(LimboError::TxError(_))), "{insert:?}");
     let rows: Vec<(i64,)> = db.connect_limbo().exec_rows("SELECT count(*) FROM t");
     assert_eq!(rows, [(3,)]);
+}
+
+#[test]
+fn test_wal_insert_frame_rejects_page_number_zero() {
+    let source = TempDatabase::new_empty();
+    let writer = source.connect_limbo();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    let target = TempDatabase::new_empty();
+    let importer = target.connect_limbo();
+    let mut frame = [0u8; 24 + 4096];
+    writer.wal_get_frame(1, &mut frame).unwrap();
+    frame[..4].copy_from_slice(&0u32.to_be_bytes());
+    importer.wal_insert_begin().unwrap();
+    let insert = importer.wal_insert_frame(1, &frame);
+    assert!(
+        matches!(insert, Err(LimboError::InvalidArgument(_))),
+        "{insert:?}"
+    );
+    importer.wal_insert_end(false).unwrap();
+    assert_eq!(importer.wal_state().unwrap().max_frame, 0);
 }
 
 #[test]

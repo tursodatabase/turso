@@ -1,4 +1,4 @@
-pub mod file;
+mod file;
 pub mod io;
 
 #[cfg(test)]

@@ -262,6 +262,78 @@ fn drop_table_frees_pages_of_index_method_with_backing_btrees_on_the_same_table(
 }
 
 #[turso_macros::test]
+fn drop_table_with_foreign_keys_on_destroys_fts_index_of_referenced_table(tmp_db: TempDatabase) {
+    // GIVEN a table with an FTS index that a CASCADE key references
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts (body)")
+        .unwrap();
+    conn.execute("CREATE TABLE notes (doc_id REFERENCES docs(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'hello world'), (2, 'foo bar')")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (1), (2)").unwrap();
+
+    // WHEN DROP TABLE deletes its rows, then destroys the FTS index
+    conn.execute("DROP TABLE docs").unwrap();
+
+    // THEN the drop and the CASCADE succeed, and the database is consistent
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM sqlite_schema");
+    assert_eq!(rows, vec![("notes".to_string(),)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM notes");
+    assert_eq!(rows, vec![(0,)]);
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
+fn failed_drop_table_with_self_referencing_cascade_keeps_fts_index(tmp_db: TempDatabase) {
+    // GIVEN an FTS-indexed table with a self-referencing CASCADE key, and a RESTRICT child of row 3
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, par REFERENCES docs(id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts (body)")
+        .unwrap();
+    conn.execute("CREATE TABLE pins (doc_id REFERENCES docs(id) ON DELETE RESTRICT)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'alpha', NULL), (2, 'beta', 1), (3, 'gamma', NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO pins VALUES (3)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO docs VALUES (4, 'delta', NULL)")
+        .unwrap();
+
+    // WHEN DROP TABLE in the transaction deletes row 1, the CASCADE deletes row 2, and row 3 fails
+    let err = conn
+        .execute("DROP TABLE docs")
+        .expect_err("DROP TABLE must fail on the row that `pins` references");
+    assert!(
+        err.to_string().contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+
+    // THEN the statement rollback restores rows 1 and 2 and their FTS entries, and keeps row 4
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM docs ORDER BY id");
+    assert_eq!(rows, vec![(1,), (2,), (3,), (4,)]);
+    for (word, id) in [("alpha", 1), ("beta", 2), ("delta", 4)] {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT id FROM docs WHERE fts_match(body, '{word}')"
+        ));
+        assert_eq!(rows, vec![(id,)], "FTS entries for '{word}' before COMMIT");
+    }
+    conn.execute("COMMIT").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM docs WHERE fts_match(body, 'beta')");
+    assert_eq!(rows, vec![(2,)]);
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
 fn drop_table_frees_pages_of_index_method_with_backing_btrees_after_table_rename(
     tmp_db: TempDatabase,
 ) {
@@ -548,6 +620,45 @@ fn vector_index_rejected_update_rollback(tmp_db: TempDatabase) {
         }
     }
     assert_eq!(integrity_results, vec![vec![row!["ok"]]; 2]);
+}
+
+#[turso_macros::test]
+fn vector_index_refuses_a_vector_whose_components_sum_to_nan(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE v(id INTEGER PRIMARY KEY, e)")
+        .unwrap();
+    conn.execute("CREATE INDEX vi ON v USING toy_vector_sparse_ivf (e)")
+        .unwrap();
+    let rows = limbo_exec_rows(&conn, "SELECT hex(vector32_sparse('[1,2,0]'))");
+    let rusqlite::types::Value::Text(finite) = &rows[0][0] else {
+        panic!("hex() returns text");
+    };
+    let insert = |id: i64, components: [f32; 2]| {
+        let bits: String = components
+            .iter()
+            .flat_map(|component| component.to_le_bytes())
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        conn.execute(format!(
+            "INSERT INTO v VALUES({id}, x'{bits}{}')",
+            &finite[16..]
+        ))
+    };
+    for components in [[f32::NAN, 2.0], [f32::INFINITY, f32::NEG_INFINITY]] {
+        let error = insert(1, components).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the sum of the components is NaN"),
+            "{error}"
+        );
+    }
+    insert(1, [f32::INFINITY, 2.0]).unwrap();
+    insert(2, [1.0, 2.0]).unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA integrity_check"),
+        vec![row!["ok"]]
+    );
 }
 
 #[turso_macros::test]
@@ -1517,6 +1628,112 @@ fn test_fts_en_stem_tokenizer_matches_other_forms_of_a_word(tmp_db: TempDatabase
             .single_element()
             .is_equal_to(Cell::from(expected_id));
     }
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (1, 'Красивая машина'), (2, 'Пользуюсь машинами'), (3, 'Гуляю по парку')",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE INDEX notes_ru_stem ON notes USING fts (body) WITH (tokenizer = 'ru_stem')",
+    )
+    .unwrap();
+
+    for query in ["машиной", "МАШИНАМИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .contains_exactly([Cell::from(1), Cell::from(2)]);
+    }
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT id FROM notes WHERE fts_match(body, 'корабль') ORDER BY id",
+    );
+    assert!(rows.is_empty(), "unrelated Russian terms must not match");
+
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (5, 'ёлки'), (6, 'елки'), (7, 'ёлка'), (8, 'ёлкой'), \
+         (9, 'самолёт'), (10, 'самолет')",
+    )
+    .unwrap();
+    for query in ["ёлки", "елки", "ёлка", "ёлкой", "ЁЛКИ", "ЕЛКИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows).column(0).contains_exactly([
+            Cell::from(5),
+            Cell::from(6),
+            Cell::from(7),
+            Cell::from(8),
+        ]);
+    }
+    for query in ["самолёт", "самолет"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .contains_exactly([Cell::from(9), Cell::from(10)]);
+    }
+
+    let long_token = "я".repeat(25); // 50 UTF-8 bytes; ru_stem has no 40-byte filter.
+    conn.execute(format!("INSERT INTO notes VALUES (4, '{long_token}')"))
+        .unwrap();
+    let rows = limbo_exec_rows(
+        &conn,
+        &format!("SELECT id FROM notes WHERE fts_match(body, '{long_token}')"),
+    );
+    assert_that!(rows)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from(4));
+
+    let path = tmp_db.path.clone();
+    let io = tmp_db.io.clone();
+    let opts = tmp_db.db_opts;
+    let flags = tmp_db.db_flags;
+    conn.close().unwrap();
+    drop(conn);
+    drop(tmp_db);
+
+    let db = turso_core::Database::open_file_with_flags(
+        io,
+        path.to_str().unwrap(),
+        flags,
+        opts,
+        None,
+        std::sync::Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT id FROM notes WHERE fts_match(body, 'машиной') ORDER BY id"
+        ),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(2)],
+        ],
+        "the Russian analyzer must be registered after reopening the database"
+    );
 }
 
 /// A one-character typo in a WITH clause key must be an error, not a
@@ -6696,6 +6913,13 @@ fn fts_store_without_control_row_refuses_writes_and_reads_empty() {
             limbo_exec_rows(&conn, "SELECT id FROM docs WHERE fts_match(body, 'beta')").is_empty(),
             "the refused write must leave the store readable (mvcc={mvcc})"
         );
+        // The store must also refuse a DELETE that finds its rows through the
+        // index, although that DELETE reads the store before it writes it.
+        let refused = conn.execute("DELETE FROM docs WHERE fts_match(body, 'alpha')");
+        assert!(
+            matches!(refused, Err(turso_core::LimboError::Corrupt(_))),
+            "a DELETE through a control-less store must be refused, got: {refused:?} (mvcc={mvcc})"
+        );
 
         // The rebuild the error message asks for works.
         conn.execute("DROP INDEX docs_fts").unwrap();
@@ -6706,6 +6930,53 @@ fn fts_store_without_control_row_refuses_writes_and_reads_empty() {
             limbo_exec_rows(&conn, "SELECT id FROM docs WHERE fts_match(body, 'beta')"),
             vec![vec![rusqlite::types::Value::Integer(2)]],
             "the rebuilt index is writable and searchable (mvcc={mvcc})"
+        );
+    }
+}
+
+/// With foreign keys on, DROP TABLE of a referenced table deletes its rows
+/// before it removes the table and its FTS index. The deletion does not open
+/// or write the FTS index. So when the foreign key is in another table, as
+/// here, the statement succeeds even when the FTS store has no control row
+/// and refuses writes.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn drop_referenced_table_with_fts_store_without_control_row() {
+    for mvcc in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+            .unwrap();
+        conn.execute("INSERT INTO docs VALUES (1, 'alpha')")
+            .unwrap();
+        conn.execute("CREATE TABLE kids(doc_id INTEGER REFERENCES docs(id) ON DELETE CASCADE)")
+            .unwrap();
+        conn.execute("INSERT INTO kids VALUES (1)").unwrap();
+        conn.execute("CREATE TABLE touch(x)").unwrap();
+
+        // Under MVCC, BEGIN starts the transaction lazily; the wiper needs a
+        // live write transaction, so touch an unrelated table first.
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO touch VALUES (1)").unwrap();
+        let mut wiper =
+            turso_core::index_method::fts::FtsBackingRowWiper::new(&conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(&tmp_db, || wiper.step()).unwrap();
+        drop(wiper);
+        conn.execute("COMMIT").unwrap();
+
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        if let Err(err) = conn.execute("DROP TABLE docs") {
+            panic!("DROP TABLE must not open the FTS store, got: {err} (mvcc={mvcc})");
+        }
+        assert!(
+            limbo_exec_rows(&conn, "SELECT doc_id FROM kids").is_empty(),
+            "the ON DELETE CASCADE deletes the child row (mvcc={mvcc})"
         );
     }
 }

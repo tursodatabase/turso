@@ -1,0 +1,45 @@
+# What the catalog shows of enum types: how a default and a type are
+# named, and the labels of a type whose name needs quotes.
+
+@database :memory:
+
+test enum-column-default-is-printed-with-its-type {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE d (m mood DEFAULT 'ok');
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'd'::regclass;
+    SET search_path = '';
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.d'::regclass;
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.d'::regclass AND attname = 'm';
+}
+expect {
+    'ok'::mood
+    'ok'::public.mood
+    public.mood
+}
+
+test type-with-capital-letters-keeps-its-name-and-its-labels {
+    CREATE TYPE "Odd Type" AS ENUM ('a', 'b');
+    CREATE TABLE d (o "Odd Type");
+    SELECT typname, enumlabel FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid ORDER BY enumsortorder;
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'd'::regclass AND attname = 'o';
+}
+expect {
+    Odd Type|a
+    Odd Type|b
+    "Odd Type"
+}
+
+test array-of-an-enum-has-its-own-type {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE t (ms mood[]);
+    SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'ms';
+    SELECT typname, typcategory, typelem = (SELECT oid FROM pg_type WHERE typname = 'mood') FROM pg_type WHERE typname = '_mood';
+    SELECT typarray = (SELECT oid FROM pg_type WHERE typname = '_mood') FROM pg_type WHERE typname = 'mood';
+    SELECT typname[0] = '_' FROM pg_type WHERE typname = '_mood';
+}
+expect {
+    mood[]
+    _mood|A|t
+    t
+    t
+}

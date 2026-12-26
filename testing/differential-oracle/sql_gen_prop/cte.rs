@@ -58,20 +58,20 @@ impl fmt::Display for CteMaterialization {
 #[derive(Debug, Clone)]
 pub struct CteDefinition {
     /// The name of the CTE.
-    pub name: String,
+    pub(crate) name: String,
     /// Optional column aliases for the CTE.
-    pub column_aliases: Option<Vec<String>>,
+    column_aliases: Option<Vec<String>>,
     /// Materialization hint.
-    pub materialization: CteMaterialization,
+    materialization: CteMaterialization,
     /// The SELECT statement defining the CTE.
-    pub query: CteQuery,
+    pub(crate) query: CteQuery,
     /// The effective columns this CTE exposes (derived from aliases or query).
-    pub effective_columns: Vec<crate::schema::ColumnDef>,
+    effective_columns: Vec<crate::schema::ColumnDef>,
 }
 
 impl CteDefinition {
     /// Convert this CTE to a Table that can be used as a query source.
-    pub fn as_table(&self) -> crate::schema::Table {
+    pub(crate) fn as_table(&self) -> crate::schema::Table {
         crate::schema::Table::new(self.name.clone(), self.effective_columns.clone())
     }
 
@@ -82,7 +82,7 @@ impl CteDefinition {
     ///   - Column expressions use the column name
     ///   - Other expressions get positional names (c0, c1, ...)
     /// - If query.columns is empty (SELECT *), use source_columns
-    pub fn derive_effective_columns(
+    fn derive_effective_columns(
         aliases: &Option<Vec<String>>,
         query: &SelectStatement,
         source_columns: &[crate::schema::ColumnDef],
@@ -168,13 +168,13 @@ impl fmt::Display for CteDefinition {
 #[derive(Debug, Clone)]
 pub struct WithClause {
     /// The CTE definitions.
-    pub ctes: Vec<CteDefinition>,
+    pub(crate) ctes: Vec<CteDefinition>,
 }
 
 impl WithClause {
     /// True when any CTE in this clause (or nested in one of its bodies) is
     /// recursive.
-    pub fn has_recursive_cte(&self) -> bool {
+    pub(crate) fn has_recursive_cte(&self) -> bool {
         self.ctes.iter().any(|cte| match &cte.query {
             CteQuery::Recursive(_) => true,
             CteQuery::Select(select) => select.has_recursive_cte(),
@@ -209,15 +209,15 @@ pub struct CteProfile {
     /// Range for number of CTEs in a WITH clause.
     pub cte_count_range: RangeInclusive<usize>,
     /// Weight for default materialization (no hint).
-    pub default_materialization_weight: u32,
+    pub(crate) default_materialization_weight: u32,
     /// Weight for MATERIALIZED hint.
-    pub materialized_weight: u32,
+    pub(crate) materialized_weight: u32,
     /// Weight for NOT MATERIALIZED hint.
-    pub not_materialized_weight: u32,
+    pub(crate) not_materialized_weight: u32,
     /// Weight for generating column aliases.
-    pub column_aliases_weight: u32,
+    pub(crate) column_aliases_weight: u32,
     /// Weight for no column aliases.
-    pub no_column_aliases_weight: u32,
+    pub(crate) no_column_aliases_weight: u32,
     /// Weight for recursive definitions among generated CTEs.
     pub recursive_weight: u32,
     /// Weight for ordinary definitions among generated CTEs.
@@ -243,7 +243,7 @@ impl Default for CteProfile {
 
 impl CteProfile {
     /// Builder method to disable CTEs entirely.
-    pub fn disabled(self) -> Self {
+    pub(crate) fn disabled(self) -> Self {
         Self {
             cte_weight: 0,
             no_cte_weight: 100,
@@ -275,7 +275,7 @@ impl CteProfile {
     }
 
     /// Returns true if CTEs are enabled.
-    pub fn is_enabled(&self) -> bool {
+    fn is_enabled(&self) -> bool {
         self.cte_weight > 0
     }
 }
@@ -640,7 +640,7 @@ fn correlated_recursive_subquery(
 /// subqueries, scaled by how strongly the profile favors recursive CTEs.
 /// Generating up to two per statement exercises repeated re-entry of separate
 /// recursive CTEs for each outer row.
-pub fn correlated_recursive_subquery_columns(
+pub(crate) fn correlated_recursive_subquery_columns(
     outer: &crate::schema::Table,
     schema: &Schema,
     excluded_cte_names: &[String],

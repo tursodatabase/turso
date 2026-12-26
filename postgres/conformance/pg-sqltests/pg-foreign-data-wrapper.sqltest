@@ -1,0 +1,49 @@
+# pg_foreign_data_wrapper is a catalog with a stored table.
+
+@database :memory:
+
+# pg_class lists the catalog.
+test pg-foreign-data-wrapper-is-in-pg-class {
+    SELECT oid, relname, relkind, relnatts FROM pg_class
+    WHERE oid = 'pg_catalog.pg_foreign_data_wrapper'::regclass;
+}
+expect {
+    2328|pg_foreign_data_wrapper|r|7
+}
+
+# The columns have the types of PostgreSQL. fdwacl has its own
+# test below.
+test pg-foreign-data-wrapper-columns-have-the-types-of-postgresql {
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_foreign_data_wrapper'::regclass AND a.attnum > 0
+      AND a.attname <> 'fdwacl'
+    ORDER BY a.attnum;
+}
+expect {
+    oid|oid|t
+    fdwname|name|t
+    fdwowner|oid|t
+    fdwhandler|oid|t
+    fdwvalidator|oid|t
+    fdwoptions|text[]|f
+}
+
+test pg-foreign-data-wrapper-fdwacl-is-an-array-of-aclitem {
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
+    FROM pg_attribute
+    WHERE attrelid = 'pg_catalog.pg_foreign_data_wrapper'::regclass AND attname = 'fdwacl';
+}
+expect {
+    6|fdwacl|aclitem[]|f
+}
+
+# No foreign-data wrapper is built in.
+test pg-foreign-data-wrapper-has-no-rows {
+    SELECT count(*) FROM pg_foreign_data_wrapper;
+    SELECT fdwname FROM pg_catalog.pg_foreign_data_wrapper WHERE oid = 1;
+    SELECT fdwname FROM pg_foreign_data_wrapper WHERE fdwname = 'x';
+}
+expect {
+    0
+}

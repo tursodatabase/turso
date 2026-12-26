@@ -1,0 +1,262 @@
+@database :memory:
+
+# SQLite generates no code for the result columns of an EXISTS subquery
+# (select.c, selectInnerLoop with SRT_Exists). It computes only the aggregates
+# and the windows of the subquery. Turso does not plan the subqueries in these
+# result columns. In an aggregate EXISTS query, Turso still evaluated the
+# result columns that are not aggregates, so `a IN (SELECT ...)` there read a
+# subquery that has no cursor, and Turso crashed.
+
+setup tables {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(x, y);
+    INSERT INTO t1 VALUES (1), (2), (NULL);
+    INSERT INTO t2 VALUES (1, 10), (3, 30), (1, 20);
+}
+
+@setup tables
+@cross-check-integrity
+test exists-aggregate-in-subquery-result-column {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+# The same query on empty tables, and with an empty inner table.
+setup one_column_tables {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(x);
+}
+
+@setup one_column_tables
+@cross-check-integrity
+test exists-aggregate-in-subquery-result-column-empty-tables {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+}
+
+@setup one_column_tables
+@cross-check-integrity
+test exists-aggregate-in-subquery-result-column-empty-inner-table {
+    INSERT INTO t1 VALUES (1), (2), (NULL);
+    SELECT ifnull(a, 'null'), EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+# The form that the differential fuzzer found.
+@setup tables
+@cross-check-integrity
+test exists-aggregate-in-subquery-in-order-by {
+    SELECT ifnull(a, 'null') FROM t1 ORDER BY EXISTS (SELECT a IN (SELECT a FROM t1), sum(1) FROM t2), a;
+}
+expect {
+    null
+    1
+    2
+}
+
+@setup tables
+@cross-check-integrity
+test exists-aggregate-in-subquery-in-where {
+    SELECT ifnull(a, 'null') FROM t1 WHERE EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2) ORDER BY a;
+}
+expect {
+    null
+    1
+    2
+}
+
+@setup tables
+@cross-check-integrity
+test not-exists-max-in-subquery {
+    SELECT ifnull(a, 'null'), NOT EXISTS (SELECT a IN (SELECT x FROM t2), max(y) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|0
+    1|0
+    2|0
+}
+
+# An aggregate query without GROUP BY makes one row also when no row matches.
+@setup tables
+@cross-check-integrity
+test exists-group-concat-no-matching-row-in-subquery {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT a IN (SELECT x FROM t2), group_concat(y) FROM t2 WHERE x > 5) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-sum-correlated-in-subquery-group-by {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT x IN (SELECT a FROM t1 WHERE a = x), sum(y) FROM t2 GROUP BY x) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-group-by-having-in-subquery {
+    SELECT ifnull(a, 'null'),
+           EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2 GROUP BY x HAVING count(*) > 1),
+           EXISTS (SELECT a IN (SELECT x FROM t2), count(*) FROM t2 GROUP BY x HAVING count(*) > 5)
+    FROM t1 ORDER BY a;
+}
+expect {
+    null|1|0
+    1|1|0
+    2|1|0
+}
+
+@setup tables
+@cross-check-integrity
+test exists-aggregate-in-list {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT a IN (1, 2), sum(y) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-aggregate-row-value-in-subquery {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT (a, 1) IN (SELECT x, 1 FROM t2), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-union-all-arm-in-subquery {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT 1, 2 UNION ALL SELECT a IN (SELECT x FROM t2), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+# SQLite computes the windows of an EXISTS subquery, and the arguments of a
+# window function. The rest of a result column is not evaluated.
+@setup tables
+@cross-check-integrity
+test exists-window-and-in-subquery {
+    SELECT ifnull(a, 'null'),
+           EXISTS (SELECT sum(y) OVER () + (a IN (SELECT x FROM t2)), a IN (SELECT x FROM t2) FROM t2),
+           EXISTS (SELECT sum(a IN (SELECT x FROM t2)) OVER () FROM t2)
+    FROM t1 ORDER BY a;
+}
+expect {
+    null|1|1
+    1|1|1
+    2|1|1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-window-is-computed {
+    SELECT EXISTS (SELECT ntile(0) OVER (), a IN (SELECT x FROM t2) FROM t2) FROM t1;
+}
+expect error {
+    argument of ntile must be a positive integer
+}
+
+# The aggregate is computed, so its overflow fails the query. A result column
+# that is not an aggregate is not evaluated, so its overflow does not.
+@setup tables
+@cross-check-integrity
+test exists-aggregate-is-computed {
+    SELECT EXISTS (SELECT sum(9223372036854775807) FROM t2) FROM t1;
+}
+expect error {
+    integer overflow
+}
+
+@setup tables
+@cross-check-integrity
+test exists-non-aggregate-result-column-is-not-evaluated {
+    SELECT ifnull(a, 'null'), EXISTS (SELECT abs(-9223372036854775808), count(*) FROM t2) FROM t1 ORDER BY a;
+}
+expect {
+    null|1
+    1|1
+    2|1
+}
+
+# SQLite reports a row value that has the wrong size, an unknown collation
+# and RAISE() outside a trigger only when it codes the expression
+# (expr.c, sqlite3ExprCodeTarget). It codes no result column of EXISTS, so
+# it reports none of these errors there.
+@setup tables
+@cross-check-integrity
+test exists-row-value-subquery-in-result-column-is-not-checked {
+    SELECT EXISTS (SELECT max(a), (SELECT x, y FROM t2) FROM t1);
+}
+expect {
+    1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-in-subquery-with-two-columns-in-result-column-is-not-checked {
+    SELECT EXISTS (SELECT a, a IN (SELECT x, y FROM t2) FROM t1);
+}
+expect {
+    1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-unknown-collation-in-result-column-is-not-checked {
+    SELECT EXISTS (SELECT max(a), a COLLATE nosuch FROM t1);
+}
+expect {
+    1
+}
+
+@setup tables
+@cross-check-integrity
+test exists-raise-in-result-column-is-not-checked {
+    SELECT EXISTS (SELECT max(a), raise(ignore) FROM t1);
+}
+expect {
+    1
+}
+
+# The parser turns `x IN tab` into `x IN (SELECT * FROM tab)` (parse.y:1487).
+# So SQLite resolves the table also in a result column of EXISTS.
+@setup tables
+test exists-in-table-no-such-table {
+    SELECT EXISTS (SELECT a IN nosuchtab FROM t1);
+}
+expect error {
+    no such table: nosuchtab
+}
+
+@setup tables
+test in-table {
+    SELECT x, y FROM t2 WHERE x IN t1 ORDER BY y;
+}
+expect {
+    1|10
+    1|20
+}

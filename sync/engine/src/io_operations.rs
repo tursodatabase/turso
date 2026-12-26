@@ -4,8 +4,9 @@ use turso_sqlite::SqliteDialect;
 use turso_core::{Completion, LimboError, OpenFlags};
 
 use crate::{
+    database_sync_operations::wait_file_completion,
     database_tape::{DatabaseTape, DatabaseTapeOpts},
-    types::{Coro, SyncEngineIoResult},
+    types::Coro,
     Result,
 };
 
@@ -29,6 +30,7 @@ impl IoOperations for Arc<dyn turso_core::IO> {
             cdc_table: None,
             cdc_mode: Some(if capture { "full" } else { "off" }.to_string()),
             disable_auto_checkpoint: false,
+            busy_timeout: crate::database_sync_engine::DEFAULT_SYNC_BUSY_TIMEOUT,
         };
         tracing::debug!("initialize database tape connection: path={}", path);
         Ok(DatabaseTape::new_with_opts(clean, opts))
@@ -63,9 +65,7 @@ impl IoOperations for Arc<dyn turso_core::IO> {
             tracing::debug!("file truncated: rc={}", rc);
         });
         let c = file.truncate(len as u64, c)?;
-        while !c.succeeded() {
-            coro.yield_(SyncEngineIoResult::IO).await?;
-        }
+        wait_file_completion(coro, &c).await?;
         Ok(())
     }
 }

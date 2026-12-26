@@ -61,14 +61,14 @@ impl Default for TableOpts {
 #[serde(deny_unknown_fields, default)]
 pub struct GeneratedColumnOpts {
     #[garde(skip)]
-    pub enable: bool,
+    pub(super) enable: bool,
     #[garde(range(min = 0.0, max = 1.0))]
-    pub generated_column_prob: f64,
+    pub(super) generated_column_prob: f64,
     #[garde(range(min = 1, max = 10))]
-    pub max_expr_depth: usize,
+    pub(super) max_expr_depth: usize,
     /// Probability (0.0–1.0) that a generated column is STORED rather than VIRTUAL.
     #[garde(range(min = 0.0, max = 1.0))]
-    pub stored_prob: f64,
+    pub(super) stored_prob: f64,
 }
 
 impl Default for GeneratedColumnOpts {
@@ -157,7 +157,7 @@ impl Default for SelectOpts {
 }
 
 impl SelectOpts {
-    pub fn compound_select_weighted_index(&self) -> WeightedIndex<u32> {
+    pub(super) fn compound_select_weighted_index(&self) -> WeightedIndex<u32> {
         WeightedIndex::new(self.compound_selects.iter().map(|weight| weight.weight)).unwrap()
     }
 }
@@ -165,15 +165,15 @@ impl SelectOpts {
 #[derive(Debug, Clone, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompoundSelectWeight {
-    pub num_compound_selects: u32,
-    pub weight: u32,
+    pub(super) num_compound_selects: u32,
+    weight: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct FromClauseOpts {
     #[garde(length(min = 1))]
-    pub joins: Vec<JoinWeight>,
+    pub(super) joins: Vec<JoinWeight>,
 }
 
 impl Default for FromClauseOpts {
@@ -198,16 +198,16 @@ impl Default for FromClauseOpts {
 }
 
 impl FromClauseOpts {
-    pub fn as_weighted_index(&self) -> WeightedIndex<u32> {
+    pub(super) fn as_weighted_index(&self) -> WeightedIndex<u32> {
         WeightedIndex::new(self.joins.iter().map(|weight| weight.weight)).unwrap()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct JoinWeight {
-    pub num_joins: u32,
-    pub weight: u32,
+pub(super) struct JoinWeight {
+    pub(super) num_joins: u32,
+    weight: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
