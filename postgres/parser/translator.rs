@@ -3434,7 +3434,7 @@ impl PostgreSQLTranslator {
             });
         // LATERAL changes nothing here: a function in FROM always sees earlier FROM items.
         Ok(ast::SelectTable::TableCall(
-            ast::QualifiedName::single(exact_name(function_name(&func_call.funcname)?)),
+            ast::QualifiedName::single(exact_name(function_name(&func_call.funcname, false)?)),
             args,
             alias,
             columns,
@@ -4360,7 +4360,10 @@ impl PostgreSQLTranslator {
         &self,
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
-        let name = exact_name(function_name(&func_call.funcname)?);
+        let name = exact_name(function_name(
+            &func_call.funcname,
+            func_call.funcformat() == pg_query::protobuf::CoercionForm::CoerceSqlSyntax,
+        )?);
         if func_call.func_variadic {
             // FIXME(pg-variadic): `ast::Expr::FunctionCall` has no place for `f(VARIADIC arr)`.
             return Err(ParseError::not_supported("a VARIADIC function argument"));
@@ -9728,9 +9731,31 @@ pub(crate) fn string_value(node: &pg_query::protobuf::Node) -> Option<&str> {
 
 /// A function call's name as written. A qualified call is named `schema.function`, and
 /// [split_function_name] splits it again.
-fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
+fn function_name(
+    names: &[pg_query::protobuf::Node],
+    sql_syntax_call: bool,
+) -> Result<String, ParseError> {
     let names = extract_key_columns(names)?;
+    // PostgreSQL encodes a system function name (`pg_catalog.extract` for
+    // `EXTRACT(...)`) as one string holding the dot, so a single part with
+    // exactly one dot splits into schema and name — for SQL-syntax calls
+    // only. A written `"a.b"(...)` keeps the refusal below.
+    let single_dotted: Option<(String, String)> = match names.as_slice() {
+        [name] if sql_syntax_call => name
+            .split_once(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+            .filter(|(schema, func)| {
+                !schema.is_empty()
+                    && !func.is_empty()
+                    && !func.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+            })
+            .map(|(schema, func)| (schema.to_string(), func.to_string())),
+        _ => None,
+    };
     let (schema, name) = match names.as_slice() {
+        [_name] if single_dotted.is_some() => {
+            let (schema, func) = single_dotted.as_ref().unwrap();
+            (Some(schema), func)
+        }
         [name] => (None, name),
         [schema, name] => (Some(schema), name),
         [] => return Err(ParseError::internal_error("missing function name")),

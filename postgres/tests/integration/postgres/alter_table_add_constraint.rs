@@ -638,11 +638,19 @@ fn alter_column_set_and_drop_default(db: TempDatabase) {
     conn.execute("INSERT INTO t (a) VALUES (3)").unwrap();
     assert_eq!(rows(&conn, "SELECT b FROM t WHERE a = 3"), "7");
     // Two SET DEFAULT subcommands in one statement run in order.
-    conn.execute("CREATE TABLE u (x int, y int)").unwrap();
+    conn.execute("CREATE TABLE u (x bigint, y int)").unwrap();
     conn.execute("ALTER TABLE u ALTER COLUMN x SET DEFAULT 10, ALTER COLUMN y SET DEFAULT 20")
         .unwrap();
     conn.execute("INSERT INTO u DEFAULT VALUES").unwrap();
     assert_eq!(rows(&conn, "SELECT x, y FROM u"), "10|20");
+    // An EXTRACT expression as the default (dbos migration 132's shape).
+    conn.execute(
+        "ALTER TABLE u ALTER COLUMN x SET DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000.0)::bigint",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO u (y) VALUES (1)").unwrap();
+    let epoch_ms: i64 = rows(&conn, "SELECT x FROM u WHERE y = 1").parse().unwrap();
+    assert!(epoch_ms > 1_000_000_000_000, "epoch ms default: {epoch_ms}");
     // A missing column is still an error.
     assert!(conn
         .execute("ALTER TABLE t ALTER COLUMN nosuch SET DEFAULT 1")
