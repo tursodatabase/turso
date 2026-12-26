@@ -14,7 +14,6 @@ const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
-const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
 /// With this space, that reservation does not allocate for most documents. For
@@ -2360,52 +2359,6 @@ impl Jsonb {
             }
         }
 
-        // Check for Infinity
-        if pos < input.len() && (input[pos] == b'I' || input[pos] == b'i') {
-            // Try to match "Infinity"
-            let infinity = b"infinity";
-            let mut i = 0;
-
-            while i < infinity.len() && pos + i < input.len() {
-                if input[pos + i].to_ascii_lowercase() != infinity[i] {
-                    return Err(PError::Message {
-                        msg: "Invalid number".to_string(),
-                        location: Some(pos),
-                    });
-                }
-                i += 1;
-            }
-
-            if i < infinity.len() {
-                return Err(PError::Message {
-                    msg: "incomplete infinity".to_string(),
-                    location: Some(pos),
-                });
-            }
-
-            pos += infinity.len();
-
-            info.has_json5 = true;
-
-            // Store Infinity as the payload text 9e999, like SQLite. A
-            // leading-plus number such as +9e999 stores the same
-            // payload; both meanings render as 9e999 and extract as an
-            // infinite REAL, so they never need to be told apart.
-            self.data.extend_from_slice(b"9e999");
-            self.write_element_header(
-                num_start,
-                ElementType::FLOAT,
-                len + INFINITY_CHAR_COUNT as usize,
-                false,
-            )
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
-
-            return Ok(pos);
-        }
-
         // Regular number parsing
         while pos < input.len() {
             match input[pos] {
@@ -2475,6 +2428,21 @@ impl Jsonb {
         // JSON5: '.5' and '5.' are numbers, '+', '-' and '-e1' are
         // not. SQLite reports these at the start of the number.
         if !has_digit {
+            let infinity = b"infinity";
+            if input
+                .get(pos..pos + infinity.len())
+                .is_some_and(|word| word.eq_ignore_ascii_case(infinity))
+            {
+                info.has_json5 = true;
+                pos += infinity.len();
+                // Like SQLite, store the text 9e999, which reads as an infinite
+                // REAL
+                let payload = b"9e999";
+                self.data.extend_from_slice(payload);
+                len += payload.len();
+                self.data[num_start] = ElementType::FLOAT as u8 | ((len as u8) << 4);
+                return Ok(pos);
+            }
             return Err(PError::Message {
                 msg: "Not a digit".to_string(),
                 location: Some(text_start),

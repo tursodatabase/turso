@@ -256,6 +256,16 @@ expect {
     2|1|4|1|2
 }
 
+# Infinity cannot follow the digit 0. A sign with no number or Infinity after
+# it is reported at the sign.
+test json_infinity_after_zero_is_malformed {
+    SELECT json_valid('0Infinity', 2), json_valid('[-0Infinity]', 2),
+           json_error_position('[0Infinity]'), json_error_position('[-i]');
+}
+expect {
+    0|0|3|2
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),
