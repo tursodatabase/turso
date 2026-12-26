@@ -47,6 +47,10 @@ pub struct TranslateResult {
     /// or when the schema loads the stored text of the table. So the text
     /// must name the constraints.
     pub chosen_constraint_names: Vec<(usize, String)>,
+    /// The statement is one ALTER TABLE ... ADD COLUMN IF NOT EXISTS or DROP
+    /// COLUMN IF EXISTS: when the column already is (or is not) there, the
+    /// frontend runs a no-op instead of the command, as PostgreSQL does.
+    pub missing_ok: bool,
 }
 
 /// The sequence of a serial column of a CREATE TABLE statement.
@@ -232,6 +236,20 @@ impl PostgreSQLTranslator {
             }
         }
 
+        let missing_ok = match &node.0 {
+            NodeRef::AlterTableStmt(alter) if alter.cmds.len() == 1 => match &alter.cmds[0].node {
+                Some(pg_query::protobuf::node::Node::AlterTableCmd(cmd)) => {
+                    cmd.missing_ok
+                        && matches!(
+                            pg_query::protobuf::AlterTableType::try_from(cmd.subtype),
+                            Ok(pg_query::protobuf::AlterTableType::AtAddColumn
+                                | pg_query::protobuf::AlterTableType::AtDropColumn)
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
         let cmd = match node.0 {
             NodeRef::ExplainStmt(explain) => self.translate_explain(explain)?,
             node => ast::Cmd::Stmt(self.translate_node(node)?),
@@ -243,6 +261,7 @@ impl PostgreSQLTranslator {
             postreqs: vec![],
             serial_sequences: vec![],
             chosen_constraint_names: self.chosen_constraint_names.take(),
+            missing_ok,
         })
     }
 
@@ -714,6 +733,7 @@ impl PostgreSQLTranslator {
             postreqs,
             serial_sequences,
             chosen_constraint_names: self.chosen_constraint_names.take(),
+            missing_ok: false,
         })
     }
 
@@ -1344,6 +1364,19 @@ impl PostgreSQLTranslator {
         &self,
         alter: &pg_query::protobuf::AlterTableStmt,
     ) -> Result<TranslateResult, ParseError> {
+        for node in &alter.cmds {
+            let Some(pg_query::protobuf::node::Node::AlterTableCmd(cmd)) = &node.node else {
+                continue;
+            };
+            if cmd.missing_ok
+                && pg_query::protobuf::AlterTableType::try_from(cmd.subtype)
+                    != Ok(pg_query::protobuf::AlterTableType::AtDropConstraint)
+            {
+                return Err(ParseError::not_supported(
+                    "ALTER TABLE ... IF [NOT] EXISTS with several subcommands",
+                ));
+            }
+        }
         let mut stmts = Vec::with_capacity(alter.cmds.len());
         for cmd in &alter.cmds {
             let mut one = alter.clone();
@@ -1360,6 +1393,7 @@ impl PostgreSQLTranslator {
             postreqs: stmts.collect(),
             serial_sequences: vec![],
             chosen_constraint_names: self.chosen_constraint_names.take(),
+            missing_ok: false,
         })
     }
 
@@ -1395,7 +1429,7 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let subtype = AlterTableType::try_from(cmd.subtype)
+        let subtype = pg_query::protobuf::AlterTableType::try_from(cmd.subtype)
             .map_err(|_| ParseError::internal_error("ALTER TABLE: invalid subtype"))?;
         // OWNER TO works on every relation kind, so ALTER VIEW, ALTER
         // MATERIALIZED VIEW, ALTER SEQUENCE and ALTER INDEX reach it too.
@@ -1434,7 +1468,14 @@ impl PostgreSQLTranslator {
         if alter.missing_ok {
             return Err(ParseError::not_supported("ALTER TABLE IF EXISTS"));
         }
-        if cmd.missing_ok && subtype != AlterTableType::AtDropConstraint {
+        if cmd.missing_ok
+            && !matches!(
+                subtype,
+                AlterTableType::AtAddColumn
+                    | AlterTableType::AtDropColumn
+                    | AlterTableType::AtDropConstraint
+            )
+        {
             return Err(ParseError::not_supported(format!(
                 "ALTER TABLE {} IF [NOT] EXISTS",
                 alter_subtype_name(subtype)
@@ -12343,11 +12384,10 @@ mod tests {
     #[test]
     fn fail_closed_alter_table_if_exists_and_cascade() {
         assert_not_supported("ALTER TABLE IF EXISTS t ADD COLUMN a int", "IF EXISTS");
-        assert_not_supported(
-            "ALTER TABLE t ADD COLUMN IF NOT EXISTS a int",
-            "IF [NOT] EXISTS",
-        );
-        assert_not_supported("ALTER TABLE t DROP COLUMN IF EXISTS a", "IF [NOT] EXISTS");
+        // ADD COLUMN IF NOT EXISTS and DROP COLUMN IF EXISTS translate; the
+        // frontend runs a no-op when the column state makes it one.
+        assert_translates("ALTER TABLE t ADD COLUMN IF NOT EXISTS a int");
+        assert_translates("ALTER TABLE t DROP COLUMN IF EXISTS a");
         assert_not_supported("ALTER TABLE t DROP COLUMN a CASCADE", "CASCADE");
         assert_translates("ALTER TABLE t DROP COLUMN a RESTRICT");
     }

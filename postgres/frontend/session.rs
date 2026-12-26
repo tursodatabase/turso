@@ -469,6 +469,18 @@ fn prepare_statement_inner(
     let role = tx_role(translated.cmd.stmt());
     let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role);
 
+    // ALTER TABLE ... ADD COLUMN IF NOT EXISTS of a column that is there, and
+    // DROP COLUMN IF EXISTS of one that is not, succeed without doing anything.
+    if translated.missing_ok {
+        if let Some(stmt) = alter_column_noop(&conn, &translated.cmd) {
+            return Ok(crate::Statement::new(stmt)
+                .with_result_kind(result_kind)
+                .with_tx_tracking(conn, tx, role)
+                .with_query_start_marking(marks_query_start)
+                .with_post_run(post_run));
+        }
+    }
+
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
         let stmt = pg_conn
             .conn
@@ -3194,6 +3206,62 @@ pub(crate) fn undefined_schema(schema: &str) -> LimboError {
 
 fn noop_statement(conn: &Arc<Connection>) -> Result<Statement> {
     conn.prepare("SELECT 0 WHERE false")
+}
+
+/// The no-op statement for an ALTER TABLE ... ADD COLUMN IF NOT EXISTS whose
+/// column is already there, or DROP COLUMN IF EXISTS whose column is not,
+/// when `cmd` is that ALTER TABLE; None when the command should run.
+fn alter_column_noop(conn: &Arc<Connection>, cmd: &ast::Cmd) -> Option<turso_core::Statement> {
+    let ast::Stmt::AlterTable(alter) = cmd.stmt() else {
+        return None;
+    };
+    let (column, adding) = match &alter.body {
+        ast::AlterTableBody::AddColumn(column) => (column.col_name.as_str(), true),
+        ast::AlterTableBody::DropColumn(name) => (name.as_str(), false),
+        _ => return None,
+    };
+    let schema = conn.current_schema();
+    let table = alter_target_table(&schema, &alter.name)?;
+    let exists = table.get_column(column).is_some();
+    if exists == adding {
+        noop_statement(conn).ok()
+    } else {
+        None
+    }
+}
+
+/// The table an ALTER TABLE names, for the no-op check above: its namespace
+/// when the statement qualifies it, else `public`, else the root, else any
+/// namespace's table of that name (the search path's first match, in
+/// practice).
+fn alter_target_table(
+    schema: &Arc<Schema>,
+    name: &ast::QualifiedName,
+) -> Option<Arc<turso_core::schema::BTreeTable>> {
+    let table = name.name.as_str();
+    if let Some(namespace) = &name.namespace {
+        let id = schema.namespace_named(namespace.as_str())?;
+        return schema.get_btree_table(id, table);
+    }
+    for candidate in ["public", ""] {
+        let id = if candidate.is_empty() {
+            NamespaceId::ROOT
+        } else {
+            match schema.namespace_named(candidate) {
+                Some(id) => id,
+                None => continue,
+            }
+        };
+        if let Some(table) = schema.get_btree_table(id, table) {
+            return Some(table);
+        }
+    }
+    schema
+        .all_tables()
+        .find_map(|candidate| match candidate.as_ref() {
+            Table::BTree(btree) if btree.name.as_str() == table => Some(Arc::clone(btree)),
+            _ => None,
+        })
 }
 
 fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Result<Statement> {

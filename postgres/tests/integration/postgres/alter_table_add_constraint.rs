@@ -584,3 +584,24 @@ fn dropped_constraint_is_gone_after_reopen(db: TempDatabase) {
     assert_eq!(rows(&conn, query), "");
     conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
 }
+
+#[turso_macros::test]
+fn alter_table_add_and_drop_column_if_exists(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    // ADD COLUMN IF NOT EXISTS adds once and is then a no-op, as in PostgreSQL.
+    conn.execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS b int DEFAULT 7")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS b text")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+    // DROP COLUMN IF EXISTS drops once and is then a no-op.
+    conn.execute("ALTER TABLE t DROP COLUMN IF EXISTS b")
+        .unwrap();
+    conn.execute("ALTER TABLE t DROP COLUMN IF EXISTS b")
+        .unwrap();
+    assert!(conn.execute("ALTER TABLE t DROP COLUMN b").is_err());
+    assert!(conn
+        .execute("ALTER TABLE t ADD COLUMN b int, ADD COLUMN IF NOT EXISTS c int")
+        .is_err());
+}
