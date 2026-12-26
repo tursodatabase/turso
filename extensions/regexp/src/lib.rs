@@ -74,8 +74,8 @@ fn wrong_arity(name: &str) -> Value {
 
 #[scalar(name = "regexp_replace")]
 fn regexp_replace(&self, args: &[Value]) -> Value {
-    if args.len() < 2 {
-        return Value::from_text("".to_string());
+    if !matches!(args.len(), 2 | 3) {
+        return wrong_arity("regexp_replace");
     }
 
     let Some(source_text) = args[0].to_text() else {
@@ -98,8 +98,8 @@ fn regexp_replace(&self, args: &[Value]) -> Value {
 
 #[scalar(name = "regexp_capture")]
 fn regexp_capture(args: &[Value]) -> Value {
-    if args.len() < 2 {
-        return Value::from_text("".to_string());
+    if !matches!(args.len(), 2 | 3) {
+        return wrong_arity("regexp_capture");
     }
     let Some(source_text) = args[0].to_text() else {
         return Value::null();
@@ -160,7 +160,7 @@ mod tests {
             Option<turso_ext::ValueDestructor>,
         ) -> Value,
     ) {
-        for argc in [0usize, 1, 3] {
+        for argc in [0usize, 1, 4] {
             let args: Vec<Value> = (0..argc).map(|_| text("a")).collect();
             let result = call(func, &args);
             let details = result
@@ -188,6 +188,16 @@ mod tests {
     #[test]
     fn regexp_substr_rejects_wrong_arity() {
         assert_wrong_arity("regexp_substr", regexp_substr);
+    }
+
+    #[test]
+    fn regexp_replace_rejects_wrong_arity() {
+        assert_wrong_arity("regexp_replace", regexp_replace);
+    }
+
+    #[test]
+    fn regexp_capture_rejects_wrong_arity() {
+        assert_wrong_arity("regexp_capture", regexp_capture);
     }
 
     #[test]
