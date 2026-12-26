@@ -3,7 +3,7 @@ use quote::quote;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 use syn::token::Eq;
-use syn::{parse_macro_input, Ident, LitStr, Token};
+use syn::{parse_macro_input, Ident, LitInt, LitStr, Token};
 mod agg_derive;
 mod match_ignore_ascii_case;
 mod scalars;
@@ -179,11 +179,13 @@ impl syn::parse::Parse for RegisterExtensionInput {
 struct ScalarInfo {
     name: String,
     alias: Option<String>,
+    /// The number of arguments, or -1 for any number.
+    narg: i32,
 }
 
 impl ScalarInfo {
-    fn new(name: String, alias: Option<String>) -> Self {
-        Self { name, alias }
+    fn new(name: String, alias: Option<String>, narg: i32) -> Self {
+        Self { name, alias, narg }
     }
 }
 
@@ -191,16 +193,18 @@ impl syn::parse::Parse for ScalarInfo {
     fn parse(input: ParseStream) -> syn::parse::Result<Self> {
         let mut name = None;
         let mut alias = None;
+        let mut narg = -1;
         while !input.is_empty() {
             let attribute = input.parse::<Ident>()?;
             input.parse::<Eq>()?;
             match attribute.to_string().as_str() {
                 "name" => name = Some(input.parse::<LitStr>()?),
                 "alias" => alias = Some(input.parse::<LitStr>()?),
+                "narg" => narg = input.parse::<LitInt>()?.base10_parse()?,
                 _ => {
                     return Err(syn::Error::new(
                         attribute.span(),
-                        "unknown attribute of #[scalar], expected `name` or `alias`",
+                        "unknown attribute of #[scalar], expected `name`, `alias` or `narg`",
                     ))
                 }
             }
@@ -211,7 +215,7 @@ impl syn::parse::Parse for ScalarInfo {
         let Some(name) = name else {
             return Err(input.error("Expected name"));
         };
-        Ok(Self::new(name.value(), alias.map(|i| i.value())))
+        Ok(Self::new(name.value(), alias.map(|i| i.value()), narg))
     }
 }
 
@@ -224,10 +228,15 @@ mod tests {
         let info: ScalarInfo = syn::parse_str(r#"name = "double", alias = "twice","#).unwrap();
         assert_eq!(info.name, "double");
         assert_eq!(info.alias.as_deref(), Some("twice"));
+        assert_eq!(info.narg, -1);
+
+        let info: ScalarInfo = syn::parse_str(r#"name = "double", narg = 1"#).unwrap();
+        assert_eq!(info.narg, 1);
 
         for attributes in [
             r#"name = "double", unknown = "twice""#,
             r#"name = "double", 1"#,
+            r#"name = "double", narg = "1""#,
             r#"name = "double" alias = "twice""#,
             r#"alias = "twice""#,
         ] {

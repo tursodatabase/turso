@@ -86,6 +86,18 @@ def null(res):
     return res == ""
 
 
+def check_wrong_argument_count(turso, functions):
+    """Call each function with one argument too few and one too many."""
+    for function, narg in functions.items():
+        for count in (narg - 1, narg + 1):
+            args = ", ".join(["'a'"] * count)
+            turso.run_test_fn(
+                f"SELECT {function}({args});",
+                lambda res, function=function: f"wrong number of arguments to function {function}()" in res,
+                f"{function} rejects {count} arguments",
+            )
+
+
 def test_regexp():
     turso = TestTursoShell(test_data)
     extension_path = f"{DEBUG_DIR}/liblimbo_regexp"
@@ -447,9 +459,15 @@ def _test_kv(exec_name, ext_path):
         lambda res: "no such module: kv_store" in res,
     )
     turso.execute_dot(f".load {ext_path}")
-    # test_ctx_scalar is only registered by the turso test extension, not the
-    # sqlite3-compat one.
+    # The scalar functions are only registered by the turso test extension, not
+    # the sqlite3-compat one.
     if exec_name is None:
+        turso.run_test_fn(
+            "SELECT test_scalar(1), test_scalar_alias(1);",
+            lambda res: "42|42" == res,
+            "can call #[scalar] extension function by its name and its alias",
+        )
+        check_wrong_argument_count(turso, {"test_scalar": 1, "test_scalar_alias": 1})
         turso.run_test_fn(
             "SELECT test_ctx_scalar(40, 2);",
             lambda res: "142" == res,

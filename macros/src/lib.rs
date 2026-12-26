@@ -321,11 +321,18 @@ pub fn register_extension(input: TokenStream) -> TokenStream {
 
 /// Declare a scalar function for your extension. This requires the name:
 /// #[scalar(name = "example")] of what you wish to call your function with.
+///
+/// `narg` is the number of arguments. A statement that calls the function with
+/// another number fails before the function runs. Without `narg`, the function
+/// takes any number of arguments and must check `args.len()`: a panic, such as
+/// `args[0]` with no arguments, aborts the process.
+/// A name has one function: a second function with the same name replaces the
+/// first, also when its `narg` is different.
 /// ```ignore
 /// use turso_ext::{scalar, Value};
-/// #[scalar(name = "double", alias = "twice")] // you can provide an <optional> alias
+/// #[scalar(name = "double", alias = "twice", narg = 1)] // you can provide an <optional> alias
 /// fn double(args: &[Value]) -> Value {
-///     let arg = args.get(0).unwrap();
+///     let arg = &args[0];
 ///     match arg.value_type() {
 ///         ValueType::Float => {
 ///             let val = arg.to_float().unwrap();

@@ -334,7 +334,7 @@ pub struct TestFS {
 
 // Test that we can have additional extension types in the same file
 // and still register the vfs at comptime if linking staticly
-#[scalar(name = "test_scalar")]
+#[scalar(name = "test_scalar", alias = "test_scalar_alias", narg = 1)]
 fn test_scalar(_args: turso_ext::Value) -> turso_ext::Value {
     turso_ext::Value::from_integer(42)
 }
