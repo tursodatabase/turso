@@ -1780,7 +1780,7 @@ pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqli
 }
 
 #[no_mangle]
-pub extern "C" fn sqlite3_sleep(ms: ffi::c_int) -> ffi::c_int {
+extern "C" fn sqlite3_sleep(ms: ffi::c_int) -> ffi::c_int {
     let ms = ms.max(0);
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
     ms
