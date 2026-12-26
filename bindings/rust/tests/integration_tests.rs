@@ -1150,6 +1150,45 @@ async fn test_prepare_cached_reprepare_on_query_only_change() {
 }
 
 #[tokio::test]
+async fn test_held_select_star_returns_current_columns_after_schema_change() {
+    let db = Builder::new_local(":memory:").build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t (a TEXT, other TEXT, b TEXT)", ())
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('a0', 'd', 'b0')", ())
+        .await
+        .unwrap();
+
+    let mut select = conn.prepare("SELECT * FROM t").await.unwrap();
+    for (alter, names, values) in [
+        (None, vec!["a", "other", "b"], vec!["a0", "d", "b0"]),
+        (
+            Some("ALTER TABLE t DROP COLUMN other"),
+            vec!["a", "b"],
+            vec!["a0", "b0"],
+        ),
+        (
+            Some("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'e'"),
+            vec!["a", "b", "extra"],
+            vec!["a0", "b0", "e"],
+        ),
+    ] {
+        if let Some(alter) = alter {
+            conn.execute(alter, ()).await.unwrap();
+        }
+        let mut rows = select.query(()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let row_values: Vec<String> = (0..row.column_count())
+            .map(|i| row.get(i).unwrap())
+            .collect();
+        assert_eq!(row_values, values, "{alter:?}");
+        assert_eq!(rows.column_names(), names, "{alter:?}");
+        assert!(rows.next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_drop_column_after_schema_change_in_txn_with_live_index_statement() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
     let conn = db.connect().unwrap();
