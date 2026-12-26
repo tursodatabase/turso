@@ -1241,57 +1241,6 @@ fn in_place_vacuum_replays_schema_with_source_dialect() {
     );
 }
 
-#[test]
-fn test_sql_is_create_virtual_table() {
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE x USING y;"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "create virtual table x using y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "  \n\tCREATE  VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "-- comment\nCREATE /* c */ VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE IF NOT EXISTS x USING y(a, b)"
-    ));
-    // Quoted identifiers must not confuse the classifier either way.
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE \"create table\" USING y"
-    ));
-    // Regular table whose SQL merely contains the text must not match.
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x TEXT DEFAULT 'create virtual')"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE \"create virtual\"(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUALX TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL"
-    ));
-    assert!(!sql_is_create_virtual_table(&SqliteDialect, ""));
-}
-
 /// A dialect that is SQLite's with catalog `C`, and with namespaces when
 /// `namespaces` is set.
 struct DialectWithCatalog<C> {

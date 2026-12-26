@@ -10269,25 +10269,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
-                                    sql,
                                     ..
                                 } = SqliteSchemaRow::from_record_bytes(row.payload())?;
-                                let has_btree = match row_type {
-                                    "index" => root_page != 0,
-                                    "table" => !sql.is_some_and(|sql| {
-                                        crate::dialect::sql_is_create_virtual_table(
-                                            connection.dialect().as_ref(),
-                                            sql,
-                                        )
-                                    }),
-                                    _ => false,
-                                };
+                                // A table or an index that has a B-tree has a root page
+                                // that is not 0. A virtual table has the root page 0, and so
+                                // has an index of an index method that keeps no B-tree. The
+                                // schema of this frame is built before this point, and that
+                                // build checks the text of the row against its root page.
+                                let has_btree =
+                                    matches!(row_type, "table" | "index") && root_page != 0;
                                 if has_btree {
-                                    if root_page == 0 {
-                                        return Err(LimboError::Corrupt(format!(
-                                            "sqlite_schema root_page=0 for btree {row_type}"
-                                        )));
-                                    }
                                     if root_page < 0 {
                                         let table_id = self.get_table_id_from_root_page(root_page);
                                         if let Some(entry) =

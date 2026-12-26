@@ -879,20 +879,6 @@ pub fn parse_table_sql_ast(dialect: &(impl Dialect + ?Sized), sql: &str) -> Resu
     }
 }
 
-/// Returns true if `sql` parses as a `CREATE VIRTUAL TABLE` statement.
-///
-/// Like SQLite (whose `sqlite3InitCallback` feeds schema SQL to the real
-/// parser, so a row is a virtual table purely as a byproduct of the
-/// `create_vtab` grammar rule), classification is done by parsing rather than
-/// by substring or token matching, which would misclassify regular tables
-/// whose SQL merely contains the text (e.g. in a DEFAULT literal).
-pub fn sql_is_create_virtual_table(dialect: &dyn Dialect, sql: &str) -> bool {
-    matches!(
-        parse_statement(dialect, sql),
-        Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateVirtualTable(_))))
-    )
-}
-
 /// Parse the first statement in SQL that core keeps, which is SQLite syntax.
 pub fn parse_statement(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<Option<Cmd>> {
     Ok(dialect.parse_internal(sql)?.0)
