@@ -112,7 +112,7 @@ macro_rules! class_change {
 
 /// The columns of `pg_class` that the load of the schema state reads, in
 /// the order of the row that [`class_from_row`] takes.
-const LOADED_COLUMNS: [&str; 7] = [
+const LOADED_COLUMNS: [&str; 8] = [
     "oid",
     "relname",
     "relnamespace",
@@ -120,6 +120,7 @@ const LOADED_COLUMNS: [&str; 7] = [
     "relowner",
     "relrowsecurity",
     "relacl",
+    "relhasindex",
 ];
 
 /// Fails for a database that has relations and no stored table of
@@ -189,6 +190,8 @@ pub(crate) struct RelationClass {
     /// The privileges `GRANT` gave on single columns: `attacl` of the rows
     /// of the columns in `pg_attribute`.
     pub(crate) attacls: ColumnAcls,
+    /// Whether the table has or had an index (`pg_class.relhasindex`).
+    relhasindex: bool,
     /// Whether the table has row-level security.
     relrowsecurity: bool,
     /// The table's row-level security policies.
@@ -264,6 +267,7 @@ impl ClassCatalog {
                 relacl: Acl::of_builtin_relation(builtin),
                 attacls: ColumnAcls::of_builtin_relation(builtin),
                 relrowsecurity: false,
+                relhasindex: false,
                 relpolicies: TablePolicies::default(),
             });
         }
@@ -782,6 +786,11 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         ),
         _ => return Err(corrupt()),
     };
+    let relhasindex = match integer(7)? {
+        0 => false,
+        1 => true,
+        _ => return Err(corrupt()),
+    };
     if oid <= 0 {
         return Err(corrupt());
     }
@@ -805,6 +814,7 @@ fn class_from_row(row: &[Value], roles: &RoleCatalog) -> turso_core::Result<Rela
         relacl,
         // The rows of pg_attribute have the lists of the columns.
         attacls: ColumnAcls::default(),
+        relhasindex,
         relrowsecurity,
         // The rows of pg_policy have the policies.
         relpolicies: TablePolicies::default(),
@@ -1029,6 +1039,14 @@ pub(crate) fn role_has_any_column_privilege(
             .attacls
             .iter()
             .any(|(_, acl)| acl.grants(&roles, wanted))
+}
+
+/// Whether relation `name` of `namespace` has or had an index, as
+/// `pg_class.relhasindex` shows it.
+pub(crate) fn relation_has_index(schema: &Schema, namespace: NamespaceId, name: &str) -> bool {
+    class_catalog(schema)
+        .and_then(|catalog| catalog.get_by_name(namespace, name))
+        .is_some_and(|class| class.relhasindex)
 }
 
 /// [`turso_core::Dialect::table_rls_enabled`] for the PostgreSQL frontend:
@@ -3735,11 +3753,12 @@ impl ClassCreated {
                 "a created relation carries its oid, owner and indexed table".to_string(),
             ));
         };
+        let indexed_table_oid = read_back_integer(indexed_table)?;
         classes.add(RelationClass {
             oid: read_back_integer(oid)?,
             relname: self.name.clone(),
             engine_name: self.engine_name.clone(),
-            relindrelid: read_back_integer(indexed_table)?,
+            relindrelid: indexed_table_oid,
             columns: self.columns.clone(),
             relnamespace: self.namespace,
             relkind: self.kind,
@@ -3747,9 +3766,17 @@ impl ClassCreated {
             relownedby: None,
             relacl: None,
             attacls: ColumnAcls::default(),
+            relhasindex: false,
             relrowsecurity: false,
             relpolicies: TablePolicies::default(),
         });
+        if self.kind == RelationKind::Index {
+            // Matches emit_class_row_update on pg_class.relhasindex: creating an
+            // index sets it, and DROP INDEX leaves it set.
+            if let Some(table) = classes.by_oid.get_mut(&indexed_table_oid) {
+                table.relhasindex = true;
+            }
+        }
         Ok(())
     }
 }

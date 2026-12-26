@@ -2584,8 +2584,10 @@ impl SnapshotRows for PgTablesTable {
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                 Value::Text(btree.name.as_str().to_string().into()),               // tablename
                 Value::build_text(relation_owner_name(conn, &schema, namespace, &name)), // tableowner
-                Value::Null,        // tablespace
-                Value::from_i64(0), // hasindexes
+                Value::Null, // tablespace
+                Value::from_i64(i64::from(crate::classes::relation_has_index(
+                    &schema, namespace, &name,
+                ))), // hasindexes
                 Value::from_i64(0), // hasrules
                 Value::from_i64(0), // hastriggers
                 Value::from_i64(0), // rowsecurity
@@ -5273,5 +5275,94 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn test_pg_tables_hasindexes_matches_pg_class_relhasindex() {
+        let temp_dir = tempdir().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = crate::session::open_database_with_io(
+            io,
+            db_path.to_str().unwrap(),
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+
+        let query_flags = |conn: &crate::Connection| -> Vec<(String, i64, i64)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.tablename, t.hasindexes, c.relhasindex \
+                     FROM pg_tables t \
+                     JOIN pg_class c ON c.relname = t.tablename \
+                     WHERE t.schemaname = 'public' AND c.relkind = 'r' \
+                     ORDER BY t.tablename",
+                )
+                .unwrap();
+            let mut out = Vec::new();
+            loop {
+                match stmt.step().unwrap() {
+                    StepResult::Row => {
+                        let row = stmt.row().unwrap();
+                        let (
+                            Value::Text(name),
+                            Value::Numeric(turso_core::Numeric::Integer(has_idx)),
+                            Value::Numeric(turso_core::Numeric::Integer(rel_has_idx)),
+                        ) = (row.get_value(0), row.get_value(1), row.get_value(2))
+                        else {
+                            panic!(
+                                "unexpected row values: {:?}",
+                                row.get_values().collect::<Vec<_>>()
+                            );
+                        };
+                        out.push((name.to_string(), *has_idx, *rel_has_idx));
+                    }
+                    StepResult::Done => break,
+                    _ => {}
+                }
+            }
+            out
+        };
+
+        let pg = connect_with_public(&db);
+        pg.execute("CREATE TABLE plain (id int)").unwrap();
+        pg.execute("CREATE TABLE f2t (id int primary key)").unwrap();
+        pg.execute("CREATE TABLE uniq_tbl (code text unique)")
+            .unwrap();
+        pg.execute("CREATE TABLE indexed_later (val int)").unwrap();
+        pg.execute("CREATE TABLE dropped_idx (val int)").unwrap();
+        pg.execute("CREATE INDEX idx_later ON indexed_later (val)")
+            .unwrap();
+        pg.execute("CREATE INDEX idx_drop ON dropped_idx (val)")
+            .unwrap();
+        pg.execute("DROP INDEX idx_drop").unwrap();
+
+        let expected = vec![
+            ("dropped_idx".to_string(), 1, 1),
+            ("f2t".to_string(), 1, 1),
+            ("indexed_later".to_string(), 1, 1),
+            ("plain".to_string(), 0, 0),
+            ("uniq_tbl".to_string(), 1, 1),
+        ];
+
+        // Verify immediately after DDL via the in-memory class catalog.
+        let conn = crate::Connection::connect(&db).unwrap();
+        assert_eq!(query_flags(&conn), expected);
+        drop(conn);
+        drop(pg);
+        drop(db);
+
+        // Verify after reopening the database file from stored pg_class state.
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = crate::session::open_database_with_io(
+            io,
+            db_path.to_str().unwrap(),
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = crate::Connection::connect(&db).unwrap();
+        assert_eq!(query_flags(&conn), expected);
     }
 }
