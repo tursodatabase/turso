@@ -2573,6 +2573,24 @@ def test_batch_preserves_rollback_failure_on_primary_error():
     conn.close()
 
 
+def test_batch_describes_the_rows_after_schema_change():
+    conn = _batch_connection()
+    prepare_first = conn._prepare_first
+
+    # Another process can change the schema between the prepare and the first step
+    def prepare_then_alter(sql):
+        prepared = prepare_first(sql)
+        conn._exec_ddl_only("ALTER TABLE t_batch ADD COLUMN extra DEFAULT 'e'")
+        return prepared
+
+    conn.batch(["INSERT INTO t_batch (name) VALUES ('Alice')"])
+    conn._prepare_first = prepare_then_alter
+    [result] = conn.batch(["SELECT * FROM t_batch"])
+    assert [column[0] for column in result.description] == ["id", "name", "extra"]
+    assert result.rows == [(1, "Alice", "e")]
+    conn.close()
+
+
 def test_batch_constraint_error_preserves_exception_class():
     conn = _batch_connection()
     conn.execute("CREATE TABLE t_batch_uniq (x UNIQUE)")
