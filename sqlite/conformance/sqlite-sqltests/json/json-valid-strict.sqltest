@@ -301,6 +301,25 @@ expect {
     0|0|0|3|1|1|1|7|2|4|0
 }
 
+# After a key or a value, SQLite skips only spaces, tabs and line ends before
+# it sets the error position. A comment or other JSON5 whitespace comes after
+# that position. A malformed value after a key keeps its own position.
+test json_error_position_reports_start_of_comment_after_key_or_value {
+    SELECT json_error_position('[1/**/x]'), json_error_position('[1 /**/ x]'),
+           json_error_position('[1//]'), json_error_position('[1/**/'),
+           json_error_position('[1' || char(160) || 'x]'),
+           json_error_position('[1' || char(10, 11) || 'x]');
+    SELECT json_error_position('{a:1/**/x}'), json_error_position('{a:1 //}'),
+           json_error_position('{a:1' || char(160) || 'x}');
+    SELECT json_error_position('{a/**/1}'), json_error_position('{"a" /**/,1}'),
+           json_error_position(char(123) || 'a//'), json_error_position('{a/**/x}');
+}
+expect {
+    3|4|3|3|3|4
+    5|6|5
+    3|6|3|7
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),

@@ -1859,10 +1859,12 @@ impl Jsonb {
                 return Err(parse_error("Object key must be a string", key_start));
             }
 
+            let key_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
             if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", pos));
+                let error_pos = skip_plain_spaces(input, key_end);
+                self.deserialize_value(input, error_pos, pos, depth + 1, info)?;
+                return Err(parse_error("Expected : after object key", error_pos));
             }
             pos += 1; // consume ':'
 
@@ -1871,15 +1873,14 @@ impl Jsonb {
             pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
             first = false;
 
+            let value_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b'}') => break,
                 _ => {
-                    return Err(parse_error("Should be , or }", pos));
+                    let error_pos = skip_plain_spaces(input, value_end);
+                    return Err(parse_error("Should be , or }", error_pos));
                 }
             }
         }
@@ -1918,15 +1919,14 @@ impl Jsonb {
             pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
             first = false;
 
+            let value_end = pos;
             pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
+            match input.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b']') => break,
                 _ => {
-                    return Err(parse_error("Should be , or ]", pos));
+                    let error_pos = skip_plain_spaces(input, value_end);
+                    return Err(parse_error("Should be , or ]", error_pos));
                 }
             }
         }
@@ -4915,6 +4915,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
     }
 
     pos
+}
+
+/// Returns the position after the spaces, tabs and line ends at `pos`. After a
+/// key or a value in a container, SQLite reports an error at this position,
+/// before any comment or JSON5 whitespace.
+fn skip_plain_spaces(input: &[u8], pos: usize) -> usize {
+    let is_plain_space = |byte: &&u8| WS_TABLE[**byte as usize] & 1 != 0;
+    pos + input[pos..].iter().take_while(is_plain_space).count()
 }
 
 #[inline]
