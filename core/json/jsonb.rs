@@ -2363,7 +2363,7 @@ impl Jsonb {
                 // Leading zero followed by digit is not allowed in standard JSON
                 return Err(PError::Message {
                     msg: "Leading zero is not allowed".to_string(),
-                    location: Some(pos),
+                    location: Some(text_start + 1),
                 });
             }
         }

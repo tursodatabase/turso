@@ -1533,6 +1533,15 @@ expect {
     1|0|0|1|[1,1e5,1.5,0.5]
 }
 
+test json_error_position_leading_zero {
+    SELECT json_error_position('01'),
+           json_error_position('-01'),
+           json_error_position('[1,+00]');
+}
+expect {
+    2|2|5
+}
+
 test json_error_position_missing_or_non_string_object_key {
     SELECT json_error_position('\{ :'),
            json_error_position('\{ ,'),
