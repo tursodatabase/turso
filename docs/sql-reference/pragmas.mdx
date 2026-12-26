@@ -106,6 +106,10 @@ PRAGMA user_version = 3;
 
 ## Schema Introspection
 
+A pragma that takes a table or index name accepts `DEFAULT`, `DELETE` and `ON`
+without quotes. For example, `PRAGMA table_info(default)` returns the columns
+of the table named `"default"`.
+
 ### table_info
 
 Returns one row for each column in the named table.
