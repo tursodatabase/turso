@@ -315,6 +315,12 @@ pub struct RenameTableData {
     pub(crate) namespace: NamespaceId,
     pub from: String,
     pub to: String,
+    /// Whether a TEMP trigger names the table when it writes the old name
+    /// without a database name. As in SQLite, the search of such a name
+    /// goes through temp, then main, then the attached databases, and it
+    /// can find a table of another database first. The search must run
+    /// before the rename, so the statement does it.
+    pub(crate) unqualified_temp_names_table: bool,
 }
 
 /// Data for SequenceComputeNext instruction (boxed to keep Insn small).

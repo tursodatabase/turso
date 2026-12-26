@@ -25,7 +25,7 @@ use compact_str::CompactString;
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
 /// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
-/// and in the triggers of the temp database.
+/// and in the triggers and views of the temp database.
 pub(super) fn emit_rename_table_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -51,15 +51,28 @@ pub(super) fn emit_rename_table_rows(
         },
         table.written_new_name,
     );
+    // A view or trigger names the table with the name of its database. A
+    // TEMP view or trigger can name a table of another database with the
+    // same name, as `main.t`, which keeps its name.
+    let database_name = resolver.namespace_name(ctx.database_id).ok_or_else(|| {
+        LimboError::InternalError(format!(
+            "unknown database id {} during ALTER TABLE",
+            ctx.database_id
+        ))
+    })?;
     emit_rewrite_of_every_row(
         program,
         ctx,
         AlterTableFunc::RenameTable,
-        &[old_name_argument.to_string(), new_name_argument.clone()],
+        &[
+            old_name_argument.to_string(),
+            new_name_argument.clone(),
+            database_name,
+        ],
         table.written_old_name,
     );
     if table.is_virtual {
-        return Ok(());
+        return emit_rename_in_temp_rows(program, ctx, table);
     }
 
     // Like the rows of sqlite_schema, the row of sqlite_sequence gets the
@@ -97,7 +110,16 @@ pub(super) fn emit_rename_table_rows(
             stored_new_name,
         );
     }
+    emit_rename_in_temp_rows(program, ctx, table)
+}
 
+/// Stores the new text of the triggers and views of the temp database that
+/// name the renamed table.
+fn emit_rename_in_temp_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    table: &RenameTable<'_>,
+) -> Result<()> {
     for trigger in table.temp_triggers {
         emit_update_of_stored_sql(
             program,
@@ -109,6 +131,21 @@ pub(super) fn emit_rename_table_rows(
                 name: &trigger.name,
                 sql: &trigger.sql,
                 new_tbl_name: trigger.is_on_the_table.then_some(table.written_new_name),
+                statement: table.statement,
+            },
+        )?;
+    }
+    for view in table.temp_views {
+        emit_update_of_stored_sql(
+            program,
+            ctx,
+            &StoredSqlUpdate {
+                database_id: TEMP_DB_ID,
+                object_type: "view",
+                name_for_errors: &view.name,
+                name: &view.name,
+                sql: &view.sql,
+                new_tbl_name: None,
                 statement: table.statement,
             },
         )?;

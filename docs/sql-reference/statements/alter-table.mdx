@@ -45,6 +45,12 @@ Renaming a table updates all references to the table in:
 - CHECK constraints
 - Views that reference the table
 
+As in SQLite, the views include the TEMP views that read the table. A view or trigger of main or of an attached database reads only its own database, so each name of the table in it changes, whatever its database qualifier is. In a TEMP view or trigger, a name of the table with a database qualifier changes only when the qualifier names the database of the table. As in SQLite, a column name such as `temp.t.a` keeps its name when `t` is the alias of a FROM item, as in `FROM temp.t AS t`. So a TEMP view or trigger keeps a name of a table of another database with the same name, such as `main.t`, when a table of temp gets a new name, as in SQLite. As in SQLite, a TEMP view or trigger finds a name without a database qualifier in temp, then in main, then in the attached databases, so such a name changes only when this search finds the renamed table. The table that an INSERT, UPDATE or DELETE of a TEMP trigger changes is an exception: as in SQLite, it changes when it has the old name. If a column name of such a command names the table with the old name, as `t.b` or `temp.t.b`, and the search finds another table, the column name then names no table of the command, so the rename fails with `error in trigger ... after rename: no such column`, as in SQLite. This includes a column name in a subquery of the command, unless a FROM item of the command or of a subquery around the name has the old name, such as `(SELECT 1 AS c) AS t`. Unlike SQLite, RENAME TO does not check the views, so it succeeds while a view reads a table that does not exist, where SQLite refuses with `error in view v: no such table`.
+
+A TEMP trigger on a table of another database with the same name, such as `ON main.t`, keeps its table when a table of temp gets a new name. SQLite refuses this rename with `error in trigger ... after rename`.
+
+A qualifier `new` or `old` of a trigger names the row of the trigger, also when the renamed table has that name, as in SQLite. It names the table only where a FROM item or the table of a command has that name and the table has the column, as `new.x` in `UPDATE new SET x = new.x + 1`. In a SELECT inside such an item, the row of the trigger comes first: `new.a` in `(SELECT new.a) FROM new` names the row when the row has a column `a`.
+
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
 </Info>

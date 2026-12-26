@@ -1,0 +1,654 @@
+@database :memory:
+
+# RENAME TO of a TEMP table renames the table in the TEMP views and
+# triggers. A TEMP view or trigger can also name a table of another database
+# with the same name, such as `main.t`. As in SQLite, that name stays.
+test rename-temp-table-keeps-a-table-of-main-in-a-temp-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (3, 4);
+    CREATE TEMP VIEW v AS SELECT b FROM main.t;
+    CREATE TEMP VIEW w AS SELECT b FROM t;
+    CREATE TEMP VIEW w2 AS SELECT temp.t.b FROM temp.t;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT sql FROM sqlite_temp_schema WHERE name = 'v';
+    SELECT * FROM v;
+    SELECT * FROM w;
+    SELECT * FROM w2;
+}
+expect {
+    CREATE VIEW v AS SELECT b FROM main.t
+    2
+    4
+    4
+}
+
+# As in SQLite, a column name with a database name keeps the old name when
+# it names a FROM item that has the old name as its alias.
+test rename-temp-table-keeps-a-qualified-alias-in-a-temp-view-and-trigger {
+    CREATE TEMP TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE TEMP VIEW v AS SELECT temp.t.a FROM temp.t AS t;
+    CREATE TABLE l(x);
+    CREATE TABLE lg(y);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO lg SELECT temp.t.a FROM temp.t AS t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    INSERT INTO l VALUES (5);
+    SELECT * FROM lg;
+}
+expect {
+    1
+    1
+}
+
+test rename-temp-table-renames-a-qualified-name-beside-an-alias-of-another-database {
+    CREATE TEMP TABLE t(a);
+    CREATE TABLE x(a);
+    INSERT INTO t VALUES (1);
+    INSERT INTO x VALUES (2);
+    CREATE TEMP VIEW v AS SELECT temp.t.a, s.a FROM main.x AS t, temp.t, x AS s;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    1|2
+}
+
+test rename-temp-table-keeps-an-attached-table-in-a-temp-view {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t(a, b);
+    INSERT INTO aux1.t VALUES (5, 6);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT aux1.t.b FROM aux1.t;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT sql FROM sqlite_temp_schema WHERE name = 'v';
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT aux1.t.b FROM aux1.t
+    6
+}
+
+test rename-temp-table-keeps-a-table-of-main-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE l(x, z);
+    CREATE TABLE log(v);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (3, 4);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT b FROM main.t; INSERT INTO log SELECT b FROM t; END;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT instr(sql, 'main.t') > 0, instr(sql, 'main.u') > 0 FROM sqlite_temp_schema WHERE name = 'g';
+    ALTER TABLE l DROP COLUMN z;
+    INSERT INTO l VALUES (0);
+    SELECT * FROM log;
+}
+expect {
+    1|0
+    2
+    4
+}
+
+# A view of a database without TEMP reads only its own database, so the
+# rename of a table of main still renames `main.t` in a view of main.
+test rename-table-of-main-renames-a-qualified-name-in-a-view-of-main {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT main.t.b FROM main.t;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    2
+}
+
+test rename-table-of-main-keeps-an-attached-table-in-a-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE t(a, b);
+    CREATE TABLE aux1.t(a, b);
+    INSERT INTO aux1.t VALUES (5, 6);
+    CREATE TABLE l(x);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT b FROM aux1.t; END;
+    ALTER TABLE t RENAME TO u;
+    SELECT instr(sql, 'aux1.t') > 0 FROM sqlite_temp_schema WHERE name = 'g';
+    INSERT INTO l VALUES (0);
+    SELECT * FROM log;
+}
+expect {
+    1
+    6
+}
+
+# A column name with a database name, as `temp.t.b`, names the table of that
+# database, also when the FROM clause first names a table of another
+# database with the same name.
+test rename-temp-table-renames-only-its-names-in-a-temp-view-that-joins-both {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (3, 4);
+    CREATE TEMP VIEW v AS SELECT main.t.b, temp.t.b FROM main.t JOIN temp.t;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    2|4
+}
+
+# As in SQLite, a TEMP trigger finds a name without a database name in temp,
+# then in main, then in the attached databases. So here `t` names the TEMP
+# table, which keeps its name when the table of main gets a new name.
+test rename-table-of-main-keeps-a-name-of-a-temp-table-in-a-temp-trigger {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (3, 4);
+    CREATE TABLE s(z);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT b FROM t; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO s VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    4
+}
+
+# As in SQLite, the table that an INSERT, UPDATE or DELETE of a TEMP trigger
+# changes gets the new name when it has the old name, also when the search
+# finds a TEMP table with this name first.
+test rename-table-of-main-renames-the-targets-of-the-commands-of-a-temp-trigger {
+    CREATE TABLE t(b);
+    INSERT INTO t VALUES (1);
+    CREATE TEMP TABLE t(b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t VALUES (99); UPDATE t SET b = b + 1000 WHERE b = 1; DELETE FROM t WHERE b = 5; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (0);
+    SELECT b FROM main.u ORDER BY rowid;
+    SELECT count(*) FROM temp.t;
+}
+expect {
+    1001
+    99
+    0
+}
+
+# The table that a command changes gets the new name by its name, but here a
+# column name `t.b` of the command names the TEMP table, which keeps its
+# name. After the rename, `t.b` names no table of the command, so the
+# rename fails, as in SQLite.
+test rename-table-of-main-refuses-a-temp-trigger-update-that-names-the-old-table-in-a-column {
+    CREATE TABLE t(b);
+    CREATE TEMP TABLE t(b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = b + 1000 WHERE t.b = 1; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-delete-that-names-the-old-table-in-a-column {
+    CREATE TABLE t(b);
+    CREATE TEMP TABLE t(b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM t WHERE t.b = 1; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-upsert-that-names-the-old-table-in-a-column {
+    CREATE TABLE t(b UNIQUE);
+    CREATE TEMP TABLE t(b UNIQUE);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t VALUES (1) ON CONFLICT (b) DO UPDATE SET b = t.b + 1000; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+# The conflict target of an upsert and its WHERE clause read the table of
+# the INSERT too.
+test rename-table-of-main-refuses-a-temp-trigger-upsert-target-where-that-names-the-old-table {
+    CREATE TABLE t(b);
+    CREATE UNIQUE INDEX i ON t(b) WHERE b > 0;
+    CREATE TEMP TABLE t(b);
+    CREATE UNIQUE INDEX temp.j ON t(b) WHERE b > 0;
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t(b) VALUES (new.x) ON CONFLICT (b) WHERE t.b > 0 DO NOTHING; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-upsert-target-that-names-the-old-table {
+    CREATE TABLE t(b UNIQUE);
+    CREATE TEMP TABLE t(b UNIQUE);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t(b) VALUES (new.x) ON CONFLICT (t.b) DO NOTHING; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+# When the table of the INSERT is the renamed table, the name of the table in
+# the conflict target gets the new name, as in SQLite.
+test rename-table-renames-the-table-in-the-upsert-target-of-a-trigger {
+    CREATE TABLE t(b UNIQUE);
+    CREATE TABLE l(x);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO t(b) VALUES (new.x) ON CONFLICT (t.b) DO NOTHING; END;
+    INSERT INTO l VALUES (1);
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    INSERT INTO l VALUES (2);
+    SELECT b FROM u ORDER BY b;
+}
+expect {
+    1
+    2
+}
+
+# In a trigger, a qualifier `new` or `old` that names no FROM item names the
+# row of the trigger, and in the DO UPDATE clause of an upsert a qualifier
+# `excluded` names the row that the INSERT did not insert. As in SQLite, such
+# a qualifier keeps its name while the table of the command gets the new
+# name, and the rename works.
+test rename-table-of-main-keeps-excluded-in-a-temp-trigger-upsert {
+    CREATE TABLE excluded(b UNIQUE);
+    CREATE TEMP TABLE excluded(b UNIQUE);
+    CREATE TABLE l(x);
+    INSERT INTO main.excluded VALUES (1);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO excluded(b) VALUES (new.x) ON CONFLICT (b) DO UPDATE SET b = excluded.b + 10; END;
+    ALTER TABLE main.excluded RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM u;
+}
+expect {
+    11
+}
+
+test rename-table-of-main-keeps-new-in-a-temp-trigger-update {
+    CREATE TABLE new(x);
+    CREATE TEMP TABLE new(x);
+    CREATE TABLE t(a);
+    INSERT INTO main.new VALUES (1);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN UPDATE new SET x = new.a + 1; END;
+    ALTER TABLE main.new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM u;
+}
+expect {
+    6
+}
+
+test rename-attached-table-refuses-a-temp-trigger-update-that-names-the-old-table-in-a-column {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE t(b);
+    CREATE TABLE aux1.t(b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = 1 WHERE t.b = 1; END;
+    ALTER TABLE aux1.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+# A subquery has its own FROM clause, so `t.b` in it names the TEMP table of
+# that FROM clause, and the rename works.
+test rename-table-of-main-keeps-a-temp-trigger-that-names-the-old-table-in-a-subquery {
+    CREATE TABLE t(b);
+    INSERT INTO t VALUES (1);
+    CREATE TEMP TABLE t(b);
+    INSERT INTO temp.t VALUES (5);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT max(t.b) FROM t) + 1000; END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (0);
+    SELECT b FROM main.u;
+}
+expect {
+    1005
+}
+
+# Without such a FROM item, a subquery of the command reads the table of the
+# command, also in a subquery of a subquery, a FROM subquery or a CTE. So
+# `t.a` and `temp.t.a` there stop the rename too, as in SQLite.
+test rename-table-of-main-refuses-a-temp-trigger-subquery-that-names-the-old-table-in-a-column {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT max(x) FROM l WHERE x = t.a); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.a
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-subquery-that-names-the-old-table-with-its-database {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT max(x) FROM l WHERE x = temp.t.a); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: temp.t.a
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-delete-subquery-that-names-the-old-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM t WHERE a IN (SELECT x FROM l WHERE x = t.b); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-inner-subquery-that-names-the-old-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT (SELECT t.a) FROM l); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.a
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-from-subquery-that-names-the-old-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT y FROM (SELECT t.a AS y)); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.a
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-cte-that-names-the-old-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (WITH c AS (SELECT t.a AS z) SELECT z FROM c); END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.a
+}
+
+# A FROM item of any kind with the old name, of the UPDATE or of a subquery,
+# is what `t` names there, so the rename works, as in SQLite.
+test rename-table-of-main-keeps-a-temp-trigger-with-a-from-item-of-the-old-name {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE l(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE t SET b = 1 FROM (SELECT 1 AS c) AS t WHERE t.c = 1;
+        UPDATE t SET b = (SELECT max(t.x) FROM l AS t);
+        UPDATE t SET b = (SELECT x FROM l JOIN (SELECT 1 AS q) AS t ON t.q = 1);
+    END;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name;
+}
+expect {
+    l
+    u
+}
+
+test rename-attached-table-keeps-a-name-of-a-table-of-main-in-a-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TABLE aux1.t(a, b);
+    INSERT INTO aux1.t VALUES (5, 6);
+    CREATE TABLE s(z);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT b FROM t; END;
+    ALTER TABLE aux1.t RENAME TO u;
+    INSERT INTO s VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
+test rename-attached-table-renames-a-name-that-only-it-has-in-a-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE aux1.t(a, b);
+    INSERT INTO aux1.t VALUES (5, 6);
+    CREATE TABLE s(z);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON s BEGIN INSERT INTO log SELECT b FROM t; END;
+    ALTER TABLE aux1.t RENAME TO u;
+    INSERT INTO s VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    6
+}
+
+# A TEMP trigger on a table of main keeps its table when a TEMP table with
+# the same name gets a new name, so it still runs on the table of main.
+@skip-if sqlite "sqlite gives the row of the trigger the new table name, so its schema check refuses the rename"
+test rename-temp-table-keeps-a-temp-trigger-on-a-table-of-main {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (new.a); END;
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+    INSERT INTO main.t VALUES (7, 8);
+    INSERT INTO temp.u VALUES (9, 10);
+    SELECT * FROM log;
+}
+expect {
+    g|t
+    u|u
+    7
+}
+
+# A TEMP trigger `ON t` that was created before the TEMP table `t` runs on
+# the table of main. RENAME TO of the TEMP table renames `ON t` in the row of
+# the trigger, and the trigger in memory follows its row. As in SQLite, it
+# then runs neither for the table of main nor for the renamed TEMP table.
+test rename-temp-table-renames-on-t-of-a-temp-trigger-that-ran-on-a-table-of-main {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;
+    CREATE TEMP TABLE t(a);
+    ALTER TABLE temp.t RENAME TO u;
+    SELECT tbl_name, instr(sql, 'ON t') FROM sqlite_temp_schema WHERE name = 'g';
+    INSERT INTO main.t VALUES (1);
+    INSERT INTO temp.u VALUES (2);
+    SELECT count(*) FROM log;
+}
+expect {
+    u|0
+    0
+}
+
+# Here `t` names the TEMP table, so RENAME TO of the table of main keeps
+# `ON t`, and the trigger in memory follows its row. As in SQLite, the
+# trigger then runs neither for the renamed table nor for the TEMP table.
+test rename-table-of-main-keeps-on-t-of-a-temp-trigger-when-a-temp-table-has-the-name {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;
+    CREATE TEMP TABLE t(a);
+    ALTER TABLE main.t RENAME TO u;
+    SELECT instr(sql, 'ON t') > 0 FROM sqlite_temp_schema WHERE name = 'g';
+    INSERT INTO main.u VALUES (1);
+    INSERT INTO temp.t VALUES (2);
+    SELECT count(*) FROM log;
+}
+expect {
+    1
+    0
+}
+
+# The rename reaches the names of the table in a CTE and in a subquery of a
+# TEMP trigger.
+test rename-temp-table-renames-it-in-a-cte-and-a-subquery-of-a-temp-trigger {
+    CREATE TEMP TABLE src(a);
+    CREATE TEMP TABLE log(x);
+    CREATE TEMP TRIGGER g AFTER INSERT ON temp.src BEGIN
+      INSERT INTO log SELECT n FROM (WITH cte AS (SELECT * FROM temp.src) SELECT count(*) AS n FROM cte);
+      INSERT INTO log SELECT EXISTS (SELECT 1 FROM temp.src);
+    END;
+    ALTER TABLE temp.src RENAME TO dst;
+    INSERT INTO temp.dst VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    1
+    1
+}
+
+# As SQLite's lookupName finds it, a qualifier `new` or `old` of a trigger
+# that names no FROM item and no table of the command names the row of the
+# trigger. So RENAME TO of a table with such a name keeps the qualifier, and
+# renames it only where it names the table.
+test rename-table-named-new-keeps-new-of-a-trigger {
+    CREATE TABLE new(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    INSERT INTO new VALUES (3);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES (new.a);
+        INSERT INTO log SELECT new.x + new.x FROM new;
+        INSERT INTO log SELECT (SELECT max(new.a) FROM t);
+        INSERT INTO new VALUES (new.a);
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+    SELECT x FROM u ORDER BY x;
+}
+expect {
+    5
+    6
+    5
+    3
+    5
+}
+
+test rename-table-named-old-keeps-old-of-a-temp-trigger {
+    CREATE TABLE old(x);
+    CREATE TABLE t(a);
+    CREATE TABLE log(y);
+    CREATE TEMP TRIGGER g AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO t VALUES (7);
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# As SQLite's lookupName finds it, a FROM item or the table of a command
+# named `new` or `old` has only its own columns. In each SELECT, the row of
+# the trigger comes after the items of that SELECT, and before the items of
+# the SELECTs around it. So RENAME TO of such a table keeps `new.a` where the
+# table has no column `a`, and where a SELECT without such an item reads a
+# column that the row has. The rows of sqlite_schema keep it too.
+test rename-table-named-new-keeps-new-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE new SET x = new.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x FROM u;
+    SELECT instr(sql, 'new.a') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    6
+    1
+}
+
+test rename-table-named-new-keeps-new-of-the-row-in-a-select-inside {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+        INSERT INTO log SELECT new.x FROM new;
+        INSERT INTO log SELECT (SELECT new.x FROM l AS q) FROM new;
+    END;
+    ALTER TABLE new RENAME TO u;
+    INSERT INTO l VALUES (5);
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT instr(sql, '(SELECT new.a)') > 0 FROM sqlite_schema WHERE name = 'g';
+}
+expect {
+    11|10
+    5
+    11
+    11
+    1
+}
+
+test rename-table-named-old-keeps-old-of-a-column-that-the-table-does-not-have {
+    CREATE TABLE old(x);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TRIGGER g AFTER UPDATE ON l BEGIN
+        UPDATE old SET x = old.a + new.a;
+        INSERT INTO log SELECT old.x + old.a FROM old;
+    END;
+    ALTER TABLE old RENAME TO u;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 7;
+    SELECT x FROM u;
+    SELECT v FROM log;
+}
+expect {
+    12
+    17
+}
+
+test rename-table-named-new-keeps-new-of-temp-triggers {
+    CREATE TABLE new(x, a);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TEMP TABLE old(y);
+    INSERT INTO old VALUES (1);
+    CREATE TABLE l(a);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE new SET x = new.a + 1;
+        INSERT INTO log SELECT (SELECT new.a) FROM new;
+    END;
+    CREATE TEMP TRIGGER h AFTER UPDATE ON l BEGIN UPDATE old SET y = old.a + 1; END;
+    ALTER TABLE new RENAME TO u;
+    ALTER TABLE temp.old RENAME TO w;
+    INSERT INTO l VALUES (5);
+    UPDATE l SET a = 6;
+    SELECT x, a FROM u;
+    SELECT v FROM log;
+    SELECT y FROM temp.w;
+    SELECT name, instr(sql, 'new.a') > 0, instr(sql, 'old.a') > 0 FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    11|10
+    5
+    6
+    g|1|0
+    h|0|1
+}

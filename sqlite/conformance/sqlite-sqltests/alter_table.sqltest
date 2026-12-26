@@ -2379,6 +2379,60 @@ expect {
     0
 }
 
+# As in SQLite, RENAME TO changes the TEMP views that read the table: a name
+# with the database name, and a name without it when no TEMP table hides the
+# table. The views then read the renamed table, and a later ALTER TABLE of
+# another table still works.
+test alter-table-rename-table-rewrites-temp-views {
+    CREATE TABLE t(a, b);
+    CREATE TABLE o(x, y);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v1 AS SELECT a, t.b FROM t;
+    CREATE TEMP VIEW v2 AS SELECT b FROM main.t;
+    CREATE TEMP VIEW v3 AS SELECT a FROM (SELECT * FROM t) AS t;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+    ALTER TABLE o DROP COLUMN x;
+    SELECT name FROM pragma_table_info('o');
+}
+expect {
+    1|2
+    2
+    1
+    y
+}
+
+test alter-table-rename-table-of-main-keeps-temp-view-of-a-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(a, b);
+    INSERT INTO temp.t VALUES (5, 6);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT * FROM v;
+}
+expect {
+    5
+}
+
+# A TEMP view finds a table without a database name in temp, then in main,
+# then in the attached databases.
+test alter-table-rename-table-of-an-attached-database-rewrites-temp-views {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    INSERT INTO aux.t VALUES (3);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    CREATE TEMP VIEW w AS SELECT a FROM aux.t;
+    ALTER TABLE aux.t RENAME TO u;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    3
+    3
+}
+
 # The rename changes an EXISTS subquery of a result column as any other
 # subquery. The first ORDER BY term is a bare name of a column of the `*`.
 # SQLite does not change such a term, so it refuses the rename. Turso gives
