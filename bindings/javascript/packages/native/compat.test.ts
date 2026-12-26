@@ -109,6 +109,23 @@ test('expanded rows collapse duplicate column names like better-sqlite3', () => 
     expect(stmt.raw(true).get()).toEqual(["/Employee", "/"]);
 })
 
+test('a held statement names its columns after a schema change, as in better-sqlite3', () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t(a, other, b); INSERT INTO t VALUES ('a0', 'd', 'b0')");
+    const stmt = db.prepare("SELECT * FROM t");
+    expect(stmt.all()).toEqual([{ a: "a0", other: "d", b: "b0" }]);
+
+    db.exec("ALTER TABLE t DROP COLUMN other");
+    expect(stmt.all()).toEqual([{ a: "a0", b: "b0" }]);
+
+    db.exec("ALTER TABLE t ADD COLUMN c DEFAULT 'c0'");
+    db.exec("ALTER TABLE t ADD COLUMN d DEFAULT 'd0'");
+    expect(stmt.get()).toEqual({ a: "a0", b: "b0", c: "c0", d: "d0" });
+
+    db.exec("ALTER TABLE t RENAME COLUMN a TO z");
+    expect(stmt.get()).toEqual({ z: "a0", b: "b0", c: "c0", d: "d0" });
+})
+
 test('readonly-db', () => {
     const path = `test-${randomUUID()}.db`;
     try {
