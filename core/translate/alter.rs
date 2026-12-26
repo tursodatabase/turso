@@ -4927,11 +4927,16 @@ fn validate_trigger_columns_after_drop(
                         &visible_columns,
                         &check.columns_visible_in_from(from_clause),
                     );
+                    // As in SQLite's rename test (sqlite3TriggerStepSrc), the
+                    // table of the UPDATE is on the left of the FROM items,
+                    // also for a USING clause. So a subquery in FROM, which
+                    // sees only the SELECTs around its SELECT, does not see it.
                     if let Some(bad) = check.joined_tables(
                         from_clause,
-                        &visible_columns,
+                        &[],
                         None,
                         &from_visible_columns,
+                        &visible_columns,
                     )? {
                         return Ok(Some(bad));
                     }
@@ -5428,6 +5433,7 @@ impl DropColumnCheck<'_> {
                         outer_visible_columns,
                         Some(&aliases),
                         &alias_visible_columns,
+                        &[],
                     )? {
                         return Ok(Some(bad));
                     }
@@ -5656,15 +5662,19 @@ impl DropColumnCheck<'_> {
     /// SELECT of the clause. The ON clauses also see the items before them
     /// and, as SQLite reads an ON term as a part of the WHERE clause, the
     /// result aliases `aliases` of the SELECT, if any. The arguments of its
-    /// table-valued functions see `table_call_visible_columns`.
+    /// table-valued functions see `table_call_visible_columns`. The ON
+    /// clauses and the USING clauses also read `left_of_first`, the columns
+    /// of the items before the clause, as the table of an UPDATE, which its
+    /// subqueries do not see.
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
         outer_visible_columns: &[String],
         aliases: Option<&ClauseAliases>,
         table_call_visible_columns: &[String],
+        left_of_first: &[String],
     ) -> Result<Option<String>> {
-        let mut visible_columns = outer_visible_columns.to_vec();
+        let mut visible_columns = merge_column_lists(outer_visible_columns, left_of_first);
 
         if let Some(bad) = self.select_table(
             &from_clause.select,
@@ -5673,10 +5683,13 @@ impl DropColumnCheck<'_> {
         )? {
             return Ok(Some(bad));
         }
-        visible_columns = merge_column_lists(
-            &visible_columns,
-            &self.select_table_visible_columns(&from_clause.select),
-        );
+        let first_columns = self.select_table_visible_columns(&from_clause.select);
+        visible_columns = merge_column_lists(&visible_columns, &first_columns);
+        // The columns of the items on the left of each join, for its USING
+        // clause. None when the check does not know the columns of one of
+        // them: an item has at least one column.
+        let mut left_columns =
+            (!first_columns.is_empty()).then(|| merge_column_lists(left_of_first, &first_columns));
 
         for join in &from_clause.joins {
             if let Some(bad) = self.select_table(
@@ -5687,6 +5700,15 @@ impl DropColumnCheck<'_> {
                 return Ok(Some(bad));
             }
             let join_visible_columns = self.select_table_visible_columns(&join.table);
+            if let (Some(ast::JoinConstraint::Using(names)), Some(left), false) = (
+                &join.constraint,
+                &left_columns,
+                join_visible_columns.is_empty(),
+            ) {
+                if let Some(bad) = self.using_column_error(names, left, &join_visible_columns) {
+                    return Ok(Some(bad));
+                }
+            }
             let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
             if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
                 let bad = match aliases {
@@ -5702,9 +5724,37 @@ impl DropColumnCheck<'_> {
                 }
             }
             visible_columns = on_visible_columns;
+            left_columns = left_columns
+                .filter(|_| !join_visible_columns.is_empty())
+                .map(|left| merge_column_lists(&left, &join_visible_columns));
         }
 
         Ok(None)
+    }
+
+    /// The error of a USING clause with the names `names` when the items on
+    /// the left of the join, with the columns `left`, or the joined item,
+    /// with the columns `right`, have no column of one of these names, as
+    /// SQLite's sqlite3ProcessJoin finds it.
+    fn using_column_error(
+        &self,
+        names: &[ast::Name],
+        left: &[String],
+        right: &[String],
+    ) -> Option<String> {
+        let rules = self.resolver.schema().ident_rules();
+        names
+            .iter()
+            .find(|name| {
+                let name = normalize_ident(rules, name.as_str());
+                !left.contains(&name) || !right.contains(&name)
+            })
+            .map(|name| {
+                format!(
+                    "cannot join using column {} - column not present in both tables",
+                    name.as_str()
+                )
+            })
     }
 
     fn select_table(
@@ -5724,6 +5774,7 @@ impl DropColumnCheck<'_> {
                 outer_visible_columns,
                 None,
                 table_call_visible_columns,
+                &[],
             ),
             // As in SQLite, the arguments of a table-valued function see the
             // FROM items of its SELECT and the aliases of its result columns.
