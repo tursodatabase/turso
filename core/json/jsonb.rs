@@ -1936,21 +1936,15 @@ impl Jsonb {
     /// the real header is written, as it does after a 1-byte placeholder.
     ///
     /// `remaining` is the number of input bytes after the opening bracket. The
-    /// parser reserves the input length and pushes the payload bytes with no
-    /// check of the capacity, because each payload byte comes from one input
-    /// byte. The placeholder uses one byte more than the bracket, so it takes
-    /// the space of a payload byte, and a push of the payload can then grow the
-    /// buffer. That allocation cannot report a failure, and the process aborts
-    /// when it fails. For this reason, the function reserves space for all the
-    /// remaining input bytes after the placeholder, and for the header that a
-    /// number writes before its digits.
+    /// placeholder uses one byte more than the bracket, so the function
+    /// reserves space again (see [Self::reserve_with_rest]).
     ///
     /// The function is inlined always: when the compiler chose not to inline
     /// it into the recursive parser, the parser got slower by about 2%.
     #[inline(always)]
     fn start_container(&mut self, element_type: ElementType, remaining: usize) -> Result<usize> {
         let header_pos = self.len();
-        self.data.try_reserve(remaining + 3)?;
+        self.reserve_with_rest(2, remaining)?;
         self.data.push(element_type as u8 | (SIZE_MARKER_8BIT << 4));
         self.data.push(0);
         Ok(header_pos)
@@ -2480,6 +2474,27 @@ impl Jsonb {
         }
 
         Ok(pos)
+    }
+
+    /// Reserves space for `new_bytes` bytes that the caller writes now, and for
+    /// the elements of the `remaining` input bytes after them.
+    ///
+    /// The parser reserves the input length and pushes the payload bytes with
+    /// no check of the capacity, because each payload byte comes from one input
+    /// byte. When it writes more bytes than it read, they take the space of
+    /// later payload bytes, and a push of the payload can then grow the buffer.
+    /// That allocation cannot report a failure, and the process aborts when it
+    /// fails. For this reason, code that writes more bytes than it read calls
+    /// this function first. The one byte more is for the header that a number
+    /// writes before its digits.
+    #[inline(always)]
+    fn reserve_with_rest(
+        &mut self,
+        new_bytes: usize,
+        remaining: usize,
+    ) -> std::result::Result<(), TryReserveError> {
+        self.data.try_reserve(new_bytes + remaining + 1)?;
+        Ok(())
     }
 
     /// Parses the literal at `pos`: true, false or null, or the JSON5 literals
