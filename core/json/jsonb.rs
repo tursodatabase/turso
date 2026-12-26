@@ -4894,16 +4894,14 @@ fn skip_whitespace_and_comments(input: &[u8], mut pos: usize, info: &mut ParseIn
                     }
                 }
                 b'*' => {
-                    // Block comment - skip until "*/"
+                    // Block comment - skip until "*/". Without it, this is
+                    // not a comment, and the caller reports the '/'.
+                    let text = &input[pos + 2..];
+                    let Some(text_len) = text.windows(2).position(|w| w == b"*/") else {
+                        break;
+                    };
                     info.has_json5 = true;
-                    pos += 2;
-                    while pos + 1 < len {
-                        if input[pos] == b'*' && input[pos + 1] == b'/' {
-                            pos += 2;
-                            break;
-                        }
-                        pos += 1;
-                    }
+                    pos += text_len + 4;
                 }
                 _ => {
                     // Not a comment

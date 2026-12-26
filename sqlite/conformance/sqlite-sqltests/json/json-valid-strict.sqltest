@@ -287,6 +287,20 @@ expect {
     1|1|1|1|1|1
 }
 
+# A block comment with no end is not a comment: the JSON is malformed, and the
+# error is at the start of the comment. The * of the start cannot also be the
+# * of the end.
+test json_block_comment_without_end_is_malformed {
+    SELECT json_valid('[1/*]', 2), json_valid('1/*', 2), json_valid('[1]/*x', 2),
+           json_error_position('[1/*]'), json_error_position('1/*'),
+           json_error_position('/*'), json_error_position('[1]/*x'),
+           json_error_position('{"a":1/*}'), json_error_position('[/*/1]'),
+           json_error_position('[1,/* c *]'), json_error_position('[1/**/,/***/2/*/*/]');
+}
+expect {
+    0|0|0|3|1|1|1|7|2|4|0
+}
+
 # A bad escape is reported at the character after the backslash.
 test json_error_position_reports_bad_escape_after_backslash {
     SELECT json_error_position('"\q"'), json_error_position('"ab\q"'),
