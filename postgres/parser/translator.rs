@@ -2861,12 +2861,10 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        if !select.locking_clause.is_empty() {
-            return Err(ParseError::not_supported(
-                "SELECT ... FOR UPDATE / FOR SHARE",
-            ));
-        }
-
+        // FIXME(pg-row-locks): a locking clause (FOR UPDATE / FOR SHARE
+        // [, NOWAIT | SKIP LOCKED] [OF table]) is accepted and dropped,
+        // wherever it appears: no row locks are taken, so concurrent
+        // transactions can select the same rows.
         if is_set_operation(select) {
             return self.translate_set_operation(select);
         }
@@ -3110,12 +3108,8 @@ impl PostgreSQLTranslator {
                 "SELECT ... INTO is not allowed here",
             ));
         }
-        if !select.locking_clause.is_empty() {
-            return Err(ParseError::not_supported(
-                "SELECT ... FOR UPDATE / FOR SHARE",
-            ));
-        }
-
+        // FIXME(pg-row-locks): locking clauses are accepted and dropped
+        // here too (compound leaves reach this fn); see translate_select.
         if is_values(select) {
             return Ok(ast::OneSelect::Values(
                 self.translate_values(&select.values_lists, false)?.0,
@@ -13098,16 +13092,21 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_locking_clause() {
+    fn top_level_locking_clause_is_accepted_and_dropped() {
+        // FIXME(pg-row-locks): accepted but no row locks are taken.
         for sql in [
             "SELECT * FROM t FOR UPDATE",
             "SELECT * FROM t FOR SHARE NOWAIT",
             "SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
             "SELECT * FROM t FOR NO KEY UPDATE OF t",
+        ] {
+            assert_translates(sql);
+        }
+        for sql in [
             "(SELECT a FROM t FOR UPDATE) UNION SELECT 1",
             "SELECT * FROM (SELECT * FROM t FOR UPDATE) s",
         ] {
-            assert_not_supported(sql, "FOR UPDATE");
+            assert_translates(sql);
         }
     }
 
