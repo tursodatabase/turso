@@ -780,6 +780,39 @@ fn normal_step_preserves_execution_state_with_and_without_tracing() {
     }
 }
 
+/// The Bloom filter of a hash join rejects most probe rows without a match, also when the
+/// build side has many keys. A filter that is too small gives the same rows, only slower,
+/// so the test counts the probes.
+#[test]
+fn test_bloom_filter_rejects_missing_keys_with_many_build_rows() {
+    let conn = open_test_connection().unwrap();
+    for sql in [
+        "CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, v INT)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, k INT)",
+        "INSERT INTO b SELECT value, value * 2, value FROM generate_series(1, 10000)",
+        "INSERT INTO p SELECT value, value * 3 FROM generate_series(1, 30000)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The planner adds a filter only when it expects a small build side.
+    let mut stmt = conn
+        .prepare("SELECT count(*) FROM b JOIN p ON p.k = b.k WHERE b.v < 1000000")
+        .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(3333)]]);
+
+    let probes = stmt
+        .metrics()
+        .hash_join
+        .expect("the statement ran a hash join")
+        .probe_calls;
+    // 3,333 probe rows have a match, and the filter lets 1% of the others through.
+    assert!(
+        (3333..5000).contains(&probes),
+        "{probes} of 30000 probe rows reached the hash table"
+    );
+}
+
 /// A hash join inside a correlated subquery is built once and probed once per
 /// outer row. The budget is forced down so the build spills in every build
 /// profile; the second and third passes then go through the grace phase and

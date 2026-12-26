@@ -19487,7 +19487,12 @@ pub(super) fn op_filter(
         },
         insn
     );
-    let Some(filter) = state.get_bloom_filter(*cursor_id) else {
+    // This is not ProgramState::get_bloom_filter_mut, which borrows the registers too.
+    let Some(filter) = state
+        .bloom_filters
+        .as_deref_mut()
+        .and_then(|filters| filters.get_mut(cursor_id))
+    else {
         // always safe to fall though, no filter present
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
@@ -19542,14 +19547,14 @@ pub(super) fn op_filter_add(
         let reg: *const Register = &state.registers[*key_reg];
         let value = unsafe { &*reg }.get_value();
         let filter = state.get_or_create_bloom_filter(*cursor_id);
-        filter.insert_value(value);
+        filter.insert_value(value)?;
     } else {
         let values: Vec<Value> = (0..*num_keys)
             .map(|i| state.registers[*key_reg + i].get_value().clone())
             .collect();
         let filter = state.get_or_create_bloom_filter(*cursor_id);
         let value_refs: Vec<&Value> = values.iter().collect();
-        filter.insert_values(&value_refs);
+        filter.insert_values(&value_refs)?;
     }
 
     state.pc += 1;

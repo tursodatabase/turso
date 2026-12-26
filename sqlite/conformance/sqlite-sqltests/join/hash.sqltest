@@ -1094,6 +1094,35 @@ expect {
     3|'c'
 }
 
+# A Bloom filter that loses a key gives too few rows. Each filter below gets 2,000
+# keys, more than the smallest filter has room for.
+setup bloom_filter_many_keys {
+    CREATE TABLE b(id INTEGER PRIMARY KEY, v INTEGER, k INTEGER, t TEXT);
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, t TEXT);
+    INSERT INTO b SELECT value, value, value * 2, 'k' || (value * 2) FROM generate_series(1, 2000);
+    INSERT INTO p SELECT value, value * 3, 'k' || (value * 3) FROM generate_series(1, 6000);
+}
+
+@setup bloom_filter_many_keys
+test bloom-filter-of-hash-join-keeps-many-keys {
+    SELECT count(*), sum(b.id) FROM b JOIN p ON p.k = b.k WHERE b.v < 1000000;
+    SELECT count(*), sum(b.id) FROM b JOIN p ON p.t = b.t AND p.k = b.k WHERE b.v < 1000000;
+}
+expect {
+    666|666333
+    666|666333
+}
+
+@setup bloom_filter_many_keys
+test bloom-filter-of-automatic-index-keeps-many-keys {
+    SELECT count(*), sum(p.id) FROM p WHERE (SELECT count(*) FROM b WHERE b.k = p.k) > 0;
+    SELECT count(*), sum(p.id) FROM p WHERE (SELECT count(*) FROM b WHERE b.t = p.t) > 0;
+}
+expect {
+    666|444222
+    666|444222
+}
+
 # The materialized build input of b stores the rows of the join prefix a, b. The
 # probe loop over c reads the row of a from that input, so an expression that an
 # index of a stores must be computed from those rows, not read from the index
