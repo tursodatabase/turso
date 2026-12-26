@@ -299,6 +299,13 @@ fn scalar_with_wrong_argument_count_is_not_called(tmp_db: TempDatabase) -> anyho
             "{sql}"
         );
     }
+    // SQLite also reports OVER before the wrong argument count.
+    assert_eq!(
+        conn.execute("SELECT managed_score() OVER ()")
+            .unwrap_err()
+            .to_string(),
+        "managed_score() may not be used as a window function"
+    );
     assert_eq!(counters.calls.load(AtomicOrdering::SeqCst), 0);
 
     let score: Vec<(i64,)> = conn.exec_rows("SELECT managed_score(7)");

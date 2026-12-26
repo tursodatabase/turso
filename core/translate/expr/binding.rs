@@ -4204,6 +4204,15 @@ pub(crate) fn validate_function_tail(
     };
     match func {
         Some(Func::Agg(_) | Func::Window(_)) => Ok(()),
+        // As above, OVER on an extension scalar function comes first.
+        None if has_over
+            && resolver
+                .symbol_table
+                .function_named(name)
+                .is_some_and(|func| !func.func.is_aggregate()) =>
+        {
+            Err(refused())
+        }
         // A function that does not exist fails later with "no such
         // function", unless the parser already refuses the call.
         None => clause_refused_by_parser(has_over, has_order_by)
