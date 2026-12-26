@@ -656,3 +656,42 @@ expect {
     kid|INTEGER
     5
 }
+
+# As in SQLite, which reads a view in FROM as a table of its database, a
+# database name before the name of a view names the database of the view.
+test view-column-with-the-database-of-the-view {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (7);
+    CREATE VIEW v0 AS SELECT a FROM t;
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.v0.a FROM v0;
+    SELECT temp.x.a FROM x;
+    SELECT main.w.a FROM v0 AS w;
+    SELECT (SELECT main.v0.a) FROM v0;
+    SELECT count(*) FROM main.v0 WHERE main.v0.a > 0;
+}
+expect {
+    7
+    7
+    7
+    7
+    1
+}
+
+test view-column-with-another-database-than-the-view {
+    CREATE TABLE t(a);
+    CREATE TEMP VIEW x AS SELECT a FROM t;
+    SELECT main.x.a FROM x;
+}
+expect error {
+    no such column: main.x.a
+}
+
+test view-column-with-a-database-and-a-name-that-an-alias-hides {
+    CREATE TABLE t(a);
+    CREATE VIEW v0 AS SELECT a FROM t;
+    SELECT main.v0.a FROM v0 AS w;
+}
+expect error {
+    no such column: main.v0.a
+}

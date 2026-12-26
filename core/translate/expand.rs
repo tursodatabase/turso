@@ -1882,6 +1882,7 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            view_namespace: None,
             rules: resolver.schema().ident_rules(),
         },
     );
@@ -2291,6 +2292,7 @@ fn parse_sequence_table(
         resolver,
         binder,
         &view,
+        namespace,
         view_plan,
         table_name,
         maybe_alias,
@@ -2592,6 +2594,7 @@ fn parse_view_table(
         resolver,
         binder,
         view,
+        namespace,
         view_plan,
         table_name,
         maybe_alias,
@@ -2634,15 +2637,17 @@ fn check_view_column_list(
     Ok(())
 }
 
-/// Adds the plan of a view to `table_references` as a subquery. This function
-/// is not inlined, so that its large [JoinedTable] is not in the frame of
-/// [parse_view_table] while the view is bound.
+/// Adds the plan of `view`, a view of `namespace`, to `table_references` as
+/// a subquery. This function is not inlined, so that its large [JoinedTable]
+/// is not in the frame of [parse_view_table] while the view is bound.
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 fn add_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     view: &View,
+    namespace: NamespaceRef,
     view_plan: Plan,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
@@ -2663,6 +2668,12 @@ fn add_view_table(
         resolver,
     )?;
     joined_table.has_alias = has_alias;
+    let Table::FromClauseSubquery(subquery) = &mut joined_table.table else {
+        unreachable!("the plan of a view is a subquery");
+    };
+    Arc::get_mut(subquery)
+        .expect("no other table reads the new subquery")
+        .view_namespace = Some(namespace);
     table_references.add_joined_table(joined_table);
     Ok(())
 }
