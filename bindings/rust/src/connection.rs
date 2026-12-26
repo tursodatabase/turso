@@ -325,11 +325,13 @@ impl Connection {
         let rowid_before = self.last_insert_rowid();
         let mut prepared = self.prepare(&stmt.sql).await?;
         let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
-        let columns = rows.columns();
         let mut buffered = Vec::new();
         while let Some(row) = rows.next().await? {
             buffered.push(row);
         }
+        // The first step can prepare the statement again after a schema change, and that
+        // can change the columns.
+        let columns = rows.columns();
         let rowid_after = self.last_insert_rowid();
         // The engine tracks the inserted rowid per connection, not per
         // statement; a change across this statement means it inserted.

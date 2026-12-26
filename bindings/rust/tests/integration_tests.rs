@@ -2522,6 +2522,13 @@ async fn test_multiprocess_wal_second_process_open() {
         "second multiprocess open must succeed in a child process: stdout={child_stdout}; stderr={}",
         String::from_utf8_lossy(&child_output.stderr)
     );
+
+    // The child process added a column. This process prepares the SELECT with its old
+    // schema, and the first step prepares it again.
+    let results = conn.batch(["SELECT * FROM test"]).await.unwrap();
+    let names: Vec<_> = results[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["x", "y"]);
+    assert_eq!(results[0].rows()[0].column_count(), 2);
 }
 
 #[cfg(all(unix, target_pointer_width = "64"))]
@@ -2540,6 +2547,10 @@ async fn multiprocess_wal_second_open_child_process() {
     let mut rows = conn.query("SELECT count(*) FROM test", ()).await.unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get_value(0).unwrap(), Value::Integer(1));
+    drop(rows);
+    conn.execute("ALTER TABLE test ADD COLUMN y INTEGER", ())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
