@@ -16,7 +16,7 @@ const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Backend that runs tests on tursopg. Each database instance spawns its own
 /// `tursopg --server` on an ephemeral port and drives it over one
 /// [PgConnection].
-pub struct TursopgBackend {
+pub(crate) struct TursopgBackend {
     /// Path to the tursopg binary
     binary_path: PathBuf,
     /// Timeout for query execution
@@ -27,7 +27,7 @@ pub struct TursopgBackend {
 
 impl TursopgBackend {
     /// Create a new tursopg backend with the given tursopg binary path
-    pub fn new(binary_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(binary_path: impl Into<PathBuf>) -> Self {
         Self {
             binary_path: binary_path.into(),
             timeout: Duration::from_secs(30),
@@ -36,13 +36,16 @@ impl TursopgBackend {
     }
 
     /// Set the timeout for query execution
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     /// Set the default database resolver
-    pub fn with_default_db_resolver(mut self, resolver: Arc<dyn DefaultDatabaseResolver>) -> Self {
+    pub(crate) fn with_default_db_resolver(
+        mut self,
+        resolver: Arc<dyn DefaultDatabaseResolver>,
+    ) -> Self {
         self.default_db_resolver = Some(resolver);
         self
     }
@@ -207,7 +210,7 @@ async fn read_stderr(child: &mut tokio::process::Child) -> String {
 }
 
 /// A database instance backed by a dedicated tursopg server process.
-pub struct TursopgDatabaseInstance {
+struct TursopgDatabaseInstance {
     child: tokio::process::Child,
     /// The single connection to the server.
     conn: PgConnection,

@@ -71,7 +71,7 @@ impl Stmt {
     }
 
     /// Like `sqlite3_stmt_readonly`
-    pub fn readonly(&self) -> bool {
+    fn readonly(&self) -> bool {
         match self {
             Self::Attach { .. } => true,
             Self::Begin { .. } => true,

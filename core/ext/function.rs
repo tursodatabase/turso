@@ -43,74 +43,9 @@ impl ExternalFunc {
                 arity,
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
-                receives_argument_types: false,
-                takes_records: false,
-                returns_argument_type: None,
                 function: Arc::new(function),
             },
         })
-    }
-
-    /// Makes each call also get the type name of each argument, such as
-    /// `boolean[]` or `integer`, as one more text argument per argument, after
-    /// them. A function that writes values whose stored form doesn't tell
-    /// their type, such as a boolean stored as 1, uses this.
-    pub fn receiving_argument_types(mut self) -> Self {
-        let ExtFunc::NativeScalar {
-            receives_argument_types,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can receive its argument types");
-        };
-        *receives_argument_types = true;
-        self
-    }
-
-    /// Makes an argument of a call that names the row of a table of the
-    /// query, as `t` or `t.*`, a record of the columns of the row. Needs
-    /// `receiving_argument_types`: a record value does not say what its
-    /// fields are, and the type of the argument does.
-    pub fn taking_records(mut self) -> Self {
-        let ExtFunc::NativeScalar {
-            receives_argument_types,
-            takes_records,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can take records");
-        };
-        assert!(
-            *receives_argument_types,
-            "a function that takes records needs receiving_argument_types"
-        );
-        *takes_records = true;
-        self
-    }
-
-    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
-    /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
-    /// a result type from prorettype in pg_proc or oprresult in pg_operator,
-    /// not from an argument. A pg_proc and pg_operator lookup replaces it;
-    /// remove it then.
-    ///
-    /// Gives the function's result the type of the argument at `index`. The
-    /// function returns `Value`, which declares no type of its own.
-    pub fn returning_argument_type(mut self, index: usize) -> Self {
-        let ExtFunc::NativeScalar {
-            return_type,
-            returns_argument_type,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can return an argument's type");
-        };
-        assert!(
-            return_type.is_none(),
-            "a function that returns an argument's type declares no return type"
-        );
-        *returns_argument_type = Some(index);
-        self
     }
 
     pub fn new_native_aggregate<F: AggregateFunction + 'static>(

@@ -721,18 +721,13 @@ expect {
     5|6
 }
 
-# tursopg does not print GREATEST as PostgreSQL does and shows the
-# expression as the engine stores it.
-@compat-gap "function:pg_get_expr"
+# pg_get_expr prints the expression of a generated column.
 test stored-generated-column-pg-get-expr-returns-pg-syntax {
     CREATE TABLE t (a int, b int GENERATED ALWAYS AS (greatest(a, 2)) STORED);
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef pa JOIN pg_class pc ON pa.adrelid = pc.oid WHERE pc.relname = 't';
 }
 expect {
     GREATEST(a, 2)
-}
-expect @tursopg {
-    greatest (a, 2)
 }
 
 test stored-generated-column-pg-get-expr-keeps-grouping {
@@ -911,4 +906,39 @@ test partial-index-predicate-compares-numeric-with-a-string-literal {
 }
 expect {
     1
+}
+
+# A stored generated column of an array type, or one that reads an array
+# column. PostgreSQL 18.7 accepts each. An array of a column with a type of
+# the dialect is a value of the dialect, not an array of the engine, so the
+# engine's rule for its own arrays does not apply.
+test stored-generated-column-of-an-array-type-copies-an-array-column {
+    CREATE TABLE t (a int[], b int[] GENERATED ALWAYS AS (a) STORED);
+    INSERT INTO t (a) VALUES ('{1,2}'), (NULL);
+    UPDATE t SET a = '{3}' WHERE a IS NOT NULL;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    {3}|{3}
+    |
+}
+
+test stored-generated-column-of-an-array-type-from-a-scalar-column {
+    CREATE TABLE t (a int, b int[] GENERATED ALWAYS AS (ARRAY[a, 1]) STORED);
+    INSERT INTO t (a) VALUES (5), (6);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    5|{5,1}
+    6|{6,1}
+}
+
+test stored-generated-scalar-column-reads-an-array-column {
+    CREATE TABLE t (a int[], n int GENERATED ALWAYS AS (cardinality(a)) STORED);
+    INSERT INTO t (a) VALUES ('{1,2}'), ('{}');
+    SELECT a, n FROM t ORDER BY n;
+}
+expect {
+    {}|0
+    {1,2}|2
 }

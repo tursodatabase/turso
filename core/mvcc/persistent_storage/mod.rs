@@ -141,7 +141,7 @@ pub trait DurableStorage: Send + Sync + Debug {
 }
 
 pub struct Storage {
-    pub logical_log: RwLock<LogicalLog>,
+    logical_log: RwLock<LogicalLog>,
     /// Shadowed from LogicalLog::offset for lock-free should_checkpoint() reads.
     log_offset: AtomicU64,
     checkpoint_threshold: AtomicI64,

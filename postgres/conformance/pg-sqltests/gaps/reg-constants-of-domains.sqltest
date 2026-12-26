@@ -1,0 +1,63 @@
+# A string constant of a domain over regclass or regtype in a stored
+# expression
+#
+# PostgreSQL reads such a constant as the oid of its relation or type when
+# it analyzes the statement, and stores the oid, as for a constant of type
+# regclass or regtype. tursopg stores the name of the constant, and cannot
+# read it again with no search path, so it refuses the statement with
+# 0A000.
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current answer. When tursopg gives the
+# PostgreSQL answer, the tursopg run fails with "gap fixed": then delete only
+# `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+@compat-gap "type:regclass"
+test default-of-a-column-of-a-domain-over-regclass {
+    CREATE TABLE t (a int);
+    CREATE DOMAIN dr AS regclass;
+    CREATE TABLE x (c dr DEFAULT 't');
+    INSERT INTO x DEFAULT VALUES;
+    SELECT c FROM x;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a string constant of the type dr, a domain over regclass, in a stored expression is not supported
+}
+
+@compat-gap "type:regclass"
+test cast-to-a-domain-over-regclass-in-a-check {
+    CREATE TABLE t (a int);
+    CREATE DOMAIN dr AS regclass;
+    CREATE TABLE x (c dr CHECK (c <> 't'::dr));
+    INSERT INTO x VALUES ('pg_class');
+    SELECT c FROM x;
+}
+expect {
+    pg_class
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a string constant of the type dr, a domain over regclass, in a stored expression is not supported
+}
+
+@compat-gap "type:regtype"
+test default-of-a-column-of-a-domain-over-regtype {
+    CREATE DOMAIN dt AS regtype;
+    CREATE TABLE x (c dt DEFAULT 'int4');
+    INSERT INTO x DEFAULT VALUES;
+    SELECT c FROM x;
+}
+expect {
+    integer
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a string constant of the type dt, a domain over regtype, in a stored expression is not supported
+}

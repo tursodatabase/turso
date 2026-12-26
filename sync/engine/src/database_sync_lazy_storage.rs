@@ -53,14 +53,14 @@ enum PageLoadAction {
 }
 
 impl PageStates {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             pages: HashMap::new(),
         }
     }
     /// try to start Write opreation for the page
     /// returns Err(...) if another operation already started (Load or Write)
-    pub fn write_start(&mut self, page_no: usize) -> Result<(), errors::Error> {
+    fn write_start(&mut self, page_no: usize) -> Result<(), errors::Error> {
         if self.pages.contains_key(&page_no) {
             return Err(errors::Error::DatabaseSyncEngineError(format!(
                 "unable to get write lock: page {page_no} already buys"
@@ -75,7 +75,7 @@ impl PageStates {
         Ok(())
     }
     /// finish Write operation previously started with [Self::write_start]
-    pub fn write_end(&mut self, page_no: usize) {
+    fn write_end(&mut self, page_no: usize) {
         let Some(info) = self.pages.remove(&page_no) else {
             panic!("page state must be set before write_end");
         };
@@ -87,7 +87,7 @@ impl PageStates {
     /// returns Err(...) if Write operation is on-going
     /// returns Ok(PageLoadAction::Load) if this page wasn't active before and caller must start load process
     /// returns Ok(PageLoadAction::Wait) if this page already loading and caller just needs to wait for result
-    pub fn load_start(&mut self, page_no: usize) -> Result<PageLoadAction, errors::Error> {
+    fn load_start(&mut self, page_no: usize) -> Result<PageLoadAction, errors::Error> {
         match self.pages.get_mut(&page_no) {
             Some(PageInfo {
                 operation: PageOperation::Write,
@@ -116,7 +116,7 @@ impl PageStates {
     }
     /// finish Load operation with result for the page previously started with [Self::load_start]
     /// caller must use this method only if [Self::load_start] returned Ok(PageLoadAction::Load)
-    pub fn load_end(&mut self, page_no: usize, result: Result<Vec<u8>, errors::Error>) {
+    fn load_end(&mut self, page_no: usize, result: Result<Vec<u8>, errors::Error>) {
         let Some(info) = self.pages.get_mut(&page_no) else {
             panic!("page state must be set before load_end");
         };
@@ -128,7 +128,7 @@ impl PageStates {
         }
     }
     /// try to get result from the Load operation
-    pub fn load_result(&mut self, page_no: usize) -> Option<Result<Vec<u8>, errors::Error>> {
+    fn load_result(&mut self, page_no: usize) -> Option<Result<Vec<u8>, errors::Error>> {
         let Some(info) = self.pages.get(&page_no) else {
             panic!("page state must be set before load_result");
         };
@@ -136,7 +136,7 @@ impl PageStates {
     }
     /// unsubscribe from the result of the Load operation
     /// caller must use this method only if [Self::load_start] returned Ok(PageLoadAction::Wait)
-    pub fn wait_end(&mut self, page_no: usize) {
+    fn wait_end(&mut self, page_no: usize) {
         let Some(info) = self.pages.get_mut(&page_no) else {
             panic!("page state must be set before load_result");
         };
@@ -156,7 +156,7 @@ struct PageStatesGuard {
 }
 
 impl PageStatesGuard {
-    pub fn new(states: &Arc<Mutex<PageStates>>) -> Self {
+    fn new(states: &Arc<Mutex<PageStates>>) -> Self {
         Self {
             page_states: states.clone(),
             pages_to_load: vec![],
@@ -164,18 +164,18 @@ impl PageStatesGuard {
             pages_to_write: vec![],
         }
     }
-    pub fn write_start(&mut self, page_no: usize) -> Result<(), errors::Error> {
+    fn write_start(&mut self, page_no: usize) -> Result<(), errors::Error> {
         let mut page_states = self.page_states.lock().unwrap();
         page_states.write_start(page_no)?;
         self.pages_to_write.push(page_no as u32);
         Ok(())
     }
-    pub fn write_end(&mut self, page_no: usize) {
+    fn write_end(&mut self, page_no: usize) {
         let mut page_states = self.page_states.lock().unwrap();
         page_states.write_end(page_no);
         self.pages_to_write.retain(|&p| p != page_no as u32);
     }
-    pub fn load_start(&mut self, page_no: usize) -> Result<PageLoadAction, errors::Error> {
+    fn load_start(&mut self, page_no: usize) -> Result<PageLoadAction, errors::Error> {
         let mut page_states = self.page_states.lock().unwrap();
         let action = page_states.load_start(page_no)?;
         match action {
@@ -184,16 +184,16 @@ impl PageStatesGuard {
         }
         Ok(action)
     }
-    pub fn load_result(&mut self, page_no: usize) -> Option<Result<Vec<u8>, errors::Error>> {
+    fn load_result(&mut self, page_no: usize) -> Option<Result<Vec<u8>, errors::Error>> {
         let mut page_states = self.page_states.lock().unwrap();
         page_states.load_result(page_no)
     }
-    pub fn load_end(&mut self, page_no: usize, result: Result<Vec<u8>, errors::Error>) {
+    fn load_end(&mut self, page_no: usize, result: Result<Vec<u8>, errors::Error>) {
         let mut page_states = self.page_states.lock().unwrap();
         page_states.load_end(page_no, result);
         self.pages_to_load.retain(|&x| x != page_no as u32);
     }
-    pub fn wait_end(&mut self, page_no: usize) {
+    fn wait_end(&mut self, page_no: usize) {
         let mut page_states = self.page_states.lock().unwrap();
         page_states.wait_end(page_no);
         self.pages_to_wait.retain(|&x| x != page_no as u32);

@@ -40,7 +40,7 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   23        NoConflict      2  27  14  1                   0  key=r[14..14]
   24        IdxRowId        2  16   0                      0  r[16]=cursor 2.rowid
   25        Eq              5  16  27  Binary              0  if r[5]==r[16] goto 27
-  26        Halt         2067   0   0  parent.k            0
+  26        Halt         2067   0   0  parent.k            0  ABORT
   27        Column          1   1  17                      0  r[17]=parent.k
   28        Copy            7  18   0                      0  r[18]=r[7]
   29        Eq             17  18  41  Binary              0  if r[17]==r[18] goto 41

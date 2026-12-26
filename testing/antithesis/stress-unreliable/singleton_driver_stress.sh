@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 
 # Integrity checks run in a separate step without the fault injecting libc, so
-# an injected write or sync error cannot be mistaken for corruption.
+# an error that this libc injects cannot be mistaken for corruption. The EIO
+# disk fault of Antithesis can still give errors to this step.
 
-db_file=$(mktemp /tmp/stress-unreliable.XXXXXX.db)
+# --tmpdir creates the file in $TMPDIR, which is on the faulted volume in Antithesis.
+db_file=$(mktemp --tmpdir stress-unreliable.XXXXXX.db)
 
 LD_PRELOAD=/usr/lib/unreliable-libc.so /bin/turso_stress --nr-threads 2 --nr-iterations 10000 --db-file "$db_file" --skip-integrity-check
 stress_status=$?

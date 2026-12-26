@@ -20,8 +20,9 @@ use crate::translate::subquery::{bind_returning, plan_select_arm, BoundReturning
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::insn::Insn;
+use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
+use compact_str::CompactString;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -48,10 +49,13 @@ fn validate_delete(
         s.get_table(namespace.id, tbl_name)
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
-            "no such table: {}",
-            crate::util::table_name_for_error(qualified_name)
-        ),
+        None => {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(qualified_name),
+                },
+            ))
+        }
     };
     if in_trigger && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name);
@@ -88,10 +92,10 @@ fn validate_delete(
 }
 
 pub(super) struct BoundDelete {
-    tables: TableReferences,
+    pub(super) tables: TableReferences,
     predicates: Vec<super::plan::WhereTerm>,
     where_subqueries: Vec<super::plan::NonFromClauseSubquery>,
-    returning: BoundReturning,
+    pub(super) returning: BoundReturning,
     command: Command,
     has_where_clause: bool,
 }
@@ -129,7 +133,7 @@ pub(super) fn bind_delete(
     )?;
 
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], binder))
+        .map(|with| CteScope::new(with, None, &[], resolver, binder))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -151,11 +155,13 @@ pub(super) fn bind_delete(
 
     let target = &bound.tables.joined_tables()[0];
     let mut reads_target_columns = roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.predicates.iter().map(|term| &term.expr),
         &bound.where_subqueries,
     )?;
     reads_target_columns.add(&roles::columns_read_of(
+        &resolver.typing,
         target.internal_id,
         bound.returning.columns.iter().map(|column| &column.expr),
         &bound.returning.subqueries,
@@ -167,7 +173,7 @@ pub(super) fn bind_delete(
         &lowercase_name,
         target.table.columns(),
         privilege,
-        &[],
+        Vec::new,
         &reads_target_columns,
     );
 
@@ -237,13 +243,13 @@ pub(super) fn plan_delete(
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
 /// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
 /// foreign key actions on table removal gets no DELETE
-/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// ([crate::dialect::ForeignKeyFacts::table_removal_runs_actions]). The
 /// statement fails if an immediate violation remains, before DROP TABLE
 /// changes the schema.
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
-pub fn emit_delete_of_dropped_table(
+pub(super) fn emit_delete_of_dropped_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
@@ -254,7 +260,9 @@ pub fn emit_delete_of_dropped_table(
     if !connection.foreign_keys_enabled()
         || !connection
             .dialect()
-            .table_removal_runs_foreign_key_actions()
+            .facts()
+            .foreign_keys
+            .table_removal_runs_actions
     {
         return Ok(());
     }
@@ -268,12 +276,13 @@ pub fn emit_delete_of_dropped_table(
     });
 
     // When no key references the table, its rows matter only for the
-    // violations of its own keys, which go away with the rows. Only a deferred
-    // key can have violations when a statement starts.
+    // violations of its own keys, which go away with the rows. Only a key
+    // that counts in a counter of the transaction can have violations when a
+    // statement starts.
     let has_deferred_key = btree
         .foreign_keys
         .iter()
-        .any(|fk| resolver.fk_is_deferred(fk));
+        .any(|fk| matches!(resolver.fk_counter(fk), FkCounterKind::Transaction(_)));
 
     if !is_referenced && !has_deferred_key {
         return Ok(());
@@ -293,7 +302,7 @@ pub fn emit_delete_of_dropped_table(
             });
             program.emit_halt_err(
                 SQLITE_ERROR,
-                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+                CompactString::const_new("foreign keys on WITHOUT ROWID tables are not supported"),
             );
             program.preassign_label_to_next_insn(is_empty);
             program.emit_insn(Insn::Close { cursor_id });
@@ -304,10 +313,22 @@ pub fn emit_delete_of_dropped_table(
 
     let after_delete = program.allocate_label();
     if !is_referenced {
+        // Skip the DELETE when both counters of the transaction are zero.
+        let deferred_keys_zero = program.allocate_label();
+        let run_delete = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: true,
+            counter: FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys),
+            target_pc: deferred_keys_zero,
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: run_delete,
+        });
+        program.preassign_label_to_next_insn(deferred_keys_zero);
+        program.emit_insn(Insn::FkIfZero {
+            counter: FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys),
             target_pc: after_delete,
         });
+        program.preassign_label_to_next_insn(run_delete);
     }
 
     let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
@@ -334,7 +355,7 @@ pub fn emit_delete_of_dropped_table(
     if !resolver.defer_foreign_keys {
         let no_violations = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: false,
+            counter: FkCounterKind::Statement,
             target_pc: no_violations,
         });
         emit_fk_restrict_halt(program, None)?;
@@ -464,12 +485,12 @@ fn bind_delete_clauses(
     // As for UPDATE, SQLite resolves RETURNING through the table name, not
     // through the alias of the target, so `RETURNING alias.col` fails.
     // PostgreSQL keeps the alias.
-    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let uses_table_name = resolver.facts().names.returning_uses_table_name;
     let target = &mut table_references.joined_tables_mut()[0];
     let alias = target.identifier.clone();
     let has_alias = target.has_alias;
     if uses_table_name {
-        target.identifier = target.table.name().to_string();
+        target.identifier = target.table.name().into();
         target.has_alias = false;
     }
     let bound = bind_returning(
@@ -529,9 +550,13 @@ fn prepare_delete_plan(
     // A TRUNCATE of a dialect that runs no foreign key actions on table
     // removal does no foreign key work for the rows it deletes.
     let runs_fk_actions = match command {
-        Command::Truncate => connection
-            .dialect()
-            .table_removal_runs_foreign_key_actions(),
+        Command::Truncate => {
+            connection
+                .dialect()
+                .facts()
+                .foreign_keys
+                .table_removal_runs_actions
+        }
         Command::Select | Command::Insert | Command::Update | Command::Delete => true,
     };
     let checks_fks = runs_fk_actions
@@ -738,7 +763,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),

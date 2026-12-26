@@ -14,45 +14,47 @@ pub(crate) mod bind;
 pub(crate) mod catalog;
 pub(crate) mod collate;
 mod compound_select;
-pub(crate) mod delete;
+mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
 pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
-pub(crate) mod expression_index;
-pub(crate) mod fkeys;
-pub(crate) mod foreign_key_check;
+mod expression_index;
+mod fkeys;
+mod foreign_key_check;
 pub(crate) mod group_by;
 pub(crate) mod index;
 pub(crate) mod insert;
 pub(crate) mod integrity_check;
 pub(crate) mod main_loop;
 pub(crate) mod optimizer;
-pub(crate) mod order_by;
+mod order_by;
 pub(crate) mod plan;
 pub(crate) mod planner;
 pub(crate) mod pragma;
-pub(crate) mod recursive_cte;
-pub(crate) mod result_column_types;
+mod recursive_cte;
+mod result_column_types;
 pub(crate) mod result_row;
 pub(crate) mod roles;
-pub(crate) mod rollback;
+mod rollback;
 pub(crate) mod row_security;
 pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
-pub(crate) mod stmt_journal;
+mod stmt_journal;
 pub(crate) mod stored_names;
-pub(crate) mod subquery;
-pub(crate) mod transaction;
+mod subprogram;
+mod subquery;
+mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
-pub(crate) mod update;
-pub(crate) mod upsert;
-pub(crate) mod user_function;
-pub(crate) mod vacuum;
+pub(crate) mod typing;
+mod update;
+mod upsert;
+mod user_function;
+mod vacuum;
 mod values;
 pub(crate) mod view;
 mod window;
@@ -99,47 +101,21 @@ pub fn translate(
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
 
-    let mut parameters = crate::parameters::Parameters::new();
     let qualifiers = connection.qualifiers(schema);
-    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
-
-    walk_stmt_expressions(&stmt, &mut |expr| {
-        if let ast::Expr::Parameter(parameter) = expr {
-            parameters.register_parameter(parameter);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-
-    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
-    // a read-only transaction when the command starts, before it looks up
-    // the relation, checks privileges or looks at what depends on it. Other
-    // writes are refused after translation, so that their name errors come
-    // first.
-    let refuses_read_only_first = matches!(
+    let AnalyzedStatement {
         stmt,
-        ast::Stmt::DropTable { .. }
-            | ast::Stmt::Delete { truncate: true, .. }
-            | ast::Stmt::DropIndex { .. }
-            | ast::Stmt::AlterTable { .. }
-    );
-
-    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
-        check_tx_read_only(&connection)?;
-    }
-
-    if matches!(origin, crate::statement::StatementOrigin::Root) {
-        check_privileges(&stmt, &mut resolver, &connection)?;
-    }
-
-    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
-    let mut next_cte = 0;
-    let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
-    let stmt = analyze_statement(
-        Box::new(stmt),
-        &resolver,
-        &mut binder,
+        mut resolver,
+        parameters,
+        ids,
+        next_cte,
+    } = analyze_top_level(
+        schema,
         &connection,
-        &BindScope::default(),
+        &qualifiers,
+        syms,
+        stmt,
+        query_mode,
+        origin,
     )?;
 
     let capture_data_changes_info = if connection.is_mvcc_bootstrap_connection() {
@@ -162,10 +138,6 @@ pub fn translate(
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
-    program.flags.set_reads_stored_values(matches!(
-        origin,
-        crate::statement::StatementOrigin::InternalHelper
-    ));
     program
         .flags
         .set_writes_stored_values(connection.writes_stored_values());
@@ -174,6 +146,10 @@ pub fn translate(
     program.next_cte_id = next_cte;
     program.parameters = parameters;
     program.prologue();
+    resolver
+        .fork_shared
+        .trigger_bodies
+        .compile_for(&connection, &program);
     match stmt {
         Statement::Other { stmt, .. } if matches!(*stmt, ast::Stmt::Pragma { .. }) => {
             let ast::Stmt::Pragma { name, body } = *stmt else {
@@ -190,6 +166,10 @@ pub fn translate(
         }
         stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
     }
+
+    // Everything is typed now, so each parameter has the type of its first use.
+    resolver.typing.finish_statement(&mut program.parameters)?;
+    program.statement_times_at_compile = resolver.typing.clock_times();
 
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
@@ -218,7 +198,11 @@ pub(crate) fn create_table_if_not_exists_is_noop(
     connection: &Arc<Connection>,
     tbl_name: &ast::QualifiedName,
 ) -> Result<bool> {
-    check_query_only(connection)?;
+    // The Transaction instruction of a real CREATE TABLE refuses query_only.
+    // The skip starts no transaction, so it checks here.
+    if connection.get_query_only() {
+        return Err(crate::LimboError::ReadOnly);
+    }
     check_tx_read_only(connection)?;
     let schema = connection.schema.read().clone();
     let syms = connection.syms.read();
@@ -301,6 +285,137 @@ pub(crate) fn check_truncate_privilege(
     )
 }
 
+#[cfg(feature = "test_helper")]
+impl Connection {
+    /// Inspect the output of binding without planning or emitting a program.
+    /// The binder records parameter slots but does not yet infer their types.
+    pub fn analyze_query(
+        self: &Arc<Self>,
+        stmt: ast::Stmt,
+    ) -> Result<(Vec<Option<ast::DialectType>>, usize)> {
+        self.maybe_update_schema();
+        let schema = self.current_schema();
+        let syms = self.syms.read();
+        let qualifiers = self.qualifiers(&schema);
+        let AnalyzedStatement {
+            stmt, parameters, ..
+        } = analyze_top_level(
+            &schema,
+            self,
+            &qualifiers,
+            &syms,
+            stmt,
+            QueryMode::Normal,
+            crate::statement::StatementOrigin::Root,
+        )?;
+        // A typer types each result column when binding completes the list. Untyped
+        // statements have no types.
+        let types = |columns: &[plan::ResultSetColumn]| -> Vec<Option<ast::DialectType>> {
+            columns
+                .iter()
+                .map(|column| column.value_type.map(|value_type| value_type.ty))
+                .collect()
+        };
+        let columns = match &stmt {
+            Statement::Query(BoundStatement::Select(query)) => {
+                types(plan::naming_select(&query.plan).0)
+            }
+            Statement::Query(BoundStatement::Insert(insert)) => types(&insert.returning.columns),
+            Statement::Query(BoundStatement::Update(update)) => update
+                .returning
+                .as_ref()
+                .map(|(_, output)| types(&output.columns))
+                .unwrap_or_default(),
+            Statement::Query(BoundStatement::Delete(delete)) => types(&delete.returning.columns),
+            Statement::Other { .. } => bail_parse_error!("expected a query"),
+        };
+        Ok((columns, parameters.count()))
+    }
+}
+
+/// Compilation continues with the resolver and identifiers used during binding.
+struct AnalyzedStatement<'a> {
+    stmt: Statement,
+    resolver: Resolver<'a>,
+    parameters: crate::parameters::Parameters,
+    ids: crate::vdbe::builder::TableRefIdCounter,
+    next_cte: usize,
+}
+
+/// Nested programs inherit their resolver and counters from the caller.
+fn analyze_top_level<'a>(
+    schema: &'a Schema,
+    connection: &'a Arc<Connection>,
+    qualifiers: &'a crate::Qualifiers,
+    syms: &'a SymbolTable,
+    stmt: ast::Stmt,
+    query_mode: QueryMode,
+    origin: crate::statement::StatementOrigin,
+) -> Result<AnalyzedStatement<'a>> {
+    let mut resolver = new_resolver(schema, connection, qualifiers, syms, origin);
+
+    let mut parameters = crate::parameters::Parameters::new();
+    walk_stmt_expressions(&stmt, &mut |expr| {
+        if let ast::Expr::Parameter(parameter) = expr {
+            parameters.register_parameter(parameter)?;
+        }
+        Ok(WalkControl::Continue)
+    })?;
+
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
+    let refuses_read_only_first = matches!(
+        stmt,
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
+    );
+
+    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
+        check_tx_read_only(connection)?;
+    }
+
+    if matches!(origin, crate::statement::StatementOrigin::Root) {
+        check_privileges(&stmt, &mut resolver, connection)?;
+    }
+
+    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+    let mut next_cte = 0;
+    let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
+    // Only a statement that runs its own text reads the clock. Example: `SELECT 'today'::date`.
+    // `CREATE TABLE t (d date DEFAULT 'today')` stores the text, and each INSERT would read
+    // another day.
+    let clock = matches!(
+        stmt,
+        ast::Stmt::Select(_)
+            | ast::Stmt::Insert { .. }
+            | ast::Stmt::Update(_)
+            | ast::Stmt::Delete { .. }
+    )
+    .then_some(connection);
+    let stmt = resolver.typing.with_clock(clock, || {
+        analyze_statement(
+            Box::new(stmt),
+            &resolver,
+            &mut binder,
+            connection,
+            &BindScope::default(),
+        )
+    })?;
+
+    Ok(AnalyzedStatement {
+        stmt,
+        resolver,
+        parameters,
+        ids,
+        next_cte,
+    })
+}
+
 /// The resolver that compiles a statement of `origin` on `connection`.
 fn new_resolver<'a>(
     schema: &'a Schema,
@@ -335,7 +450,6 @@ fn new_resolver<'a>(
         connection.attached_databases(),
         qualifiers,
         syms,
-        connection.experimental_custom_types_enabled(),
         connection.get_dqs_dml().into(),
         if is_engine_statement {
             connection.dialect().get_internal_dialect()
@@ -355,9 +469,7 @@ fn new_resolver<'a>(
             .dialect
             .role_is_superuser(schema, connection.current_role())
     {
-        resolver
-            .catalog
-            .limit_to_usable_namespaces(connection.current_role());
+        resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
@@ -380,13 +492,18 @@ fn check_privileges(
 }
 
 /// Records in `resolver` whether the current role is not a superuser, which
-/// its privilege checks read. Returns that value.
+/// its privilege checks read. Returns that value. Only a role that is not a
+/// superuser needs privileges, so only then does the resolver start to record
+/// the privileges that the statement needs.
 fn set_role_is_not_superuser(resolver: &mut Resolver, connection: &Arc<Connection>) -> bool {
     let is_superuser = resolver
         .catalog
         .dialect
         .role_is_superuser(resolver.schema(), connection.current_role());
     resolver.role_is_not_superuser = !is_superuser;
+    if !is_superuser {
+        resolver.required_permissions.start_recording();
+    }
     !is_superuser
 }
 
@@ -439,7 +556,7 @@ pub(crate) fn build_program(
 ///
 /// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
-pub fn translate_inner(
+fn translate_inner(
     stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
@@ -450,21 +567,27 @@ pub fn translate_inner(
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
-    // each, and the statement's row-value and IN subqueries are set aside while
+    // each, and the statement's row-value subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
-    // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates two empty maps for each prepare.
-    let callers_subqueries = program.flags.is_subprogram().then(|| {
-        (
-            std::mem::take(&mut resolver.row_value_subqueries),
-            std::mem::take(&mut resolver.in_subquery_column_types),
-        )
-    });
-    let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
-        .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
-        resolver.row_value_subqueries = row_value_subqueries;
-        resolver.in_subquery_column_types = in_subquery_column_types;
+    // resolver of each other statement is new and has nothing to set aside.
+    let callers_subqueries = program
+        .flags
+        .is_subprogram()
+        .then(|| std::mem::take(&mut resolver.subqueries));
+    // A trigger body that the statement fires is a program one level deeper.
+    // The closure borrows the resolver, so the call goes through a clone of
+    // the state that the resolver shares with its forks.
+    let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    let result = shared.trigger_bodies.with_program_depth(
+        program.subprogram_depth(),
+        #[inline(always)]
+        || {
+            analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
+                .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input))
+        },
+    );
+    if let Some(subqueries) = callers_subqueries {
+        resolver.subqueries = subqueries;
     }
     result
 }
@@ -491,7 +614,6 @@ fn analyze_statement(
     let is_write = matches!(
         *stmt,
         ast::Stmt::AlterTable { .. }
-            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -499,19 +621,16 @@ fn analyze_statement(
             | ast::Stmt::CreateView { .. }
             | ast::Stmt::CreateMaterializedView { .. }
             | ast::Stmt::CreateVirtualTable(..)
-            | ast::Stmt::CreateType { .. }
-            | ast::Stmt::CreateDomain { .. }
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::DialectCatalog { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
             | ast::Stmt::DropTrigger { .. }
-            | ast::Stmt::DropType { .. }
-            | ast::Stmt::DropDomain { .. }
             | ast::Stmt::DropView { .. }
             | ast::Stmt::Optimize { .. }
             | ast::Stmt::Update { .. }
@@ -524,16 +643,6 @@ fn analyze_statement(
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
     );
-    let is_vacuum = matches!(*stmt, ast::Stmt::Vacuum { .. });
-
-    if is_vacuum && connection.get_query_only() {
-        bail_parse_error!("Cannot execute VACUUM in query_only mode")
-    }
-
-    if is_write {
-        check_query_only(connection)?;
-    }
-
     if matches!(
         *stmt,
         ast::Stmt::Select(_)
@@ -544,7 +653,7 @@ fn analyze_statement(
         return bind_statement(stmt, resolver, binder, connection, root).map(Statement::Query);
     }
     let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
-    if resolver.catalog.dialect.binds_names_at_create() {
+    if resolver.facts().schema.binds_names_at_create {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
         }
@@ -616,26 +725,18 @@ fn translate_statement(
         }
     }
 
-    if !program.flags.reads_stored_values() {
-        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
-            vec![&program.result_columns]
-        } else {
-            program
-                .result_column_branches
-                .iter()
-                .map(Vec::as_slice)
-                .collect()
-        };
-        program.result_array_decode =
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
-    }
-
-    if connection.experimental_custom_types_enabled() {
-        program.result_column_types = result_column_types::result_column_types(
-            &program.result_columns,
-            &program.table_references,
-            resolver,
-        );
+    match plan::result_value_types(&program.result_columns) {
+        // Typed result columns leave in their type's stored form, and the frontend converts them
+        // for the client.
+        Some(types) => {
+            program.result_column_types =
+                Some(result_column_types::typed_result_column_types(&types));
+        }
+        None => {
+            resolver
+                .typing
+                .assert_no_untyped_result_columns(&program.result_columns);
+        }
     }
 
     // After translation so that name resolution errors come first, as in
@@ -645,14 +746,6 @@ fn translate_statement(
         check_tx_read_only(connection)?;
     }
 
-    Ok(())
-}
-
-/// Refuses a write statement on a connection in query_only mode.
-fn check_query_only(connection: &Connection) -> Result<()> {
-    if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode")
-    }
     Ok(())
 }
 
@@ -791,13 +884,7 @@ fn translate_other_statement(
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
-            translate_alter_table(alter, resolver, program, connection, input)?;
-        }
-        ast::Stmt::AlterType { type_name, body } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
+            translate_alter_table(alter, resolver, program, connection, input, stored_names)?;
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -819,7 +906,7 @@ fn translate_other_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, *stmt)?;
+            translate_create_index(program, connection, resolver, *stmt, input)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -931,12 +1018,14 @@ fn translate_other_statement(
             name,
             argument_count,
             body,
+            types,
             sql,
         } => user_function::translate_create_function(
             or_replace,
             &name,
             argument_count,
             &body,
+            types.as_ref(),
             &sql,
             resolver,
             program,
@@ -948,72 +1037,8 @@ fn translate_other_statement(
         } => user_function::translate_drop_function(
             if_exists, &functions, resolver, program, connection,
         )?,
-        ast::Stmt::CreateType {
-            if_not_exists,
-            type_name,
-            body,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_type(
-                &type_name,
-                &body,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
-        }
-        ast::Stmt::CreateDomain {
-            if_not_exists,
-            domain_name,
-            base_type,
-            default,
-            not_null,
-            constraints,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_domain(
-                &domain_name,
-                &base_type,
-                not_null,
-                &constraints,
-                default,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
-        }
-        ast::Stmt::DropType {
-            if_exists,
-            type_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &type_name, if_exists, false, resolver, connection, program,
-            )?
-        }
-        ast::Stmt::DropDomain {
-            if_exists,
-            domain_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &domain_name,
-                if_exists,
-                true,
-                resolver,
-                connection,
-                program,
-            )?
+        ast::Stmt::DialectCatalog { sql } => {
+            user_function::translate_dialect_catalog(&sql, resolver, program, connection)?
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -1081,7 +1106,7 @@ fn translate_other_statement(
             schema::translate_drop_schema(&name, resolver, connection, program)?;
         }
         ast::Stmt::CreatePolicy(policy) => {
-            row_security::translate_create_policy(&policy, resolver, program, connection)?;
+            row_security::translate_create_policy(&policy, input, resolver, program, connection)?;
         }
         ast::Stmt::DropPolicy {
             if_exists,
@@ -1110,7 +1135,6 @@ fn translate_other_statement(
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
-        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",
@@ -1121,19 +1145,16 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateView { .. } => "create_view",
         ast::Stmt::CreateMaterializedView { .. } => "create_materialized_view",
         ast::Stmt::CreateVirtualTable(_) => "create_virtual_table",
-        ast::Stmt::CreateType { .. } => "create_type",
-        ast::Stmt::CreateDomain { .. } => "create_domain",
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::CreateFunction { .. } => "create_function",
         ast::Stmt::DropFunction { .. } => "drop_function",
+        ast::Stmt::DialectCatalog { .. } => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",
         ast::Stmt::DropTable { .. } => "drop_table",
-        ast::Stmt::DropType { .. } => "drop_type",
-        ast::Stmt::DropDomain { .. } => "drop_domain",
         ast::Stmt::DropTrigger { .. } => "drop_trigger",
         ast::Stmt::DropView { .. } => "drop_view",
         ast::Stmt::Insert { .. } => "insert",

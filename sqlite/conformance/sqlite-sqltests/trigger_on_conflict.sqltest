@@ -663,3 +663,18 @@ test upsert-target-with-the-new-row {
 }
 expect error {
 }
+
+# OR IGNORE of the outer statement does not skip a row whose trigger stores
+# a value that a STRICT column refuses: the error aborts the statement.
+# Reduced from a differential fuzzer failure (seed 9463631971342339458).
+test insert-or-ignore-does-not-skip-a-strict-type-error-in-the-trigger {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT;
+    CREATE TABLE s(id INTEGER PRIMARY KEY, v BLOB) STRICT;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO s VALUES(new.id, CASE WHEN new.id = 11 THEN 5 ELSE new.v END);
+    END;
+    INSERT OR IGNORE INTO t VALUES(10, x'0a'), (11, x'0b');
+}
+expect error {
+    cannot store INT value in BLOB column s\.v
+}

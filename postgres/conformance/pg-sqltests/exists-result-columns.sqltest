@@ -55,19 +55,29 @@ expect error {
 }
 
 @setup tables
+@compat-gap "syntax:window-function"
 test exists-window-query-evaluates-column {
     SELECT EXISTS (SELECT sum(a) OVER (), a / 0 FROM t);
 }
 @sqlstate 22012
 expect error {
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
+}
 
 @setup tables
+@compat-gap "syntax:window-function"
 test exists-window-query-evaluates-column-of-first-row {
     SELECT EXISTS (SELECT a / (a - 1), count(*) OVER () FROM t);
 }
 @sqlstate 22012
 expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 @setup tables
@@ -184,12 +194,18 @@ test exists-volatile-limit-query-evaluates-column {
 expect error {
 }
 
+# PostgreSQL folds `1 / 0` when it plans the subquery, which fails before
+# any row is read. tursopg folds no call (FIXME(pg-const-fold)).
 @setup tables
+@compat-gap "syntax:constant-folding"
 test exists-limit-zero-query-evaluates-constant-column {
     SELECT EXISTS (SELECT 1 / 0 FROM t LIMIT 0);
 }
 @sqlstate 22012
 expect error {
+}
+expect @tursopg {
+    f
 }
 
 @setup tables

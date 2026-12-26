@@ -73,3 +73,78 @@ test unique-error-keeps-table-name-case-in-constraint-name {
 expect error {
     (?-i)duplicate key value violates unique constraint "K_b_key"
 }
+
+# A key that the statement did not name has the name of its index. When the
+# plain name is taken, PostgreSQL adds the first number that makes it free.
+test primary-key-error-names-the-index-with-a-number-suffix {
+    CREATE TABLE kp_pkey (x int);
+    CREATE TABLE kp (a int PRIMARY KEY);
+    INSERT INTO kp VALUES (1);
+    INSERT INTO kp VALUES (1);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "kp_pkey1"
+}
+
+test composite-primary-key-error-names-the-index-with-a-number-suffix {
+    CREATE TABLE kc_pkey (x int);
+    CREATE TABLE kc (a text, b text, PRIMARY KEY (a, b));
+    INSERT INTO kc VALUES ('x', 'y');
+    INSERT INTO kc VALUES ('x', 'y');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "kc_pkey1"
+}
+
+test unique-error-names-the-index-with-a-number-suffix {
+    CREATE TABLE ku_a_key (x int);
+    CREATE TABLE ku (a int UNIQUE);
+    INSERT INTO ku VALUES (1);
+    INSERT INTO ku VALUES (1);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "ku_a_key1"
+}
+
+test unique-error-of-an-update-names-the-index-with-a-number-suffix {
+    CREATE TABLE ku2_a_key (x int);
+    CREATE TABLE ku2 (a int UNIQUE);
+    INSERT INTO ku2 VALUES (1), (2);
+    UPDATE ku2 SET a = 1 WHERE a = 2;
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "ku2_a_key1"
+}
+
+# Two tables of the same name in two schemas have keys of different names.
+test key-error-names-the-index-of-the-table-in-its-schema {
+    CREATE SCHEMA s2;
+    CREATE TABLE s2.kt_pkey (x int);
+    CREATE TABLE s2.kt (a int PRIMARY KEY);
+    CREATE TABLE kt (a int PRIMARY KEY);
+    INSERT INTO kt VALUES (1);
+    INSERT INTO s2.kt VALUES (1);
+    INSERT INTO s2.kt VALUES (1);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "kt_pkey1"
+}
+
+test key-error-names-the-index-of-the-table-of-the-default-schema {
+    CREATE SCHEMA s2;
+    CREATE TABLE s2.kt_pkey (x int);
+    CREATE TABLE s2.kt (a int PRIMARY KEY);
+    CREATE TABLE kt (a int PRIMARY KEY);
+    INSERT INTO s2.kt VALUES (1);
+    INSERT INTO kt VALUES (1);
+    INSERT INTO kt VALUES (1);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "kt_pkey"
+}

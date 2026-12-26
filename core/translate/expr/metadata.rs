@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+    pub(crate) jump_if_condition_is_true: bool,
+    pub(crate) jump_target_when_true: BranchOffset,
+    pub(crate) jump_target_when_false: BranchOffset,
+    pub(crate) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {
@@ -80,8 +80,9 @@ pub(super) fn translate_between_expr(
             BinaryEmitMode::Condition(metadata) if is_lower => BinaryEmitMode::Condition(if *not {
                 ConditionMetadata {
                     jump_if_condition_is_true: true,
+                    // Under NOT, a NULL lower comparison rejects the row
+                    // just like a true one. Keep the enclosing NULL target.
                     jump_target_when_false: next_comparison,
-                    jump_target_when_null: next_comparison,
                     ..metadata
                 }
             } else {
@@ -134,78 +135,6 @@ pub(super) fn translate_between_expr(
     }
 
     Ok(target_register)
-}
-
-/// Emits one comparison from the saved left operand. The two bounds can
-/// require different types or affinities for that operand.
-#[expect(clippy::too_many_arguments)]
-fn emit_between_comparison(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    expr: &ast::Expr,
-    lhs_reg: usize,
-    arity: usize,
-    result_reg: usize,
-    resolver: &Resolver,
-    mode: BinaryEmitMode,
-) -> Result<()> {
-    let ast::Expr::Binary(lhs, op, bound) = expr else {
-        unreachable!("BETWEEN terms must be comparisons");
-    };
-    let bound_reg = program.alloc_registers(arity);
-    let lhs_reg = translate_in_lhs_for_element(
-        program,
-        referenced_tables,
-        lhs,
-        lhs_reg,
-        arity,
-        bound,
-        resolver,
-    )?;
-    translate_compared_operand(program, referenced_tables, bound, lhs, bound_reg, resolver)?;
-    if arity == 1 {
-        return match mode {
-            BinaryEmitMode::Value => emit_binary_insn(
-                program,
-                op,
-                lhs_reg,
-                bound_reg,
-                result_reg,
-                lhs,
-                bound,
-                referenced_tables,
-                resolver,
-            ),
-            BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
-                program,
-                op,
-                lhs_reg,
-                bound_reg,
-                result_reg,
-                lhs,
-                bound,
-                referenced_tables,
-                metadata,
-                resolver,
-            ),
-        };
-    }
-    emit_binary_expr_row_valued(
-        program,
-        op,
-        lhs_reg,
-        bound_reg,
-        arity,
-        result_reg,
-        lhs,
-        bound,
-        referenced_tables,
-        resolver,
-    )?;
-    if let BinaryEmitMode::Condition(metadata) = mode {
-        emit_cond_jump(program, metadata, result_reg);
-    }
-    Ok(())
 }
 
 pub(in crate::translate) fn build_between_terms(
@@ -312,26 +241,6 @@ macro_rules! expect_arguments_max {
         };
 
         args
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated fixed-argument instruction.
-/// Evaluates each arg into its own register, then emits the instruction using a
-/// caller-provided expression that can reference the allocated registers by index.
-///
-/// `$reg_names` is a comma-separated list of identifiers bound to allocated
-/// registers for the corresponding arg indices.
-///
-/// Used by: ArrayElement, ArraySetElement, UnionTag, UnionExtract, UnionValue.
-macro_rules! translate_fixed_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     [$($reg_name:ident <- $idx:expr),+], $insn_expr:expr) => {{
-        $(
-            let $reg_name = $program.alloc_register();
-            translate_expr($program, $referenced_tables, &$args[$idx], $reg_name, $resolver)?;
-        )+
-        $program.emit_insn($insn_expr);
-        Ok($dest)
     }};
 }
 

@@ -1,0 +1,291 @@
+# The ORDER BY of a set operation. In PostgreSQL a term is the number of a
+# result column, or the name of one result column of the first SELECT
+# (transformSetOperationStmt in PostgreSQL's parser/analyze.c). The expected
+# results are PostgreSQL 18's.
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (2, 'z');
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-the-first-select {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY x, y;
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY (b);
+    SELECT a AS "X", b FROM t UNION SELECT 9, 'q' ORDER BY "X", b;
+    SELECT count(*) FROM t UNION SELECT 9 ORDER BY count;
+}
+expect {
+    1|x
+    2|y
+    2|z
+    9|q
+    9|q
+    1|x
+    2|y
+    2|z
+    1|x
+    2|y
+    2|z
+    9|q
+    3
+    9
+}
+
+# The set operation casts column a to numeric. The column keeps its name.
+@setup t
+test order-by-the-name-of-a-column-that-the-set-operation-casts {
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a;
+    SELECT a, b FROM t UNION ALL SELECT 9::bigint, 'q' ORDER BY a DESC, b;
+    SELECT x.a FROM (SELECT a FROM t UNION SELECT 1.5) x ORDER BY a DESC;
+}
+expect {
+    1
+    1.5
+    2
+    9|q
+    2|y
+    2|z
+    1|x
+    2
+    1.5
+    1
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-the-second-select-only {
+    SELECT 1.5 UNION SELECT a FROM t ORDER BY a;
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
+@setup t
+test order-by-the-number-of-a-column {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY 2 DESC, 1;
+    SELECT a, b FROM t EXCEPT SELECT 1, 'x' ORDER BY 2 DESC;
+}
+expect {
+    2|z
+    2|y
+    1|x
+    9|q
+    2|z
+    2|y
+}
+
+@setup t
+test order-by-the-name-of-a-column-of-a-later-select {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9 AS p, 'q' AS r ORDER BY p;
+}
+@sqlstate 42703
+expect error {
+    column "p" does not exist
+}
+
+@setup t
+test order-by-the-name-of-a-table-column-that-has-an-alias {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY a;
+}
+@sqlstate 42703
+expect error {
+    column "a" does not exist
+}
+
+@setup t
+test order-by-a-name-in-another-case {
+    SELECT a AS "X", b FROM t UNION SELECT 9, 'q' ORDER BY x;
+}
+@sqlstate 42703
+expect error {
+    column "x" does not exist
+}
+
+@setup t
+test order-by-a-name-of-two-columns {
+    SELECT a AS x, b AS x FROM t UNION SELECT 9, 'q' ORDER BY x;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "x" is ambiguous
+}
+
+@setup t
+test order-by-a-name-with-collate {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY y COLLATE "C";
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-expression-of-a-column {
+    SELECT a AS x, b AS y FROM t UNION SELECT 9, 'q' ORDER BY x + 1;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-an-expression-that-is-a-column-of-the-first-select {
+    SELECT count(*) FROM t UNION SELECT 9 ORDER BY count(*);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-function-of-a-column {
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY lower(b);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t
+test order-by-a-subquery {
+    SELECT a, b FROM t UNION SELECT 9, 'q' ORDER BY (SELECT 1);
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+# The tables of the SELECTs are not visible in the ORDER BY.
+@setup t
+test order-by-a-column-of-a-table-of-the-first-select {
+    SELECT a FROM t UNION SELECT 9 ORDER BY t.a;
+}
+# The messages differ: PostgreSQL reports a missing FROM-clause entry.
+@sqlstate 42P01
+expect error {}
+
+setup t_and_u {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (2, 'z');
+    CREATE TABLE u (c int);
+    INSERT INTO u VALUES (5);
+}
+
+# A name that is a column of an enclosing query is an expression, not a result
+# column of the first SELECT.
+@setup t_and_u
+test order-by-a-column-of-an-enclosing-query {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY c LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t_and_u
+test order-by-a-qualified-column-of-an-enclosing-query {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY u.c LIMIT 1) FROM u;
+}
+@sqlstate 0A000
+expect error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}
+
+@setup t_and_u
+test order-by-a-name-that-no-query-has {
+    SELECT c, (SELECT a FROM t UNION SELECT 9 ORDER BY zz LIMIT 1) FROM u;
+}
+@sqlstate 42703
+expect error {
+    column "zz" does not exist
+}
+
+# In PostgreSQL the ORDER BY sees the column with the type of the set
+# operation, so a cast to that type is the column. tursopg does not check the
+# type of a cast. It sorts by a cast that is the same expression as a result
+# column, as with SQLite syntax.
+@setup t
+test order-by-a-cast-of-a-column-to-the-type-of-the-set-operation {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::int DESC;
+    SELECT a FROM t UNION SELECT 9::bigint ORDER BY a::bigint DESC;
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::numeric DESC;
+    SELECT a FROM t UNION SELECT 1.5::float8 ORDER BY a::float8 DESC;
+    SELECT b FROM t UNION SELECT 'q' ORDER BY b::text DESC;
+}
+expect {
+    9
+    2
+    1
+    9
+    2
+    1
+    2
+    1.5
+    1
+    2
+    1.5
+    1
+    z
+    y
+    x
+    q
+}
+
+# PostgreSQL refuses a cast to another type as an expression. tursopg reports
+# that the term matches no result column.
+@compat-gap "syntax:order-by"
+@setup t
+test order-by-a-cast-of-a-column-to-another-type {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a::bigint;
+}
+@sqlstate 0A000
+expect error {}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+@compat-gap "syntax:order-by"
+@setup t
+test order-by-a-cast-of-a-column-to-the-type-of-its-first-select {
+    SELECT a FROM t UNION SELECT 1.5 ORDER BY a::int;
+}
+@sqlstate 0A000
+expect error {}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# tursopg finds no table column x for the cast, as with SQLite syntax.
+@compat-gap "syntax:order-by"
+@setup t
+test order-by-a-cast-of-an-alias {
+    SELECT a AS x FROM t UNION SELECT 9 ORDER BY CAST(x AS integer) DESC;
+}
+expect {
+    9
+    2
+    1
+}
+@sqlstate 42601
+expect @tursopg error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+# PostgreSQL checks the COLLATE against the column's type before it refuses the
+# term. tursopg refuses every COLLATE term without that check.
+@compat-gap "syntax:collate"
+@setup t
+test order-by-a-collate-of-a-column-whose-type-has-no-collation {
+    SELECT a FROM t UNION SELECT 9 ORDER BY a COLLATE "C";
+}
+@sqlstate 42804
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+}

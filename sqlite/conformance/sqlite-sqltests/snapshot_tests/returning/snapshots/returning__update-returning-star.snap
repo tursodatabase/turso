@@ -42,9 +42,9 @@ addr  opcode          p1  p2  p3  p4                 p5  comment
   24    NotExists      2  33   4                      0
   25    Delete         2   0   0  t1                  0
   26    Insert         2  10   4  t1                  3  intkey=r[4] data=r[10]
-  27    RowId          2  11   0                      0  r[11]=t1.rowid
-  28    ColumnRange    2   1  12  2                   0  r[12..13]=t1.name..value
-  29    RealAffinity  13   0   0                      0
+  27    Copy           4  11   0                      0  r[11]=r[4]
+  28    Copy           6  12   0                      0  r[12]=r[6]
+  29    Copy           7  13   0                      0  r[13]=r[7]
   30    MakeRecord    11   3  14                      0  r[14]=mkrec(r[11..13])
   31    NewRowid       1  15   0                      0  r[15]=rowid
   32    Insert         1  14  15                      4  intkey=r[15] data=r[14]

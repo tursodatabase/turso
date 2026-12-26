@@ -743,11 +743,11 @@ impl From<Box<LimboError>> for TursoError {
 impl From<LimboError> for TursoError {
     fn from(value: LimboError) -> Self {
         match value {
-            // A Raise is a constraint error that carries its own conflict
-            // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
             LimboError::ForeignKeyConstraint(e) | LimboError::Constraint(e) => {
                 TursoError::Constraint(e)
             }
+            // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
+            // reports it as SQLITE_CONSTRAINT.
             LimboError::Raise(_, e) => TursoError::Constraint(e.to_string()),
             LimboError::ConstraintViolation(violation) => TursoError::Constraint(violation.message),
             e if e.is_constraint_failure() => TursoError::Constraint(e.to_string()),
@@ -1786,23 +1786,6 @@ impl TursoStatement {
         stmt.get_column_decltype(index)
     }
 
-    /// Returns rich type information for the column at `index`.
-    ///
-    /// Wraps [`turso_core::Statement::get_column_type_info`]. Returns `None`
-    /// when the statement has been finalized, when the index is out of
-    /// bounds, when the connection does not have the experimental custom-
-    /// types feature enabled (the underlying call errors and we surface that
-    /// as "no info"; the C ABI has no error channel), when the statement is
-    /// in EXPLAIN mode, or when the expression behind the column has no
-    /// determined affinity.
-    pub fn column_type_info(&self, index: usize) -> Option<turso_core::ColumnTypeInfo> {
-        let handle = self.handle.lock().unwrap();
-        let stmt = handle.as_ref()?;
-        if index >= stmt.num_columns() {
-            return None;
-        }
-        stmt.get_column_type_info(index).ok().flatten()
-    }
     /// finalize statement execution
     /// this method must be called in the end of statement execution (either successfull or not)
     pub fn finalize(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {

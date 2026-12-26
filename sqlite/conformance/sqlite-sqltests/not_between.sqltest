@@ -708,6 +708,21 @@ expect {
     6
 }
 
+# A negated OR rejects a NULL left comparison even if the upper comparison
+# is false. A direct NOT BETWEEN still accepts values above the upper bound.
+test not-between-volatile-null-lower-bound {
+    CREATE TABLE t(hi);
+    INSERT INTO t VALUES (-1), (0), (1);
+    SELECT count(*) FROM t WHERE random() % 1 NOT BETWEEN NULL AND hi;
+    SELECT count(*) FROM t WHERE NOT (random() % 1 NOT BETWEEN NULL AND hi);
+    SELECT count(*) FROM t WHERE NOT ((random() % 1, 0) NOT BETWEEN (NULL, 0) AND (hi, 0));
+}
+expect {
+    1
+    0
+    0
+}
+
 test between-volatile-condition-skips-upper-bound {
     CREATE TABLE t(a);
     INSERT INTO t VALUES (1), (2), (3), (4);

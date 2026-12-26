@@ -3,7 +3,7 @@ use chumsky::prelude::*;
 use crate::text_parser;
 
 /// Parser that parses content that can be recursively delimted by braces
-pub fn braced<'a>() -> text_parser!('a, String) {
+pub(super) fn braced<'a>() -> text_parser!('a, String) {
     recursive(|braced| {
         choice((
             braced.map(|s: String| format!("{{{s}}}")),
@@ -25,17 +25,17 @@ fn word<'a>() -> impl Parser<'a, &'a str, String, extra::Err<Rich<'a, char>>> {
 }
 
 /// Single argument: braced or word
-pub fn arg<'a>() -> text_parser!('a, String) {
+pub(super) fn arg<'a>() -> text_parser!('a, String) {
     choice((braced(), word()))
 }
 
 /// Parser for comment lines (excludes shebangs like #!/...)
-pub fn comment<'a>() -> text_parser!('a, &'a str) {
+pub(super) fn comment<'a>() -> text_parser!('a, &'a str) {
     just('#').then(none_of('\n').repeated()).to_slice()
 }
 
 /// Parser for lines to skip (set, source, load_extension, etc.)
-pub fn skip_line<'a>() -> impl Parser<'a, &'a str, (), extra::Err<Rich<'a, char>>> {
+pub(super) fn skip_line<'a>() -> impl Parser<'a, &'a str, (), extra::Err<Rich<'a, char>>> {
     choice((
         just("set "),
         just("source "),
@@ -47,18 +47,18 @@ pub fn skip_line<'a>() -> impl Parser<'a, &'a str, (), extra::Err<Rich<'a, char>
 }
 
 /// Consume horizontal whitespace, not newlines
-pub fn hspace<'a>() -> text_parser!('a, ()) {
+pub(super) fn hspace<'a>() -> text_parser!('a, ()) {
     one_of(" \t").repeated()
 }
 
 /// Horizontal whitespace only (no newlines)
-pub fn hpad<'a, T>(p: text_parser!('a, T)) -> text_parser!('a, T) {
+pub(super) fn hpad<'a, T>(p: text_parser!('a, T)) -> text_parser!('a, T) {
     let hspace = one_of(" \t").repeated();
     hspace.ignore_then(p).then_ignore(hspace)
 }
 
 /// Clean up a test name (remove quotes, convert invalid chars)
-pub fn clean_name(s: &str) -> String {
+pub(super) fn clean_name(s: &str) -> String {
     let name = s
         .trim()
         .trim_matches('"')
@@ -96,7 +96,7 @@ pub fn clean_name(s: &str) -> String {
 }
 
 /// Clean up SQL (normalize whitespace, preserve comments)
-pub fn clean_sql(s: &str) -> String {
+pub(super) fn clean_sql(s: &str) -> String {
     let mut result = String::new();
     let mut prev_was_empty = false;
 
@@ -122,7 +122,7 @@ pub fn clean_sql(s: &str) -> String {
 }
 
 /// Check if SQL contains DDL statements
-pub fn check_has_ddl(sql: &str) -> bool {
+pub(super) fn check_has_ddl(sql: &str) -> bool {
     let upper = sql.to_uppercase();
     upper.contains("CREATE ")
         || upper.contains("DROP ")
@@ -149,7 +149,7 @@ fn skip_balanced_braces<'a>() -> text_parser!('a, ()) {
 /// - foreach {vars} {values} { body }
 /// - if {cond} { body } else { body }
 /// - proc name {args} { body }
-pub fn skip_block<'a>(keyword: &'a str) -> text_parser!('a, String) {
+pub(super) fn skip_block<'a>(keyword: &'a str) -> text_parser!('a, String) {
     // Content before a brace: spaces, tabs, or non-brace/non-newline chars
     let pre_brace = choice((
         one_of(" \t").ignored(),   // horizontal whitespace

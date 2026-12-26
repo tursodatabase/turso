@@ -1,12 +1,14 @@
 //! Statement generation.
 
+use std::borrow::Cow;
+
 use crate::SqlGen;
 use crate::ast::{
     AlterTableAction, AlterTableActionKind, AlterTableStmt, BinOp, ColumnDefStmt, ConflictClause,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
     DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
     TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
-    TriggerTiming, UpdateStmt,
+    TriggerTiming, UpdateStmt, UpsertClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -17,8 +19,9 @@ use crate::generate::fk_shapes::{build_shape, choose_missing_shape, shape_databa
 use crate::generate::fk_trigger::generate_key_table_trigger;
 use crate::generate::foreign_key::{
     NewTable, add_recreated_parent_keys, choose_dropped_parent, generate_column_value,
-    generate_foreign_key, generate_key_condition, is_constrained_column,
-    is_referenced_by_another_table,
+    generate_foreign_key, generate_key_condition, has_checked_type, is_constrained_column,
+    is_referenced_by_another_table, keep_strict_table_types, keeps_checked_types,
+    with_checked_type,
 };
 use crate::generate::literal::{
     PgValueLimit, generate_integer, generate_literal, generate_pg_literal,
@@ -31,7 +34,9 @@ use crate::generate::typed::{
 use crate::generate::upsert::generate_upsert;
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
-use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
+use crate::schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table, repeated_index_matches,
+};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -117,6 +122,7 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     }
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
+        candidates.push(StmtKind::PragmaDeferForeignKeys);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -216,6 +222,8 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Rollback
         | StmtKind::Savepoint
         | StmtKind::Release => true,
+        // A connection setting, valid with any schema.
+        StmtKind::PragmaDeferForeignKeys => true,
         // Stubs — always valid (would require tables for views but weight is 0 anyway)
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
@@ -246,6 +254,7 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Savepoint
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
+            | StmtKind::PragmaDeferForeignKeys
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -291,9 +300,12 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
+        StmtKind::PragmaDeferForeignKeys => {
+            Ok(generate_pragma_defer_foreign_keys(generator.policy(), ctx))
+        }
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
-        StmtKind::Rollback => Ok(generate_rollback(ctx)),
+        StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
         StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
         StmtKind::Release => generate_release(ctx),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
@@ -309,11 +321,25 @@ fn dispatch_stmt_generation<C: Capabilities>(
 
 /// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
 /// open savepoints half of the time.
-fn generate_rollback(ctx: &mut Context) -> Stmt {
-    let open_savepoints = ctx.transaction().savepoints().len();
+fn generate_rollback(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let gap = KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite;
+    let transaction = ctx.transaction();
+    let avoid_deferring = policy.avoids(gap) && !transaction.defers_foreign_keys();
+    let savepoints = transaction.savepoints();
+    let mut targets: Vec<String> = savepoints
+        .iter()
+        .filter(|savepoint| !(avoid_deferring && savepoint.started_while_deferring))
+        .map(|savepoint| savepoint.name.clone())
+        .collect();
+    let open_savepoints = savepoints.len();
     if open_savepoints > 0 && ctx.gen_bool() {
-        let index = ctx.gen_range(open_savepoints);
-        return Stmt::Rollback(Some(ctx.transaction().savepoints()[index].clone()));
+        if targets.len() < open_savepoints {
+            ctx.record_avoided_gap(gap);
+        }
+        if !targets.is_empty() {
+            let index = ctx.gen_range(targets.len());
+            return Stmt::Rollback(Some(targets.swap_remove(index)));
+        }
     }
     Stmt::Rollback(None)
 }
@@ -325,14 +351,26 @@ fn generate_release(ctx: &mut Context) -> Result<Stmt, GenError> {
         return Err(GenError::exhausted("release", "no savepoint is open"));
     }
     let index = ctx.gen_range(open_savepoints);
-    Ok(Stmt::Release(ctx.transaction().savepoints()[index].clone()))
+    Ok(Stmt::Release(
+        ctx.transaction().savepoints()[index].name.clone(),
+    ))
 }
 
 /// Generate an INSERT statement.
-#[trace_gen(Origin::Insert)]
 pub fn generate_insert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
+) -> Result<Stmt, GenError> {
+    generate_insert_into_one_of(generator, ctx, &generator.schema().tables)
+}
+
+/// Generate an INSERT statement into a table of `tables`, which are tables of
+/// the schema.
+#[trace_gen(Origin::Insert)]
+fn generate_insert_into_one_of<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    tables: &[Table],
 ) -> Result<Stmt, GenError> {
     let insert_config = &generator.policy().insert_config;
 
@@ -345,7 +383,7 @@ pub fn generate_insert<C: Capabilities>(
     };
 
     let table = ctx
-        .choose(&generator.schema().tables)
+        .choose(tables)
         .ok_or_else(|| GenError::schema_empty("tables"))?
         .clone();
 
@@ -399,7 +437,7 @@ pub fn generate_insert<C: Capabilities>(
 
     // --- Upsert ---
     let upsert = if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        generate_upsert(generator, ctx, &table, &columns)?
+        generate_upsert(generator, ctx, &table, &columns, values.len())?
     } else {
         None
     };
@@ -459,12 +497,20 @@ fn generate_insert_values<C: Capabilities>(
     let table_key = stored_literal_table_key(generator.policy(), &table);
     let postgres = generator.policy().dialect == Dialect::Postgres;
 
+    // A row that fails its type check must not leave the rows that the
+    // statement wrote before in SQLite (see `keeps_checked_types`).
+    let keeps_types = keeps_checked_types(ctx, generator.policy());
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(columns.len());
         for col_name in columns {
             let col = table.columns.iter().find(|c| &c.name == col_name).unwrap();
+            let checked = keeps_types && has_checked_type(&table, col);
             if let Some(expr_gen) = &insert_expr_gen {
-                if ctx.gen_bool_with_prob(expr_prob) {
+                let wants_expr = ctx.gen_bool_with_prob(expr_prob);
+                if wants_expr && checked {
+                    // An expression can have any type.
+                    ctx.record_avoided_gap(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite);
+                } else if wants_expr {
                     let expr = if postgres {
                         // A subquery in VALUES cannot read the target table,
                         // so the expression sees an empty scope.
@@ -482,6 +528,7 @@ fn generate_insert_values<C: Capabilities>(
             }
             let lit = generate_column_value(generator, ctx, &table, col);
             let lit = with_rowid_value(ctx, generator.policy(), &table, col, lit);
+            let lit = with_checked_type(ctx, generator.policy(), &table, col, lit);
             ctx.remember_stored_literal(&table_key, &col.name, &lit);
             row.push(Expr::literal(ctx, lit));
         }
@@ -503,9 +550,9 @@ pub(super) fn with_rowid_value(
     lit: Literal,
 ) -> Literal {
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let is_rowid = column.primary_key
-        && column.data_type == DataType::Integer
-        && table.primary_key_columns().len() == 1;
+    let is_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| rowid.name == column.name);
     if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
         return lit;
     }
@@ -514,10 +561,20 @@ pub(super) fn with_rowid_value(
 }
 
 /// Generate an UPDATE statement.
-#[trace_gen(Origin::Update)]
 pub fn generate_update<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
+) -> Result<Stmt, GenError> {
+    generate_update_of_one_of(generator, ctx, &generator.schema().tables)
+}
+
+/// Generate an UPDATE statement of a table of `tables`, which are tables of
+/// the schema.
+#[trace_gen(Origin::Update)]
+fn generate_update_of_one_of<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    tables: &[Table],
 ) -> Result<Stmt, GenError> {
     let update_config = &generator.policy().update_config;
 
@@ -530,7 +587,7 @@ pub fn generate_update<C: Capabilities>(
     };
 
     let table = ctx
-        .choose(&generator.schema().tables)
+        .choose(tables)
         .ok_or_else(|| GenError::schema_empty("tables"))?
         .clone();
 
@@ -715,6 +772,12 @@ fn generate_update_sets<C: Capabilities>(
     } else {
         None
     };
+    // A row that fails its type check must not leave the rows that the
+    // statement wrote before in SQLite (see `keeps_checked_types`). A
+    // FROM-side column or an expression can have any type, so a column with
+    // a checked type gets a literal.
+    let keeps_types = keeps_checked_types(ctx, generator.policy());
+    let types_gap = KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite;
 
     for _ in 0..num_sets {
         // PostgreSQL rejects two assignments to one column, so each column
@@ -726,45 +789,14 @@ fn generate_update_sets<C: Capabilities>(
         };
         let col = &col;
 
-        // For array columns, 50% chance of read-modify-write expression
-        if col.data_type.is_array() && ctx.gen_bool_with_prob(0.5) {
-            let col_name = col.name.clone();
-            let col_data_type = col.data_type;
-            let variant = ctx.gen_range(3);
-            let col_ref = Expr::column_ref(ctx, None, col_name.clone());
-            let array_expr = match variant {
-                0 => {
-                    // array_append(col, <literal>)
-                    let elem_type = col_data_type
-                        .array_element_type()
-                        .unwrap_or(DataType::Integer);
-                    let lit = generate_literal(ctx, elem_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_APPEND".to_string(), vec![col_ref, lit_expr])
-                }
-                1 => {
-                    // array_remove(col, <literal>)
-                    let elem_type = col_data_type
-                        .array_element_type()
-                        .unwrap_or(DataType::Integer);
-                    let lit = generate_literal(ctx, elem_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_REMOVE".to_string(), vec![col_ref, lit_expr])
-                }
-                _ => {
-                    // array_cat(col, <array_literal>)
-                    let lit = generate_literal(ctx, col_data_type, generator.policy());
-                    let lit_expr = Expr::literal(ctx, lit);
-                    Expr::function_call(ctx, "ARRAY_CAT".to_string(), vec![col_ref, lit_expr])
-                }
-            };
-            sets.push((col_name, array_expr));
-            continue;
-        }
+        let checked = keeps_types && has_checked_type(&table, col);
 
         // When FROM is active, try referencing a FROM-side column
         if !from_tables.is_empty() && ctx.gen_bool_with_prob(from_ref_prob) {
-            if let Some(expr) = generate_from_column_ref(ctx, col, &from_tables, generator.policy())
+            if checked {
+                ctx.record_avoided_gap(types_gap);
+            } else if let Some(expr) =
+                generate_from_column_ref(ctx, col, &from_tables, generator.policy())
             {
                 sets.push((col.name.clone(), expr));
                 continue;
@@ -772,7 +804,10 @@ fn generate_update_sets<C: Capabilities>(
         }
 
         if let Some(expr_gen) = &update_expr_gen {
-            if ctx.gen_bool_with_prob(expr_prob) {
+            let wants_expr = ctx.gen_bool_with_prob(expr_prob);
+            if wants_expr && checked {
+                ctx.record_avoided_gap(types_gap);
+            } else if wants_expr {
                 let expr = if postgres {
                     generate_typed_expr(expr_gen, ctx, 0, col.data_type)
                 } else {
@@ -785,6 +820,7 @@ fn generate_update_sets<C: Capabilities>(
             }
         }
         let lit = generate_column_value(generator, ctx, &table, col);
+        let lit = with_checked_type(ctx, generator.policy(), &table, col, lit);
         ctx.remember_stored_literal(&table_key, &col.name, &lit);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
@@ -813,15 +849,14 @@ fn generate_from_column_ref(
     // Try to find a type-compatible column
     let compatible: Vec<_> = columns
         .iter()
-        .filter(|c| c.data_type == target_col.data_type && !c.data_type.is_array())
+        .filter(|c| c.data_type == target_col.data_type)
         .collect();
-    let non_array: Vec<_> = columns.iter().filter(|c| !c.data_type.is_array()).collect();
     let source_col = if compatible.is_empty() {
         if policy.dialect == Dialect::Postgres {
             return None;
         }
-        // Fall back to any non-array column
-        ctx.choose(&non_array)?
+        // Fall back to any column
+        ctx.choose(columns)?
     } else {
         ctx.choose(&compatible)?
     };
@@ -873,10 +908,7 @@ fn pg_from_column_expr(
         | DataType::Real
         | DataType::Blob
         | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => &[BinOp::Add, BinOp::Sub, BinOp::Mul],
+        | DataType::Any => &[BinOp::Add, BinOp::Sub, BinOp::Mul],
     };
     let op = operators[ctx.gen_range(operators.len())];
     Expr::binary_op(ctx, col_ref, op, literal)
@@ -936,10 +968,7 @@ pub(super) enum Write {
 }
 
 /// `conflict`, or no conflict clause when it would show on `table` a known
-/// gap that the policy avoids. UPDATE OR ROLLBACK on a STRICT table shows
-/// [`KnownGap::OrRollbackRollsBackOnTypeError`] too, but every profile has
-/// generated it since before this gap was found, so only INSERT avoids it:
-/// avoiding it in UPDATE would change the SQL of the other profiles.
+/// gap that the policy avoids.
 pub(super) fn without_conflict_gap(
     ctx: &mut Context,
     policy: &Policy,
@@ -952,11 +981,11 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
         }
+        ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
+            KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+        }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
-        }
-        ConflictClause::Rollback if table.strict && write == Write::Insert => {
-            KnownGap::OrRollbackRollsBackOnTypeError
         }
         ConflictClause::Replace
         | ConflictClause::Ignore
@@ -974,21 +1003,121 @@ pub(super) fn without_conflict_gap(
 /// Whether SQLite may store an orphan that a REPLACE or an upsert's DO
 /// UPDATE writes to `table`
 /// ([`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`]): a foreign key of
-/// `table` references a table whose rows the write can change, or `table`
-/// has a SET NULL key and a table whose rows the write can change has a
-/// trigger, whose writes can fire the action.
+/// `table` references a table whose rows the write can change. The routes
+/// through triggers are kept out of the schema (see
+/// [`trigger_write_hides_set_null_check`]).
 pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
     let changed = tables_changed_by_write(schema, table);
-    let references_changed = table.foreign_keys.iter().any(|fk| {
+    table.foreign_keys.iter().any(|fk| {
         schema
             .parent_of(fk)
             .is_some_and(|parent| changed.iter().any(|t| same_table(t, parent)))
-    });
-    let sets_null = table
-        .foreign_keys
+    })
+}
+
+/// Whether a write to `table` in the body of a trigger can change the rows
+/// of the parent table of a foreign key with a SET NULL action
+/// ([`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`]). Then SQLite compiles
+/// the action while it compiles the trigger, and a check of the key later
+/// in the same statement can read that action as the program that it is
+/// in, and skip the check.
+pub(super) fn trigger_write_hides_set_null_check(schema: &Schema, table: &Table) -> bool {
+    let changed = tables_changed_by_write(schema, table);
+    includes_set_null_parent(schema, &changed)
+}
+
+/// Whether a table of `tables` is the parent table of a foreign key with a
+/// SET NULL action.
+fn includes_set_null_parent(schema: &Schema, tables: &[&Table]) -> bool {
+    schema
+        .tables
         .iter()
-        .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
-    references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+        .flat_map(|child| &child.foreign_keys)
+        .filter(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull)
+        .any(|fk| {
+            schema
+                .parent_of(fk)
+                .is_some_and(|parent| tables.iter().any(|t| same_table(t, parent)))
+        })
+}
+
+/// The tables whose rows the body of an existing trigger can change. A body
+/// names a table without its database, so every table of that name counts.
+pub(super) fn changed_by_triggers(schema: &Schema) -> Vec<&Table> {
+    let mut changed: Vec<&Table> = Vec::new();
+    let written = trigger_written_names(schema).flat_map(|name| {
+        schema
+            .tables
+            .iter()
+            .filter(move |t| t.name.eq_ignore_ascii_case(name))
+    });
+    for table in written {
+        for reached in tables_changed_by_write(schema, table) {
+            if !changed.iter().any(|t| same_table(t, reached)) {
+                changed.push(reached);
+            }
+        }
+    }
+    changed
+}
+
+/// Whether the body of an existing trigger writes a table named `name`,
+/// which may not exist now.
+pub(super) fn is_trigger_write_target(schema: &Schema, name: &str) -> bool {
+    trigger_written_names(schema).any(|written| written.eq_ignore_ascii_case(name))
+}
+
+/// The names of the tables that the bodies of the existing triggers write.
+fn trigger_written_names(schema: &Schema) -> impl Iterator<Item = &String> {
+    schema
+        .triggers
+        .iter()
+        .flat_map(|trigger| &trigger.written_tables)
+}
+
+/// Whether a REPLACE write to `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// write is an UPDATE of a table that can show the gap, or a table whose
+/// rows the write can change has a trigger and some table can show the gap.
+/// An UPDATE in the body of a trigger uses the conflict clause of the outer
+/// statement. The rule checks every table, not only the tables that the
+/// triggers write ([`crate::schema::Trigger::written_tables`]), because a
+/// narrower rule would have to follow each trigger that the write fires, and
+/// the triggers that their writes fire.
+fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write: Write) -> bool {
+    (write == Write::Update && later_unique_index_may_fail(schema, table))
+        || (tables_changed_by_write(schema, table)
+            .iter()
+            .any(|t| schema.has_trigger(t))
+            && schema
+                .tables
+                .iter()
+                .any(|t| later_unique_index_may_fail(schema, t)))
+}
+
+/// Whether UPDATE OR REPLACE of `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// table has two or more UNIQUE indexes, and it has a foreign key or a
+/// foreign key references it, whatever the actions. This is broader than
+/// the cases that the gap lists, on purpose. An INTEGER PRIMARY KEY is the
+/// rowid, not an index, so it does not count.
+fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
+    let referenced = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .any(|fk| {
+            schema
+                .parent_of(fk)
+                .is_some_and(|parent| same_table(parent, table))
+        });
+    let rowid = table.rowid_alias();
+    let unique_indexes = schema
+        .candidate_keys(table)
+        .iter()
+        .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
+        .count();
+    (referenced || !table.foreign_keys.is_empty()) && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
@@ -1033,10 +1162,20 @@ fn same_table(a: &Table, b: &Table) -> bool {
 }
 
 /// Generate a DELETE statement.
-#[trace_gen(Origin::Delete)]
-pub fn generate_delete<C: Capabilities>(
+pub(crate) fn generate_delete<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
+) -> Result<Stmt, GenError> {
+    generate_delete_from_one_of(generator, ctx, &generator.schema().tables)
+}
+
+/// Generate a DELETE statement from a table of `tables`, which are tables of
+/// the schema.
+#[trace_gen(Origin::Delete)]
+fn generate_delete_from_one_of<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    tables: &[Table],
 ) -> Result<Stmt, GenError> {
     let delete_config = &generator.policy().delete_config;
 
@@ -1049,7 +1188,7 @@ pub fn generate_delete<C: Capabilities>(
     };
 
     let table = ctx
-        .choose(&generator.schema().tables)
+        .choose(tables)
         .ok_or_else(|| GenError::schema_empty("tables"))?
         .clone();
 
@@ -1119,6 +1258,38 @@ pub fn generate_create_table<C: Capabilities>(
         Some(FkShape::MutualReference) => choose_dropped_parent(generator, ctx, target_db, true),
         Some(_) => None,
     };
+    // A trigger body that was written for the dropped table can insert into
+    // the new table without its new INTEGER PRIMARY KEY, so that the engine
+    // chooses the rowid. A parent that never existed, such as the second
+    // table of a mutual reference, has no such body.
+    let rowid_gap = KnownGap::MvccAssignsOtherRowids;
+    let recreated_parent = match recreated_parent {
+        Some(parent)
+            if !generator.schema().triggers.is_empty()
+                && ctx.trigger_inserts_into(&qualified_table_name(target_db, &parent.name))
+                && generator.policy().avoids(rowid_gap) =>
+        {
+            ctx.record_avoided_gap(rowid_gap);
+            None
+        }
+        recreated_parent => recreated_parent,
+    };
+    // A trigger body changes the table of a name that it writes, so that
+    // table must not be, or reach through actions, the parent of a SET NULL
+    // key (see `trigger_write_hides_set_null_check`). The keys of a dropped
+    // parent can have that action, so neither a dropped parent nor a new
+    // name takes the name of a dropped table that a body still writes.
+    let set_null_gap = KnownGap::ReplaceOrUpsertSkipsCheckInSqlite;
+    let avoids_set_null_gap = generator.policy().avoids(set_null_gap);
+    let recreated_parent = match recreated_parent {
+        Some(parent)
+            if avoids_set_null_gap && is_trigger_write_target(generator.schema(), &parent.name) =>
+        {
+            ctx.record_avoided_gap(set_null_gap);
+            None
+        }
+        recreated_parent => recreated_parent,
+    };
     let reused_name = if recreated_parent.is_none()
         && postgres
         && ctx.gen_bool_with_prob(
@@ -1141,6 +1312,11 @@ pub fn generate_create_table<C: Capabilities>(
     let table_name = match (&recreated_parent, reused_name) {
         (Some(parent), _) => parent.name.clone(),
         (None, Some(name)) => name,
+        (None, None) if avoids_set_null_gap => {
+            let mut taken = existing_names.clone();
+            taken.extend(trigger_written_names(generator.schema()).cloned());
+            ctx.gen_unique_name("tbl", &taken)
+        }
         (None, None) => ctx.gen_unique_name("tbl", &existing_names),
     };
 
@@ -1176,20 +1352,9 @@ pub fn generate_create_table<C: Capabilities>(
 
     // Generate additional columns
     for _ in 1..num_cols {
-        let data_type = if create_table_config.array_column_probability > 0.0
-            && ctx.gen_bool_with_prob(create_table_config.array_column_probability)
-        {
-            // Pick an array type
-            let array_types = [
-                DataType::IntegerArray,
-                DataType::RealArray,
-                DataType::TextArray,
-            ];
-            *ctx.choose(&array_types).unwrap()
-        } else if postgres {
+        let data_type = if postgres {
             PG_TYPES[ctx.gen_range(PG_TYPES.len())]
         } else {
-            // Pick a non-array type
             let base_types = [
                 DataType::Integer,
                 DataType::Real,
@@ -1237,15 +1402,7 @@ pub fn generate_create_table<C: Capabilities>(
         // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
         // keep the REAL.
         let generated = if default.is_none()
-            && !matches!(
-                data_type,
-                DataType::Any
-                    | DataType::Blob
-                    | DataType::Null
-                    | DataType::IntegerArray
-                    | DataType::RealArray
-                    | DataType::TextArray
-            )
+            && !matches!(data_type, DataType::Any | DataType::Blob | DataType::Null)
             && ctx.gen_bool_with_prob(create_table_config.generated_column_probability)
         {
             generate_gencol_expr(generator, ctx, &columns).ok()
@@ -1294,7 +1451,7 @@ pub fn generate_create_table<C: Capabilities>(
         let eligible: Vec<String> = table
             .columns
             .iter()
-            .filter(|c| c.generated.is_none() && !c.data_type.is_array())
+            .filter(|c| c.generated.is_none())
             .map(|c| c.name.clone())
             .collect();
         if eligible.len() >= 2 {
@@ -1318,7 +1475,7 @@ pub fn generate_create_table<C: Capabilities>(
     }
     let NewTable {
         mut columns,
-        constraints,
+        mut constraints,
         ..
     } = table;
 
@@ -1343,9 +1500,7 @@ pub fn generate_create_table<C: Capabilities>(
         }
     }
 
-    // Force STRICT when any column has an array type (arrays require STRICT tables).
-    let has_array_column = columns.iter().any(|c| c.data_type.is_array());
-    let strict = has_array_column || ctx.gen_bool_with_prob(create_table_config.strict_probability);
+    let strict = ctx.gen_bool_with_prob(create_table_config.strict_probability);
 
     // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
     // convert the other types to Integer and declare an untyped column ANY.
@@ -1360,6 +1515,23 @@ pub fn generate_create_table<C: Capabilities>(
                 col.type_name = Some("ANY");
             }
             col.generated = None;
+        }
+        if generator
+            .policy()
+            .avoids(KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite)
+        {
+            let name = qualified_table_name
+                .rsplit_once('.')
+                .map_or(qualified_table_name.as_str(), |(_, name)| name);
+            keep_strict_table_types(
+                generator.schema(),
+                ctx,
+                generator.policy(),
+                target_db,
+                name,
+                &mut columns,
+                &mut constraints,
+            );
         }
     }
 
@@ -1433,7 +1605,7 @@ pub fn generate_drop_table<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let policy = generator.policy();
     let schema = generator.schema();
-    let unreferenced: Vec<&Table> = match policy.dialect {
+    let mut candidates: Vec<&Table> = match policy.dialect {
         Dialect::Sqlite => Vec::new(),
         Dialect::Postgres => schema
             .tables
@@ -1441,17 +1613,61 @@ pub fn generate_drop_table<C: Capabilities>(
             .filter(|table| !is_referenced_by_another_table(schema, table))
             .collect(),
     };
-    let table = if unreferenced.is_empty() {
-        ctx.choose(&schema.tables)
-    } else {
-        ctx.choose(&unreferenced).copied()
+    if candidates.is_empty() {
+        candidates = schema.tables.iter().collect();
     }
-    .ok_or_else(|| GenError::schema_empty("tables"))?;
+    if candidates.is_empty() {
+        return Err(GenError::schema_empty("tables"));
+    }
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    if policy.avoids(gap) {
+        let in_transaction = ctx.transaction().is_open();
+        let before = candidates.len();
+        candidates
+            .retain(|table| !drop_can_undercount_missing_parent(schema, table, in_transaction));
+        if candidates.len() < before {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    let Some(table) = ctx.choose(&candidates).copied() else {
+        // Every table would show the gap: write DROP TABLE IF EXISTS of a
+        // new name, which drops nothing.
+        let names = schema.tables.iter().map(|t| t.name.clone()).collect();
+        return Ok(Stmt::DropTable(DropTableStmt {
+            table: ctx.gen_unique_name("tbl", &names),
+            if_exists: true,
+        }));
+    };
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
         if_exists: ctx.gen_bool_with_prob(policy.drop_table_config.if_exists_probability),
     }))
+}
+
+/// Whether DROP TABLE of `table` can show
+/// [`KnownGap::DropTableUndercountsMissingParentInSqlite`]: a foreign key of
+/// `table` has no parent table, and SQLite deletes the rows of `table`
+/// before it drops it. SQLite does that when a foreign key references
+/// `table`, or when deferred violations are open, which needs an open
+/// transaction.
+fn drop_can_undercount_missing_parent(
+    schema: &Schema,
+    table: &Table,
+    in_transaction: bool,
+) -> bool {
+    let has_missing_parent = table
+        .foreign_keys
+        .iter()
+        .any(|fk| schema.parent_of(fk).is_none());
+    let is_referenced = || {
+        schema
+            .tables
+            .iter()
+            .flat_map(|t| &t.foreign_keys)
+            .any(|fk| fk.parent_table == table.name && fk.parent_database == table.database)
+    };
+    has_missing_parent && (in_transaction || is_referenced())
 }
 
 /// Generate an ALTER TABLE statement.
@@ -1526,9 +1742,17 @@ fn generate_alter_table_action<C: Capabilities>(
         )
     })?;
 
-    let existing_table_names = generator
+    let mut existing_table_names = generator
         .schema()
         .table_names_in_database(table.database.as_deref());
+    // A new name may not take the name of a dropped table that a trigger
+    // body still writes (see `trigger_write_hides_set_null_check`).
+    if generator
+        .policy()
+        .avoids(KnownGap::ReplaceOrUpsertSkipsCheckInSqlite)
+    {
+        existing_table_names.extend(trigger_written_names(generator.schema()).cloned());
+    }
     let existing_col_names: std::collections::HashSet<String> =
         table.columns.iter().map(|c| c.name.clone()).collect();
 
@@ -1713,13 +1937,12 @@ fn unique_index_gap<C: Capabilities>(
         .iter()
         .enumerate()
         .any(|(i, c)| columns[..i].contains(c));
-    // SQLite matches an index to a parent key when every index column is
-    // in the key, so an index (c, c) matches the key (c, d).
-    let matches_with_repeat = |key: &Vec<String>| {
-        repeats_column && key.len() == columns.len() && columns.iter().all(|c| key.contains(c))
-    };
     let repeated_gap = KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite;
-    if policy.avoids(repeated_gap) && parent_keys.iter().any(matches_with_repeat) {
+    if policy.avoids(repeated_gap)
+        && parent_keys
+            .iter()
+            .any(|key| repeated_index_matches(columns, key))
+    {
         return Some(repeated_gap);
     }
     let existing_keys = schema.candidate_keys(table);
@@ -1803,7 +2026,7 @@ fn leaves_permuted_parent_key(schema: &Schema, index: &Index) -> bool {
 }
 
 /// Generate a PRAGMA foreign_key_list statement.
-pub fn generate_pragma_foreign_key_list<C: Capabilities>(
+fn generate_pragma_foreign_key_list<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -1816,6 +2039,26 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
         database: table.database.clone(),
         table: table.unqualified_name().to_string(),
     }))
+}
+
+/// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
+/// because ON defers every foreign key until COMMIT. A quarter set it OFF,
+/// and a quarter read it, which shows whether both engines reset the flag at
+/// the end of a transaction. To avoid
+/// [`KnownGap::RemovedForgottenOrphanUndercountsInSqlite`], a statement
+/// that would set it OFF in an open transaction reads it instead.
+fn generate_pragma_defer_foreign_keys(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let value = match ctx.gen_range(4) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    if value == Some(false) && ctx.transaction().is_open() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return Stmt::PragmaDeferForeignKeys(None);
+    }
+    Stmt::PragmaDeferForeignKeys(value)
 }
 
 /// Generate a CREATE TRIGGER statement. In foreign key runs it is often a
@@ -1965,28 +2208,58 @@ fn generate_trigger_when<C: Capabilities>(
     generate_condition(generator, ctx)
 }
 
-/// Generate the body of a trigger.
+/// Generate the body of a trigger. While the policy avoids
+/// [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`], no statement writes a
+/// table for which [`trigger_write_hides_set_null_check`] holds.
 #[trace_gen(Origin::TriggerBody)]
 fn generate_trigger_body<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     config: &crate::policy::TriggerConfig,
 ) -> Result<Vec<TriggerStmt>, GenError> {
+    let schema = generator.schema();
+    let hides = |table: &Table| trigger_write_hides_set_null_check(schema, table);
+    // The tables are left out before the statements are generated, so that
+    // the generator does not record the effects of a statement that it
+    // then discards.
+    let writable: Cow<'_, [Table]> = if generator
+        .policy()
+        .avoids(KnownGap::ReplaceOrUpsertSkipsCheckInSqlite)
+        && schema.tables.iter().any(hides)
+    {
+        Cow::Owned(
+            schema
+                .tables
+                .iter()
+                .filter(|t| !hides(t))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(&schema.tables)
+    };
     let num_stmts = ctx.gen_range_inclusive(config.min_body_statements, config.max_body_statements);
     let mut body = Vec::with_capacity(num_stmts);
 
-    for _ in 0..num_stmts {
-        let stmt = generate_trigger_body_stmt(generator, ctx)?;
-        body.push(stmt);
-    }
+    ctx.in_trigger_body(|ctx| {
+        for _ in 0..num_stmts {
+            body.push(generate_trigger_body_stmt(generator, ctx, &writable)?);
+        }
+        Ok::<_, GenError>(())
+    })?;
 
     Ok(body)
 }
 
-/// Generate a single statement for a trigger body.
+/// Generate a single statement for a trigger body. An INSERT, UPDATE or
+/// DELETE writes a table of `writable`, which holds the tables of the schema
+/// that are not left out to avoid
+/// [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`]. When it holds none, the
+/// statement is a SELECT.
 fn generate_trigger_body_stmt<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
+    writable: &[Table],
 ) -> Result<TriggerStmt, GenError> {
     let body_weights = &generator.policy().trigger_config.body_stmt_weights;
 
@@ -2005,16 +2278,36 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         )
     })?;
 
-    match weights[idx].0 {
-        TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
-            Stmt::Insert(stmt) => Ok(TriggerStmt::Insert(stmt)),
+    let mut kind = weights[idx].0;
+    if !matches!(kind, TriggerBodyStmtKind::Select)
+        && writable.len() < generator.schema().tables.len()
+    {
+        ctx.record_avoided_gap(KnownGap::ReplaceOrUpsertSkipsCheckInSqlite);
+        if writable.is_empty() {
+            kind = TriggerBodyStmtKind::Select;
+        }
+    }
+    let policy = generator.policy();
+    match kind {
+        TriggerBodyStmtKind::Insert => match generate_insert_into_one_of(generator, ctx, writable)?
+        {
+            Stmt::Insert(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                stmt.upsert = without_upsert_in_trigger_body(ctx, policy, stmt.upsert);
+                ctx.remember_trigger_insert_target(stmt.table.clone());
+                Ok(TriggerStmt::Insert(stmt))
+            }
             _ => unreachable!(),
         },
-        TriggerBodyStmtKind::Update => match generate_update(generator, ctx)? {
-            Stmt::Update(stmt) => Ok(TriggerStmt::Update(stmt)),
+        TriggerBodyStmtKind::Update => match generate_update_of_one_of(generator, ctx, writable)? {
+            Stmt::Update(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Update(stmt))
+            }
             _ => unreachable!(),
         },
-        TriggerBodyStmtKind::Delete => match generate_delete(generator, ctx)? {
+        TriggerBodyStmtKind::Delete => match generate_delete_from_one_of(generator, ctx, writable)?
+        {
             Stmt::Delete(stmt) => Ok(TriggerStmt::Delete(stmt)),
             _ => unreachable!(),
         },
@@ -2025,8 +2318,55 @@ fn generate_trigger_body_stmt<C: Capabilities>(
     }
 }
 
+/// `conflict`, or no conflict clause in place of OR REPLACE while the policy
+/// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
+/// A trigger body runs after later statements change the schema, for
+/// example a new foreign key or a new UNIQUE index, so the check of
+/// [`without_conflict_gap`] when the generator writes the body is not
+/// enough.
+pub(super) fn without_replace_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    conflict: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    if matches!(conflict, Some(ConflictClause::Replace)) && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    conflict
+}
+
+/// `upsert`, or no ON CONFLICT clause while the policy avoids
+/// [`KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`]. A trigger
+/// body runs once for each row of the statement that fires it, also in a
+/// transaction that starts after CREATE TRIGGER, so the check of
+/// [`generate_upsert`] when the generator writes the body is not enough. In a
+/// trigger body, DO NOTHING shows the gap too.
+fn without_upsert_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    upsert: Option<UpsertClause>,
+) -> Option<UpsertClause> {
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    if upsert.is_some() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    upsert
+}
+
+/// The qualified name of the table `name` in `database`, as
+/// [`Table::qualified_name`] writes it.
+fn qualified_table_name(database: Option<&str>, name: &str) -> String {
+    match database {
+        Some(db) => format!("{db}.{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// Generate a DROP TRIGGER statement.
-pub fn generate_drop_trigger<C: Capabilities>(
+fn generate_drop_trigger<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -2192,14 +2532,11 @@ fn generate_update_from_where_clause<C: Capabilities>(
     let comparable_pairs: Vec<_> = target_table
         .columns
         .iter()
-        .filter(|target_col| !target_col.data_type.is_array())
         .flat_map(|target_col| {
             from_table
                 .columns
                 .iter()
-                .filter(move |source_col| {
-                    source_col.data_type == target_col.data_type && !source_col.data_type.is_array()
-                })
+                .filter(move |source_col| source_col.data_type == target_col.data_type)
                 .map(move |source_col| (target_col, source_col))
         })
         .collect();
@@ -2235,7 +2572,8 @@ fn generate_update_returning<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Vec<Expr>, GenError> {
-    let columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table = ctx.tables_in_scope()[0].table.clone();
+    let columns = returnable_columns(generator, ctx, &table);
     let qualifier = (generator.policy().dialect == Dialect::Postgres && ctx.has_multiple_tables())
         .then(|| ctx.tables_in_scope()[0].qualifier.clone());
 
@@ -2250,6 +2588,72 @@ fn generate_update_returning<C: Capabilities>(
         exprs.push(Expr::column_ref(ctx, qualifier.clone(), col.name.clone()));
     }
     Ok(exprs)
+}
+
+/// The columns of `table` that the RETURNING of an UPDATE names. While the
+/// policy avoids [`KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite`],
+/// a parent key column whose new value SQLite can convert to the affinity
+/// of a child column is left out.
+fn returnable_columns<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> Vec<ColumnDef> {
+    let gap = KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite;
+    if !generator.policy().avoids(gap) {
+        return table.columns.clone();
+    }
+    let schema = generator.schema();
+    let mut converted: Vec<&String> = Vec::new();
+    for child in &schema.tables {
+        for fk in &child.foreign_keys {
+            if !schema
+                .parent_of(fk)
+                .is_some_and(|parent| same_table(parent, table))
+            {
+                continue;
+            }
+            let Some(parent_columns) = schema.referenced_columns(fk) else {
+                continue;
+            };
+            for (child_name, parent_name) in fk.columns.iter().zip(parent_columns) {
+                let child_column = child.columns.iter().find(|c| &c.name == child_name);
+                let parent_column = table.columns.iter().find(|c| c.name == parent_name);
+                if let (Some(child_column), Some(parent_column)) = (child_column, parent_column)
+                    && converts_parent_value(parent_column.data_type, child_column.data_type)
+                {
+                    converted.push(&parent_column.name);
+                }
+            }
+        }
+    }
+    if converted.is_empty() {
+        return table.columns.clone();
+    }
+    ctx.record_avoided_gap(gap);
+    table
+        .columns
+        .iter()
+        .filter(|c| !converted.contains(&&c.name))
+        .cloned()
+        .collect()
+}
+
+/// Whether SQLite 3.50.2 can convert a new value of a parent key column of
+/// type `parent` to the affinity of its child column of type `child`
+/// ([`KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite`]). The
+/// declared type NULL has NUMERIC affinity. The SQLite of the fuzzer showed
+/// no conversion for an INTEGER or NUMERIC parent column.
+fn converts_parent_value(parent: DataType, child: DataType) -> bool {
+    let numeric_child = matches!(
+        child,
+        DataType::Integer | DataType::Real | DataType::Numeric | DataType::Null
+    );
+    let numeric_parent = matches!(
+        parent,
+        DataType::Integer | DataType::Numeric | DataType::Null
+    );
+    numeric_child && !numeric_parent
 }
 
 // ---- DELETE features ----
@@ -2363,15 +2767,10 @@ fn generate_check_constraint<C: Capabilities>(
             };
             Ok(Some(expr))
         }
-        // Blob, Null, Numeric, Any and array types don't have useful check constraints
-        DataType::Blob
-        | DataType::Null
-        | DataType::Numeric
-        | DataType::Any
-        | DataType::Boolean
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => Ok(None),
+        // Blob, Null, Numeric, Any and Boolean don't have useful check constraints
+        DataType::Blob | DataType::Null | DataType::Numeric | DataType::Any | DataType::Boolean => {
+            Ok(None)
+        }
     }
 }
 
@@ -2391,12 +2790,7 @@ fn generate_gencol_expr<C: Capabilities>(
 ) -> Result<Expr, GenError> {
     let scope_cols: Vec<ColumnDef> = existing_cols
         .iter()
-        .filter(|c| {
-            !matches!(
-                c.data_type,
-                DataType::Blob | DataType::IntegerArray | DataType::RealArray | DataType::TextArray
-            )
-        })
+        .filter(|c| c.data_type != DataType::Blob)
         .map(|c| ColumnDef::new(c.name.clone(), c.data_type))
         .collect();
 
@@ -3081,5 +3475,53 @@ mod tests {
             }
         }
         assert!(rollbacks_to > 0, "no ROLLBACK TO was generated");
+    }
+
+    #[test]
+    fn a_trigger_body_does_not_remember_an_insert_into_a_left_out_table() {
+        // `c` has a SET NULL key to `p`, so no trigger body writes `p`. An
+        // INSERT into `p` that the generator discards must leave no record.
+        let key = ForeignKey {
+            columns: vec!["pid".to_string()],
+            parent_database: None,
+            parent_table: "p".to_string(),
+            parent_columns: vec!["id".to_string()],
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::SetNull,
+            deferred: false,
+        };
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "p",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            ))
+            .table(
+                Table::new(
+                    "c",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer).primary_key(),
+                        ColumnDef::new("pid", DataType::Integer),
+                    ],
+                )
+                .with_foreign_key(key),
+            )
+            .build();
+        let policy = Policy {
+            avoided_gaps: crate::known_gap::AvoidedGaps::all(),
+            ..Policy::default().with_foreign_keys()
+        };
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let config = &generator.policy().trigger_config;
+        let mut inserts = 0;
+        for seed in 0..200 {
+            let mut ctx = Context::new_with_seed(seed);
+            let body = generate_trigger_body(&generator, &mut ctx, config).unwrap();
+            inserts += body
+                .iter()
+                .filter(|stmt| matches!(stmt, TriggerStmt::Insert(_)))
+                .count();
+            assert!(!ctx.trigger_inserts_into("p"), "seed {seed}");
+        }
+        assert!(inserts > 0);
     }
 }

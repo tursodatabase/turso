@@ -68,7 +68,8 @@ impl CursorWork {
 /// load and a store, not an atomic read-modify-write. The atomics only make the type
 /// `Sync`.
 #[derive(Debug, Default)]
-pub struct CursorWorkCounters {
+#[cfg_attr(not(debug_assertions), expect(dead_code))]
+pub(crate) struct CursorWorkCounters {
     #[cfg(debug_assertions)]
     mvcc_entries_examined: AtomicU64,
     #[cfg(debug_assertions)]
@@ -223,11 +224,11 @@ impl<'a> CursorWorkRef<'a> {
         }
     }
 
-    pub(crate) fn is_zero(self) -> bool {
+    pub(super) fn is_zero(self) -> bool {
         self.get() == CursorWork::default()
     }
 
-    pub(crate) fn reset(self) {
+    pub(super) fn reset(self) {
         #[cfg(debug_assertions)]
         for counter in [
             &self.counters.mvcc_entries_examined,
@@ -248,8 +249,8 @@ pub struct HashJoinMetrics {
     // Spill metrics
     pub spill_bytes_written: u64,
     pub spill_chunks: u64,
-    pub spill_max_chunks_per_partition: u64,
-    pub spill_max_partition_bytes: u64,
+    pub(super) spill_max_chunks_per_partition: u64,
+    pub(super) spill_max_partition_bytes: u64,
 
     // Load metrics
     pub load_bytes_read: u64,
@@ -258,12 +259,12 @@ pub struct HashJoinMetrics {
     pub probe_calls: u64,
 
     // Grace hash join metrics
-    pub probe_spill_bytes_written: u64,
-    pub probe_spill_chunks: u64,
+    pub(super) probe_spill_bytes_written: u64,
+    pub(super) probe_spill_chunks: u64,
     pub grace_partitions_processed: u64,
-    pub grace_probe_rows_streamed: u64,
-    pub grace_probe_rows_buffered: u64,
-    pub grace_matches: u64,
+    pub(super) grace_probe_rows_streamed: u64,
+    pub(super) grace_probe_rows_buffered: u64,
+    grace_matches: u64,
 }
 
 impl HashJoinMetrics {
@@ -317,11 +318,11 @@ pub struct StatementMetrics {
     // Execution statistics
     pub vm_steps: u64,
     pub insn_executed: u64,
-    pub reprepares: u64,
+    pub(crate) reprepares: u64,
     /// Number of `Init` instructions executed, as SQLite counts
     /// SQLITE_STMTSTATUS_RUN: one per run plus one per trigger or foreign
     /// key action program started.
-    pub runs: u64,
+    pub(crate) runs: u64,
 
     // Table scan metrics
     pub fullscan_steps: u64,
@@ -329,7 +330,7 @@ pub struct StatementMetrics {
 
     // Sort and filter operations
     pub sort_operations: u64,
-    pub filter_operations: u64,
+    pub(super) filter_operations: u64,
 
     // B-tree operations
     pub btree_seeks: u64,
@@ -516,14 +517,14 @@ impl fmt::Display for StatementMetrics {
 #[derive(Debug, Default, Clone)]
 pub struct ConnectionMetrics {
     /// Total number of statements executed
-    pub total_statements: u64,
+    total_statements: u64,
 
     /// Aggregate metrics from all statements
     pub aggregate: StatementMetrics,
 
     /// High-water marks for monitoring
-    pub max_vm_steps_per_statement: u64,
-    pub max_rows_read_per_statement: u64,
+    max_vm_steps_per_statement: u64,
+    max_rows_read_per_statement: u64,
 }
 
 impl ConnectionMetrics {
@@ -532,7 +533,7 @@ impl ConnectionMetrics {
     }
 
     /// Record a completed statement's metrics (borrows, no clone).
-    pub fn record_statement(&mut self, metrics: &StatementMetrics) {
+    pub(crate) fn record_statement(&mut self, metrics: &StatementMetrics) {
         self.total_statements = self.total_statements.wrapping_add(1);
 
         // Update high-water marks

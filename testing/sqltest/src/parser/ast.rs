@@ -76,7 +76,7 @@ pub enum Capability {
 
 impl Capability {
     /// All known capability variants
-    pub const ALL: &'static [Capability] = &[
+    const ALL: &'static [Capability] = &[
         Capability::Trigger,
         Capability::Strict,
         Capability::MaterializedViews,
@@ -85,7 +85,7 @@ impl Capability {
     ];
 
     /// Get all capabilities as a HashSet (convenience for backends that support everything)
-    pub fn all_set() -> HashSet<Capability> {
+    pub(crate) fn all_set() -> HashSet<Capability> {
         Self::ALL.iter().copied().collect()
     }
 }
@@ -120,11 +120,11 @@ impl FromStr for Capability {
 
 /// A capability requirement with a reason
 #[derive(Debug, Clone, PartialEq)]
-pub struct Requirement {
+pub(crate) struct Requirement {
     /// The required capability
-    pub capability: Capability,
+    pub(crate) capability: Capability,
     /// Reason why this capability is required
-    pub reason: String,
+    pub(crate) reason: String,
 }
 
 /// A complete test file parsed from `.sqltest` format
@@ -134,29 +134,29 @@ pub struct TestFile {
     pub databases: Vec<DatabaseConfig>,
     /// Verify every materialized view against its defining SELECT after each
     /// successful test statement on backends that preserve typed results.
-    pub verify_materialized_views: bool,
+    pub(crate) verify_materialized_views: bool,
     /// Named setup blocks that can be composed
-    pub setups: HashMap<String, Setup>,
+    pub(crate) setups: HashMap<String, Setup>,
     /// Test cases
-    pub tests: Vec<TestCase>,
+    pub(crate) tests: Vec<TestCase>,
     /// Snapshot test cases (for EXPLAIN output)
-    pub snapshots: Vec<SnapshotCase>,
+    pub(crate) snapshots: Vec<SnapshotCase>,
     /// Matrix test cases (cross-product expansions with blessed results)
-    pub matrices: Vec<MatrixCase>,
+    pub(crate) matrices: Vec<MatrixCase>,
     /// Global skip directives that apply to all tests in the file
-    pub global_skip: Vec<Skip>,
+    pub(crate) global_skip: Vec<Skip>,
     /// Global capability requirements that apply to all tests in the file
-    pub global_requires: Vec<Requirement>,
+    pub(crate) global_requires: Vec<Requirement>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Setup {
-    pub sql: String,
-    pub backend: Option<Backend>,
+pub(crate) struct Setup {
+    pub(crate) sql: String,
+    pub(crate) backend: Option<Backend>,
 }
 
 impl Setup {
-    pub fn runs_on(&self, backend: Backend) -> bool {
+    pub(crate) fn runs_on(&self, backend: Backend) -> bool {
         self.backend.is_none_or(|only| only == backend)
     }
 }
@@ -165,52 +165,52 @@ impl Setup {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetupRef {
     /// Name of the setup
-    pub name: String,
+    pub(crate) name: String,
     /// Span of the @setup directive in the source (includes @setup and the name)
-    pub span: Range<usize>,
+    pub(super) span: Range<usize>,
 }
 
 /// Common modifiers shared by test and snapshot cases
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct CaseModifiers {
+pub(crate) struct CaseModifiers {
     /// Setup references with their spans
-    pub setups: Vec<SetupRef>,
+    pub(crate) setups: Vec<SetupRef>,
     /// If set, skip this case (unconditionally or conditionally)
-    pub skip: Vec<Skip>,
+    pub(crate) skip: Vec<Skip>,
     /// If set, only run this case on the specified backend
-    pub backend: Option<Backend>,
+    pub(crate) backend: Option<Backend>,
     /// Required capabilities for this case
-    pub requires: Vec<Requirement>,
+    pub(crate) requires: Vec<Requirement>,
     /// If true, cross-check the resulting database file with another binary's
     /// `PRAGMA integrity_check` after the test passes.
-    pub cross_check_integrity: bool,
+    pub(crate) cross_check_integrity: bool,
 }
 
 /// A snapshot test case (for EXPLAIN output)
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotCase {
     /// Unique name for this snapshot test
-    pub name: String,
+    pub(crate) name: String,
     /// Span of the snapshot name in the source
-    pub name_span: Range<usize>,
+    pub(super) name_span: Range<usize>,
     /// SQL to execute (EXPLAIN will be prepended)
-    pub sql: String,
+    pub(crate) sql: String,
     /// If true, only run EXPLAIN QUERY PLAN (no bytecode).
     /// Set by the `snapshot-eqp` directive.
-    pub eqp_only: bool,
+    pub(crate) eqp_only: bool,
     /// Include bundled SQLite's EXPLAIN output and an opcode diff.
-    pub sqlite_reference: bool,
+    pub(crate) sqlite_reference: bool,
     /// Common modifiers (setups, skip, backend, requires)
-    pub modifiers: CaseModifiers,
+    pub(crate) modifiers: CaseModifiers,
 }
 
 /// A matrix variable: a substitution name plus the values it expands over.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatrixVar {
+pub(super) struct MatrixVar {
     /// Name referenced in the SQL template as `$name`
-    pub name: String,
+    pub(super) name: String,
     /// Values the variable iterates over (may include the empty string)
-    pub values: Vec<String>,
+    pub(super) values: Vec<String>,
 }
 
 /// A matrix test case: one SQL template expanded over the cross-product of
@@ -219,33 +219,33 @@ pub struct MatrixVar {
 /// time: Turso and the bundled SQLite oracle must produce the same rows,
 /// or both must reject the statement.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatrixCase {
+pub(crate) struct MatrixCase {
     /// Base name for the expansions
-    pub name: String,
+    pub(super) name: String,
     /// Span of the matrix name in the source
-    pub name_span: Range<usize>,
+    pub(super) name_span: Range<usize>,
     /// SQL template with `$name` substitution points
-    pub sql_template: String,
+    pub(super) sql_template: String,
     /// Variables, in declaration order (also the order of name suffixes)
-    pub vars: Vec<MatrixVar>,
+    pub(super) vars: Vec<MatrixVar>,
     /// Common modifiers (setups, skip, backend, requires)
-    pub modifiers: CaseModifiers,
+    pub(crate) modifiers: CaseModifiers,
 }
 
 /// One expansion of a matrix case: a concrete name and SQL.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatrixExpansion {
+pub(crate) struct MatrixExpansion {
     /// Generated case name, e.g. `frame-sum[rows][1-preceding][current-row]`
-    pub name: String,
+    pub(crate) name: String,
     /// SQL with all variables substituted
-    pub sql: String,
+    pub(crate) sql: String,
 }
 
 impl MatrixCase {
     /// Expand the cross-product of all variables into concrete cases.
     /// Substitution replaces longer variable names first so `$start` is
     /// never clobbered by a variable named `$s`.
-    pub fn expand(&self) -> Vec<MatrixExpansion> {
+    pub(crate) fn expand(&self) -> Vec<MatrixExpansion> {
         let mut order: Vec<usize> = (0..self.vars.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.vars[i].name.len()));
 
@@ -282,7 +282,7 @@ impl MatrixCase {
     }
 
     /// Total number of expansions this matrix produces.
-    pub fn expansion_count(&self) -> usize {
+    pub(super) fn expansion_count(&self) -> usize {
         self.vars.iter().map(|v| v.values.len().max(1)).product()
     }
 }
@@ -314,32 +314,32 @@ fn slug(value: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestCase {
     /// Unique name for this test
-    pub name: String,
+    pub(crate) name: String,
     /// Span of the test name in the source
-    pub name_span: Range<usize>,
+    pub(super) name_span: Range<usize>,
     /// SQL to execute
-    pub sql: String,
+    pub(crate) sql: String,
     /// Expected results (with optional backend-specific overrides)
-    pub expectations: Expectations,
+    pub(crate) expectations: Expectations,
     /// The label of a gap test, from `@compat-gap "<kind>:<object>"`. A gap test
     /// records a known difference between tursopg and PostgreSQL.
-    pub gap: Option<String>,
+    pub(crate) gap: Option<String>,
     /// Common modifiers (setups, skip, backend, requires)
-    pub modifiers: CaseModifiers,
+    pub(crate) modifiers: CaseModifiers,
 }
 
 /// Skip configuration for a test
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skip {
     /// The reason for skipping
-    pub reason: String,
+    pub(crate) reason: String,
     /// Optional condition for skipping (if None, always skip)
-    pub condition: Option<SkipCondition>,
+    pub(crate) condition: Option<SkipCondition>,
 }
 
 /// Conditions for skipping a test
 #[derive(Debug, Clone, PartialEq)]
-pub enum SkipCondition {
+pub(crate) enum SkipCondition {
     /// Skip when MVCC mode is enabled
     Mvcc,
     /// Skip when running against the sqlite CLI backend
@@ -371,7 +371,7 @@ pub enum Expectation {
 
 impl Expectation {
     /// SQLSTATE that this expectation requires, if any
-    pub fn sqlstate(&self) -> Option<&str> {
+    pub(crate) fn sqlstate(&self) -> Option<&str> {
         match self {
             Expectation::Error { sqlstate, .. } => sqlstate.as_deref(),
             _ => None,
@@ -383,9 +383,9 @@ impl Expectation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expectations {
     /// Default expectation used when no backend-specific override exists
-    pub default: Expectation,
+    pub(crate) default: Expectation,
     /// Backend-specific expectation overrides
-    pub overrides: HashMap<Backend, Expectation>,
+    pub(crate) overrides: HashMap<Backend, Expectation>,
 }
 
 impl Expectations {
@@ -398,7 +398,7 @@ impl Expectations {
     }
 
     /// Get the expectation for a specific backend
-    pub fn for_backend(&self, backend: Backend) -> &Expectation {
+    pub(crate) fn for_backend(&self, backend: Backend) -> &Expectation {
         self.overrides.get(&backend).unwrap_or(&self.default)
     }
 }
@@ -429,7 +429,7 @@ pub enum DatabaseLocation {
 
 impl DatabaseConfig {
     /// Check if this is a writable database (memory or temp)
-    pub fn is_writable(&self) -> bool {
+    pub(crate) fn is_writable(&self) -> bool {
         !self.readonly
             && matches!(
                 self.location,

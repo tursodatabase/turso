@@ -40,7 +40,7 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   23  NoConflict      2  27  16  1        0  key=r[16..16]
   24  IdxRowId        2  18   0           0  r[18]=cursor 2.rowid
   25  Eq              4  18  27  Binary   0  if r[4]==r[18] goto 27
-  26  Halt         2067   0   0  t.e      0
+  26  Halt         2067   0   0  t.e      0  ABORT
   27  IfNullRow       0  30  19           0  if 0.nullRow then r[19]=NULL, goto 30
   28  ColumnRange     0   1  21  2        0  r[21..22]=t.a..b
   29  Add            21  22  19           0  r[19]=r[21]+r[22]

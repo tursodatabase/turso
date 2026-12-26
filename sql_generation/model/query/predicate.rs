@@ -48,7 +48,7 @@ impl Predicate {
         }
     }
 
-    pub fn or(predicates: Vec<Predicate>) -> Self {
+    pub(crate) fn or(predicates: Vec<Predicate>) -> Self {
         if predicates.is_empty() {
             Self::false_()
         } else if predicates.len() == 1 {
@@ -83,7 +83,7 @@ impl Predicate {
         Self(ast::Expr::Literal(val.into()))
     }
 
-    pub fn parens(self) -> Self {
+    pub(crate) fn parens(self) -> Self {
         let expr = ast::Expr::Parenthesized(vec![Box::new(self.0)]);
         Self(expr)
     }

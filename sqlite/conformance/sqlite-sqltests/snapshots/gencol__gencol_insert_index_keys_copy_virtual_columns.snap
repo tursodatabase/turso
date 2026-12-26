@@ -34,12 +34,12 @@ addr  opcode         p1  p2  p3  p4    p5  comment
   17  Copy            4  11   0         0  r[11]=r[4]
   18  Multiply       11  12   7         0  r[7]=r[11]*r[12]
   19  NotExists       2  21   2         0
-  20  Halt         1555   0   0  t.id   0
+  20  Halt         1555   0   0  t.id   0  ABORT
   21  Copy            7  13   0         0  r[13]=r[7]
   22  Copy            2  14   0         0  r[14]=r[2]
   23  Affinity       13   1   0         0  r[13..14] = A
   24  NoConflict      1  26  13  1      0  key=r[13..13]
-  25  Halt         2067   0   0  t.e    0
+  25  Halt         2067   0   0  t.e    0  ABORT
   26  MakeRecord      3   3   8         0  r[8]=mkrec(r[3..5])
   27  Copy            6  15   0         0  r[15]=r[6]
   28  Copy            2  16   0         0  r[16]=r[2]

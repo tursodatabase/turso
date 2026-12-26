@@ -1,0 +1,63 @@
+# boolean_to_int / int_to_boolean: the stored form of a boolean and its text.
+# These functions do not exist in SQLite, so they live in turso-sqltests.
+@database :memory:
+
+test boolean-to-int-of-text {
+    SELECT boolean_to_int('true'), boolean_to_int('F'), boolean_to_int('on'), boolean_to_int('0');
+}
+expect {
+    1|0|1|0
+}
+
+test boolean-to-int-of-integer {
+    SELECT boolean_to_int(1), boolean_to_int(0);
+}
+expect {
+    1|0
+}
+
+test boolean-to-int-of-null {
+    SELECT boolean_to_int(NULL);
+}
+expect {
+
+}
+
+test boolean-to-int-of-another-integer {
+    SELECT boolean_to_int(2);
+}
+expect error {
+    invalid input for type boolean: "2"
+}
+
+test boolean-to-int-of-another-text {
+    SELECT boolean_to_int('maybe');
+}
+expect error {
+    invalid input for type boolean: "maybe"
+}
+
+test int-to-boolean {
+    SELECT int_to_boolean(0), int_to_boolean(1), int_to_boolean(7);
+}
+expect {
+    false|true|true
+}
+
+test int-to-boolean-of-null {
+    SELECT int_to_boolean(NULL);
+}
+expect {
+
+}
+
+# An index can call the function, and a write to its table computes the key.
+test index-on-boolean-to-int {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(boolean_to_int(a));
+    INSERT INTO t VALUES ('true'), (0);
+    SELECT a FROM t WHERE boolean_to_int(a) = 1;
+}
+expect {
+    true
+}

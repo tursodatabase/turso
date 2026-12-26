@@ -477,7 +477,7 @@ fn emit_deduplicating_set_op(
             start_reg: to_u32(key_start),
             count: to_u32(k + 1),
             dest_reg: to_u32(c_index_record_reg),
-            index_name: Some(state_index.name.as_str().to_string()),
+            index_name: Some(state_index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -584,7 +584,7 @@ fn emit_deduplicating_set_op(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: state_cursor_id,
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_int(0, v_new_reg);
@@ -668,7 +668,7 @@ fn emit_deduplicating_set_op(
                 start_reg: to_u32(index_key_start),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(c_index_record_reg),
-                index_name: Some(state_index.name.as_str().to_string()),
+                index_name: Some(state_index.name.as_str().into()),
                 affinity_str: None,
             });
             program.emit_insn(Insn::IdxInsert {
@@ -697,7 +697,7 @@ fn emit_deduplicating_set_op(
             key_reg: c_srid_reg,
             record_reg: c_state_record_reg,
             flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
         });
 
         // Publish the change of the view row: retract the old shown values
@@ -821,13 +821,13 @@ fn emit_deduplicating_set_op(
             key_reg: a_srid_reg,
             record_reg: a_state_record_reg,
             flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-            table_name: append_table_name.clone(),
+            table_name: append_table_name.as_str().into(),
         });
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(akey_start),
             count: 3,
             dest_reg: to_u32(a_index_record_reg),
-            index_name: Some(append_index.name.as_str().to_string()),
+            index_name: Some(append_index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -885,7 +885,7 @@ fn emit_deduplicating_set_op(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: append_cursor_id,
-            table_name: append_table_name.clone(),
+            table_name: append_table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Goto {
@@ -915,7 +915,7 @@ fn emit_deduplicating_set_op(
             key_reg: a_srid_reg,
             record_reg: a_state_record_reg,
             flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-            table_name: append_table_name.clone(),
+            table_name: append_table_name.as_str().into(),
         });
 
         program.preassign_label_to_next_insn(m_emit_label);
@@ -1021,8 +1021,10 @@ fn emit_deduplicating_set_op(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!("materialized view {view_name} state is corrupted"),
-        on_error: None,
+        description: compact_str::format_compact!(
+            "materialized view {view_name} state is corrupted"
+        ),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);

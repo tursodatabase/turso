@@ -3701,10 +3701,12 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
             };
 
             // Use pragma table_info to get column information
-            match db_inner
-                .conn
-                .pragma_query(&format!("table_info({table_name})"))
-            {
+            // The name is quoted, so that a reserved word such as "union" is
+            // read as a name.
+            match db_inner.conn.pragma_query(&format!(
+                "table_info(\"{}\")",
+                table_name.replace('"', "\"\"")
+            )) {
                 Ok(rows) => {
                     let mut found_column = false;
                     for row in rows {
@@ -3790,8 +3792,8 @@ fn limbo_err_code(err: &LimboError) -> i32 {
     match err {
         LimboError::Corrupt(..) => SQLITE_CORRUPT,
         LimboError::NotADB => SQLITE_NOTADB,
-        // A Raise is a constraint error that carries its own conflict
-        // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
+        // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
+        // reports it as SQLITE_CONSTRAINT.
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
         err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
         LimboError::DatatypeMismatch => SQLITE_MISMATCH,

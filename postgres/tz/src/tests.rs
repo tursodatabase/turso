@@ -1,5 +1,5 @@
 use crate::civil::{days_from_civil, SECONDS_PER_DAY};
-use crate::{lookup, zone, Offset, Zone};
+use crate::{lookup, zone, zones, AbbreviationMeaning, Offset, Zone};
 
 fn instant(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
     days_from_civil(year, month, day) * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second
@@ -286,4 +286,181 @@ fn an_abbreviation_has_the_meaning_it_had_around_the_instant() {
         Some((2 * 3600 + 30 * 60 + 17, false))
     );
     assert_eq!(meaning("XYZ", summer_2026), None);
+}
+
+/// An abbreviation, its offset from UTC in seconds and whether it is daylight time.
+type AbbreviationRow<'a> = (&'a str, i32, bool);
+
+/// The rows of `select abbrev, extract(epoch from utc_offset), is_dst from pg_timezone_abbrevs_zone()` in PostgreSQL 18 with the zone as `TimeZone`, at the instant 1797316611 (2026-12-15 06:36:51 UTC). That function has the abbreviations of the zone in the order of PostgreSQL's list, with what each means at the instant. It leaves out an abbreviation that has a character that is not a letter.
+const ABBREVIATIONS: &[(&str, &[AbbreviationRow<'static>])] = &[
+    (
+        "America/New_York",
+        &[
+            ("LMT", -17762, false),
+            ("EDT", -14400, true),
+            ("EST", -18000, false),
+            ("EWT", -14400, true),
+            ("EPT", -14400, true),
+        ],
+    ),
+    (
+        "America/Anchorage",
+        &[
+            ("LMT", -35976, false),
+            ("AST", -36000, false),
+            ("AWT", -32400, true),
+            ("APT", -32400, true),
+            ("AHST", -36000, false),
+            ("AHDT", -32400, true),
+            ("YST", -32400, false),
+            ("AKDT", -28800, true),
+            ("AKST", -32400, false),
+        ],
+    ),
+    (
+        "Australia/Lord_Howe",
+        &[("LMT", 38180, false), ("AEST", 36000, false)],
+    ),
+    (
+        "Europe/London",
+        &[
+            ("LMT", -75, false),
+            ("BST", 3600, true),
+            ("GMT", 0, false),
+            ("BDST", 7200, true),
+        ],
+    ),
+    (
+        "Europe/Dublin",
+        &[
+            ("LMT", -1521, false),
+            ("DMT", -1521, false),
+            ("IST", 3600, false),
+            ("BST", 3600, true),
+            ("GMT", 0, true),
+        ],
+    ),
+    (
+        "Asia/Kolkata",
+        &[
+            ("LMT", 21208, false),
+            ("HMT", 21200, false),
+            ("MMT", 19270, false),
+            ("IST", 19800, false),
+        ],
+    ),
+    ("Etc/UTC", &[("UTC", 0, false)]),
+    ("Africa/Casablanca", &[("LMT", -1820, false)]),
+    ("FOO5BAR", &[("FOO", -18000, false), ("BAR", -14400, true)]),
+    ("XYZ-3", &[("XYZ", 10800, false)]),
+    (
+        "XXX3YYY,0/0,J365/25",
+        &[("XXX", -10800, false), ("YYY", -7200, true)],
+    ),
+    (
+        "AAA-10BBB,M10.1.0,M4.1.0/3",
+        &[("AAA", 36000, false), ("BBB", 39600, true)],
+    ),
+    ("<+05>-5<+06>,M3.5.0,M10.5.0", &[]),
+    (
+        "EST5EDT,M3.2.0,M11.1.0",
+        &[("EST", -18000, false), ("EDT", -14400, true)],
+    ),
+];
+
+#[test]
+fn the_abbreviations_of_a_zone_are_those_of_postgres_in_its_order() {
+    let now = 1797316611;
+    for (name, expected) in ABBREVIATIONS {
+        let found = lookup(name).unwrap_or_else(|| panic!("{name} is a zone"));
+        let zone = found.zone();
+        let rows: Vec<AbbreviationRow> = zone
+            .abbreviations()
+            .filter(|abbreviation| abbreviation.bytes().all(|b| b.is_ascii_uppercase()))
+            .filter_map(|abbreviation| {
+                let offset = zone.offset_of_abbreviation(abbreviation, now)?;
+                Some((abbreviation, offset.utc_offset, offset.is_dst))
+            })
+            .collect();
+        assert_eq!(rows, *expected, "{name}");
+    }
+}
+
+// PostgreSQL shows no such abbreviation in `pg_timezone_abbrevs_zone()`, so the places of these in the order are those of the file of the zone.
+#[test]
+fn the_abbreviations_have_those_that_are_not_letters() {
+    let abbreviations = |name: &str| -> Vec<&str> { named(name).abbreviations().collect() };
+    assert_eq!(
+        abbreviations("Australia/Lord_Howe"),
+        ["LMT", "AEST", "+1130", "+1030", "+11"]
+    );
+    let posix = lookup("<+05>-5<+06>,M3.5.0,M10.5.0").unwrap();
+    assert_eq!(
+        posix.zone().abbreviations().collect::<Vec<_>>(),
+        ["+05", "+06"]
+    );
+}
+
+// In PostgreSQL 18 with `TimeZone` Europe/Dublin, `1917-07-01 12:00 IST` is 11:25:21 UTC and `2020-07-01 12:00 IST` is 11:00:00 UTC: IST has two meanings there. With America/New_York, `2020-07-01 12:00 EST` is 17:00:00 UTC, `1900-07-01 12:00 EDT` is 16:00:00 UTC and `2020-07-01 12:00 LMT` is 16:56:02 UTC.
+#[test]
+fn an_abbreviation_has_one_meaning_or_more_in_a_zone() {
+    let dublin = named("Europe/Dublin");
+    assert_eq!(
+        dublin.abbreviation_meaning("IST"),
+        Some(AbbreviationMeaning::Varying)
+    );
+    let meaning_at = |utc: i64| {
+        let offset = dublin.offset_of_abbreviation("IST", utc).unwrap();
+        (offset.utc_offset, offset.is_dst)
+    };
+    assert_eq!(
+        meaning_at(instant(1917, 7, 1, 12, 0, 0)),
+        (34 * 60 + 39, true)
+    );
+    assert_eq!(meaning_at(instant(2020, 7, 1, 12, 0, 0)), (3600, false));
+
+    let new_york = named("America/New_York");
+    let fixed =
+        |utc_offset: i32, is_dst: bool| Some(AbbreviationMeaning::Fixed { utc_offset, is_dst });
+    assert_eq!(new_york.abbreviation_meaning("EST"), fixed(-18000, false));
+    assert_eq!(new_york.abbreviation_meaning("EDT"), fixed(-14400, true));
+    assert_eq!(new_york.abbreviation_meaning("LMT"), fixed(-17762, false));
+    assert_eq!(new_york.abbreviation_meaning("PST"), None);
+    assert_eq!(new_york.abbreviation_meaning("est"), None);
+    // An abbreviation that is the end of another one is not one of the list.
+    assert_eq!(new_york.abbreviation_meaning("ST"), None);
+}
+
+#[test]
+fn a_zone_has_a_single_offset_when_all_its_types_have_it() {
+    assert_eq!(named("Etc/UTC").single_utc_offset(), Some(0));
+    assert_eq!(named("Etc/GMT+12").single_utc_offset(), Some(-12 * 3600));
+    assert_eq!(named("Asia/Kolkata").single_utc_offset(), None);
+    assert_eq!(named("America/New_York").single_utc_offset(), None);
+    assert_eq!(
+        lookup("XYZ-3").unwrap().zone().single_utc_offset(),
+        Some(10800)
+    );
+    assert_eq!(lookup("FOO5BAR").unwrap().zone().single_utc_offset(), None);
+}
+
+#[test]
+fn the_zones_are_all_the_names_of_the_database() {
+    let names: Vec<&str> = zones().map(|named| named.name).collect();
+    for name in [
+        "America/New_York",
+        "Etc/UTC",
+        "UTC",
+        "US/Eastern",
+        "Factory",
+    ] {
+        assert!(names.contains(&name), "{name}");
+    }
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len());
+    for named in zones() {
+        assert!(std::ptr::eq(named.zone, zone(named.name).unwrap().zone));
+    }
 }

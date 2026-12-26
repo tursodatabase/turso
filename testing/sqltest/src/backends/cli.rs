@@ -41,7 +41,7 @@ pub struct CliBackend {
 
 impl CliBackend {
     /// Create a new CLI backend with the given binary path
-    pub fn new(binary_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(binary_path: impl Into<PathBuf>) -> Self {
         let binary_path = binary_path.into();
         let is_sqlite = binary_path
             .file_name()
@@ -65,19 +65,22 @@ impl CliBackend {
     }
 
     /// Set the timeout for query execution
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     /// Set the default database resolver
-    pub fn with_default_db_resolver(mut self, resolver: Arc<dyn DefaultDatabaseResolver>) -> Self {
+    pub(crate) fn with_default_db_resolver(
+        mut self,
+        resolver: Arc<dyn DefaultDatabaseResolver>,
+    ) -> Self {
         self.default_db_resolver = Some(resolver);
         self
     }
 
     /// Enable MVCC mode (experimental journal mode)
-    pub fn with_mvcc(mut self, mvcc: bool) -> Self {
+    pub(crate) fn with_mvcc(mut self, mvcc: bool) -> Self {
         self.mvcc = mvcc;
         self
     }
@@ -152,7 +155,7 @@ impl SqlBackend for CliBackend {
 }
 
 /// A database instance that executes SQL via CLI subprocess
-pub struct CliDatabaseInstance {
+struct CliDatabaseInstance {
     binary_path: PathBuf,
     working_dir: Option<PathBuf>,
     db_path: String,

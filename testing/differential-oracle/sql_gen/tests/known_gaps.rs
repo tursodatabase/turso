@@ -4,12 +4,13 @@
 use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
+    generate_create_trigger, generate_drop_table, generate_statement,
 };
 use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
 use sql_gen::{
     AvoidedGaps, ColumnDef, Context, DataType, Dialect, FkAction, ForeignKey, Full, Index,
-    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, Table,
+    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table,
 };
 
 const SEEDS: std::ops::Range<u64> = 0..300;
@@ -349,48 +350,16 @@ fn children_hold_every_parent_value_while_the_gap_is_avoided() {
     assert!(narrow_children(AvoidedGaps::none()).0 > 0);
 }
 
-#[test]
-fn no_foreign_key_references_a_same_name_table_while_the_gap_is_avoided() {
-    let schema = SchemaBuilder::new()
-        .database("auth")
-        .table(
-            Table::new(
-                "shared",
-                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
-            )
-            .in_database("auth"),
-        )
-        .build();
-    let same_name_parents = |avoided| {
-        let mut policy = postgres_foreign_keys(avoided);
-        policy.foreign_key_config.self_reference_probability = 0.0;
-        policy.postgres_config.same_name_table_probability = 1.0;
-        let (statements, count) = generate_all(
-            &schema,
-            policy,
-            KnownGap::TursopgConfusesSameNameTablesInJoin,
-            generate_create_table,
-        );
-        let same_name = created_tables(&statements)
-            .filter(|create| create.table == "shared")
-            .flat_map(|create| &create.columns)
-            .filter(|column| {
-                column.references.as_ref().is_some_and(|references| {
-                    references.parent_table == "shared"
-                        && references.parent_schema.as_deref() == Some("auth")
-                })
-            })
-            .count();
-        (same_name, count)
-    };
-    let (same_name, count) = same_name_parents(AvoidedGaps::all());
-    assert_eq!(same_name, 0);
-    assert!(count > 0);
-    assert!(same_name_parents(AvoidedGaps::none()).0 > 0);
+/// Whether a foreign key action changes or deletes the child rows.
+fn changes_children(action: Option<FkAction>) -> bool {
+    matches!(
+        action,
+        Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault)
+    )
 }
 
 #[test]
-fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
+fn no_restrict_key_shares_its_parent_with_an_action_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(
             "p",
@@ -400,13 +369,7 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
             ],
         ))
         .build();
-    let changes_children = |action: Option<FkAction>| {
-        matches!(
-            action,
-            Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault)
-        )
-    };
-    let late_restricts = |avoided| {
+    let paired_restricts = |avoided| {
         let mut policy = postgres_foreign_keys(avoided);
         policy.foreign_key_config.column_constraint_probability = 0.5;
         policy.foreign_key_config.max_per_table = 3;
@@ -417,7 +380,8 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
             KnownGap::TursopgChecksRestrictFirst,
             generate_create_table,
         );
-        let late = created_tables(&statements)
+        // Keys before and after the RESTRICT key count alike.
+        let paired = created_tables(&statements)
             .filter(|create| {
                 let keys = foreign_keys(create);
                 keys.iter().enumerate().any(|(index, key)| {
@@ -425,22 +389,187 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
                     events.iter().enumerate().any(|(event, action)| {
                         *action == Some(FkAction::Restrict)
                             && (key.parent_table == create.table
-                                || keys[..index].iter().any(|earlier| {
-                                    earlier.parent_table == key.parent_table
+                                || keys.iter().enumerate().any(|(other_index, other)| {
+                                    other_index != index
+                                        && other.parent_table == key.parent_table
                                         && changes_children(
-                                            [earlier.on_delete, earlier.on_update][event],
+                                            [other.on_delete, other.on_update][event],
                                         )
                                 }))
                     })
                 })
             })
             .count();
-        (late, count)
+        (paired, count)
     };
-    let (late, count) = late_restricts(AvoidedGaps::all());
-    assert_eq!(late, 0);
+    let (paired, count) = paired_restricts(AvoidedGaps::all());
+    assert_eq!(paired, 0);
     assert!(count > 0);
-    assert!(late_restricts(AvoidedGaps::none()).0 > 0);
+    assert!(paired_restricts(AvoidedGaps::none()).0 > 0);
+}
+
+/// A table `p`, and a table `b` with an ON DELETE CASCADE key to `p`. So a
+/// DELETE of `p` can also delete the rows of a table with an ON DELETE
+/// CASCADE key to `b`.
+fn cascade_chain_start() -> Schema {
+    SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+        ))
+        .table(
+            Table::new(
+                "b",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("pid", DataType::Integer),
+                ],
+            )
+            .with_foreign_key(ForeignKey {
+                columns: vec!["pid".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec!["id".to_string()],
+                on_delete: FkAction::Cascade,
+                on_update: FkAction::NoAction,
+                deferred: false,
+            }),
+        )
+        .build()
+}
+
+/// The number of new tables, one for each seed after
+/// [`cascade_chain_start`], with a key to `p` whose ON DELETE action is
+/// `checked`, and an ON DELETE CASCADE key to `b`; and the number of
+/// changes that avoiding `gap` made.
+fn checked_cascade_chains(
+    avoided: AvoidedGaps,
+    gap: KnownGap,
+    checked: fn(Option<FkAction>) -> bool,
+) -> (usize, usize) {
+    let mut policy = postgres_foreign_keys(avoided);
+    policy.foreign_key_config.self_reference_probability = 0.0;
+    policy.foreign_key_config.max_per_table = 3;
+    policy.foreign_key_config.restrict_cascade_pair_probability = 0.8;
+    let (statements, count) =
+        generate_all(&cascade_chain_start(), policy, gap, generate_create_table);
+    let chained = created_tables(&statements)
+        .filter(|create| {
+            let keys = foreign_keys(create);
+            keys.iter()
+                .any(|key| key.parent_table == "p" && checked(key.on_delete))
+                && keys
+                    .iter()
+                    .any(|key| key.parent_table == "b" && key.on_delete == Some(FkAction::Cascade))
+        })
+        .count();
+    (chained, count)
+}
+
+#[test]
+fn no_restrict_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
+    let gap = KnownGap::TursopgChecksRestrictFirst;
+    let restrict = |action| action == Some(FkAction::Restrict);
+    let (chained, count) = checked_cascade_chains(AvoidedGaps::all(), gap, restrict);
+    assert_eq!(chained, 0);
+    assert!(count > 0);
+    assert!(checked_cascade_chains(AvoidedGaps::none(), gap, restrict).0 > 0);
+}
+
+/// Whether an ON DELETE action makes PostgreSQL check the key when its RI
+/// trigger runs: NO ACTION, written or left out, and SET DEFAULT.
+fn checks_on_delete(action: Option<FkAction>) -> bool {
+    matches!(
+        action,
+        None | Some(FkAction::NoAction | FkAction::SetDefault)
+    )
+}
+
+#[test]
+fn no_no_action_key_shares_its_parent_with_a_cascade_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("code", DataType::Text).unique(),
+            ],
+        ))
+        .build();
+    let paired_checks = |avoided| {
+        let mut policy = postgres_foreign_keys(avoided);
+        policy.foreign_key_config.column_constraint_probability = 0.5;
+        policy.foreign_key_config.max_per_table = 3;
+        policy.foreign_key_config.restrict_cascade_pair_probability = 0.8;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::TursopgChecksNoActionAtStatementEnd,
+            generate_create_table,
+        );
+        // Keys before and after the checked key count alike, and a key to
+        // the table itself pairs with any CASCADE key of the table.
+        let paired = created_tables(&statements)
+            .filter(|create| {
+                let keys = foreign_keys(create);
+                keys.iter().any(|key| {
+                    checks_on_delete(key.on_delete)
+                        && keys.iter().any(|other| {
+                            other.on_delete == Some(FkAction::Cascade)
+                                && (other.parent_table == key.parent_table
+                                    || key.parent_table == create.table)
+                        })
+                })
+            })
+            .count();
+        (paired, count)
+    };
+    let (paired, count) = paired_checks(AvoidedGaps::all());
+    assert_eq!(paired, 0);
+    assert!(count > 0);
+    assert!(paired_checks(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_no_action_key_to_a_parent_that_cascades_to_its_child_while_the_gap_is_avoided() {
+    let gap = KnownGap::TursopgChecksNoActionAtStatementEnd;
+    let (chained, count) = checked_cascade_chains(AvoidedGaps::all(), gap, checks_on_delete);
+    assert_eq!(chained, 0);
+    assert!(count > 0);
+    assert!(checked_cascade_chains(AvoidedGaps::none(), gap, checks_on_delete).0 > 0);
+}
+
+#[test]
+fn no_key_to_its_own_table_has_an_update_action_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "p",
+            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+        ))
+        .build();
+    let acting_self_references = |avoided| {
+        let mut policy = postgres_foreign_keys(avoided);
+        policy.foreign_key_config.self_reference_probability = 0.8;
+        policy.foreign_key_config.max_per_table = 3;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::TursopgRunsKeyActionsPerRow,
+            generate_create_table,
+        );
+        let acting = created_tables(&statements)
+            .flat_map(|create| {
+                foreign_keys(create).into_iter().filter(|key| {
+                    key.parent_table == create.table && changes_children(key.on_update)
+                })
+            })
+            .count();
+        (acting, count)
+    };
+    let (acting, count) = acting_self_references(AvoidedGaps::all());
+    assert_eq!(acting, 0);
+    assert!(count > 0);
+    assert!(acting_self_references(AvoidedGaps::none()).0 > 0);
 }
 
 /// The INSERTs into `table` with `clause` (`OR REPLACE`, ...) that the
@@ -514,11 +643,6 @@ fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
             "strict_table",
             "OR IGNORE",
         ),
-        (
-            KnownGap::OrRollbackRollsBackOnTypeError,
-            "strict_table",
-            "OR ROLLBACK",
-        ),
     ];
     for (gap, table, clause) in cases {
         let (written, count) = inserts_with_clause(AvoidedGaps::all(), gap, table, clause);
@@ -529,60 +653,539 @@ fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
     }
 }
 
-#[test]
-fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoided() {
-    // `child` has a SET NULL key and a trigger, whose writes to `parent`
-    // can fire the action.
-    let schema = SchemaBuilder::new()
-        .table(Table::new(
-            "parent",
-            vec![ColumnDef::new("id", DataType::Integer).primary_key()],
-        ))
-        .table(
-            Table::new(
-                "child",
-                vec![
-                    ColumnDef::new("id", DataType::Integer).primary_key(),
-                    ColumnDef::new("p", DataType::Integer),
-                ],
-            )
-            .with_foreign_key(ForeignKey {
-                columns: vec!["p".to_string()],
-                parent_database: None,
-                parent_table: "parent".to_string(),
-                parent_columns: vec!["id".to_string()],
-                on_delete: FkAction::NoAction,
-                on_update: FkAction::SetNull,
-                deferred: false,
-            }),
+/// `q`, its CASCADE child `p`, the SET NULL child `c` of `p`, and `o`,
+/// which no key uses. A write to `q` or `p` changes the parent table of
+/// the SET NULL key.
+fn set_null_chain() -> SchemaBuilder {
+    let key = |column: &str, parent: &str, on_delete, on_update| ForeignKey {
+        columns: vec![column.to_string()],
+        parent_database: None,
+        parent_table: parent.to_string(),
+        parent_columns: vec!["id".to_string()],
+        on_delete,
+        on_update,
+        deferred: false,
+    };
+    let table = |name: &str, column: &str| {
+        Table::new(
+            name,
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new(column, DataType::Integer),
+            ],
         )
-        .trigger(Trigger::new("child_trigger", "child"))
+    };
+    SchemaBuilder::new()
+        .table(table("q", "v"))
+        .table(table("p", "qid").with_foreign_key(key(
+            "qid",
+            "q",
+            FkAction::Cascade,
+            FkAction::NoAction,
+        )))
+        .table(table("c", "pid").with_foreign_key(key(
+            "pid",
+            "p",
+            FkAction::NoAction,
+            FkAction::SetNull,
+        )))
+        .table(table("o", "v"))
+}
+
+/// Whether `sql` has a statement that inserts into, updates or deletes
+/// from the table `table`.
+fn writes_table(sql: &str, table: &str) -> bool {
+    [
+        format!("INTO {table} "),
+        format!("UPDATE {table} "),
+        format!("DELETE FROM {table} "),
+        format!("DELETE FROM {table};"),
+    ]
+    .iter()
+    .any(|pattern| sql.contains(pattern.as_str()))
+}
+
+#[test]
+fn no_trigger_body_changes_the_parent_of_a_set_null_key_while_the_gap_is_avoided() {
+    // In SQLite, a write to `p` or `q` in a trigger body compiles the SET
+    // NULL action of `c`, and a later check of that key in the same
+    // statement can then read the action as the program that it is in.
+    let schema = set_null_chain().build();
+    let hiding_triggers = |avoided| {
+        let (statements, count) = generate_all(
+            &schema,
+            Policy {
+                avoided_gaps: avoided,
+                ..Policy::default().with_foreign_keys()
+            },
+            KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
+            generate_create_trigger,
+        );
+        let hiding = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| {
+                let body = sql.split_once(" BEGIN ").map_or("", |(_, body)| body);
+                writes_table(body, "p") || writes_table(body, "q")
+            })
+            .count();
+        let other_writes = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| {
+                let body = sql.split_once(" BEGIN ").map_or("", |(_, body)| body);
+                writes_table(body, "c") || writes_table(body, "o")
+            })
+            .count();
+        (hiding, other_writes, count)
+    };
+    let (hiding, other_writes, count) = hiding_triggers(AvoidedGaps::all());
+    assert_eq!(hiding, 0);
+    assert!(other_writes > 0);
+    assert!(count > 0);
+    assert!(hiding_triggers(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_new_set_null_key_references_a_table_that_a_trigger_changes_while_the_gap_is_avoided() {
+    // A trigger body writes `q`, so it changes `q` and, through the CASCADE
+    // key, `p`. A new SET NULL key to either would hide its own check.
+    let schema = set_null_chain()
+        .trigger(Trigger::new("o_trigger", "o").with_written_table("q"))
         .build();
-    let do_updates = |avoided| {
+    let set_null_keys = |avoided| {
         let mut policy = Policy {
             avoided_gaps: avoided,
             ..Policy::default().with_foreign_keys()
         };
-        policy.insert_config.upsert_probability = 1.0;
-        policy.insert_config.upsert_do_nothing_probability = 0.0;
-        policy.insert_config.cte_probability = 0.0;
+        policy.create_table_config.foreign_key_probability = 1.0;
         let (statements, count) = generate_all(
             &schema,
             policy,
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
-            sql_gen::generate::stmt::generate_insert,
+            generate_create_table,
         );
-        let do_updates = statements
-            .iter()
-            .map(ToString::to_string)
-            .filter(|sql| sql.starts_with("INSERT INTO child ") && sql.contains("DO UPDATE"))
-            .count();
-        (do_updates, count)
+        let to_table = |names: &[&str]| {
+            created_tables(&statements)
+                .flat_map(foreign_keys)
+                .filter(|references| names.contains(&references.parent_table.as_str()))
+                .filter(|references| {
+                    references.on_delete == Some(FkAction::SetNull)
+                        || references.on_update == Some(FkAction::SetNull)
+                })
+                .count()
+        };
+        (to_table(&["p", "q"]), to_table(&["c", "o"]), count)
     };
-    let (written, count) = do_updates(AvoidedGaps::all());
+    let (changed_parents, other_parents, count) = set_null_keys(AvoidedGaps::all());
+    assert_eq!(changed_parents, 0);
+    assert!(other_parents > 0);
+    assert!(count > 0);
+    assert!(set_null_keys(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_multi_row_do_update_in_a_transaction_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    let multi_row_do_updates = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.upsert_do_nothing_probability = 0.0;
+        policy.insert_config.cte_probability = 0.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+        let mut count = 0;
+        let mut written = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            ctx.transaction_mut().apply(&Stmt::Begin);
+            let sql = sql_gen::generate::stmt::generate_insert(&generator, &mut ctx)
+                .expect("the statement is generated")
+                .to_string();
+            count += ctx.avoided_gap_count(gap);
+            if sql.contains("DO UPDATE") && values_rows(&sql) > 1 {
+                written += 1;
+            }
+        }
+        (written, count)
+    };
+    let (written, count) = multi_row_do_updates(AvoidedGaps::all());
     assert_eq!(written, 0);
     assert!(count > 0);
-    assert!(do_updates(AvoidedGaps::none()).0 > 0);
+    assert!(multi_row_do_updates(AvoidedGaps::none()).0 > 0);
+}
+
+/// The number of rows in the VALUES clause of the INSERT `sql`: the
+/// parenthesized groups outside string literals, up to the first word after
+/// them, such as ON CONFLICT.
+fn values_rows(sql: &str) -> usize {
+    let start = sql
+        .find(" VALUES ")
+        .expect("the INSERT has a VALUES clause")
+        + " VALUES ".len();
+    let mut rows = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    for c in sql[start..].chars() {
+        match c {
+            '\'' => in_string = !in_string,
+            _ if in_string => {}
+            '(' => {
+                if depth == 0 {
+                    rows += 1;
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            c if depth == 0 && c.is_alphabetic() => break,
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[test]
+fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avoided() {
+    // `t` has two UNIQUE indexes besides its INTEGER PRIMARY KEY, and a key
+    // with or without an action references it.
+    let parent = Table::new(
+        "t",
+        vec![
+            ColumnDef::new("a", DataType::Integer).primary_key(),
+            ColumnDef::new("d", DataType::Integer).unique(),
+            ColumnDef::new("b", DataType::Integer),
+        ],
+    )
+    .with_unique_key(vec!["a".to_string(), "b".to_string()]);
+    let child = |on_update| {
+        let columns = vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ];
+        Table::new("c", columns).with_foreign_key(ForeignKey {
+            columns: vec!["x".to_string()],
+            parent_database: None,
+            parent_table: "t".to_string(),
+            parent_columns: vec!["d".to_string()],
+            on_delete: FkAction::NoAction,
+            on_update,
+            deferred: false,
+        })
+    };
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    let replaces = |on_update, avoided| {
+        let schema = SchemaBuilder::new()
+            .table(parent.clone())
+            .table(child(on_update))
+            .build();
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.update_config.or_replace_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("UPDATE OR REPLACE t "))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = replaces(FkAction::Cascade, AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(replaces(FkAction::Cascade, all_but_gap).0 > 0);
+    // SQLite 3.50 shows the gap for a key without an action too.
+    assert_eq!(replaces(FkAction::NoAction, AvoidedGaps::all()).0, 0);
+    let update_or_replaces = |schema: &Schema| {
+        let mut policy = Policy::default();
+        policy.update_config.or_replace_probability = 1.0;
+        let (statements, _) = generate_all(
+            schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("UPDATE OR REPLACE t "))
+            .count()
+    };
+    let p = Table::new(
+        "p",
+        vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+    );
+    // SQLite 3.50 also shows the gap when `t` has a key and no key
+    // references `t`.
+    let child_only = SchemaBuilder::new()
+        .table(p.clone())
+        .table(
+            Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("a", DataType::Integer).primary_key(),
+                    ColumnDef::new("d", DataType::Integer).unique(),
+                    ColumnDef::new("b", DataType::Integer),
+                    ColumnDef::new("f", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()])
+            .with_foreign_key(ForeignKey {
+                columns: vec!["f".to_string()],
+                parent_database: None,
+                parent_table: "p".to_string(),
+                parent_columns: vec!["id".to_string()],
+                on_delete: FkAction::NoAction,
+                on_update: FkAction::NoAction,
+                deferred: false,
+            }),
+        )
+        .build();
+    assert_eq!(update_or_replaces(&child_only), 0);
+    // Without a key of `t` or one that references `t`, nothing is avoided.
+    let unrelated = SchemaBuilder::new().table(p).table(parent.clone()).build();
+    assert!(update_or_replaces(&unrelated) > 0);
+
+    // An UPDATE in a trigger on `c` uses the OR REPLACE of the INSERT that
+    // fires it, so INSERT OR REPLACE into `c` can show the gap too.
+    let inserts = |avoided| {
+        let schema = SchemaBuilder::new()
+            .table(parent.clone())
+            .table(child(FkAction::Cascade))
+            .trigger(Trigger::new("c_trigger", "c"))
+            .build();
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.or_replace_probability = 1.0;
+        let (statements, _) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_insert,
+        );
+        statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("INSERT OR REPLACE INTO c "))
+            .count()
+    };
+    assert_eq!(inserts(AvoidedGaps::all()), 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(inserts(all_but_gap) > 0);
+}
+
+/// The SQL of every UPDATE of `table` in `statements`.
+fn updates_of<'a>(statements: &'a [Stmt], table: &'a str) -> impl Iterator<Item = String> + 'a {
+    statements.iter().filter_map(move |stmt| match stmt {
+        Stmt::Update(update) if update.table == table => Some(update.to_string()),
+        _ => None,
+    })
+}
+
+#[test]
+fn no_update_returns_a_parent_key_with_a_numeric_child_while_the_gap_is_avoided() {
+    // The INTEGER column `x` references the TEXT column `t.b`, and the TEXT
+    // column `y` references the TEXT column `u.b`.
+    let parent = |name: &str| {
+        Table::new(
+            name,
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Text).unique(),
+            ],
+        )
+    };
+    let child = |name: &str, column: &str, data_type, parent: &str| {
+        Table::new(name, vec![ColumnDef::new(column, data_type)]).with_foreign_key(ForeignKey {
+            columns: vec![column.to_string()],
+            parent_database: None,
+            parent_table: parent.to_string(),
+            parent_columns: vec!["b".to_string()],
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+            deferred: false,
+        })
+    };
+    let schema = SchemaBuilder::new()
+        .table(parent("t"))
+        .table(child("c", "x", DataType::Integer, "t"))
+        .table(parent("u"))
+        .table(child("d", "y", DataType::Text, "u"))
+        .build();
+    let gap = KnownGap::ChildScanConvertsNewParentKeyInBundledSqlite;
+    let returned_keys = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.update_config.returning_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        let returns_b = |table| {
+            updates_of(&statements, table)
+                .filter(|sql| {
+                    sql.split_once(" RETURNING ")
+                        .is_some_and(|(_, columns)| columns.split(", ").any(|c| c == "b"))
+                })
+                .count()
+        };
+        (returns_b("t"), returns_b("u"), count)
+    };
+    let (numeric_child, text_child, count) = returned_keys(AvoidedGaps::all());
+    assert_eq!(numeric_child, 0);
+    assert!(text_child > 0);
+    assert!(count > 0);
+    assert!(returned_keys(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
+    // Nothing references `t` yet, but a later statement can add a key with
+    // an ON UPDATE action to it, and the trigger body runs after that.
+    let schema = SchemaBuilder::new()
+        .table(
+            Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("a", DataType::Integer).primary_key(),
+                    ColumnDef::new("d", DataType::Integer).unique(),
+                    ColumnDef::new("b", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()]),
+        )
+        .table(Table::new(
+            "s",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("x", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    let replaces = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.update_config.or_replace_probability = 0.5;
+        policy.insert_config.or_replace_probability = 0.5;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().contains("OR REPLACE"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = replaces(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(replaces(all_but_gap).0 > 0);
+}
+
+#[test]
+fn no_upsert_in_trigger_bodies_while_the_gap_is_avoided() {
+    // No transaction is open when the trigger is created, but a multi-row
+    // statement in a later transaction can fire it.
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    let upserts = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.cte_probability = 0.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().contains("ON CONFLICT"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = upserts(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    assert!(upserts(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_defer_foreign_keys_off_in_a_transaction_while_the_gap_is_avoided() {
+    let weights = StmtWeights {
+        select: 0,
+        begin: 2,
+        commit: 1,
+        rollback: 1,
+        pragma_defer_foreign_keys: 4,
+        ..StmtWeights::select_only()
+    };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    // Returns the number of `PRAGMA defer_foreign_keys = OFF` statements
+    // written in a transaction and outside one.
+    let run = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_stmt_weights(weights.clone())
+        };
+        let generator: SqlGen<Full> = SqlGen::new(parent_and_child(), policy);
+        let mut ctx = Context::new_with_seed(5);
+        let mut open = false;
+        let (mut inside, mut outside) = (0, 0);
+        for _ in 0..2000 {
+            match generate_statement(&generator, &mut ctx).expect("the statement is generated") {
+                Stmt::PragmaDeferForeignKeys(Some(false)) if open => inside += 1,
+                Stmt::PragmaDeferForeignKeys(Some(false)) => outside += 1,
+                Stmt::Begin => open = true,
+                Stmt::Commit | Stmt::Rollback(None) => open = false,
+                _ => {}
+            }
+        }
+        (inside, outside, ctx.avoided_gap_count(gap))
+    };
+
+    let (inside, outside, avoided) = run(AvoidedGaps::all());
+    assert_eq!(inside, 0);
+    assert!(outside > 0);
+    assert!(avoided > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(run(all_but_gap).0 > 0);
 }
 
 #[test]
@@ -622,6 +1225,227 @@ fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_dropped_parent_that_a_trigger_inserts_into_is_created_again_while_the_gap_is_avoided() {
+    // `c` references `gone`. A trigger body written while `gone` exists can
+    // insert into it, and after `gone` is dropped, into a new `gone` without
+    // its new INTEGER PRIMARY KEY.
+    let child = Table::new(
+        "c",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ],
+    )
+    .with_foreign_key(ForeignKey {
+        columns: vec!["x".to_string()],
+        parent_database: None,
+        parent_table: "gone".to_string(),
+        parent_columns: vec!["id".to_string()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        deferred: false,
+    });
+    let gone = Table::new(
+        "gone",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("y", DataType::Integer),
+        ],
+    );
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let policy = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            mvcc: true,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.foreign_key_config.recreate_parent_probability = 1.0;
+        policy.foreign_key_config.build_missing_shapes = false;
+        policy.trigger_config.body_stmt_weights.update = 0;
+        policy.trigger_config.body_stmt_weights.delete = 0;
+        policy.trigger_config.body_stmt_weights.select = 0;
+        policy
+    };
+    let before_drop = SchemaBuilder::new()
+        .table(child.clone())
+        .table(gone)
+        .build();
+    let after_drop = SchemaBuilder::new()
+        .table(child)
+        .trigger(Trigger::new("c_trigger", "c"))
+        .build();
+    // Returns how many seeds create `gone` again, among the seeds where a
+    // generated trigger body inserts into `gone` first (or, without
+    // `insert_first`, among all seeds).
+    let recreated = |avoided: AvoidedGaps, insert_first: bool| {
+        let writer: SqlGen<Full> = SqlGen::new(before_drop.clone(), policy(avoided.clone()));
+        let creator: SqlGen<Full> = SqlGen::new(after_drop.clone(), policy(avoided));
+        let mut seeds = 0;
+        let mut created = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            if insert_first {
+                let trigger = generate_create_trigger(&writer, &mut ctx)
+                    .expect("the trigger is generated")
+                    .to_string();
+                if !trigger.contains("INTO gone ") {
+                    continue;
+                }
+            }
+            seeds += 1;
+            let stmt = generate_create_table(&creator, &mut ctx).expect("the table is generated");
+            if matches!(stmt, Stmt::CreateTable(create) if create.table == "gone") {
+                created += 1;
+            }
+        }
+        assert!(seeds > 0);
+        created
+    };
+
+    assert_eq!(recreated(AvoidedGaps::all(), true), 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(recreated(all_but_gap, true) > 0);
+    // A table that no generated trigger body inserts into, such as the second
+    // table of a mutual reference, is created again even while a trigger
+    // exists.
+    assert!(recreated(AvoidedGaps::all(), false) > 0);
+}
+
+/// The number of foreign keys of `create` to its own table, through a
+/// parent key that is not the rowid, with a child column whose type
+/// differs from its parent column.
+fn cross_typed_self_references(create: &CreateTableStmt) -> usize {
+    let column = |name: &str| create.columns.iter().find(|c| c.name == name);
+    let primary_key: Vec<String> = create
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .chain(
+            create
+                .constraints
+                .iter()
+                .flat_map(|constraint| match constraint {
+                    TableConstraint::PrimaryKey(columns) => columns.clone(),
+                    TableConstraint::Unique(_) | TableConstraint::ForeignKey { .. } => Vec::new(),
+                }),
+        )
+        .collect();
+    let column_keys = create.columns.iter().filter_map(|c| {
+        c.references
+            .as_ref()
+            .map(|references| (vec![c.name.clone()], references))
+    });
+    let constraint_keys = create
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint {
+            TableConstraint::ForeignKey {
+                columns,
+                references,
+            } => Some((columns.clone(), references)),
+            TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) => None,
+        });
+    column_keys
+        .chain(constraint_keys)
+        .filter(|(_, references)| references.parent_table == create.table)
+        .filter(|(child_columns, references)| {
+            let parent_columns = if references.parent_columns.is_empty() {
+                &primary_key
+            } else {
+                &references.parent_columns
+            };
+            let rowid = matches!(parent_columns.as_slice(), [name]
+                if primary_key == [name.clone()]
+                    && column(name).is_some_and(|c| c.data_type == DataType::Integer));
+            !rowid
+                && child_columns
+                    .iter()
+                    .zip(parent_columns)
+                    .any(|(child, parent)| {
+                        column(child).map(|c| c.data_type) != column(parent).map(|c| c.data_type)
+                    })
+        })
+        .count()
+}
+
+#[test]
+fn no_self_reference_to_a_non_rowid_key_has_other_child_types_while_the_gap_is_avoided() {
+    // With no other table, every foreign key references the new table, and
+    // the missing `FkShape::CrossType` is built from its own keys.
+    let schema = SchemaBuilder::new().build();
+    let gap = KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite;
+    let cross_typed = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 1.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_table);
+        let cross_typed: usize = created_tables(&statements)
+            .map(cross_typed_self_references)
+            .sum();
+        (cross_typed, count)
+    };
+    let (cross_typed_keys, count) = cross_typed(AvoidedGaps::all());
+    assert_eq!(cross_typed_keys, 0);
+    assert!(count > 0);
+    assert!(cross_typed(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_cascade_or_set_null_key_has_a_non_numeric_child_of_a_numeric_parent_while_the_gap_is_avoided()
+{
+    // `amount` is a numeric key that is not the rowid.
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "parent",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("amount", DataType::Integer).unique(),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::KeyActionMissesCountedChildInSqlite;
+    let mismatched = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.column_constraint_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 0.0;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_table);
+        let finds_by_old_key = |action: Option<FkAction>| {
+            matches!(action, Some(FkAction::Cascade | FkAction::SetNull))
+        };
+        let mismatched = created_tables(&statements)
+            .flat_map(|create| &create.columns)
+            .filter(|column| {
+                column.references.as_ref().is_some_and(|references| {
+                    references.parent_table == "parent"
+                        && references.parent_columns == ["amount"]
+                        && (finds_by_old_key(references.on_delete)
+                            || finds_by_old_key(references.on_update))
+                }) && matches!(
+                    column.data_type,
+                    DataType::Text | DataType::Blob | DataType::Any
+                )
+            })
+            .count();
+        (mismatched, count)
+    };
+    let (mismatched_keys, count) = mismatched(AvoidedGaps::all());
+    assert_eq!(mismatched_keys, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(mismatched(all_but_gap).0 > 0);
+}
+
+#[test]
 fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
     // The only key of `p` is a unique index that lists `c` twice.
     let schema = SchemaBuilder::new()
@@ -654,6 +1478,48 @@ fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
     assert_eq!(repeated, 0);
     assert!(count > 0);
     assert!(repeated_keys(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_foreign_key_references_a_key_that_a_repeated_index_matches_while_the_gap_is_avoided() {
+    // `p` has UNIQUE (a, b) and the unique index `pi (a, a)`, which SQLite
+    // uses for a foreign key to `p (a, b)` and then does not compare `b`.
+    let schema = SchemaBuilder::new()
+        .table(
+            Table::new(
+                "p",
+                vec![
+                    ColumnDef::new("a", DataType::Integer),
+                    ColumnDef::new("b", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()]),
+        )
+        .index(Index::new("pi", "p", vec!["a".to_string(), "a".to_string()]).unique())
+        .build();
+    let matched_keys = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.create_table_config.foreign_key_probability = 1.0;
+        policy.foreign_key_config.self_reference_probability = 0.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite,
+            generate_create_table,
+        );
+        let matched = created_tables(&statements)
+            .flat_map(foreign_keys)
+            .filter(|references| references.parent_columns == ["a", "b"])
+            .count();
+        (matched, count)
+    };
+    let (matched, count) = matched_keys(AvoidedGaps::all());
+    assert_eq!(matched, 0);
+    assert!(count > 0);
+    assert!(matched_keys(AvoidedGaps::none()).0 > 0);
 }
 
 #[test]
@@ -813,4 +1679,181 @@ fn no_unique_index_only_permutes_a_parent_key_while_the_gap_is_avoided() {
     assert_eq!(permuted_indexes, 0);
     assert!(count > 0);
     assert!(permuted(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_referenced_table_with_a_missing_parent_is_dropped_while_the_gap_is_avoided() {
+    // `orphan` references itself and `gone`, which does not exist. The
+    // self-reference makes SQLite delete the rows of `orphan` before it drops
+    // the table.
+    let key = |column: &str, parent_table: &str, parent_column: &str| ForeignKey {
+        columns: vec![column.to_string()],
+        parent_database: None,
+        parent_table: parent_table.to_string(),
+        parent_columns: vec![parent_column.to_string()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        deferred: false,
+    };
+    let orphan = Table::new(
+        "orphan",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+            ColumnDef::new("r", DataType::Integer),
+        ],
+    )
+    .with_foreign_key(key("x", "gone", "id"))
+    .with_foreign_key(key("r", "orphan", "id"));
+    let other = Table::new("other", vec![ColumnDef::new("y", DataType::Integer)]);
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    let dropped = |schema: &Schema, avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        let (statements, count) = generate_all(schema, policy, gap, generate_drop_table);
+        let tables: Vec<String> = statements
+            .into_iter()
+            .map(|stmt| match stmt {
+                Stmt::DropTable(drop) => drop.table,
+                other => panic!("DROP TABLE expected, got {other}"),
+            })
+            .collect();
+        (tables, count)
+    };
+
+    let both = SchemaBuilder::new()
+        .table(orphan.clone())
+        .table(other)
+        .build();
+    let (tables, count) = dropped(&both, AvoidedGaps::all());
+    assert!(tables.iter().all(|table| table == "other"));
+    assert!(count > 0);
+    let (tables, _) = dropped(&both, AvoidedGaps::none());
+    assert!(tables.iter().any(|table| table == "orphan"));
+
+    // With no table to drop, the generator still writes a DROP TABLE, and it
+    // names no existing table.
+    let only_orphan = SchemaBuilder::new().table(orphan).build();
+    let (tables, _) = dropped(&only_orphan, AvoidedGaps::all());
+    assert!(tables.iter().all(|table| table != "orphan"));
+}
+
+#[test]
+fn no_rollback_to_a_deferring_savepoint_while_the_pragma_is_off_while_the_gap_is_avoided() {
+    let weights = StmtWeights {
+        select: 0,
+        begin: 2,
+        commit: 1,
+        rollback: 4,
+        savepoint: 4,
+        release: 1,
+        pragma_defer_foreign_keys: 4,
+        ..StmtWeights::select_only()
+    };
+    let gap = KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite;
+    // Returns the number of ROLLBACK TO statements that show the gap, and
+    // the number of changes that avoiding it made. Like the generator, the
+    // model turns the pragma off only at the end of a transaction.
+    let run = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_stmt_weights(weights.clone())
+        };
+        let generator: SqlGen<Full> = SqlGen::new(parent_and_child(), policy);
+        let mut ctx = Context::new_with_seed(11);
+        let mut defers = false;
+        let mut open = false;
+        let mut opened_by_savepoint = false;
+        // Name, and whether the pragma was ON when the savepoint started.
+        let mut savepoints: Vec<(String, bool)> = Vec::new();
+        let mut shows_gap = 0;
+        for _ in 0..3000 {
+            let stmt =
+                generate_statement(&generator, &mut ctx).expect("the statement is generated");
+            match &stmt {
+                Stmt::PragmaDeferForeignKeys(Some(on)) => defers = *on,
+                Stmt::Begin => open = true,
+                Stmt::Commit | Stmt::Rollback(None) => {
+                    open = false;
+                    opened_by_savepoint = false;
+                    defers = false;
+                    savepoints.clear();
+                }
+                Stmt::Rollback(Some(name)) => {
+                    let position = savepoints.iter().rposition(|(s, _)| s == name).unwrap();
+                    if savepoints[position].1 && !defers {
+                        shows_gap += 1;
+                    }
+                    savepoints.truncate(position + 1);
+                }
+                Stmt::Savepoint(name) => {
+                    if !open {
+                        open = true;
+                        opened_by_savepoint = true;
+                    }
+                    savepoints.push((name.clone(), defers));
+                }
+                Stmt::Release(name) => {
+                    let position = savepoints.iter().rposition(|(s, _)| s == name).unwrap();
+                    savepoints.truncate(position);
+                    if savepoints.is_empty() && opened_by_savepoint {
+                        open = false;
+                        opened_by_savepoint = false;
+                        defers = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (shows_gap, ctx.avoided_gap_count(gap))
+    };
+
+    // Avoiding RemovedForgottenOrphanUndercountsInSqlite keeps PRAGMA
+    // defer_foreign_keys=OFF out of transactions, and with it the state that
+    // this gap needs, so both runs write that PRAGMA.
+    let mut avoided_gaps = AvoidedGaps::all();
+    avoided_gaps.remove(KnownGap::RemovedForgottenOrphanUndercountsInSqlite);
+    let (shows_gap, avoided) = run(avoided_gaps.clone());
+    assert_eq!(shows_gap, 0);
+    assert!(avoided > 0);
+    // With every other gap still avoided, the run draws the same random
+    // numbers up to the first ROLLBACK TO that the gap changes.
+    avoided_gaps.remove(gap);
+    assert!(run(avoided_gaps).0 > 0);
+}
+
+#[test]
+fn no_rollback_to_a_savepoint_started_after_a_failed_commit_while_the_gap_is_avoided() {
+    // A COMMIT that fails on deferred violations leaves the transaction open
+    // with PRAGMA defer_foreign_keys ON. A savepoint that starts then saves
+    // the count, so after the pragma goes OFF, ROLLBACK TO it shows the gap.
+    let weights = StmtWeights {
+        select: 0,
+        rollback: 1,
+        ..StmtWeights::select_only()
+    };
+    let generator: SqlGen<Full> = SqlGen::new(
+        parent_and_child(),
+        Policy::default().with_stmt_weights(weights),
+    );
+    let mut rollbacks = 0;
+    for seed in SEEDS {
+        let mut ctx = Context::new_with_seed(seed);
+        let transaction = ctx.transaction_mut();
+        transaction.apply(&Stmt::Begin);
+        transaction.apply(&Stmt::PragmaDeferForeignKeys(Some(true)));
+        transaction.apply(&Stmt::Commit);
+        // The COMMIT failed, so the engines still have the transaction.
+        transaction.set_open(true);
+        let savepoint = transaction.new_savepoint_name();
+        transaction.apply(&Stmt::Savepoint(savepoint));
+        transaction.apply(&Stmt::PragmaDeferForeignKeys(Some(false)));
+        let stmt = generate_statement(&generator, &mut ctx).expect("the statement is generated");
+        assert!(matches!(stmt, Stmt::Rollback(None)), "got {stmt}");
+        rollbacks +=
+            ctx.avoided_gap_count(KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite);
+    }
+    assert!(rollbacks > 0);
 }

@@ -15,6 +15,12 @@
 
 @database :memory:
 
+# The gap tests of this file: tursopg refuses the key with 0A000. PostgreSQL
+# compares it with the cross-type btree operator of pg_constraint.conpfeqop,
+# such as =(date,timestamp), and tursopg seeks a parent key only with values
+# of its own type.
+
+@compat-gap "syntax:foreign-key"
 test date-child-row-finds-its-timestamp-parent-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -25,7 +31,10 @@ test date-child-row-finds-its-timestamp-parent-row {
 expect {
     2024-01-01
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:foreign-key"
 test cascade-from-a-timestamp-parent-row-reaches-its-date-child-rows {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY,
@@ -39,9 +48,12 @@ test cascade-from-a-timestamp-parent-row-reaches-its-date-child-rows {
 expect {
     1 2024-01-05
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # No timestamp is equal to a date after the last timestamp, so the cascade
 # deletes no child row and does not fail, as in PostgreSQL.
+@compat-gap "syntax:foreign-key"
 test cascade-from-a-date-parent-after-the-last-timestamp-finds-no-child-row {
     CREATE TABLE p (d date PRIMARY KEY);
     CREATE TABLE c (ts timestamp REFERENCES p (d) ON DELETE CASCADE);
@@ -55,8 +67,13 @@ expect {
     2024-01-01
     2024-01-01 00:00:00
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
-setup date_rows_and_timestamp_keys {
+# The row of `c1` has a parent key at its midnight. The row of `c2` has a
+# parent key only at noon of its day.
+@compat-gap "syntax:foreign-key"
+test added-foreign-key-from-date-to-timestamp-checks-rows-at-midnight {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c1 (d date);
     CREATE TABLE c2 (d date);
@@ -64,18 +81,14 @@ setup date_rows_and_timestamp_keys {
     INSERT INTO c1 VALUES ('2024-01-01');
     INSERT INTO c2 VALUES ('2024-01-02');
     ALTER TABLE c1 ADD FOREIGN KEY (d) REFERENCES p (ts);
-}
-
-# The row of `c1` has a parent key at its midnight. The row of `c2` has a
-# parent key only at noon of its day.
-@setup date_rows_and_timestamp_keys
-test added-foreign-key-from-date-to-timestamp-checks-rows-at-midnight {
     ALTER TABLE c2 ADD FOREIGN KEY (d) REFERENCES p (ts);
 }
 @sqlstate 23503
 expect error {
     insert or update on table "c2" violates foreign key constraint "c2_d_fkey"
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # The next four tests: tursopg stores date, time, timestamp and timestamptz
 # keys as numbers, and the cascades must give the child rows keys of the same
@@ -189,6 +202,7 @@ expect {
 # date child of a timestamp parent. The action gets the OLD value of d with
 # the parent type and the OLD value of d2 with the child type, and finds both
 # child rows.
+@compat-gap "syntax:foreign-key"
 test actions-on-a-key-with-a-converted-and-an-unconverted-column {
     CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
     CREATE TABLE c (d date, d2 date,
@@ -202,6 +216,8 @@ test actions-on-a-key-with-a-converted-and-an-unconverted-column {
 expect {
     2024-02-02|2024-02-02
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # PostgreSQL compares the text child key 'ab ' as a bpchar, so it references
 # the char(5) key 'ab'.
@@ -278,6 +294,7 @@ expect {
     9007199254740993
 }
 
+@compat-gap "syntax:foreign-key"
 test set-null-reaches-the-date-child-rows-of-a-timestamp-parent-row {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE SET NULL);
@@ -289,8 +306,11 @@ test set-null-reaches-the-date-child-rows-of-a-timestamp-parent-row {
 expect {
     1:NULL
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # A NULL key matches no row, so the cascade finds no child row.
+@compat-gap "syntax:foreign-key"
 test parent-row-with-a-null-key-of-a-converted-key-reaches-no-child-row {
     CREATE TABLE p (id int PRIMARY KEY, ts timestamp UNIQUE);
     CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE CASCADE);
@@ -302,3 +322,5 @@ test parent-row-with-a-null-key-of-a-converted-key-reaches-no-child-row {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}

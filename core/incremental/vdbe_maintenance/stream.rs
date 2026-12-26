@@ -6,6 +6,7 @@ use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, InsertFlags, Insn};
 use crate::Result;
+use compact_str::CompactString;
 
 #[derive(Debug, Clone)]
 pub(super) struct EphemeralDelta {
@@ -68,7 +69,7 @@ impl EphemeralDelta {
             key_reg: rowid_reg,
             record_reg,
             flag: InsertFlags::new().is_ephemeral_table_insert(),
-            table_name: String::new(),
+            table_name: CompactString::default(),
         });
     }
 }

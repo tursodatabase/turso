@@ -39,8 +39,8 @@ expect {
     3
 }
 
-# A BETWEEN in a result column keeps the left side in one register. Each
-# comparison still reads a literal left side as the type of its bound.
+# Each comparison reads a literal left side as the type of its bound,
+# including in a result column.
 test between-literal-left-side-in-result-column-takes-the-type-of-the-bounds {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
     CREATE TABLE t (id int, d1 date, d2 date, m1 mood, m2 mood, v1 oidvector, v2 oidvector);

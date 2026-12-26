@@ -18,11 +18,11 @@ bitflags! {
 }
 
 impl StorageClassMask {
-    pub const fn from_numeric() -> Self {
+    const fn from_numeric() -> Self {
         Self::NUMERIC
     }
 
-    pub const fn from_text() -> Self {
+    const fn from_text() -> Self {
         Self::TEXT
     }
 
@@ -30,20 +30,20 @@ impl StorageClassMask {
         Self::BLOB
     }
 
-    pub const fn from_null() -> Self {
+    pub(in crate::translate) const fn from_null() -> Self {
         Self::empty()
     }
 
-    pub fn has_numeric(&self) -> bool {
+    pub(in crate::translate) fn has_numeric(&self) -> bool {
         self.contains(Self::NUMERIC)
     }
 
-    pub fn has_text(&self) -> bool {
+    pub(in crate::translate) fn has_text(&self) -> bool {
         self.contains(Self::TEXT)
     }
 
     #[allow(dead_code)]
-    pub fn has_blob(&self) -> bool {
+    fn has_blob(&self) -> bool {
         self.contains(Self::BLOB)
     }
 }
@@ -71,9 +71,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             expr: _expr,
         } => {
             if let Some(type_name) = type_name {
-                metadata.cast_affinity(type_name).unwrap_or_else(|| {
-                    Affinity::of_written_type(&crate::util::dequote(&type_name.name))
-                })
+                Affinity::of_written_type(&crate::util::dequote(&type_name.name))
             } else {
                 Affinity::None
             }
@@ -92,11 +90,13 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             get_expr_affinity(first_column, metadata)
         }
         // Literals have NO affinity in SQLite.
-        ast::Expr::Literal(_) | ast::Expr::TypedConst { .. } => Affinity::None,
-        ast::Expr::Register {
-            register: reg,
-            custom_type: _custom_type,
-        } => metadata.register_affinity(*reg).unwrap_or(Affinity::None),
+        ast::Expr::Literal(_) => Affinity::None,
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("affinity rules", expr.into())
+        }
+        ast::Expr::Register { register: reg } => {
+            metadata.register_affinity(*reg).unwrap_or(Affinity::None)
+        }
         ast::Expr::SubqueryResult {
             subquery_id,
             query_type:
@@ -116,10 +116,8 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Case { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
-        | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -135,9 +133,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Unary(..)
         | ast::Expr::Parameter(_)
         | ast::Expr::SubqueryResult { .. }
-        | ast::Expr::Default
-        | ast::Expr::Array { .. }
-        | ast::Expr::Subscript { .. } => Affinity::None,
+        | ast::Expr::Default => Affinity::None,
     }
 }
 
@@ -152,9 +148,14 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             expr_data_type(exprs.first().unwrap(), metadata)
         }
-        // A literal's storage class is its data type; reuse the literal->Value
-        // inference rather than re-deriving the class from the AST here.
-        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            crate::translate::expr::panic_sqlite_rule_on_typed_node(
+                "storage class rules",
+                expr.into(),
+            )
+        }
+        // A literal's storage class is its data type. Reuse the literal->Value inference.
+        ast::Expr::Literal(lit) => {
             match literal_default_value(lit).map(|v| v.value_type()) {
                 Ok(ValueType::Null) => StorageClassMask::from_null(),
                 Ok(ValueType::Text) => StorageClassMask::from_text(),
@@ -170,7 +171,6 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parameter(_) => StorageClassMask::all(),
@@ -210,7 +210,6 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::Register { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
-        | ast::Expr::FieldAccess { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -224,9 +223,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::Raise(..)
         | ast::Expr::Unary(..)
         | ast::Expr::SubqueryResult { .. }
-        | ast::Expr::Default
-        | ast::Expr::Array { .. }
-        | ast::Expr::Subscript { .. } => StorageClassMask::from_numeric(),
+        | ast::Expr::Default => StorageClassMask::from_numeric(),
     }
 }
 
@@ -257,7 +254,7 @@ pub(crate) fn do_comparison_affinity(lhs: Affinity, rhs: Affinity) -> Affinity {
 }
 
 /// Returns the [Affinity] to be used to compare two terms.
-pub fn comparison_affinity(
+pub(crate) fn comparison_affinity(
     lhs: impl HasComparableAffinity,
     rhs: impl HasComparableAffinity,
     metadata: &impl ExprProperties,

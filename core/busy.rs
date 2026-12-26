@@ -14,7 +14,7 @@ use std::time::Duration;
 /// - The callback MUST NOT modify the database connection that invoked it.
 /// - The callback MUST NOT close the connection or any prepared statement.
 /// - The callback is NOT reentrant.
-pub type BusyHandlerCallback = Box<dyn Fn(i32) -> i32 + Send + Sync>;
+pub(crate) type BusyHandlerCallback = Box<dyn Fn(i32) -> i32 + Send + Sync>;
 
 #[derive(Default)]
 /// Represents the busy handler configuration for a connection.
@@ -170,7 +170,7 @@ impl BusyHandlerState {
     ///
     /// This returns the duration between `now` and the timeout instant.
     /// Returns `Duration::ZERO` if the timeout has already passed.
-    pub fn get_delay(&self, now: MonotonicInstant) -> Duration {
+    pub(crate) fn get_delay(&self, now: MonotonicInstant) -> Duration {
         if now >= self.timeout {
             Duration::ZERO
         } else {

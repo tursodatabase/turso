@@ -1,0 +1,63 @@
+# The grammar of PostgreSQL accepts a parameter such as $1 only where an
+# expression can be. Two patches of libpg_query accept more: a parameter in
+# other places, and junk after a parameter. The vendored libpg_query in
+# postgres/parser/pg_query does not have these patches, so tursopg refuses this SQL
+# with the syntax error of PostgreSQL.
+
+@database :memory:
+
+test parameter-as-a-date-literal {
+    SELECT DATE $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-as-an-interval-literal {
+    SELECT INTERVAL $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-as-the-field-of-extract {
+    SELECT EXTRACT($1 FROM TIMESTAMP '2024-01-01');
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-as-a-password {
+    CREATE ROLE r PASSWORD $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-as-the-time-zone-of-set {
+    SET TIME ZONE $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-as-the-role-of-set {
+    SET ROLE $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test parameter-with-trailing-junk {
+    SELECT $1abc;
+}
+@sqlstate 42601
+expect error {
+    trailing junk after parameter at or near "\$1abc"
+}

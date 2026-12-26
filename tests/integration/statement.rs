@@ -8,6 +8,7 @@ use turso_core::ConnectOpts;
 use turso_core::ConstraintKind;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::ErrorAction;
 use turso_core::LimboError;
 use turso_core::MemoryIO;
 use turso_core::OpenFlags;
@@ -90,15 +91,27 @@ fn public_reset_preserves_sqlite_foreign_key_error() {
 }
 
 /// RAISE and a constraint's own ON CONFLICT clause halt with their own
-/// resolve type, and the error still reports the halt's result code.
+/// action, and the error still reports the halt's result code. A RAISE error
+/// is a Raise error, and a failed constraint stays a constraint violation
+/// whatever its action.
 #[test]
-fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
-    for (sql, message, extended_code) in [
-        ("INSERT INTO raise_abort VALUES (1)", "nope", 1811),
+fn errors_with_their_own_action_keep_the_extended_result_code() {
+    let is_raise_abort: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::Raise(ErrorAction::Abort, _));
+    let is_violation: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::ConstraintViolation(_));
+    for (sql, message, extended_code, has_expected_variant) in [
+        (
+            "INSERT INTO raise_abort VALUES (1)",
+            "nope",
+            1811,
+            is_raise_abort,
+        ),
         (
             "INSERT INTO unique_rollback VALUES (1)",
             "UNIQUE constraint failed: unique_rollback.a",
             2067,
+            is_violation,
         ),
     ] {
         let conn = constraint_test_connection();
@@ -112,7 +125,7 @@ fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
                 Ok(result) => panic!("expected constraint error, got {result:?}: {sql}"),
             }
         };
-        assert!(matches!(error, LimboError::Raise(..)), "{sql}: {error:?}");
+        assert!(has_expected_variant(&error), "{sql}: {error:?}");
         assert_eq!(error.to_string(), message, "{sql}");
         assert_eq!(error.sqlite_result_code(), 19, "{sql}");
         assert_eq!(error.sqlite_extended_result_code(), extended_code, "{sql}");

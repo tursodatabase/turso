@@ -28,7 +28,7 @@ pub use crate::value::ValueProfile;
 #[derive(Debug, Clone)]
 pub struct WeightedProfile<T: Default> {
     /// The overall weight for this statement type.
-    pub weight: u32,
+    weight: u32,
     /// Optional detailed settings for fine-grained control.
     pub extra: T,
 }
@@ -85,11 +85,11 @@ impl<T: Default> Default for WeightedProfile<T> {
 #[derive(Debug, Clone, Default)]
 pub struct GenerationProfile {
     /// Profile for value generation.
-    pub value: ValueProfile,
+    pub(crate) value: ValueProfile,
     /// Extended expression profile (includes condition and subquery settings).
     pub expression: ExtendedExpressionProfile,
     /// Extended function profile.
-    pub function: ExtendedFunctionProfile,
+    function: ExtendedFunctionProfile,
 }
 
 impl GenerationProfile {
@@ -151,17 +151,17 @@ pub struct StatementProfile {
     /// SELECT weight and optional generation profile.
     pub select: WeightedProfile<SelectProfile>,
     /// INSERT weight and optional generation profile.
-    pub insert: WeightedProfile<InsertProfile>,
+    insert: WeightedProfile<InsertProfile>,
     /// UPDATE weight and optional generation profile.
-    pub update: WeightedProfile<UpdateProfile>,
+    update: WeightedProfile<UpdateProfile>,
     /// DELETE weight and optional generation profile.
-    pub delete: WeightedProfile<DeleteProfile>,
+    delete: WeightedProfile<DeleteProfile>,
 
     // DDL weights - Tables
     /// CREATE TABLE weight and optional generation profile.
-    pub create_table: WeightedProfile<CreateTableProfile>,
+    create_table: WeightedProfile<CreateTableProfile>,
     /// CREATE TABLE AS SELECT weight (no extra profile needed).
-    pub create_table_as_weight: u32,
+    create_table_as_weight: u32,
     /// DROP TABLE weight (no extra profile needed).
     pub drop_table_weight: u32,
     /// ALTER TABLE weight and optional operation-level weights.
@@ -169,33 +169,33 @@ pub struct StatementProfile {
 
     // DDL weights - Indexes
     /// CREATE INDEX weight and optional generation profile.
-    pub create_index: WeightedProfile<CreateIndexProfile>,
+    create_index: WeightedProfile<CreateIndexProfile>,
     /// DROP INDEX weight (no extra profile needed).
-    pub drop_index_weight: u32,
+    drop_index_weight: u32,
 
     // DDL weights - Views
     /// CREATE VIEW weight (no extra profile needed).
-    pub create_view_weight: u32,
+    create_view_weight: u32,
     /// DROP VIEW weight (no extra profile needed).
-    pub drop_view_weight: u32,
+    drop_view_weight: u32,
 
     // DDL weights - Triggers
     /// CREATE TRIGGER weight and optional operation-level weights.
-    pub create_trigger: WeightedProfile<CreateTriggerProfile>,
+    pub(crate) create_trigger: WeightedProfile<CreateTriggerProfile>,
     /// DROP TRIGGER weight.
-    pub drop_trigger_weight: u32,
+    drop_trigger_weight: u32,
 
     // Transaction control weights
-    pub begin_weight: u32,
-    pub commit_weight: u32,
-    pub rollback_weight: u32,
-    pub savepoint_weight: u32,
-    pub release_weight: u32,
+    begin_weight: u32,
+    commit_weight: u32,
+    rollback_weight: u32,
+    savepoint_weight: u32,
+    release_weight: u32,
 
     // Utility weights
-    pub vacuum_weight: u32,
-    pub analyze_weight: u32,
-    pub reindex_weight: u32,
+    vacuum_weight: u32,
+    analyze_weight: u32,
+    reindex_weight: u32,
 
     // Global generation profile
     /// Global profile for value, expression, function, and condition generation.
@@ -243,7 +243,7 @@ impl Default for StatementProfile {
 
 impl StatementProfile {
     /// Builder method to create a profile with all weights set to zero.
-    pub fn none(self) -> Self {
+    fn none(self) -> Self {
         Self {
             select: WeightedProfile::new(0),
             insert: WeightedProfile::new(0),
@@ -343,7 +343,7 @@ impl StatementProfile {
     // Builder methods for DML
 
     /// Builder method to set SELECT weight.
-    pub fn with_select(mut self, weight: u32) -> Self {
+    fn with_select(mut self, weight: u32) -> Self {
         self.select.weight = weight;
         self
     }
@@ -555,12 +555,12 @@ impl StatementProfile {
     }
 
     /// Returns the total DML weight.
-    pub fn dml_weight(&self) -> u32 {
+    fn dml_weight(&self) -> u32 {
         self.select.weight + self.insert.weight + self.update.weight + self.delete.weight
     }
 
     /// Returns the total DDL weight.
-    pub fn ddl_weight(&self) -> u32 {
+    fn ddl_weight(&self) -> u32 {
         self.create_table.weight
             + self.create_table_as_weight
             + self.drop_table_weight
@@ -574,7 +574,7 @@ impl StatementProfile {
     }
 
     /// Returns the total transaction control weight.
-    pub fn transaction_weight(&self) -> u32 {
+    fn transaction_weight(&self) -> u32 {
         self.begin_weight
             + self.commit_weight
             + self.rollback_weight
@@ -583,12 +583,12 @@ impl StatementProfile {
     }
 
     /// Returns the total utility weight.
-    pub fn utility_weight(&self) -> u32 {
+    fn utility_weight(&self) -> u32 {
         self.vacuum_weight + self.analyze_weight + self.reindex_weight
     }
 
     /// Returns the total weight (sum of all weights).
-    pub fn total_weight(&self) -> u32 {
+    fn total_weight(&self) -> u32 {
         self.dml_weight() + self.ddl_weight() + self.transaction_weight() + self.utility_weight()
     }
 
@@ -613,7 +613,7 @@ impl StatementProfile {
     }
 
     /// Returns the weight for a given statement kind.
-    pub fn weight_for(&self, kind: StatementKind) -> u32 {
+    fn weight_for(&self, kind: StatementKind) -> u32 {
         match kind {
             StatementKind::Select => self.select.weight,
             StatementKind::Insert => self.insert.weight,
@@ -641,7 +641,7 @@ impl StatementProfile {
     }
 
     /// Returns an iterator over all statement kinds with weight > 0.
-    pub fn enabled_statements(&self) -> impl Iterator<Item = (StatementKind, u32)> + '_ {
+    pub(crate) fn enabled_statements(&self) -> impl Iterator<Item = (StatementKind, u32)> + '_ {
         StatementKind::iter()
             .map(|kind| (kind, self.weight_for(kind)))
             .filter(|(_, w)| *w > 0)
@@ -650,17 +650,17 @@ impl StatementProfile {
     // Convenience accessor methods
 
     /// Returns the SELECT profile or default.
-    pub fn select_profile(&self) -> &SelectProfile {
+    pub(crate) fn select_profile(&self) -> &SelectProfile {
         &self.select.extra
     }
 
     /// Returns the INSERT profile or default.
-    pub fn insert_profile(&self) -> &InsertProfile {
+    pub(crate) fn insert_profile(&self) -> &InsertProfile {
         &self.insert.extra
     }
 
     /// Returns the UPDATE profile or default.
-    pub fn update_profile(&self) -> &UpdateProfile {
+    pub(crate) fn update_profile(&self) -> &UpdateProfile {
         &self.update.extra
     }
 
@@ -670,17 +670,17 @@ impl StatementProfile {
     }
 
     /// Returns the CREATE TABLE profile or default.
-    pub fn create_table_profile(&self) -> &CreateTableProfile {
+    pub(crate) fn create_table_profile(&self) -> &CreateTableProfile {
         &self.create_table.extra
     }
 
     /// Returns the CREATE INDEX profile or default.
-    pub fn create_index_profile(&self) -> &CreateIndexProfile {
+    pub(crate) fn create_index_profile(&self) -> &CreateIndexProfile {
         &self.create_index.extra
     }
 
     /// Returns the CREATE TRIGGER profile or default.
-    pub fn create_trigger_profile(&self) -> &CreateTriggerProfile {
+    pub(crate) fn create_trigger_profile(&self) -> &CreateTriggerProfile {
         &self.create_trigger.extra
     }
 }

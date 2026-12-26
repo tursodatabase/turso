@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 /// Test: the rowset will be used for set membership tests.
 /// Smallest: the rowset will be used to extract the smallest value in sorted order.
 #[derive(Debug)]
-pub enum RowSetMode {
+enum RowSetMode {
     Test {
         /// Set of distinct rowids.
         set: BTreeSet<i64>,
@@ -138,7 +138,7 @@ impl RowSet {
     ///
     /// Panics if `test()` has been called on this RowSet, because rowsets have two
     /// mutually exclusive uses: set membership tests (test()) and in-order iteration (smallest()).
-    pub fn smallest(&mut self) -> Option<i64> {
+    pub(super) fn smallest(&mut self) -> Option<i64> {
         turso_assert!(
             !matches!(self.mode, RowSetMode::Test { .. }),
             "cannot call smallest() after test() has been used"

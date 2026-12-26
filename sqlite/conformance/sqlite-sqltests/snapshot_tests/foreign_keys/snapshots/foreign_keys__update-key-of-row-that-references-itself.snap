@@ -29,7 +29,7 @@ addr  opcode         p1  p2  p3  p4          p5  comment
   12  NoConflict      1  16   7  1            0  key=r[7..7]
   13  IdxRowId        1   9   0               0  r[9]=cursor 1.rowid
   14  Eq              3   9  16  Binary       0  if r[3]==r[9] goto 16
-  15  Halt         2067   0   0  tree.k       0
+  15  Halt         2067   0   0  tree.k       0  ABORT
   16  FkIfZero       27   0   0               0
   17  Column          0   2  10               0  r[10]=tree.parent_k
   18  IsNull         10  27   0               0  if (r[10]==NULL) goto 27

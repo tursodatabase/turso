@@ -5,42 +5,42 @@ use sql_generation::generation::Opts;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields, default)]
-pub struct QueryProfile {
+pub(crate) struct QueryProfile {
     #[garde(dive)]
-    pub gen_opts: Opts,
+    pub(crate) gen_opts: Opts,
     /// Produces a new `TableHasExpectedContent` after each freestanding DML statement
     #[garde(skip)]
-    pub check_after_dml: bool,
+    pub(super) check_after_dml: bool,
     #[garde(skip)]
-    pub select_weight: u32,
+    pub(crate) select_weight: u32,
     #[garde(skip)]
-    pub create_table_weight: u32,
+    pub(crate) create_table_weight: u32,
     #[garde(skip)]
-    pub create_index_weight: u32,
+    pub(crate) create_index_weight: u32,
     #[garde(skip)]
-    pub insert_weight: u32,
+    pub(crate) insert_weight: u32,
     #[garde(skip)]
-    pub update_weight: u32,
+    pub(crate) update_weight: u32,
     #[garde(skip)]
-    pub delete_weight: u32,
+    pub(crate) delete_weight: u32,
     #[garde(skip)]
-    pub drop_table_weight: u32,
+    pub(crate) drop_table_weight: u32,
     #[garde(skip)]
-    pub alter_table_weight: u32,
+    pub(crate) alter_table_weight: u32,
     #[garde(skip)]
-    pub drop_index: u32,
+    pub(crate) drop_index: u32,
     #[garde(skip)]
-    pub pragma_weight: u32,
+    pub(crate) pragma_weight: u32,
     #[garde(skip)]
-    pub create_sequence_weight: u32,
+    pub(crate) create_sequence_weight: u32,
     #[garde(skip)]
-    pub drop_sequence_weight: u32,
+    pub(crate) drop_sequence_weight: u32,
     #[garde(skip)]
-    pub nextval_weight: u32,
+    pub(crate) nextval_weight: u32,
     #[garde(skip)]
-    pub setval_weight: u32,
+    pub(crate) setval_weight: u32,
     #[garde(skip)]
-    pub create_trigger_weight: u32,
+    pub(crate) create_trigger_weight: u32,
 }
 
 impl Default for QueryProfile {
@@ -114,23 +114,23 @@ macro_rules! named_weights {
 }
 
 impl QueryProfile {
-    pub fn total_weight(&self) -> u32 {
+    pub(crate) fn total_weight(&self) -> u32 {
         self.weights().iter().map(|(_, weight)| weight).sum()
     }
 
     /// Each statement weight with its field name without the `_weight` suffix.
-    pub fn weights(&self) -> [(&'static str, u32); 15] {
+    pub(crate) fn weights(&self) -> [(&'static str, u32); 15] {
         named_weights!(self).map(|(name, weight)| (name, *weight))
     }
 
     /// The list of [`Self::weights`], with weights that the caller can change.
-    pub fn weights_mut(&mut self) -> [(&'static str, &mut u32); 15] {
+    pub(crate) fn weights_mut(&mut self) -> [(&'static str, &mut u32); 15] {
         named_weights!(self)
     }
 }
 
 #[derive(Debug, Clone, strum::VariantArray)]
-pub enum QueryTypes {
+enum QueryTypes {
     CreateTable,
     CreateIndex,
     Insert,

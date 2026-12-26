@@ -86,11 +86,17 @@ impl PosixRule {
         })
     }
 
-    /// The two changes of `year` as UTC instants, in time order, with whether each starts daylight time.
-    pub(crate) fn changes_in_year(&self, year: i64) -> Option<[(i64, bool); 2]> {
+    /// The UTC instants at which the daylight time of `year` starts and ends, in this order.
+    pub(crate) fn transition_times(&self, year: i64) -> Option<(i64, i64)> {
         let daylight = self.daylight.as_ref()?;
         let starts = daylight.start.instant(year)? - i64::from(self.standard.utc_offset);
         let ends = daylight.end.instant(year)? - i64::from(daylight.zone_type.utc_offset);
+        Some((starts, ends))
+    }
+
+    /// The two changes of `year` as UTC instants, in time order, with whether each starts daylight time.
+    pub(crate) fn changes_in_year(&self, year: i64) -> Option<[(i64, bool); 2]> {
+        let (starts, ends) = self.transition_times(year)?;
         let mut changes = [(starts, true), (ends, false)];
         changes.sort_unstable();
         Some(changes)

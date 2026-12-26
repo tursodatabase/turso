@@ -49,7 +49,7 @@ pub(super) const FTS_STORAGE_FORMAT_VERSION: u32 = 2;
 
 pub(super) const FTS2_CONTROL_PATH: &str = "fts2/control";
 pub(super) const FTS2_SEGMENT_PREFIX: &str = "fts2/seg/";
-pub(super) const FTS2_CHUNK_PREFIX: &str = "fts2/chunk/";
+const FTS2_CHUNK_PREFIX: &str = "fts2/chunk/";
 pub(super) const FTS2_TOMB_PREFIX: &str = "fts2/tomb/";
 
 /// Every row path starts with this; a stored row without it was written
@@ -62,7 +62,7 @@ const FTS2_SEGMENT_MAGIC: &[u8; 8] = b"TFTSSEG2";
 /// Delete opstamp used for every synthesized delete meta. Tantivy only uses
 /// it to name the `.del` file (`<uuid>.<opstamp>.del`); tombstone rows are
 /// the real delete state, so one constant value is enough.
-pub(super) const FTS2_TOMBSTONE_DELETE_OPSTAMP: u64 = 1;
+const FTS2_TOMBSTONE_DELETE_OPSTAMP: u64 = 1;
 
 /// The number the index gives a document when it first indexes it. A merge
 /// copies it with the document, so it names the same document in every
@@ -77,7 +77,7 @@ impl DocumentIdentity {
     }
 
     /// The identity `count` documents after this one in the same build.
-    pub fn plus(self, count: u32) -> Self {
+    pub(super) fn plus(self, count: u32) -> Self {
         Self(self.0.wrapping_add(u128::from(count)))
     }
 
@@ -142,7 +142,7 @@ fn take<const N: usize>(bytes: &[u8], offset: &mut usize) -> Result<[u8; N]> {
     Ok(value.try_into().expect("slice length checked"))
 }
 
-pub(super) fn append_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+fn append_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
     let checksum = fts2_checksum(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes
@@ -166,9 +166,9 @@ fn verify_checksum<'a>(bytes: &'a [u8], what: &str) -> Result<&'a [u8]> {
 /// never rewritten; its presence marks a registry-format store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FtsControl {
-    pub format_version: u32,
+    format_version: u32,
     /// Distinguishes drop/recreate lifetimes of the same index name.
-    pub index_incarnation: u64,
+    pub(super) index_incarnation: u64,
 }
 
 /// A decoded control row. It is either one this code can use, or one that
@@ -190,7 +190,7 @@ impl FtsControl {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(8 + 4 + 8 + 8);
         bytes.extend_from_slice(FTS2_CONTROL_MAGIC);
         bytes.extend_from_slice(&self.format_version.to_le_bytes());
@@ -198,7 +198,7 @@ impl FtsControl {
         append_checksum(bytes)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<ControlRecord> {
+    pub(super) fn decode(bytes: &[u8]) -> Result<ControlRecord> {
         let payload = verify_checksum(bytes, "control")?;
         let mut offset = 0;
         if take::<8>(payload, &mut offset)? != *FTS2_CONTROL_MAGIC {
@@ -229,7 +229,7 @@ pub(super) struct SegmentFileEntry {
     /// Tantivy file name, e.g. `<uuid>.term`.
     pub name: String,
     pub size: u64,
-    pub num_chunks: u32,
+    pub(super) num_chunks: u32,
 }
 
 /// A segment's registry entry. Inserting this row *is* publishing the
@@ -237,13 +237,13 @@ pub(super) struct SegmentFileEntry {
 /// in the row path, not the blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SegmentDescriptor {
-    pub segment_id: SegmentId,
-    pub max_doc: u32,
-    pub files: Vec<SegmentFileEntry>,
+    pub(super) segment_id: SegmentId,
+    pub(super) max_doc: u32,
+    pub(super) files: Vec<SegmentFileEntry>,
 }
 
 impl SegmentDescriptor {
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(FTS2_SEGMENT_MAGIC);
         bytes.extend_from_slice(&self.max_doc.to_le_bytes());
@@ -263,7 +263,7 @@ impl SegmentDescriptor {
         Ok(append_checksum(bytes))
     }
 
-    pub fn decode(segment_id: SegmentId, bytes: &[u8]) -> Result<Self> {
+    pub(super) fn decode(segment_id: SegmentId, bytes: &[u8]) -> Result<Self> {
         let mut files = Vec::new();
         let max_doc = Self::parse(bytes, |file_count, name, size, num_chunks| {
             if files.is_empty() {
@@ -403,14 +403,14 @@ impl SegmentIdentities {
         self.len() as usize * (size_of::<DocumentIdentity>() + size_of::<u32>())
     }
 
-    pub fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
+    pub(super) fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
         match self {
             Self::Consecutive { first, len } => (position < *len).then(|| first.plus(position)),
             Self::Listed { by_position, .. } => by_position.get(position as usize).copied(),
         }
     }
 
-    pub fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
+    fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
         match self {
             Self::Consecutive { first, len } => {
                 // `plus` wraps, so the offset of an identity of the segment
@@ -437,7 +437,10 @@ impl SegmentIdentities {
 
     /// The positions of every document whose identity is in `tombstones`.
     /// Walks whichever side is smaller: the tombstone set or the segment.
-    pub fn tombstoned_positions(&self, tombstones: &HashSet<DocumentIdentity>) -> BTreeSet<u32> {
+    pub(super) fn tombstoned_positions(
+        &self,
+        tombstones: &HashSet<DocumentIdentity>,
+    ) -> BTreeSet<u32> {
         if tombstones.len() < self.len() as usize {
             tombstones
                 .iter()
@@ -460,9 +463,9 @@ impl SegmentIdentities {
 /// identity.
 #[derive(Debug)]
 pub(super) struct SegmentData {
-    pub files: HashMap<String, FileBytes>,
-    pub identities: SegmentIdentities,
-    pub total_bytes: usize,
+    pub(super) files: HashMap<String, FileBytes>,
+    pub(super) identities: SegmentIdentities,
+    pub(super) total_bytes: usize,
 }
 
 impl SegmentData {
@@ -522,18 +525,18 @@ impl LoadedSegment {
             .sum()
     }
 
-    pub fn live_docs(&self) -> u64 {
+    pub(super) fn live_docs(&self) -> u64 {
         u64::from(self.max_doc).saturating_sub(self.deleted.len() as u64)
     }
 
     /// The identities of the documents that are deleted at this snapshot.
-    pub fn tombstoned_identities(&self) -> impl Iterator<Item = DocumentIdentity> + '_ {
+    pub(super) fn tombstoned_identities(&self) -> impl Iterator<Item = DocumentIdentity> + '_ {
         self.deleted
             .iter()
             .filter_map(|position| self.data.identities.identity_of(*position))
     }
 
-    pub fn meta_spec(&self) -> SegmentMetaSpec {
+    pub(super) fn meta_spec(&self) -> SegmentMetaSpec {
         SegmentMetaSpec::new(self.id(), self.max_doc, self.deleted.len() as u32)
     }
 }
@@ -559,15 +562,15 @@ impl SegmentMetaSpec {
         self.segment_id
     }
 
-    pub fn max_doc(&self) -> u32 {
+    fn max_doc(&self) -> u32 {
         self.max_doc
     }
 
-    pub fn num_deleted(&self) -> u32 {
+    fn num_deleted(&self) -> u32 {
         self.num_deleted
     }
 
-    pub fn has_deleted_documents(&self) -> bool {
+    fn has_deleted_documents(&self) -> bool {
         self.num_deleted > 0
     }
 }
@@ -605,10 +608,7 @@ pub(super) fn alive_bitset_bytes(
 }
 
 #[cfg(test)]
-pub(super) fn alive_bitset(
-    max_doc: u32,
-    deleted: &BTreeSet<u32>,
-) -> tantivy::fastfield::AliveBitSet {
+fn alive_bitset(max_doc: u32, deleted: &BTreeSet<u32>) -> tantivy::fastfield::AliveBitSet {
     let bytes = alive_bitset_bytes(max_doc, deleted, &DynAllocator::default()).unwrap();
     tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
         bytes.into_iter().collect::<Vec<_>>(),

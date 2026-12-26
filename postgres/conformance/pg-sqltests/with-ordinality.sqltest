@@ -404,6 +404,14 @@ expect error {
     WITH ORDINALITY cannot be used with a column definition list
 }
 
+test rows-from-with-a-column-definition-list-in-and-after-it-errors {
+    SELECT * FROM ROWS FROM (json_to_recordset('[{"a":1}]') AS (a int)) AS t(a int);
+}
+@sqlstate 42601
+expect error {
+    multiple column definition lists are not allowed for the same function
+}
+
 test ordinality-of-a-record-function-without-a-column-definition-list-errors {
     SELECT * FROM json_to_recordset('[{"a":1}]') WITH ORDINALITY;
 }

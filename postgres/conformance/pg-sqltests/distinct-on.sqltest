@@ -59,6 +59,7 @@ expect {
 }
 
 @setup rows
+@compat-gap "syntax:order-by-using"
 test order-by-using-operator {
     SELECT DISTINCT ON (a) a, b FROM t ORDER BY a USING >, b;
 }
@@ -67,6 +68,10 @@ expect {
     3|7
     2|5
     1|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ORDER BY \.\.\. USING operator is not supported
 }
 
 @setup rows
@@ -268,6 +273,7 @@ expect {
 }
 
 @setup rows
+@compat-gap "syntax:window-function"
 test window-functions-run-first {
     SELECT DISTINCT ON (a) a, b, row_number() OVER (ORDER BY b) AS rn FROM t ORDER BY a, b;
     SELECT DISTINCT ON (a) a, count(*) OVER () FROM t ORDER BY a;
@@ -282,8 +288,13 @@ expect {
     3|8
     |8
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
+}
 
 @setup rows
+@compat-gap "syntax:window-function"
 test window-function-key {
     SELECT DISTINCT ON (rn) a, b, row_number() OVER (PARTITION BY a ORDER BY b) AS rn
     FROM t ORDER BY rn, a;
@@ -291,6 +302,10 @@ test window-function-key {
 expect {
     1|10|1
     1|20|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
 }
 
 @setup rows
@@ -524,15 +539,11 @@ expect error {}
 
 # tursopg has one collation and cannot tell these expressions apart.
 @setup rows
-@compat-gap "syntax:distinct-on"
 test error-order-by-with-another-collation {
     SELECT DISTINCT ON (c) c FROM t ORDER BY c COLLATE "C";
 }
 @sqlstate 42P10
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @setup rows
@@ -883,6 +894,7 @@ expect {
 }
 
 @setup grouped_rows
+@compat-gap "syntax:window-function"
 test window-function-with-a-key-that-is-not-in-the-select-list {
     SELECT DISTINCT ON (a) b, sum(b) OVER (ORDER BY a, b) FROM tg ORDER BY a, b;
     SELECT DISTINCT ON (a) b, sum(b) OVER (ORDER BY a, b) FROM tg GROUP BY a, b ORDER BY a, b;
@@ -894,4 +906,8 @@ expect {
     10|10
     5|35
     1|36
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }

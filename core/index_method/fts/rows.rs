@@ -31,7 +31,7 @@ use tantivy::index::SegmentId;
 #[derive(Debug, Clone)]
 pub(super) struct PendingRow {
     pub path: String,
-    pub chunk_no: i64,
+    pub(super) chunk_no: i64,
     pub bytes: Vec<u8>,
 }
 
@@ -275,7 +275,7 @@ impl RowDeleter {
     }
 
     #[cfg(test)]
-    pub fn targets(&self) -> &[PathTarget] {
+    pub(super) fn targets(&self) -> &[PathTarget] {
         &self.targets
     }
 
@@ -384,7 +384,7 @@ impl SegmentClaimer {
 
     /// The segments this transaction got, then the segments another merge
     /// holds. Call it after `step` returned `Done`.
-    pub fn into_outcome(self) -> (Vec<SegmentId>, Vec<SegmentId>) {
+    pub(super) fn into_outcome(self) -> (Vec<SegmentId>, Vec<SegmentId>) {
         (self.claimed, self.taken)
     }
 

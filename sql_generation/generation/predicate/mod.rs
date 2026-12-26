@@ -10,7 +10,7 @@ use crate::{
 
 use super::{one_of, ArbitraryFrom};
 
-pub mod binary;
+mod binary;
 pub mod unary;
 
 #[derive(Debug)]

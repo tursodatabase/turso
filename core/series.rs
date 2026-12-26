@@ -6,7 +6,7 @@ use turso_ext::{
     ValueType,
 };
 
-pub fn register_extension(ext_api: &mut ExtensionApi) {
+pub(crate) fn register_extension(ext_api: &mut ExtensionApi) {
     // FIXME: Add macro magic to register functions automatically.
     unsafe {
         GenerateSeriesVTabModule::register_GenerateSeriesVTabModule(ext_api);

@@ -385,31 +385,31 @@ expect error {
     aggregate functions are not allowed in policy expressions
 }
 
-@skip-if postgres "PostgreSQL says FILTER specified, but lower is not an aggregate function"
 test policy-with-filter-on-scalar-function-is-rejected {
     CREATE TABLE rp_docs_tail_1 (id INT PRIMARY KEY, owner TEXT);
     CREATE POLICY p ON rp_docs_tail_1 USING (lower(owner) FILTER (WHERE true) = 'bob');
 }
+@sqlstate 42809
 expect error {
-    FILTER may not be used with non-aggregate lower\(\)
+    FILTER specified, but lower is not an aggregate function
 }
 
-@skip-if postgres "PostgreSQL says OVER specified, but lower is not a window function nor an aggregate function"
 test policy-with-over-on-scalar-function-is-rejected {
     CREATE TABLE rp_docs_tail_2 (id INT PRIMARY KEY, owner TEXT);
     CREATE POLICY p ON rp_docs_tail_2 USING (lower(owner) OVER () = 'bob');
 }
+@sqlstate 42809
 expect error {
-    lower\(\) may not be used as a window function
+    OVER specified, but lower is not a window function nor an aggregate function
 }
 
-@skip-if postgres "PostgreSQL says ORDER BY specified, but lower is not an aggregate function"
 test policy-with-order-by-on-scalar-function-is-rejected {
     CREATE TABLE rp_docs_tail_3 (id INT PRIMARY KEY, owner TEXT);
     CREATE POLICY p ON rp_docs_tail_3 USING (lower(owner ORDER BY owner) = 'bob');
 }
+@sqlstate 42809
 expect error {
-    ORDER BY may not be used with non-aggregate lower\(\)
+    ORDER BY specified, but lower is not an aggregate function
 }
 
 test policy-with-unknown-column-is-rejected {
@@ -483,13 +483,62 @@ expect {
     0
 }
 
-@skip-if postgres "PostgreSQL stores conditions of any depth"
-test policy-too-deep-to-store-is-rejected {
+# The stored condition is the PostgreSQL text, which has no limit of depth.
+test policy-with-many-or-terms-is-stored {
+    CREATE ROLE rp_alice_33;
     CREATE TABLE rp_docs_33 (id INT PRIMARY KEY);
+    INSERT INTO rp_docs_33 VALUES (5), (150), (198), (199);
+    ALTER TABLE rp_docs_33 ENABLE ROW LEVEL SECURITY;
     CREATE POLICY many ON rp_docs_33 USING (id = 100 OR id = 101 OR id = 102 OR id = 103 OR id = 104 OR id = 105 OR id = 106 OR id = 107 OR id = 108 OR id = 109 OR id = 110 OR id = 111 OR id = 112 OR id = 113 OR id = 114 OR id = 115 OR id = 116 OR id = 117 OR id = 118 OR id = 119 OR id = 120 OR id = 121 OR id = 122 OR id = 123 OR id = 124 OR id = 125 OR id = 126 OR id = 127 OR id = 128 OR id = 129 OR id = 130 OR id = 131 OR id = 132 OR id = 133 OR id = 134 OR id = 135 OR id = 136 OR id = 137 OR id = 138 OR id = 139 OR id = 140 OR id = 141 OR id = 142 OR id = 143 OR id = 144 OR id = 145 OR id = 146 OR id = 147 OR id = 148 OR id = 149 OR id = 150 OR id = 151 OR id = 152 OR id = 153 OR id = 154 OR id = 155 OR id = 156 OR id = 157 OR id = 158 OR id = 159 OR id = 160 OR id = 161 OR id = 162 OR id = 163 OR id = 164 OR id = 165 OR id = 166 OR id = 167 OR id = 168 OR id = 169 OR id = 170 OR id = 171 OR id = 172 OR id = 173 OR id = 174 OR id = 175 OR id = 176 OR id = 177 OR id = 178 OR id = 179 OR id = 180 OR id = 181 OR id = 182 OR id = 183 OR id = 184 OR id = 185 OR id = 186 OR id = 187 OR id = 188 OR id = 189 OR id = 190 OR id = 191 OR id = 192 OR id = 193 OR id = 194 OR id = 195 OR id = 196 OR id = 197 OR id = 198);
+    GRANT SELECT ON rp_docs_33 TO rp_alice_33;
+    SET ROLE rp_alice_33;
+    SELECT id FROM rp_docs_33 ORDER BY id;
 }
-expect error {
-    storing the conditions of policy "many" is not supported
+expect {
+    150
+    198
+}
+
+# CREATE POLICY finds the type of a cast with the search path of its
+# session. A later statement applies the policy with that type, whatever its
+# search path is, and its role needs no USAGE on the schema of the type.
+test policy-keeps-the-type-of-a-cast-after-search-path-changes {
+    CREATE ROLE rp_alice_60;
+    CREATE SCHEMA rp_types_60;
+    CREATE DOMAIN rp_types_60.label AS text;
+    CREATE TABLE rp_docs_60 (id int, owner text);
+    INSERT INTO rp_docs_60 VALUES (1, 'a'), (2, 'b');
+    ALTER TABLE rp_docs_60 ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT ON rp_docs_60 TO rp_alice_60;
+    SET search_path TO rp_types_60, public;
+    CREATE POLICY p ON public.rp_docs_60 USING (owner::label = 'a');
+    RESET search_path;
+    SET ROLE rp_alice_60;
+    SELECT id FROM rp_docs_60;
+}
+expect {
+    1
+}
+
+# PostgreSQL reads the string as the regclass of the sequence when it
+# analyzes CREATE POLICY. tursopg writes the oid into the condition before
+# its typer chooses the function, and it does that only when no function of
+# a user has the name of the call.
+@compat-gap "syntax:create-policy"
+test policy-gives-a-string-to-a-sequence-function-whose-name-a-user-function-has {
+    CREATE SEQUENCE rp_seq_61;
+    CREATE SCHEMA rp_fn_61;
+    CREATE FUNCTION rp_fn_61.nextval(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    CREATE TABLE rp_docs_61 (id int);
+    CREATE POLICY p ON rp_docs_61 USING (nextval('rp_seq_61') > 0);
+    SELECT polname FROM pg_policy WHERE polrelid = 'rp_docs_61'::regclass;
+}
+expect {
+    p
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a policy condition that gives the string 'rp_seq_61' to nextval, a name that a function of a user also has, is not supported
 }
 
 test policy-on-column-named-true {
@@ -522,6 +571,10 @@ test policy-with-unknown-function-is-rejected {
 @sqlstate 42883
 expect error {}
 
+# The typer refuses row_number, which has no code in the engine, before
+# the binder checks the place of the call. PostgreSQL finds the function in
+# pg_proc first and then refuses the place (transformWindowFuncCall).
+@compat-gap "syntax:window-function"
 test policy-with-window-function-is-rejected {
     CREATE TABLE rp_docs_44 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_44 USING (row_number() OVER () > 0);
@@ -530,15 +583,29 @@ test policy-with-window-function-is-rejected {
 expect error {
     window functions are not allowed in policy expressions
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
+}
 
-@skip-if postgres "PostgreSQL has no median()"
-test policy-with-extension-aggregate-is-rejected {
+# An aggregate with OVER is a window call, and the typer has code for sum.
+test policy-with-an-aggregate-as-a-window-function-is-rejected {
+    CREATE TABLE rp_docs_45 (id INT PRIMARY KEY);
+    CREATE POLICY p ON rp_docs_45 USING (sum(id) OVER () > 0);
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in policy expressions
+}
+
+# median is a function of the engine, not of PostgreSQL.
+test policy-with-a-function-of-the-engine-is-rejected {
     CREATE TABLE rp_docs_46 (id INT PRIMARY KEY);
     CREATE POLICY p ON rp_docs_46 USING (median(id) > 0);
 }
-@sqlstate 42803
+@sqlstate 42883
 expect error {
-    aggregate functions are not allowed in policy expressions
+    function median\(integer\) does not exist
 }
 
 test policy-with-scalar-function-is-accepted {
@@ -549,6 +616,22 @@ test policy-with-scalar-function-is-accepted {
 }
 expect {
     p
+}
+
+# `x IN (SELECT v)` with no FROM compares x with the one value. NOT IN of a
+# NULL x is NULL, so the row with no team is hidden.
+test policy-with-in-of-a-subquery-without-from {
+    CREATE ROLE rp_alice_48;
+    CREATE TABLE rp_docs_48 (id INT PRIMARY KEY, team INT);
+    INSERT INTO rp_docs_48 VALUES (1, 1), (2, 2), (3, NULL);
+    ALTER TABLE rp_docs_48 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_docs_48 USING (team IN (SELECT 1) OR team NOT IN (SELECT 2));
+    GRANT SELECT ON rp_docs_48 TO rp_alice_48;
+    SET ROLE rp_alice_48;
+    SELECT id FROM rp_docs_48 ORDER BY id;
+}
+expect {
+    1
 }
 
 @skip-if postgres "PostgreSQL supports subqueries with FROM in policies"
@@ -714,4 +797,144 @@ expect {
     4
     1|["a", "b"]
     4|[[]]
+}
+
+# Each form of subquery in a policy condition either filters the rows as in
+# PostgreSQL or is refused with 0A000. The role sees only row 1, and may
+# not insert the row 3.
+
+@compat-gap "syntax:create-policy"
+test policy-using-with-exists-subquery {
+    CREATE ROLE rp_sub_81;
+    CREATE TABLE rp_sub_docs_81 (id INT);
+    INSERT INTO rp_sub_docs_81 VALUES (1), (2);
+    ALTER TABLE rp_sub_docs_81 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_81 USING (EXISTS (SELECT 1 WHERE id = 1));
+    GRANT SELECT ON rp_sub_docs_81 TO rp_sub_81;
+    SET ROLE rp_sub_81;
+    SELECT id FROM rp_sub_docs_81 ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    subqueries in policies are not supported
+}
+
+@compat-gap "syntax:create-policy"
+test policy-with-check-with-exists-subquery {
+    CREATE ROLE rp_sub_82;
+    CREATE TABLE rp_sub_docs_82 (id INT);
+    ALTER TABLE rp_sub_docs_82 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_82 FOR INSERT WITH CHECK (EXISTS (SELECT 1 WHERE id = 1));
+    GRANT INSERT ON rp_sub_docs_82 TO rp_sub_82;
+    SET ROLE rp_sub_82;
+    INSERT INTO rp_sub_docs_82 VALUES (1);
+    INSERT INTO rp_sub_docs_82 VALUES (3);
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "rp_sub_docs_82"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    subqueries in policies are not supported
+}
+
+test policy-using-with-in-subquery {
+    CREATE ROLE rp_sub_83;
+    CREATE TABLE rp_sub_docs_83 (id INT);
+    INSERT INTO rp_sub_docs_83 VALUES (1), (2);
+    ALTER TABLE rp_sub_docs_83 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_83 USING (id IN (SELECT 1));
+    GRANT SELECT ON rp_sub_docs_83 TO rp_sub_83;
+    SET ROLE rp_sub_83;
+    SELECT id FROM rp_sub_docs_83 ORDER BY id;
+}
+expect {
+    1
+}
+
+test policy-with-check-with-in-subquery {
+    CREATE ROLE rp_sub_84;
+    CREATE TABLE rp_sub_docs_84 (id INT);
+    ALTER TABLE rp_sub_docs_84 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_84 FOR INSERT WITH CHECK (id IN (SELECT 1));
+    GRANT INSERT ON rp_sub_docs_84 TO rp_sub_84;
+    SET ROLE rp_sub_84;
+    INSERT INTO rp_sub_docs_84 VALUES (1);
+    INSERT INTO rp_sub_docs_84 VALUES (3);
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "rp_sub_docs_84"
+}
+
+test policy-using-with-scalar-subquery {
+    CREATE ROLE rp_sub_85;
+    CREATE TABLE rp_sub_docs_85 (id INT);
+    INSERT INTO rp_sub_docs_85 VALUES (1), (2);
+    ALTER TABLE rp_sub_docs_85 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_85 USING (id = (SELECT 1));
+    GRANT SELECT ON rp_sub_docs_85 TO rp_sub_85;
+    SET ROLE rp_sub_85;
+    SELECT id FROM rp_sub_docs_85 ORDER BY id;
+}
+expect {
+    1
+}
+
+test policy-with-check-with-scalar-subquery {
+    CREATE ROLE rp_sub_86;
+    CREATE TABLE rp_sub_docs_86 (id INT);
+    ALTER TABLE rp_sub_docs_86 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_86 FOR INSERT WITH CHECK (id = (SELECT 1));
+    GRANT INSERT ON rp_sub_docs_86 TO rp_sub_86;
+    SET ROLE rp_sub_86;
+    INSERT INTO rp_sub_docs_86 VALUES (1);
+    INSERT INTO rp_sub_docs_86 VALUES (3);
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "rp_sub_docs_86"
+}
+
+@compat-gap "syntax:create-policy"
+test policy-using-with-array-subquery {
+    CREATE ROLE rp_sub_87;
+    CREATE TABLE rp_sub_docs_87 (id INT);
+    INSERT INTO rp_sub_docs_87 VALUES (1), (2);
+    ALTER TABLE rp_sub_docs_87 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_87 USING (ARRAY(SELECT id) = ARRAY[1]);
+    GRANT SELECT ON rp_sub_docs_87 TO rp_sub_87;
+    SET ROLE rp_sub_87;
+    SELECT id FROM rp_sub_docs_87 ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    subqueries in policies are not supported
+}
+
+@compat-gap "syntax:create-policy"
+test policy-with-check-with-array-subquery {
+    CREATE ROLE rp_sub_88;
+    CREATE TABLE rp_sub_docs_88 (id INT);
+    ALTER TABLE rp_sub_docs_88 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON rp_sub_docs_88 FOR INSERT WITH CHECK (ARRAY(SELECT id) = ARRAY[1]);
+    GRANT INSERT ON rp_sub_docs_88 TO rp_sub_88;
+    SET ROLE rp_sub_88;
+    INSERT INTO rp_sub_docs_88 VALUES (1);
+    INSERT INTO rp_sub_docs_88 VALUES (3);
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "rp_sub_docs_88"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    subqueries in policies are not supported
 }

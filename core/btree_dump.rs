@@ -99,7 +99,7 @@ impl InternalVirtualTable for BtreeDumpTable {
     }
 }
 
-pub struct BtreeDumpCursor {
+struct BtreeDumpCursor {
     pager: Arc<Pager>,
     schema: Arc<Schema>,
     cursor: Option<BTreeCursor>,

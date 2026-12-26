@@ -1,0 +1,143 @@
+# The name of a result column without an alias that is a scalar subquery
+# with a `*` target. PostgreSQL names such a subquery after the first column
+# of the subquery, which it knows after it expands the `*`. A cast, COLLATE,
+# the ELSE of a CASE and a subscript pass that name through
+# (parse_target.c, FigureColnameInternal). A CASE without an ELSE, a
+# function call and an operator give their own name. The tests read the
+# name through a FROM subquery, a CTE and CREATE TABLE AS. A .sqltest file
+# cannot read the name that the client gets, so
+# test_pg_derived_result_column_names in postgres/tests tests that name.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x');
+}
+
+@setup tables
+test star-subquery-names-in-a-from-subquery {
+    SELECT s.a FROM (SELECT (SELECT * FROM (SELECT a FROM t) q)) s;
+    SELECT s.a FROM (SELECT (SELECT * FROM (SELECT a FROM t) q)::text) s;
+    SELECT s.b FROM (SELECT (SELECT * FROM (SELECT b FROM t) q) COLLATE "C") s;
+    SELECT s.a FROM (SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM (SELECT a FROM t) q) END) s;
+    SELECT s.arr FROM (SELECT (SELECT * FROM (SELECT ARRAY[a] AS arr FROM t) q)[1]) s;
+}
+expect {
+    1
+    1
+    x
+    1
+    1
+}
+
+@setup tables
+test star-subquery-names-in-a-cte {
+    WITH w AS (SELECT (SELECT * FROM (SELECT a FROM t) q)) SELECT w.a FROM w;
+    WITH w AS (SELECT (SELECT * FROM (SELECT a FROM t) q)::text) SELECT w.a FROM w;
+    WITH w AS (SELECT (SELECT * FROM (SELECT b FROM t) q) COLLATE "C") SELECT w.b FROM w;
+    WITH w AS (SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM (SELECT a FROM t) q) END) SELECT w.a FROM w;
+    WITH w AS (SELECT (SELECT * FROM (SELECT ARRAY[a] AS arr FROM t) q)[1]) SELECT w.arr FROM w;
+}
+expect {
+    1
+    1
+    x
+    1
+    1
+}
+
+@setup tables
+test star-subquery-names-of-create-table-as-columns {
+    CREATE TABLE c1 AS SELECT (SELECT * FROM (SELECT a FROM t) q);
+    CREATE TABLE c2 AS SELECT (SELECT * FROM (SELECT a FROM t) q)::text, (SELECT * FROM (SELECT b FROM t) q) COLLATE "C", (SELECT * FROM (SELECT ARRAY[a] AS arr FROM t) q)[1];
+    CREATE TABLE c3 AS SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM (SELECT a FROM t) q) END;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c1'::regclass AND attnum > 0;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c2'::regclass AND attnum > 0 ORDER BY attnum;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c3'::regclass AND attnum > 0;
+}
+expect {
+    a
+    a
+    b
+    arr
+    a
+}
+
+# Each form of a cast passes the name through: a cast that runs a function,
+# a cast with a type modifier, a cast of an array, a slice, and a cast that
+# the CASE adds to its ELSE.
+@setup tables
+test star-subquery-names-through-each-form-of-cast {
+    CREATE TABLE c AS SELECT (SELECT * FROM (SELECT a FROM t) q)::bigint, (SELECT * FROM (SELECT b FROM t) q)::varchar(3), ((SELECT * FROM (SELECT b FROM t) q) COLLATE "C")::varchar AS x, (SELECT * FROM (SELECT ARRAY[a] AS arr FROM t) q)::bigint[], (SELECT * FROM (SELECT ARRAY[a] AS arr2 FROM t) q)[1:1], CASE WHEN true THEN 1.5 ELSE (SELECT * FROM (SELECT a AS a2 FROM t) q) END;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    a
+    b
+    x
+    arr
+    arr2
+    a2
+}
+
+# A CASE without an ELSE, a CASE whose ELSE is not the subquery, a function
+# call and an operator do not take the name of the subquery.
+@setup tables
+test star-subquery-names-not-passed-through {
+    CREATE TABLE c1 AS SELECT CASE WHEN true THEN (SELECT * FROM (SELECT a FROM t) q) END, abs((SELECT * FROM (SELECT a FROM t) q)), coalesce((SELECT * FROM (SELECT a FROM t) q), 1);
+    CREATE TABLE c2 AS SELECT CASE WHEN true THEN (SELECT * FROM (SELECT a FROM t) q) ELSE 2 END;
+    CREATE TABLE c3 AS SELECT (SELECT * FROM (SELECT a FROM t) q) + 1;
+    CREATE TABLE c4 AS SELECT -(SELECT * FROM (SELECT a FROM t) q);
+    CREATE TABLE c5 AS SELECT (SELECT * FROM (SELECT b FROM t) q) IS NULL;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c1'::regclass AND attnum > 0 ORDER BY attnum;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c2'::regclass AND attnum > 0;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c3'::regclass AND attnum > 0;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c4'::regclass AND attnum > 0;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'c5'::regclass AND attnum > 0;
+    SELECT s."case", s.abs, s."?column?" FROM (SELECT CASE WHEN true THEN (SELECT * FROM (SELECT a FROM t) q) END, abs((SELECT * FROM (SELECT a FROM t) q)), (SELECT * FROM (SELECT a FROM t) q) + 1) s;
+}
+expect {
+    case
+    abs
+    coalesce
+    case
+    ?column?
+    ?column?
+    ?column?
+    1|1|2
+}
+
+# A cast to a domain is a CoerceToDomain node, which passes the name through
+# too, also when the CASE has the type of the domain.
+@setup tables
+test star-subquery-names-through-a-cast-to-a-domain {
+    CREATE DOMAIN d AS integer CHECK (VALUE > 0);
+    SELECT s.a FROM (SELECT (SELECT * FROM (SELECT a FROM t) q)::d) s;
+    WITH w AS (SELECT (SELECT * FROM (SELECT a FROM t) q)::d) SELECT w.a FROM w;
+    SELECT s.a2 FROM (SELECT CASE WHEN true THEN 1::d ELSE (SELECT * FROM (SELECT a AS a2 FROM t) q)::d END) s;
+}
+expect {
+    1
+    1
+    1
+}
+
+# tursopg refuses CREATE TABLE AS of a column whose type is a domain.
+@compat-gap "syntax:create-domain"
+@setup tables
+test star-subquery-names-of-create-table-as-columns-of-a-domain {
+    CREATE DOMAIN d AS integer CHECK (VALUE > 0);
+    CREATE DOMAIN dt AS text;
+    CREATE TABLE c AS SELECT (SELECT * FROM (SELECT a FROM t) q)::d, (SELECT * FROM (SELECT b FROM t) q)::dt, CASE WHEN true THEN 1::d ELSE (SELECT * FROM (SELECT a AS a2 FROM t) q)::d END;
+    SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'c'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    a|d
+    b|dt
+    a2|d
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TABLE AS of a column of type public.d, which is not in pg_catalog, is not supported
+}

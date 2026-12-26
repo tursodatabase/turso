@@ -13,7 +13,7 @@ use turso_core::LimboError;
 /// state shape differs (per-fiber struct in-process vs.
 /// per-connection slot multiprocess).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorAction {
+pub(crate) enum ErrorAction {
     /// Queue `Operation::Rollback` so the outer transaction is
     /// closed cleanly before the next workload pick.
     Rollback,
@@ -28,7 +28,7 @@ pub enum ErrorAction {
     Fatal,
 }
 
-pub fn recoverable_error_action(in_tx: bool) -> ErrorAction {
+fn recoverable_error_action(in_tx: bool) -> ErrorAction {
     if in_tx {
         ErrorAction::Rollback
     } else {
@@ -42,7 +42,7 @@ pub fn recoverable_error_action(in_tx: bool) -> ErrorAction {
 /// transaction that needs rolling back (i.e. not autocommit). The
 /// drivers compute this from their own fiber-state tracking before
 /// calling in.
-pub fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
+pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
     // A non-cycling sequence reaching its max/min value is expected: the
     // workload generator easily triggers it with tight bounds (e.g.
     // start=1, increment=5, max=36 → only 8 values exist). DatabaseFull
@@ -56,15 +56,18 @@ pub fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::WriteWriteConflict
         | LimboError::CommitDependencyAborted
         | LimboError::InvalidArgument(..)
-        | LimboError::ParseError(..)
+        | LimboError::UndefinedIndex { .. }
+        | LimboError::UndefinedDatabase { .. }
         | LimboError::DependentObjects(..)
         | LimboError::UndefinedObject { .. }
         | LimboError::WrongObjectType(_)
         | LimboError::TxError(..)
+        | LimboError::UndefinedSavepoint { .. }
         | LimboError::TransactionAlreadyActive
         | LimboError::NoActiveTransaction { .. }
         | LimboError::OutOfMemory => recoverable_error_action(in_tx),
         LimboError::SequenceExhausted(_) => recoverable_error_action(in_tx),
+        err if err.is_parse_error() => recoverable_error_action(in_tx),
         LimboError::Corrupt(_) | LimboError::CheckpointFailed(_) => ErrorAction::Respawn,
         _ => ErrorAction::Fatal,
     }

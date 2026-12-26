@@ -40,7 +40,7 @@ pub enum Command {
 /// Whether row-level security limits which rows of a table a role may
 /// access for a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Policy {
+pub(crate) enum Policy {
     /// It does not: the role may access every row.
     Allow,
     /// These policies of the command, the ones that apply to the role,
@@ -74,7 +74,11 @@ impl RowPolicy {
     /// the policy is for `command` or for `ALL`, and for [`RoleId::PUBLIC`]
     /// or a role whose privileges the role has, which `has_privileges_of`
     /// says, as in PostgreSQL.
-    pub fn applies_to(&self, command: Command, has_privileges_of: impl Fn(RoleId) -> bool) -> bool {
+    pub(crate) fn applies_to(
+        &self,
+        command: Command,
+        has_privileges_of: impl Fn(RoleId) -> bool,
+    ) -> bool {
         let command_matches = match self.command {
             ast::PolicyCommand::All => true,
             ast::PolicyCommand::Select => command == Command::Select,

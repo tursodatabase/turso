@@ -25,7 +25,7 @@ bitflags! {
 
 pub struct Pragma {
     pub flags: PragmaFlags,
-    pub columns: &'static [&'static str],
+    pub(crate) columns: &'static [&'static str],
 }
 
 impl Pragma {
@@ -34,7 +34,7 @@ impl Pragma {
     }
 }
 
-pub fn pragma_for(pragma: &PragmaName) -> Pragma {
+pub(crate) fn pragma_for(pragma: &PragmaName) -> Pragma {
     use PragmaName::*;
 
     match pragma {
@@ -396,7 +396,7 @@ impl PragmaVirtualTable {
     }
 }
 
-pub struct PragmaVirtualTableCursor {
+pub(crate) struct PragmaVirtualTableCursor {
     pragma_name: String,
     pos: usize,
     conn: Arc<Connection>,

@@ -23,10 +23,10 @@ use crate::{FiberState, SimulatorState};
 /// Note: `rng` is passed separately to `Workload::generate` to avoid borrow conflicts
 /// when calling `Arbitrary::arbitrary(rng, ctx)` which needs both `&mut rng` and `&ctx`.
 pub struct WorkloadContext<'a> {
-    pub fiber_state: &'a FiberState,
-    pub sim_state: &'a SimulatorState,
-    pub opts: &'a Opts,
-    pub enable_mvcc: bool,
+    pub(crate) fiber_state: &'a FiberState,
+    pub(crate) sim_state: &'a SimulatorState,
+    pub(crate) opts: &'a Opts,
+    pub(crate) enable_mvcc: bool,
     /// Tables vec built from sim_state.tables for GenerationContext
     pub(crate) tables_vec: Vec<Table>,
 }
@@ -535,7 +535,7 @@ impl Workload for CreateElleTableWorkload {
 /// Append to a random key in an Elle table.
 pub struct ElleAppendWorkload {
     /// Counter for generating unique append values
-    pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl ElleAppendWorkload {
@@ -600,7 +600,7 @@ impl Workload for ElleReadWorkload {
 /// Write a single value to a random key in an Elle rw-register table.
 pub struct ElleRwWriteWorkload {
     /// Counter for generating unique write values
-    pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl ElleRwWriteWorkload {
@@ -870,8 +870,8 @@ impl Workload for AutoincDeleteWorkload {
 
 /// Only FTS workloads change this table.
 /// Other workloads use the generated tables.
-pub const FTS_SIM_TABLE: &str = "fts_docs";
-pub const FTS_SIM_INDEX: &str = "fts_docs_fts";
+pub(crate) const FTS_SIM_TABLE: &str = "fts_docs";
+pub(crate) const FTS_SIM_INDEX: &str = "fts_docs_fts";
 
 /// SQL statements that create the FTS table and its index.
 pub fn fts_sim_schema() -> Vec<(String, String)> {
@@ -980,7 +980,7 @@ impl Workload for FtsMatchWorkload {
     }
 }
 
-pub const UPSERT_SIM_TABLE: &str = "upsert_unique_sim";
+const UPSERT_SIM_TABLE: &str = "upsert_unique_sim";
 
 pub fn upsert_sim_schema() -> Vec<(String, String)> {
     vec![(
@@ -1009,13 +1009,13 @@ impl Workload for UpsertRowidWorkload {
     }
 }
 
-pub const SCAN_SIM_TABLE: &str = "scan_sim";
-pub const SCAN_SIM_INDEX: &str = "scan_sim_k";
+pub(crate) const SCAN_SIM_TABLE: &str = "scan_sim";
+pub(crate) const SCAN_SIM_INDEX: &str = "scan_sim_k";
 
 /// A row of `SCAN_SIM_TABLE` with ID `id` has `u = id + SCAN_SIM_UNIQUE_OFFSET`. So the
 /// UNIQUE index on `u` names one row for each ID, and an INSERT OR REPLACE never deletes a
 /// row with a different ID through it.
-pub const SCAN_SIM_UNIQUE_OFFSET: i64 = 1_000_000;
+pub(crate) const SCAN_SIM_UNIQUE_OFFSET: i64 = 1_000_000;
 
 /// A small range of IDs and keys makes connections change the same rows and index entries.
 const SCAN_SIM_MAX_ID: i64 = 300;
