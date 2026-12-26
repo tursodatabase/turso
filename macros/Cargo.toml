@@ -18,3 +18,8 @@ proc-macro = true
 quote = "1.0.38"
 proc-macro2 = "1.0.93"
 syn = { version = "2.0.96", features = ["full", "clone-impls", "visit-mut"] }
+
+[dev-dependencies]
+# Only a path: turso_macros is published before turso_ext, and Cargo removes this from the
+# published crate.
+turso_ext = { path = "../extensions/core", features = ["vfs"] }
