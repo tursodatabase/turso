@@ -238,7 +238,8 @@ mod rename_column_view {
         dialect: &'a dyn crate::dialect::Dialect,
         /// The schemas where the body of the view finds its tables and views.
         /// As in SQLite, a TEMP view finds a name without a database
-        /// qualifier in temp, else in main.
+        /// qualifier in temp, else in main, else in the first attached
+        /// database that has it.
         schemas: SourceSchemas<'a>,
         /// The namespace of the view being rewritten.
         namespace: NamespaceId,
@@ -778,8 +779,8 @@ mod rename_column_view {
                     }
                     let Some(location) = self.locate(written_db.as_deref(), &table_name_norm)
                     else {
-                        // A table of another database, which only a TEMP view
-                        // reads. The rename does not know its columns.
+                        // A database that the view body cannot read. The
+                        // rename does not know the columns of its table.
                         let databases: Vec<String> = written_db.into_iter().collect();
                         return Ok(RenameFromItem {
                             qualifier,
@@ -919,7 +920,7 @@ mod rename_column_view {
             location: &ItemLocation,
             view_sql: &str,
         ) -> Result<Option<RewrittenView>> {
-            if location.schemas.is_temp_then_main() == self.schemas.is_temp_then_main() {
+            if location.schemas.is_of_temp() == self.schemas.is_of_temp() {
                 return self.rewrite_view_sql(view_sql);
             }
             ViewColumnRename {
@@ -1065,26 +1066,23 @@ mod rename_column_view {
         }
 
         /// Where the table or view `name`, with the database qualifier
-        /// `written_db`, that the view body reads is. None for a table or
-        /// view of another database, which a view body reads only when the
-        /// view is a TEMP view, and whose columns the rename does not know.
+        /// `written_db`, that the view body reads is. None when `written_db`
+        /// names no database that the view body reads, as in a view of main
+        /// that names an attached database.
         fn locate(&self, written_db: Option<&str>, name: &str) -> Option<ItemLocation<'a>> {
-            let names_main_from_temp =
-                |db: &str| self.schemas.is_temp_then_main() && same(self.rules(), db, "main");
-            if written_db.is_some_and(|db| {
-                !self.local_names.iter().any(|local| local == db) && !names_main_from_temp(db)
-            }) {
-                return None;
-            }
-            let (schemas, namespace) = self.schemas.locate(self.namespace, written_db, name);
-            let databases = if self.schemas.is_temp_then_main() && !schemas.is_temp_then_main() {
-                vec!["main".to_string()]
-            } else {
-                self.local_names.clone()
+            let location = self.schemas.locate(self.namespace, written_db, name);
+            let databases = match location.other_database {
+                Some(database) => vec![database.to_string()],
+                None if written_db
+                    .is_some_and(|db| !self.local_names.iter().any(|local| local == db)) =>
+                {
+                    return None
+                }
+                None => self.local_names.clone(),
             };
             Some(ItemLocation {
-                schemas,
-                namespace,
+                schemas: location.schemas,
+                namespace: location.namespace,
                 databases,
             })
         }

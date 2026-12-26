@@ -4661,7 +4661,8 @@ impl TriggerColumnRename<'_> {
 
 /// Calls `f` with the schemas where a SELECT of a view or trigger of the
 /// database `database_id` finds the tables and views that it reads. As in
-/// SQLite, a TEMP view or trigger finds them in temp, then in main.
+/// SQLite, a TEMP view or trigger finds them in temp, then in main, then in
+/// the attached databases.
 fn with_source_schemas<T>(
     resolver: &Resolver,
     database_id: usize,
@@ -4669,11 +4670,13 @@ fn with_source_schemas<T>(
 ) -> T {
     resolver.with_schema(database_id, |schema| {
         if database_id == crate::TEMP_DB_ID {
+            let attached = resolver.catalog.attached_schemas();
             resolver.with_schema(crate::MAIN_DB_ID, |main| {
                 let temp_views = crate::schema::view::ViewBodyColumns::default();
-                f(crate::schema::view::SourceSchemas::temp_then_main(
+                f(crate::schema::view::SourceSchemas::of_temp(
                     schema,
                     main,
+                    &attached,
                     &temp_views,
                 ))
             })
@@ -4741,20 +4744,40 @@ fn validate_trigger_columns_after_drop(
 ) -> Result<Option<String>> {
     let altered_table_norm =
         &normalize_ident(table_in_schema.name.rules(), table_in_schema.name.as_str());
-    let allow_bare_owning_columns = trigger_database_id == altered_database_id
+    // As in SQLite, the check finds the table of the trigger by the name in
+    // its ON clause, not in the database where the trigger found it when it
+    // was made. So a TEMP table made after a TEMP trigger hides the table of
+    // main with the same name here.
+    let written_qualifier = trigger.written_table_qualifier(resolver.catalog.dialect.as_ref());
+    let trigger_table = trigger_table_namespace(
+        resolver,
+        trigger_database_id,
+        &trigger.table_name,
+        written_qualifier.as_ref().map(|name| name.as_str()),
+    );
+    let fires_on_altered_table = trigger_table
+        .is_some_and(|namespace| namespace.database_id == altered_database_id)
         && crate::schema::ident::same(
             resolver.schema().ident_rules(),
             &trigger.table_name,
             altered_table_norm,
         );
+    // A TEMP trigger on a table of another database is outside the database
+    // of that table. As SQLite requires, it names the columns of the table
+    // only with NEW and OLD.
+    let is_temp_trigger_on_other_database = trigger_database_id == crate::TEMP_DB_ID
+        && trigger_table.is_some_and(|namespace| namespace.database_id != crate::TEMP_DB_ID);
+    let allow_bare_owning_columns = fires_on_altered_table && !is_temp_trigger_on_other_database;
 
     // Determine the trigger's owning table columns (post-drop if it's the altered table)
-    let owning_table_columns: Option<Vec<String>> = if allow_bare_owning_columns {
+    let owning_table_columns: Option<Vec<String>> = if fires_on_altered_table {
         Some(referenceable_column_names(post_drop_table))
     } else {
-        resolver.with_schema(trigger_database_id, |s| {
-            s.get_table(NamespaceId::ROOT, &trigger.table_name)
-                .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+        trigger_table.and_then(|namespace| {
+            resolver.with_schema(namespace.database_id, |s| {
+                s.get_table(namespace.id, &trigger.table_name)
+                    .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+            })
         })
     };
     let check = DropColumnCheck {
@@ -4794,11 +4817,15 @@ fn validate_trigger_columns_after_drop(
                         &visible_columns,
                         &check.columns_visible_in_from(from_clause),
                     );
+                    // As in SQLite's rename test (sqlite3TriggerStepSrc), the
+                    // table of the UPDATE is on the left of the FROM items,
+                    // also for a USING clause.
                     if let Some(bad) = check.joined_tables(
                         from_clause,
                         &visible_columns,
                         None,
                         &from_visible_columns,
+                        &visible_columns,
                     )? {
                         return Ok(Some(bad));
                     }
@@ -4968,29 +4995,9 @@ fn table_reference_exists_after_rename(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> bool {
-    let lookup_namespace = if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, table_name)
-                    .is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    };
-
-    let Some(lookup_namespace) = lookup_namespace else {
+    let Some(lookup_namespace) =
+        trigger_table_namespace(resolver, trigger_database_id, table_name, explicit_db_name)
+    else {
         return false;
     };
 
@@ -5113,10 +5120,13 @@ impl DropColumnCheck<'_> {
         // As in SQLite, a name in the SELECT or in its CTEs can name a CTE of
         // the WITH clause.
         self.push_ctes(&select.with);
+        let read = read_ctes(self.resolver.schema().ident_rules(), select, with_clause);
         let bad = with_clause
             .ctes
             .iter()
-            .try_fold(None, |bad, cte| match bad {
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .try_fold(None, |bad, (cte, _)| match bad {
                 Some(bad) => Ok(Some(bad)),
                 None => self.select(&cte.select, &[]),
             })
@@ -5296,6 +5306,7 @@ impl DropColumnCheck<'_> {
                         outer_visible_columns,
                         Some(&aliases),
                         &alias_visible_columns,
+                        &[],
                     )? {
                         return Ok(Some(bad));
                     }
@@ -5524,13 +5535,16 @@ impl DropColumnCheck<'_> {
     /// SELECT of the clause. The ON clauses also see the items before them
     /// and, as SQLite reads an ON term as a part of the WHERE clause, the
     /// result aliases `aliases` of the SELECT, if any. The arguments of its
-    /// table-valued functions see `table_call_visible_columns`.
+    /// table-valued functions see `table_call_visible_columns`. A USING
+    /// clause reads the columns of the items before its join, and
+    /// `left_of_first`, the columns of the items before the clause.
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
         outer_visible_columns: &[String],
         aliases: Option<&ClauseAliases>,
         table_call_visible_columns: &[String],
+        left_of_first: &[String],
     ) -> Result<Option<String>> {
         let mut visible_columns = outer_visible_columns.to_vec();
 
@@ -5541,10 +5555,13 @@ impl DropColumnCheck<'_> {
         )? {
             return Ok(Some(bad));
         }
-        visible_columns = merge_column_lists(
-            &visible_columns,
-            &self.select_table_visible_columns(&from_clause.select),
-        );
+        let first_columns = self.select_table_visible_columns(&from_clause.select);
+        visible_columns = merge_column_lists(&visible_columns, &first_columns);
+        // The columns of the items on the left of each join, for its USING
+        // clause. None when the check does not know the columns of one of
+        // them: an item has at least one column.
+        let mut left_columns =
+            (!first_columns.is_empty()).then(|| merge_column_lists(left_of_first, &first_columns));
 
         for join in &from_clause.joins {
             if let Some(bad) = self.select_table(
@@ -5555,6 +5572,15 @@ impl DropColumnCheck<'_> {
                 return Ok(Some(bad));
             }
             let join_visible_columns = self.select_table_visible_columns(&join.table);
+            if let (Some(ast::JoinConstraint::Using(names)), Some(left), false) = (
+                &join.constraint,
+                &left_columns,
+                join_visible_columns.is_empty(),
+            ) {
+                if let Some(bad) = self.using_column_error(names, left, &join_visible_columns) {
+                    return Ok(Some(bad));
+                }
+            }
             let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
             if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
                 let bad = match aliases {
@@ -5570,9 +5596,37 @@ impl DropColumnCheck<'_> {
                 }
             }
             visible_columns = on_visible_columns;
+            left_columns = left_columns
+                .filter(|_| !join_visible_columns.is_empty())
+                .map(|left| merge_column_lists(&left, &join_visible_columns));
         }
 
         Ok(None)
+    }
+
+    /// The error of a USING clause with the names `names` when the items on
+    /// the left of the join, with the columns `left`, or the joined item,
+    /// with the columns `right`, have no column of one of these names, as
+    /// SQLite's sqlite3ProcessJoin finds it.
+    fn using_column_error(
+        &self,
+        names: &[ast::Name],
+        left: &[String],
+        right: &[String],
+    ) -> Option<String> {
+        let rules = self.resolver.schema().ident_rules();
+        names
+            .iter()
+            .find(|name| {
+                let name = normalize_ident(rules, name.as_str());
+                !left.contains(&name) || !right.contains(&name)
+            })
+            .map(|name| {
+                format!(
+                    "cannot join using column {} - column not present in both tables",
+                    name.as_str()
+                )
+            })
     }
 
     fn select_table(
@@ -5592,6 +5646,7 @@ impl DropColumnCheck<'_> {
                 outer_visible_columns,
                 None,
                 table_call_visible_columns,
+                &[],
             ),
             // As in SQLite, the arguments of a table-valued function see the
             // FROM items of its SELECT and the aliases of its result columns.
@@ -5731,7 +5786,13 @@ impl DropColumnCheck<'_> {
                         && owning_table_columns
                             .as_ref()
                             .is_some_and(|cols| cols.contains(&col_norm)));
-                if !is_visible {
+                // With double-quoted strings on, a name in double quotes that
+                // names no column is a string, as when the trigger runs. SQLite
+                // resolves the names of both checks with the setting of the
+                // connection: renameTestFunc turns the setting off only while
+                // it parses the schema after the change.
+                let is_string = col.quoted_with('"') && self.resolver.dqs_dml.is_enabled();
+                if !is_visible && !is_string {
                     return Some(col.to_string());
                 }
             }
@@ -5870,6 +5931,89 @@ impl DropColumnCheck<'_> {
     }
 }
 
+/// Whether a SELECT reads each CTE of `with_clause`, the WITH clause of
+/// `select`: the body of `select`, or the SELECT of a CTE that a SELECT
+/// reads. SQLite resolves the names of a CTE only when a SELECT reads it, so
+/// a CTE that no SELECT reads does not stop a drop of a column.
+fn read_ctes(rules: &dyn IdentRules, select: &ast::Select, with_clause: &ast::With) -> Vec<bool> {
+    let names: Vec<String> = with_clause
+        .ctes
+        .iter()
+        .map(|cte| normalize_ident(rules, cte.tbl_name.as_str()))
+        .collect();
+    // The names of the tables that a SELECT reads without a database name.
+    // The CTEs of its own WITH clauses are no such tables.
+    let tables_read = |select: &ast::Select| -> Vec<String> {
+        let mut tables: Vec<String> = crate::schema::view::referenced_tables(rules, select)
+            .into_iter()
+            .filter_map(|(database, table)| database.is_none().then_some(table))
+            .collect();
+        tables.extend(in_tables(rules, select));
+        tables
+    };
+    let mut body = select.clone();
+    body.with = None;
+    let mut read = vec![false; names.len()];
+    let mut pending = vec![tables_read(&body)];
+    while let Some(tables) = pending.pop() {
+        for (index, name) in names.iter().enumerate() {
+            if !read[index] && tables.contains(name) {
+                read[index] = true;
+                pending.push(tables_read(&with_clause.ctes[index].select));
+            }
+        }
+    }
+    read
+}
+
+/// The names of the tables that `select` reads as `x IN t`, without a
+/// database name. As in [crate::schema::view::referenced_tables], which
+/// gives the tables of the FROM clauses, a CTE of a WITH clause inside
+/// `select` is no such table.
+fn in_tables(rules: &dyn IdentRules, select: &ast::Select) -> Vec<String> {
+    struct InTables<'a> {
+        rules: &'a dyn IdentRules,
+        /// The names of the CTEs of each WITH clause around the walk.
+        ctes_in_scope: Vec<Vec<String>>,
+        tables: Vec<String>,
+    }
+
+    impl crate::util::AstVisitor for InTables<'_> {
+        fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+            if let ast::Expr::InTable { rhs, .. } = expr {
+                let table = normalize_ident(self.rules, rhs.name.as_str());
+                let is_cte = self.ctes_in_scope.iter().flatten().any(|cte| *cte == table);
+                if rhs.namespace.is_none() && !is_cte {
+                    self.tables.push(table);
+                }
+            }
+            Ok(WalkControl::Continue)
+        }
+
+        fn enter_with(&mut self, with: &ast::With) {
+            self.ctes_in_scope.push(
+                with.ctes
+                    .iter()
+                    .map(|cte| normalize_ident(self.rules, cte.tbl_name.as_str()))
+                    .collect(),
+            );
+        }
+
+        fn leave_with(&mut self) {
+            self.ctes_in_scope.pop();
+        }
+    }
+
+    let mut in_tables = InTables {
+        rules,
+        ctes_in_scope: Vec::new(),
+        tables: Vec::new(),
+    };
+    crate::util::visit_select(select, &mut in_tables)
+        .expect("collecting the tables of a query cannot fail");
+    in_tables.tables
+}
+
 /// `columns`, the names of the columns of a FROM item, and each of them with
 /// the qualifier `qualifier`, as `t.a`: the names that read these columns.
 fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
@@ -5880,35 +6024,6 @@ fn with_qualified_names(columns: Vec<String>, qualifier: &str) -> Vec<String> {
     let mut names = columns;
     names.extend(qualified);
     names
-}
-
-fn trigger_table_namespace(
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    table_name: &str,
-    explicit_db_name: Option<&str>,
-) -> Option<NamespaceRef> {
-    if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        // As in SQLite, a TEMP table or view hides a table or view of main
-        // with the same name.
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    }
 }
 
 /// Names that an expression can use to refer to a column of `table`, including
@@ -5934,20 +6049,40 @@ fn resolve_trigger_command_table_for_alter(
     trigger_database_id: usize,
     table_name_norm: &str,
 ) -> Option<Arc<BTreeTable>> {
-    if trigger_database_id == crate::TEMP_DB_ID {
+    // A statement of a trigger names its table without a database name.
+    let namespace = trigger_table_namespace(resolver, trigger_database_id, table_name_norm, None)?;
+    resolver.with_schema(namespace.database_id, |schema| {
+        schema.get_btree_table(namespace.id, table_name_norm)
+    })
+}
+
+/// The namespace where a trigger of the database `trigger_database_id` finds
+/// the table or view `table_name`, which the trigger names with the database
+/// name `explicit_db_name`. As in SQLite, a TEMP trigger finds a name without
+/// a database name in temp, then in main, then in the attached databases.
+fn trigger_table_namespace(
+    resolver: &Resolver,
+    trigger_database_id: usize,
+    table_name: &str,
+    explicit_db_name: Option<&str>,
+) -> Option<NamespaceRef> {
+    if let Some(db_name) = explicit_db_name {
         resolver
-            .with_schema(crate::TEMP_DB_ID, |schema| {
-                schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
+            .resolve_namespace(&ast::QualifiedName::fullname(
+                ast::Name::exact(db_name.to_string()),
+                ast::Name::exact(table_name.to_string()),
+            ))
+            .ok()
+    } else if trigger_database_id == crate::TEMP_DB_ID {
+        resolver
+            .resolve_unqualified_existing(table_name, |schema, namespace, name| {
+                schema.get_table(namespace, name).is_some()
+                    || schema.get_view(namespace, name).is_some()
+                    || schema.get_materialized_view(namespace, name).is_some()
             })
-            .or_else(|| {
-                resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-                    schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
-                })
-            })
+            .ok()
     } else {
-        resolver.with_schema(trigger_database_id, |schema| {
-            schema.get_btree_table(NamespaceId::ROOT, table_name_norm)
-        })
+        Some(NamespaceRef::root_of(trigger_database_id))
     }
 }
 

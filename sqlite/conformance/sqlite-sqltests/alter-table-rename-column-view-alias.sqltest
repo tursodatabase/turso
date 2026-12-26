@@ -2348,3 +2348,86 @@ expect {
     10|1
     20|2
 }
+
+# As in SQLite, a TEMP view or trigger finds a table without a database name
+# in temp, then in main, then in the attached databases. So the rename of a
+# column of an attached table renames the names of the column in a TEMP view
+# that reads the table, also when the view names the table without its
+# database.
+test rename-column-of-an-attached-table-renames-it-in-a-temp-view {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    INSERT INTO x.t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM x.t;
+    CREATE TEMP VIEW w AS SELECT t.a, x.t.b FROM t WHERE a > 0;
+    ALTER TABLE x.t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_temp_schema ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM w;
+}
+expect {
+    CREATE VIEW v AS SELECT c FROM x.t
+    CREATE VIEW w AS SELECT t.c, x.t.b FROM t WHERE c > 0
+    1
+    1|2
+}
+
+test rename-column-of-an-attached-table-renames-it-in-the-selects-of-a-temp-view {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    INSERT INTO x.t VALUES (1, 2), (3, 4);
+    CREATE TEMP VIEW v AS WITH w AS (SELECT a AS k FROM t) SELECT (SELECT max(a) FROM x.t) AS m, count(w.k) AS n, sum(s.b) AS p FROM w JOIN x.t AS s ON s.a = w.k;
+    ALTER TABLE x.t RENAME COLUMN a TO c;
+    SELECT * FROM v;
+}
+expect {
+    3|2|6
+}
+
+# A table of main hides an attached table with the same name.
+test rename-column-of-an-attached-table-keeps-a-temp-view-of-a-table-of-main {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE t(a, b);
+    CREATE TABLE x.t(a, b);
+    INSERT INTO t VALUES (5, 6);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    ALTER TABLE x.t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_temp_schema;
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT a FROM t
+    5
+}
+
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a subquery"
+test rename-column-of-an-attached-table-renames-it-in-a-subquery-of-a-temp-trigger {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE log(v);
+    INSERT INTO x.t VALUES (1, 2);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT s.a FROM (SELECT a FROM t) AS s; END;
+    ALTER TABLE x.t RENAME COLUMN a TO c;
+    INSERT INTO f VALUES (0);
+    SELECT * FROM log;
+}
+expect {
+    1
+}
+
+@skip-if sqlite "sqlite does not rewrite dependent views on RENAME COLUMN"
+test rename-column-of-an-attached-table-renames-it-in-a-temp-view-through-a-view-of-that-database {
+    ATTACH ':memory:' AS x;
+    CREATE TABLE x.t(a, b);
+    CREATE VIEW x.u AS SELECT a FROM t;
+    INSERT INTO x.t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM x.u;
+    ALTER TABLE x.t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_temp_schema;
+    SELECT * FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT c FROM x.u
+    1
+}

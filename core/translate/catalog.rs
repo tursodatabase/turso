@@ -329,6 +329,13 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
+    /// The attached databases, each with its normalized name and its schema,
+    /// in the order in which a name without a database name is searched.
+    pub(super) fn attached_schemas(&self) -> Vec<(String, Arc<Schema>)> {
+        self.qualifiers
+            .attached_schemas(|database_id| self.cached_non_main_schema(database_id))
+    }
+
     fn cached_non_main_schema(&self, database_id: usize) -> Arc<Schema> {
         crate::turso_assert_ne!(database_id, crate::MAIN_DB_ID);
 

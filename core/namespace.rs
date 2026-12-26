@@ -246,6 +246,19 @@ impl Qualifiers {
         names.first().map(|name| name.to_string())
     }
 
+    /// The attached databases, each with its normalized name and the schema
+    /// that `schema_of` gives for its database, in the order in which a name
+    /// without a database name is searched.
+    pub(crate) fn attached_schemas<S>(&self, schema_of: impl Fn(usize) -> S) -> Vec<(String, S)> {
+        self.attached_databases()
+            .into_iter()
+            .map(|namespace| {
+                let schema = schema_of(namespace.database_id());
+                (namespace.name, schema)
+            })
+            .collect()
+    }
+
     /// The namespaces of the attached databases: the databases other than
     /// main and temp, ordered by database.
     pub(crate) fn attached_databases(&self) -> Vec<Qualifier> {

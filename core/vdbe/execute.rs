@@ -17162,7 +17162,7 @@ pub(super) fn op_alter_column(
         // The views of `view_namespace`, a namespace of the database
         // `view_database`, that the rename changes. As in SQLite, a TEMP
         // view finds a table without a database qualifier in temp, else in
-        // main.
+        // main, else in the first attached database that has it.
         let rewrite_views_of = |view_namespace: NamespaceRef, view_database: &str| {
             conn.with_schema(
                 view_namespace.database_id,
@@ -17183,9 +17183,10 @@ pub(super) fn op_alter_column(
                         .collect())
                     };
                     if view_namespace.database_id == crate::TEMP_DB_ID {
+                        let attached = conn.attached_schemas();
                         conn.with_schema(crate::MAIN_DB_ID, |main| {
                             let temp_views = ViewBodyColumns::default();
-                            rewrite(SourceSchemas::temp_then_main(schema, main, &temp_views))
+                            rewrite(SourceSchemas::of_temp(schema, main, &attached, &temp_views))
                         })
                     } else {
                         rewrite(SourceSchemas::of(schema))
