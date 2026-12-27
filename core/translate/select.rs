@@ -3126,7 +3126,9 @@ fn is_literal_false(expr: &ast::Expr) -> bool {
 /// Checks that `term` has no aggregates and is constant once every GROUP BY term in
 /// it is replaced by NULL. Like SQLite's sqlite3ExprIsConstantOrGroupBy(), a GROUP BY
 /// term is only replaced when it groups with BINARY collation, because rows that
-/// another collation puts in one group can differ under BINARY.
+/// another collation puts in one group can differ under BINARY. A COLLATE on the
+/// GROUP BY term is skipped for the match, but not for that collation check:
+/// `HAVING a = 2` matches `GROUP BY a COLLATE binary`.
 fn is_constant_or_group_by(
     term: &ast::Expr,
     group_by_exprs: &[ast::Expr],
@@ -3145,7 +3147,7 @@ fn is_constant_or_group_by(
             return Ok(WalkControl::SkipChildren);
         }
         for group_by_expr in group_by_exprs {
-            if exprs_are_equivalent(e, group_by_expr)
+            if exprs_are_equivalent(e, skip_parens_and_collate(group_by_expr))
                 && ExprContext::new(Some(table_references), resolver)
                     .expr_collation(group_by_expr)?
                     == CollationSeq::BINARY
