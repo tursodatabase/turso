@@ -149,6 +149,12 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "subquery must return only one column",
             None,
         ),
+        // PostgreSQL: `UPDATE t SET (a, b) = (SELECT 1)` fails with 42601.
+        Refusal::SetValueCount { .. } => sqlstate_error(
+            ERRCODE_SYNTAX_ERROR,
+            "number of columns does not match number of values",
+            None,
+        ),
         // FIXME(pg-storage-names): core reserves the prefixes sqlite_ and __turso_.
         // PostgreSQL accepts `CREATE TABLE sqlite_x (a int)`.
         Refusal::ReservedObjectName { name } => sqlstate_error(

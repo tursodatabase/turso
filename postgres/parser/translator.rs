@@ -4966,9 +4966,15 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
 
         let Some(Node::MultiAssignRef(multi_assign)) = &val.node else {
+            let mut expr = self.translate_expr(val)?;
+            // `SET a = (SELECT ..)` takes one value, as `SET (a) = ROW((SELECT ..))` does.
+            // Without the parentheses, the subquery gives the values of a column list.
+            if matches!(expr, ast::Expr::Subquery(_)) {
+                expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+            }
             sets.push(ast::Set {
                 col_names: vec![col_name],
-                expr: Box::new(self.translate_expr(val)?),
+                expr: Box::new(expr),
             });
             return Ok(());
         };
@@ -5003,7 +5009,10 @@ impl PostgreSQLTranslator {
         let values = row
             .args
             .iter()
-            .map(|arg| self.translate_expr(arg).map(Box::new))
+            .map(|arg| {
+                refuse_star_to_expand(arg, "a row constructor")?;
+                self.translate_expr(arg).map(Box::new)
+            })
             .collect::<Result<_, _>>()?;
         Ok(ast::Expr::Parenthesized(values))
     }

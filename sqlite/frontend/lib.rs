@@ -443,6 +443,10 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        Ok(())
+    }
+
     fn check_drop_of_foreign_key_column(&self, table: &str, column: &str) -> Result<()> {
         Err(LimboError::UndefinedColumn(format!(
             "error in table {table} after drop column: unknown column \"{column}\" in foreign key definition"
