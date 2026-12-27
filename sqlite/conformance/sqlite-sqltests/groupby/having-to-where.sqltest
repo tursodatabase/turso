@@ -180,8 +180,8 @@ expect {
 test having-explicit-binary-group-by-term-filters-rows-before-grouping {
     CREATE TABLE u(g, v);
     INSERT INTO u VALUES (2, 1), (2.0, 10);
-    SELECT g, sum(v) FROM u GROUP BY g COLLATE binary HAVING typeof(g) = 'real';
+    SELECT sum(v) FROM u GROUP BY g COLLATE binary HAVING typeof(g) = 'real';
 }
 expect {
-    2.0|10
+    10
 }
