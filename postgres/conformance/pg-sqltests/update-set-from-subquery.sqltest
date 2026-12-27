@@ -110,6 +110,18 @@ expect {
     3||d
 }
 
+test set-one-column-from-row-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int DEFAULT 7);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    UPDATE t SET (a) = ROW(DEFAULT) WHERE id = 1;
+    INSERT INTO t VALUES (2, 3) ON CONFLICT (id) DO UPDATE SET (a) = ROW(DEFAULT);
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|7
+    2|7
+}
+
 test set-columns-in-on-conflict-do-update {
     CREATE TABLE t (id int PRIMARY KEY, a int, b text);
     INSERT INTO t VALUES (1, 1, 'a');
@@ -151,6 +163,24 @@ expect error {
 @setup targets_and_sources
 test set-columns-from-a-row-of-too-many-values {
     UPDATE t SET (a, b) = (1, 'a', 2);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+@setup targets_and_sources
+test set-two-columns-from-row-default {
+    UPDATE t SET (a, b) = ROW(DEFAULT);
+}
+@sqlstate 42601
+expect error {
+    number of columns does not match number of values
+}
+
+test set-two-columns-from-row-default-in-on-conflict {
+    CREATE TABLE t (id int PRIMARY KEY, a int, b text);
+    INSERT INTO t VALUES (1, 0, 'z') ON CONFLICT (id) DO UPDATE SET (a, b) = ROW(DEFAULT);
 }
 @sqlstate 42601
 expect error {
