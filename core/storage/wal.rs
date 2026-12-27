@@ -4584,9 +4584,9 @@ impl Wal for WalFile {
             // materialize, and checkpoint RESTART/TRUNCATE takes the writer
             // lock. So a savepoint of the current transaction always has a
             // position from the current generation. A savepoint that outlived
-            // its transaction (tursodatabase/turso#13317, or `wal_insert_end`,
-            // which does not clear savepoints) can have an older one, and this
-            // assert stops it before a commit writes its stale pages.
+            // its transaction (tursodatabase/turso#13317) can have an older
+            // one, and this assert stops it before a commit writes its stale
+            // pages.
             // (SQLite must clamp instead — sqlite3WalSavepointUndo resets
             // aWalData on an nCkpt mismatch — because it captures at
             // write-tx begin but restarts later, at the first frame write.)
@@ -8688,6 +8688,33 @@ pub mod test {
         }));
         assert_eq!(coordination.find_frame(9, 0, 30, None), None);
         assert_eq!(wal.get_max_frame(), 25);
+    }
+
+    #[test]
+    #[should_panic(expected = "savepoint WAL position must be from the current WAL generation")]
+    fn test_rollback_to_savepoint_from_older_wal_generation_panics() {
+        let (shared, wal) = make_test_wal();
+        let coordination = make_test_coordination(&shared);
+        set_shared_snapshot(
+            &shared,
+            WalSnapshot {
+                max_frame: 25,
+                nbackfills: 0,
+                last_checksum: (55, 89),
+                checkpoint_seq: 2,
+                transaction_count: 3,
+            },
+        );
+        wal.max_frame.store(25, Ordering::Release);
+
+        // Same max_frame as the current WAL, but from an older WAL generation
+        // (checkpoint_seq 1 vs 2), so only the generation check can reject it.
+        let _ = coordination;
+        wal.rollback(Some(RollbackTo {
+            frame: 25,
+            checksum: (55, 89),
+            checkpoint_seq: 1,
+        }));
     }
 
     #[test]

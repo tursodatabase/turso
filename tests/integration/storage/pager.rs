@@ -1,4 +1,4 @@
-use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::common::limbo_exec_rows;
 use turso_core::io::MemoryIO;
 use turso_core::io::IO;
 use turso_core::security::roles::SessionRole;
@@ -284,51 +284,6 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
         limbo_exec_rows(&copy_conn, all_rows),
         limbo_exec_rows(&conn, all_rows)
     );
-}
-
-/// A savepoint can outlive its transaction: tursodatabase/turso#13317, and
-/// `wal_insert_end`, which does not clear savepoints. `ROLLBACK TO` such a
-/// savepoint must stop the process, because its pages would replace rows that
-/// were committed after it. Here the WAL of the new generation has the same
-/// `max_frame` as the savepoint, so only the generation check can see it.
-#[test]
-#[should_panic(expected = "savepoint WAL position must be from the current WAL generation")]
-fn rollback_to_a_savepoint_from_an_older_wal_generation_panics() {
-    let tmp_db = TempDatabase::new("stale-savepoint-generation.db");
-    let conn = tmp_db.connect_limbo();
-    let other_conn = tmp_db.connect_limbo();
-    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
-    let pager = conn.get_pager();
-    let wal = pager.wal().unwrap();
-
-    conn.wal_insert_begin().unwrap();
-    conn.execute("SAVEPOINT sp").unwrap();
-    let savepoint_frame = wal.get_max_frame();
-    let savepoint_checkpoint_seq = wal.get_checkpoint_seq();
-    conn.execute("UPDATE t SET x = 'old' WHERE id = 1").unwrap();
-    conn.wal_insert_end(false).unwrap();
-
-    // Start a new WAL generation and grow it to the frame of `sp`.
-    other_conn
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let other_pager = other_conn.get_pager();
-    let other_wal = other_pager.wal().unwrap();
-    let mut id = 2;
-    while other_wal.get_max_frame() < savepoint_frame {
-        other_conn
-            .execute(format!("INSERT INTO t VALUES ({id}, 'b')"))
-            .unwrap();
-        id += 1;
-    }
-
-    conn.execute("BEGIN").unwrap();
-    conn.execute("INSERT INTO t VALUES (100, 'a')").unwrap();
-    assert_eq!(wal.get_max_frame(), savepoint_frame);
-    assert_ne!(wal.get_checkpoint_seq(), savepoint_checkpoint_seq);
-    conn.execute("ROLLBACK TO sp").unwrap();
 }
 
 fn open_memory_database(path: &str) -> (Arc<turso_core::Database>, Arc<turso_core::Connection>) {
