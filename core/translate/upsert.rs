@@ -294,7 +294,25 @@ pub(super) fn resolve_upsert_target(
             collation.is_none_or(|c| {
                 crate::schema::ident::same(table.ident_rules(), c, ic.collation.to_string())
             }) && match idx.bound_key_expr(pos) {
-                Some(key) => exprs_are_equivalent_as_written(target, key),
+                Some(mut key) => {
+                    // An index expression keeps its outer COLLATE, while `target`
+                    // had at most one outer COLLATE stripped above. Strip one
+                    // outer COLLATE when the target names a collation, or all
+                    // outer COLLATEs when it does not, matching SQLite's
+                    // sqlite3UpsertAnalyzeTarget.
+                    while let Ok(unwrapped) = unwrap_parens(key) {
+                        key = unwrapped;
+                        let ast::Expr::Collate(inner, _) = key else {
+                            break;
+                        };
+                        key = inner;
+                        if collation.is_some() {
+                            key = unwrap_parens(key).unwrap_or(key);
+                            break;
+                        }
+                    }
+                    exprs_are_equivalent_as_written(target, key)
+                }
                 None => matches!(
                     target,
                     ast::Expr::Column { column, .. } if *column == ic.pos_in_table
