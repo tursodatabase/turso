@@ -1199,6 +1199,7 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.execute(
         "CREATE TABLE t (a, b);
+         CREATE TABLE v (a, b AS (abs(a)));
          CREATE TABLE k (x UNIQUE, y);
          CREATE TABLE u (x INTEGER PRIMARY KEY, y TEXT NOT NULL UNIQUE);
          CREATE SEQUENCE s;",
@@ -1208,8 +1209,18 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
         &[
             // RETURNING computes its expressions after the row is written,
             // also when the statement writes one row.
-            ("INSERT INTO t VALUES (1, 2) RETURNING a", true),
-            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", true),
+            ("INSERT INTO t VALUES (1, 2) RETURNING a, abs(b)", true),
+            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING abs(b)", true),
+            ("INSERT INTO v (a) VALUES (1) RETURNING b", true),
+            // A copy of a stored column or of the rowid cannot fail.
+            ("INSERT INTO t VALUES (1, 2) RETURNING a", false),
+            (
+                "INSERT INTO t VALUES (1, 2), (3, 4) RETURNING *, rowid",
+                false,
+            ),
+            ("INSERT INTO v (a) VALUES (1) RETURNING a", false),
+            ("INSERT INTO u VALUES (1, 'a') RETURNING y", false),
+            ("INSERT INTO u VALUES (1, 'a'), (2, 'b') RETURNING y", true),
             ("INSERT INTO t SELECT a, b FROM t", false),
             // A DO UPDATE always runs with ABORT.
             (
@@ -1252,15 +1263,19 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     assert_journal_decisions(
         &conn,
         &[
-            ("UPDATE t SET a = 1 RETURNING a", true),
-            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING a", true),
+            ("UPDATE t SET a = 1 RETURNING abs(a)", true),
+            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING abs(a)", true),
+            ("UPDATE t SET a = 1 RETURNING a", false),
+            ("UPDATE u SET y = 'z' RETURNING y", true),
+            ("UPDATE u SET y = 'z' WHERE x = 1 RETURNING y", false),
             ("UPDATE t SET a = abs(b)", true),
             ("UPDATE u SET y = 'z'", true),
             ("UPDATE OR IGNORE u SET y = 'z'", false),
             ("UPDATE OR FAIL u SET y = 'z'", false),
             ("UPDATE OR REPLACE u SET y = 'z'", true),
-            ("DELETE FROM t RETURNING a", true),
-            ("DELETE FROM t WHERE rowid = 1 RETURNING a", true),
+            ("DELETE FROM t RETURNING abs(a)", true),
+            ("DELETE FROM t WHERE rowid = 1 RETURNING abs(a)", true),
+            ("DELETE FROM t RETURNING a", false),
             ("DELETE FROM t WHERE abs(a) = 1", true),
             // A DELETE does not check NOT NULL and UNIQUE constraints.
             ("DELETE FROM u", false),

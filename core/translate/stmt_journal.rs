@@ -25,10 +25,12 @@
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
-use crate::ast::{ResolveType, TriggerEvent};
+use crate::ast::{Expr, ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
-use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
+use crate::translate::plan::{
+    ColumnMask, DeletePlan, DmlSafetyReason, JoinedTable, ResultSetColumn, UpdatePlan,
+};
 use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
@@ -96,6 +98,31 @@ fn any_index_method<'a>(mut indexes: impl Iterator<Item = &'a Arc<crate::schema:
     indexes.any(|index| index.index_method.is_some())
 }
 
+/// Check whether the RETURNING clause of a statement that writes `target` can
+/// raise an error. RETURNING evaluates its expressions after the row is
+/// written, so an expression error strikes mid-statement, and the statement
+/// needs a savepoint to undo the row. SQLite gets the same effect because it
+/// implements RETURNING as an internal trigger.
+///
+/// A copy of a stored column or of the rowid cannot fail.
+fn returning_may_abort(target: &JoinedTable, returning: &[ResultSetColumn]) -> bool {
+    !returning
+        .iter()
+        .all(|result_column| match &result_column.expr {
+            Expr::Column {
+                database: _database,
+                table,
+                column,
+                is_rowid_alias: _is_rowid_alias,
+            } => *table == target.internal_id && !target.columns()[*column].is_virtual_generated(),
+            Expr::RowId {
+                database: _database,
+                table,
+            } => *table == target.internal_id,
+            _ => false,
+        })
+}
+
 /// Determine whether any constraint's effective resolution can trigger an
 /// ABORT. Each constraint has an effective resolution mode — either the
 /// statement-level override (when present) or its DDL-level mode (defaulting
@@ -154,13 +181,13 @@ fn constraint_may_abort(
 pub(super) fn set_insert_stmt_journal_flags(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    namespace: NamespaceRef,
+    target: &JoinedTable,
     table: &crate::schema::BTreeTable,
     has_statement_conflict: bool,
     statement_conflict: ResolveType,
     inserting_multiple_rows: bool,
     has_triggers: bool,
-    has_returning: bool,
+    returning: &[ResultSetColumn],
     has_fks: bool,
     has_upsert: bool,
     has_upsert_do_update: bool,
@@ -168,6 +195,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     notnull_col_exists: bool,
     has_unique: bool,
 ) {
+    let namespace = target.namespace;
     let (index_modes, has_index_method): (Vec<(Option<ResolveType>, bool)>, bool) = resolver
         .with_schema(namespace.database_id, |s| {
             (
@@ -187,6 +215,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, table.name.as_str());
     let has_check = !table.check_constraints.is_empty();
+    let returning_may_abort = returning_may_abort(target, returning);
     // Multi-row AUTOINCREMENT inserts taint `may_abort` even when no
     // constraint clause is declared on the table: `op_sequence_compute_next`
     // returns `LimboError::DatabaseFull` on rowid exhaustion, and a second
@@ -202,13 +231,9 @@ pub(super) fn set_insert_stmt_journal_flags(
     // UNIQUE constraint (and any other constraints touched by SET), so it
     // can always fail mid-statement and must be undoable via a statement
     // journal — even when e.g. INSERT OR REPLACE alone would never abort.
-    // RETURNING evaluates its expressions after the row is written, so an
-    // expression error strikes mid-statement; the statement needs a savepoint
-    // to undo the row. SQLite gets the same effect because it implements
-    // RETURNING as an internal trigger.
     // A trigger body that may abort marks the builder when it is compiled
     // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
-    let may_abort = has_returning
+    let may_abort = returning_may_abort
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -228,7 +253,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
-        && !has_returning
+        && !returning_may_abort
         && !has_materialized_views
         && !has_index_method
         && !any_replace
@@ -281,14 +306,15 @@ pub(super) fn set_update_stmt_journal_flags(
 
     // Ephemeral tables (used for key mutation / Halloween protection) always scan all
     // collected rows, so affects_max_1_row() returns false — multi_write stays true.
-    let has_returning = plan.returning.as_ref().is_some_and(|r| !r.is_empty());
+    let returning_may_abort =
+        returning_may_abort(target_table, plan.returning.as_deref().unwrap_or_default());
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes_to_update.iter());
     let is_single_row = target_table.op.affects_max_1_row();
     if is_single_row
         && !has_triggers
-        && !has_returning
+        && !returning_may_abort
         && !has_materialized_views
         && !has_index_method
         && !any_replace
@@ -316,9 +342,8 @@ pub(super) fn set_update_stmt_journal_flags(
         || !btree_table.unique_sets.is_empty()
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
-    // RETURNING evaluates after the row write, and triggers mark the builder
-    // themselves; see set_insert_stmt_journal_flags.
-    let may_abort = has_returning
+    // Triggers mark the builder themselves; see set_insert_stmt_journal_flags.
+    let may_abort = returning_may_abort
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -383,14 +408,14 @@ pub(super) fn set_delete_stmt_journal_flags(
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.
-    let has_returning = !plan.result_columns.is_empty();
+    let returning_may_abort = returning_may_abort(target_table, &plan.result_columns);
     let has_materialized_views =
         table_has_materialized_views(resolver, target_table.namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes.iter());
     let is_single_row = target_table.op.affects_max_1_row();
     if is_single_row
         && !has_triggers
-        && !has_returning
+        && !returning_may_abort
         && !has_materialized_views
         && !has_index_method
         && !has_fks
@@ -402,7 +427,7 @@ pub(super) fn set_delete_stmt_journal_flags(
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
     // trigger body that may abort marks the builder itself.
-    if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
+    if !returning_may_abort && !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }
     Ok(())

@@ -1281,17 +1281,16 @@ pub(super) fn compile_insert(
         let has_upsert_do_update = upsert_actions
             .iter()
             .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }));
-        let has_returning = !result_columns.is_empty();
         set_insert_stmt_journal_flags(
             program,
             resolver,
-            namespace,
+            &table_references.joined_tables()[0],
             ctx.table,
             has_statement_conflict,
             ctx.on_conflict,
             inserting_multiple_rows,
             has_triggers,
-            has_returning,
+            &result_columns,
             has_fks,
             has_upsert,
             has_upsert_do_update,
