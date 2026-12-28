@@ -24,30 +24,29 @@ addr  opcode       p1  p2  p3  p4              p5  comment
    9  Next          0   4   0                   0
   10  OpenRead      1   2   0  k(3,B,B,B)       0  =items, root=2, iDb=0
   11  OpenRead      2   3   0  k(2,B)           0  =idx_items_name, root=3, iDb=0
-  12  Integer       1   8   0                   0  r[8]=1
-  13  Function      0   8   7  stat_init        0  r[7]=func(r[8])
+  12  Integer       1   7   0                   0  r[7]=1
+  13  Function      0   7   6  stat_init        0  r[6]=func(r[7])
   14  Rewind        2  31   0                   0  Rewind  idx_items_name
-  15  Integer       0   8   0                   0  r[8]=0
+  15  Integer       0   7   0                   0  r[7]=0
   16  Goto          0  22   0                   0
-  17    Integer     0   8   0                   0  r[8]=0
-  18    Column      2   0  10                   0  r[10]=idx_items_name.name
-  19    Ne         10   9  22  Binary           0  if r[10]!=r[9] goto 22
-  20    Integer     1   8   0                   0  r[8]=1
+  17    Integer     0   7   0                   0  r[7]=0
+  18    Column      2   0   9                   0  r[9]=idx_items_name.name
+  19    Ne          9   8  22  Binary           0  if r[9]!=r[8] goto 22
+  20    Integer     1   7   0                   0  r[7]=1
   21    Goto        0  23   0                   0
-  22    Column      2   0   9                   0  r[9]=idx_items_name.name
-  23    Function    0   7   7  stat_push        0  r[7]=func(r[7..8])
+  22    Column      2   0   8                   0  r[8]=idx_items_name.name
+  23    Function    0   6   6  stat_push        0  r[6]=func(r[6..7])
   24  Next          2  17   0                   0
-  25  Function      0   7  11  stat_get         0  r[11]=func(r[7])
-  26  IsNull       11  31   0                   0  if (r[11]==NULL) goto 31
-  27  Copy         11  14   0                   0  r[14]=r[11]
-  28  MakeRecord   12   3  15                   0  r[15]=mkrec(r[12..14])
-  29  NewRowid      0  16   0                   0  r[16]=rowid
-  30  Insert        0  15  16  sqlite_stat1     0  intkey=r[16] data=r[15]
+  25  Function      0   6  10  stat_get         0  r[10]=func(r[6])
+  26  IsNull       10  31   0                   0  if (r[10]==NULL) goto 31
+  27  Copy         10  13   0                   0  r[13]=r[10]
+  28  MakeRecord   11   3  14                   0  r[14]=mkrec(r[11..13])
+  29  NewRowid      0  15   0                   0  r[15]=rowid
+  30  Insert        0  14  15  sqlite_stat1     0  intkey=r[15] data=r[14]
   31  Halt          0   0   0                   0
   32  Transaction   0   2   4                   0  iDb=0 tx_mode=Write
   33  String8       0   3   0  items            0  r[3]='items'
   34  String8       0   5   0  idx_items_name   0  r[5]='idx_items_name'
-  35  String8       0   6   0  items            0  r[6]='items'
-  36  String8       0  12   0  items            0  r[12]='items'
-  37  String8       0  13   0  idx_items_name   0  r[13]='idx_items_name'
-  38  Goto          0   1   0                   0
+  35  String8       0  11   0  items            0  r[11]='items'
+  36  String8       0  12   0  idx_items_name   0  r[12]='idx_items_name'
+  37  Goto          0   1   0                   0

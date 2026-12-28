@@ -17,11 +17,16 @@
 //!         | "continue" ";"
 //!         | "break" ";"
 //!         | "delete" name ";"
+//!         | "insert" "into" rust "values" "(" exprs ")" ";"
+//!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
 //!         | rust ";"
+//! exprs  := expr ( "," expr )*
 //! expr   := and ( "||" and )*
 //! and    := cmp ( "&&" cmp )*
 //! cmp    := atom [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) atom ]
-//! atom   := name "[" integer "]" | string | integer | rust | "(" expr ")"
+//! atom   := name "[" integer "]" | string | integer | "null"
+//!         | "count" "(" rust ")" | "cast" "(" expr "as" affinity ")"
+//!         | rust | "(" expr ")"
 //! rust   := "&"* path ( "." member | "(" rust_args ")" )*
 //! ```
 //!
@@ -31,16 +36,31 @@
 //! statement. A variable of the language is a Rust local too, so the name
 //! of a variable is also a `rust`.
 //!
+//! `insert` adds a row with a new rowid to the table of a cursor. `update`
+//! stores new column values in the current row of a loop, and
+//! `uncounted` keeps the write out of `changes()` and `total_changes()`.
+//! `count` is the number of rows of the table of a cursor.
+//!
 //! `if let` is a Rust `if let`. Rust decides which block the code gets
 //! when it builds the tree, and the program has no branch for it.
 
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::{braced, bracketed, parenthesized, token, Ident, LitInt, LitStr, Token};
 
 mod kw {
     syn::custom_keyword!(delete);
+    syn::custom_keyword!(insert);
+    syn::custom_keyword!(into);
+    syn::custom_keyword!(values);
+    syn::custom_keyword!(update);
+    syn::custom_keyword!(to);
+    syn::custom_keyword!(uncounted);
+    syn::custom_keyword!(null);
+    syn::custom_keyword!(count);
+    syn::custom_keyword!(cast);
 }
 
 /// Expands `vdbe! { code }` to a Rust expression of type `Code`.
@@ -137,6 +157,15 @@ enum Stmt {
     Delete {
         row: Ident,
     },
+    Insert {
+        cursor: RustValue,
+        values: Vec<Expr>,
+    },
+    Update {
+        row: Ident,
+        values: Vec<Expr>,
+        uncounted: bool,
+    },
     /// A Rust `if let` that selects a block when the tree is built.
     IfLet {
         pattern: Box<syn::Pat>,
@@ -201,13 +230,36 @@ impl Parse for Stmt {
             let row = input.parse()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Delete { row })
+        } else if input.peek(kw::insert) && input.peek2(kw::into) {
+            input.parse::<kw::insert>()?;
+            input.parse::<kw::into>()?;
+            let cursor = input.parse()?;
+            input.parse::<kw::values>()?;
+            let values = Expr::parse_list(input)?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Insert { cursor, values })
+        } else if input.peek(kw::update) && input.peek2(Ident) && input.peek3(kw::to) {
+            input.parse::<kw::update>()?;
+            let row = input.parse()?;
+            input.parse::<kw::to>()?;
+            let values = Expr::parse_list(input)?;
+            let uncounted = input.peek(kw::uncounted);
+            if uncounted {
+                input.parse::<kw::uncounted>()?;
+            }
+            input.parse::<Token![;]>()?;
+            Ok(Self::Update {
+                row,
+                values,
+                uncounted,
+            })
         } else if RustValue::starts(input) {
             let value = input.parse()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Rust(value))
         } else {
             Err(input.error(
-                "expected a statement: `let`, `for`, `if`, `continue`, `break`, `delete` or a Rust expression that gives a `Code`",
+                "expected a statement: `let`, `for`, `if`, `continue`, `break`, `delete`, `insert`, `update` or a Rust expression that gives a `Code`",
             ))
         }
     }
@@ -231,7 +283,11 @@ impl Stmt {
                 let text = row.to_string();
                 let body = body.generate(Some(row));
                 quote! {
-                    __code.push(#tree::Stmt::Scan { row: #text, cursor: #cursor, body: #body });
+                    __code.push(#tree::Stmt::Scan {
+                        row: #text,
+                        source: #tree::ScanSource::from(#cursor),
+                        body: #body,
+                    });
                 }
             }
             Self::If {
@@ -260,6 +316,29 @@ impl Stmt {
             Self::Break => quote!(__code.push(#tree::Stmt::Break);),
             Self::Delete { row } => {
                 quote!(__code.push(#tree::Stmt::Delete { row: #tree::Var::name(#row) });)
+            }
+            Self::Insert { cursor, values } => {
+                let values = values.iter().map(Expr::generate);
+                quote! {
+                    __code.push(#tree::Stmt::Insert {
+                        cursor: #cursor,
+                        values: ::std::vec![#(#values),*],
+                    });
+                }
+            }
+            Self::Update {
+                row,
+                values,
+                uncounted,
+            } => {
+                let values = values.iter().map(Expr::generate);
+                quote! {
+                    __code.push(#tree::Stmt::Update {
+                        row: #tree::Var::name(#row),
+                        values: ::std::vec![#(#values),*],
+                        counted: !#uncounted,
+                    });
+                }
             }
             Self::IfLet {
                 pattern,
@@ -329,6 +408,9 @@ enum Expr {
     Column { row: Ident, index: LitInt },
     Text(LitStr),
     Integer(LitInt),
+    Null,
+    Count(RustValue),
+    Cast(Box<Expr>, Ident),
     Rust(RustValue),
     Binary(Box<Expr>, BinaryOp, Box<Expr>),
 }
@@ -358,6 +440,14 @@ impl Parse for Expr {
 }
 
 impl Expr {
+    /// Parses `( expr, expr, .. )`.
+    fn parse_list(input: ParseStream) -> syn::Result<Vec<Self>> {
+        let content;
+        parenthesized!(content in input);
+        let exprs = Punctuated::<Self, Token![,]>::parse_terminated(&content)?;
+        Ok(exprs.into_iter().collect())
+    }
+
     fn parse_and(input: ParseStream) -> syn::Result<Self> {
         let mut lhs = Self::parse_comparison(input)?;
         while input.peek(Token![&&]) {
@@ -411,6 +501,22 @@ impl Expr {
             bracketed!(content in input);
             let index = content.parse()?;
             Ok(Self::Column { row, index })
+        } else if input.peek(kw::null) {
+            input.parse::<kw::null>()?;
+            Ok(Self::Null)
+        } else if input.peek(kw::count) && input.peek2(token::Paren) {
+            input.parse::<kw::count>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::Count(content.parse()?))
+        } else if input.peek(kw::cast) && input.peek2(token::Paren) {
+            input.parse::<kw::cast>()?;
+            let content;
+            parenthesized!(content in input);
+            let value = content.parse()?;
+            content.parse::<Token![as]>()?;
+            let affinity = content.parse()?;
+            Ok(Self::Cast(Box::new(value), affinity))
         } else if RustValue::starts(input) {
             Ok(Self::Rust(input.parse()?))
         } else {
@@ -427,6 +533,31 @@ impl Expr {
             }
             Self::Text(text) => quote!(#tree::Expr::Text(::std::string::String::from(#text))),
             Self::Integer(value) => quote!(#tree::Expr::Integer(#value)),
+            Self::Null => quote!(#tree::Expr::Null),
+            Self::Count(cursor) => quote!(#tree::Expr::Count(#cursor)),
+            Self::Cast(value, affinity) => {
+                let value = value.generate();
+                let variant = match affinity.to_string().as_str() {
+                    "text" => quote!(Text),
+                    "integer" => quote!(Integer),
+                    "real" => quote!(Real),
+                    "numeric" => quote!(Numeric),
+                    "blob" => quote!(Blob),
+                    _ => {
+                        return syn::Error::new(
+                            affinity.span(),
+                            "expected `text`, `integer`, `real`, `numeric` or `blob`",
+                        )
+                        .to_compile_error()
+                    }
+                };
+                quote! {
+                    #tree::Expr::Cast(
+                        ::std::boxed::Box::new(#value),
+                        crate::vdbe::affinity::Affinity::#variant,
+                    )
+                }
+            }
             Self::Rust(value) => quote!(#tree::Expr::from(#value)),
             Self::Binary(lhs, op, rhs) => {
                 let lhs = lhs.generate();
