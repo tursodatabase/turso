@@ -4404,9 +4404,7 @@ impl Schema {
             namespace,
             &normalized,
         ));
-        self.namespace_mut(NamespaceId::ROOT)
-            .tables
-            .remove(backing_table.as_str());
+        self.remove_table(NamespaceId::ROOT, &backing_table);
     }
 
     /// Returns the type of schema object with the given name, if one exists.
