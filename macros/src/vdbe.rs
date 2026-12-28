@@ -26,7 +26,6 @@
 //!         | "delete" name [ "uncounted" ] ";"
 //!         | "insert" "into" rust "values" "(" exprs ")" [ "uncounted" ] ";"
 //!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
-//!         | insn ";"
 //!         | "emit" "(" rust_closure ")" ";"
 //!         | rust ";"
 //! target := name [ "[" rust_expr "]" ]
@@ -41,10 +40,10 @@
 //!         | "call" rust_path "(" exprs ")"
 //!         | "reg" "(" rust_expr ")"
 //!         | "emit" "(" rust_closure ")"
-//!         | [ "!" ] insn
+//!         | "!" atom
+//!         | rust_path "(" [ arg ( "," arg )* ] ")"
 //!         | rust | "{" rust_expr "}" | "(" expr ")"
-//! insn   := "Insn" "::" name [ "{" field ( "," field )* "}" ]
-//! field  := name [ ":" ( "_" | target | rust_expr ) ]
+//! arg    := expr | "[" [ expr ( "," expr )* ] "]"
 //! rust   := "&"* path ( "." member | "(" rust_args ")" | "[" rust_expr "]" )*
 //! ```
 //!
@@ -75,26 +74,20 @@
 //! code allocated, and the code can assign to it. `value + 1` adds an
 //! integer, and the result is an integer.
 //!
-//! Instructions. An `insn` is one instruction, written as the Rust struct
-//! literal of its variant of `Insn`. It is the way to use an instruction
-//! that the language has no word for. The value of a field is a Rust
-//! expression, or a name of the language, which gives its register (the
-//! first register for an array). `_` is the part that the lowering fills:
+//! Functions. `f(a, b)` calls the Rust function `f`. An argument is a
+//! value of the language, which the function gets as an `Expr`, or a list
+//! of values `[a, b]`, which it gets as a `Vec<Expr>`. An argument that is
+//! a `rust`, a `{ rust_expr }`, a string or an integer stays the Rust
+//! value that it is, such as a cursor or the number of a column. A function returns an `Expr` when the call is a value or a
+//! condition, and a `Code` when the call is a statement. The operations
+//! of the VDBE are functions of this kind in
+//! `turso_core::translate::code`: `record`, `new_rowid`, `max`, `rowid`,
+//! `count`, `insert_row`, `halt` and others. The code of a translator
+//! names an operation, and does not write an instruction.
 //!
-//! - An instruction with no `_` is a statement:
-//!   `Insn::Close { cursor_id };`.
-//! - As a value, `_` is the register of the result:
-//!   `let id = Insn::RowId { cursor_id, dest: _ };`.
-//! - As the condition of an `if`, or a side of `&&` or `||`, `_` is the
-//!   target of the jump. The condition is true when the instruction
-//!   jumps. With `!` before the instruction, it is true when the
-//!   instruction does not jump:
-//!   `if !Insn::Rewind { cursor_id, pc_if_empty: _ } { .. }`.
-//!
-//! A Rust function can give a name to such an instruction: it returns an
-//! `Expr`, and the code calls it as a `rust` value. `rewind(cursor)`,
-//! `next(cursor)`, `count(cursor)`, `rowid(row)` and `column(cursor, i)` of
-//! `turso_core::translate::code` are functions of this kind.
+//! `!cond` is true when `cond` is false. It is for a condition that is
+//! true or false and not NULL: a function such as `rewind`, or a
+//! condition that Rust knows.
 //!
 //! Rust emitters. `emit(|program| ..)` is a value that Rust code computes
 //! with instructions of its own, when the code is lowered. The Rust code
@@ -120,9 +113,9 @@
 
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
+use syn::parse::discouraged::Speculative;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::spanned::Spanned;
 use syn::{braced, bracketed, parenthesized, token, Ident, LitInt, LitStr, Token};
 
 mod kw {
@@ -306,8 +299,6 @@ enum Stmt {
         row: Ident,
         uncounted: bool,
     },
-    /// One instruction that has no hole.
-    Insn(InsnLiteral),
     /// Rust code that emits instructions of its own.
     Emit(syn::ExprClosure),
     Insert {
@@ -328,7 +319,7 @@ enum Stmt {
         otherwise: Option<Block>,
     },
     /// A Rust expression that gives a `Code`.
-    Rust(RustValue),
+    Rust(Expr),
 }
 
 impl Parse for Stmt {
@@ -447,16 +438,6 @@ impl Parse for Stmt {
             }
             input.parse::<Token![;]>()?;
             Ok(Self::Emit(closure))
-        } else if InsnLiteral::starts(input) {
-            let insn: InsnLiteral = input.parse()?;
-            if let Some(hole) = insn.holes().next() {
-                return Err(syn::Error::new(
-                    hole.span(),
-                    "an instruction that is a statement has no `_`",
-                ));
-            }
-            input.parse::<Token![;]>()?;
-            Ok(Self::Insn(insn))
         } else if input.peek(kw::delete) && input.peek2(Ident) {
             input.parse::<kw::delete>()?;
             let row = input.parse()?;
@@ -489,7 +470,7 @@ impl Parse for Stmt {
                 uncounted,
             })
         } else if RustValue::starts(input) {
-            let value = input.parse()?;
+            let value = Expr::parse_rust(input)?;
             input.parse::<Token![;]>()?;
             Ok(Self::Rust(value))
         } else {
@@ -582,7 +563,7 @@ impl Stmt {
                 then,
                 otherwise,
             } => {
-                let cond = cond.generate_condition();
+                let cond = cond.generate();
                 let then = then.generate();
                 let otherwise = match otherwise {
                     Some(block) => {
@@ -607,10 +588,6 @@ impl Stmt {
                     counted: !#uncounted,
                 });
             },
-            Self::Insn(insn) => {
-                let insn = insn.generate();
-                quote!(__code.push(#tree::Stmt::Insn(#insn));)
-            }
             Self::Emit(closure) => {
                 quote!(__code.push(#tree::Stmt::Emit(#tree::EmitCode::new(#closure)));)
             }
@@ -659,9 +636,10 @@ impl Stmt {
                     } #otherwise
                 }
             }
-            Self::Rust(value) => quote! {
-                __code.push(#tree::Stmt::Block(#tree::Code::from(#value)));
-            },
+            Self::Rust(value) => {
+                let value = value.rust_tokens();
+                quote!(__code.push(#tree::Stmt::Block(#tree::Code::from(#value)));)
+            }
         }
     }
 }
@@ -684,124 +662,6 @@ fn parse_uncounted(input: ParseStream) -> syn::Result<bool> {
         input.parse::<kw::uncounted>()?;
     }
     Ok(uncounted)
-}
-
-/// An instruction, written as the Rust struct literal of its variant of
-/// `Insn`. The value of a field is a Rust expression, a name of the
-/// language, which gives its register, or `_`, which the lowering fills.
-struct InsnLiteral {
-    path: syn::Path,
-    fields: Vec<(Ident, InsnField)>,
-}
-
-enum InsnField {
-    /// `_`.
-    Hole(Token![_]),
-    /// `name[index]`, a register of an array of the language.
-    Element(Target),
-    Rust(syn::Expr),
-}
-
-impl InsnLiteral {
-    /// Returns true when the next tokens start an instruction: `Insn::`.
-    fn starts(input: ParseStream) -> bool {
-        let ahead = input.fork();
-        ahead.parse::<Ident>().is_ok_and(|first| first == "Insn") && ahead.peek(Token![::])
-    }
-
-    fn holes(&self) -> impl Iterator<Item = &Token![_]> {
-        self.fields.iter().filter_map(|(_, value)| match value {
-            InsnField::Hole(hole) => Some(hole),
-            _ => None,
-        })
-    }
-
-    /// Generates a Rust expression of type `InsnOf`. The instruction is
-    /// built when the code is lowered, because only then the registers of
-    /// the names are known.
-    fn generate(&self) -> TokenStream {
-        let tree = tree();
-        let path = &self.path;
-        let fields = self.fields.iter().map(|(name, value)| {
-            let value = match value {
-                InsnField::Hole(_) => quote!(__hole),
-                InsnField::Element(target) => {
-                    let array = &target.name;
-                    let index = target.index.as_ref().expect("an element has an index");
-                    quote!(__scope.register_at(#array, #index)?)
-                }
-                // Only a name can be a name of the language. Another Rust
-                // expression is the field as it is, so that Rust can
-                // find its type from the field.
-                InsnField::Rust(value) if !is_local_name(value) => {
-                    return quote!(#name: #value);
-                }
-                InsnField::Rust(value) => value.to_token_stream(),
-            };
-            quote!(#name: #tree::Operand::resolve(#value, __scope)?)
-        });
-        let fields = fields.collect::<Vec<_>>();
-        let body = (!fields.is_empty()).then(|| quote!({ #(#fields),* }));
-        quote! {
-            #tree::InsnOf::new(move |__scope: &#tree::Scope, __hole| {
-                ::std::result::Result::Ok(#path #body)
-            })
-        }
-    }
-}
-
-/// Returns true when `value` is one name that starts with a lowercase
-/// letter: a Rust local, or a name of the language.
-fn is_local_name(value: &syn::Expr) -> bool {
-    let syn::Expr::Path(path) = value else {
-        return false;
-    };
-    path.path.get_ident().is_some_and(|name| {
-        name.to_string()
-            .starts_with(|first: char| first.is_lowercase() || first == '_')
-    })
-}
-
-impl Parse for InsnLiteral {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        let path = input.call(syn::Path::parse_mod_style)?;
-        let mut fields = Vec::new();
-        if !input.peek(token::Brace) {
-            // An instruction that has no field.
-            return Ok(Self { path, fields });
-        }
-        let content;
-        braced!(content in input);
-        while !content.is_empty() {
-            let name: Ident = content.parse()?;
-            let value = if !content.peek(Token![:]) {
-                // `name` alone is the Rust value or the name of the
-                // language with that name.
-                InsnField::Rust(syn::parse_quote!(#name))
-            } else {
-                content.parse::<Token![:]>()?;
-                if content.peek(Token![_]) {
-                    InsnField::Hole(content.parse()?)
-                } else if content.peek(Ident)
-                    && content.peek2(token::Bracket)
-                    && (content.peek3(Token![,]) || {
-                        let ahead = content.fork();
-                        ahead.parse::<Target>().is_ok() && ahead.is_empty()
-                    })
-                {
-                    InsnField::Element(content.parse()?)
-                } else {
-                    InsnField::Rust(content.parse()?)
-                }
-            };
-            fields.push((name, value));
-            if content.is_empty() {
-                break;
-            }
-            content.parse::<Token![,]>()?;
-        }
-        Ok(Self { path, fields })
-    }
 }
 
 /// A Rust expression that is a path with field reads, calls and indexes. It can
@@ -851,14 +711,16 @@ enum Expr {
     Integer(LitInt),
     Null,
     Register(syn::Expr),
-    /// One instruction with one `_`. As a value, `_` is the register of
-    /// the result. As a condition, `_` is the target of the jump, and `!`
-    /// before the instruction makes the condition true when the
-    /// instruction does not jump.
-    Insn {
-        insn: InsnLiteral,
-        negated: bool,
+    /// `!cond`.
+    Not(Box<Expr>),
+    /// A call of a Rust function whose arguments are values of the
+    /// language.
+    Apply {
+        func: syn::Path,
+        args: Vec<Expr>,
     },
+    /// `[a, b]`, a list of values as the argument of a function.
+    List(Vec<Expr>),
     Emit(syn::ExprClosure),
     Add(Box<Expr>, LitInt),
     Cast(Box<Expr>, Ident),
@@ -1015,19 +877,14 @@ impl Expr {
                 ));
             }
             Ok(Self::Emit(closure))
-        } else if input.peek(Token![!]) || InsnLiteral::starts(input) {
-            let negated = input.peek(Token![!]);
-            if negated {
-                input.parse::<Token![!]>()?;
-            }
-            let insn: InsnLiteral = input.parse()?;
-            if insn.holes().count() != 1 {
-                return Err(syn::Error::new(
-                    insn.path.span(),
-                    "an instruction that is a value or a condition has one `_`: the register of its result, or the target of its jump",
-                ));
-            }
-            Ok(Self::Insn { insn, negated })
+        } else if input.peek(Token![!]) {
+            input.parse::<Token![!]>()?;
+            Ok(Self::Not(Box::new(Self::parse_atom(input)?)))
+        } else if input.peek(token::Bracket) {
+            let content;
+            bracketed!(content in input);
+            let values = Punctuated::<Self, Token![,]>::parse_terminated(&content)?;
+            Ok(Self::List(values.into_iter().collect()))
         } else if input.peek(kw::cast) && input.peek2(token::Paren) {
             input.parse::<kw::cast>()?;
             let content;
@@ -1037,26 +894,57 @@ impl Expr {
             let affinity = content.parse()?;
             Ok(Self::Cast(Box::new(value), affinity))
         } else if RustValue::starts(input) {
-            Ok(Self::Rust(input.parse()?))
+            Self::parse_rust(input)
         } else {
             Err(input.error("expected a column, a literal or a Rust expression"))
         }
     }
 
-    /// Generates a Rust expression of type `Expr` for the condition of an
-    /// `if`, or for a side of `&&` or `||`. There, an instruction is a
-    /// jump and not a value.
-    fn generate_condition(&self) -> TokenStream {
-        let Self::Insn { insn, negated } = self else {
-            return self.generate();
-        };
-        let tree = tree();
-        let insn = insn.generate();
-        quote! {
-            #tree::Expr::Jump {
-                insn: #insn,
-                true_when_it_jumps: !#negated,
+    /// Reads a `rust` value. `f(a, b)` with nothing after it is a call
+    /// whose arguments are values of the language, when the arguments
+    /// read as such values.
+    fn parse_rust(input: ParseStream) -> syn::Result<Self> {
+        let ahead = input.fork();
+        if let Ok(apply) = Self::parse_apply(&ahead) {
+            input.advance_to(&ahead);
+            return Ok(apply);
+        }
+        Ok(Self::Rust(input.parse()?))
+    }
+
+    fn parse_apply(input: ParseStream) -> syn::Result<Self> {
+        let func = input.call(syn::Path::parse_mod_style)?;
+        let content;
+        parenthesized!(content in input);
+        let args = Punctuated::<Self, Token![,]>::parse_terminated(&content)?;
+        if input.peek(Token![.]) || input.peek(token::Bracket) || input.peek(token::Paren) {
+            return Err(input.error("a Rust expression goes on after the call"));
+        }
+        Ok(Self::Apply {
+            func,
+            args: args.into_iter().collect(),
+        })
+    }
+
+    /// Generates the Rust expression of a `rust` value, as the code wrote
+    /// it. An argument of a call that is a `rust` value stays as it is, so
+    /// that it can be a cursor or another Rust value. Another argument is
+    /// an `Expr`.
+    fn rust_tokens(&self) -> TokenStream {
+        match self {
+            Self::Rust(value) => value.to_token_stream(),
+            Self::RustBlock(value) => value.to_token_stream(),
+            Self::Text(text) => text.to_token_stream(),
+            Self::Integer(value) => value.to_token_stream(),
+            Self::Apply { func, args } => {
+                let args = args.iter().map(Self::rust_tokens);
+                quote!(#func(#(#args),*))
             }
+            Self::List(values) => {
+                let values = values.iter().map(Self::generate);
+                quote!(::std::vec![#(#values),*])
+            }
+            other => other.generate(),
         }
     }
 
@@ -1091,17 +979,19 @@ impl Expr {
                 };
                 quote!(#tree::Expr::Emit(#tree::Emit::#constructor(#closure)))
             }
-            Self::Insn { insn, negated } => {
-                if *negated {
-                    return syn::Error::new(
-                        insn.path.span(),
-                        "`!` is for an instruction that is a condition",
-                    )
-                    .to_compile_error();
-                }
-                let insn = insn.generate();
-                quote!(#tree::Expr::Insn(#insn))
+            Self::Not(cond) => {
+                let cond = cond.generate();
+                quote!(#tree::Expr::Not(::std::boxed::Box::new(#cond)))
             }
+            Self::Apply { .. } => {
+                let value = self.rust_tokens();
+                quote!(#tree::Expr::from(#value))
+            }
+            Self::List(_) => syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "a list of values is the argument of a function",
+            )
+            .to_compile_error(),
             Self::Add(value, amount) => {
                 let value = value.generate();
                 quote!(#tree::Expr::Add(::std::boxed::Box::new(#value), #amount))
@@ -1131,8 +1021,8 @@ impl Expr {
             }
             Self::Rust(value) => quote!(#tree::Expr::from(#value)),
             Self::Binary(lhs, op, rhs) => {
-                let lhs = lhs.generate_condition();
-                let rhs = rhs.generate_condition();
+                let lhs = lhs.generate();
+                let rhs = rhs.generate();
                 let args = quote!(::std::boxed::Box::new(#lhs), ::std::boxed::Box::new(#rhs));
                 match op {
                     BinaryOp::Or => quote!(#tree::Expr::Or(#args)),
