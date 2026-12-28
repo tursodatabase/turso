@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use turso_core::alloc::TryClone;
 use turso_core::dialect::{Dialect, ScalarFuncContext};
 use turso_core::function::ExternalFunc;
@@ -1869,6 +1869,64 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(events.lock().last(), Some(&"destroy"));
 }
 
+/// DROP TABLE destroys the table of the module at once. When a rollback brings
+/// the table back, its next use connects it to the module again, as in SQLite.
+#[test]
+fn virtual_table_connects_again_after_its_drop_is_rolled_back() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    assert_connects_again_after_rolled_back_drop(&conn, &queue, "native_store");
+    assert_eq!(*events.lock(), vec!["destroy"]);
+}
+
+/// The restored schema entry has the columns of the first declaration, so it
+/// cannot use a table with other columns.
+#[test]
+fn virtual_table_does_not_connect_again_with_different_columns() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let changed = Arc::new(AtomicBool::new(false));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "changing",
+        VTabKind::VirtualTable,
+        ChangingModule {
+            rows: RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(Vec::new())),
+                events: Arc::new(Mutex::new(Vec::new())),
+                writable: true,
+            },
+            changed: changed.clone(),
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE v USING changing")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE v").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    changed.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let err = conn
+            .prepare("INSERT INTO v(value) VALUES (1)")
+            .unwrap()
+            .step()
+            .unwrap_err();
+        assert!(err.to_string().contains("different columns"), "{err}");
+    }
+    changed.store(false, Ordering::SeqCst);
+    let mut select = conn.prepare("SELECT value FROM v").unwrap();
+    assert!(collect(&mut select, &queue).is_empty());
+}
+
 /// A write to a virtual table needs a statement journal, also for one row,
 /// because the module can fail on each row. SQLite calls sqlite3MayAbort()
 /// for each write to a virtual table.
@@ -2176,6 +2234,7 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
             .unwrap(),
         vec![vec![Value::from_i64(43)], vec![Value::from_i64(92)]]
     );
+    assert_connects_again_after_rolled_back_drop(&conn, &queue, "c_store_module");
 }
 
 #[test]
@@ -2320,6 +2379,20 @@ fn c_and_native_tables_share_cursor_dispatch() {
             vec![Value::from_i64(2), Value::from_i64(17), Value::from_i64(17),],
         ]
     );
+}
+
+fn assert_connects_again_after_rolled_back_drop(
+    conn: &Arc<Connection>,
+    queue: &Arc<Mutex<Vec<Completion>>>,
+    module: &str,
+) {
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), queue);
+    conn.execute(format!("CREATE VIRTUAL TABLE again USING {module}"))
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE again").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert!(query("SELECT value FROM again").is_empty());
 }
 
 fn connection(options: OpenOptions) -> Arc<Connection> {
@@ -2631,6 +2704,28 @@ impl VirtualTableModule for RowsModule {
             writable: self.writable,
             before: None,
         })
+    }
+}
+
+/// [`RowsModule`] that declares one more column when `changed` is true.
+#[derive(Debug)]
+struct ChangingModule {
+    rows: RowsModule,
+    changed: Arc<AtomicBool>,
+}
+
+impl VirtualTableModule for ChangingModule {
+    type Table = RowsTable;
+
+    fn schema(&self, args: &[Value]) -> Result<String> {
+        if self.changed.load(Ordering::SeqCst) {
+            return Ok("CREATE TABLE x(value INTEGER, lower_bound INTEGER HIDDEN, more)".into());
+        }
+        self.rows.schema(args)
+    }
+
+    fn create(&self, args: &[Value]) -> Result<Self::Table> {
+        self.rows.create(args)
     }
 }
 

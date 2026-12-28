@@ -1,5 +1,5 @@
 use crate::native_ext::{ExtensionState, ModuleFactory, NativeCursor, NativeTable};
-use crate::sync::Arc;
+use crate::sync::{Arc, Mutex};
 use crate::types::IOResultOr;
 use crate::vtab::{ExtVirtualTable, ExtVirtualTableCursor, VirtualTableType};
 use crate::{Connection, IOResult, LimboError, Result, Value};
@@ -21,7 +21,12 @@ impl ModuleImplementation {
 
     pub(crate) fn create(&self, args: Vec<Value>) -> Result<(VirtualTableType, String)> {
         let (instance, schema) = self.create_instance(&args)?;
-        let table = ExtensionTable { instance };
+        let table = ExtensionTable {
+            module: self.clone(),
+            args: args.into(),
+            schema: schema.as_str().into(),
+            instance: Arc::new(Mutex::new(Some(instance))),
+        };
         Ok((VirtualTableType::External(table), schema))
     }
 
@@ -67,16 +72,30 @@ pub(crate) fn create_virtual_table(
     module.implementation.create(args)
 }
 
+/// A virtual table of an extension module.
+///
+/// DROP TABLE destroys the table of the module at once, but a ROLLBACK puts
+/// this entry back into the schema. As in SQLite, the next use of the entry
+/// then connects it to its module again.
 #[derive(Clone, Debug)]
 pub(crate) struct ExtensionTable {
-    instance: ExtensionTableInstance,
+    module: ModuleImplementation,
+    args: Arc<[Value]>,
+    /// The CREATE TABLE statement that the module declared for the columns.
+    schema: Arc<str>,
+    /// None after destroy, until the next use. Clones share it, because a
+    /// rename puts a clone of the table in the schema and a ROLLBACK can put
+    /// the original back.
+    instance: Arc<Mutex<Option<ExtensionTableInstance>>>,
 }
 
 impl ExtensionTable {
     pub(crate) fn readonly(&self) -> bool {
-        match &self.instance {
-            ExtensionTableInstance::C(table) => table.readonly(),
-            ExtensionTableInstance::Native(table) => table.readonly(),
+        // If the module cannot connect, the write reports its error.
+        match self.connect() {
+            Ok(ExtensionTableInstance::C(table)) => table.readonly(),
+            Ok(ExtensionTableInstance::Native(table)) => table.readonly(),
+            Err(_) => false,
         }
     }
 
@@ -85,14 +104,14 @@ impl ExtensionTable {
         constraints: &[ConstraintInfo],
         order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode> {
-        match &self.instance {
+        match self.connect().map_err(|_| ResultCode::Error)? {
             ExtensionTableInstance::C(table) => table.best_index(constraints, order_by),
             ExtensionTableInstance::Native(table) => table.best_index(constraints, order_by),
         }
     }
 
     pub(crate) fn open(&self, connection: Arc<Connection>, id: u64) -> Result<ExtensionCursor> {
-        match &self.instance {
+        match self.connect()? {
             ExtensionTableInstance::C(table) => Ok(ExtensionCursor::C(table.open(connection, id)?)),
             ExtensionTableInstance::Native(table) => {
                 Ok(ExtensionCursor::Native(table.open(connection, id)?))
@@ -105,7 +124,7 @@ impl ExtensionTable {
         args: &[Value],
         state: &mut ExtensionState,
     ) -> IOResultOr<Option<i64>> {
-        match &self.instance {
+        match self.connect()? {
             ExtensionTableInstance::C(table) => {
                 table.update(args).map(IOResult::Done).map_err(Into::into)
             }
@@ -114,35 +133,62 @@ impl ExtensionTable {
     }
 
     pub(crate) fn begin(&self) -> Result<()> {
-        match &self.instance {
+        match self.connect()? {
             ExtensionTableInstance::C(table) => table.begin(),
             ExtensionTableInstance::Native(table) => table.begin(),
         }
     }
 
     pub(crate) fn commit(&self) -> Result<()> {
-        match &self.instance {
-            ExtensionTableInstance::C(table) => table.commit(),
-            ExtensionTableInstance::Native(table) => table.commit(),
+        // A destroyed table has no transaction to end.
+        let instance = self.instance.lock().clone();
+        match instance {
+            Some(ExtensionTableInstance::C(table)) => table.commit(),
+            Some(ExtensionTableInstance::Native(table)) => table.commit(),
+            None => Ok(()),
         }
     }
 
     pub(crate) fn rollback(&self) -> Result<()> {
-        match &self.instance {
-            ExtensionTableInstance::C(table) => table.rollback(),
-            ExtensionTableInstance::Native(table) => table.rollback(),
+        // A destroyed table has no transaction to end.
+        let instance = self.instance.lock().clone();
+        match instance {
+            Some(ExtensionTableInstance::C(table)) => table.rollback(),
+            Some(ExtensionTableInstance::Native(table)) => table.rollback(),
+            None => Ok(()),
         }
     }
 
     pub(crate) fn rename(&self, name: &str) -> Result<()> {
-        match &self.instance {
+        match self.connect()? {
             ExtensionTableInstance::C(table) => table.rename(name),
             ExtensionTableInstance::Native(table) => table.rename(name),
         }
     }
 
+    /// The table of the module. Creates it again if it was destroyed.
+    fn connect(&self) -> Result<ExtensionTableInstance> {
+        let mut slot = self.instance.lock();
+        if let Some(instance) = &*slot {
+            return Ok(instance.clone());
+        }
+        let (instance, schema) = self.module.create_instance(&self.args)?;
+        if *schema != *self.schema {
+            // The entry in the schema has the columns of the first declaration.
+            instance.destroy()?;
+            return Err(LimboError::ExtensionError(
+                "the module declared different columns for the virtual table".to_string(),
+            ));
+        }
+        Ok(slot.insert(instance).clone())
+    }
+
+    /// Does nothing if the table of the module is already destroyed.
     pub(crate) fn destroy(&self) -> Result<()> {
-        self.instance.destroy()
+        // A C module frees its table also when destroy fails, so the table is
+        // taken out before the call.
+        let instance = self.instance.lock().take();
+        instance.map_or(Ok(()), |instance| instance.destroy())
     }
 }
 
