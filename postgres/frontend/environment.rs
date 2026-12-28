@@ -194,7 +194,7 @@ impl SessionState for ConstantSession<'_> {
         }
         match self.clock.connection() {
             Some((connection, times)) => {
-                crate::runtime::DomainChecks::new(&connection, times).check(domain, value)
+                crate::runtime::check_domain_value(&connection, times, domain, value)
             }
             None => self.session.check_domain_value(domain, value),
         }
