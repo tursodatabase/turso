@@ -5016,10 +5016,27 @@ fn validate_trigger_columns_after_drop(
             }
             // Note: INSERT column lists are NOT checked — SQLite defers that
             // validation to trigger execution time. But expressions in
-            // INSERT ... VALUES and INSERT ... SELECT are checked.
-            ast::TriggerCmd::Insert { select, .. } => {
+            // INSERT ... VALUES and INSERT ... SELECT are checked, and those of
+            // the upserts.
+            ast::TriggerCmd::Insert {
+                tbl_name,
+                select,
+                upsert,
+                ..
+            } => {
                 if let Some(bad) = check.select(select, &[])? {
                     return Ok(Some(bad));
+                }
+                // SQLite's rename test checks only the first ON CONFLICT
+                // clause, so it drops a column that only a later clause
+                // reads, and the trigger then fails each time it runs. This
+                // check reads each clause, and refuses such a drop.
+                let mut upsert = upsert.as_deref();
+                while let Some(clause) = upsert {
+                    if let Some(bad) = check.upsert(clause, tbl_name.as_str())? {
+                        return Ok(Some(bad));
+                    }
+                    upsert = clause.next.as_deref();
                 }
             }
             ast::TriggerCmd::Delete {
@@ -5512,6 +5529,45 @@ impl DropColumnCheck<'_> {
                 normalize_ident(rules, qualifier.as_str())
             )),
         })
+    }
+
+    /// The first name of `upsert`, an upsert of an INSERT into the table
+    /// `table_name`, that names no column after the drop. As in SQLite, its
+    /// conflict target and the SET and WHERE of its DO UPDATE read the
+    /// columns of that table, the row `excluded`, which has these columns
+    /// too, and NEW and OLD.
+    fn upsert(&self, upsert: &ast::Upsert, table_name: &str) -> Result<Option<String>> {
+        let rules = self.resolver.schema().ident_rules();
+        let table_columns = self.table_columns(table_name, None).unwrap_or_default();
+        let mut visible_columns: Vec<String> = table_columns
+            .iter()
+            .map(|column| format!("excluded.{column}"))
+            .collect();
+        visible_columns.extend(with_qualified_names(
+            table_columns,
+            &normalize_ident(rules, table_name),
+        ));
+        let target_exprs = upsert.index.iter().flat_map(|index| {
+            index
+                .targets
+                .iter()
+                .map(|target| target.expr.as_ref())
+                .chain(index.where_clause.as_deref())
+        });
+        let update_exprs = match &upsert.do_clause {
+            ast::UpsertDo::Set { sets, where_clause } => sets
+                .iter()
+                .map(|set| set.expr.as_ref())
+                .chain(where_clause.as_deref())
+                .collect(),
+            ast::UpsertDo::Nothing => Vec::new(),
+        };
+        for expr in target_exprs.chain(update_exprs) {
+            if let Some(bad) = self.expr(expr, &visible_columns)? {
+                return Ok(Some(bad));
+            }
+        }
+        Ok(None)
     }
 
     fn one_select(

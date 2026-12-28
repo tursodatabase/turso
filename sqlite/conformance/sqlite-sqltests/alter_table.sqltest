@@ -2749,6 +2749,96 @@ expect error {
     error in trigger trig_invalid_temp_drop: no such table: missing_main_tbl_drop
 }
 
+# As in SQLite, DROP COLUMN checks the upsert of an INSERT of a trigger: its
+# conflict target and the SET and WHERE of its DO UPDATE. They read the
+# columns of the table of the INSERT, of the row `excluded`, and NEW and OLD.
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-through-new {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = new.c; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.c
+}
+
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-through-excluded {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = excluded.m; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: excluded.m
+}
+
+test drop-column-refuses-trigger-whose-upsert-reads-the-column-of-its-table {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = log.m; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: log.m
+}
+
+test drop-column-refuses-trigger-whose-upsert-where-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) DO UPDATE SET n = 1 WHERE m > 0; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: m
+}
+
+test drop-column-refuses-trigger-whose-conflict-target-where-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n, m);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1, 2) ON CONFLICT(q) WHERE m > 0 DO NOTHING; END;
+    ALTER TABLE log DROP COLUMN m;
+}
+expect error {
+    error in trigger g after drop column: no such column: m
+}
+
+test drop-column-refuses-trigger-whose-upsert-subquery-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = (SELECT max(c) FROM t); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: c
+}
+
+test drop-column-keeps-trigger-whose-upsert-reads-other-columns {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, 1) ON CONFLICT(q) DO UPDATE SET n = excluded.n + log.n + new.a WHERE log.q = new.a; END;
+    ALTER TABLE t DROP COLUMN c;
+    INSERT INTO t VALUES (5);
+    INSERT INTO t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5|7
+}
+
+# Turso checks each ON CONFLICT clause of an upsert. SQLite's rename test
+# checks only the first one, so sqlite3 drops the column, and each INSERT into
+# t then fails with "no such column: new.c".
+@skip-if sqlite "sqlite3 checks only the first ON CONFLICT clause"
+test drop-column-refuses-trigger-whose-second-upsert-clause-reads-the-column {
+    CREATE TABLE t(a, c);
+    CREATE TABLE log(q UNIQUE, r UNIQUE, n);
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a, new.a, 1) ON CONFLICT(q) DO NOTHING ON CONFLICT(r) DO UPDATE SET n = new.c; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger g after drop column: no such column: new.c
+}
+
 test alter-table-drop-column-trigger-bare-owning-column-in-when-invalid {
     CREATE TABLE trigger_when_src (x, y);
     CREATE TABLE trigger_when_alter (a, b);
