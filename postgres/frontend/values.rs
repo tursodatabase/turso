@@ -138,8 +138,6 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
 /// The oids of a type's I/O functions from pg_type, and `io_param`, the type argument that
 /// the input and receive functions get.
 struct TypeFunctions {
-    /// pg_type.typtype. 'd' for a domain.
-    typtype: char,
     input: Oid,
     output: Oid,
     receive: Oid,
@@ -162,7 +160,6 @@ fn type_functions(oid: Oid, connection: &Connection) -> TypeFunctions {
         })
         .unwrap_or_else(|| panic!("the type {oid} of a value is in pg_type"));
     TypeFunctions {
-        typtype: row.typtype,
         input: row.typinput,
         output: row.typoutput,
         receive: row.typreceive,
@@ -246,17 +243,16 @@ pub fn value_binary(
 }
 
 /// The stored value for `value` bound through the embedded API to a parameter of type `ty`.
-/// NULL is NULL. A blob is bytea's binary form, so only bytea takes it. Any other value goes
-/// through `ty`'s input function as text, except fast paths that give the same value.
+/// A blob is bytea's binary format, so only bytea accepts it. Any other value is converted to text
+/// and passed to `ty`'s input function, except in fast paths that give the same value.
 pub(crate) fn bound_value(
     value: Value,
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
     let oid = ty.id.0;
-    check_parameter_type(oid, connection)?;
     match value {
-        Value::Null => Ok(Value::Null),
+        Value::Null => text_value(None, ty, connection),
         Value::Blob(_) if oid == BYTEAOID => Ok(value),
         Value::Blob(_) => {
             // FIXME(pg-bind): the embedded API has no typed binary format, so a blob means only
@@ -276,7 +272,7 @@ pub(crate) fn bound_value(
             if in_range {
                 Ok(value)
             } else {
-                text_value(&integer.to_string(), ty, connection)
+                text_value(Some(&integer.to_string()), ty, connection)
             }
         }
         Value::Numeric(turso_core::Numeric::Float(float)) => {
@@ -284,10 +280,10 @@ pub(crate) fn bound_value(
                 Ok(value)
             } else {
                 let text = crate::functions::float::float8out_internal(f64::from(float), 1);
-                text_value(&text, ty, connection)
+                text_value(Some(&text), ty, connection)
             }
         }
-        Value::Text(text) => text_value(text.as_str(), ty, connection),
+        Value::Text(text) => text_value(Some(text.as_str()), ty, connection),
     }
 }
 
@@ -297,7 +293,6 @@ pub(crate) fn binary_value(
     ty: ast::DialectType,
     connection: &Arc<Connection>,
 ) -> Result<Value> {
-    check_parameter_type(ty.id.0, connection)?;
     let functions = type_functions(ty.id.0, connection);
     let receive = PgProc::by_oid(functions.receive)
         .unwrap_or_else(|| panic!("pg_type names the receive function {}", functions.receive));
@@ -330,20 +325,6 @@ pub(crate) fn binary_value(
     }
 }
 
-/// Fails with 0A000 for a parameter of a domain type.
-fn check_parameter_type(oid: Oid, connection: &Connection) -> Result<()> {
-    if type_functions(oid, connection).typtype == 'd' {
-        // FIXME(pg-domains): PostgreSQL reads a domain parameter with domain_in, which also runs
-        // the domain's CHECK: `EXECUTE p(0)` of `PREPARE p(posint)` fails with 23514. Calling
-        // domain_in here replaces this refusal.
-        return Err(unsupported(format!(
-            "a parameter of the domain type {} is not supported",
-            type_name(oid, connection)?
-        )));
-    }
-    Ok(())
-}
-
 /// The name of type `oid` for a message, as format_type_be writes it.
 fn type_name(oid: Oid, connection: &Connection) -> Result<String> {
     connection.with_schema(turso_core::MAIN_DB_ID, |schema| {
@@ -351,14 +332,19 @@ fn type_name(oid: Oid, connection: &Connection) -> Result<String> {
     })
 }
 
-/// The stored value of type `ty` from `text`, read by the type's input function.
-fn text_value(text: &str, ty: ast::DialectType, connection: &Arc<Connection>) -> Result<Value> {
+/// The stored value of type `ty` from `text`, or from NULL for None, read by the type's input
+/// function.
+fn text_value(
+    text: Option<&str>,
+    ty: ast::DialectType,
+    connection: &Arc<Connection>,
+) -> Result<Value> {
     let functions = type_functions(ty.id.0, connection);
     let session = ConnectionSession::for_input(connection)?;
     input_function_call(
         &session,
         functions.input,
-        Some(text),
+        text,
         functions.io_param,
         ty.modifier.0,
     )

@@ -1,5 +1,5 @@
-//! Ports of `src/backend/utils/adt/domains.c`: the input function of domains. The session
-//! evaluates the CHECK constraints (`Session::check_domain_value`).
+//! Ports of `src/backend/utils/adt/domains.c`: the input and receive functions of domains. The
+//! session evaluates the CHECK constraints (`Session::check_domain_value`).
 
 use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
@@ -8,19 +8,35 @@ use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
 use crate::functions::error::{ereport, ERRCODE_DATATYPE_MISMATCH, ERRCODE_NOT_NULL_VIOLATION};
 use crate::functions::lsyscache::{
-    existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info, FmgrInfo,
-    TYPTYPE_DOMAIN,
+    existing_type_row, format_type_be, get_base_type_and_typmod, get_type_binary_input_info,
+    get_type_input_info, FmgrInfo, TypeLookup, TYPTYPE_DOMAIN,
 };
 use crate::functions::session::Session;
 use crate::functions::{ports, Port};
 
-pub(super) const PORTS: &[Port] = ports![domain_in];
+pub(super) const PORTS: &[Port] = ports![domain_in, domain_recv];
 
 /// `domain_in`: the input function of every domain. It reads the text with
 /// the input function of the base type, then checks the constraints of the
 /// domain. The function is not strict: a NULL text is checked too, so that
 /// NOT NULL refuses it.
 fn domain_in(call: &Call<'_>) -> Result<Value> {
+    read_domain_value(call, get_type_input_info)
+}
+
+/// `domain_recv`: the receive function of every domain. It decodes the binary format with the
+/// receive function of the base type, then checks the constraints of the domain. Like `domain_in`,
+/// it is not strict.
+fn domain_recv(call: &Call<'_>) -> Result<Value> {
+    read_domain_value(call, get_type_binary_input_info)
+}
+
+/// The part that `domain_in` and `domain_recv` share: `domain_state_setup`, the call of the base
+/// type's function that `type_info` gives, and the checks.
+fn read_domain_value(
+    call: &Call<'_>,
+    type_info: fn(&dyn TypeLookup, Oid) -> Result<(Oid, Oid)>,
+) -> Result<Value> {
     if call.is_null(1) {
         return Ok(Value::Null);
     }
@@ -36,8 +52,9 @@ fn domain_in(call: &Call<'_>) -> Result<Value> {
             ),
         ));
     }
-    let (typiofunc, typioparam) = get_type_input_info(session, base_type)?;
-    // InputFunctionCall: a strict function is not called for a NULL, and the result is NULL.
+    let (typiofunc, typioparam) = type_info(session, base_type)?;
+    // InputFunctionCall and ReceiveFunctionCall: a strict function is not called for a NULL, and
+    // the result is NULL.
     let value = FmgrInfo::new(call, typiofunc, INVALID_OID).call(&[
         call.datum(0).clone(),
         datum::oid(typioparam),
@@ -163,6 +180,20 @@ mod tests {
         );
         // The input function of the base type reads the text first.
         assert_eq!(error(domain_input(Some("x"), 16385)).0, "22P02");
+    }
+
+    // The value 5 in binary format, and a NULL, for each domain of `session`.
+    #[test]
+    fn recv_reads_the_base_type_and_checks_not_null() {
+        let recv = |message: Value, domain: Oid| {
+            let args = [message, datum::oid(domain), datum::int32(-1)];
+            oid_function_call(row_of("domain_recv").oid, &Site::DIRECT, &session(), &args)
+        };
+        let five = || datum::bytea(5i32.to_be_bytes().to_vec());
+        assert_eq!(recv(five(), 16385).unwrap(), datum::int32(5));
+        assert_eq!(recv(Value::Null, 16387).unwrap(), Value::Null);
+        assert_eq!(error(recv(Value::Null, 16388)).0, "23502");
+        assert_eq!(error(recv(five(), INT4OID)).0, "42804");
     }
 
     /// The session of this test has no connection, so it cannot evaluate the constraint.
