@@ -85,6 +85,12 @@ pub enum Refusal<'a> {
         column: &'a str,
         reason: DropOfColumnReason<'a>,
     },
+    /// ALTER SEQUENCE ... OWNED BY a column of a table in another schema than the sequence,
+    /// such as `ALTER SEQUENCE a.s OWNED BY b.t.c`.
+    SequenceNotInSchemaOfTable,
+    /// ALTER SEQUENCE ... OWNED BY a column of a table whose owner is not the owner of the
+    /// sequence.
+    SequenceNotOwnedByOwnerOfTable,
 }
 
 /// Why core cannot remove a column from its table ([Refusal::DropOfColumn]).
@@ -145,7 +151,9 @@ impl Refusal<'_> {
                 reason: DropOfColumnReason::IndexExpression { .. },
                 ..
             } => LimboError::UndefinedColumn,
-            Self::DropOfColumn { .. } => LimboError::ParseError,
+            Self::DropOfColumn { .. }
+            | Self::SequenceNotInSchemaOfTable
+            | Self::SequenceNotOwnedByOwnerOfTable => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -257,6 +265,12 @@ impl Refusal<'_> {
                     format!("error in table {table} after drop column: no such column: {column}")
                 }
             },
+            Self::SequenceNotInSchemaOfTable => {
+                "sequence must be in same schema as table it is linked to".to_string()
+            }
+            Self::SequenceNotOwnedByOwnerOfTable => {
+                "sequence must have same owner as table it is linked to".to_string()
+            }
         })
     }
 }

@@ -568,8 +568,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg == "sequence must have same owner as table it is linked to" {
-        ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
     } else {
         // FIXME(pg-engine-errors): no rule matched. When core raises typed errors, this gets
         // 0A000.
@@ -785,10 +783,6 @@ mod tests {
             ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
-            (
-                "sequence must have same owner as table it is linked to",
-                ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
             (
                 "cannot INSERT into generated column \"b\"",
                 ERRCODE_GENERATED_ALWAYS,

@@ -440,6 +440,17 @@ expect {
     0
 }
 
+test alter-sequence-owned-by-a-table-of-another-schema-is-rejected {
+    CREATE SCHEMA zz_owned_other;
+    CREATE SEQUENCE zz_owned_schema_seq;
+    CREATE TABLE zz_owned_other.t (id int);
+    ALTER SEQUENCE zz_owned_schema_seq OWNED BY zz_owned_other.t.id;
+}
+@sqlstate 55000
+expect error {
+    sequence must be in same schema as table it is linked to
+}
+
 test drop-column-keeps-a-sequence-that-is-owned-by-none-again {
     CREATE TABLE zz_released (id serial, label text);
     ALTER SEQUENCE zz_released_id_seq OWNED BY NONE;

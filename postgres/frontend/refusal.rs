@@ -6,8 +6,8 @@ use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION,
-    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
-    ERRCODE_WINDOWING_ERROR,
+    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -198,5 +198,15 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 None,
             )
         }
+        Refusal::SequenceNotInSchemaOfTable => sqlstate_error(
+            ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "sequence must be in same schema as table it is linked to",
+            None,
+        ),
+        Refusal::SequenceNotOwnedByOwnerOfTable => sqlstate_error(
+            ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "sequence must have same owner as table it is linked to",
+            None,
+        ),
     }
 }

@@ -13,7 +13,7 @@
 
 use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
-    OwnerColumn,
+    OwnerColumn, Refusal,
 };
 use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
@@ -1479,7 +1479,10 @@ pub(super) fn translate_alter_sequence_owned_by(
             if table_namespace.database_id != namespace.database_id
                 || table_namespace.id != namespace.id
             {
-                bail_parse_error!("sequence must be in same schema as table it is linked to");
+                return Err(resolver
+                    .catalog
+                    .dialect
+                    .refusal_error(Refusal::SequenceNotInSchemaOfTable));
             }
             let Some(column_name) = table
                 .get_column(column.as_str())
@@ -1500,7 +1503,7 @@ pub(super) fn translate_alter_sequence_owned_by(
                     )
                 });
             if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
-                bail_parse_error!("sequence must have same owner as table it is linked to");
+                return Err(dialect.refusal_error(Refusal::SequenceNotOwnedByOwnerOfTable));
             }
             Some(OwnerColumn {
                 table: normalized_table,
