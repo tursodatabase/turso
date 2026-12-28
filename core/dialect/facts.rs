@@ -54,8 +54,8 @@ pub struct NameFacts {
     pub plain_with_query_sees_itself_and_later_queries: bool,
 
     /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
+    /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
+    /// `__turso_rowid`, so there it fails with 42703.
     ///
     /// In a parenthesized join, SQLite exposes the rowid of each table as a hidden column. The
     /// column gets the first of these names that the table does not declare as a column.
