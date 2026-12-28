@@ -15,8 +15,7 @@ use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
-    write_varint,
+    read_value, read_value_serial_type, read_varint, try_read_integer, varint_len, write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -3088,7 +3087,7 @@ pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) ->
 /// 3. **Native comparison**: Uses Rust's built-in `i64::cmp()` for speed
 /// 4. **Sort order**: Applies ascending/descending order to comparison result
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
-///    delegates to `compare_payload_generic()` with `skip=1`
+///    delegates to `compare_payload_after_first()`
 #[inline(always)]
 #[turso_macros::spec(
     captures: right_unpacked.clone() as right_copy,
@@ -3105,49 +3104,18 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V> + Clone,
 {
-    if left_packed.len() < 2 {
+    let Some(lhs_int) = first_integer(left_packed) else {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
-    }
-
-    let (header_size, offset_1st_serialtype) = read_varint(left_packed)?;
-    let header_size = header_size as usize;
-
-    if left_packed.len() < header_size {
-        return Err(LimboError::Corrupt(format!(
-            "Record payload too short: claimed header size {} but payload only {} bytes",
-            header_size,
-            left_packed.len()
-        )));
-    }
-
-    let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
-
-    let serialtype_is_integer = matches!(first_serial_type, 1..=6 | 8 | 9);
-    if !serialtype_is_integer {
-        return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
-    }
-
-    let data_start = header_size;
-
-    let lhs_int = read_integer(&left_packed[data_start..], first_serial_type as u8)?;
+    };
     let comparison = match index_info.key_info[0].sort_order {
         SortOrder::Asc => lhs_int.cmp(&rhs_int),
-        SortOrder::Desc => lhs_int.cmp(&rhs_int).reverse(),
+        SortOrder::Desc => rhs_int.cmp(&lhs_int),
     };
     match comparison {
-        std::cmp::Ordering::Equal => {
-            // First fields equal, compare remaining fields if any
-            if right_unpacked.len() > 1 {
-                return compare_payload_generic(
-                    left_packed,
-                    right_unpacked,
-                    index_info,
-                    1,
-                    tie_breaker,
-                );
-            }
-            Ok(tie_breaker)
+        std::cmp::Ordering::Equal if right_unpacked.len() > 1 => {
+            compare_payload_after_first(left_packed, right_unpacked, index_info, tie_breaker)
         }
+        std::cmp::Ordering::Equal => Ok(tie_breaker),
         other => Ok(other),
     }
 }
@@ -3261,7 +3229,7 @@ where
 
 /// Compares the fields after the first one of `left_packed` and
 /// `right_unpacked`, for a first field that is equal. It is not inlined, so
-/// that [compare_payload_string] keeps a small stack frame.
+/// that the fast paths for the first field keep a small stack frame.
 #[inline(never)]
 fn compare_payload_after_first<V, I>(
     left_packed: &[u8],
@@ -3271,9 +3239,52 @@ fn compare_payload_after_first<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
-    I: ExactSizeIterator<Item = V>,
+    I: ExactSizeIterator<Item = V> + Clone,
 {
-    compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker)
+    match compare_integers_after_first(left_packed, right_unpacked.clone(), index_info) {
+        Some(comparison) => Ok(comparison.then(tie_breaker)),
+        None => compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker),
+    }
+}
+
+/// Compares the fields after the first one if they are integers, as the rowid
+/// at the end of an index entry is. Returns `None` in all other cases, and
+/// [compare_payload_generic] then compares the record or returns its error.
+#[inline(always)]
+fn compare_integers_after_first<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+) -> Option<std::cmp::Ordering>
+where
+    V: AsValueRef,
+    I: Iterator<Item = V>,
+{
+    let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
+    let header_size = header_size as usize;
+    let header = left_packed.get(first_serial_type_offset..header_size)?;
+    let (first_serial_type, len) = read_short_varint(header)?;
+    let first_field_size = get_serial_type_size(first_serial_type).ok()?;
+    let mut data = left_packed.get(header_size + first_field_size..)?;
+
+    let right_unpacked = right_unpacked.zip(&index_info.key_info).skip(1);
+    for (&serial_type, (rhs_value, key_info)) in header[len..].iter().zip(right_unpacked) {
+        let ValueRef::Numeric(Numeric::Integer(rhs)) = rhs_value.as_value_ref() else {
+            return None;
+        };
+        if !matches!(key_info.collation, CollationSeq::Text(_)) {
+            return None;
+        }
+        let (lhs, size) = try_read_integer(data, serial_type)?;
+        data = &data[size..];
+        if lhs != rhs {
+            return Some(match key_info.sort_order {
+                SortOrder::Asc => lhs.cmp(&rhs),
+                SortOrder::Desc => rhs.cmp(&lhs),
+            });
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
 }
 
 /// Compares the first column of the record `left_packed` with `rhs` byte by
@@ -3449,9 +3460,15 @@ where
 
     let (header_size, mut header_pos) = read_varint(left_packed)?;
     let header_end = header_size as usize;
-    turso_debug_assert!(header_end <= left_packed.len());
+    if header_end > left_packed.len() {
+        return Err(LimboError::Corrupt(format!(
+            "Record payload too short: claimed header size {} but payload only {} bytes",
+            header_end,
+            left_packed.len()
+        )));
+    }
 
-    let mut data_pos = header_size as usize;
+    let mut data_pos = header_end;
 
     // Skip over `skip` number of fields
     for _ in 0..skip {
