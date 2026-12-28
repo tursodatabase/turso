@@ -2186,17 +2186,16 @@ pub(super) fn translate_create_virtual_table(
     // Like SQLite, the name is checked before the module.
     let namespace = resolver.resolve_namespace_for_create(tbl_name)?;
     let database_id = namespace.database_id;
-    if resolver.with_schema(database_id, |schema| {
-        schema.get_table(namespace.id, &table_name).is_some()
-    }) {
-        if *if_not_exists {
-            return Ok(());
-        }
-        bail_error!(
-            DuplicateTable,
-            "table {} already exists",
-            crate::util::identifier_token_for_error(&tbl_name.name)
-        );
+    let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &table_name);
+    if table_name_is_taken(
+        tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        *if_not_exists,
+        resolver,
+        connection,
+    )? {
+        return Ok(());
     }
     let module_name_str = module_name.as_str().to_string();
     let args_vec = args.clone();

@@ -1852,6 +1852,58 @@ fn create_virtual_table_writes_to_the_database_that_its_name_names() {
 }
 
 #[test]
+fn create_virtual_table_checks_its_name_as_create_table_does() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE INDEX i ON t(x)").unwrap();
+    conn.execute("CREATE TEMP VIEW tv AS SELECT 1").unwrap();
+
+    // IF NOT EXISTS is satisfied by a view, as it is for CREATE TABLE.
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.tv USING rows")
+        .unwrap();
+    for (sql, message) in [
+        (
+            "CREATE VIRTUAL TABLE temp.tv USING rows",
+            "view tv already exists",
+        ),
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS i USING rows",
+            "there is already an index named i",
+        ),
+        (
+            "CREATE VIRTUAL TABLE sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+        (
+            "CREATE VIRTUAL TABLE temp.sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+    assert_eq!(
+        query("SELECT name FROM main.sqlite_schema ORDER BY name"),
+        vec![vec![Value::build_text("i")], vec![Value::build_text("t")]]
+    );
+    assert_eq!(
+        query("SELECT name FROM temp.sqlite_schema"),
+        vec![vec![Value::build_text("tv")]]
+    );
+}
+
+#[test]
 fn virtual_tables_of_the_same_name_in_main_and_temp_are_different_tables() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let module = |rows: Vec<(i64, i64)>, events: &Arc<Mutex<Vec<&'static str>>>| RowsModule {
