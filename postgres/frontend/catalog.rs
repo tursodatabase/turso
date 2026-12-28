@@ -176,6 +176,25 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    fn build_table(
+        &self,
+        schema: &Schema,
+        stored: turso_core::dialect::StoredTable<'_>,
+    ) -> Result<BTreeTable> {
+        turso_core::dialect::table_from_text(self, schema, stored)
+    }
+
+    fn build_indexes(
+        &self,
+        schema: &Schema,
+        syms: &turso_core::SymbolTable,
+        table: &BTreeTable,
+        stored: Vec<turso_core::dialect::StoredIndex>,
+        mvcc_enabled: bool,
+    ) -> Result<Vec<turso_core::schema::Index>> {
+        schema.indexes_from_text(self, syms, table, stored, mvcc_enabled)
+    }
+
     fn format_table_sql(
         &self,
         input: &str,

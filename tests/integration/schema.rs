@@ -1,11 +1,10 @@
-use rustc_hash::FxHashMap as HashMap;
 use turso_core::alloc::vec;
 use turso_core::alloc::*;
 use turso_core::ast::Cmd;
 use turso_core::ast::CreateTableBody;
 use turso_core::ast::SortOrder;
 use turso_core::ast::Stmt;
-use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck};
+use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck, StoredIndex};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::*;
 use turso_core::sync::Arc;
@@ -242,23 +241,21 @@ fn test_named_unique_constraint_propagates_through_schema() {
         )
         .unwrap();
 
-    let mut automatic_indices = HashMap::default();
-    automatic_indices.insert(
-        "t_u".to_string(),
-        vec![
-            ("sqlite_autoindex_t_u_1".to_string(), 2i64),
-            ("sqlite_autoindex_t_u_2".to_string(), 3i64),
-        ],
-    );
+    let index_rows = [
+        ("sqlite_autoindex_t_u_1", 2i64),
+        ("sqlite_autoindex_t_u_2", 3i64),
+    ]
+    .into_iter()
+    .map(|(name, root_page)| StoredIndex {
+        name: name.to_string(),
+        table_name: "t_u".to_string(),
+        root_page,
+        definition: None,
+    })
+    .collect();
 
     schema
-        .populate_indices(
-            &SqliteDialect,
-            &SymbolTable::default(),
-            vec![],
-            automatic_indices,
-            false,
-        )
+        .populate_indices(&SqliteDialect, &SymbolTable::default(), index_rows, false)
         .unwrap();
 
     let indexes: std::vec::Vec<_> = schema.get_indices(NamespaceId::ROOT, "t_u").collect();
@@ -271,6 +268,62 @@ fn test_named_unique_constraint_propagates_through_schema() {
         Some("t_u_code_uq".to_string()),
         "named UNIQUE constraint name must propagate through schema loading"
     );
+}
+
+/// An older version stored the name of the table of an index in lowercase, and a
+/// newer one stores it as CREATE TABLE wrote it. One table can have both.
+#[test]
+fn indexes_of_a_table_keep_their_stored_order_when_the_table_name_has_two_spellings() {
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
+    let mut index_rows = Vec::new();
+    for number in 0..8i64 {
+        let table = format!("Items{number}");
+        schema
+            .handle_schema_row(
+                "table",
+                &table,
+                &table,
+                2 + number * 10,
+                Some(&format!("CREATE TABLE {table}(a INT, b INT, c INT)")),
+                &SymbolTable::default(),
+                &mut UnbuiltViewsAndIndexes::default(),
+                &|_| None,
+                &SqliteDialect,
+            )
+            .unwrap();
+        for (position, (column, table_name)) in [
+            ("a", table.to_lowercase()),
+            ("b", table.clone()),
+            ("c", table.to_lowercase()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            index_rows.push(StoredIndex {
+                name: format!("i{number}_{column}"),
+                table_name,
+                root_page: 3 + number * 10 + position as i64,
+                definition: Some(format!(
+                    "CREATE UNIQUE INDEX i{number}_{column} ON {table}({column})"
+                )),
+            });
+        }
+    }
+    schema
+        .populate_indices(&SqliteDialect, &SymbolTable::default(), index_rows, false)
+        .unwrap();
+    for number in 0..8 {
+        let names: std::vec::Vec<String> = schema
+            .get_indices(NamespaceId::ROOT, &format!("Items{number}"))
+            .map(|index| index.name.as_str().to_string())
+            .collect();
+        // The schema lists the newest index of a table first.
+        let expected: std::vec::Vec<String> = ["c", "b", "a"]
+            .iter()
+            .map(|column| format!("i{number}_{column}"))
+            .collect();
+        assert_eq!(names, expected);
+    }
 }
 
 fn table(sql: &str, root_page: i64) -> Arc<BTreeTable> {
