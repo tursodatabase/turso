@@ -88,7 +88,7 @@ impl Environment for PgEnvironment {
                 clock_shift,
                 read: std::cell::Cell::new(false),
             };
-            let value = input_function_call(&session, input_function, text, ioparam, typmod);
+            let value = input_function_call(&session, input_function, Some(text), ioparam, typmod);
             (value, session.read.get())
         };
         let (value, read_clock) = call(0);
@@ -112,7 +112,7 @@ impl Environment for PgEnvironment {
                 session: &self.session,
                 transaction: crate::runtime::timestamptz_of(times.transaction),
             };
-            return input_function_call(&session, input_function, text, ioparam, typmod)
+            return input_function_call(&session, input_function, Some(text), ioparam, typmod)
                 .map(datum_of_value);
         }
         // FIXME(pg-stored-text): PostgreSQL computes `DEFAULT 'today'` once at CREATE and stores
@@ -228,17 +228,22 @@ pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
     crate::runtime::code_of(catalog, function).is_ok()
 }
 
-/// Calls `input_function` on `text`.
+/// `InputFunctionCall`: calls `input_function` on `text`, or on NULL for None. A strict function is
+/// not called for a NULL, and the result is NULL. `domain_in` is not strict.
 pub(crate) fn input_function_call(
     session: &dyn Session,
     input_function: Oid,
-    text: &str,
+    text: Option<&str>,
     ioparam: Oid,
     typmod: i32,
 ) -> turso_core::Result<Value> {
     let row = PgProc::by_oid(input_function)
         .unwrap_or_else(|| panic!("pg_type names the input function {input_function}"));
-    let text = datum::cstring(text);
+    let text = match text {
+        Some(text) => datum::cstring(text),
+        None if row.proisstrict => return Ok(Value::Null),
+        None => Value::Null,
+    };
     // Arguments: the text, the element type (an enum: itself), the typmod. A function reads
     // only the first ones.
     match row.pronargs {

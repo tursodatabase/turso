@@ -358,7 +358,7 @@ fn text_value(text: &str, ty: ast::DialectType, connection: &Arc<Connection>) ->
     input_function_call(
         &session,
         functions.input,
-        text,
+        Some(text),
         functions.io_param,
         ty.modifier.0,
     )

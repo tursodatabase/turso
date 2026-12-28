@@ -676,7 +676,7 @@ impl DialectAggFunc for PgAggregateCode {
             Some(text) => {
                 let session = ConnectionSession::of_call(context)?;
                 let (typinput, ioparam) = get_type_input_info(&session, transition_type)?;
-                input_function_call(&session, typinput, text, ioparam, -1)?
+                input_function_call(&session, typinput, Some(text), ioparam, -1)?
             }
         };
         // An ordered-set aggregate's direct arguments come first. The transition function gets
