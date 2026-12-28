@@ -2,6 +2,7 @@
 # FTS index writes are lost when a statement and its subprogram write the same index
 
 @database :memory:
+@requires-file index_method "uses CREATE INDEX ... USING fts"
 
 @skip-if sqlite "Turso-only feature"
 test fts-trigger-writes-same-index {

@@ -9,3 +9,6 @@ test issue-14133 {
 expect {
     FF80C3|1.0e-307
 }
+expect @js {
+    FF80C3|1e-307
+}

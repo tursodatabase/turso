@@ -28,5 +28,12 @@ expect {
     4.0|real
     4|text
 }
+expect @js {
+    4|integer
+    4|integer
+    4|integer
+    4|real
+    4|text
+}
 
 

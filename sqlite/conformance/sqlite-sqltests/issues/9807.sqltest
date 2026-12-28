@@ -1,6 +1,7 @@
 # https://github.com/tursodatabase/turso/issues/9807
 # FTS: ORDER BY fts_score is ignored when WHERE has an extra predicate, so LIMIT drops the best matches
 @database :memory:
+@requires-file index_method "uses CREATE INDEX ... USING fts"
 @skip-if sqlite "Turso-only feature"
 test fts-order-by-score-with-extra-predicate {
     CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL, active INTEGER NOT NULL);

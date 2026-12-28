@@ -2,6 +2,7 @@
 # FTS: an fts_score/fts_match SELECT is classified as a write and refused on PRAGMA query_only connections
 
 @database :memory:
+@requires-file index_method "uses CREATE INDEX ... USING fts"
 
 @skip-if sqlite "Turso-only feature"
 test fts-select-in-query-only-mode {

@@ -19,3 +19,9 @@ expect {
     0.0|real
     0.0|real
 }
+expect @js {
+    0|integer
+    0|integer
+    0|real
+    0|real
+}
