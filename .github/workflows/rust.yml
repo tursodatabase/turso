@@ -1278,6 +1278,14 @@ jobs:
           - name: btree-rebalance
             iterations: 5
             args: "--mode btree-rebalance --allocation-fault-probability 0"
+          # File reads and writes fail at random. A failed checkpoint must not
+          # make a later checkpoint write old pages.
+          - name: io-errors
+            iterations: 50
+            args: "--mode io-errors --max-steps 50000"
+          - name: io-errors-mvcc
+            iterations: 25
+            args: "--mode io-errors --enable-mvcc --max-steps 50000"
           - name: fts-merge-wal
             iterations: 10
             args: "--mode fts-merge --max-steps 100000 --allocation-fault-probability 0.001"
