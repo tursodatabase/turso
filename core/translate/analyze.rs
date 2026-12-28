@@ -1,8 +1,8 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::code::{Code, Expr, Var};
+use crate::translate::code::Code;
 use crate::vdbe::CursorID;
-use turso_macros::{vdbe, vdbe_expr};
+use turso_macros::vdbe;
 
 use crate::ast;
 use crate::{
@@ -382,6 +382,11 @@ pub(super) fn translate_analyze(
 /// Builds the code that deletes the rows of sqlite_stat1 for one table. When
 /// `index` is given, the code deletes only the row of that index.
 /// `stat_cursor` is a write cursor on sqlite_stat1.
+///
+/// The rows of sqlite_stat1 have the names of tables and indexes as the
+/// CREATE statements wrote them, as in SQLite. A row that an older Turso
+/// version wrote has the normalized names, so the code deletes the rows of
+/// both spellings.
 fn delete_stat_rows(
     stat_cursor: CursorID,
     table_name: &str,
@@ -389,36 +394,19 @@ fn delete_stat_rows(
     index: Option<&Index>,
 ) -> Code {
     vdbe! {
-        for row in #stat_cursor {
+        for row in stat_cursor {
             let tbl = row[0];
-            if #{name_is(tbl, table_name, normalized_table_name)} {
-                #{match index {
-                    Some(index) => vdbe! {
-                        let idx = row[1];
-                        if #{name_is(idx, index.name.as_str(), &index.name.key())} {
-                            delete row;
-                        }
-                    },
-                    None => vdbe! {
+            if tbl == table_name || tbl == normalized_table_name {
+                if let Some(index) = index {
+                    let idx = row[1];
+                    if idx == index.name.as_str() || idx == index.name.key() {
                         delete row;
-                    },
-                }}
+                    }
+                } else {
+                    delete row;
+                }
             }
         }
-    }
-}
-
-/// Builds the condition that is true when `name` holds the name `written`.
-///
-/// The rows of sqlite_stat1 have the names of tables and indexes as the
-/// CREATE statements wrote them, as in SQLite. A row that an older Turso
-/// version wrote has the normalized names, so the condition accepts both
-/// spellings.
-fn name_is(name: Var, written: &str, normalized: &str) -> Expr {
-    if written == normalized {
-        vdbe_expr!(#name == #written)
-    } else {
-        vdbe_expr!(#name == #written || #name == #normalized)
     }
 }
 

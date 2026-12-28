@@ -42,7 +42,7 @@ impl Code {
     }
 }
 
-/// `None` is the empty code, so a splice can hold an optional piece.
+/// `None` is the empty code, so a function can return an optional piece.
 impl From<Option<Code>> for Code {
     fn from(code: Option<Code>) -> Self {
         code.unwrap_or_default()
@@ -81,7 +81,7 @@ pub(super) enum Stmt {
     Block(Code),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Expr {
     /// The value of a `Let` name.
     Var(&'static str),
@@ -105,6 +105,12 @@ impl From<&str> for Expr {
     }
 }
 
+impl From<&String> for Expr {
+    fn from(text: &String) -> Self {
+        Self::Text(text.clone())
+    }
+}
+
 impl From<String> for Expr {
     fn from(text: String) -> Self {
         Self::Text(text)
@@ -123,10 +129,17 @@ impl From<Var> for Expr {
     }
 }
 
-/// The name of a variable of the `vdbe!` language. The macro makes one for
-/// each variable, so that a splice can give the variable to a Rust function.
+/// The name of a variable of the `vdbe!` language. The macro makes one
+/// Rust local of this type for each variable, so that the code can give
+/// the variable to a Rust function.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Var(pub(crate) &'static str);
+
+impl Var {
+    pub(crate) fn name(self) -> &'static str {
+        self.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompareOp {
@@ -304,6 +317,9 @@ impl Lowering<'_> {
                 self.program.preassign_label_to_next_insn(not_true);
                 Ok(())
             }
+            // `a || a` is `a`. The two sides are equal when Rust values
+            // that are equal give them, such as two spellings of a name.
+            Expr::Or(lhs, rhs) if lhs == rhs => self.jump_if_true(*lhs, target),
             Expr::Or(lhs, rhs) => {
                 self.jump_if_true(*lhs, target)?;
                 self.jump_if_true(*rhs, target)
@@ -329,6 +345,7 @@ impl Lowering<'_> {
                 self.jump_if_not_true(*lhs, target)?;
                 self.jump_if_not_true(*rhs, target)
             }
+            Expr::Or(lhs, rhs) if lhs == rhs => self.jump_if_not_true(*lhs, target),
             Expr::Or(lhs, rhs) => {
                 let is_true = self.program.allocate_label();
                 self.jump_if_true(*lhs, is_true)?;
@@ -499,7 +516,7 @@ mod tests {
     fn scan_is_rewind_body_next() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in #cursor {
+                for row in cursor {
                     let a = row[2];
                 }
             }
@@ -517,7 +534,7 @@ mod tests {
     fn if_jumps_over_the_body_when_the_condition_is_null() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in #cursor {
+                for row in cursor {
                     if row[0] == "x" {
                         let a = row[1];
                     }
@@ -537,7 +554,7 @@ mod tests {
     fn if_else_runs_one_branch() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in #cursor {
+                for row in cursor {
                     if row[0] < 5 {
                         let a = row[1];
                     } else {
@@ -561,7 +578,7 @@ mod tests {
     fn if_continue_and_if_break_are_one_jump() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in #cursor {
+                for row in cursor {
                     let a = row[0];
                     if a == 1 { continue; }
                     if a == 2 { break; }
@@ -589,7 +606,7 @@ mod tests {
     fn and_or_conditions_jump_in_source_order() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in #cursor {
+                for row in cursor {
                     let a = row[0];
                     if a > 1 && a < 9 || a == 0 { continue; }
                 }
@@ -614,21 +631,92 @@ mod tests {
     }
 
     #[test]
-    fn spliced_code_uses_the_row_of_the_loop_around_it() {
-        let body =
-            |column: Option<i64>| column.map(|value| vdbe! { if row[1] == #value { continue; } });
+    fn code_reads_rust_values_and_calls_rust_functions() {
+        fn skip_value(row: Var, value: Option<i64>) -> Option<Code> {
+            value.map(|value| vdbe! { if row[1] == value { continue; } })
+        }
         let with_filter =
-            lower(|cursor| vdbe! { for row in #cursor { #{body(Some(7))} } }).unwrap();
+            lower(|cursor| vdbe! { for row in cursor { skip_value(row, Some(7)); } }).unwrap();
         let without_filter =
-            lower(|cursor| vdbe! { for row in #cursor { #{body(None)} } }).unwrap();
+            lower(|cursor| vdbe! { for row in cursor { skip_value(row, None); } }).unwrap();
         assert_eq!(with_filter.len(), 5);
         assert_eq!(without_filter.len(), 2);
     }
 
     #[test]
+    fn if_let_selects_a_block_when_the_code_is_built() {
+        let scan = |column: Option<i64>| {
+            lower(|cursor| {
+                vdbe! {
+                    for row in cursor {
+                        if let Some(value) = column {
+                            let a = row[0];
+                            if a == value { continue; }
+                        } else {
+                            let b = row[1];
+                        }
+                    }
+                }
+            })
+            .unwrap()
+        };
+        assert!(matches!(
+            scan(Some(3)).as_slice(),
+            [
+                Insn::Rewind { .. },
+                Insn::Column { column: 0, .. },
+                Insn::Integer { value: 3, .. },
+                Insn::Eq { .. },
+                Insn::Next { .. }
+            ]
+        ));
+        assert!(matches!(
+            scan(None).as_slice(),
+            [
+                Insn::Rewind { .. },
+                Insn::Column { column: 1, .. },
+                Insn::Next { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn or_of_two_equal_conditions_is_one_comparison() {
+        let scan = |first: &str, second: &str| {
+            lower(|cursor| {
+                vdbe! {
+                    for row in cursor {
+                        let a = row[0];
+                        if a == first || a == second {
+                            let b = row[1];
+                        }
+                    }
+                }
+            })
+            .unwrap()
+        };
+        let compares = |insns: &[Insn]| {
+            insns
+                .iter()
+                .filter(|insn| matches!(insn, Insn::Eq { .. } | Insn::Ne { .. }))
+                .count()
+        };
+        assert_eq!(compares(&scan("t", "t")), 1);
+        assert_eq!(compares(&scan("T", "t")), 2);
+    }
+
+    #[test]
     fn let_name_ends_with_its_block() {
-        let inner = vdbe! { let a = 1; };
-        let result = lower(|_| vdbe! { #inner let b = a; });
+        // A Rust function takes the handle out of its block. Rust does not
+        // allow that in code that one `vdbe!` holds.
+        fn keep(var: Var, out: &mut Option<Var>) -> Code {
+            *out = Some(var);
+            Code::new()
+        }
+        let mut handle = None;
+        let inner = vdbe! { let a = 1; keep(a, &mut handle); };
+        let outside = handle.unwrap();
+        let result = lower(|_| vdbe! { inner; let b = outside; });
         assert!(result.is_err_and(|err| err.to_string().contains("`a` is not in scope")));
     }
 
@@ -637,10 +725,7 @@ mod tests {
         let no_loop = lower(|_| vdbe! { continue; });
         assert!(no_loop.is_err_and(|err| err.to_string().contains("not in a loop")));
 
-        let no_row = lower(|_| vdbe! { let a = row[0]; });
-        assert!(no_row.is_err_and(|err| err.to_string().contains("`row` is not in scope")));
-
-        let not_a_table = lower(|cursor| vdbe! { for row in #cursor { delete row; } });
+        let not_a_table = lower(|cursor| vdbe! { for row in cursor { delete row; } });
         assert!(not_a_table.is_err_and(|err| err.to_string().contains("cursor on a table")));
 
         let not_a_condition = lower(|_| vdbe! { if 1 { let a = 2; } });

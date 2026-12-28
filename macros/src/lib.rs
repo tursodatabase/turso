@@ -775,17 +775,23 @@ pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// instruction. `Code::emit` lowers the code to instructions, and adds the
 /// labels and the registers.
 ///
-/// `#name` and `#{ expr }` put in a Rust value: a cursor after `in`, a
-/// value in an expression, or another `Code` as a statement. A variable of
-/// the language is also a Rust local of type `Var` in its scope, so a
-/// splice can give it to a Rust function.
+/// The code reads Rust values by name: a cursor after `in`, a value in an
+/// expression, or a call that gives another `Code` as a statement. An
+/// `if let` is a Rust `if let`, which selects a block when the code is
+/// built.
 ///
 /// ```ignore
 /// let code = vdbe! {
-///     for row in #stat_cursor {
+///     for row in stat_cursor {
 ///         let tbl = row[0];
-///         if tbl == #table_name {
-///             delete row;
+///         if tbl == table_name {
+///             if let Some(index) = index {
+///                 if row[1] == index.name.as_str() {
+///                     delete row;
+///                 }
+///             } else {
+///                 delete row;
+///             }
 ///         }
 ///     }
 /// };
@@ -796,17 +802,6 @@ pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn vdbe(input: TokenStream) -> TokenStream {
     vdbe::expand_code(input.into()).into()
-}
-
-/// Builds one expression of the `vdbe!` language, as a
-/// `turso_core::translate::code::Expr` value.
-///
-/// ```ignore
-/// let cond = vdbe_expr!(#name == #written || #name == #normalized);
-/// ```
-#[proc_macro]
-pub fn vdbe_expr(input: TokenStream) -> TokenStream {
-    vdbe::expand_expr(input.into()).into()
 }
 
 /// Adds an anodized spec (`requires`, `maintains`, `captures`, `ensures`) to a
