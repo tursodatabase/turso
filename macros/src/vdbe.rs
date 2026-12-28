@@ -13,6 +13,7 @@
 //!         | "let" "mut" name [ "=" expr ] ";"
 //!         | "let" "mut" name "[" rust_expr "]" ";"
 //!         | target "=" expr ";"
+//!         | "reg" "(" rust_expr ")" "=" expr ";"
 //!         | "for" name "in" rust_expr "{" code "}"
 //!         | "if" expr "{" code "}" [ "else" "{" code "}" ]
 //!         | "if" "let" rust_pattern "=" rust_expr "{" code "}"
@@ -23,6 +24,7 @@
 //!         | target ":"
 //!         | "goto" target ";"
 //!         | "delete" name [ "uncounted" ] ";"
+//!         | "delete" "from" rust "entry" name ";"
 //!         | "insert" "into" rust "values" "(" exprs ")" [ "uncounted" ] ";"
 //!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
 //!         | rust ";"
@@ -30,12 +32,15 @@
 //! exprs  := expr ( "," expr )*
 //! expr   := and ( "||" and )*
 //! and    := cmp ( "&&" cmp )*
-//! cmp    := atom [ op atom [ "collate" rust ] ]
+//! cmp    := sum [ op sum [ "collate" rust ] ]
+//! sum    := atom [ "+" integer ]
 //! op     := "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is" "not"
 //! atom   := target | string | integer | "null"
 //!         | "count" "(" rust ")" | "cast" "(" expr "as" affinity ")"
 //!         | "call" rust_path "(" exprs ")"
 //!         | "column" "(" rust "," rust_expr ")"
+//!         | "reg" "(" rust_expr ")" | "rowid" "(" rust ")"
+//!         | "emit" "(" rust_closure ")"
 //!         | "rewind" "(" rust ")" | "next" "(" rust ")"
 //!         | rust | "{" rust_expr "}" | "(" expr ")"
 //! rust   := "&"* path ( "." member | "(" rust_args ")" | "[" rust_expr "]" )*
@@ -69,11 +74,21 @@
 //! gives a comparison its collation. `call f(..)` calls the SQL function
 //! `f`, a Rust value of type `Func`. `column(cursor, i)` reads a column of
 //! the current row of a cursor that has no `for` loop. `reg(r)` is the
-//! register `r` that Rust code wrote.
+//! register `r` that Rust code allocated, and the code can assign to it.
+//! `rowid(row)` is the rowid of the current row of a loop or of a cursor.
+//! `value + 1` adds an integer, and the result is an integer.
+//!
+//! Rust emitters. `emit(|program| ..)` is a value that Rust code computes
+//! with instructions of its own, when the code is lowered. The Rust code
+//! returns `Result<usize>`, the register of the value. With
+//! `emit(|program, dest| ..)` it returns `Result<()>` and computes the value
+//! into the register `dest`. Use them for an emitter that is not written in
+//! the language. The Rust code is a `move` closure.
 //!
 //! Rows. `insert` adds a row with a new rowid to the table of a cursor.
 //! `update` stores new column values in the current row of a loop, and
-//! `delete` removes that row. `uncounted` keeps the write out of
+//! `delete` removes that row. `delete from cursor entry key` removes the
+//! entry of an index whose key is in the array of registers `key`. `uncounted` keeps the write out of
 //! `changes()` and `total_changes()`.
 //! `count` is the number of rows of the table of a cursor.
 //!
@@ -97,6 +112,10 @@ mod kw {
     syn::custom_keyword!(null);
     syn::custom_keyword!(count);
     syn::custom_keyword!(reg);
+    syn::custom_keyword!(rowid);
+    syn::custom_keyword!(emit);
+    syn::custom_keyword!(from);
+    syn::custom_keyword!(entry);
     syn::custom_keyword!(cast);
     syn::custom_keyword!(is);
     syn::custom_keyword!(not);
@@ -246,6 +265,11 @@ enum Stmt {
         target: Target,
         value: Expr,
     },
+    /// An assignment to a register that Rust code allocated.
+    Store {
+        register: syn::Expr,
+        value: Expr,
+    },
     Labels(Vec<Target>),
     Place(Target),
     Goto(Target),
@@ -264,6 +288,10 @@ enum Stmt {
     Delete {
         row: Ident,
         uncounted: bool,
+    },
+    IndexDelete {
+        cursor: RustValue,
+        key: Ident,
     },
     Insert {
         cursor: RustValue,
@@ -379,6 +407,23 @@ impl Parse for Stmt {
             let value = input.parse()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Assign { target, value })
+        } else if starts_store(input) {
+            input.parse::<kw::reg>()?;
+            let content;
+            parenthesized!(content in input);
+            let register = content.parse()?;
+            input.parse::<Token![=]>()?;
+            let value = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Store { register, value })
+        } else if input.peek(kw::delete) && input.peek2(kw::from) {
+            input.parse::<kw::delete>()?;
+            input.parse::<kw::from>()?;
+            let cursor = input.parse()?;
+            input.parse::<kw::entry>()?;
+            let key = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::IndexDelete { cursor, key })
         } else if input.peek(kw::delete) && input.peek2(Ident) {
             input.parse::<kw::delete>()?;
             let row = input.parse()?;
@@ -451,6 +496,15 @@ impl Stmt {
                     #handle
                 }
             }
+            Self::Store { register, value } => {
+                let value = value.generate();
+                quote! {
+                    __code.push(#tree::Stmt::Store {
+                        register: #register,
+                        value: #value,
+                    });
+                }
+            }
             Self::Assign { target, value } => {
                 let name = &target.name;
                 let index = target.index_tokens();
@@ -520,6 +574,12 @@ impl Stmt {
                     counted: !#uncounted,
                 });
             },
+            Self::IndexDelete { cursor, key } => quote! {
+                __code.push(#tree::Stmt::IndexDelete {
+                    cursor: #cursor,
+                    key: #tree::Var::name(#key),
+                });
+            },
             Self::Insert {
                 cursor,
                 values,
@@ -570,6 +630,16 @@ impl Stmt {
             },
         }
     }
+}
+
+/// Returns true when the next tokens are `reg(..) =`, the start of an
+/// assignment to a register of Rust code.
+fn starts_store(input: ParseStream) -> bool {
+    let ahead = input.fork();
+    ahead.parse::<kw::reg>().is_ok()
+        && ahead.parse::<proc_macro2::Group>().is_ok()
+        && ahead.peek(Token![=])
+        && !ahead.peek(Token![==])
 }
 
 /// Reads the optional word `uncounted` at the end of a row write, and returns
@@ -630,6 +700,9 @@ enum Expr {
     Null,
     Count(RustValue),
     Register(syn::Expr),
+    RowId(RustValue),
+    Emit(syn::ExprClosure),
+    Add(Box<Expr>, LitInt),
     Cast(Box<Expr>, Ident),
     Call {
         func: syn::Path,
@@ -691,7 +764,7 @@ impl Expr {
     }
 
     fn parse_comparison(input: ParseStream) -> syn::Result<Self> {
-        let lhs = Self::parse_atom(input)?;
+        let lhs = Self::parse_sum(input)?;
         let span = input.span();
         // `<=` and `>=` come before `<` and `>`, which are their prefixes.
         let op = if input.peek(Token![==]) {
@@ -723,7 +796,7 @@ impl Expr {
         } else {
             return Ok(lhs);
         };
-        let rhs = Self::parse_atom(input)?;
+        let rhs = Self::parse_sum(input)?;
         let collation = if input.peek(kw::collate) {
             input.parse::<kw::collate>()?;
             Some(input.parse()?)
@@ -736,6 +809,15 @@ impl Expr {
             rhs: Box::new(rhs),
             collation,
         })
+    }
+
+    fn parse_sum(input: ParseStream) -> syn::Result<Self> {
+        let value = Self::parse_atom(input)?;
+        if input.peek(Token![+]) {
+            input.parse::<Token![+]>()?;
+            return Ok(Self::Add(Box::new(value), input.parse()?));
+        }
+        Ok(value)
     }
 
     fn parse_atom(input: ParseStream) -> syn::Result<Self> {
@@ -784,6 +866,26 @@ impl Expr {
             let content;
             syn::parenthesized!(content in input);
             Ok(Self::Register(content.parse()?))
+        } else if input.peek(kw::emit) && input.peek2(token::Paren) {
+            input.parse::<kw::emit>()?;
+            let content;
+            parenthesized!(content in input);
+            let mut closure: syn::ExprClosure = content.parse()?;
+            // The closure runs when the code is lowered, which can be after
+            // the function that builds the code returns.
+            closure.capture = Some(Token![move](closure.or1_token.span));
+            if !matches!(closure.inputs.len(), 1 | 2) {
+                return Err(syn::Error::new_spanned(
+                    &closure.inputs,
+                    "expected `|program|`, for code that returns its register, or `|program, dest|`, for code that writes the register `dest`",
+                ));
+            }
+            Ok(Self::Emit(closure))
+        } else if input.peek(kw::rowid) && input.peek2(token::Paren) {
+            input.parse::<kw::rowid>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::RowId(content.parse()?))
         } else if input.peek(kw::count) && input.peek2(token::Paren) {
             input.parse::<kw::count>()?;
             let content;
@@ -833,6 +935,19 @@ impl Expr {
             Self::Null => quote!(#tree::Expr::Null),
             Self::Count(cursor) => quote!(#tree::Expr::Count(#cursor)),
             Self::Register(register) => quote!(#tree::Expr::Register(#register)),
+            Self::Emit(closure) => {
+                let constructor = if closure.inputs.len() == 1 {
+                    quote!(register)
+                } else {
+                    quote!(into)
+                };
+                quote!(#tree::Expr::Emit(#tree::Emit::#constructor(#closure)))
+            }
+            Self::RowId(source) => quote!(#tree::Expr::RowId(::std::convert::From::from(#source))),
+            Self::Add(value, amount) => {
+                let value = value.generate();
+                quote!(#tree::Expr::Add(::std::boxed::Box::new(#value), #amount))
+            }
             Self::Cast(value, affinity) => {
                 let value = value.generate();
                 let variant = match affinity.to_string().as_str() {

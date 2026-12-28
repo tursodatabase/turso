@@ -869,73 +869,27 @@ pub fn emit_sqlite_sequence_row_read(
     value_reg: usize,
     rowid_reg: usize,
 ) {
-    program.emit_insn(Insn::Integer {
-        dest: value_reg,
-        value: 0,
-    });
-    program.emit_insn(Insn::Null {
-        dest: rowid_reg,
-        dest_end: None,
-    });
-
-    let loop_start_label = program.allocate_label();
-    let loop_end_label = program.allocate_label();
-    let next_label = program.allocate_label();
-
-    program.emit_insn(Insn::Rewind {
-        cursor_id: seq_cursor_id,
-        pc_if_empty: loop_end_label,
-    });
-    program.preassign_label_to_next_insn(loop_start_label);
-
-    let name_col_reg = program.alloc_register();
-    program.emit_column_or_rowid(seq_cursor_id, 0, name_col_reg);
-    let found_label = program.allocate_label();
-    if let Some(normalized_name_reg) = normalized_name_reg {
-        program.emit_insn(Insn::Eq {
-            lhs: name_col_reg,
-            rhs: normalized_name_reg,
-            target_pc: found_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
-    program.emit_insn(Insn::Ne {
-        lhs: name_reg,
-        rhs: name_col_reg,
-        target_pc: next_label,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.preassign_label_to_next_insn(found_label);
-    program.emit_insn(Insn::Copy {
-        src_reg: name_col_reg,
-        dst_reg: name_reg,
-        extra_amount: 0,
-    });
-
-    program.emit_column_or_rowid(seq_cursor_id, 1, value_reg);
-    // SQLite emits AddImm r[seq], 0 here. OP_AddImm always leaves an integer.
-    program.emit_insn(Insn::AddImm {
-        register: value_reg,
-        value: 0,
-    });
-    program.emit_insn(Insn::RowId {
-        cursor_id: seq_cursor_id,
-        dest: rowid_reg,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: loop_end_label,
-    });
-
-    program.preassign_label_to_next_insn(next_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: seq_cursor_id,
-        pc_if_next: loop_start_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(loop_end_label);
+    // The comparison with `name_reg` is the last one, so a row with a NULL
+    // name is not a row of the table.
+    let other_name_reg = normalized_name_reg.unwrap_or(name_reg);
+    let code = vdbe! {
+        reg(value_reg) = 0;
+        reg(rowid_reg) = null;
+        for row in seq_cursor_id {
+            let row_name = row[0];
+            if row_name == reg(other_name_reg) || reg(name_reg) == row_name {
+                reg(name_reg) = row_name;
+                // SQLite emits AddImm r[seq], 0 here. OP_AddImm always
+                // leaves an integer.
+                reg(value_reg) = row[1] + 0;
+                reg(rowid_reg) = rowid(row);
+                break;
+            }
+        }
+    };
+    // The code is the same for each call, so an error here is a bug in it.
+    code.emit(program)
+        .expect("the code of the sqlite_sequence read is valid");
 }
 
 /// Emits the bytecode that makes `value_reg` the `seq` of the

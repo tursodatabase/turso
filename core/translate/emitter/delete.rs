@@ -6,11 +6,11 @@ use crate::{
     schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
     sync::Arc,
     translate::{
+        code::Expr,
         emitter::{
             emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
-            emit_partial_index_where_old_image, emit_program_for_select,
-            gencol::emit_row_from_cursor, has_triggers_including_temp, prepare_cdc_if_necessary,
-            OperationMode, TriggerTime,
+            emit_program_for_select, gencol::emit_row_from_cursor, has_triggers_including_temp,
+            index_entry_delete, prepare_cdc_if_necessary, OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -895,50 +895,16 @@ fn emit_delete_row_common(
             .collect::<Vec<_>>();
 
         for (index, index_cursor_id) in indexes_to_delete {
-            let skip_delete_label = emit_partial_index_where_old_image(
-                program,
+            index_entry_delete(
                 &t_ctx.resolver,
                 table_references,
                 main_table_cursor_id,
                 internal_id,
                 &index,
-            )?
-            .map(|where_reg| {
-                let skip_label = program.allocate_label();
-                program.emit_insn(Insn::IfNot {
-                    reg: where_reg,
-                    jump_if_null: true,
-                    target_pc: skip_label,
-                });
-                skip_label
-            });
-            let num_regs = index.columns.len() + 1;
-            let start_reg = program.alloc_registers(num_regs);
-            for reg_offset in 0..index.columns.len() {
-                emit_index_column_value_old_image(
-                    program,
-                    &t_ctx.resolver,
-                    table_references,
-                    main_table_cursor_id,
-                    internal_id,
-                    &index,
-                    reg_offset,
-                    start_reg + reg_offset,
-                )?;
-            }
-            program.emit_insn(Insn::RowId {
-                cursor_id: main_table_cursor_id,
-                dest: start_reg + num_regs - 1,
-            });
-            program.emit_insn(Insn::IdxDelete {
-                start_reg,
-                num_regs,
-                cursor_id: index_cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-            if let Some(label) = skip_delete_label {
-                program.preassign_label_to_next_insn(label);
-            }
+                index_cursor_id,
+                Expr::RowId(main_table_cursor_id.into()),
+            )
+            .emit(program)?;
         }
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
@@ -1292,51 +1258,16 @@ pub(in crate::translate) fn emit_replace_delete(
     };
 
     for (index, index_cursor_id) in index_cursors {
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
+        index_entry_delete(
             resolver,
             table_references,
             table_cursor_id,
             table_internal_id,
             index,
-        )?
-        .map(|where_reg| {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                target_pc: label,
-                jump_if_null: true,
-            });
-            label
-        });
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                resolver,
-                table_references,
-                table_cursor_id,
-                table_internal_id,
-                index,
-                reg_offset,
-                start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: start_reg + num_regs - 1,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: *index_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
+            *index_cursor_id,
+            Expr::Register(conflicting_rowid_reg),
+        )
+        .emit(program)?;
     }
 
     if let Some(cdc_cursor_id) = cdc_cursor_id {

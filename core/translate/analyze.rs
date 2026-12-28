@@ -342,7 +342,7 @@ fn delete_stat_rows(
     table_name: &str,
     normalized_table_name: &str,
     index: Option<&Index>,
-) -> Code {
+) -> Code<'static> {
     vdbe! {
         for row in stat_cursor {
             let tbl = row[0];

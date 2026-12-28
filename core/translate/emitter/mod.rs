@@ -38,6 +38,7 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
+use crate::translate::code::{self, Code};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -62,7 +63,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use turso_macros::turso_assert;
+use turso_macros::{turso_assert, vdbe};
 
 pub(super) mod delete;
 pub(super) mod gencol;
@@ -2323,6 +2324,56 @@ pub(super) fn emit_columns_and_dependencies(
     )?;
 
     Ok(dml_ctx)
+}
+
+/// Builds the code that deletes the entry of `index` for the row under the
+/// table cursor. `rowid` is the rowid of that row. The code deletes nothing
+/// when the index is partial and the row is not in it.
+fn index_entry_delete<'a>(
+    resolver: &'a Resolver,
+    table_references: &'a TableReferences,
+    table_cursor_id: usize,
+    table_internal_id: TableInternalId,
+    index: &'a Index,
+    index_cursor_id: usize,
+    rowid: code::Expr<'a>,
+) -> Code<'a> {
+    let column_count = index.columns.len();
+    let delete_entry = vdbe! {
+        let mut key[column_count + 1];
+        for i in 0..column_count {
+            key[i] = emit(|program, dest| emit_index_column_value_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+                i,
+                dest,
+            ));
+        }
+        key[column_count] = rowid;
+        delete from index_cursor_id entry key;
+    };
+    if index.bound_where_clause().is_none() {
+        return delete_entry;
+    }
+    vdbe! {
+        if emit(|program| {
+            let is_in_index = emit_partial_index_where_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+            )?;
+            Ok(is_in_index.expect("the index has a WHERE clause"))
+        }) {
+            delete_entry;
+        }
+    }
 }
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
