@@ -3545,27 +3545,31 @@ impl Schema {
                         }
                     };
 
-                    // a virtual table is found in the sqlite_schema, but it's no
-                    // longer in the in-memory schema. We need to recreate it if
-                    // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(&(database_id, name.to_string()))
-                    {
-                        vtab.clone()
-                    } else {
-                        // Like SQLite, the module receives the argument text exactly
-                        // as written, the same as when the table was created.
-                        let args = create_vtab
-                            .args
-                            .into_iter()
-                            .map(crate::Value::from_text)
-                            .collect();
-                        crate::VirtualTable::table(
+                    // Like SQLite, the module receives the argument text exactly
+                    // as written, the same as when the table was created.
+                    let args: std::vec::Vec<_> = create_vtab
+                        .args
+                        .into_iter()
+                        .map(crate::Value::from_text)
+                        .collect();
+                    let module_name = create_vtab.module_name.as_str();
+                    // The table that this connection created with this name can be
+                    // a different one from the table of the row: another connection
+                    // can replace the table, and a ROLLBACK can bring back the table
+                    // that had the name before.
+                    let created = syms
+                        .vtabs
+                        .get(&(database_id, name.to_string()))
+                        .filter(|vtab| vtab.is_made_by(module_name, &args));
+                    let vtab = match created {
+                        Some(vtab) => vtab.clone(),
+                        None => crate::VirtualTable::table(
                             dialect,
                             Some(name),
-                            create_vtab.module_name.as_str(),
+                            module_name,
                             args,
                             syms,
-                        )?
+                        )?,
                     };
                     self.add_virtual_table(NamespaceId::ROOT, vtab)?;
                 } else {

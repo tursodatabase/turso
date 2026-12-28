@@ -19,10 +19,11 @@ impl ModuleImplementation {
         }
     }
 
-    pub(crate) fn create(&self, args: Vec<Value>) -> Result<(VirtualTableType, String)> {
+    fn create(&self, module_name: &str, args: Vec<Value>) -> Result<(VirtualTableType, String)> {
         let (instance, schema) = self.create_instance(&args)?;
         let table = ExtensionTable {
             module: self.clone(),
+            module_name: module_name.into(),
             args: args.into(),
             schema: schema.as_str().into(),
             instance: Arc::new(Mutex::new(Some(instance))),
@@ -69,7 +70,7 @@ pub(crate) fn create_virtual_table(
             "{module_name} is not a {expected} module"
         )));
     }
-    module.implementation.create(args)
+    module.implementation.create(module_name, args)
 }
 
 /// A virtual table of an extension module.
@@ -80,6 +81,7 @@ pub(crate) fn create_virtual_table(
 #[derive(Clone, Debug)]
 pub(crate) struct ExtensionTable {
     module: ModuleImplementation,
+    module_name: Arc<str>,
     args: Arc<[Value]>,
     /// The CREATE TABLE statement that the module declared for the columns.
     schema: Arc<str>,
@@ -90,6 +92,11 @@ pub(crate) struct ExtensionTable {
 }
 
 impl ExtensionTable {
+    /// Whether `USING module_name(args)` makes this table.
+    pub(crate) fn is_made_by(&self, module_name: &str, args: &[Value]) -> bool {
+        *self.module_name == *module_name && *self.args == *args
+    }
+
     pub(crate) fn readonly(&self) -> bool {
         // If the module cannot connect, the write reports its error.
         match self.connect() {

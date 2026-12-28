@@ -2001,6 +2001,75 @@ fn virtual_tables_of_the_same_name_in_main_and_temp_are_different_tables() {
 }
 
 #[test]
+fn schema_reload_connects_the_virtual_table_that_the_stored_row_describes() {
+    // A transaction replaces `v` of the module `first` with a table of `second`.
+    // `other_connection` is whether another connection than the reloading one does it.
+    let value_after_reload = |other_connection: bool, end: &str| {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let module = |value| RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(vec![(1, value)])),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        };
+        let conn = connection(
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .native_module("first", VTabKind::VirtualTable, module(10))
+                .native_module("second", VTabKind::VirtualTable, module(20)),
+        );
+        conn.execute("CREATE VIRTUAL TABLE v USING first").unwrap();
+        let writer = if other_connection {
+            conn.db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap()
+        } else {
+            conn.clone()
+        };
+        for sql in [
+            "BEGIN",
+            "DROP TABLE v",
+            "CREATE VIRTUAL TABLE v USING second",
+            end,
+        ] {
+            writer.execute(sql).unwrap();
+        }
+        conn.force_reparse_schema().unwrap();
+        collect(&mut conn.prepare("SELECT value FROM v").unwrap(), &queue)
+    };
+    assert_eq!(
+        [
+            value_after_reload(true, "COMMIT"),
+            value_after_reload(false, "ROLLBACK"),
+        ],
+        [
+            vec![vec![Value::from_i64(20)]],
+            vec![vec![Value::from_i64(10)]],
+        ]
+    );
+}
+
+/// A reload uses the module table that the connection has, because a new one can
+/// lose data that the module keeps in memory.
+#[test]
+fn schema_reload_keeps_the_module_table_of_an_unchanged_virtual_table() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "argument_module",
+        VTabKind::VirtualTable,
+        ArgumentsModule {
+            expected: vec![Value::from_text("a /* c */ b"), Value::from_text("'x,y'")],
+            addresses: None,
+            calls: calls.clone(),
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE v USING argument_module(  a /* c */ b ,, 'x,y' /* d */)")
+        .unwrap();
+    let created = calls.load(Ordering::SeqCst);
+    conn.force_reparse_schema().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), created);
+}
+
+#[test]
 fn drop_table_finds_a_virtual_table_whose_rename_was_rolled_back() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));

@@ -51,6 +51,16 @@ impl VirtualTable {
         }
     }
 
+    /// Whether `CREATE VIRTUAL TABLE ... USING module_name(args)` makes this table.
+    pub(crate) fn is_made_by(&self, module_name: &str, args: &[Value]) -> bool {
+        match &self.vtab_type {
+            VirtualTableType::External(table) => table.is_made_by(module_name, args),
+            VirtualTableType::Pragma(_)
+            | VirtualTableType::Internal(_)
+            | VirtualTableType::Function(_) => false,
+        }
+    }
+
     /// Wrap an `InternalVirtualTable` implementation so it can appear in a
     /// `Schema`'s catalog. The table's `name()` becomes the catalog name and
     /// its `columns()` give the column metadata.
