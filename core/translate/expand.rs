@@ -1894,18 +1894,14 @@ fn parenthesized_join_output_columns(
             used_columns.push((source_table.internal_id, column_index));
         }
 
-        let has_rowid = match &source_table.table {
-            Table::BTree(btree) => btree.has_rowid,
-            Table::Virtual(_) => true,
-            Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
-        };
         // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.has_typer() {
+        if !source_table.table.has_rowid() || resolver.typing.has_typer() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
-        if let Some(rowid_name) = ["_ROWID_", "ROWID", "OID"]
-            .into_iter()
+        let row_id_names = resolver.facts().names.row_id_names;
+        if let Some(rowid_name) = row_id_names
+            .iter()
             .find(|name| source_table.table.get_column_by_name(name).is_none())
         {
             result_columns.push(parenthesized_join_result_column(
@@ -1919,6 +1915,7 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
+                    names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
             });

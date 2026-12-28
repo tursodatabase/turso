@@ -1367,7 +1367,7 @@ pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
         .names
         .row_id_names
         .iter()
-        .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
+        .any(|row_id_name| crate::schema::ident::same(dialect.ident_rules(), row_id_name, name))
 }
 
 #[allow(clippy::type_complexity)]
