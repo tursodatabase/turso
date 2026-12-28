@@ -110,6 +110,31 @@ impl TyperHandle {
         }
     }
 
+    /// The order and the NULL order of the sort key `column`. `key` is the finished expression
+    /// that it sorts by: `column.expr`, or the result column that it names. A key with
+    /// `USING operator` calls [StatementTyper::sort_operator_order].
+    pub(super) fn sort_order(
+        &self,
+        column: &ast::SortedColumn,
+        key: &Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<(ast::SortOrder, Option<ast::NullsOrder>)> {
+        let Some(ast::SortKeyOrder::UsingOperator(operator)) = &column.order else {
+            return Ok((column.expect_direction(), column.nulls));
+        };
+        let typing = self
+            .0
+            .as_deref()
+            .expect("only the parser of a typed dialect writes ORDER BY ... USING");
+        let (order, nulls) = typing.typer.borrow_mut().sort_operator_order(
+            key,
+            operator,
+            column.nulls,
+            &typing.bound_names(tables),
+        )?;
+        Ok((order, Some(nulls)))
+    }
+
     /// Calls [StatementTypingState::assign_to_column].
     pub(super) fn assign_to_column(
         &self,

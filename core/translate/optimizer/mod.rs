@@ -469,7 +469,7 @@ fn try_match_index_method_pattern(
         for (pattern_column, (query_column, query_order, query_nulls)) in
             pattern_order_by.iter().zip(order_by.iter())
         {
-            if *query_order != pattern_column.order.unwrap_or(SortOrder::Asc) {
+            if *query_order != pattern_column.expect_direction() {
                 return None;
             }
             // If the query has explicit NULLS ordering, the index pattern cannot

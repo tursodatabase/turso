@@ -1,5 +1,5 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
-use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
+use crate::ast::{self, Expr, QualifiedName, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::index_method::IndexMethodConfiguration;
@@ -1178,7 +1178,7 @@ fn resolve_sorted_columns_with_catalog(
             cols.len(),
         )?;
     for sc in cols {
-        let order = sc.order.unwrap_or(SortOrder::Asc);
+        let order = sc.expect_direction();
         let nulls = sc.nulls;
         let (collation_name, base_expr) = extract_collation(sc.expr.as_ref())?;
         let typer = dialect.typer(Some(schema));

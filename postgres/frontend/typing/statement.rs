@@ -8,7 +8,8 @@ use turso_ast::typed::{
     FunctionVolatility, ResultListUse, UnifyKind,
 };
 use turso_ast::{
-    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
+    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, NullsOrder, OperatorName, SortOrder,
+    TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -103,6 +104,18 @@ impl StatementTyperState {
             | ExprClauseKind::ValuesRow => {}
         }
         parse.assign_expr_collations(expr)
+    }
+
+    /// [ParseState::sort_operator_order] for a key of the query's own ORDER BY.
+    pub(crate) fn sort_operator_order(
+        &mut self,
+        key: &Expr,
+        operator: &OperatorName,
+        nulls: Option<NullsOrder>,
+        context: &dyn ColumnTypes,
+    ) -> Result<(SortOrder, NullsOrder)> {
+        self.parse_state(context)
+            .sort_operator_order(key, operator, nulls)
     }
 
     /// Converts `expr` to the type of the column `target`.

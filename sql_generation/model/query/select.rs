@@ -397,10 +397,10 @@ impl Select {
                         .iter()
                         .map(|(name, order)| ast::SortedColumn {
                             expr: ast::Expr::Id(ast::Name::exact(name.clone())).into_boxed(),
-                            order: match order {
-                                SortOrder::Asc => Some(ast::SortOrder::Asc),
-                                SortOrder::Desc => Some(ast::SortOrder::Desc),
-                            },
+                            order: Some(ast::SortKeyOrder::Direction(match order {
+                                SortOrder::Asc => ast::SortOrder::Asc,
+                                SortOrder::Desc => ast::SortOrder::Desc,
+                            })),
                             nulls: None,
                         })
                         .collect()
