@@ -1940,6 +1940,7 @@ impl Schema {
         }
     }
 
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
     pub fn add_btree_table(
         &mut self,
         namespace: NamespaceId,
@@ -1981,6 +1982,7 @@ impl Schema {
             .map(String::as_str)
     }
 
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
     pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let name = normalize_ident(self.ident_rules, table_name);
         let objects = self.namespace_mut(namespace);
@@ -2013,6 +2015,35 @@ impl Schema {
         if let Table::BTree(table) = table {
             self.table_names_by_root_page.remove(&table.root_page);
         }
+    }
+
+    /// Returns true if `table_names_by_root_page` maps the root page of each
+    /// B-tree table to its lookup name, and holds no other entry.
+    #[cfg(anodized_panic)]
+    pub(crate) fn root_page_map_ok(&self) -> bool {
+        #[cfg(feature = "conn_raw_api")]
+        {
+            let mut btree_tables = 0;
+            for objects in self.namespaces.values() {
+                for (name, table) in &objects.tables {
+                    let Table::BTree(table) = table.as_ref() else {
+                        continue;
+                    };
+                    btree_tables += 1;
+                    if self
+                        .table_names_by_root_page
+                        .get(&table.root_page)
+                        .map(String::as_str)
+                        != Some(&**name)
+                    {
+                        return false;
+                    }
+                }
+            }
+            btree_tables == self.table_names_by_root_page.len()
+        }
+        #[cfg(not(feature = "conn_raw_api"))]
+        true
     }
 
     pub fn get_btree_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<BTreeTable>> {

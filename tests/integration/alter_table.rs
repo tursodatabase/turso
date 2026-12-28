@@ -484,3 +484,35 @@ fn test_rewrite_view_sql_values_branch() {
         rewritten.sql
     );
 }
+
+/// A rename of a table with AUTOINCREMENT renames the backing table of its
+/// sequence. The root-page map of the schema must give the new name, as the
+/// changes that sync reads name a table by its root page.
+#[test]
+fn test_rename_autoincrement_table_updates_root_page_map() {
+    use std::sync::Arc;
+    use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole};
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(turso_sqlite::SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+        .unwrap();
+    conn.execute("ALTER TABLE t RENAME TO u").unwrap();
+    conn.with_schema(0, |schema| {
+        let backing = schema
+            .all_tables()
+            .filter_map(|table| table.btree())
+            .find(|table| table.name.as_str().contains("autoincrement_u"))
+            .expect("the renamed backing table is in the schema");
+        assert_eq!(
+            schema.table_name_for_root_page(backing.root_page),
+            Some(backing.name.as_str())
+        );
+    });
+}

@@ -16678,6 +16678,9 @@ pub(super) fn op_rename_table(
                     let btree = Arc::make_mut(btree_arc);
                     btree.name = Ident::with_rules(new_backing_table.clone(), btree.name.rules());
                 }
+                // The root page does not change, so this replaces the old name.
+                #[cfg(feature = "conn_raw_api")]
+                schema.register_table_root_page(&new_backing_table, backing_arc.as_ref());
                 schema.insert_table(NamespaceId::ROOT, new_backing_table, backing_arc);
             }
         }

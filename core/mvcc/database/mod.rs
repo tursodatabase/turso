@@ -9659,6 +9659,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// resolves to a positive page means the object's btree is durable; pointing the schema at
     /// it keeps consumers that ignore negative roots (e.g. `integrity_check`, which skips them)
     /// from treating the live page as orphaned. Objects not yet materialized stay negative.
+    #[turso_macros::spec(maintains: schema.root_page_map_ok())]
     pub(crate) fn resolve_schema_negative_roots(&self, schema: &mut crate::schema::Schema) {
         let resolve = |root_page: i64| -> Option<i64> {
             if root_page >= 0 {
