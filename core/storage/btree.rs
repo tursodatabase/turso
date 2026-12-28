@@ -2839,9 +2839,9 @@ impl BTreeCursor {
     }
 
     /// Does an insert in one step if it needs no I/O and no balance: it overwrites a payload of the
-    /// same size, or it puts a new cell into a leaf page that has room for it. A cell with overflow
-    /// pages is not possible. If one step is not sufficient, it returns false, and the B-tree has
-    /// no changes.
+    /// same size, or it puts a new cell into a leaf page that has room for it. An entry that the
+    /// index has already needs no write. A cell with overflow pages is not possible. If one step is
+    /// not sufficient, it returns false, and the B-tree has no changes.
     #[spec(
         requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
         ensures: |out| !matches!(out, Ok(true)) || self.index_insert_landed(bkey),
@@ -2862,11 +2862,10 @@ impl BTreeCursor {
             BTreeKey::TableRowId((rowid, Some(record))) => {
                 (Some(*rowid), record.get_payload(), limits.max_local_table)
             }
-            BTreeKey::NewIndexKey(record) => (None, record.get_payload(), limits.max_local_index),
-            BTreeKey::IndexKey(record) if is_last => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 (None, record.get_payload(), limits.max_local_index)
             }
-            BTreeKey::IndexKey(_) | BTreeKey::TableRowId((_, None)) => return Ok(false),
+            BTreeKey::TableRowId((_, None)) => return Ok(false),
         };
         if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
             || !contents.overflow_cells.is_empty()
@@ -2875,6 +2874,7 @@ impl BTreeCursor {
             return Ok(false);
         }
         let mut cell_size = varint_len(payload.len() as u64) + payload.len();
+        self.pager.add_dirty(page)?;
         if let Some(rowid) = rowid {
             if !is_last {
                 let old_cell = contents.cell_table_leaf_read_header(cell_idx)?;
@@ -2882,15 +2882,17 @@ impl BTreeCursor {
                     if old_cell.payload_size != payload.len() as u64 {
                         return Ok(false);
                     }
-                    self.pager.add_dirty(page)?;
                     Self::overwrite_content(page, old_cell.payload_start, payload)?;
                     return Ok(true);
                 }
             }
             cell_size += varint_len(rowid as u64);
+        } else if !is_last && matches!(bkey, BTreeKey::IndexKey(_)) {
+            // The index often has the same entry already, for example in a UNION.
+            let cells = contents.index_cells(limits)?;
+            return Ok(cells.payload_without_overflow(cell_idx) == Some(payload));
         }
 
-        self.pager.add_dirty(page)?;
         let usable_space = self.usable_space();
         let Some(cell) = add_cell(contents, header, cell_idx, cell_size, usable_space)? else {
             return Ok(false);
