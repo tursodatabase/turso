@@ -16,8 +16,8 @@ BYTECODE
 addr  opcode        p1  p2  p3  p4                             p5  comment
    0  Init           0  25   0                                  0  Start at 25
    1  OpenWrite      1  14   0                                  0  root=14; iDb=0
-   2  String8        0   3   0  a                               0  r[3]='a'
-   3  OpenWrite      0  15   0                                  0  root=15; iDb=0
+   2  OpenWrite      0  15   0                                  0  root=15; iDb=0
+   3  String8        0   3   0  a                               0  r[3]='a'
    4  NewRowid       1   2   0                                  0  r[2]=rowid
    5  TypeCheck      3   1   0                                  0
    6  TypeCheck      3   1   0                                  0
