@@ -3555,7 +3555,7 @@ impl TargetQualifiers {
         joins: usize,
         rename: &TriggerColumnRename,
     ) -> Result<Self> {
-        let items = rename.items_in_scope(from, joins, &self.ctes)?;
+        let items = rename.items_in_scope(&[], from, joins, &self.ctes)?;
         Ok(self.with_from_items(&items))
     }
 
@@ -3737,11 +3737,28 @@ impl TriggerColumnRename<'_> {
                 let is_renaming_update_table =
                     self.names_renamed_table(self.database_id, tbl_name.as_str(), None);
                 let changed_table_qualifiers = self.changed_table_qualifiers(tbl_name.as_str());
-                let from_target_qualifiers = match from {
-                    Some(from) => {
-                        changed_table_qualifiers.with_from_clause(from, from.joins.len(), self)?
-                    }
-                    None => changed_table_qualifiers.with_from_items(&[]),
+                // As in SQLite (sqlite3TriggerStepSrc), the table of an UPDATE
+                // with a FROM clause is the first item of the FROM list of that
+                // clause. So a name can name a column of the table or of a FROM
+                // item, and the rename looks its names up among all of them:
+                // a name is ambiguous when two of them have its column.
+                let (from_target_qualifiers, context_table) = match from {
+                    Some(from) => (
+                        TargetQualifiers {
+                            scopes: vec![self.items_in_scope(
+                                &changed_table_qualifiers.scopes[0],
+                                from,
+                                from.joins.len(),
+                                &changed_table_qualifiers.ctes,
+                            )?],
+                            ..changed_table_qualifiers
+                        },
+                        None,
+                    ),
+                    None => (
+                        changed_table_qualifiers.with_from_items(&[]),
+                        Some(tbl_name.as_str()),
+                    ),
                 };
 
                 if is_renaming_update_table {
@@ -3763,15 +3780,11 @@ impl TriggerColumnRename<'_> {
                 }
 
                 for set in sets.iter_mut() {
-                    self.expr(
-                        &mut set.expr,
-                        Some(tbl_name.as_str()),
-                        &from_target_qualifiers,
-                    )?;
+                    self.expr(&mut set.expr, context_table, &from_target_qualifiers)?;
                 }
 
                 if let Some(where_expr) = where_clause {
-                    self.expr(where_expr, Some(tbl_name.as_str()), &from_target_qualifiers)?;
+                    self.expr(where_expr, context_table, &from_target_qualifiers)?;
                 }
 
                 if let Some(from_clause) = from {
@@ -3969,7 +3982,7 @@ impl TriggerColumnRename<'_> {
                 ast::OneSelect::Select {
                     from: Some(from), ..
                 } => self
-                    .items_in_scope(from, from.joins.len(), &outer_target_qualifiers.ctes)
+                    .items_in_scope(&[], from, from.joins.len(), &outer_target_qualifiers.ctes)
                     .map(Some),
                 ast::OneSelect::Select { from: None, .. } => Ok(Some(Vec::new())),
                 ast::OneSelect::Values(_) => Ok(None),
@@ -4098,15 +4111,18 @@ impl TriggerColumnRename<'_> {
     }
 
     /// The FROM items that `from`, the FROM clause of a SELECT where the CTEs
-    /// `ctes` are visible, with only its first `joins` joins, puts in scope.
+    /// `ctes` are visible, with only its first `joins` joins, puts in scope,
+    /// after the items `left`, which its joins have on their left, as the
+    /// table of an UPDATE.
     fn items_in_scope(
         &self,
+        left: &[RenameFromItem],
         from: &ast::FromClause,
         joins: usize,
         ctes: &rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>,
     ) -> Result<Vec<RenameFromItem>> {
         let rules = self.resolver.schema().ident_rules();
-        let mut items: Vec<RenameFromItem> = Vec::new();
+        let mut items: Vec<RenameFromItem> = left.to_vec();
         for (select_table, join) in super::expand::from_scope_items(from, joins) {
             let select_table: &ast::SelectTable = &select_table;
             let (databases, columns) =
@@ -4451,8 +4467,12 @@ impl TriggerColumnRename<'_> {
         {
             return Ok(());
         }
-        let items =
-            self.items_in_scope(from_clause, join_index + 1, &visible_target_qualifiers.ctes)?;
+        let items = self.items_in_scope(
+            &[],
+            from_clause,
+            join_index + 1,
+            &visible_target_qualifiers.ctes,
+        )?;
         crate::schema::alter_table::check_using_columns(rules, names, &items, self.old_col_norm)
     }
 

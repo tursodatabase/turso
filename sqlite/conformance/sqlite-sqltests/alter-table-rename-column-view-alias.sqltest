@@ -2674,3 +2674,70 @@ expect {
     10|1
     20|2
 }
+
+# As in SQLite, the table of an UPDATE with a FROM clause is the first item of
+# the FROM list of that clause. So a rename that gives a column of the table
+# the name of a column of a FROM item, or the reverse, makes a name of the
+# column ambiguous, also in a subquery, and fails, as in SQLite.
+test rename-column-refuses-a-name-of-an-update-table-that-a-from-item-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE f(z);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = u.d FROM u WHERE a = 1; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger tr after rename: ambiguous column name: c
+}
+
+test rename-column-refuses-a-name-of-a-from-item-that-the-update-table-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE f(z);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = c FROM u; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger tr after rename: ambiguous column name: c
+}
+
+test rename-column-refuses-a-name-in-a-subquery-of-an-update-that-a-from-item-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE f(z);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = u.d FROM u WHERE (SELECT a) = 1; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger tr after rename: ambiguous column name: c
+}
+
+test rename-column-of-a-from-item-refuses-a-name-of-the-update-table-that-it-makes-ambiguous {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE f(z);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = 1 FROM u WHERE a = 1; END;
+    ALTER TABLE u RENAME COLUMN c TO a;
+}
+expect error {
+    error in trigger tr after rename: ambiguous column name: a
+}
+
+# A qualified name, and a new name that no FROM item has, stay unambiguous,
+# so the rename changes the trigger, as in SQLite.
+test rename-column-renames-the-names-of-an-update-with-a-from-clause {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 0);
+    CREATE TABLE u(c, d);
+    INSERT INTO u VALUES (5, 9);
+    CREATE TABLE f(z);
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = u.d FROM u WHERE t.a = 1 AND a > 0; END;
+    ALTER TABLE t RENAME COLUMN a TO e;
+    INSERT INTO f VALUES (0);
+    SELECT * FROM t;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    1|9
+    CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = u.d FROM u WHERE t.e = 1 AND e > 0; END
+}
