@@ -1246,6 +1246,7 @@ impl HashTable {
         }
     }
 
+    #[turso_macros::spec(maintains: self.matched_bits_match_buckets())]
     pub(super) fn insert_pending(
         &mut self,
         pending: PendingHashInsert,
@@ -1671,6 +1672,7 @@ impl HashTable {
     }
 
     /// Clear all entries and reset spill state.
+    #[turso_macros::spec(maintains: self.matched_bits_match_buckets())]
     pub fn clear(&mut self) -> Result<()> {
         if self.num_entries == 0 && self.spill_state.is_none() {
             self.state = HashTableState::Building;
@@ -1692,9 +1694,19 @@ impl HashTable {
             let bucket_count = self.initial_buckets.max(1);
             self.buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
             self.non_empty_buckets.clear();
+            // The spill emptied `matched_bits`. An insert writes the bit of
+            // its bucket, so give each new bucket its list again.
+            if self.track_matched {
+                self.matched_bits = (0..bucket_count).map(|_| vec![]).try_collect()?;
+            }
         } else {
             for &idx in &self.non_empty_buckets {
                 self.buckets[idx].entries.clear();
+                // The bit of an entry has the index of the entry in its
+                // bucket, so the bits must go with the entries.
+                if self.track_matched {
+                    self.matched_bits[idx].clear();
+                }
             }
             self.non_empty_buckets.clear();
         }
@@ -1709,6 +1721,19 @@ impl HashTable {
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
         Ok(())
+    }
+
+    /// Returns true if, when the table tracks matches, `matched_bits` has one
+    /// bit for each entry of each in-memory bucket.
+    #[cfg(anodized_panic)]
+    fn matched_bits_match_buckets(&self) -> bool {
+        !self.track_matched
+            || (self.matched_bits.len() == self.buckets.len()
+                && self
+                    .matched_bits
+                    .iter()
+                    .zip(&self.buckets)
+                    .all(|(bits, bucket)| bits.len() == bucket.entries.len()))
     }
 
     /// Redistribute existing bucket entries into partition buffers for grace hash join.
@@ -3592,6 +3617,39 @@ mod hashtests {
             let _ = ht.insert_row(vec![Value::from_i64(i)], i, None).unwrap();
         }
         assert_eq!(ht.buckets.len(), 4);
+    }
+
+    /// A table that tracks matches and spilled must take new rows after
+    /// `clear()`.
+    #[test]
+    fn test_hash_table_that_tracks_matches_takes_rows_after_spill_and_clear() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(16),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let insert = |ht: &mut HashTable, i: i64| match ht
+            .insert_row(vec![Value::from_i64(i)], i, None)
+            .unwrap()
+        {
+            IOResult::Done(()) => {}
+            IOResult::IO(_) => panic!("memory IO"),
+        };
+        for i in 0..2048 {
+            insert(&mut ht, i);
+        }
+        assert!(ht.has_spilled());
+        ht.clear().unwrap();
+        for i in 0..8 {
+            insert(&mut ht, i);
+        }
+        assert_eq!(ht.num_entries, 8);
     }
 
     #[test]
