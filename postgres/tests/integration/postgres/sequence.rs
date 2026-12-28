@@ -1123,3 +1123,75 @@ fn a_dropped_scan_of_pg_get_sequence_data_leaves_the_connection_usable(db: TempD
     assert_eq!(pg_query_int(&pg, "SELECT count(*) FROM t"), 3);
     assert_eq!(pg_query_int(&pg, "SELECT nextval('a')"), 4);
 }
+
+/// PostgreSQL gives ERROR 55000 "lastval is not yet defined in this session", because it keeps
+/// the value with the oid of the old sequence.
+// FIXME(pg-sequence-functions): core keeps the value with the name of the sequence.
+#[turso_macros::test(mvcc)]
+fn lastval_after_another_session_recreates_the_sequence_tursopg_returns_wrong_result(
+    db: TempDatabase,
+) {
+    let conn = db.connect_postgres();
+    let other = db.connect_postgres();
+    pg_execute(&conn, "CREATE SEQUENCE s START 5");
+    assert_eq!(pg_query_int(&conn, "SELECT nextval('s')"), 5);
+    pg_execute(&other, "DROP SEQUENCE s");
+    pg_execute(&other, "CREATE SEQUENCE s");
+    assert_eq!(pg_query_int(&conn, "SELECT lastval()"), 5);
+}
+
+/// The new sequence is not the one that gave this session a value, so currval() and lastval()
+/// fail with 55000, as in PostgreSQL.
+#[turso_macros::test(mvcc)]
+fn a_dropped_sequence_gives_no_value_after_another_session_creates_it_again(db: TempDatabase) {
+    // Each list makes `s_a_seq`, takes a value from it, and leaves the database without it.
+    let ways_to_lose_the_sequence: [&[&str]; 5] = [
+        &[
+            "CREATE SEQUENCE s_a_seq START 5",
+            "SELECT nextval('s_a_seq')",
+            "DROP SEQUENCE s_a_seq",
+        ],
+        &[
+            "CREATE SEQUENCE s_a_seq START 5",
+            "SELECT nextval('s_a_seq')",
+            "BEGIN",
+            "DROP SEQUENCE s_a_seq",
+            "COMMIT",
+        ],
+        &[
+            "CREATE TABLE s (a serial)",
+            "INSERT INTO s DEFAULT VALUES",
+            "DROP TABLE s",
+        ],
+        &[
+            "BEGIN",
+            "CREATE SEQUENCE s_a_seq START 5",
+            "SELECT nextval('s_a_seq')",
+            "ROLLBACK",
+        ],
+        &[
+            "BEGIN",
+            "SAVEPOINT p",
+            "CREATE SEQUENCE s_a_seq START 5",
+            "SELECT nextval('s_a_seq')",
+            "ROLLBACK TO p",
+            "COMMIT",
+        ],
+    ];
+    let conn = db.connect_postgres();
+    let other = db.connect_postgres();
+    for statements in ways_to_lose_the_sequence {
+        for statement in statements {
+            pg_execute(&conn, statement);
+        }
+        pg_execute(&other, "CREATE SEQUENCE s_a_seq START 100");
+        for query in ["SELECT currval('s_a_seq')", "SELECT lastval()"] {
+            let error = pg_query_err(&conn, query);
+            assert!(
+                error.contains("is not yet defined in this session"),
+                "{query} after {statements:?}: {error}"
+            );
+        }
+        pg_execute(&other, "DROP SEQUENCE s_a_seq");
+    }
+}

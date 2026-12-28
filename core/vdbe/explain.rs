@@ -1893,11 +1893,12 @@ fn insn_to_row(
                 namespace: _,
                 seq_name,
                 value_reg,
+                is_nextval,
             } => (
                 "SetSequenceCurrval",
                 *db as i64,
                 *value_reg as i64,
-                0,
+                i64::from(*is_nextval),
                 Value::build_text(seq_name.clone()),
                 0,
                 format!("currval({seq_name}) = r[{value_reg}]"),

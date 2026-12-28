@@ -287,6 +287,7 @@ impl<'a> CmdContext<'a> {
             name,
             sequence,
             value_reg,
+            false,
         )?;
         Ok(value_reg)
     }

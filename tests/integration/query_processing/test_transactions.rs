@@ -2709,6 +2709,31 @@ fn test_autoincrement_watermark_survives_restart() {
     }
 }
 
+/// A failed statement can end the transaction. The rolled back sequence then gives no value,
+/// also after another connection creates a sequence with its name.
+#[turso_macros::test(mvcc)]
+fn currval_fails_after_or_rollback_removes_the_sequence(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let other = db.connect_limbo();
+    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE SEQUENCE c START 70").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT nextval('c')");
+    assert_eq!(rows, vec![(70,)]);
+    conn.execute("INSERT OR ROLLBACK INTO t VALUES (1)")
+        .unwrap_err();
+    other.execute("CREATE SEQUENCE c").unwrap();
+    let error = conn.execute("SELECT currval('c')").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("is not yet defined in this session"),
+        "{error}"
+    );
+}
+
 /// P1 (user sequence): After calling nextval, closing, and reopening,
 /// nextval must return a value past the previously committed high-water mark.
 #[test]

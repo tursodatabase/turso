@@ -214,10 +214,6 @@ pub trait DialectChecks {
         terms_are_result_columns: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
-    /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
-    fn check_reads_sequence_as_relation(&self) -> Result<()>;
-
     /// Checks a name that is no column and names a table of the query: `t` or `t.*` in
     /// `SELECT to_json(t) FROM t`. `missing_column` is the refusal of the name as a column.
     ///
@@ -225,6 +221,18 @@ pub trait DialectChecks {
     /// [crate::ast::Unresolved::WholeRow], which the typer of the dialect types. In SQLite the name is a
     /// column that does not exist.
     fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()>;
+
+    /// Checks a read of the column `log_cnt` of a sequence in FROM whose `is_called` is true.
+    /// Core stores no such counter and returns 0. That is PostgreSQL's value too while
+    /// `is_called` is false, so `SELECT * FROM s` of a new sequence is not checked.
+    /// A [crate::LimboError::NotSupported] fails the statement when it runs.
+    fn check_reads_log_cnt_of_called_sequence(&self) -> Result<()>;
+
+    /// Checks a statement that reads `sequence` in FROM and also calls nextval or setval on it,
+    /// itself or through a column default.
+    /// Core reads the sequence when the query starts. PostgreSQL reads it when the scan starts,
+    /// which can be after the first call.
+    fn check_reads_and_changes_sequence(&self, sequence: &str) -> Result<()>;
 }
 
 /// What a DROP removes ([DialectChecks::check_drop_of_used_relation]).

@@ -2303,6 +2303,7 @@ pub(super) fn write_set_plan(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     };
     WriteSetPlan {
         select,

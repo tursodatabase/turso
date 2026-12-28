@@ -307,6 +307,7 @@ fn split_window_layer(
         simple_aggregate: None,
         codegen_error: None,
         bound_clauses: None,
+        sequence_state: None,
     });
     move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))

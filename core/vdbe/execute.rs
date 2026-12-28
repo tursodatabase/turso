@@ -13711,6 +13711,7 @@ pub(super) fn op_add_sequence(
     conn.with_database_schema_mut(*db, |schema| {
         schema.add_sequence(*namespace, sequence.clone());
     })?;
+    conn.clear_currval_of_new_sequence(*db, &mangle_name(*namespace, &sequence.name));
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -13750,13 +13751,7 @@ pub(super) fn op_drop_sequence(
         }
         schema.remove_sequence(*namespace, seq_name);
     })?;
-    // Drop this connection's stale currval. Otherwise a same-session
-    // DROP SEQUENCE + CREATE SEQUENCE <same name> would let currval()
-    // return the prior sequence's last value instead of erroring with
-    // "not yet defined in this session" — covered by the regression
-    // test `currval-after-drop-then-recreate-uses-new-sequence-currval`
-    // in `sequence_adversarial.sqltest`.
-    conn.clear_sequence_currval(*db, &mangle_name(*namespace, seq_name));
+    conn.mark_sequence_dropped();
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -13976,6 +13971,7 @@ pub(super) fn op_set_sequence_currval(
             namespace,
             seq_name,
             value_reg,
+            is_nextval,
         },
         insn
     );
@@ -13989,7 +13985,7 @@ pub(super) fn op_set_sequence_currval(
             )
         })?;
 
-    connection.set_sequence_currval(*db, &mangle_name(*namespace, seq_name), value);
+    connection.set_sequence_currval(*db, &mangle_name(*namespace, seq_name), value, *is_nextval);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

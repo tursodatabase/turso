@@ -730,7 +730,6 @@ expect error {
     conflicting or redundant options
 }
 
-@compat-gap "syntax:sequence-relation"
 test sequence-is-a-relation-with-start-state {
     CREATE SEQUENCE rel_fresh;
     SELECT last_value, log_cnt, is_called FROM rel_fresh;
@@ -738,10 +737,7 @@ test sequence-is-a-relation-with-start-state {
 expect {
     1|0|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-nextval {
     CREATE SEQUENCE rel_next START 10 INCREMENT 5;
     SELECT nextval('rel_next'), nextval('rel_next');
@@ -751,10 +747,7 @@ expect {
     10|15
     15|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-setval {
     CREATE SEQUENCE rel_set;
     SELECT setval('rel_set', 40, false);
@@ -768,10 +761,7 @@ expect {
     50
     50|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-descending {
     CREATE SEQUENCE rel_down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
     SELECT nextval('rel_down'), nextval('rel_down');
@@ -781,10 +771,7 @@ expect {
     100|97
     97|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test serial-column-sequence-is-a-relation {
     CREATE TABLE rel_serial (id bigserial PRIMARY KEY, title text);
     INSERT INTO rel_serial (title) VALUES ('a'), ('b');
@@ -793,10 +780,7 @@ test serial-column-sequence-is-a-relation {
 expect {
     2|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-in-schema-and-with-alias {
     CREATE SCHEMA rel_ns;
     CREATE SEQUENCE rel_ns.s START 7;
@@ -805,10 +789,7 @@ test sequence-relation-in-schema-and-with-alias {
 expect {
     7|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-star {
     CREATE SEQUENCE rel_star START 3;
     SELECT * FROM rel_star;
@@ -816,8 +797,151 @@ test sequence-relation-star {
 expect {
     3|0|f
 }
+
+test sequence-relation-star-after-setval-with-is-called-false {
+    CREATE SEQUENCE rel_star_set;
+    SELECT nextval('rel_star_set');
+    SELECT setval('rel_star_set', 5, false);
+    SELECT * FROM rel_star_set;
+}
+expect {
+    1
+    5
+    5|0|f
+}
+
+# In PostgreSQL, log_cnt is the number of nextval calls left before the next
+# WAL record for the sequence. tursopg has no such counter.
+@compat-gap "syntax:sequence-relation"
+test sequence-relation-star-after-nextval {
+    CREATE SEQUENCE rel_star_next;
+    SELECT nextval('rel_star_next');
+    SELECT * FROM rel_star_next;
+}
+expect {
+    1
+    1|32|t
+}
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    reading log_cnt of a sequence after its first nextval or setval is not supported
+}
+
+@compat-gap "syntax:sequence-relation"
+test sequence-relation-star-after-setval {
+    CREATE SEQUENCE rel_star_called;
+    SELECT setval('rel_star_called', 1);
+    SELECT * FROM rel_star_called;
+}
+expect {
+    1
+    1|0|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading log_cnt of a sequence after its first nextval or setval is not supported
+}
+
+test sequence-relation-columns-have-the-types-of-pg-attribute {
+    CREATE SEQUENCE rel_types AS integer START 3;
+    SELECT pg_typeof(last_value), pg_typeof(is_called), last_value + 1, NOT is_called FROM rel_types;
+}
+expect {
+    bigint|boolean|4|t
+}
+
+# A read of a sequence in FROM gives the value of the start of the scan, which can be after the
+# first nextval of the statement. tursopg would read it before, so it refuses the statement.
+@compat-gap "syntax:create-sequence"
+test sequence-relation-joined-with-nextval {
+    CREATE SEQUENCE mixed_join START 5;
+    SELECT x.n, s.last_value FROM (SELECT nextval('mixed_join') AS n FROM (VALUES (1), (2)) v) x, mixed_join s;
+}
+expect {
+    5|5
+    6|5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading sequence "mixed_join" in a statement that also calls nextval or setval on it is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test sequence-relation-in-a-correlated-subquery-with-nextval {
+    CREATE SEQUENCE mixed_rows;
+    SELECT g.n, (SELECT last_value FROM mixed_rows WHERE g.n > 0)
+    FROM (SELECT nextval('mixed_rows') AS n FROM (VALUES (1), (2), (3)) v) g;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading sequence "mixed_rows" in a statement that also calls nextval or setval on it is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test sequence-relation-to-the-right-of-nextval {
+    CREATE SEQUENCE mixed_right START 5;
+    SELECT setval('mixed_right', 5);
+    SELECT nextval('mixed_right'), (SELECT last_value FROM mixed_right);
+}
+expect {
+    5
+    6|6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading sequence "mixed_right" in a statement that also calls nextval or setval on it is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test sequence-relation-to-the-right-of-setval {
+    CREATE SEQUENCE mixed_setval;
+    SELECT setval('mixed_setval', 20), (SELECT last_value FROM mixed_setval);
+}
+expect {
+    20|20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading sequence "mixed_setval" in a statement that also calls nextval or setval on it is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test insert-of-a-sequence-relation-with-a-serial-default {
+    CREATE TABLE mixed_serial (i serial, v bigint);
+    INSERT INTO mixed_serial (v) SELECT last_value FROM mixed_serial_i_seq;
+    SELECT i, v FROM mixed_serial;
+}
+expect {
+    1|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    reading sequence "mixed_serial_i_seq" in a statement that also calls nextval or setval on it is not supported
+}
+
+test sequence-relation-with-nextval-of-another-sequence {
+    CREATE SEQUENCE mixed_read START 7;
+    CREATE SEQUENCE mixed_other;
+    SELECT nextval('mixed_other'), (SELECT last_value FROM mixed_read);
+}
+expect {
+    1|7
+}
+
+test column-of-a-sequence-can-be-named-with-its-schema {
+    CREATE SEQUENCE public.named_seq START 9;
+    SELECT public.named_seq.last_value FROM public.named_seq WHERE public.named_seq.last_value = 9;
+    SELECT (SELECT public.named_seq.last_value) FROM named_seq;
+}
+expect {
+    9
+    9
+}
 
 test serial-default-prints-the-sequence-as-regclass {
     CREATE TABLE def_serial (id bigserial PRIMARY KEY);
@@ -897,7 +1021,6 @@ expect {
     nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
 }
 
-@compat-gap "syntax:sequence-relation"
 test sequence-relation-found-in-a-later-search-path-schema {
     CREATE SCHEMA rel_sp_a;
     CREATE SCHEMA rel_sp_b;
@@ -908,10 +1031,18 @@ test sequence-relation-found-in-a-later-search-path-schema {
 expect {
     9|0|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
+test sequence-relation-found-in-a-later-search-path-schema-by-its-columns {
+    CREATE SCHEMA rel_sp_a;
+    CREATE SCHEMA rel_sp_b;
+    CREATE SEQUENCE rel_sp_b.q START 9;
+    SET search_path = rel_sp_a, rel_sp_b;
+    SELECT last_value, is_called FROM q;
+}
+expect {
+    9|f
+}
+
 test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
     CREATE SCHEMA rel_hide_a;
     CREATE SCHEMA rel_hide_b;
@@ -924,10 +1055,20 @@ test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
 expect {
     7|0|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:sequence-relation"
+test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema-by-its-columns {
+    CREATE SCHEMA rel_hide_a;
+    CREATE SCHEMA rel_hide_b;
+    CREATE SEQUENCE rel_hide_a.r START 7;
+    CREATE TABLE rel_hide_b.r (x int);
+    INSERT INTO rel_hide_b.r VALUES (42);
+    SET search_path = rel_hide_a, rel_hide_b;
+    SELECT last_value, is_called FROM r;
+}
+expect {
+    7|f
+}
+
 test sequence-relation-shows-nextval-calls-made-in-the-transaction {
     CREATE SEQUENCE rel_tx_seq;
     BEGIN;
@@ -945,8 +1086,6 @@ expect {
     2
     2|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test default-calling-currval-prints-and-depends-on-the-sequence {
     CREATE SEQUENCE dep_cur_seq;
@@ -1035,7 +1174,111 @@ expect error {
     cannot lock rows in sequence "wf_delete_seq"
 }
 
-@compat-gap "syntax:sequence-relation"
+@compat-gap "syntax:create-sequence"
+test update-with-a-sequence-in-an-in-subquery {
+    CREATE SEQUENCE wf_sub_seq START 4;
+    CREATE TABLE wf_sub (a bigint);
+    INSERT INTO wf_sub VALUES (1), (4);
+    UPDATE wf_sub SET a = 0 WHERE a IN (SELECT last_value FROM wf_sub_seq);
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_sub_seq"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an UPDATE or DELETE that reads sequence "wf_sub_seq" in a subquery of FROM, IN or EXISTS is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test delete-with-a-sequence-in-an-exists-subquery {
+    CREATE SEQUENCE wf_sub_seq START 4;
+    CREATE TABLE wf_sub (a bigint);
+    INSERT INTO wf_sub VALUES (1), (4);
+    DELETE FROM wf_sub WHERE a > 0 AND NOT EXISTS (SELECT 1 FROM wf_sub_seq WHERE last_value = a);
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_sub_seq"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an UPDATE or DELETE that reads sequence "wf_sub_seq" in a subquery of FROM, IN or EXISTS is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test update-from-a-subquery-on-a-sequence {
+    CREATE SEQUENCE wf_sub_seq START 4;
+    CREATE TABLE wf_sub (a bigint);
+    INSERT INTO wf_sub VALUES (1), (4);
+    UPDATE wf_sub SET a = q.v FROM (SELECT last_value AS v FROM wf_sub_seq) q;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_sub_seq"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an UPDATE or DELETE that reads sequence "wf_sub_seq" in a subquery of FROM, IN or EXISTS is not supported
+}
+
+@compat-gap "syntax:create-sequence"
+test delete-with-a-cte-on-a-sequence {
+    CREATE SEQUENCE wf_sub_seq START 4;
+    CREATE TABLE wf_sub (a bigint);
+    INSERT INTO wf_sub VALUES (1), (4);
+    WITH c AS (SELECT last_value AS v FROM wf_sub_seq) DELETE FROM wf_sub USING c WHERE a = c.v;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_sub_seq"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an UPDATE or DELETE that reads sequence "wf_sub_seq" in a subquery of FROM, IN or EXISTS is not supported
+}
+
+test explain-of-an-update-from-a-sequence-is-refused {
+    CREATE SEQUENCE wf_explain_seq;
+    CREATE TABLE wf_explain (a bigint);
+    EXPLAIN UPDATE wf_explain SET a = last_value FROM wf_explain_seq;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_explain_seq"
+}
+
+# The names of the CTEs hide the sequences.
+test delete-with-a-recursive-cte-named-as-a-sequence {
+    CREATE SEQUENCE wf_cte_a;
+    CREATE SEQUENCE wf_cte_b;
+    CREATE TABLE wf_cte (a bigint);
+    INSERT INTO wf_cte VALUES (6), (7), (8), (9);
+    WITH RECURSIVE wf_cte_a(n) AS (SELECT 7::bigint UNION ALL SELECT n + 1 FROM wf_cte_a WHERE n < 8)
+    DELETE FROM wf_cte WHERE a IN (SELECT n FROM wf_cte_a);
+    SELECT a FROM wf_cte ORDER BY a;
+    WITH wf_cte_a AS (SELECT 9::bigint AS n), wf_cte_b AS (SELECT n FROM wf_cte_a)
+    DELETE FROM wf_cte WHERE a IN (SELECT n FROM wf_cte_b);
+    SELECT a FROM wf_cte ORDER BY a;
+}
+expect {
+    6
+    9
+    6
+}
+
+test update-with-a-sequence-in-a-scalar-subquery-of-where {
+    CREATE SEQUENCE wf_scalar_seq START 4;
+    CREATE TABLE wf_scalar (a bigint);
+    INSERT INTO wf_scalar VALUES (1), (4);
+    UPDATE wf_scalar SET a = 0 WHERE a = (SELECT last_value FROM wf_scalar_seq);
+    DELETE FROM wf_scalar WHERE a NOT IN (SELECT last_value - 4 FROM wf_scalar_seq);
+    SELECT a FROM wf_scalar;
+}
+expect {
+    0
+}
+
 test update-can-set-a-value-from-a-subquery-on-a-sequence {
     CREATE SEQUENCE wf_set_seq START 4;
     CREATE TABLE wf_set (a bigint);
@@ -1046,5 +1289,3 @@ test update-can-set-a-value-from-a-subquery-on-a-sequence {
 expect {
     4
 }
-@sqlstate 0A000
-expect @tursopg error {}
