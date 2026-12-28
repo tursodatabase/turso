@@ -1399,6 +1399,15 @@ impl Value {
     }
 
     pub fn exec_like(pattern: &str, text: &str, escape: Option<char>) -> Result<bool, LimboError> {
+        Self::exec_like_with_case(pattern, text, escape, false)
+    }
+
+    pub(crate) fn exec_like_with_case(
+        pattern: &str,
+        text: &str,
+        escape: Option<char>,
+        case_sensitive: bool,
+    ) -> Result<bool, LimboError> {
         check_like_pattern_length(pattern.as_bytes())?;
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
@@ -1414,13 +1423,20 @@ impl Value {
             && crate::types::is_ascii(text.as_bytes())
         {
             if text.len() >= SHORT_TEXT_BYTES {
-                if let Some(matched) =
+                let matched = if case_sensitive {
+                    contains_segments::<b'%', false>(pattern.as_bytes(), text.as_bytes())
+                } else {
                     contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
-                {
+                };
+                if let Some(matched) = matched {
                     return Ok(matched);
                 }
             }
-            return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
+            return Ok(if case_sensitive {
+                like_ascii::<false>(pattern.as_bytes(), text.as_bytes())
+            } else {
+                like_ascii::<true>(pattern.as_bytes(), text.as_bytes())
+            });
         }
 
         // The same with an escape character in the pattern. An escape
@@ -1432,11 +1448,11 @@ impl Value {
         {
             if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes())
             {
-                return Ok(like_ascii_escaped(
-                    pattern.as_bytes(),
-                    text.as_bytes(),
-                    escape,
-                ));
+                return Ok(if case_sensitive {
+                    like_ascii_escaped::<false>(pattern.as_bytes(), text.as_bytes(), escape)
+                } else {
+                    like_ascii_escaped::<true>(pattern.as_bytes(), text.as_bytes(), escape)
+                });
             }
         }
 
@@ -1446,10 +1462,17 @@ impl Value {
         // path applies, so a pattern that needs pattern_compare does not pay
         // for it.
         let no_noncharacter = || !has_noncharacter(pattern) && !has_noncharacter(text);
+        let eq_str = |a: &str, b: &str| {
+            if case_sensitive {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        };
 
         // 1. Exact match (no wildcards)
         if !has_escape && !pattern.contains(['%', '_']) && no_noncharacter() {
-            return Ok(pattern.eq_ignore_ascii_case(text));
+            return Ok(eq_str(pattern, text));
         }
 
         // 2. Fast Path: 'abc%' (Prefix)
@@ -1460,7 +1483,7 @@ impl Value {
         {
             let prefix = &pattern[..pattern.len() - 1];
             if text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) {
-                return Ok(text[..prefix.len()].eq_ignore_ascii_case(prefix));
+                return Ok(eq_str(&text[..prefix.len()], prefix));
             }
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
@@ -1474,7 +1497,7 @@ impl Value {
             let suffix = &pattern[1..];
             let start = text.len().wrapping_sub(suffix.len());
             if text.len() >= suffix.len() && text.is_char_boundary(start) {
-                return Ok(text[start..].eq_ignore_ascii_case(suffix));
+                return Ok(eq_str(&text[start..], suffix));
             }
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
@@ -1482,19 +1505,27 @@ impl Value {
         // 4. Fast Path: '%a%b%...' (contains). The segments are valid UTF-8
         // and cannot match inside a character, as in `find_ascii_case_insensitive`.
         if !has_escape && text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
-            if let Some(matched) =
+            let matched = if case_sensitive {
+                contains_segments::<b'%', false>(pattern.as_bytes(), text.as_bytes())
+            } else {
                 contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
-            {
+            };
+            if let Some(matched) = matched {
                 return Ok(matched);
             }
         }
 
         // For valid UTF-8, SqliteUtf8Chars gives the characters of str::chars,
         // except that it reads U+FFFE and U+FFFF as U+FFFD, as SQLite does.
+        let info = if case_sensitive {
+            &LIKE_CS_INFO
+        } else {
+            &LIKE_INFO
+        };
         Ok(pattern_compare(
             SqliteUtf8Chars::new(pattern.as_bytes()),
             SqliteUtf8Chars::new(text.as_bytes()),
-            &LIKE_INFO,
+            info,
             escape.map(u32::from),
         ) == CompareResult::Match)
     }
@@ -1509,12 +1540,18 @@ impl Value {
         pattern: &[u8],
         text: &[u8],
         escape: Option<u32>,
+        case_sensitive: bool,
     ) -> Result<bool, LimboError> {
         check_like_pattern_length(pattern)?;
+        let info = if case_sensitive {
+            &LIKE_CS_INFO
+        } else {
+            &LIKE_INFO
+        };
         Ok(pattern_compare(
             SqliteUtf8Chars::new(sqlite_bytes_prefix(pattern)),
             SqliteUtf8Chars::new(sqlite_bytes_prefix(text)),
-            &LIKE_INFO,
+            info,
             escape,
         ) == CompareResult::Match)
     }
@@ -2033,20 +2070,28 @@ const LIKE_INFO: PatternInfo = PatternInfo {
     no_case: true,
 };
 
+const LIKE_CS_INFO: PatternInfo = PatternInfo {
+    match_all: '%' as u32,
+    match_one: '_' as u32,
+    match_set: None,
+    no_case: false,
+};
+
 /// LIKE without an escape character over ASCII bytes: `_` matches one byte,
-/// `%` any run of bytes, letters compare without case. Same answers as
-/// `pattern_compare` with `LIKE_INFO` for every ASCII input (see the tests).
-fn like_ascii(pattern: &[u8], text: &[u8]) -> bool {
-    wildcard_ascii::<b'%', b'_', true, false>(pattern, text, 0)
+/// `%` any run of bytes, and with `NO_CASE` letters compare without case.
+/// Same answers as `pattern_compare` with `LIKE_INFO` (`NO_CASE = true`) or
+/// `LIKE_CS_INFO` (`NO_CASE = false`) for every ASCII input (see the tests).
+fn like_ascii<const NO_CASE: bool>(pattern: &[u8], text: &[u8]) -> bool {
+    wildcard_ascii::<b'%', b'_', NO_CASE, false>(pattern, text, 0)
 }
 
 /// LIKE over ASCII bytes with the escape character `escape`, which is not `%`
-/// or `_`. Same answers as `pattern_compare` with `LIKE_INFO` for every ASCII
-/// input (see the tests). Out of line, so that the usual matcher without an
-/// escape character stays small.
+/// or `_`. Same answers as `pattern_compare` with `LIKE_INFO` (`NO_CASE = true`)
+/// or `LIKE_CS_INFO` (`NO_CASE = false`) for every ASCII input (see the tests).
+/// Out of line, so that the usual matcher without an escape character stays small.
 #[inline(never)]
-fn like_ascii_escaped(pattern: &[u8], text: &[u8], escape: u8) -> bool {
-    wildcard_ascii::<b'%', b'_', true, true>(pattern, text, escape)
+fn like_ascii_escaped<const NO_CASE: bool>(pattern: &[u8], text: &[u8], escape: u8) -> bool {
+    wildcard_ascii::<b'%', b'_', NO_CASE, true>(pattern, text, escape)
 }
 
 /// GLOB without a set over ASCII bytes: `?` matches one byte, `*` any run of
@@ -2093,9 +2138,9 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> 
 
 /// `Some(matched)` when `pattern` has the shape `ANY a ANY b ANY ... ANY`
 /// over literal segments and `text` contains the segments in order, `None`
-/// when the pattern has another shape. `ANY` is `%` for LIKE and `*` for
-/// GLOB. With `NO_CASE`, letters compare without case as LIKE compares them
-/// and `_` is not a literal; without it, `?` and `[` are not literals.
+/// when the pattern has another shape. `ANY` is `%` for LIKE (where `_` is
+/// not a literal) and `*` for GLOB (where `?` and `[` are not literals).
+/// With `NO_CASE`, ASCII letters compare without case.
 /// Taking each segment at its leftmost match cannot rule out a later match,
 /// so the greedy scan gives the same answer as `pattern_compare` for this
 /// shape. Out of line so that building the search does not slow the short
@@ -2113,7 +2158,7 @@ fn contains_segments<const ANY: u8, const NO_CASE: bool>(
         if segment.is_empty() {
             continue;
         }
-        if NO_CASE {
+        if ANY == b'%' {
             if segment.contains(&b'_') {
                 return None;
             }
@@ -3751,7 +3796,7 @@ mod tests {
                     None,
                 ) == super::CompareResult::Match;
                 assert_eq!(
-                    super::like_ascii(&pattern, &text),
+                    super::like_ascii::<true>(&pattern, &text),
                     expected,
                     "pattern {pattern_str:?}, text {text_str:?}"
                 );
@@ -3793,7 +3838,7 @@ mod tests {
                     Some(u32::from('\\')),
                 ) == super::CompareResult::Match;
                 assert_eq!(
-                    super::like_ascii_escaped(&pattern, &text, b'\\'),
+                    super::like_ascii_escaped::<true>(&pattern, &text, b'\\'),
                     expected,
                     "pattern {pattern_str:?}, text {text_str:?}"
                 );
@@ -3804,6 +3849,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn like_ascii_case_sensitive_agrees_with_pattern_compare() {
+        for pattern in words(b"aA%_", 4) {
+            for text in words(b"aAb", 4) {
+                let pattern_str = std::str::from_utf8(&pattern).unwrap();
+                let text_str = std::str::from_utf8(&text).unwrap();
+                let expected = super::pattern_compare(
+                    pattern_str.chars().map(u32::from),
+                    text_str.chars().map(u32::from),
+                    &super::LIKE_CS_INFO,
+                    None,
+                ) == super::CompareResult::Match;
+                assert_eq!(
+                    super::like_ascii::<false>(&pattern, &text),
+                    expected,
+                    "pattern {pattern_str:?}, text {text_str:?}"
+                );
+                assert_eq!(
+                    Value::exec_like_with_case(pattern_str, text_str, None, true).unwrap(),
+                    expected,
+                    "exec_like_with_case: pattern {pattern_str:?}, text {text_str:?}"
+                );
+                assert_eq!(
+                    Value::exec_like_with_case(pattern_str, text_str, Some('\\'), true).unwrap(),
+                    expected,
+                    "exec_like_with_case unused escape: pattern {pattern_str:?}, text {text_str:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn like_ascii_escaped_case_sensitive_agrees_with_pattern_compare() {
+        for pattern in words(b"aA%_\\", 4) {
+            for text in words(b"aA%\\", 4) {
+                let pattern_str = std::str::from_utf8(&pattern).unwrap();
+                let text_str = std::str::from_utf8(&text).unwrap();
+                let expected = super::pattern_compare(
+                    pattern_str.chars().map(u32::from),
+                    text_str.chars().map(u32::from),
+                    &super::LIKE_CS_INFO,
+                    Some(u32::from('\\')),
+                ) == super::CompareResult::Match;
+                assert_eq!(
+                    super::like_ascii_escaped::<false>(&pattern, &text, b'\\'),
+                    expected,
+                    "pattern {pattern_str:?}, text {text_str:?}"
+                );
+                assert_eq!(
+                    Value::exec_like_with_case(pattern_str, text_str, Some('\\'), true).unwrap(),
+                    expected,
+                    "exec_like_with_case escaped: pattern {pattern_str:?}, text {text_str:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn like_case_sensitive_fast_paths_and_utf8_agree_with_pattern_compare() {
+        let long_ascii = "aB".repeat(60) + "x?Y[z]" + &"ab".repeat(60);
+        let long_utf8 = "é".repeat(50) + "aB" + "x?Y[z]" + &"é".repeat(50) + "Ab";
+        let short_utf8 = "éAbC";
+        let nonchar_utf8 = "é\u{FFFE}Ab";
+
+        let patterns = [
+            "éAbC",
+            "éabc",
+            "ÉAbC",
+            "éAb%",
+            "éab%",
+            "%AbC",
+            "%abc",
+            "%ab%",
+            "%AB%",
+            "%aB%",
+            "%Ab%",
+            "%aB%ab%",
+            "%AB%ab%",
+            "%a_x%",
+            "%x_Y%",
+            "%x?Y[z]%",
+            "%X?y[Z]%",
+            "%é%",
+            "%É%",
+            "%aB%é%Ab%",
+            "%",
+            "%%",
+            "é\u{FFFF}Ab",
+            "é\u{FFFF}ab",
+        ];
+
+        for text in [&long_ascii, &long_utf8, short_utf8, nonchar_utf8] {
+            for pattern in patterns {
+                let expected = super::pattern_compare(
+                    super::SqliteUtf8Chars::new(pattern.as_bytes()),
+                    super::SqliteUtf8Chars::new(text.as_bytes()),
+                    &super::LIKE_CS_INFO,
+                    None,
+                ) == super::CompareResult::Match;
+                assert_eq!(
+                    Value::exec_like_with_case(pattern, text, None, true).unwrap(),
+                    expected,
+                    "case-sensitive pattern {pattern:?}, text {text:?}"
+                );
+            }
+        }
+
+        // Escape on long text (both ASCII and UTF-8) in case-sensitive mode.
+        let escaped_ascii = "x".repeat(100) + "A%b" + &"y".repeat(100);
+        assert!(Value::exec_like_with_case("%A\\%b%", &escaped_ascii, Some('\\'), true).unwrap());
+        assert!(!Value::exec_like_with_case("%a\\%b%", &escaped_ascii, Some('\\'), true).unwrap());
+        assert!(Value::exec_like_with_case("%a\\%b%", &escaped_ascii, Some('\\'), false).unwrap());
+
+        let escaped_utf8 = "é".repeat(60) + "A%b" + &"é".repeat(60);
+        assert!(Value::exec_like_with_case("%A\\%b%", &escaped_utf8, Some('\\'), true).unwrap());
+        assert!(!Value::exec_like_with_case("%a\\%b%", &escaped_utf8, Some('\\'), true).unwrap());
+        assert!(Value::exec_like_with_case("%a\\%b%", &escaped_utf8, Some('\\'), false).unwrap());
+
+        // Non-UTF-8 byte inputs via exec_like_bytes.
+        assert!(Value::exec_like_bytes(b"a\xff", b"A\xff", None, false).unwrap());
+        assert!(!Value::exec_like_bytes(b"a\xff", b"A\xff", None, true).unwrap());
+        assert!(Value::exec_like_bytes(b"A\xff", b"A\xff", None, true).unwrap());
     }
 
     #[test]

@@ -2449,6 +2449,8 @@ pub enum PragmaName {
     CacheSize,
     /// set the cache spill behavior
     CacheSpill,
+    /// Control whether the LIKE operator is ASCII case-sensitive (write-only)
+    CaseSensitiveLike,
     /// List the collating sequences defined for the connection
     CollationList,
     /// When ON, each INSERT, UPDATE and DELETE returns one row with the
