@@ -1231,14 +1231,12 @@ fn bind_name(
             check_column_has_type(*table, *column, binding.tables.as_deref())?;
         }
         Expr::Literal(_) => {}
-        Expr::RowId {
-            database: _database,
-            table: _table,
-        } => {
+        Expr::RowId { .. } if scope.self_reference.is_some() => {
             return Err(LimboError::NotSupported(
-                "the row id of a table has no type in this dialect".to_string(),
+                "the row id of a table in a stored expression is not supported".to_string(),
             ));
         }
+        Expr::RowId { .. } => {}
         // FIXME(pg-typer-hooks): see typed_using_equality. The merged
         // column of a FULL or RIGHT JOIN needs a typed COALESCE.
         Expr::MergedColumn(_) => {
