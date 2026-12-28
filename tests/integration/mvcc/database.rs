@@ -7452,6 +7452,22 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
         db.get_mv_store().is_none(),
         "abandonment guard must uninstall the un-bootstrapped store",
     );
+
+    // The file says MVCC, but the database works in WAL mode until the switch runs again.
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(get_rows(&conn, "SELECT id FROM t").len(), 2);
 }
 
 /// `step_build_log_record` chunks the commit's write_set into batches of

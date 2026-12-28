@@ -18310,7 +18310,16 @@ fn op_journal_mode_inner(
                     .to_version()
                     .map_err(|val| LimboError::Corrupt(format!("Invalid read_version: {val}")))?;
 
-                let prev_mode = journal_mode::JournalMode::from(prev_mode_version);
+                let header_mode = journal_mode::JournalMode::from(prev_mode_version);
+                // A switch that failed or was abandoned can leave a file that says MVCC and a
+                // database without an MV store. Its commits go to the WAL, so its mode is WAL.
+                let prev_mode = if matches!(header_mode, journal_mode::JournalMode::Mvcc)
+                    && connection.mv_store_for_db(*db).is_none()
+                {
+                    journal_mode::JournalMode::Wal
+                } else {
+                    header_mode
+                };
                 state.active_op_state.journal_mode().prev_mode = Some(prev_mode);
 
                 // If no new mode specified, just return current mode
@@ -18333,8 +18342,8 @@ fn op_journal_mode_inner(
                     }
                 };
 
-                // If same mode, just return
-                if prev_mode == new_mode {
+                // If same mode, just return. If the file has another mode, write its header.
+                if prev_mode == new_mode && header_mode == new_mode {
                     let ret: &'static str = new_mode.into();
                     state.registers.set_text(*dest, Text::new(ret))?;
                     state.pc += 1;
