@@ -17,7 +17,6 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, FkCounterKind, InsertFlags, Insn};
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
-use std::ops::Range;
 
 /// A sequence of statements.
 #[derive(Debug, Default)]
@@ -99,6 +98,13 @@ pub(super) enum Stmt<'a> {
     Lookup {
         row: &'static str,
         source: RowAt<'a>,
+        body: Code<'a>,
+    },
+    /// Runs `body` for each rowid of the RowSet of `source`. `name` is
+    /// the name of the rowid in `body`.
+    RowSetLoop {
+        name: &'static str,
+        source: RowSetValues,
         body: Code<'a>,
     },
     /// Runs `then` when `cond` is true. Runs `otherwise` when `cond` is
@@ -714,20 +720,19 @@ impl PartialEq for Call<'_> {
 
 /// What a `for` statement of the language repeats its body for.
 pub(crate) trait LoopSource<'a> {
-    /// What the body gets: the row of a cursor, or an item of a Rust
-    /// range.
+    /// What the body gets: the row of a cursor, or a value.
     type Item;
 
     /// Builds the statement of the loop. `row` is the name of the loop
     /// variable, and `body` builds the code of the body.
-    fn build(self, row: &'static str, body: impl FnMut(Self::Item) -> Code<'a>) -> Stmt<'a>;
+    fn build(self, row: &'static str, body: impl FnOnce(Self::Item) -> Code<'a>) -> Stmt<'a>;
 }
 
 /// A loop of the program over the rows of a cursor.
 impl<'a> LoopSource<'a> for Scan {
     type Item = Var;
 
-    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+    fn build(self, row: &'static str, body: impl FnOnce(Var) -> Code<'a>) -> Stmt<'a> {
         Stmt::Scan {
             row,
             source: self,
@@ -741,7 +746,7 @@ impl<'a> LoopSource<'a> for Scan {
 impl<'a> LoopSource<'a> for RowAt<'a> {
     type Item = Var;
 
-    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+    fn build(self, row: &'static str, body: impl FnOnce(Var) -> Code<'a>) -> Stmt<'a> {
         Stmt::Lookup {
             row,
             source: self,
@@ -750,17 +755,46 @@ impl<'a> LoopSource<'a> for RowAt<'a> {
     }
 }
 
-/// A Rust loop: the code gets the body one time for each item, and the
-/// program has no loop.
-impl<'a> LoopSource<'a> for Range<usize> {
-    type Item = usize;
+/// A loop of the program over the rowids of a RowSet. The loop variable
+/// is the rowid.
+impl<'a> LoopSource<'a> for RowSetValues {
+    type Item = Var;
 
-    fn build(self, _row: &'static str, mut body: impl FnMut(usize) -> Code<'a>) -> Stmt<'a> {
-        let mut code = Code::new();
-        for item in self {
-            code.push(Stmt::Block(body(item)));
+    fn build(self, name: &'static str, body: impl FnOnce(Var) -> Code<'a>) -> Stmt<'a> {
+        Stmt::RowSetLoop {
+            name,
+            source: self,
+            body: body(Var(name)),
         }
-        Stmt::Block(code)
+    }
+}
+
+/// The rowids of the RowSet in the register `rowset_reg`. Each read takes
+/// a rowid out of the RowSet.
+pub(super) fn rowset(rowset_reg: usize) -> RowSetValues {
+    RowSetValues {
+        rowset_reg,
+        dest: None,
+    }
+}
+
+/// The rowids that a `for` statement reads from a RowSet. [rowset] makes
+/// one.
+#[derive(Debug)]
+pub(super) struct RowSetValues {
+    rowset_reg: usize,
+    /// The register that gets each rowid. `None` is a new register.
+    dest: Option<usize>,
+}
+
+impl RowSetValues {
+    /// Puts each rowid in the register `dest`, for Rust code that reads
+    /// the register.
+    pub(super) fn read_into(self, dest: usize) -> Self {
+        Self {
+            dest: Some(dest),
+            ..self
+        }
     }
 }
 
@@ -993,6 +1027,7 @@ impl Lowering<'_> {
             }
             Stmt::Scan { row, source, body } => self.scan(row, source, body)?,
             Stmt::Lookup { row, source, body } => self.lookup_row(row, source, body)?,
+            Stmt::RowSetLoop { name, source, body } => self.rowset_loop(name, source, body)?,
             Stmt::If {
                 cond,
                 then,
@@ -1310,6 +1345,40 @@ impl Lowering<'_> {
         body_result?;
 
         self.program.preassign_label_to_next_insn(end);
+        Ok(())
+    }
+
+    fn rowset_loop(&mut self, name: &'static str, source: RowSetValues, body: Code) -> Result<()> {
+        let RowSetValues { rowset_reg, dest } = source;
+        let reg = dest.unwrap_or_else(|| self.program.alloc_register());
+        let labels = LoopLabels {
+            next: self.program.allocate_label(),
+            end: self.program.allocate_label(),
+        };
+        // The read is the step of the loop too: it takes the next rowid,
+        // or leaves the loop when the RowSet is empty.
+        self.program.preassign_label_to_next_insn(labels.next);
+        self.program.emit_insn(Insn::RowSetRead {
+            rowset_reg,
+            pc_if_empty: labels.end,
+            dest_reg: reg,
+        });
+
+        let binding = Binding::Register {
+            reg,
+            mutable: false,
+        };
+        self.bindings.push((name, binding));
+        self.loops.push(labels);
+        let body_result = self.block(body);
+        self.loops.pop();
+        self.bindings.pop();
+        body_result?;
+
+        self.program.emit_insn(Insn::Goto {
+            target_pc: labels.next,
+        });
+        self.program.preassign_label_to_next_insn(labels.end);
         Ok(())
     }
 
@@ -1904,6 +1973,35 @@ mod tests {
         };
         assert_eq!(dest, rowid_reg);
         assert!(matches!(target_pc, BranchOffset::Label(_)));
+    }
+
+    #[test]
+    fn rowset_loop_reads_a_rowid_and_jumps_back_to_the_read() {
+        let insns = lower(|_| {
+            vdbe! {
+                for id in rowset(3).read_into(9) {
+                    if id == 5 {
+                        continue;
+                    }
+                    let copy = id + 1;
+                }
+            }
+        })
+        .unwrap();
+        let [Insn::RowSetRead {
+            rowset_reg: 3,
+            dest_reg: 9,
+            pc_if_empty,
+        }, Insn::Integer { value: 5, .. }, Insn::Eq {
+            lhs: 9, target_pc, ..
+        }, Insn::Copy { src_reg: 9, .. }, Insn::AddImm { .. }, Insn::Goto { target_pc: back }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        // `continue` and the end of the body both go to the read.
+        assert_eq!(target_pc, back);
+        assert_ne!(pc_if_empty, back);
     }
 
     #[test]

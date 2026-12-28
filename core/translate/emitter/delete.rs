@@ -1,6 +1,7 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::{TableInternalId, TriggerEvent};
 use crate::namespace::NamespaceRef;
+use crate::translate::code::rowset;
 use crate::{
     emit_explain,
     schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
@@ -39,7 +40,7 @@ use crate::{
     Connection,
 };
 use tracing::{instrument, Level};
-use turso_macros::turso_assert;
+use turso_macros::{turso_assert, vdbe};
 
 #[instrument(skip_all, level = Level::DEBUG)]
 pub(super) fn emit_program_for_delete(
@@ -160,9 +161,6 @@ fn emit_row_loop_delete(
             .expect("rowset_reg must be Some if rowset_plan is Some");
         let table_ref = plan.table_references.joined_tables().first().unwrap();
 
-        // Now iterate over the RowSet and delete each rowid
-        let rowset_loop_start = program.allocate_label();
-        let rowset_loop_end = program.allocate_label();
         let rowid_reg = program.alloc_register();
         if table_ref.table.virtual_table().is_some() {
             // VUpdate requires a NULL second argument ("new rowid") for deletion
@@ -173,37 +171,31 @@ fn emit_row_loop_delete(
             });
         }
 
-        program.preassign_label_to_next_insn(rowset_loop_start);
-
-        // Read next rowid from RowSet
-        // Note: rowset_loop_end will be resolved later when we assign it
-        program.emit_insn(Insn::RowSetRead {
-            rowset_reg,
-            pc_if_empty: rowset_loop_end,
-            dest_reg: rowid_reg,
-        });
-
-        emit_delete_insns_when_triggers_present(
-            connection,
-            program,
-            &mut t_ctx,
-            &plan.table_references,
-            &mut plan.non_from_clause_subqueries,
-            &plan.result_columns,
-            rowid_reg,
-            table_cursor_id,
-            resolver,
-            returning_buffer.as_ref(),
-            plan.checks_fks,
-        )?;
-
-        // Continue loop
-        program.emit_insn(Insn::Goto {
-            target_pc: rowset_loop_start,
-        });
-
-        // Assign the end label here, after all loop body code
-        program.preassign_label_to_next_insn(rowset_loop_end);
+        // Delete the row of each rowid of the RowSet.
+        let t_ctx: &mut TranslateCtx = &mut t_ctx;
+        let table_references = &plan.table_references;
+        let subqueries = &mut plan.non_from_clause_subqueries;
+        let result_columns = &plan.result_columns;
+        let checks_fks = plan.checks_fks;
+        let returning_buffer = returning_buffer.as_ref();
+        let code = vdbe! {
+            for rowid in rowset(rowset_reg).read_into(rowid_reg) {
+                emit(|program| emit_delete_insns_when_triggers_present(
+                    connection,
+                    program,
+                    t_ctx,
+                    table_references,
+                    subqueries,
+                    result_columns,
+                    rowid_reg,
+                    table_cursor_id,
+                    resolver,
+                    returning_buffer,
+                    checks_fks,
+                ));
+            }
+        };
+        code.emit(program)?;
     } else {
         // Normal DELETE path without RowSet
 
