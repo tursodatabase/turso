@@ -1759,17 +1759,31 @@ mod immutable_record {
         Ok(false)
     }
 
-    fn last_value(payload: &[u8]) -> Option<Result<ValueRef<'_>>> {
-        if unlikely(payload.is_empty()) {
-            return Some(Err(LimboError::InternalError(
-                "Record is invalidated".into(),
-            )));
-        }
-        let iter = match iter(payload) {
-            Ok(it) => it,
-            Err(e) => return Some(Err(e)),
+    /// The rowid that ends the record `payload` of an index entry. An entry that
+    /// does not end with an integer is corrupt.
+    pub(crate) fn index_rowid(payload: &[u8]) -> Result<i64> {
+        integer_at_end(payload).ok_or_else(|| {
+            LimboError::Corrupt("an index entry does not end with a rowid".to_string())
+        })
+    }
+
+    /// The last value of a record if it is an integer. This function reads the
+    /// ends of the header and of the data, without a walk over the other
+    /// columns, as sqlite3VdbeIdxRowid does.
+    fn integer_at_end(payload: &[u8]) -> Option<i64> {
+        let (header_size, _) = read_varint(payload).ok()?;
+        let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
+        // The serial type of an integer is one byte. The last byte of the
+        // header is a serial type only when the byte before it ends a varint.
+        let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
+            return None;
         };
-        iter.last()
+        if before >= 0x80 {
+            return None;
+        }
+        let size = get_serial_type_size(u64::from(serial_type)).ok()?;
+        let value = &data[data.len().checked_sub(size)?..];
+        try_read_integer(value, serial_type).map(|(value, _)| value)
     }
 
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
@@ -1899,11 +1913,6 @@ mod immutable_record {
         }
 
         #[inline]
-        pub fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
-        }
-
-        #[inline]
         pub fn first_value(&self) -> Result<ValueRef<'_>> {
             first_value(self.get_payload())
         }
@@ -1973,11 +1982,6 @@ mod immutable_record {
         #[inline]
         pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
-        }
-
-        #[inline]
-        pub(crate) fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
         }
 
         #[inline]
@@ -2221,6 +2225,7 @@ mod immutable_record {
     }
 }
 
+pub(crate) use immutable_record::index_rowid;
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2426,49 +2431,6 @@ impl<'a> Iterator for ValueIterator<'a> {
             acc = f(acc, item);
         }
         acc
-    }
-
-    #[inline(always)]
-    fn last(self) -> Option<Self::Item> {
-        let mut header = self.header_section.get();
-        if unlikely(header.is_empty()) {
-            return None;
-        }
-        let mut data_offset = 0;
-        let last_serial_type = loop {
-            let (serial_type, bytes_read) = match read_varint(header) {
-                Ok(v) => v,
-                Err(e) => {
-                    mark_unlikely();
-                    return Some(Err(e));
-                }
-            };
-            header = &header[bytes_read..];
-            if header.is_empty() {
-                break serial_type;
-            }
-            data_offset += match get_serial_type_size(serial_type) {
-                Ok(size) => size,
-                Err(e) => {
-                    mark_unlikely();
-                    return Some(Err(e));
-                }
-            };
-        };
-
-        let data = self.data_section.get();
-        if unlikely(data_offset > data.len()) {
-            return Some(Err(LimboError::Corrupt(
-                "Data section too small for indicated serial type size".into(),
-            )));
-        }
-        match read_value_serial_type(&data[data_offset..], last_serial_type) {
-            Ok((value, _)) => Some(Ok(value)),
-            Err(e) => {
-                mark_unlikely();
-                Some(Err(e))
-            }
-        }
     }
 
     /// Returns the nth element of the iterator.
@@ -4515,40 +4477,45 @@ mod tests {
     }
 
     #[test]
-    fn test_value_iterator_last_decodes_only_the_last_value() {
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![
+    fn index_rowid_reads_each_integer_size_after_each_serial_type_size() {
+        let rowids = [0, 1, 2, 7, 23, 31, 39, 47].into_iter().flat_map(|bits| {
+            let first = 1_i64 << bits;
+            [first - 1, first, -first, -first - 1]
+        });
+        for rowid in rowids.chain([i64::MAX, i64::MIN]) {
+            // The serial types of these texts take one, two and three bytes.
+            for text_len in [0, 1, 57, 58, 8185, 8186] {
+                let text = Value::build_text("a".repeat(text_len));
+                let rowid_value = Value::from_i64(rowid);
+                for values in [
+                    [&text, &rowid_value].as_slice(),
+                    [&Value::Null, &text, &Value::from_i64(1), &rowid_value].as_slice(),
+                ] {
+                    let record = ImmutableRecord::from_values(values.iter().copied(), values.len());
+                    assert_that!(index_rowid(record.unwrap().get_payload()).unwrap())
+                        .described_as(format!("rowid {rowid}, text length {text_len}"))
+                        .is_equal_to(rowid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_rowid_of_a_record_without_a_rowid_is_an_error() {
+        for last in [
             Value::Null,
-            Value::from_i64(100),
-            Value::from_f64(std::f64::consts::PI),
-            Value::Text(Text::new("test")),
-            Value::from_slice(&[1, 2, 3]).expect(crate::alloc::ALLOC_ERR_MSG),
-            Value::from_i64(0),
-            Value::from_i64(1),
-            Value::from_i64(-7_000_000_000),
-        ]);
-        record.serialize(&mut buf);
-
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert_eq!(
-            iter.last().unwrap().unwrap(),
-            ValueRef::from_i64(-7_000_000_000)
-        );
-
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![Value::Text(Text::new("only"))]);
-        record.serialize(&mut buf);
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert_eq!(
-            iter.last().unwrap().unwrap(),
-            ValueRef::Text(TextRef::new("only", TextSubtype::Text))
-        );
-
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![]);
-        record.serialize(&mut buf);
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert!(iter.last().is_none());
+            Value::from_f64(1.5),
+            Value::build_text("a"),
+            // The serial type is 129. Its second byte is 1, as the serial type of an integer.
+            Value::build_text("a".repeat(58)),
+            Value::from_blob(vec![0; 200]),
+        ] {
+            let values = [&Value::from_i64(5), &last];
+            let record = ImmutableRecord::from_values(values, values.len()).unwrap();
+            assert_that!(index_rowid(record.get_payload())).is_err();
+        }
+        let header_size_after_the_end = [127, 1, 1, 5, 7];
+        assert_that!(index_rowid(&header_size_after_the_end)).is_err();
     }
 
     #[test]
