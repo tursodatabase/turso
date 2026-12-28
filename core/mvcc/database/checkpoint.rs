@@ -17,7 +17,7 @@ use crate::mvcc::sqlite_schema_row::{
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::schema::{Schema, Table};
+use crate::schema::Schema;
 use crate::skiplist::base::RefEntry;
 use crate::skiplist::comparator::{BasicComparator, Comparator};
 use crate::skiplist::{SkipMap, SkiplistAllocator};
@@ -2049,44 +2049,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // new btree pages.
         let mut schema_ref = self.database.schema.lock();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
-        #[cfg(feature = "conn_raw_api")]
-        let mut moved_root_pages = Vec::new();
-        for (_, name, table) in schema.all_tables_mut() {
-            #[cfg(not(feature = "conn_raw_api"))]
-            let _ = name;
-            let Table::BTree(btree_table) = table.as_ref() else {
-                continue;
-            };
-            if btree_table.root_page >= 0 {
-                continue;
+        schema.move_table_root_pages(|old_root_page| {
+            if old_root_page >= 0 {
+                return None;
             }
-            let old_root_page = btree_table.root_page;
-            let table_id = MVTableId::from(old_root_page);
             // Only tables this pass materialized; ones created after our snapshot stay
             // negative for a later pass.
-            let Some(root_page) = self
-                .mvstore
+            self.mvstore
                 .table_id_to_rootpage
-                .get(&table_id)
+                .get(&MVTableId::from(old_root_page))
                 .and_then(|entry| entry.value().root_page)
-            else {
-                continue;
-            };
-            // Copy only the tables that change, because other schemas share them.
-            let btree_table = Arc::make_mut(
-                Arc::make_mut(table)
-                    .btree_mut()
-                    .expect("the table was a B-tree table above"),
-            );
-            btree_table.root_page = root_page as i64;
-            #[cfg(feature = "conn_raw_api")]
-            moved_root_pages.push((old_root_page, btree_table.root_page, name.to_string()));
-        }
-        #[cfg(feature = "conn_raw_api")]
-        for (old_root_page, new_root_page, name) in moved_root_pages {
-            schema.table_names_by_root_page.remove(&old_root_page);
-            schema.table_names_by_root_page.insert(new_root_page, name);
-        }
+                .map(|root_page| root_page as i64)
+        });
         for index in schema.all_indexes_mut() {
             if index.root_page < 0 {
                 let table_id = MVTableId::from(index.root_page);

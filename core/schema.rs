@@ -2002,6 +2002,47 @@ impl Schema {
         self.analyze_stats.remove_table(namespace, &name);
     }
 
+    /// Gives each B-tree table the root page that `new_root_page` returns for its
+    /// current root page, and moves its entry in the root page map with it. A table
+    /// for which `new_root_page` returns `None` keeps its root page.
+    #[turso_macros::spec(maintains: self.root_page_map_ok())]
+    pub(crate) fn move_table_root_pages(
+        &mut self,
+        mut new_root_page: impl FnMut(i64) -> Option<i64>,
+    ) {
+        #[cfg(feature = "conn_raw_api")]
+        let mut moved = Vec::new();
+        for objects in self.namespaces.values_mut() {
+            for (name, table) in objects.tables.iter_mut() {
+                #[cfg(not(feature = "conn_raw_api"))]
+                let _ = name;
+                let Some(root_page) = table.btree().and_then(|b| new_root_page(b.root_page)) else {
+                    continue;
+                };
+                // Copy only the tables that change, because other schemas share them.
+                let btree_table = Arc::make_mut(
+                    Arc::make_mut(table)
+                        .btree_mut()
+                        .expect("the table was a B-tree table above"),
+                );
+                #[cfg(feature = "conn_raw_api")]
+                moved.push((btree_table.root_page, root_page, name.to_string()));
+                btree_table.root_page = root_page;
+            }
+        }
+        // Remove all old entries first, so that a new root page that is also the old
+        // root page of a different table keeps its new entry.
+        #[cfg(feature = "conn_raw_api")]
+        {
+            for (old_root_page, _, _) in &moved {
+                self.table_names_by_root_page.remove(old_root_page);
+            }
+            for (_, new_root_page, name) in moved {
+                self.table_names_by_root_page.insert(new_root_page, name);
+            }
+        }
+    }
+
     #[cfg(feature = "conn_raw_api")]
     pub(crate) fn register_table_root_page(&mut self, name: &str, table: &Table) {
         if let Table::BTree(table) = table {

@@ -9671,21 +9671,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .and_then(|e| e.value().root_page)
                 .map(|r| r as i64)
         };
-        for (_, _, table) in schema.all_tables_mut() {
-            let needs = table
-                .btree()
-                .is_some_and(|b| resolve(b.root_page).is_some());
-            if !needs {
-                continue;
-            }
-            let table = Arc::make_mut(table);
-            if let Some(btree_table) = table.btree_mut() {
-                let btree_table = Arc::make_mut(btree_table);
-                if let Some(rp) = resolve(btree_table.root_page) {
-                    btree_table.root_page = rp;
-                }
-            }
-        }
+        schema.move_table_root_pages(resolve);
         for index in schema.all_indexes_mut() {
             if let Some(rp) = resolve(index.root_page) {
                 Arc::make_mut(index).root_page = rp;

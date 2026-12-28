@@ -13796,6 +13796,29 @@ const TX_EXT_HEADER_SIZE: usize = 40;
 
 const TX_TRAILER_SIZE: usize = 8;
 
+/// A passive checkpoint that runs while another connection has an open CREATE TABLE
+/// gives `t` a real root page. The commit of the other connection then puts its own copy
+/// of the schema, where `t` has its negative root page, into the shared schema. A
+/// connection that adopts that schema resolves the root page of `t` again, and the root
+/// page map must move with it. The `maintains:` spec on
+/// `MvStore::resolve_schema_negative_roots` checks the map in the spec build.
+#[test]
+fn test_mvcc_passive_checkpoint_during_open_create_table_moves_root_page_map() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let reader = db.connect();
+    let other = db.connect();
+    other.execute("BEGIN").unwrap();
+    other.execute("CREATE TABLE u(y)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    other.execute("COMMIT").unwrap();
+
+    let rows = super::checkpoint::get_rows(&reader, "SELECT x FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
 #[cfg(feature = "conn_raw_api")]
 #[test]
 fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoint() {
