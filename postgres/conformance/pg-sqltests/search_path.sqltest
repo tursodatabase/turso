@@ -870,6 +870,73 @@ expect {
     f
 }
 
+# A table with no schema in its name goes to the first schema of the path, also when the
+# path names pg_catalog after that schema.
+test pg-catalog-listed-last-creates-a-table-in-the-first-schema {
+    CREATE SCHEMA sp_create;
+    SET search_path = sp_create, pg_catalog;
+    CREATE TABLE sp_items (id integer);
+    INSERT INTO sp_items VALUES (1);
+    SELECT current_schema();
+    SELECT * FROM sp_create.sp_items;
+    SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'sp_items';
+}
+expect {
+    sp_create
+    1
+    0
+}
+
+# A path of SET LOCAL that names pg_catalog ends with its transaction. After that, the
+# catalog is first again.
+test pg-catalog-listed-last-set-local-ends-at-commit {
+    CREATE SCHEMA sp_local;
+    CREATE TABLE sp_local.pg_class (id int);
+    INSERT INTO sp_local.pg_class VALUES (7);
+    BEGIN;
+    SET LOCAL search_path = sp_local, pg_catalog;
+    SHOW search_path;
+    SELECT * FROM pg_class;
+    CREATE TABLE sp_local_t (a int);
+    COMMIT;
+    SHOW search_path;
+    SELECT count(*) > 1 FROM pg_class;
+    SELECT count(*) FROM sp_local.sp_local_t;
+}
+expect {
+    sp_local, pg_catalog
+    7
+    "$user", public
+    t
+    0
+}
+
+# ROLLBACK brings back the path from before the transaction, with its place for pg_catalog.
+test pg-catalog-listed-last-set-ends-at-rollback {
+    CREATE SCHEMA sp_back;
+    CREATE TABLE sp_back.pg_class (id int);
+    INSERT INTO sp_back.pg_class VALUES (7);
+    SET search_path = sp_back, pg_catalog;
+    BEGIN;
+    SET search_path = pg_catalog, sp_back;
+    SELECT count(*) > 1 FROM pg_class;
+    ROLLBACK;
+    SHOW search_path;
+    SELECT * FROM pg_class;
+    BEGIN;
+    SET search_path = public;
+    SELECT count(*) > 1 FROM pg_class;
+    ROLLBACK;
+    SELECT * FROM pg_class;
+}
+expect {
+    t
+    sp_back, pg_catalog
+    7
+    t
+    7
+}
+
 # The body of obj_description reads pg_class and pg_description of pg_catalog. The body of
 # col_description also has the constant 'pg_class'::regclass.
 @compat-gap "syntax:catalog-dml"
