@@ -1079,7 +1079,8 @@ pub(crate) struct PostgresCatalog;
 #[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
     /// Gives the saved tree of an expression of `table`. For a default and for a
-    /// generated column, the tree is in `adbin`. For a CHECK, it is in `conbin`.
+    /// generated column, the tree is in `adbin`. For a CHECK, it is in `conbin`. For
+    /// an index, the keys are in `indexprs` and the WHERE condition is in `indpred`.
     fn stored_analysis(
         &self,
         schema: &Schema,
@@ -1108,13 +1109,28 @@ impl Catalog for PostgresCatalog {
         // When the SQL text of the table no longer has the expressions, report the two
         // cases as corruption, as the load of `pg_attrdef` does for a row that it
         // cannot read.
-        let tree = match expression {
+        let index_expressions = |index: &str| {
+            let index = state.classes.get_by_name(namespace, index)?;
+            (index.relindrelid == class.oid).then_some(&index.index_expressions)
+        };
+        match expression {
             SchemaExpression::Default(position) | SchemaExpression::Generated(position) => state
                 .defaults
-                .tree_of_column(class.oid, class.columns.number(position))?,
-            SchemaExpression::Check(name) => state.constraints.check_condition(class.oid, name)?,
-        };
-        tree.analyzed(&class.columns)
+                .tree_of_column(class.oid, class.columns.number(position))?
+                .analyzed(&class.columns),
+            SchemaExpression::Check(name) => state
+                .constraints
+                .check_condition(class.oid, name)?
+                .analyzed(&class.columns),
+            SchemaExpression::IndexKey { index, expression } => index_expressions(index)?
+                .keys
+                .get(expression)?
+                .analyzed(&class.columns),
+            SchemaExpression::IndexPredicate(index) => index_expressions(index)?
+                .predicate
+                .as_ref()?
+                .analyzed(&class.columns),
+        }
     }
 
     fn emit(

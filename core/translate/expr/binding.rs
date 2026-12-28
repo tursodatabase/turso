@@ -881,6 +881,12 @@ pub(crate) fn finish_stored_analysis(
         AnalyzedExpression::Generated(table, _) => {
             (Some(table), stored_scope(SelfReference::GeneratedColumn))
         }
+        AnalyzedExpression::IndexKey(table) => {
+            (Some(table), stored_scope(SelfReference::IndexExpression))
+        }
+        AnalyzedExpression::IndexPredicate(table) => {
+            (Some(table), stored_scope(SelfReference::PartialIndexWhere))
+        }
         AnalyzedExpression::Default(_) => (
             None,
             BindScope {
@@ -889,9 +895,7 @@ pub(crate) fn finish_stored_analysis(
                 ..BindScope::default()
             },
         ),
-        AnalyzedExpression::IndexKey(_)
-        | AnalyzedExpression::IndexPredicate(_)
-        | AnalyzedExpression::DomainCheck
+        AnalyzedExpression::DomainCheck
         | AnalyzedExpression::Policy(_)
         | AnalyzedExpression::PolicySubqueryValue(_) => {
             unreachable!("no catalog stores the typed tree of an expression of this kind")

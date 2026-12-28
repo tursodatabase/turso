@@ -3172,6 +3172,10 @@ impl Schema {
                     SchemaExpression::Generated(column) => {
                         crate::AnalyzedExpression::Generated(table, column)
                     }
+                    SchemaExpression::IndexKey { .. } => crate::AnalyzedExpression::IndexKey(table),
+                    SchemaExpression::IndexPredicate(_) => {
+                        crate::AnalyzedExpression::IndexPredicate(table)
+                    }
                 };
                 let namespace = crate::namespace::NamespaceRef {
                     database_id: crate::MAIN_DB_ID,
@@ -3291,27 +3295,48 @@ impl Schema {
                         let name = index.name.as_str();
                         // As in SQLite's sqlite3CreateIndex, the WHERE clause
                         // is bound before the indexed terms.
+                        let btree = table
+                            .btree()
+                            .expect("an index with key expressions is on a B-tree table");
                         let where_clause = index
                             .where_clause
                             .as_deref()
                             .map(|expr| {
-                                bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                                let predicate =
+                                    crate::dialect::SchemaExpression::IndexPredicate(name);
+                                match from_stored_analysis(table, &btree, id, predicate, name)? {
+                                    Some(stored) => Ok(stored),
+                                    None => {
+                                        let kind = SelfReference::PartialIndexWhere;
+                                        bind(expr, table, id, kind, name)
+                                    }
+                                }
                             })
                             .transpose()?;
+                        // The number of keys before the key that are expressions.
+                        let mut expressions = 0;
                         let keys = index
                             .columns
                             .iter()
                             .map(|c| {
                                 c.expression()
                                     .map(|expr| {
-                                        bind(expr, table, id, SelfReference::IndexExpression, name)
+                                        let key = crate::dialect::SchemaExpression::IndexKey {
+                                            index: name,
+                                            expression: expressions,
+                                        };
+                                        expressions += 1;
+                                        match from_stored_analysis(table, &btree, id, key, name)? {
+                                            Some(stored) => Ok(stored),
+                                            None => {
+                                                let kind = SelfReference::IndexExpression;
+                                                bind(expr, table, id, kind, name)
+                                            }
+                                        }
                                     })
                                     .transpose()
                             })
                             .try_collect::<Result<Vec<_>>>()??;
-                        let btree = table
-                            .btree()
-                            .expect("an index with key expressions is on a B-tree table");
                         for (column, key) in index.columns.iter().zip(&keys) {
                             crate::translate::index::check_typed_index_key(
                                 column,
