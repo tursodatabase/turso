@@ -1782,14 +1782,15 @@ pub(super) fn op_vdestroy(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(VDestroy { db: _, table_name }, insn);
-    let Some(vtab) = Arc::make_mut(&mut connection.syms.write().vtabs).remove(table_name) else {
+    load_insn!(VDestroy { db, table_name }, insn);
+    let Some(vtab) = virtual_table_to_destroy(connection, *db, table_name) else {
         mark_unlikely();
         return Err(crate::LimboError::InternalError(
             "Could not find Virtual Table to Destroy".to_string(),
         )
         .into());
     };
+    Arc::make_mut(&mut connection.syms.write().vtabs).retain(|_, table| table.id() != vtab.id());
     // The transaction must not call commit or rollback on a destroyed table.
     // SQLite clears the table in sqlite3VtabCallDestroy for the same reason.
     if let Some(states) = connection.vtab_txn_states.write().as_deref_mut() {
@@ -4698,6 +4699,18 @@ fn op_transaction_inner(
             }
         }
     }
+}
+
+/// As in SQLite, the table is found by its name in the schema of its
+/// database, because the name can differ from the name that created it.
+fn virtual_table_to_destroy(
+    connection: &Connection,
+    db: usize,
+    table_name: &str,
+) -> Option<Arc<crate::VirtualTable>> {
+    let table =
+        connection.with_schema(db, |schema| schema.get_table(NamespaceId::ROOT, table_name))?;
+    table.virtual_table()
 }
 
 /// The MvStore of database `db` for this statement, like
