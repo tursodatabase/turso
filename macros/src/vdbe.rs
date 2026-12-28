@@ -65,7 +65,8 @@
 //! a cursor, from the first row. Methods change the rows:
 //! `cursor.scan().rev_if(true)` starts at the last row, and
 //! `cursor.scan().first()` gives only the first row, so the body runs one
-//! time or not at all. `for i in 0..n` is a Rust loop: the code gets the
+//! time or not at all. `cursor.row_at(rowid)` gives the row of a table
+//! that has this rowid, or no row. `for i in 0..n` is a Rust loop: the code gets the
 //! body one time for each `i`, and the program has no loop for it.
 //!
 //! Jumps. `labels` declares labels, `name:` puts a label before the next
