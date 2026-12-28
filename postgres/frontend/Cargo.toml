@@ -24,8 +24,10 @@ serde_json = { workspace = true }
 strum = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
+# `serde` is for the typed tree of an expression that a catalog row stores.
 turso_core = { workspace = true, default-features = true, features = [
     "conn_raw_api",
+    "serde",
 ] }
 turso_parser = { workspace = true }
 turso_macros = { workspace = true }
