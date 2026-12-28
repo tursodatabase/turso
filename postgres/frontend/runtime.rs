@@ -242,10 +242,10 @@ impl<'a> DomainChecks<'a> {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(
                     self.connection
-                        .prepare_expression(&self.cast_to(domain)?, self.times)?,
+                        .prepare_expression(&self.cast_to(domain)?)?,
                 ),
             };
-            cast.run(value.clone())
+            cast.run(self.connection, value.clone(), self.times)
         });
         checked.ok_or_else(|| {
             unsupported(

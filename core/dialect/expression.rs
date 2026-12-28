@@ -7,47 +7,63 @@ use std::num::NonZero;
 use super::StatementTimes;
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
+use crate::vdbe::builder::QueryMode;
+use crate::vdbe::Program;
 use crate::{ast, Connection, LimboError, Result, Statement, StepResult, Value};
 
-/// A prepared statement that evaluates a typed expression with one parameter, `$1`.
-/// Example: for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`, the input function of `posint`
-/// evaluates the CHECK for each element of `'{1,2}'::posint[]`.
-pub struct PreparedExpression {
-    statement: Statement,
-    /// The timestamps of the calling statement, so that `now()` is the same in both.
-    times: StatementTimes,
-}
+/// The compiled bytecode of a typed expression with one parameter, `$1`.
+/// Example: `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`. For the constant
+/// `'{1,2}'::posint[]`, the compiled `$1::posint` runs with `$1` = 1, then with `$1` = 2.
+#[derive(Clone)]
+pub struct PreparedExpression(Program);
 
 impl PreparedExpression {
-    /// Evaluates the expression with `value` bound to `$1`.
-    pub fn run(&mut self, value: Value) -> Result<Value> {
+    /// Runs the expression with `$1` = `value`. `times` are the timestamps of the calling
+    /// statement, so that `now()` returns the same value in both.
+    pub fn run(
+        &self,
+        connection: &Arc<Connection>,
+        value: Value,
+        times: StatementTimes,
+    ) -> Result<Value> {
+        // The calling statement owns the transaction. A nested statement does not commit it or
+        // roll it back. Dropping `statement` calls `end_nested`.
+        connection.start_nested();
+        let mut statement = Statement::new_with_origin(
+            self.0.clone(),
+            connection.clone(),
+            connection.pager.load().clone(),
+            QueryMode::Normal,
+            0,
+            StatementOrigin::InternalHelper,
+            true,
+        )
+        .inspect_err(|_| connection.end_nested())?;
         let first = NonZero::new(1).expect("1 is not zero");
-        self.statement.bind_at(first, value)?;
-        self.statement.set_statement_times(self.times);
-        let result = match self.statement.step_with_structured_errors()? {
+        statement.bind_at(first, value)?;
+        statement.set_statement_times(times);
+        match statement.step_with_structured_errors()? {
             StepResult::Row => {
-                let row = self.statement.row().expect("the step returned a row");
-                row.get_value(0).clone()
+                let row = statement.row().expect("the step returned a row");
+                Ok(row.get_value(0).clone())
             }
-            StepResult::Interrupt => return Err(LimboError::Interrupt),
+            StepResult::Interrupt => Err(LimboError::Interrupt),
             other => unreachable!("an expression that reads no table gives a row, not {other:?}"),
-        };
-        // A statement that runs to completion can commit in autocommit mode. The calling statement
-        // owns the transaction, so reset this one after its row and do not step it to completion.
-        self.statement.reset()?;
-        Ok(result)
+        }
+    }
+
+    /// Returns false if a setting that affects compilation, such as the role or the search path,
+    /// was set on `connection` after the expression was compiled. This does not detect a change of
+    /// the catalog, so the caller must check for that.
+    pub fn matches_settings_of(&self, connection: &Connection) -> bool {
+        self.0.is_compatible_with(connection)
     }
 }
 
 impl Connection {
-    /// Prepares the statement `VALUES (expr)`. `expr` is typed, reads no table, and has no
-    /// parameter other than `$1`. The connection counts the result as a nested statement until it
-    /// is dropped, so drop it before the calling function returns.
-    pub fn prepare_expression(
-        self: &Arc<Self>,
-        expr: &ast::Expr,
-        times: StatementTimes,
-    ) -> Result<PreparedExpression> {
+    /// Compiles the statement `VALUES (expr)`. `expr` must be typed. It must not read a table or
+    /// have a parameter other than `$1`.
+    pub fn prepare_expression(self: &Arc<Self>, expr: &ast::Expr) -> Result<PreparedExpression> {
         let values = ast::Select {
             with: None,
             body: ast::SelectBody {
@@ -58,7 +74,7 @@ impl Connection {
             limit: None,
         };
         // The name resolution rules are those of a user statement.
-        let (program, pager, mode) = self.compile_cmd(
+        let (program, _, _) = self.compile_cmd(
             ast::Cmd::Stmt(ast::Stmt::Select(values)),
             "",
             StatementOrigin::Root,
@@ -71,22 +87,10 @@ impl Connection {
                     .to_string(),
             ));
         }
-        self.start_nested();
-        let statement = Statement::new_with_origin(
-            program,
-            self.clone(),
-            pager,
-            mode,
-            0,
-            StatementOrigin::InternalHelper,
-            true,
+        crate::turso_assert!(
+            program.statement_times_at_compile.is_none(),
+            "a constant of an expression that later statements run again depends on the time"
         );
-        if statement.is_err() {
-            self.end_nested();
-        }
-        Ok(PreparedExpression {
-            statement: statement?,
-            times,
-        })
+        Ok(PreparedExpression(program))
     }
 }
