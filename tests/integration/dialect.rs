@@ -4366,6 +4366,9 @@ mod typing {
 
         fn leave_sql_body(&mut self) {}
 
+        // The mock has no planner.
+        fn simplify(&self, _expr: &mut Expr) {}
+
         fn coerce_sql_body_to_result(
             &mut self,
             body: &mut Expr,

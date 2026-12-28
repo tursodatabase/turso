@@ -1509,6 +1509,40 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
     found
 }
 
+/// The part of PostgreSQL's planner that core needs before it runs a typed expression
+/// (`eval_const_expressions`). Core computes both arms of AND and OR, so
+/// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
+/// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
+/// arm, and pg_get_expr prints it.
+// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
+// written TRUE or FALSE. Constant folding in the planner replaces this, and also folds
+// `1 = 1 OR x`.
+pub(super) fn simplify_bool_arms(expr: &mut Expr) {
+    if let Expr::Typed(node) = expr {
+        match &mut **node {
+            // Core ran this step on an aggregate call and on the body of an SQL function when
+            // it bound them, and then it inlined the SQL function calls in them. PostgreSQL
+            // computes a constant argument before it inlines a body, so an arm that has an
+            // argument in the place of a `$n` must stay.
+            Typed::Aggregate { .. } => return,
+            Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call),
+            _ => {}
+        }
+    }
+    let mut visit = |child: &mut Expr| -> Result<()> {
+        simplify_bool_arms(child);
+        Ok(())
+    };
+    for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
+    let Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) = expr else {
+        return;
+    };
+    let or = matches!(operator, Operator::Or);
+    if constant_bool(left) == Some(or) && can_drop_arm(right) {
+        *expr = std::mem::take(&mut **left);
+    }
+}
+
 /// Returns the value of a non-NULL boolean constant.
 fn constant_bool(expr: &Expr) -> Option<bool> {
     match as_typed(expr)? {

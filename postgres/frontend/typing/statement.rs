@@ -61,6 +61,11 @@ impl StatementTyperState {
         self.parse_state(context).transform_expr(node)
     }
 
+    /// [turso_core::dialect::StatementTyper::simplify].
+    pub(crate) fn simplify(&self, expr: &mut Expr) {
+        crate::typing::expr::simplify_bool_arms(expr);
+    }
+
     /// Picks the pg_proc row of a call whose arguments are typed.
     /// Example: `abs(x)` with an int8 `x` picks `abs(bigint)`, which runs `int8abs`.
     pub(crate) fn resolve_call(
