@@ -3973,6 +3973,12 @@ impl IndexMethodCursor for FtsCursor {
         self.reset_to_init();
     }
 
+    fn stop_counting_cursors(&mut self) {
+        if let Some(cursor) = self.fts_dir_cursor.as_mut() {
+            cursor.stop_counting_as_open();
+        }
+    }
+
     fn close(&mut self, _context: &IndexMethodContext) {
         if self.pending_op_count() != 0 || self.is_publishing() {
             // close() is the explicit "discard whatever is left" hook, so it

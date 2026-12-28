@@ -5791,8 +5791,10 @@ fn insert_or_rollback_into_created_table_can_be_reset_after_rollback() {
     insert.reset().unwrap();
 }
 
+/// A reader that continues after its transaction is rolled back reads its snapshot, and does
+/// not panic.
 #[test]
-fn reader_errors_instead_of_panicking_after_its_transaction_is_rolled_back() {
+fn reader_reads_its_snapshot_after_its_transaction_is_rolled_back() {
     for (begin, end_transaction) in [
         (None, "INSERT OR ROLLBACK INTO other VALUES (6)"),
         (Some("BEGIN"), "ROLLBACK"),
@@ -5818,19 +5820,15 @@ fn reader_errors_instead_of_panicking_after_its_transaction_is_rolled_back() {
         ids.push(read.row().unwrap().get::<i64>(0).unwrap());
         let _ = conn.execute(end_transaction);
 
-        let err = loop {
-            match read.step() {
-                Ok(StepResult::Row) => ids.push(read.row().unwrap().get::<i64>(0).unwrap()),
-                Ok(StepResult::IO) => read.get_pager().io.step().unwrap(),
-                Ok(other) => panic!("{end_transaction}: expected an error, got {other:?}"),
-                Err(err) => break err,
+        loop {
+            match read.step().unwrap() {
+                StepResult::Row => ids.push(read.row().unwrap().get::<i64>(0).unwrap()),
+                StepResult::IO => read.get_pager().io.step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("{end_transaction}: {other:?}"),
             }
-        };
-        assert!(
-            matches!(err, LimboError::NoSuchTransactionID(_)),
-            "{end_transaction}: expected NoSuchTransactionID, got {err:?}"
-        );
-        assert_eq!(ids, vec![1, 2], "{end_transaction}");
+        }
+        assert_eq!(ids, vec![1, 2, 3], "{end_transaction}");
         drop(read);
 
         assert_eq!(

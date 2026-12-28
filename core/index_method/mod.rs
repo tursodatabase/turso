@@ -687,6 +687,13 @@ pub trait IndexMethodCursor: Send {
     /// Release resources without performing I/O or persistent writes.
     fn close(&mut self, _context: &IndexMethodContext) {}
 
+    /// The statement of the cursor staged its changes and reads no more rows
+    /// through the cursor. The MVCC cursors that the method holds stop keeping
+    /// the row versions of their snapshot, so that GC and checkpoints can go on
+    /// before the transaction ends. The method keeps its state for the outcome
+    /// hooks.
+    fn stop_counting_cursors(&mut self);
+
     /// Optimize the index by merging segments or performing other maintenance.
     fn optimize(&mut self, _context: &IndexMethodContext) -> IOResultOr<()> {
         Ok(IOResult::Done(()))

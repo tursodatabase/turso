@@ -433,6 +433,19 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
 
     fn on_savepoint_rolled_back(&mut self, _context: &IndexMethodContext) {}
 
+    fn stop_counting_cursors(&mut self) {
+        for cursor in [
+            &mut self.inverted_index_cursor,
+            &mut self.stats_cursor,
+            &mut self.main_btree,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cursor.stop_counting_as_open();
+        }
+    }
+
     fn close(&mut self, _context: &IndexMethodContext) {
         self.inverted_index_cursor = None;
         self.stats_cursor = None;

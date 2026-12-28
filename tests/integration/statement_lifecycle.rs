@@ -126,6 +126,8 @@ impl turso_core::index_method::IndexMethodCursor for FailingPrepareCursor {
         Ok(turso_core::IOResult::Done(None))
     }
 
+    fn stop_counting_cursors(&mut self) {}
+
     fn stage_statement_commit(
         &mut self,
         _context: &turso_core::index_method::IndexMethodContext,

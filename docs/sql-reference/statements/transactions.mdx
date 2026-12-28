@@ -188,6 +188,8 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
+A `SELECT` that is not done can continue to read after the `COMMIT` of its transaction. It keeps the view that it had before the `COMMIT`: it sees the writes of its transaction, and it does not see the commits of other transactions. If another transaction started its commit before the transaction of the `SELECT` began, that commit is part of the view. If it is still in progress, the `COMMIT` waits for it. A `ROLLBACK` does not wait, so after a `ROLLBACK`, the `SELECT` fails with a `No such transaction ID` error when it reads a row of such a commit.
+
 Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks only read, so this applies to them when `PRAGMA foreign_keys = ON`:
 
 - Transaction A deletes a parent row, or changes its key.

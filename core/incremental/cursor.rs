@@ -269,6 +269,10 @@ impl CursorTrait for MaterializedViewCursor {
         self.btree_cursor.recycle()
     }
 
+    fn stop_counting_as_open(&mut self) {
+        self.btree_cursor.stop_counting_as_open()
+    }
+
     fn set_has_peers_for_external_writes(&self, has_peers: bool) {
         self.btree_cursor
             .set_has_peers_for_external_writes(has_peers)
@@ -573,5 +577,7 @@ mod tests {
         fn get_skip_advance(&self) -> bool {
             false
         }
+
+        fn stop_counting_as_open(&mut self) {}
     }
 }

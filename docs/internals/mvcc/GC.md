@@ -10,7 +10,9 @@ the B-tree.
 GC is driven by:
 
 - **LWM (low-water mark)**: `min(tx.begin_ts)` across Active/Preparing
-  transactions, or `u64::MAX` if none.
+  transactions and transactions with open cursors, or `u64::MAX` if none. A
+  `SELECT` can continue to read after the `COMMIT` or `ROLLBACK` of its own
+  connection, so a transaction counts until its last cursor closes.
 - **ckpt_max** (`durable_txid_max`): highest commit timestamp whose data was
   written through a finished pager commit for that checkpoint.
 - **materialized_at**: WAL position stamped on a version only after the pager
@@ -58,7 +60,8 @@ recheck sees it. A reader that begins later reads the chain only after GC
 releases the lock. The recheck does not take the clock (see Lock order).
 
 Truncate Finalize still reclaims last currents: the blocking write lock waits
-out open MVCC txs, so LWM is `MAX` for that pass.
+out open MVCC txs, so LWM is `MAX` for that pass, unless a cursor of an ended
+transaction is still open.
 
 ## Materialization stamps
 
@@ -75,12 +78,21 @@ version-chain write lock, then call `gc_chain_now(lwm, ...)`. Never take the
 clock while holding a chain lock. Passive publish takes the clock then
 `seqcompact_commit_delete` → chain write; the opposite order deadlocks.
 
+GC at commit (`commit_gc_lwm`) does not take the clock, so it samples the LWM
+while it holds a chain lock. Its LWM is never above the commit timestamp. Every
+transaction that began before that timestamp is already in `txs`, and every
+later one begins after it.
+
 ## When GC runs
 
-1. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
-2. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
+1. **At commit** (`gc_chain_at_commit`): each chain that the commit wrote and that
+   has at least four versions. Not with passive checkpoints, and not when
+   `mvcc_gc_threshold` is -1.
+   A chain is tried again only when its length doubles.
+2. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
+3. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
    checkpoint wrote.
-3. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
+4. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
    `WalPos::STAGED`; Passive passes `gc_floor_reader_mark()`.
 
 ## Dual cursor / write buffer
