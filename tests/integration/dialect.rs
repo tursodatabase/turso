@@ -1241,57 +1241,6 @@ fn in_place_vacuum_replays_schema_with_source_dialect() {
     );
 }
 
-#[test]
-fn test_sql_is_create_virtual_table() {
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE x USING y;"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "create virtual table x using y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "  \n\tCREATE  VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "-- comment\nCREATE /* c */ VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE IF NOT EXISTS x USING y(a, b)"
-    ));
-    // Quoted identifiers must not confuse the classifier either way.
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE \"create table\" USING y"
-    ));
-    // Regular table whose SQL merely contains the text must not match.
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x TEXT DEFAULT 'create virtual')"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE \"create virtual\"(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUALX TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL"
-    ));
-    assert!(!sql_is_create_virtual_table(&SqliteDialect, ""));
-}
-
 /// A dialect that is SQLite's with catalog `C`, and with namespaces when
 /// `namespaces` is set.
 struct DialectWithCatalog<C> {
@@ -1330,29 +1279,13 @@ struct CatalogWithAStep {
     table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for CatalogWithAStep {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
         vec![Box::new(LooksForTheTable {
             queried: false,
             table_seen_by_each_load: self.table_seen_by_each_load.clone(),
         })]
-    }
-
-    fn build_schema(
-        &self,
-        connection: &Arc<Connection>,
-        stored: &turso_core::StoredSchema<'_>,
-    ) -> Result<Arc<turso_core::schema::Schema>> {
-        turso_core::SqliteCatalog.build_schema(connection, stored)
     }
 }
 
@@ -1414,16 +1347,8 @@ struct NotesSchemaBuilds {
     builds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesSchemaBuilds {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn build_schema(
         &self,
         connection: &Arc<Connection>,
@@ -1493,6 +1418,7 @@ struct NotesCommands {
     commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesCommands {
     fn emit(
         &self,
@@ -1560,14 +1486,6 @@ impl turso_core::Catalog for NotesCommands {
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
-    fn build_schema(
-        &self,
-        connection: &Arc<Connection>,
-        stored: &turso_core::StoredSchema<'_>,
-    ) -> Result<Arc<turso_core::schema::Schema>> {
-        turso_core::SqliteCatalog.build_schema(connection, stored)
     }
 }
 
@@ -9560,25 +9478,8 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn facts(&self) -> &DialectFacts {
-        const FACTS: DialectFacts = DialectFacts {
-            schema: SchemaFacts {
-                state_tables: &["st"],
-                ..SQLITE_FACTS.schema
-            },
-            ..SQLITE_FACTS
-        };
-        &FACTS
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut turso_core::schema::Schema,
-        rows: &[SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.iter().all(|row| row.table == "st"));
-        schema.dialect_schema = Some(Arc::new(rows.len()));
-        Ok(())
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &CatalogWithAStateTable
     }
 
     fn parse_table_sql(
@@ -9593,6 +9494,26 @@ impl Dialect for DialectWithAStateTable {
             ));
         }
         turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page)
+    }
+}
+
+/// The catalog of [`DialectWithAStateTable`]. It stores what SQLite's stores.
+struct CatalogWithAStateTable;
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for CatalogWithAStateTable {
+    fn state_tables(&self) -> &'static [&'static str] {
+        &["st"]
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        rows: &[SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.iter().all(|row| row.table == "st"));
+        schema.dialect_schema = Some(Arc::new(rows.len()));
+        Ok(())
     }
 }
 

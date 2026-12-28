@@ -5,7 +5,7 @@ use crate::dialect::catalog::{StateRows, StoredSchema};
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
     CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
-    DropSequence, DropTable, DropTrigger, DropView, TableText,
+    DropSequence, DropTable, DropTrigger, DropView, SchemaStateRow, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
@@ -91,6 +91,15 @@ impl Catalog for SqliteCatalog {
         }
     }
 
+    fn state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_state_rows(&self, _schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()> {
+        assert!(rows.is_empty(), "the catalog of SQLite has no state table");
+        Ok(())
+    }
+
     /// Builds each object from the text of its row, which the dialect of `connection`
     /// reads.
     fn build_schema(
@@ -104,17 +113,20 @@ impl Catalog for SqliteCatalog {
         // The dialect state comes before the tables, because a table can have a column of
         // a type that only the dialect state has.
         let dialect = connection.dialect();
+        // The catalog of the dialect has the state. It is not `self` when another catalog
+        // calls this function to build its tables from their text.
+        let catalog = dialect.catalog();
         match stored.state_rows {
             StateRows::Changes(rows) => {
                 fresh
                     .dialect_schema
                     .clone_from(&connection.schema.read().dialect_schema);
                 if !rows.is_empty() {
-                    dialect.apply_schema_state_rows(&mut fresh, rows)?;
+                    catalog.apply_state_rows(&mut fresh, rows)?;
                 }
             }
             // A dialect without state tables has no state that rows give.
-            StateRows::All(rows) if dialect.facts().schema.state_tables.is_empty() => {
+            StateRows::All(rows) if catalog.state_tables().is_empty() => {
                 turso_assert!(
                     rows.is_empty(),
                     "a dialect without state tables has no state rows"
@@ -123,7 +135,7 @@ impl Catalog for SqliteCatalog {
                     .dialect_schema
                     .clone_from(&connection.schema.read().dialect_schema);
             }
-            StateRows::All(rows) => dialect.apply_schema_state_rows(&mut fresh, rows)?,
+            StateRows::All(rows) => catalog.apply_state_rows(&mut fresh, rows)?,
         }
         let mut unbuilt = UnbuiltViewsAndIndexes::default();
         let syms = connection.syms.read();

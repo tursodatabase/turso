@@ -355,12 +355,6 @@ pub trait Dialect: Send + Sync + 'static {
         change: &TableChange<'_>,
     ) -> Result<StoredRewrite>;
 
-    /// Applies rows of [`SchemaFacts::state_tables`] to the dialect's state of `schema`.
-    /// A schema load gives it all rows of these tables. MVCC log recovery cannot run
-    /// statements, so it gives it the changed rows of the log. SQLite asserts that `rows` is
-    /// empty.
-    fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
     /// Resolve a function name in user SQL to the engine's function IR.
@@ -777,7 +771,7 @@ pub struct WrittenCall {
     pub target: CallTarget,
 }
 
-/// A changed row of a [`SchemaFacts::state_tables`] table.
+/// A changed row of a [`Catalog::state_tables`] table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaStateRow {
     pub table: &'static str,
@@ -877,20 +871,6 @@ pub fn parse_table_sql_ast(dialect: &(impl Dialect + ?Sized), sql: &str) -> Resu
             "persisted table SQL is not CREATE TABLE: {other:?}"
         ))),
     }
-}
-
-/// Returns true if `sql` parses as a `CREATE VIRTUAL TABLE` statement.
-///
-/// Like SQLite (whose `sqlite3InitCallback` feeds schema SQL to the real
-/// parser, so a row is a virtual table purely as a byproduct of the
-/// `create_vtab` grammar rule), classification is done by parsing rather than
-/// by substring or token matching, which would misclassify regular tables
-/// whose SQL merely contains the text (e.g. in a DEFAULT literal).
-pub fn sql_is_create_virtual_table(dialect: &dyn Dialect, sql: &str) -> bool {
-    matches!(
-        parse_statement(dialect, sql),
-        Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateVirtualTable(_))))
-    )
 }
 
 /// Parse the first statement in SQL that core keeps, which is SQLite syntax.

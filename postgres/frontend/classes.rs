@@ -1059,6 +1059,12 @@ pub(crate) fn row_security_policies<'a>(
 #[derive(Debug)]
 pub(crate) struct PostgresCatalog;
 
+// FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg
+// stores the text of each table and of each index in `sqlite_schema`, and the catalog of
+// SQLite builds them from that text. When the rows of `pg_class`, `pg_attribute` and
+// `pg_index` hold the whole definition, write `build_schema` here and build the tables
+// and the indexes from those rows.
+#[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
     fn emit(
         &self,
@@ -1512,16 +1518,16 @@ impl Catalog for PostgresCatalog {
         crate::schema_state::load_steps()
     }
 
-    // FIXME(pg-stored-text): tursopg stores the text of each table and of each index in
-    // `sqlite_schema`, and the catalog of SQLite builds them from that text. When the
-    // rows of `pg_class`, `pg_attribute` and `pg_index` hold the whole definition, build
-    // the tables and the indexes from those rows here.
-    fn build_schema(
+    fn state_tables(&self) -> &'static [&'static str] {
+        crate::schema_state::RECOVERED_TABLES
+    }
+
+    fn apply_state_rows(
         &self,
-        connection: &Arc<Connection>,
-        stored: &turso_core::StoredSchema<'_>,
-    ) -> turso_core::Result<Arc<Schema>> {
-        SqliteCatalog.build_schema(connection, stored)
+        schema: &mut Schema,
+        rows: &[turso_core::dialect::SchemaStateRow],
+    ) -> turso_core::Result<()> {
+        crate::schema_state::apply_recovered_rows(schema, rows)
     }
 }
 

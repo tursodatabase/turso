@@ -4621,7 +4621,7 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// The table ids of [`crate::dialect::SchemaFacts::state_tables`]. None before the first
+    /// The table ids of [`crate::dialect::Catalog::state_tables`]. None before the first
     /// frame reads them.
     state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
@@ -10078,7 +10078,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             // A frame can write a `CREATE TYPE` and a table with a column of that type, so
             // the frame's schema gets the state rows that the frame writes.
-            let state_tables = connection.dialect().facts().schema.state_tables;
+            let state_tables = connection.dialect().catalog().state_tables();
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {
                 if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
@@ -10269,25 +10269,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
-                                    sql,
                                     ..
                                 } = SqliteSchemaRow::from_record_bytes(row.payload())?;
-                                let has_btree = match row_type {
-                                    "index" => root_page != 0,
-                                    "table" => !sql.is_some_and(|sql| {
-                                        crate::dialect::sql_is_create_virtual_table(
-                                            connection.dialect().as_ref(),
-                                            sql,
-                                        )
-                                    }),
-                                    _ => false,
-                                };
+                                // A table or an index that has a B-tree has a root page
+                                // that is not 0. A virtual table has the root page 0, and so
+                                // has an index of an index method that keeps no B-tree. The
+                                // schema of this frame is built before this point, and that
+                                // build checks the text of the row against its root page.
+                                let has_btree =
+                                    matches!(row_type, "table" | "index") && root_page != 0;
                                 if has_btree {
-                                    if root_page == 0 {
-                                        return Err(LimboError::Corrupt(format!(
-                                            "sqlite_schema root_page=0 for btree {row_type}"
-                                        )));
-                                    }
                                     if root_page < 0 {
                                         let table_id = self.get_table_id_from_root_page(root_page);
                                         if let Some(entry) =
