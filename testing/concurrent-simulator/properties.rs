@@ -53,10 +53,15 @@ pub trait Property: Send + Sync {
     /// `persisted_sequences` contains user sequence state read from backing tables
     /// after the restart, representing what the engine should use as starting points.
     /// Properties can use this to reset in-flight state and set watermarks.
+    /// `files_corrupted` is true when the simulator flipped a bit in a database
+    /// file since the last restart. Recovery can then lose committed data: the
+    /// MVCC logical log and the WAL drop the first bad frame and all frames
+    /// after it.
     /// Default implementation does nothing.
     fn on_restart(
         &mut self,
         _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+        _files_corrupted: bool,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -2079,6 +2084,7 @@ impl Property for SequenceCorrectnessProperty {
     fn on_restart(
         &mut self,
         persisted_sequences: &HashMap<String, PersistedSequenceState>,
+        files_corrupted: bool,
     ) -> anyhow::Result<()> {
         // Drop any nextval values left in pending_txn_values — they were
         // emitted by txs that never committed before the restart.
@@ -2122,6 +2128,17 @@ impl Property for SequenceCorrectnessProperty {
         //     watermark.
         //
         // Pure-nextval seqs still get the check.
+        //
+        // Also skipped for all seqs when the simulator flipped a bit in a
+        // database file since the last restart. Recovery stops at the first
+        // bad frame of the logical log or the WAL, so the frames after it are
+        // lost even when they hold committed values. The disk state is then
+        // the new truth: forget the old committed watermarks, so that the
+        // loop at the end seeds them from disk and a later restart does not
+        // compare against values that are gone.
+        if files_corrupted {
+            self.committed_watermark.clear();
+        }
         for (seq_name, persisted) in persisted_sequences {
             // For CYCLE sequences the "persisted >= committed_watermark"
             // invariant doesn't hold across a wrap: committed_watermark
@@ -2136,7 +2153,8 @@ impl Property for SequenceCorrectnessProperty {
             if persisted.params.cycle {
                 continue;
             }
-            if self.seqs_with_setval_ever.contains(seq_name)
+            if files_corrupted
+                || self.seqs_with_setval_ever.contains(seq_name)
                 || self.seqs_with_seq_default_ever.contains(seq_name)
             {
                 continue;
@@ -3031,6 +3049,7 @@ impl Property for AutoincWatermarkMonotonicity {
     fn on_restart(
         &mut self,
         persisted_sequences: &HashMap<String, PersistedSequenceState>,
+        _files_corrupted: bool,
     ) -> anyhow::Result<()> {
         // Cross-reopen check: read the persisted high-water mark for
         // `t_autoinc` from its backing-table-derived state (the
@@ -3349,6 +3368,7 @@ impl Property for RolledBackInsertsNotVisible {
     fn on_restart(
         &mut self,
         _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+        _files_corrupted: bool,
     ) -> anyhow::Result<()> {
         // After a full restart, the in-flight writes are gone (rolled back by
         // the engine), except the writes of a COMMIT that did not end, which
@@ -3537,6 +3557,7 @@ impl Property for CounterIncrementsNotLost {
     fn on_restart(
         &mut self,
         _persisted_sequences: &HashMap<String, PersistedSequenceState>,
+        _files_corrupted: bool,
     ) -> anyhow::Result<()> {
         // A restart ends all open transactions without a commit.
         self.pending.clear();

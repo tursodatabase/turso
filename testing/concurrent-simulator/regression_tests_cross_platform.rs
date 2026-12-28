@@ -439,6 +439,42 @@ fn test_injected_io_errors_are_expected_errors() {
     ]);
 }
 
+/// In ragnarok mode, seeds 6 and 9 flip a bit in the MVCC logical log before a
+/// reopen. Recovery drops the bad frame and all frames after it, so committed
+/// sequence values go away. The sequence property must not report this loss as
+/// an engine bug, because the simulator corrupted the file.
+#[test]
+fn test_ragnarok_mvcc_cosmic_ray_in_log_is_not_a_lost_sequence_value() {
+    for seed in [6, 9] {
+        let directory = tempfile::tempdir().expect("create a directory for the run");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+            .args([
+                "--mode",
+                "ragnarok",
+                "--enable-mvcc",
+                "--max-steps",
+                "20000",
+                "--reopen-probability",
+                "0.001",
+            ])
+            .env("SEED", seed.to_string())
+            .env_remove("RUST_LOG")
+            .current_dir(directory.path())
+            .output()
+            .expect("start turso_whopper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Cosmic ray!") && stdout.contains("-log"),
+            "seed {seed} no longer flips a bit in the logical log:\n{stdout}"
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// Seed 7705886949262960907 with allocation faults off reads k6 as [] after
 /// append 19 already committed. Elle reports G-single-item and incompatible-order.
 #[test]
