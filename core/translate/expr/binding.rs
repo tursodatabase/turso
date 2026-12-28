@@ -11,7 +11,7 @@ use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::insert::expr_contains_subquery;
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_name_sources,
     ColumnLookup, ColumnUsedMask, JoinInfo, JoinType, NonFromClauseSubquery, OuterQueryReference,
     ResolvedColumn, SubqueryOrigin,
 };
@@ -4246,7 +4246,7 @@ fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<Aggreg
 /// SQLite's lookupName walking the NameContext chain.
 ///
 /// Within one query the outer query's USING rules apply, as they do in that
-/// query itself (see [unqualified_column_sources]). In
+/// query itself (see [unqualified_name_sources]). In
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
 /// merged value of `t1.a` and `t2.a`, not just `t1.a`.
 ///
@@ -4259,9 +4259,6 @@ fn resolve_unqualified_outer_name(
     resolver: &Resolver<'_>,
 ) -> Result<Option<(ResolvedColumn, Option<usize>)>> {
     let outer_refs = table_references.outer_query_refs();
-    let is_rowid_name = crate::translate::planner::ROWID_STRS
-        .iter()
-        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -4274,21 +4271,12 @@ fn resolve_unqualified_outer_name(
             .iter()
             .filter(|outer_ref| outer_ref.scope_depth == scope_depth)
             .collect();
-        let has_declared_column = is_rowid_name
-            && tables.iter().any(|outer_ref| {
-                !matches!(
-                    lookup_unqualified_column(&outer_ref.table, column_name, false),
-                    ColumnLookup::Missing
-                )
-            });
-        let found = unqualified_column_sources(
+        let found = unqualified_name_sources(
             table_references.ident_rules(),
             &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
-            |outer_ref| {
-                lookup_unqualified_column(&outer_ref.table, column_name, !has_declared_column)
-            },
+            |outer_ref| Some(&outer_ref.table),
         );
         if found.ambiguous {
             return Err(resolver.catalog.dialect.refusal_error(
