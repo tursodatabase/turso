@@ -11,6 +11,7 @@
 //! one fail there, to get a particular interleaving.
 
 use super::test_db::MvccTestDbNoConn;
+use crate::checkpoint_write_failure::CapacityIo;
 use crate::common::{ExecRows, SyncCountingIo, TempDatabase};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,8 +30,8 @@ use turso_core::state_machine::{StateTransition, TransitionResult};
 use turso_core::sync::Mutex;
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
-    CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, Statement, StatementStatusCounter, StepResult, Value,
+    CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, MemoryYieldIO,
+    OpenFlags, SessionRole, Statement, StatementStatusCounter, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -7437,6 +7438,80 @@ fn checkpoint_created_before_vacuum_compacts_sequence_at_its_new_root_page() {
     }
 }
 
+/// When the write of page 1 fails, the database stays in WAL mode, and the
+/// next switch to MVCC must complete.
+#[test]
+fn journal_mode_mvcc_with_failed_header_write_can_be_repeated() {
+    let path = "journal-mode-mvcc-failed-write.db";
+    let limit = Arc::new(AtomicU64::new(u64::MAX));
+    let io: Arc<dyn IO> = Arc::new(CapacityIo {
+        inner: Arc::new(MemoryYieldIO::new()),
+        db_path: path.to_string(),
+        limit: limit.clone(),
+        short_write: false,
+    });
+    let db = open_vacuum_db_with_io(io.clone(), path, false);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    // With an empty WAL, the first write to the database file is the write of page 1.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let mode = || get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string();
+
+    limit.store(0, Ordering::SeqCst);
+    let result = conn.execute("PRAGMA journal_mode = 'mvcc'");
+    assert!(
+        matches!(result, Err(LimboError::CompletionError(_))),
+        "{result:?}"
+    );
+    limit.store(u64::MAX, Ordering::SeqCst);
+    assert_eq!(mode(), "wal");
+
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    assert_eq!(mode(), "mvcc");
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("COMMIT").unwrap();
+    let other = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let mode = assert_later_commits_survive(io, path, false, db, conn, other, "mvcc");
+    assert_eq!(mode, "mvcc");
+}
+
+/// Commits on the two connections after a `PRAGMA journal_mode` ended early.
+/// Checks that table `t`, which has the row 1, has every row after a reopen. Returns the journal
+/// mode after the reopen.
+fn assert_later_commits_survive(
+    io: Arc<dyn IO>,
+    path: &str,
+    passive: bool,
+    db: Arc<Database>,
+    conn: Arc<Connection>,
+    other: Arc<Connection>,
+    context: &str,
+) -> String {
+    conn.execute("INSERT INTO t VALUES (2)").expect(context);
+    other.execute("INSERT INTO t VALUES (3)").expect(context);
+    // This changes page 1.
+    conn.execute("CREATE TABLE u(x)").expect(context);
+    other.execute("INSERT INTO u VALUES (4)").expect(context);
+    drop((conn, other, db));
+
+    let db = open_vacuum_db_with_io(io, path, passive);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM t UNION ALL SELECT x FROM u"),
+        [1, 2, 3, 4].map(|x| vec![Value::from_i64(x)]),
+        "{context}"
+    );
+    assert_integrity_ok(&conn);
+    get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string()
+}
+
 /// Opens the database at `path` as `open_vacuum_db` does. On the first open, creates tables in which VACUUM moves `__turso_internal_mvcc_meta` from root page 4 to
 /// root page 3 and gives root page 4 to the empty table `e`, and checkpoints them.
 fn open_db_with_meta_table_after_user_tables(path: &str, passive: bool) -> Arc<Database> {
@@ -7460,8 +7535,13 @@ fn open_db_with_meta_table_after_user_tables(path: &str, passive: bool) -> Arc<D
 
 /// Opens the database at `path` with VACUUM on, and with the passive checkpoint if `passive`.
 fn open_vacuum_db(path: &str, passive: bool) -> Arc<Database> {
+    open_vacuum_db_with_io(Arc::new(PlatformIO::new().unwrap()), path, passive)
+}
+
+/// Opens the database as `open_vacuum_db` does, with `io`.
+fn open_vacuum_db_with_io(io: Arc<dyn IO>, path: &str, passive: bool) -> Arc<Database> {
     Database::open_file_with_flags(
-        Arc::new(PlatformIO::new().unwrap()),
+        io,
         path,
         OpenFlags::default(),
         DatabaseOpts::new()

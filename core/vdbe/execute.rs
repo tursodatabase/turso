@@ -18175,6 +18175,8 @@ pub struct OpJournalModeState {
     bootstrap_state: BootstrapState,
     /// Page reference for writing header
     page_ref: Option<PageRef>,
+    /// Set from the change of page 1 in the page cache until `Finalize`.
+    changed_page1: Option<ChangedPage1Guard>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
@@ -18183,7 +18185,11 @@ pub struct OpJournalModeState {
 }
 
 impl OpJournalModeState {
-    pub(super) fn cleanup_checkpoint(&mut self) -> Result<()> {
+    /// Undoes a change of page 1 that did not finish, and the MVCC checkpoint. The rollback of the
+    /// statement needs this first: it asserts that a statement without a write transaction left
+    /// no dirty page.
+    pub(super) fn cleanup(&mut self) -> Result<()> {
+        self.changed_page1 = None;
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
         };
@@ -18192,6 +18198,18 @@ impl OpJournalModeState {
             .cleanup_after_external_io_error(LimboError::InternalError(
                 "mvcc: abandoned journal-mode checkpoint".to_string(),
             ))
+    }
+}
+
+/// Clears the page cache when it is dropped. If the write of page 1 fails or is abandoned, the
+/// cache must not keep a journal mode that the file does not have.
+struct ChangedPage1Guard {
+    pager: Arc<Pager>,
+}
+
+impl Drop for ChangedPage1Guard {
+    fn drop(&mut self) {
+        self.pager.clear_page_cache(true);
     }
 }
 
@@ -18474,6 +18492,9 @@ fn op_journal_mode_inner(
                 );
 
                 // Update the header version
+                state.active_op_state.journal_mode().changed_page1 = Some(ChangedPage1Guard {
+                    pager: pager.clone(),
+                });
                 {
                     let header = header_ref.borrow_mut();
                     header.read_version = raw_version;
@@ -18507,7 +18528,7 @@ fn op_journal_mode_inner(
                     .expect("new_mode should be set");
 
                 // Clear page cache
-                pager.clear_page_cache(true);
+                drop(state.active_op_state.journal_mode().changed_page1.take());
 
                 // Setup new mode
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc) {

@@ -23,13 +23,13 @@ use turso_sqlite::SqliteDialect;
 
 const PAGE_SIZE: u64 = 4096;
 
-struct CapacityIo {
-    inner: Arc<dyn IO>,
-    db_path: String,
+pub(super) struct CapacityIo {
+    pub(super) inner: Arc<dyn IO>,
+    pub(super) db_path: String,
     /// Writes to the database file that end past this offset fail.
-    limit: Arc<AtomicU64>,
+    pub(super) limit: Arc<AtomicU64>,
     /// Whether a failed write completes with 0 bytes written instead of an error.
-    short_write: bool,
+    pub(super) short_write: bool,
 }
 
 #[turso_macros::delegate(to = *self.inner)]
