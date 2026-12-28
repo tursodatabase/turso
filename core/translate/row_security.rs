@@ -852,12 +852,13 @@ pub(super) fn reject_change_of_policy_column(
         {
             let mut expr = expr.clone();
             replace_scalar_selects(&mut expr);
-            bind_self_reference(
+            // The analysis of a definition keeps the policy as written. The bind that a
+            // statement runs can remove a part of it, and the columns in that part.
+            // Example: `true OR owner = current_user` uses `owner`.
+            crate::translate::expr::analyze_stored_expression(
                 &mut expr,
-                &table,
-                TableInternalId::SELF_TABLE,
+                crate::AnalyzedExpression::Policy(&table),
                 namespace,
-                SelfReference::RowSecurityPolicy,
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
