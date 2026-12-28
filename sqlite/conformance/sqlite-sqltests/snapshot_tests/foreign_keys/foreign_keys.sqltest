@@ -124,3 +124,22 @@ snapshot update-key-of-row-that-references-itself {
 snapshot delete-row-that-references-itself {
     DELETE FROM tree WHERE id = 1;
 }
+
+
+# Child indexes with more columns than the key, the key columns in another
+# order, and only the first key column.
+setup child_index_shapes {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p (x, y, PRIMARY KEY (x, y));
+    CREATE TABLE c_more (b, c, x, FOREIGN KEY (b, c) REFERENCES p (x, y));
+    CREATE INDEX c_more_bcx ON c_more (b, c, x);
+    CREATE TABLE c_order (b, c, FOREIGN KEY (b, c) REFERENCES p (x, y));
+    CREATE INDEX c_order_cb ON c_order (c, b);
+    CREATE TABLE c_first (b, c, FOREIGN KEY (b, c) REFERENCES p (x, y));
+    CREATE INDEX c_first_b ON c_first (b);
+}
+
+@setup child_index_shapes
+snapshot delete-parent-seeks-child-index-shapes {
+    DELETE FROM p WHERE x = 1 AND y = 2;
+}
