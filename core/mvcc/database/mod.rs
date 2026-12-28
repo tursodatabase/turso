@@ -7798,6 +7798,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
         let Savepoint {
+            // The rollback undoes changes; the kind only selects the savepoint.
+            kind: _,
+            // The caller restores the deferred FK violations of the target
+            // savepoint (see `rollback_to_named_savepoint`).
+            deferred_fk_violations: _,
             header,
             header_dirty,
             created_table_versions,
@@ -7805,7 +7810,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             deleted_table_versions,
             deleted_index_versions,
             write_set_len_at_begin,
-            ..
         } = savepoint;
 
         tracing::debug!(
