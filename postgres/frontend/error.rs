@@ -557,9 +557,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("cannot INSERT into generated column ")
+    if msg.starts_with("cannot INSERT into generated column ")
         || msg.starts_with("cannot UPDATE generated column ")
         || is_identity_write_error(msg)
     {
@@ -570,11 +568,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence")
-        || msg == "subqueries in policies are not supported"
-        || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
     } else {
@@ -789,33 +782,9 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            (
-                "SELECT DISTINCT ON with a volatile function in the select list is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
             ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
-            (
-                "cannot change ownership of identity sequence",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "subqueries in policies are not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
             (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
