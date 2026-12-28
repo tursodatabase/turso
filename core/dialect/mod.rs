@@ -170,6 +170,8 @@ struct ClockState {
     connection: Option<Arc<Connection>>,
     /// The times of the first read. Each later read in the statement gets the same times.
     times: Option<StatementTimes>,
+    /// Whether a folded constant depends on `times`, as `'now'::timestamptz` does.
+    constant_reads_times: bool,
 }
 
 impl StatementClock {
@@ -178,22 +180,36 @@ impl StatementClock {
         Self(Arc::new(crate::sync::Mutex::new(ClockState {
             connection: None,
             times: None,
+            constant_reads_times: false,
         })))
     }
 
     /// The start times of the statement and its transaction, or None when the clock has no
     /// connection. The first call reads them, and each later call returns the same times.
     pub fn times(&self) -> Option<StatementTimes> {
+        let (_, times) = self.connection()?;
+        self.0.lock().constant_reads_times = true;
+        Some(times)
+    }
+
+    /// The connection and the times of [StatementClock::times], without marking the constant as
+    /// time-dependent. For an input function that evaluates an expression
+    /// ([Connection::prepare_expression]).
+    /// Example: folding the constant `'{1,2}'::posint[]` evaluates the CHECK of the domain
+    /// `posint`.
+    pub fn connection(&self) -> Option<(Arc<Connection>, StatementTimes)> {
         let mut state = self.0.lock();
         let connection = state.connection.clone()?;
-        Some(*state.times.get_or_insert_with(|| {
+        let times = *state.times.get_or_insert_with(|| {
             StatementTimes::new(connection.current_time_wall_clock(), &connection)
-        }))
+        });
+        Some((connection, times))
     }
 
     /// The times that [StatementClock::times] returned, or None when no one read them.
     pub(crate) fn times_read(&self) -> Option<StatementTimes> {
-        self.0.lock().times
+        let state = self.0.lock();
+        state.times.filter(|_| state.constant_reads_times)
     }
 
     /// Sets the connection that the clock reads, and returns the previous one.
