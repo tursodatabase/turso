@@ -8,7 +8,7 @@ use super::common;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 #[test]
 fn arithmetic_operators() {

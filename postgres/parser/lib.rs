@@ -3,6 +3,9 @@
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
+// The generated file has one constant per line, which rustfmt would split.
+#[rustfmt::skip]
+pub mod errcodes;
 pub mod datetime_unit;
 mod identifier_list;
 mod names;
@@ -92,7 +95,7 @@ impl ParseError {
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
     pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),
         )
     }
@@ -100,13 +103,13 @@ impl ParseError {
     /// PostgreSQL's `syntax_error`, for SQL that pg_query accepts but
     /// PostgreSQL refuses in a later step.
     pub(crate) fn syntax_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR, message)
+        Self::sqlstate(crate::errcodes::ERRCODE_SYNTAX_ERROR, message)
     }
 
     /// PostgreSQL's `internal_error`, which PostgreSQL reports for an error
     /// raised without a SQLSTATE.
     pub(crate) fn internal_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_INTERNAL_ERROR, message)
+        Self::sqlstate(crate::errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
     /// The error with the HINT `hint`.
@@ -191,16 +194,15 @@ fn parse_error(error: pg_query::Error) -> ParseError {
             let sqlstate = GRAMMAR_ERRORS
                 .iter()
                 .find(|(format, _)| matches_format(format, &message))
-                .map_or(
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
-                    |(_, sqlstate)| sqlstate,
-                );
+                .map_or(crate::errcodes::ERRCODE_SYNTAX_ERROR, |(_, sqlstate)| {
+                    sqlstate
+                });
             ParseError::sqlstate(sqlstate, message)
         }
         // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
         // A parse tree that skips protobuf would let tursopg parse such a statement.
         pg_query::Error::Decode(_) => ParseError::sqlstate(
-            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "statement nests more deeply than the parser of tursopg accepts".to_string(),
         ),
         error => ParseError::PgQuery(error.into()),
@@ -210,7 +212,7 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 /// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
 /// `%s` and `%d` match any text.
 const GRAMMAR_ERRORS: &[(&str, &str)] = {
-    use turso_pg_catalog::errcodes::*;
+    use crate::errcodes::*;
     &[
         ("UNENCRYPTED PASSWORD is no longer supported", ERRCODE_FEATURE_NOT_SUPPORTED),
         ("CREATE SCHEMA IF NOT EXISTS cannot include schema elements", ERRCODE_FEATURE_NOT_SUPPORTED),

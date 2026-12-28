@@ -590,7 +590,7 @@ mod tests {
             matches!(
                 error,
                 ParseError::Sqlstate {
-                    sqlstate: turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    sqlstate: crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                     ..
                 }
             ),
@@ -678,7 +678,7 @@ mod tests {
             matches!(
                 error,
                 ParseError::Sqlstate {
-                    sqlstate: turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    sqlstate: crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                     ..
                 }
             ),
@@ -774,7 +774,7 @@ mod tests {
                 matches!(
                     error,
                     ParseError::Sqlstate {
-                        sqlstate: turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                        sqlstate: crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                         ..
                     }
                 ),

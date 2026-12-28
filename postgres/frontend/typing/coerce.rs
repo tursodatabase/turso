@@ -3,7 +3,7 @@
 //! Port of parse_coerce.c: which type conversions exist, and the expression for each.
 
 use turso_ast::{CoercionForm, CollationId, Datum, Expr, TypeId, Typed};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{

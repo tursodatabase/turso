@@ -31,12 +31,12 @@ use turso_core::{
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -783,7 +783,7 @@ impl DialectChecks for PostgresDialect {
         };
         if calls_not_immutable()? {
             return Err(sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
                 message,
                 None,
             ));
@@ -4883,7 +4883,7 @@ mod tests {
                     .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
                     "{error}"
                 );
                 assert!(!path.exists());

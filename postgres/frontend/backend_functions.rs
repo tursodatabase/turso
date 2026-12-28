@@ -36,7 +36,7 @@ use crate::roles::connection_roles;
 use crate::ruleutils::{NamedRelation, PrintMode};
 use crate::runtime::ConnectionSession;
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 

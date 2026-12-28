@@ -5,7 +5,7 @@ use crate::functions::FixedSession;
 use crate::typing::Oid;
 use turso_core::security::roles::RoleId;
 use turso_core::{Connection, Numeric, Result, Value};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_NAME, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_OBJECT,
 };
