@@ -7059,7 +7059,7 @@ fn journal_mode_wal_returns_busy_while_another_checkpoint_runs() {
 }
 
 /// Commits a row on one connection and stops the commit's auto-checkpoint after it sets
-/// `checkpoint_in_progress`. Runs `sql` on a second connection and checks that it returns
+/// `checkpoint_gate`. Runs `sql` on a second connection and checks that it returns
 /// Busy. Then lets the auto-checkpoint finish and checks that the row is there. Returns the
 /// database and the second connection.
 fn run_while_auto_checkpoint_paused(sql: &str) -> (MvccTestDbNoConn, Arc<Connection>) {

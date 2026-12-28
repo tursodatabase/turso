@@ -28,7 +28,7 @@ use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
 use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
-use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
+use crate::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU8};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -4721,6 +4721,15 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The operation that holds [`MvStore::checkpoint_gate`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum CheckpointGate {
+    Free,
+    /// A passive checkpoint. Transactions can begin.
+    Checkpoint,
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -4802,7 +4811,8 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// write-out phase, cleared on completion/error. Commits racing `should_checkpoint()`
     /// contend on it; only one wins. Needed because the lock no longer guards the start
     /// of the checkpoint (it's acquired after the pager-write phase, not before).
-    checkpoint_in_progress: AtomicBool,
+    /// Holds a [`CheckpointGate`].
+    checkpoint_gate: AtomicU8,
     pub checkpoint_dirty_table_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
     pub checkpoint_dirty_index_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
     checkpoint_full_scan_generation: AtomicU64,
@@ -4992,7 +5002,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
-            checkpoint_in_progress: AtomicBool::new(false),
+            checkpoint_gate: AtomicU8::new(CheckpointGate::Free as u8),
             checkpoint_full_scan_generation: AtomicU64::new(1),
             checkpoint_full_scan_min_snapshot_ts: AtomicU64::new(0),
             durable_txid_max: AtomicU64::new(0),
@@ -5236,6 +5246,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
         self.blocking_checkpoint_lock.unlock();
+    }
+
+    /// Claims `checkpoint_gate` for `owner`. Returns false if another operation holds it.
+    fn try_claim_checkpoint_gate(&self, owner: CheckpointGate) -> bool {
+        self.checkpoint_gate
+            .compare_exchange(
+                CheckpointGate::Free as u8,
+                owner as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Releases `checkpoint_gate`. Only the operation that claimed it may call this.
+    fn release_checkpoint_gate(&self) {
+        self.checkpoint_gate
+            .store(CheckpointGate::Free as u8, Ordering::Release);
     }
 
     /// Runs [`Self::reset_after_vacuum`] while holding the vacuum gate, as

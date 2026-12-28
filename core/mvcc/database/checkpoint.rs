@@ -5,8 +5,8 @@ use crate::alloc::{
 use crate::dialect::catalog::StateRows;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    CheckpointGate, DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
+    RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::index_layouts::IndexLayouts;
@@ -394,7 +394,7 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     snapshot_ts: u64,
     build_local_schema_sm: Option<StateMachine<BuildLocalSchemaViewStateMachine<Clock, A>>>,
     build_local_schema_began_read_tx: bool,
-    owns_checkpoint_in_progress: bool,
+    owns_checkpoint_gate: bool,
     /// Roots allocated this checkpoint; published with `visible_from = durable_txid_max_new`.
     staged_roots: Vec<MVTableId>,
     /// Positive roots materialized this pass whose schema version was already ended
@@ -982,7 +982,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             snapshot_ts: u64::MAX,
             build_local_schema_sm: None,
             build_local_schema_began_read_tx: false,
-            owns_checkpoint_in_progress: false,
+            owns_checkpoint_gate: false,
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
@@ -1035,11 +1035,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             self.checkpoint_lock.unlock();
             self.lock_states.blocking_checkpoint_lock_held = false;
         }
-        if self.owns_checkpoint_in_progress {
-            self.mvstore
-                .checkpoint_in_progress
-                .store(false, Ordering::Release);
-            self.owns_checkpoint_in_progress = false;
+        if self.owns_checkpoint_gate {
+            self.mvstore.release_checkpoint_gate();
+            self.owns_checkpoint_gate = false;
         }
     }
 
@@ -2473,11 +2471,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // blocking (flag-off) path takes the lock up front and gets that
                     // invariant — plus Busy-on-contention — from the lock itself, so it
                     // does not use this gate.
-                    if self
+                    if !self
                         .mvstore
-                        .checkpoint_in_progress
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
+                        .try_claim_checkpoint_gate(CheckpointGate::Checkpoint)
                     {
                         // Another checkpoint is already running. Only the commit
                         // auto-checkpoint (PASSIVE, `update_transaction_state` false) does
@@ -2494,7 +2490,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         self.state = CheckpointState::Finalize;
                         return Ok(TransitionResult::Done(CheckpointResult::default()));
                     }
-                    self.owns_checkpoint_in_progress = true;
+                    self.owns_checkpoint_gate = true;
                 }
 
                 if passive {
