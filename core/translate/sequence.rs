@@ -15,6 +15,7 @@ use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
     OwnerColumn,
 };
+use crate::translate::code::rowid;
 use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 use turso_macros::vdbe;
