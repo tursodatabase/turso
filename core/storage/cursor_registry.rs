@@ -52,6 +52,12 @@ impl CursorRegistry {
         }
     }
 
+    /// The number of b-tree cursor allocations that later cursors on this pager can reuse.
+    #[cfg(feature = "test_helper")]
+    pub(super) fn cursor_pool_len(&self) -> usize {
+        self.cursor_allocations.lock().len()
+    }
+
     /// A record buffer retired by an earlier cursor on this pager, if any.
     pub(crate) fn take_record_buf(&self) -> Option<RecordBuf> {
         self.record_pool.lock().pop()
