@@ -24,6 +24,7 @@ tls-aws-lc = ["reqwest/rustls-no-provider", "rustls/aws_lc_rs", "rustls/prefer-p
 tls-ring = ["reqwest/rustls-no-provider", "rustls/ring"]
 
 [dependencies]
+hashlink = { workspace = true }
 base64 = "0.22"
 bytes = "1"
 futures = { workspace = true }

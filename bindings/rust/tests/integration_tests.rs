@@ -1126,6 +1126,24 @@ async fn test_prepare_cached_basic() {
 }
 
 #[tokio::test]
+async fn test_prepare_cached_live_statements_survive_eviction_and_flush() {
+    let db = Builder::new_local(":memory:").build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.set_prepared_statement_cache_capacity(1).unwrap();
+    let mut first = conn.prepare_cached("SELECT ?1").await.unwrap();
+    let mut second = conn.prepare_cached("SELECT ?1 + 1").await.unwrap();
+    conn.flush_prepared_statement_cache().unwrap();
+    assert_eq!(
+        first.query_row([7]).await.unwrap().get::<i64>(0).unwrap(),
+        7
+    );
+    assert_eq!(
+        second.query_row([7]).await.unwrap().get::<i64>(0).unwrap(),
+        8
+    );
+}
+
+#[tokio::test]
 async fn test_prepare_cached_reprepare_on_query_only_change() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
     let conn = db.connect().unwrap();
