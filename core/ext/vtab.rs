@@ -20,17 +20,22 @@ impl ModuleImplementation {
     }
 
     pub(crate) fn create(&self, args: Vec<Value>) -> Result<(VirtualTableType, String)> {
-        let (table, schema) = match self {
+        let (instance, schema) = self.create_instance(&args)?;
+        let table = ExtensionTable { instance };
+        Ok((VirtualTableType::External(table), schema))
+    }
+
+    fn create_instance(&self, args: &[Value]) -> Result<(ExtensionTableInstance, String)> {
+        match self {
             Self::C(module) => {
                 let (table, schema) = ExtVirtualTable::create(module.clone(), args)?;
-                (ExtensionTable::C(table), schema)
+                Ok((ExtensionTableInstance::C(table), schema))
             }
             Self::Native(module) => {
-                let schema = module.schema(&args)?;
-                (ExtensionTable::Native(module.create(&args)?), schema)
+                let schema = module.schema(args)?;
+                Ok((ExtensionTableInstance::Native(module.create(args)?), schema))
             }
-        };
-        Ok((VirtualTableType::External(table), schema))
+        }
     }
 
     pub(crate) fn innocuous(&self) -> bool {
@@ -63,16 +68,15 @@ pub(crate) fn create_virtual_table(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ExtensionTable {
-    C(ExtVirtualTable),
-    Native(NativeTable),
+pub(crate) struct ExtensionTable {
+    instance: ExtensionTableInstance,
 }
 
 impl ExtensionTable {
     pub(crate) fn readonly(&self) -> bool {
-        match self {
-            Self::C(table) => table.readonly(),
-            Self::Native(table) => table.readonly(),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.readonly(),
+            ExtensionTableInstance::Native(table) => table.readonly(),
         }
     }
 
@@ -81,16 +85,18 @@ impl ExtensionTable {
         constraints: &[ConstraintInfo],
         order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode> {
-        match self {
-            Self::C(table) => table.best_index(constraints, order_by),
-            Self::Native(table) => table.best_index(constraints, order_by),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.best_index(constraints, order_by),
+            ExtensionTableInstance::Native(table) => table.best_index(constraints, order_by),
         }
     }
 
     pub(crate) fn open(&self, connection: Arc<Connection>, id: u64) -> Result<ExtensionCursor> {
-        match self {
-            Self::C(table) => Ok(ExtensionCursor::C(table.open(connection, id)?)),
-            Self::Native(table) => Ok(ExtensionCursor::Native(table.open(connection, id)?)),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => Ok(ExtensionCursor::C(table.open(connection, id)?)),
+            ExtensionTableInstance::Native(table) => {
+                Ok(ExtensionCursor::Native(table.open(connection, id)?))
+            }
         }
     }
 
@@ -99,41 +105,55 @@ impl ExtensionTable {
         args: &[Value],
         state: &mut ExtensionState,
     ) -> IOResultOr<Option<i64>> {
-        match self {
-            Self::C(table) => table.update(args).map(IOResult::Done).map_err(Into::into),
-            Self::Native(table) => table.update(state, args),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => {
+                table.update(args).map(IOResult::Done).map_err(Into::into)
+            }
+            ExtensionTableInstance::Native(table) => table.update(state, args),
         }
     }
 
     pub(crate) fn begin(&self) -> Result<()> {
-        match self {
-            Self::C(table) => table.begin(),
-            Self::Native(table) => table.begin(),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.begin(),
+            ExtensionTableInstance::Native(table) => table.begin(),
         }
     }
 
     pub(crate) fn commit(&self) -> Result<()> {
-        match self {
-            Self::C(table) => table.commit(),
-            Self::Native(table) => table.commit(),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.commit(),
+            ExtensionTableInstance::Native(table) => table.commit(),
         }
     }
 
     pub(crate) fn rollback(&self) -> Result<()> {
-        match self {
-            Self::C(table) => table.rollback(),
-            Self::Native(table) => table.rollback(),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.rollback(),
+            ExtensionTableInstance::Native(table) => table.rollback(),
         }
     }
 
     pub(crate) fn rename(&self, name: &str) -> Result<()> {
-        match self {
-            Self::C(table) => table.rename(name),
-            Self::Native(table) => table.rename(name),
+        match &self.instance {
+            ExtensionTableInstance::C(table) => table.rename(name),
+            ExtensionTableInstance::Native(table) => table.rename(name),
         }
     }
 
     pub(crate) fn destroy(&self) -> Result<()> {
+        self.instance.destroy()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ExtensionTableInstance {
+    C(ExtVirtualTable),
+    Native(NativeTable),
+}
+
+impl ExtensionTableInstance {
+    fn destroy(&self) -> Result<()> {
         match self {
             Self::C(table) => table.destroy(),
             Self::Native(table) => table.destroy(),

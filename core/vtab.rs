@@ -650,10 +650,9 @@ impl ExtVirtualTable {
         }
     }
 
-    /// takes ownership of the provided Args
     pub(crate) fn create(
         implementation: Arc<VTabModuleImpl>,
-        args: Vec<Value>,
+        args: &[Value],
     ) -> crate::Result<(Self, String)> {
         let args = args.iter().map(Value::to_ffi).collect();
         let (schema, table_ptr) = implementation.create(args)?;
