@@ -7765,6 +7765,88 @@ fn journal_mode_mvcc_with_failed_header_write_can_be_repeated() {
     assert_eq!(mode, "mvcc");
 }
 
+/// The opposite switch runs a WAL checkpoint. When the statement is dropped during that
+/// checkpoint, the connection must release the WAL locks. Before, every later write returned Busy.
+#[test]
+fn journal_mode_mvcc_dropped_during_its_checkpoint_releases_wal_locks() {
+    let mut dropped = 0;
+    for steps in 1.. {
+        let context = format!("dropped after {steps} steps");
+        let path = format!("journal-mode-mvcc-dropped-{steps}.db");
+        let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+        let db = open_vacuum_db_with_io(io.clone(), &path, false);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        let other = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let mut pragma = other.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
+        for step in 0..steps {
+            if step > 0 {
+                io.step().unwrap();
+            }
+            assert!(
+                matches!(pragma.step().unwrap(), StepResult::IO | StepResult::Yield),
+                "{context}"
+            );
+        }
+        // After the checkpoint, the switch writes page 1.
+        if !other.get_pager().is_checkpointing() {
+            break;
+        }
+        drop(pragma);
+        dropped += 1;
+
+        let mode = assert_later_commits_survive(io, &path, false, db, conn, other, &context);
+        assert_eq!(mode, "wal", "{context}");
+    }
+    assert!(dropped > 1, "dropped: {dropped}");
+}
+
+/// An open read makes the WAL checkpoint of the switch return Busy. The pager must then leave the
+/// checkpoint. Before, the next checkpoint of the connection continued the failed one.
+#[test]
+fn journal_mode_mvcc_with_busy_checkpoint_can_be_repeated() {
+    for same_connection in [false, true] {
+        let path = format!("journal-mode-mvcc-busy-{same_connection}.db");
+        let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+        let db = open_vacuum_db_with_io(io.clone(), &path, false);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let other = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let reader = if same_connection { &conn } else { &other };
+        let mut select = reader.prepare("SELECT x FROM t").unwrap();
+        while !matches!(select.step().unwrap(), StepResult::Row) {
+            io.step().unwrap();
+        }
+
+        let result = conn.execute("PRAGMA journal_mode = 'mvcc'");
+        if same_connection {
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(LimboError::Busy)), "{result:?}");
+        }
+        assert!(!conn.get_pager().is_checkpointing());
+        drop(select);
+
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        let mode = assert_later_commits_survive(io, &path, false, db, conn, other, &path);
+        assert_eq!(mode, "mvcc");
+    }
+}
+
 /// Commits on the two connections after a `PRAGMA journal_mode` ended early.
 /// Checks that table `t`, which has the row 1, has every row after a reopen. Returns the journal
 /// mode after the reopen.

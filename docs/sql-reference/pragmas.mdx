@@ -327,6 +327,8 @@ When MVCC mode is active, you can use `BEGIN CONCURRENT` for optimistic concurre
 
 `PRAGMA journal_mode = wal` leaves MVCC mode. It returns a busy error, and the mode does not change, if another connection has an open transaction, runs `VACUUM` or a checkpoint, or commits during the switch. Run it again when the other connection is done.
 
+`PRAGMA journal_mode = mvcc` returns a busy error, and the mode does not change, if another statement of the same connection is active. It can also return a busy error if another connection reads or writes. Run it again when the other statement or connection is done.
+
 If a change of the journal mode fails with an I/O error, the database can be in WAL mode. `PRAGMA journal_mode` returns the mode that is in use. Run the change again to complete it, or set the mode that you want.
 </Info>
 

@@ -18480,7 +18480,12 @@ fn op_journal_mode_inner(
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::CloseMvStore;
                 } else {
-                    // WAL checkpoint
+                    // WAL checkpoint. If it fails or is abandoned, the drop of the guard releases its
+                    // WAL locks.
+                    if state.explicit_checkpoint_guard.is_none() {
+                        state.explicit_checkpoint_guard =
+                            Some(connection.begin_explicit_checkpoint(pager.clone(), true)?);
+                    }
                     let checkpoint_result = pager.checkpoint(
                         CheckpointMode::Truncate {
                             upper_bound_inclusive: None,
@@ -18489,6 +18494,7 @@ fn op_journal_mode_inner(
                         false, // Don't clear cache yet, we'll do it in Finalize
                     );
                     return_if_io!(state, checkpoint_result);
+                    state.explicit_checkpoint_guard = None;
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::UpdateHeader;
                 }
