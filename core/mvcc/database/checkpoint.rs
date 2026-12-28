@@ -868,6 +868,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn refresh_schema_metadata(&mut self) {
+        // Use the shared schema, not the per-connection cache, which may be stale: the
+        // checkpoint writes into the pager of this database, so the schema must match it.
         let schema = self.connection.clone_shared_schema(self.database_id);
         self.index_roots = index_roots_by_id(schema.as_ref(), |root| {
             Some(self.mvstore.get_table_id_from_root_page(root))
@@ -917,32 +919,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let checkpoint_lock = mvstore.blocking_checkpoint_lock.clone();
         let database = connection.get_source_database(database_id);
-        // Use the shared DB schema (not the per-connection cache, which may be
-        // stale) for the database whose pager we're checkpointing. Unlike WAL
-        // mode, MVCC checkpoint writes from the mv store back to the pager —
-        // so the schema must match the pager being checkpointed.
-        let schema = connection.clone_shared_schema(database_id);
-        let index_roots = if mvstore.uses_passive_checkpoint() {
-            HashMap::default()
-        } else {
-            index_roots_by_id(schema.as_ref(), |root| {
-                Some(mvstore.get_table_id_from_root_page(root))
-            })
-        };
-
-        let mvcc_meta_table = schema
-            .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
-            .map(|table| {
-                turso_assert!(
-                    table.root_page != 0,
-                    "mvcc meta table root_page must be non-zero"
-                );
-                (
-                    mvstore.get_table_id_from_root_page(table.root_page),
-                    table.columns().len(),
-                )
-            });
-        let durable_mvcc_metadata = !database.is_in_memory_db() && mvcc_meta_table.is_some();
+        let index_schema = connection.clone_shared_schema(database_id);
         let durable_tx_max = mvstore.durable_txid_max.load(Ordering::SeqCst);
         let durable_txid_max_old = NonZeroU64::new(durable_tx_max);
         #[cfg(any(test, injected_yields))]
@@ -972,14 +949,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             destroyed_tables: HashSet::default(),
             destroyed_indexes: HashSet::default(),
             index_write_set: crate::alloc::vec![],
-            index_roots,
-            index_schema: schema,
+            // Set when the checkpoint starts, from the schema at that time: VACUUM can
+            // change the table id of each table before the first step.
+            index_roots: HashMap::default(),
+            index_schema,
             checkpoint_result: None,
             update_transaction_state,
             sync_mode,
             mode,
-            mvcc_meta_table,
-            durable_mvcc_metadata,
+            // Set when the checkpoint starts, as `index_roots` is.
+            mvcc_meta_table: None,
+            durable_mvcc_metadata: false,
             staged_checkpoint_header: None,
             header_staged_for_commit: false,
             pager_commit_done: false,
