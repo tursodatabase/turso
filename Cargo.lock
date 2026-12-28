@@ -6373,6 +6373,7 @@ dependencies = [
  "turso_core",
  "turso_parser",
  "turso_sdk_kit",
+ "turso_sync_engine",
  "turso_sync_sdk_kit",
 ]
 

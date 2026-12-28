@@ -7,7 +7,9 @@
 
 use crate::driver::Output;
 use crate::parser::{Command, Item, Runner, Step, Target, Test};
-use crate::runner::{RunOptions, check, describe_step, format_real, step_error};
+use crate::runner::{
+    Failure, FailureKind, RunOptions, check, describe_step, format_real, step_error,
+};
 use serde_json::{Value as Json, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -17,8 +19,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Runs one test through drivers. A test with an `interleave` block runs once.
-pub(crate) fn run_once(test: &Test, options: &RunOptions, dir: &Path) -> Result<(), String> {
-    let server = crate::server::SyncServer::start(&options.tursodb, &dir.join("server.db"))
+pub(crate) fn run_once(test: &Test, options: &RunOptions, dir: &Path) -> Result<(), Failure> {
+    let mut server = crate::server::SyncServer::start(&options.tursodb, &dir.join("server.db"))
         .map_err(|error| format!("{error:#}"))?;
     let mut env = Env {
         runner: options.runner,
@@ -30,13 +32,18 @@ pub(crate) fn run_once(test: &Test, options: &RunOptions, dir: &Path) -> Result<
         tasks: HashMap::new(),
     };
     for item in &test.items {
-        env.run_item(item)?;
+        if let Err(mut failure) = env.run_item(item) {
+            failure.set_current(item);
+            if let Some(status) = server.exit_status() {
+                failure.kind = FailureKind::Crash;
+                failure.message =
+                    format!("{}\n  the sync server exited: {status}", failure.message);
+            }
+            return Err(failure);
+        }
     }
     if let Some((name, task)) = env.tasks.iter().min_by_key(|(_, task)| task.line) {
-        return Err(format!(
-            "line {}: task `{name}` has no `wait {name}`",
-            task.line
-        ));
+        return Err(format!("line {}: task `{name}` has no `wait {name}`", task.line).into());
     }
     Ok(())
 }
@@ -67,23 +74,33 @@ struct TaskState {
 }
 
 impl Env<'_> {
-    fn run_item(&mut self, item: &Item) -> Result<(), String> {
+    fn run_item(&mut self, item: &Item) -> Result<(), Failure> {
         match item {
             Item::Step(step) => match &step.task {
                 None => {
-                    let output = self
-                        .run_step(step)
-                        .map_err(|message| step_error(step.line, &describe_step(step), message))?;
-                    check(self.runner, &step.expect, output)
-                        .map_err(|message| step_error(step.line, &describe_step(step), message))
+                    let output = self.run_step(step).map_err(|mut failure| {
+                        failure.message =
+                            step_error(step.line, &describe_step(step), failure.message);
+                        failure
+                    })?;
+                    check(
+                        self.runner,
+                        &step.expect,
+                        output,
+                        step.line,
+                        &describe_step(step),
+                    )
                 }
                 Some(name) => self.spawn(name, step),
             },
-            Item::Advance { line, .. } => Err(format!("line {line}: `step` needs the rust runner")),
-            Item::Wait { line, task, expect } => {
+            Item::Advance { line, .. } | Item::Cancel { line, .. } => {
+                unreachable!("line {line}: the runner skips a test with this item")
+            }
+            Item::Wait {
+                line, task, expect, ..
+            } => {
                 let output = self.wait(task, *line)?;
-                check(self.runner, expect, output)
-                    .map_err(|message| step_error(*line, &format!("wait {task}"), message))
+                check(self.runner, expect, output, *line, &format!("wait {task}"))
             }
             Item::Interleave { line, steps } => {
                 for step in steps {
@@ -111,29 +128,32 @@ impl Env<'_> {
         }
     }
 
-    fn spawn(&mut self, name: &str, step: &Step) -> Result<(), String> {
+    fn spawn(&mut self, name: &str, step: &Step) -> Result<(), Failure> {
         if let Some(task) = self.tasks.get(name) {
             return Err(format!(
                 "line {}: task `{name}` from line {} is still running: add `wait {name}` first",
                 step.line, task.line
-            ));
+            )
+            .into());
         }
         let fail = |message| step_error(step.line, &describe_step(step), message);
         let Target::Client { client, .. } = &step.target else {
-            return Err(fail("only client steps can run as tasks".to_string()));
+            return Err(fail("only client steps can run as tasks".to_string()).into());
         };
         let op = match self.operation(step).map_err(fail)? {
             Ok(op) => op,
-            Err(error) => return Err(fail(format!("  unexpected error: {error}"))),
+            Err(error) => return Err(fail(format!("  unexpected error: {error}")).into()),
         };
         let state = self.clients.get_mut(client).unwrap();
         match state
             .driver
             .request(json!({"cmd": "spawn", "task": name, "op": op}))
-            .map_err(fail)?
-        {
+            .map_err(|mut failure| {
+                failure.message = fail(failure.message);
+                failure
+            })? {
             Ok(_) => {}
-            Err(error) => return Err(fail(format!("  unexpected error: {error}"))),
+            Err(error) => return Err(fail(format!("  unexpected error: {error}")).into()),
         }
         self.tasks.insert(
             name.to_string(),
@@ -147,7 +167,7 @@ impl Env<'_> {
     }
 
     /// Waits for the task to end and removes it. Returns its result.
-    fn wait(&mut self, name: &str, line: usize) -> Result<Output, String> {
+    fn wait(&mut self, name: &str, line: usize) -> Result<Output, Failure> {
         let task = self
             .tasks
             .remove(name)
@@ -164,11 +184,14 @@ impl Env<'_> {
         state
             .driver
             .request(json!({"cmd": "wait", "task": name}))
-            .map_err(|message| step_error(line, &format!("wait {name}"), message))
+            .map_err(|mut failure| {
+                failure.message = step_error(line, &format!("wait {name}"), failure.message);
+                failure
+            })
     }
 
     /// Runs a step that is not a task. An `Err` tells that a driver is broken.
-    fn run_step(&mut self, step: &Step) -> Result<Output, String> {
+    fn run_step(&mut self, step: &Step) -> Result<Output, Failure> {
         let Target::Client { client, connection } = &step.target else {
             let Command::Exec(sql) = &step.command else {
                 unreachable!("the parser allows only `exec` on the server");
@@ -177,7 +200,7 @@ impl Env<'_> {
                 .map_err(|e| format!("{e:#}")));
         };
         match &step.command {
-            Command::Init { ungated } => {
+            Command::Init(options) => {
                 if self.clients.contains_key(client) {
                     return Ok(Err(format!("client `{client}` is already open")));
                 }
@@ -188,7 +211,7 @@ impl Env<'_> {
                     "path": path.to_string_lossy(),
                     "url": format!("http://127.0.0.1:{}", self.port),
                     "client_name": client,
-                    "ungated": ungated,
+                    "ungated": options.ungated,
                 }))?;
                 if let Err(error) = output {
                     return Ok(Err(format!("failed to open client `{client}`: {error}")));
@@ -255,8 +278,11 @@ impl Env<'_> {
             Command::Sync => json!({"cmd": "sync"}),
             Command::Checkpoint => json!({"cmd": "checkpoint"}),
             Command::Reopen => json!({"cmd": "reopen"}),
-            Command::Init { .. } | Command::Close => {
+            Command::Init(_) | Command::Close => {
                 unreachable!("`init` and `close` have their own requests")
+            }
+            Command::Backup(_) | Command::Restore(_) => {
+                unreachable!("the runner skips a test with `backup` or `restore`")
             }
         }))
     }
@@ -321,7 +347,7 @@ impl Driver {
 
     /// Sends a request and returns the result that the driver gives. An `Err` tells that
     /// the driver is broken: it exited, wrote a bad response or did not respond in time.
-    fn request(&mut self, mut request: Json) -> Result<Output, String> {
+    fn request(&mut self, mut request: Json) -> Result<Output, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         request["id"] = json!(id);
@@ -335,24 +361,26 @@ impl Driver {
             return Err(self.broken(&format!("cannot write a request: {error}")));
         }
         let deadline = Instant::now() + self.timeout;
-        let line =
-            loop {
-                match self
-                    .lines
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    Ok(line) if line.trim().is_empty() => continue,
-                    Ok(line) => break line,
-                    Err(RecvTimeoutError::Timeout) => {
-                        return Err(self
-                            .broken(&format!("no response to `{request}` in {:?}", self.timeout)));
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(self
-                            .broken(&format!("stdout ended before the response to `{request}`")));
-                    }
+        let line = loop {
+            match self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) if line.trim().is_empty() => continue,
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut failure =
+                        self.broken(&format!("no response to `{request}` in {:?}", self.timeout));
+                    failure.kind = FailureKind::Hang;
+                    return Err(failure);
                 }
-            };
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.broken(&format!("stdout ended before the response to `{request}`"))
+                    );
+                }
+            }
+        };
         tracing::info!("synctest: driver `{}` -> {line}", self.name);
         let response: Json = serde_json::from_str(&line)
             .map_err(|e| self.broken(&format!("bad response `{line}`: {e}")))?;
@@ -388,7 +416,7 @@ impl Driver {
     }
 
     /// Describes a broken driver, with its exit status and the end of its stderr.
-    fn broken(&mut self, message: &str) -> String {
+    fn broken(&mut self, message: &str) -> Failure {
         let status = match self.child.try_wait() {
             Ok(Some(status)) => format!(" (driver exited: {status})"),
             _ => String::new(),
@@ -396,9 +424,12 @@ impl Driver {
         let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
         let lines: Vec<&str> = stderr.lines().collect();
         let tail = lines[lines.len().saturating_sub(20)..].join("\n    ");
-        format!(
-            "driver of client `{}`: {message}{status}\n  end of stderr ({}.driver.log):\n    {tail}",
-            self.name, self.name
+        Failure::new(
+            FailureKind::Crash,
+            format!(
+                "driver of client `{}`: {message}{status}\n  end of stderr ({}.driver.log):\n    {tail}",
+                self.name, self.name
+            ),
         )
     }
 }

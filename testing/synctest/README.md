@@ -44,6 +44,8 @@ With `--runner js` or `--runner go`, the driver of the SDK runs the client steps
 runner keeps the `server` steps and the checks. These rules are different:
 
 - A test with `step` is skipped: the runner cannot advance a task in a driver by yields.
+  A test with `cancel`, `backup`, `restore`, `init from` or a sync option of `init` is
+  skipped too.
 - A task is a request that the driver runs in the background until `wait`. The driver
   picks the order of the tasks. Thus a test with `interleave` runs one time, not
   `--max-schedules` times: a second run is not a new schedule. At the end of the block,
@@ -92,7 +94,7 @@ Client and connection names start with a letter and contain letters, digits, `_`
 
 | Command | Meaning | Result |
 |---------|---------|--------|
-| `init [ungated]` | Create the client and bootstrap it from the server. With `ungated`, the connections of the client do not check the sync busy gate of the SDK, as in the JavaScript binding, so their statements run while a sync operation runs. `reopen` keeps the option. | no rows |
+| `init [ungated] [from <path>] [options]` | Create the client and bootstrap it from the server. With `ungated`, the connections of the client do not check the sync busy gate of the SDK, as in the JavaScript binding, so their statements run while a sync operation runs. `reopen` keeps the options. See [Init options](#init-options). | no rows |
 | `exec <sql>;` | Run SQL. The SQL can continue on the next lines and ends at a line that ends with `;`. On a client, several statements are allowed when the step has no `expect` with rows. On the server, give one statement per step. | the rows of the statement |
 | `pull` | Pull changes from the server. | `true` if changes were applied, else `false` |
 | `push` | Push local changes to the server. | no rows |
@@ -100,9 +102,24 @@ Client and connection names start with a letter and contain letters, digits, `_`
 | `checkpoint` | Run a sync checkpoint. | no rows |
 | `reopen` | Close the client and all its connections, then open it again from its local files. | no rows |
 | `<client>.<connection> close` | Close one connection. An open transaction on it is rolled back. | no rows |
+| `backup <name>` | Close the client, copy all its local files (database, WAL and sync metadata) to the backup `<name>`, then open it again. | no rows |
+| `restore <name>` | Close the client, replace its local files with the backup `<name>`, then open it again. The backup must come from the same client. | no rows |
 
-`pull`, `push`, `sync`, `checkpoint` and `reopen` apply to the whole client, so they take no
-connection name.
+`pull`, `push`, `sync`, `checkpoint`, `reopen`, `backup` and `restore` apply to the whole
+client, so they take no connection name.
+
+### Init options
+
+Only the `rust` runner supports these options.
+
+| Option | Meaning |
+|--------|---------|
+| `from <path>` | Before the client opens, copy the file `<path>` and its `-wal` file (if it exists) to the database of the client. The path is relative to the `.synctest` file. The sync engine then opens a database that has no sync metadata. |
+| `pull_bytes_threshold=N` | Set the pull bytes threshold of the sync engine. |
+| `partial_bootstrap_strategy_prefix=N` | Partial sync: bootstrap the first `N` bytes of the database. |
+| `partial_bootstrap_strategy_query="SQL"` | Partial sync: bootstrap the pages that the query reads. |
+| `partial_bootstrap_segment_size=N` | Partial sync: the segment size. Needs a strategy. |
+| `partial_bootstrap_prefetch` | Partial sync: prefetch pages. Needs a strategy. |
 
 ### Expectations
 
@@ -161,7 +178,10 @@ expect {
 }
 ```
 
-`init`, `reopen`, `close` and `server` steps cannot be tasks. A client cannot open a
+`cancel p` drops the task `p` at its current yield, as an app that drops a future. Only the
+`rust` runner supports `cancel`.
+
+`init`, `reopen`, `close`, `backup`, `restore` and `server` steps cannot be tasks. A client cannot open a
 connection while one of its sync operations runs, so open connections before.
 
 `interleave { ... }` starts the tasks in the block and runs them to their ends. The test
@@ -185,6 +205,49 @@ SQL lines that are indented deeper than the step belong to its `exec`.
 The server database starts in WAL mode. To test MVCC, make the first step
 `server exec PRAGMA journal_mode = 'mvcc';`. Clients then bootstrap into MVCC, and their
 pulls get the logical log of the server, not pages. See `tests/mvcc-logical.synctest`.
+
+### Issue reproducers
+
+A test with `@issue N` reproduces the open issue `N`. It passes while the issue reproduces,
+and fails when the issue is fixed. Put these tests in `tests/issues/`.
+
+```
+@issue 1234
+test pull-loses-row {
+    a init
+    a pull
+    a exec SELECT * FROM t;
+    expect {          # the correct result
+        1|a
+    }
+    current {         # optional: the result while the issue is open
+    }
+}
+```
+
+The `expect` blocks give the correct results. A `current` block after a step or a `wait`
+gives the result of that step while the issue is open: `current { rows }`,
+`current unordered { rows }`, `current error { regex }`, `current crash` or
+`current hang`. A step can have several `current` blocks, and a block can have a runner
+tag: `current [js] {`.
+
+The runner runs the steps until the first step whose result does not match its `expect`:
+
+- If the step has a `current` block that applies to the runner, the result must match one
+  of them. Then the issue reproduces. If not, the test fails and shows the result, the
+  `expect` blocks and the `current` blocks.
+- If the step has no `current` block, any wrong result reproduces the issue.
+- A crash (a panic or an exit of the server or driver) or a hang (no end in
+  `--step-timeout`) reproduces the issue, except when the step records only the other one
+  (`current hang` for a crash, `current crash` for a hang).
+- If all steps match, the test fails with `issue #N fixed`. Remove `@issue` and move the
+  test to `tests/`.
+
+In an `interleave` test, the issue reproduces if one schedule reproduces it. A test cannot
+have both `@issue` and `@skip`, and a `current` block needs `@issue`.
+
+A test that reproduces its issue prints `ISSUE`, and the summary counts it as passed:
+`5 passed (2 known issue), 0 failed, 1 skipped`.
 
 ## Limits
 

@@ -26,4 +26,5 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 turso_core = { workspace = true, features = ["io_memory_yield"] }
 turso_parser = { workspace = true }
 turso_sdk_kit = { workspace = true }
+turso_sync_engine = { workspace = true }
 turso_sync_sdk_kit = { workspace = true }
