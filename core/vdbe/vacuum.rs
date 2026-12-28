@@ -1245,20 +1245,31 @@ enum CheckpointLockCleanup {
     AbortCheckpoint,
 }
 
-struct MvccVacuumGuard {
+/// Holds the gate of [`MvStore::try_begin_vacuum_gate`] until it is dropped, or for ever after
+/// [`Self::discard_store`].
+pub(super) struct MvccVacuumGuard {
     connection: Arc<Connection>,
     mv_store: Arc<MvStore>,
     connection_demoted: bool,
+    store_discarded: bool,
 }
 
 impl MvccVacuumGuard {
-    fn acquire(connection: Arc<Connection>, mv_store: Arc<MvStore>) -> Result<Self> {
+    pub(super) fn acquire(connection: Arc<Connection>, mv_store: Arc<MvStore>) -> Result<Self> {
         mv_store.try_begin_vacuum_gate()?;
         Ok(Self {
             connection,
             mv_store,
             connection_demoted: false,
+            store_discarded: false,
         })
+    }
+
+    /// Makes the drop remove the store from the database instead of releasing the gate. Another
+    /// thread can still have a handle to the store. A begin there returns `Busy`, and the retry
+    /// uses the current store of the database.
+    pub(super) fn discard_store(&mut self) {
+        self.store_discarded = true;
     }
 
     fn demote_connection(&mut self) {
@@ -1276,7 +1287,11 @@ impl Drop for MvccVacuumGuard {
         if self.connection_demoted && self.connection.is_mvcc_bootstrap_connection() {
             self.connection.promote_to_regular_connection();
         }
-        self.mv_store.release_vacuum_gate();
+        if self.store_discarded {
+            self.connection.db.mv_store.store(None);
+        } else {
+            self.mv_store.release_vacuum_gate();
+        }
     }
 }
 

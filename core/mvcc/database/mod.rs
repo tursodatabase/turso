@@ -4728,7 +4728,7 @@ enum CheckpointGate {
     Free,
     /// A passive checkpoint. Transactions can begin.
     Checkpoint,
-    /// VACUUM. No transaction can begin.
+    /// VACUUM, or the switch from MVCC to WAL. No transaction can begin.
     Vacuum,
 }
 
@@ -5229,9 +5229,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         stale.len()
     }
 
-    /// Acquire MVCC's stop-the-world gate for VACUUM.
+    /// Acquire MVCC's stop-the-world gate for VACUUM, or for the end of the switch from MVCC
+    /// to WAL.
     ///
-    /// While VACUUM holds the gate, no MVCC transaction is active, none can
+    /// While the caller holds the gate, no MVCC transaction is active, none can
     /// start, and no checkpoint runs. Returns `Busy` if a transaction or a
     /// checkpoint is active.
     ///
@@ -5286,8 +5287,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .store(CheckpointGate::Free as u8, Ordering::Release);
     }
 
-    /// Whether VACUUM runs. A begin calls this under the clock lock before it adds its
-    /// transaction to `txs`, because VACUUM claims the gate under the same lock.
+    /// Whether VACUUM or the switch from MVCC to WAL holds the gate. A begin calls this under
+    /// the clock lock before it adds its transaction to `txs`, because the gate is claimed
+    /// under the same lock.
     fn is_vacuum_running(&self) -> bool {
         self.checkpoint_gate.load(Ordering::Acquire) == CheckpointGate::Vacuum as u8
     }

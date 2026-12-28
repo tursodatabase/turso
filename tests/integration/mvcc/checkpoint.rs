@@ -28,7 +28,7 @@ use turso_core::mvcc::yield_points::{FailureInjector, YieldInjector, YieldPoint}
 use turso_core::mvcc::MvccClock;
 use turso_core::state_machine::{StateTransition, TransitionResult};
 use turso_core::sync::Mutex;
-use turso_core::vdbe::execute::TransactionYieldPoint;
+use turso_core::vdbe::execute::{JournalModeYieldPoint, TransactionYieldPoint};
 use turso_core::{
     CheckpointMode, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, MemoryYieldIO,
     OpenFlags, SessionRole, Statement, StatementStatusCounter, StepResult, Value,
@@ -7438,7 +7438,292 @@ fn checkpoint_created_before_vacuum_compacts_sequence_at_its_new_root_page() {
     }
 }
 
-/// When the write of page 1 fails, the database stays in WAL mode, and the
+/// After its checkpoint, `PRAGMA journal_mode = 'wal'` writes page 1 and drops the MV store. A
+/// VACUUM in between moved the root pages, and the old page 1 swapped `b` and `e`. A commit in
+/// between was lost.
+#[test]
+fn journal_mode_wal_keeps_other_connections_out_after_its_checkpoint() {
+    for passive in [false, true] {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("vacuum.db");
+        let path = path.to_str().unwrap();
+        let rows = |values: &[i64]| -> Vec<Vec<Value>> {
+            values.iter().map(|x| vec![Value::from_i64(*x)]).collect()
+        };
+        {
+            let db = open_db_with_meta_table_after_user_tables(path, passive);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let assert_closed = || {
+                for sql in [
+                    "VACUUM",
+                    "INSERT INTO b VALUES (9)",
+                    "PRAGMA wal_checkpoint(TRUNCATE)",
+                ] {
+                    let result = conn.execute(sql);
+                    assert!(
+                        matches!(result, Err(LimboError::Busy)),
+                        "passive: {passive}, {sql}: {result:?}"
+                    );
+                }
+            };
+            let (_other, pragma, _io) =
+                pause_journal_mode_wal(&db, JournalModeYieldPoint::BeforeUpdateHeader.point());
+            assert_closed();
+            // An abandoned switch opens the store again.
+            drop(pragma);
+            conn.execute("INSERT INTO b VALUES (1)").unwrap();
+
+            let old_store = store(&conn);
+            let (_other, mut pragma, io) =
+                pause_journal_mode_wal(&db, JournalModeYieldPoint::BeforeUpdateHeader.point());
+            assert_closed();
+            // A crash here leaves a database in MVCC mode that has every commit.
+            let crashed = temp_dir.path().join("crashed.db");
+            let crashed = crashed.to_str().unwrap();
+            for suffix in ["", "-wal", "-log"] {
+                if std::path::Path::new(&format!("{path}{suffix}")).exists() {
+                    std::fs::copy(format!("{path}{suffix}"), format!("{crashed}{suffix}")).unwrap();
+                }
+            }
+            let recovered = open_vacuum_db(crashed, passive);
+            let recovered = recovered
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            assert_eq!(get_rows(&recovered, "SELECT x FROM b"), rows(&[1]));
+            assert_eq!(
+                get_rows(&recovered, "PRAGMA journal_mode")[0][0].to_string(),
+                "mvcc"
+            );
+            step_until_done(&mut pragma, &io, "PRAGMA journal_mode = 'wal'");
+
+            // A thread that got the store before the switch cannot commit to it.
+            let result = old_store.begin_tx(conn.get_pager());
+            assert!(matches!(result, Err(LimboError::Busy)), "{result:?}");
+            conn.execute("INSERT INTO b VALUES (2)").unwrap();
+            assert_eq!(get_rows(&conn, "SELECT x FROM b"), rows(&[1, 2]));
+        }
+
+        let db = open_vacuum_db(path, passive);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+            "wal"
+        );
+        assert_eq!(get_rows(&conn, "SELECT x FROM b"), rows(&[1, 2]));
+        assert_eq!(get_rows(&conn, "SELECT * FROM e"), Vec::<Vec<Value>>::new());
+        assert_integrity_ok(&conn);
+    }
+}
+
+/// Other connections can work while the passive checkpoint of `PRAGMA journal_mode = 'wal'`
+/// collects rows, and between any checkpoint and the closing of the MV store. The switch must
+/// use the page 1 that a VACUUM wrote there, and return Busy if it would lose a transaction.
+#[test]
+fn journal_mode_wal_returns_busy_if_it_would_lose_a_transaction() {
+    let close = JournalModeYieldPoint::BeforeCloseMvStore.point();
+    let collect = CheckpointYieldPoint::BeforeCollectTableRows.point();
+    let insert = "INSERT INTO b VALUES (1)";
+    for (passive, point, statements, busy) in [
+        (false, close, &["VACUUM"][..], false),
+        (true, close, &["VACUUM"], false),
+        (false, close, &[insert], true),
+        (true, close, &[insert], true),
+        (false, close, &["VACUUM", insert], true),
+        (true, close, &["VACUUM", insert], true),
+        // The commit is only in the WAL.
+        (
+            true,
+            close,
+            &[insert, "PRAGMA wal_checkpoint(PASSIVE)"],
+            true,
+        ),
+        (false, close, &["BEGIN", insert], true),
+        (true, close, &["BEGIN", insert], true),
+        (true, collect, &[insert], true),
+        (true, collect, &["BEGIN", insert], true),
+    ] {
+        let context = format!("passive: {passive}, {point:?}, {statements:?}");
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("vacuum.db");
+        let path = path.to_str().unwrap();
+        {
+            let db = open_db_with_meta_table_after_user_tables(path, passive);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let (other, mut pragma, _io) = pause_journal_mode_wal(&db, point);
+            for sql in statements {
+                conn.execute(sql).unwrap();
+            }
+            let result = pragma.run_ignore_rows();
+            if busy {
+                assert!(
+                    matches!(result, Err(LimboError::Busy)),
+                    "{context}: {result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
+            drop(pragma);
+            if !conn.get_auto_commit() {
+                conn.execute("COMMIT").unwrap();
+            }
+            if !statements.contains(&insert) {
+                conn.execute(insert).unwrap();
+            }
+            other.execute("PRAGMA journal_mode = 'wal'").unwrap();
+        }
+
+        let db = open_vacuum_db(path, passive);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+            "wal",
+            "{context}"
+        );
+        assert_eq!(
+            get_rows(&conn, "SELECT x FROM b"),
+            vec![vec![Value::from_i64(1)]],
+            "{context}"
+        );
+        assert_eq!(
+            get_rows(&conn, "SELECT * FROM e"),
+            Vec::<Vec<Value>>::new(),
+            "{context}"
+        );
+        assert_integrity_ok(&conn);
+    }
+}
+
+/// When `PRAGMA journal_mode = 'wal'` is dropped after it submitted its write of page 1, the file
+/// says WAL. The MV store must then stay closed, because a commit to its log is lost.
+#[test]
+fn journal_mode_wal_dropped_at_any_io_keeps_later_commits() {
+    for passive in [false, true] {
+        let mut modes = Vec::new();
+        for steps in 1.. {
+            let context = format!("passive: {passive}, dropped after {steps} steps");
+            let path = format!("journal-mode-wal-dropped-{passive}-{steps}.db");
+            let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+            let db = open_vacuum_db_with_io(io.clone(), &path, passive);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+            let other = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let mut pragma = other.prepare("PRAGMA journal_mode = 'wal'").unwrap();
+            let mut finished = false;
+            for step in 0..steps {
+                if step > 0 {
+                    io.step().unwrap();
+                }
+                match pragma.step().unwrap() {
+                    StepResult::IO | StepResult::Yield => {}
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            drop(pragma);
+            if finished {
+                break;
+            }
+            modes.push(assert_later_commits_survive(
+                io, &path, passive, db, conn, other, &context,
+            ));
+        }
+        // The drops covered the switch before and after its write of page 1.
+        modes.dedup();
+        assert_eq!(modes, ["mvcc", "wal"], "passive: {passive}");
+    }
+}
+
+/// When the write of page 1 fails, the file can say MVCC or WAL. Later commits must survive in
+/// the two cases. Here the file still says MVCC. The reported mode must be the mode in use, and
+/// the next switch must complete, to WAL or back to MVCC.
+#[test]
+fn journal_mode_wal_with_failed_header_write_can_be_repaired() {
+    for passive in [false, true] {
+        for failures in [1, 2] {
+            for retry in [None, Some("wal"), Some("mvcc")] {
+                let context = format!("passive: {passive}, failures: {failures}, retry: {retry:?}");
+                let path =
+                    format!("journal-mode-wal-failed-write-{passive}-{failures}-{retry:?}.db");
+                let limit = Arc::new(AtomicU64::new(u64::MAX));
+                let io: Arc<dyn IO> = Arc::new(CapacityIo {
+                    inner: Arc::new(MemoryYieldIO::new()),
+                    db_path: path.clone(),
+                    limit: limit.clone(),
+                    short_write: false,
+                });
+                let db = open_vacuum_db_with_io(io.clone(), &path, passive);
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                conn.execute("CREATE TABLE t(x)").unwrap();
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+                let (other, mut pragma, _io) =
+                    pause_journal_mode_wal(&db, JournalModeYieldPoint::BeforeUpdateHeader.point());
+                limit.store(0, Ordering::SeqCst);
+                let result = pragma.run_ignore_rows();
+                assert!(
+                    matches!(result, Err(LimboError::CompletionError(_))),
+                    "{context}: {result:?}"
+                );
+                drop(pragma);
+                for _ in 1..failures {
+                    let result = other.execute("PRAGMA journal_mode = 'wal'");
+                    assert!(
+                        matches!(result, Err(LimboError::CompletionError(_))),
+                        "{context}: {result:?}"
+                    );
+                }
+                limit.store(u64::MAX, Ordering::SeqCst);
+
+                let assert_mode = |expected: &str| {
+                    for c in [&conn, &other] {
+                        let mode = get_rows(c, "PRAGMA journal_mode")[0][0].to_string();
+                        assert_eq!(mode, expected, "{context}");
+                        let begin = c.execute("BEGIN CONCURRENT");
+                        assert_eq!(begin.is_ok(), expected == "mvcc", "{context}: {begin:?}");
+                        if begin.is_ok() {
+                            c.execute("COMMIT").unwrap();
+                        }
+                    }
+                };
+                assert_mode("wal");
+                if let Some(mode) = retry {
+                    // This commit is in the WAL when the next switch starts.
+                    conn.execute("INSERT INTO t VALUES (0)").unwrap();
+                    conn.execute("DELETE FROM t WHERE x = 0").unwrap();
+                    other
+                        .execute(format!("PRAGMA journal_mode = '{mode}'"))
+                        .expect(&context);
+                    assert_mode(mode);
+                }
+                let mode =
+                    assert_later_commits_survive(io, &path, passive, db, conn, other, &context);
+                assert_eq!(mode, retry.unwrap_or("mvcc"), "{context}");
+            }
+        }
+    }
+}
+
+/// The opposite switch: when its write of page 1 fails, the database stays in WAL mode, and the
 /// next switch to MVCC must complete.
 #[test]
 fn journal_mode_mvcc_with_failed_header_write_can_be_repeated() {
