@@ -1529,6 +1529,152 @@ pub(crate) fn columns_of_view(
     columns.flat_columns()
 }
 
+/// Whether a SELECT reads each CTE of `with_clause`, the WITH clause of
+/// `select`: the body of `select`, or the SELECT of a CTE that a SELECT
+/// reads. SQLite resolves the names of a CTE only when a SELECT reads it. So
+/// the checks of a trigger before ALTER TABLE leave out a CTE that no SELECT
+/// reads, also when only a CTE inside it that no SELECT reads names it.
+pub(crate) fn read_ctes(
+    rules: &dyn IdentRules,
+    select: &ast::Select,
+    with_clause: &ast::With,
+) -> Vec<bool> {
+    let mut body = select.clone();
+    body.with = None;
+    let mut tables = WithClauseTables::new(rules, with_clause);
+    tables.body = tables_resolved(rules, &body);
+    tables.read()
+}
+
+/// The names of the tables that each part of a SELECT with a WITH clause
+/// reads without a database name, as SQLite resolves them.
+struct WithClauseTables {
+    /// The names of the CTEs of the WITH clause.
+    names: Vec<String>,
+    /// The tables that the SELECT of each CTE reads.
+    ctes: Vec<HashSet<String>>,
+    /// The tables that the body of the SELECT reads.
+    body: HashSet<String>,
+}
+
+impl WithClauseTables {
+    /// The tables of the CTEs of `with`, with no tables of the body yet.
+    /// It walks the SELECT of each CTE once.
+    fn new(rules: &dyn IdentRules, with: &ast::With) -> Self {
+        Self {
+            names: with
+                .ctes
+                .iter()
+                .map(|cte| normalize_ident(rules, cte.tbl_name.as_str()))
+                .collect(),
+            ctes: with
+                .ctes
+                .iter()
+                .map(|cte| tables_resolved(rules, &cte.select))
+                .collect(),
+            body: HashSet::default(),
+        }
+    }
+
+    /// Whether a SELECT reads each CTE: the body, or the SELECT of a CTE
+    /// that a SELECT reads.
+    fn read(&self) -> Vec<bool> {
+        let mut read = vec![false; self.names.len()];
+        let mut pending = vec![&self.body];
+        while let Some(tables) = pending.pop() {
+            for (index, name) in self.names.iter().enumerate() {
+                if !read[index] && tables.contains(name) {
+                    read[index] = true;
+                    pending.push(&self.ctes[index]);
+                }
+            }
+        }
+        read
+    }
+
+    /// The tables that the SELECT reads: those of its body and of the CTEs
+    /// that a SELECT reads. A name of one of its CTEs is not a table.
+    fn into_tables(self) -> impl Iterator<Item = String> {
+        let read = self.read();
+        let Self { names, ctes, body } = self;
+        let read_ctes = ctes
+            .into_iter()
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .flat_map(|(tables, _)| tables);
+        body.into_iter()
+            .chain(read_ctes)
+            .filter(move |table| !names.contains(table))
+    }
+}
+
+/// The names of the tables that `select` reads without a database name, as
+/// SQLite resolves its names. A name of a CTE of a WITH clause in `select`
+/// is not a table. SQLite does not resolve a CTE that no SELECT reads, so
+/// the tables that only such a CTE reads are not read. The walk visits each
+/// part of `select` once, so that its time does not grow with each WITH
+/// clause inside another.
+fn tables_resolved(rules: &dyn IdentRules, select: &ast::Select) -> HashSet<String> {
+    let mut walk = ResolvedTables {
+        rules,
+        tables: HashSet::default(),
+        with_clauses: Vec::new(),
+    };
+    visit_select(select, &mut walk).expect("collecting the tables of a query cannot fail");
+    walk.tables
+}
+
+/// The visitor of [tables_resolved].
+struct ResolvedTables<'a> {
+    rules: &'a dyn IdentRules,
+    /// The tables that the SELECT reads outside its WITH clauses.
+    tables: HashSet<String>,
+    /// The tables of each WITH clause that the walk is in, the innermost
+    /// last. The walk adds the tables of the body of its SELECT.
+    with_clauses: Vec<WithClauseTables>,
+}
+
+impl AstVisitor for ResolvedTables<'_> {
+    fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
+        Ok(WalkControl::Continue)
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        // Only a name without a database name can name a CTE.
+        if name.namespace.is_none() {
+            let table = normalize_ident(self.rules, name.name.as_str());
+            match self.with_clauses.last_mut() {
+                Some(with_clause) => with_clause.body.insert(table),
+                None => self.tables.insert(table),
+            };
+        }
+        Ok(())
+    }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        self.with_clauses
+            .push(WithClauseTables::new(self.rules, with));
+    }
+
+    // WithClauseTables::new walked the SELECT of each CTE, so the walk does
+    // not visit it again.
+    fn ctes_to_visit(&mut self, _select: &ast::Select, with: &ast::With) -> Option<Vec<bool>> {
+        Some(vec![false; with.ctes.len()])
+    }
+
+    fn leave_with(&mut self) {
+        let with_clause = self
+            .with_clauses
+            .pop()
+            .expect("enter_with added the tables of the WITH clause");
+        let tables = with_clause.into_tables();
+        match self.with_clauses.last_mut() {
+            Some(outer) => outer.body.extend(tables),
+            None => self.tables.extend(tables),
+        }
+    }
+}
+
 /// The tables `select` reads, each with the namespace it is written
 /// with, if any: the tables of its FROM clauses, and the table of each
 /// `x IN t`, which SQLite reads as `x IN (SELECT * FROM t)`. A name that is

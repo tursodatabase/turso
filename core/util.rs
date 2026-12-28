@@ -1748,6 +1748,14 @@ pub trait AstVisitor {
     /// After the SELECT whose WITH clause `enter_with` reported.
     fn leave_with(&mut self) {}
 
+    /// For each CTE of `with`, the WITH clause of `select`, whether the walk
+    /// visits its SELECT. With None, the default, the walk visits each CTE.
+    /// SQLite resolves the names of a CTE only when a SELECT reads it (see
+    /// [crate::schema::view::read_ctes]).
+    fn ctes_to_visit(&mut self, _select: &ast::Select, _with: &ast::With) -> Option<Vec<bool>> {
+        None
+    }
+
     /// Visit in SQLite's name resolution order: each query level's FROM
     /// clause before its SELECT list, and the left operand of `IN (SELECT ...)`
     /// before the subquery. Off by default: the walk visits in source order so
@@ -2406,8 +2414,13 @@ where
 pub(crate) fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V) -> Result<()> {
     if let Some(with) = &select.with {
         visitor.enter_with(with);
+        let visit = visitor.ctes_to_visit(select, with);
+        for (index, cte) in with.ctes.iter().enumerate() {
+            if visit.as_ref().is_none_or(|visit| visit[index]) {
+                visit_select(&cte.select, visitor)?;
+            }
+        }
     }
-    visit_with(select.with.as_ref(), visitor)?;
 
     visit_one_select(&select.body.select, visitor)?;
     for compound in &select.body.compounds {
