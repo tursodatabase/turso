@@ -321,15 +321,16 @@ impl PageInner {
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
-        u16::from_be_bytes([buf[pos], buf[pos + 1]])
+        // One slice, and so one bounds check and one load.
+        let bytes = &self.as_ptr()[pos..pos + 2];
+        u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
-        u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+        let bytes = &self.as_ptr()[pos..pos + 4];
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
