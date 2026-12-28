@@ -1,14 +1,14 @@
 //! Bytecode that writes rows of `sqlite_schema`, and the schema that its rows describe.
 
 use crate::ast;
-use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
+use crate::dialect::catalog::{SchemaExpression, StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
     CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, Dialect, DropIndex,
     DropSequence, DropTable, DropTrigger, DropView, SchemaStateRow, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
+use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
@@ -136,6 +136,18 @@ impl Catalog for SqliteCatalog {
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
         schema.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
+    }
+
+    /// SQLite saves only the SQL text of an expression, and never a tree. So the answer
+    /// is always None.
+    fn stored_analysis(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _expression: SchemaExpression<'_>,
+    ) -> Option<ast::Expr> {
+        None
     }
 
     /// Builds each object from the text of its row, which the dialect of `connection`

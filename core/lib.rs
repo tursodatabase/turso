@@ -149,8 +149,8 @@ pub use dialect::{
     CreateVirtualTable, Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks,
     DialectTyper, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
     DropTrigger, DropView, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog, StateRows, StatementTimes,
-    StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
+    RenameTable, RewrittenTrigger, RewrittenView, SchemaExpression, SqliteCatalog, StateRows,
+    StatementTimes, StoredSchema, StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{
