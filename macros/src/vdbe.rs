@@ -66,7 +66,9 @@
 //! `cursor.scan().rev_if(true)` starts at the last row, and
 //! `cursor.scan().first()` gives only the first row, so the body runs one
 //! time or not at all. `cursor.row_at(rowid)` gives the row of a table
-//! that has this rowid, or no row. `for i in 0..n` is a Rust loop: the code gets the
+//! that has this rowid, or no row. `rowset(r)` gives the rowids of the
+//! RowSet in the register `r`, and the loop variable is a value, not a
+//! row. `for i in 0..n` is a Rust loop: the code gets the
 //! body one time for each `i`, and the program has no loop for it.
 //!
 //! Jumps. `labels` declares labels, `name:` puts a label before the next
@@ -555,6 +557,16 @@ impl Stmt {
             Self::For { row, source, body } => {
                 let text = row.to_string();
                 let body = body.generate();
+                // A range is a Rust loop. The code gets the body one time
+                // for each item, and the program has no loop.
+                if matches!(**source, syn::Expr::Range(_)) {
+                    return quote! {
+                        #[allow(unused_variables)]
+                        for #row in #source {
+                            __code.push(#tree::Stmt::Block(#body));
+                        }
+                    };
+                }
                 quote! {
                     __code.push(#tree::LoopSource::build(
                         #source,
