@@ -105,9 +105,9 @@ use crate::functions::error::{
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_UNDEFINED_FUNCTION,
 };
 use crate::functions::lsyscache::{
-    format_type_be, format_type_extended, get_array_type, get_element_type, get_type_io_data,
-    lookup_type_cache, FmgrInfo, IOFuncSelector, TypeCacheEntry, FLOAT8OID,
-    FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
+    format_type_be, format_type_extended, get_array_type, get_element_type,
+    get_type_binary_input_info, get_type_io_data, lookup_type_cache, FmgrInfo, IOFuncSelector,
+    TypeCacheEntry, FLOAT8OID, FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
 };
 use crate::functions::pqformat::Message;
 use crate::functions::session::Session;
@@ -817,17 +817,8 @@ fn array_recv_internal(
     let nitems = array_get_n_items(dim)? as usize;
     array_check_bounds(dim, l_bound)?;
 
-    let io = get_type_io_data(call.session(), element_type, IOFuncSelector::Receive)?;
-    if io.func == INVALID_OID {
-        return Err(ereport(
-            ERRCODE_UNDEFINED_FUNCTION,
-            format!(
-                "no binary input function available for type {}",
-                format_type_be(call.session(), element_type)?
-            ),
-        ));
-    }
-    let receiveproc = FmgrInfo::new(call, io.func, INVALID_OID);
+    let (typreceive, typioparam) = get_type_binary_input_info(call.session(), element_type)?;
+    let receiveproc = FmgrInfo::new(call, typreceive, INVALID_OID);
 
     if nitems == 0 {
         return Ok(construct_empty_array(element_type));
@@ -857,8 +848,7 @@ fn array_recv_internal(
         // the bytes as a blob and does not say how many it read, so this
         // check is not made. A receive function that returns the number of
         // bytes it read replaces this.
-        let value =
-            receiveproc.call(&[element, datum::oid(io.typioparam), datum::int32(typmod)])?;
+        let value = receiveproc.call(&[element, datum::oid(typioparam), datum::int32(typmod)])?;
         values.push(if itemlen == -1 { Value::Null } else { value });
     }
     form::encode(

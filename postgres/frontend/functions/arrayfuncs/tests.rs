@@ -647,9 +647,8 @@ fn the_error_of_an_element_function_with_no_port_passes_through() {
         assert_eq!(error(call("array_send", &args)).0, "0A000");
     }
     let receive = |type_id: Oid| {
-        get_type_io_data(&FixedSession::default(), type_id, IOFuncSelector::Receive)
-            .unwrap()
-            .func
+        get_type_binary_input_info(&FixedSession::default(), type_id)
+            .map_or(INVALID_OID, |(typreceive, _)| typreceive)
     };
     if let Some(element_type) = type_with_no_port(receive) {
         // One dimension with one element of four bytes.
