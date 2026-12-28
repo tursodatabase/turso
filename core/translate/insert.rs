@@ -53,6 +53,7 @@ use crate::{
         },
         trigger_exec::{
             fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
+            UpdatedColumns,
         },
         upsert::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
@@ -1281,6 +1282,23 @@ pub(super) fn compile_insert(
         let has_upsert_do_update = upsert_actions
             .iter()
             .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }));
+        let do_update_has_triggers = upsert_actions.iter().any(|(_, _, upsert)| {
+            let UpsertDo::Set { sets, .. } = &upsert.do_clause else {
+                return false;
+            };
+            let set_column_names: Vec<_> = sets
+                .iter()
+                .flat_map(|set| set.col_names.iter().cloned())
+                .collect();
+            has_triggers_including_temp(
+                resolver,
+                namespace,
+                TriggerEvent::Update,
+                Some(UpdatedColumns::Names(&set_column_names)),
+                &btree_table,
+                connection,
+            )
+        });
         set_insert_stmt_journal_flags(
             program,
             resolver,
@@ -1292,8 +1310,8 @@ pub(super) fn compile_insert(
             has_triggers,
             &result_columns,
             has_fks,
-            has_upsert,
             has_upsert_do_update,
+            do_update_has_triggers,
             btree_table.has_autoincrement,
             notnull_col_exists,
             has_unique,

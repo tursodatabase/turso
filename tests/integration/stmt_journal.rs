@@ -936,6 +936,73 @@ fn upsert_or_replace_do_update_unique_failure_no_index_corruption(
     Ok(())
 }
 
+/// An upsert of one row has no statement journal. Its DO UPDATE arm must check
+/// all constraints before it changes an index or the table.
+#[turso_macros::test]
+fn failed_upsert_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, a TEXT UNIQUE, b INT NOT NULL CHECK (b < 9))",
+    )?;
+    conn.execute("CREATE INDEX t_b ON t(b)")?;
+    conn.execute("INSERT INTO t VALUES(1,'u1','a1',1),(2,'u2','a2',2)")?;
+    conn.execute("BEGIN")?;
+    for (set, message) in [
+        ("b = 5, a = 'a2'", "UNIQUE constraint failed: t.a"),
+        ("u = 'u3', id = 2", "UNIQUE constraint failed: t.id"),
+        ("u = 'u3', b = NULL", "NOT NULL constraint failed: t.b"),
+        ("u = 'u3', b = 10", "CHECK constraint failed: b < 9"),
+    ] {
+        let sql = format!("INSERT INTO t VALUES(9,'u1','a9',3) ON CONFLICT(u) DO UPDATE SET {set}");
+        assert!(!needs_stmt_journal(&conn, &sql), "{sql}");
+        let err = conn.execute(&sql).expect_err(&sql);
+        assert!(format!("{err}").contains(message), "{sql}: {err}");
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|u1|a1|1", "2|u2|a2|2"],
+            "{sql}"
+        );
+        assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    }
+    conn.execute(
+        "INSERT INTO t VALUES(9,'u1','a9',3) ON CONFLICT(u) DO UPDATE SET b = 8, a = 'a3'",
+    )?;
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+        vec!["1|u1|a3|8", "2|u2|a2|2"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+/// The triggers and the foreign key actions of a DO UPDATE arm run after the
+/// arm wrote its row, so an upsert of one row that has them needs a statement
+/// journal.
+#[turso_macros::test]
+fn upsert_of_one_row_undoes_its_row_after_a_trigger_error(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+    conn.execute("INSERT INTO t VALUES(1, 1, 1)")?;
+    conn.execute("CREATE TRIGGER tr AFTER UPDATE OF a ON t BEGIN SELECT RAISE(ABORT, 'no'); END")?;
+    let set_a = "INSERT INTO t VALUES(1, 2, 2) ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+    let set_b = "INSERT INTO t VALUES(1, 2, 2) ON CONFLICT(id) DO UPDATE SET b = excluded.b";
+    assert!(needs_stmt_journal(&conn, set_a));
+    // The trigger is not for this column.
+    assert!(!needs_stmt_journal(&conn, set_b));
+    conn.execute("BEGIN")?;
+    conn.execute(set_b)?;
+    let err = conn
+        .execute(set_a)
+        .expect_err("the trigger raises an error");
+    assert!(format!("{err}").contains("no"), "{err}");
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT * FROM t"), vec!["1|1|2"]);
+    Ok(())
+}
+
 /// A multi-row upsert that fails on a later row undoes the row that its DO
 /// UPDATE arm changed before, as SQLite 3.54 does. The bundled SQLite 3.50.2
 /// keeps the change, so the differential fuzzer avoids these statements (sql_gen
@@ -1222,10 +1289,15 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
             ("INSERT INTO u VALUES (1, 'a') RETURNING y", false),
             ("INSERT INTO u VALUES (1, 'a'), (2, 'b') RETURNING y", true),
             ("INSERT INTO t SELECT a, b FROM t", false),
-            // A DO UPDATE always runs with ABORT.
+            // A DO UPDATE always runs with ABORT. It checks all constraints
+            // before it writes its row, so only an earlier row needs a journal.
             (
                 "INSERT INTO k VALUES (1, 2) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
-                true,
+                false,
+            ),
+            (
+                "INSERT INTO u VALUES (1, 'a') ON CONFLICT(x) DO UPDATE SET y = excluded.y",
+                false,
             ),
             (
                 "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT(x) DO UPDATE SET y = excluded.y",
@@ -1235,7 +1307,14 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 "INSERT INTO k VALUES (1, 2), (3, 4) ON CONFLICT DO NOTHING",
                 true,
             ),
-            ("INSERT INTO u VALUES (1, 'a') ON CONFLICT DO NOTHING", true),
+            (
+                "INSERT INTO u VALUES (1, 'a') ON CONFLICT DO NOTHING",
+                false,
+            ),
+            (
+                "INSERT INTO u VALUES (1, 'a'), (2, 'b') ON CONFLICT DO NOTHING",
+                true,
+            ),
             ("INSERT OR IGNORE INTO k VALUES (1, 2), (3, 4)", false),
             ("INSERT OR FAIL INTO k VALUES (1, 2), (3, 4)", false),
             ("INSERT OR ROLLBACK INTO k VALUES (1, 2), (3, 4)", false),
@@ -1301,6 +1380,12 @@ fn foreign_key_journal_decisions() {
         ("UPDATE parent SET v = 0", true, false),
         // A new rowid can be the rowid of another row.
         ("UPDATE parent SET id = id + 1", true, true),
+        // A foreign key action changes other rows after the DO UPDATE wrote its row.
+        (
+            "INSERT INTO parent VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET id = 3",
+            true,
+            false,
+        ),
         ("DELETE FROM parent", true, false),
         ("DELETE FROM parent WHERE id = 1", true, false),
     ] {

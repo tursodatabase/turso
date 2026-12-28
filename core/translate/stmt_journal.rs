@@ -189,8 +189,8 @@ pub(super) fn set_insert_stmt_journal_flags(
     has_triggers: bool,
     returning: &[ResultSetColumn],
     has_fks: bool,
-    has_upsert: bool,
     has_upsert_do_update: bool,
+    do_update_has_triggers: bool,
     has_autoincrement: bool,
     notnull_col_exists: bool,
     has_unique: bool,
@@ -249,7 +249,10 @@ pub(super) fn set_insert_stmt_journal_flags(
             has_unique,
         );
 
-    // UPSERT is multi-write because DO UPDATE modifies an existing row.
+    // A DO UPDATE arm writes its row only after all constraint checks, like an
+    // UPDATE of one row. Its foreign key actions and its triggers can write
+    // more rows.
+    let do_update_is_multi_write = has_upsert_do_update && (has_fks || do_update_has_triggers);
     // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
     if !inserting_multiple_rows
         && !has_triggers
@@ -257,7 +260,7 @@ pub(super) fn set_insert_stmt_journal_flags(
         && !has_materialized_views
         && !has_index_method
         && !any_replace
-        && !has_upsert
+        && !do_update_is_multi_write
         && !has_autoincrement
     {
         program.set_multi_write(false);
