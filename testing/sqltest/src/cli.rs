@@ -418,6 +418,9 @@ async fn run_tests(
         eprintln!("Error: --mvcc does not work with --backend tursopg-embedded");
         return ExitCode::from(2);
     }
+    if isolate_child {
+        disable_core_dumps();
+    }
 
     // Resolve paths, trying to add .sqltest extension if missing
     let mut resolved_paths = Vec::new();
@@ -746,6 +749,30 @@ async fn run_tests(
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+/// Stop the kernel from writing a core dump when this child process or a
+/// process that it starts crashes. A core dump can take seconds, for example
+/// when the kernel sends it to apport or systemd-coredump on Linux. The parent
+/// counts that time against the file timeout, so a crash then looks like a hang.
+fn disable_core_dumps() {
+    #[cfg(unix)]
+    {
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `no_core` is a valid rlimit. A failure only keeps core dumps.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
+    }
+    // Linux ignores RLIMIT_CORE when core_pattern sends the dump to a program.
+    // A process that is not dumpable writes no core dump at all.
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_DUMPABLE takes one integer argument. A failure only keeps
+    // core dumps.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
     }
 }
 

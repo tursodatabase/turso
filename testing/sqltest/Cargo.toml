@@ -64,5 +64,9 @@ turso_pg_client = { workspace = true }
 # PostgreSQL backends.
 turso_pg_parser = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# A child of an isolated run disables its core dumps.
+libc = "0.2.172"
+
 [dev-dependencies]
 pretty_assertions = "1"

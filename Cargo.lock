@@ -6140,6 +6140,7 @@ dependencies = [
  "futures",
  "glob",
  "indicatif",
+ "libc",
  "logos",
  "miette",
  "num_cpus",
