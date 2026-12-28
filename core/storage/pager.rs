@@ -808,7 +808,14 @@ impl PageInner {
     ) -> crate::Result<(usize, usize, Option<u32>)> {
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
-        self.cell_get_raw_region_at(start, usable_size, max_local, min_local, page_type)
+        Self::cell_raw_region(
+            self.as_ptr(),
+            start,
+            usable_size,
+            max_local,
+            min_local,
+            page_type,
+        )
     }
 
     /// The region of the cell whose cell pointer holds `start`, as
@@ -817,15 +824,14 @@ impl PageInner {
     /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
     /// type for each cell to find the array.
     #[inline(always)]
-    pub(super) fn cell_get_raw_region_at(
-        &self,
+    pub(super) fn cell_raw_region(
+        buf: &[u8],
         start: usize,
         usable_size: usize,
         max_local: usize,
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
