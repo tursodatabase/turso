@@ -73,7 +73,7 @@ use compact_str::CompactString;
 use gencol::compute_generated_columns;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
-use turso_macros::turso_assert;
+use turso_macros::{turso_assert, vdbe};
 
 /// Validate anything with this insert statement that should throw an early parse error
 fn validate(
@@ -1776,63 +1776,41 @@ fn emit_rowid_generation(
         if meta.trigger_inserts_into_table {
             reload_autoincrement_state(program, meta);
         }
-        let r_max = program.alloc_register();
-
-        let dummy_reg = program.alloc_register();
-
-        program.emit_insn(Insn::NewRowid {
-            cursor: ctx.cursor_id,
-            rowid_reg: dummy_reg,
-            prev_largest_reg: r_max,
-        });
-
-        program.emit_insn(Insn::Copy {
-            src_reg: meta.r_seq,
-            dst_reg: insertion.key_register(),
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: meta.r_max_rowid,
-        });
-        program.emit_insn(Insn::MemMax {
-            dest_reg: insertion.key_register(),
-            src_reg: r_max,
-        });
-
-        let no_overflow_label = program.allocate_label();
-        let max_i64_reg = program.alloc_register();
-        program.emit_insn(Insn::Integer {
-            dest: max_i64_reg,
-            value: i64::MAX,
-        });
-        program.emit_insn(Insn::Ne {
-            lhs: insertion.key_register(),
-            rhs: max_i64_reg,
-            target_pc: no_overflow_label,
-            flags: Default::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: crate::error::SQLITE_FULL,
-            description: CompactString::const_new("database or disk is full"),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
-
-        program.preassign_label_to_next_insn(no_overflow_label);
-
-        program.emit_insn(Insn::AddImm {
-            register: insertion.key_register(),
-            value: 1,
-        });
-        program.emit_insn(Insn::Copy {
-            src_reg: insertion.key_register(),
-            dst_reg: meta.r_max_rowid,
-            extra_amount: 0,
-        });
+        let key = insertion.key_register();
+        let code = vdbe! {
+            // The new rowid is one more than the largest of: the value of
+            // sqlite_sequence, the rowids that this statement gave, and
+            // the largest rowid of the table.
+            let mut largest_in_table;
+            let unused = Insn::NewRowid {
+                cursor: ctx.cursor_id,
+                rowid_reg: _,
+                prev_largest_reg: largest_in_table,
+            };
+            reg(key) = reg(meta.r_seq);
+            Insn::MemMax { dest_reg: key, src_reg: meta.r_max_rowid };
+            Insn::MemMax { dest_reg: key, src_reg: largest_in_table };
+            let mut max_rowid;
+            max_rowid = {i64::MAX};
+            if !Insn::Ne {
+                lhs: key,
+                rhs: max_rowid,
+                target_pc: _,
+                flags: Default::default(),
+                collation: CollationSeq::for_internal_values(),
+            } {
+                Insn::Halt {
+                    constraint_info: None,
+                    err_code: crate::error::SQLITE_FULL,
+                    description: CompactString::const_new("database or disk is full"),
+                    on_error: crate::vdbe::insn::HaltAction::ABORT,
+                    description_reg: None,
+                };
+            }
+            reg(key) = reg(key) + 1;
+            reg(meta.r_max_rowid) = reg(key);
+        };
+        code.emit(program)?;
     } else {
         program.emit_insn(Insn::NewRowid {
             cursor: ctx.cursor_id,
@@ -4499,68 +4477,50 @@ fn emit_update_sqlite_sequence(
     table_name_reg: usize,
     new_key_reg: usize,
 ) -> Result<()> {
-    let record_reg = program.alloc_register();
-    let record_start_reg = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: table_name_reg,
-        dst_reg: record_start_reg,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: new_key_reg,
-        dst_reg: record_start_reg + 1,
-        extra_amount: 0,
-    });
-
     let seq_table = get_valid_sqlite_sequence_table(resolver, database_id)?;
     let affinity_str = seq_table
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
         .collect::<CompactString>();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start_reg),
-        count: to_u32(2),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: Some(affinity_str),
-    });
-
-    let update_existing_label = program.allocate_label();
-    let end_update_label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: r_seq_rowid,
-        target_pc: update_existing_label,
-    });
-
-    program.emit_insn(Insn::NewRowid {
-        cursor: seq_cursor_id,
-        rowid_reg: r_seq_rowid,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: r_seq_rowid,
-        record_reg,
-        flag: autoincrement_bookkeeping_insert_flags(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: end_update_label,
-    });
-
-    program.preassign_label_to_next_insn(update_existing_label);
-    // A trigger may have moved the cursor or removed the row since it was found.
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: r_seq_rowid,
-        record_reg,
-        flag: autoincrement_bookkeeping_insert_flags().require_seek(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-    });
-
-    program.preassign_label_to_next_insn(end_update_label);
-
+    let code = vdbe! {
+        let mut record;
+        let mut columns[2];
+        columns[0] = reg(table_name_reg);
+        columns[1] = reg(new_key_reg);
+        Insn::MakeRecord {
+            start_reg: columns,
+            count: 2,
+            dest_reg: record,
+            index_name: None,
+            affinity_str: Some(affinity_str),
+        };
+        if reg(r_seq_rowid) is null {
+            reg(r_seq_rowid) = Insn::NewRowid {
+                cursor: seq_cursor_id,
+                rowid_reg: _,
+                prev_largest_reg: 0,
+            };
+            Insn::Insert {
+                cursor: seq_cursor_id,
+                key_reg: r_seq_rowid,
+                record_reg: record,
+                flag: autoincrement_bookkeeping_insert_flags(),
+                table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
+            };
+        } else {
+            // A trigger may have moved the cursor or removed the row since
+            // it was found.
+            Insn::Insert {
+                cursor: seq_cursor_id,
+                key_reg: r_seq_rowid,
+                record_reg: record,
+                flag: autoincrement_bookkeeping_insert_flags().require_seek(),
+                table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
+            };
+        }
+    };
+    code.emit(program)?;
     Ok(())
 }
 
