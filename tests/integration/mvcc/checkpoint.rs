@@ -7153,6 +7153,38 @@ fn passive_checkpoint_created_before_vacuum_writes_metadata_into_meta_table() {
     assert_integrity_ok(&conn);
 }
 
+/// VACUUM must not run while a passive checkpoint collects rows. The checkpoint does not hold
+/// the blocking checkpoint lock yet, and it uses the table ids from before VACUUM.
+#[test]
+fn vacuum_returns_busy_while_passive_checkpoint_collects_rows() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("vacuum.db");
+    let db = open_db_with_meta_table_after_user_tables(path.to_str().unwrap(), true);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let (_other, mut pragma, io) =
+        pause_journal_mode_wal(&db, CheckpointYieldPoint::BeforeCollectTableRows.point());
+
+    let result = conn.execute("VACUUM");
+    assert!(
+        matches!(result, Err(LimboError::Busy)),
+        "VACUUM during a passive checkpoint must return Busy, got {result:?}"
+    );
+    step_until_done(&mut pragma, &io, "PRAGMA journal_mode = 'wal'");
+    conn.execute("VACUUM").unwrap();
+    conn.execute("INSERT INTO b VALUES (1)").unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT rowid, * FROM e"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM b"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_integrity_ok(&conn);
+}
+
 /// A checkpoint created before VACUUM must not compact a sequence at its old root page.
 /// VACUUM gives the old root page of the backing table of `s` to `b`, and the compaction
 /// deleted every row of `b` except the last one.
