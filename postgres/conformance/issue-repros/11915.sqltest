@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/11915
+# the user startup parameter is ignored, so current_user is always postgres
+
+@database :memory:
+
+@backend postgres
+setup role {
+    DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sqltest_alice') THEN CREATE ROLE sqltest_alice LOGIN; END IF; END $$;
+}
+
+@issue 11915
+@setup role
+@wire
+@startup user=sqltest_alice
+test user-in-startup {
+    Q SELECT current_user AS u, session_user AS s
+}
+expect {
+    T u:19 s:19
+    D sqltest_alice|sqltest_alice
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    T u:19 s:19
+    D postgres|postgres
+    C SELECT 1
+    Z I
+}

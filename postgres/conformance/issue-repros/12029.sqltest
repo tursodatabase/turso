@@ -1,0 +1,48 @@
+# https://github.com/tursodatabase/turso/issues/12029
+# binary int2 and float8 parameters are refused
+
+@database :memory:
+
+@issue 12029
+@wire
+test binary-int2-parameter {
+    P "" "SELECT $1 AS v" 21
+    B "" "" x"002a"
+    E ""
+    S
+}
+expect {
+    1
+    2
+    D 42
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    E 0A000
+    Z I
+}
+
+@issue 12029
+@wire
+test binary-float8-parameter {
+    P "" "SELECT $1 AS v" 701
+    B "" "" x"4004000000000000"
+    E ""
+    S
+}
+expect {
+    1
+    2
+    D 2.5
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    E 0A000
+    Z I
+}

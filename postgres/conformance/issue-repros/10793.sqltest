@@ -1,0 +1,48 @@
+# https://github.com/tursodatabase/turso/issues/10793
+# ReadyForQuery always reports idle, and SAVEPOINT works outside a transaction
+
+@database :memory:
+
+@issue 10793
+@wire
+test ready-for-query-status-and-savepoint {
+    Q CREATE TABLE t (x int PRIMARY KEY)
+    Q BEGIN
+    Q INSERT INTO t VALUES (1)
+    Q INSERT INTO t VALUES (1)
+    Q ROLLBACK
+    Q SAVEPOINT s
+    Q RELEASE s
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C BEGIN
+    Z T
+    C INSERT 0 1
+    Z T
+    E 23505
+    Z E
+    C ROLLBACK
+    Z I
+    E 25P01
+    Z I
+    E 25P01
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    C BEGIN
+    Z T
+    C INSERT 0 1
+    Z T
+    E 23505
+    Z E
+    C ROLLBACK
+    Z I
+    C SAVEPOINT
+    Z T
+    C RELEASE
+    Z I
+}

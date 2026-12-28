@@ -1,0 +1,45 @@
+# https://github.com/tursodatabase/turso/issues/12934
+# after ROLLBACK TO SAVEPOINT in the extended query protocol, ReadyForQuery reports a failed block
+
+@database :memory:
+
+@issue 12934
+@wire
+test rollback-to-savepoint-ready-for-query {
+    Q BEGIN
+    Q SAVEPOINT sp
+    Q SELECT * FROM nosuch
+    P "" "ROLLBACK TO SAVEPOINT sp"
+    B "" ""
+    E ""
+    S
+    Q COMMIT
+}
+expect {
+    C BEGIN
+    Z T
+    C SAVEPOINT
+    Z T
+    E 42P01
+    Z E
+    1
+    2
+    C ROLLBACK
+    Z T
+    C COMMIT
+    Z I
+}
+expect @tursopg {
+    C BEGIN
+    Z T
+    C SAVEPOINT
+    Z T
+    E 42P01
+    Z E
+    1
+    2
+    C ROLLBACK
+    Z E
+    C COMMIT
+    Z I
+}

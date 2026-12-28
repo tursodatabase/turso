@@ -1,0 +1,34 @@
+# https://github.com/tursodatabase/turso/issues/12936
+# in a READ ONLY block, SET TRANSACTION READ WRITE is accepted after a Parse
+
+@database :memory:
+
+@issue 12936
+@wire
+test set-read-write-after-parse {
+    Q BEGIN READ ONLY
+    P s1 "SELECT 1"
+    S
+    Q SET TRANSACTION READ WRITE
+    Q ROLLBACK
+}
+expect {
+    C BEGIN
+    Z T
+    1
+    Z T
+    E 25001
+    Z E
+    C ROLLBACK
+    Z I
+}
+expect @tursopg {
+    C BEGIN
+    Z T
+    1
+    Z T
+    C SET
+    Z T
+    C ROLLBACK
+    Z I
+}

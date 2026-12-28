@@ -1,0 +1,36 @@
+# https://github.com/tursodatabase/turso/issues/11931
+# Parse replaces a prepared statement of the same name; PostgreSQL refuses with 42P05
+
+@database :memory:
+
+@issue 11931
+@wire
+test parse-of-an-existing-name {
+    P s1 "SELECT 1 AS v"
+    S
+    P s1 "SELECT 2 AS v"
+    S
+    B "" s1
+    E ""
+    S
+}
+expect {
+    1
+    Z I
+    E 42P05
+    Z I
+    2
+    D 1
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    1
+    Z I
+    1
+    Z I
+    2
+    D 2
+    C SELECT 1
+    Z I
+}

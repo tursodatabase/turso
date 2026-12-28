@@ -1,0 +1,46 @@
+# https://github.com/tursodatabase/turso/issues/12933
+# in the extended query protocol, an error before Sync does not roll back the earlier statements
+
+@database :memory:
+
+@issue 12933
+@wire
+test error-before-sync-rolls-back {
+    Q CREATE TABLE t (i int)
+    P "" "INSERT INTO t VALUES ($1)"
+    B "" "" "1"
+    E ""
+    P "" "INSERT INTO nosuch VALUES ($1)"
+    B "" "" "2"
+    E ""
+    S
+    Q SELECT count(*) FROM t
+}
+expect {
+    C CREATE TABLE
+    Z I
+    1
+    2
+    C INSERT 0 1
+    E 42P01
+    Z I
+    T count:20
+    D 0
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    1
+    2
+    C INSERT 0 1
+    1
+    2
+    E 42P01
+    Z I
+    T count:20
+    D 1
+    C SELECT 1
+    Z I
+}

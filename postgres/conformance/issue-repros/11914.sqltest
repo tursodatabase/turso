@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/11914
+# search_path cannot be set in the startup message
+
+@database :memory:
+
+@issue 11914
+@wire
+@startup search_path=app
+test search-path-in-startup {
+    Q SELECT current_setting('search_path') AS v
+}
+expect {
+    T v:25
+    D app
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    T v:25
+    D "$user", public
+    C SELECT 1
+    Z I
+}

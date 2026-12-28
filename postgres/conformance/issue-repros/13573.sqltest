@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/13573
+# a failed statement in a multi-statement query keeps the changes of the earlier statements
+
+@database :memory:
+
+@issue 13573
+@wire
+test failed-statement-rolls-back-query-message {
+    Q CREATE TABLE x2(a int); SELECT 1/0
+    Q SELECT count(*) FROM pg_class WHERE relname = 'x2'
+}
+expect {
+    C CREATE TABLE
+    E 22012
+    Z I
+    T count:20
+    D 0
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    E 22012
+    Z I
+    T count:20
+    D 1
+    C SELECT 1
+    Z I
+}

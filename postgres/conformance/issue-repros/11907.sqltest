@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11907
+# a parameter that Parse declares as numeric loses its digits past 16 or is refused
+
+@database :memory:
+
+@issue 11907
+@wire
+test declared-numeric-parameter-keeps-all-digits {
+    P "" "SELECT $1 AS v" 1700
+    B "" "" "1.2345678901234567891"
+    E ""
+    S
+}
+expect {
+    1
+    2
+    D 1.2345678901234567891
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    E 0A000
+    Z I
+}

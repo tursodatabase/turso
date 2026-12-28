@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14087
+# psql \dX fails because pg_statistics_obj_is_visible does not exist
+
+@database :memory:
+
+@issue 14087
+test pg-statistics-obj-is-visible {
+    SELECT pg_statistics_obj_is_visible(0::oid) IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+}

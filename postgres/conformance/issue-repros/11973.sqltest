@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11973
+# client_encoding SQL_ASCII is refused
+
+@database :memory:
+
+@issue 11973
+test set-client-encoding-sql-ascii {
+    SET client_encoding = 'SQL_ASCII';
+    SELECT current_setting('client_encoding');
+}
+expect {
+    SQL_ASCII
+}
+@sqlstate 22023
+expect @tursopg error {
+}

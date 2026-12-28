@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/11942
+# a Bind error comes after BindComplete
+
+@database :memory:
+
+@issue 11942
+@wire
+test bind-with-two-result-formats-for-one-column {
+    P "" "SELECT 1 AS v"
+    X B 000000000000000200000000
+    E ""
+    S
+}
+expect {
+    1
+    E 08P01
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    E 08P01
+    Z I
+}

@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/14254
+# a prepared statement with a syntax error returns SQLSTATE XX000, not 42601
+
+@database :memory:
+
+@issue 14254
+@wire
+test parse-syntax-error-sqlstate {
+    P "" "SELEC 1"
+    D S ""
+    S
+}
+expect {
+    E 42601
+    Z I
+}
+expect @tursopg {
+    1
+    E XX000
+    Z I
+}

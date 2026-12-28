@@ -1,0 +1,41 @@
+# https://github.com/tursodatabase/turso/issues/9688
+# COPY (query) TO STDOUT, which the DuckDB postgres extension sends, is refused
+
+@database :memory:
+
+@issue 9688
+@wire
+test begin-and-copy-to-stdout {
+    Q CREATE TABLE t (a int)
+    Q INSERT INTO t VALUES (1)
+    Q BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+    Q COPY (SELECT a FROM t) TO STDOUT
+    Q COMMIT
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 1
+    Z I
+    C BEGIN
+    Z T
+    H
+    d 1\n
+    c
+    C COPY 1
+    Z T
+    C COMMIT
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 1
+    Z I
+    C BEGIN
+    Z T
+    E 0A000
+    Z E
+    C ROLLBACK
+    Z I
+}
