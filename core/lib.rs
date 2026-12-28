@@ -59,7 +59,6 @@ mod database;
 pub mod dialect;
 mod error;
 mod ext;
-mod fast_lock;
 pub mod function;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod functions;

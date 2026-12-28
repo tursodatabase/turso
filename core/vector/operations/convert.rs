@@ -10,12 +10,14 @@ pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> R
         return Ok(v);
     }
     match (v.vector_type, target_type) {
-        (VectorType::Float32Dense, VectorType::Float64Dense) => Ok(Vector::from_f64(
-            v.as_f32_slice().iter().map(|&x| x as f64).try_collect()?,
-        )),
-        (VectorType::Float64Dense, VectorType::Float32Dense) => Ok(Vector::from_f32(
-            v.as_f64_slice().iter().map(|&x| x as f32).try_collect()?,
-        )),
+        (VectorType::Float32Dense, VectorType::Float64Dense) => {
+            let floats: Vec<f64> = v.as_f32_slice().iter().map(|&x| x as f64).try_collect()?;
+            Ok(Vector::from_f64(&floats)?)
+        }
+        (VectorType::Float64Dense, VectorType::Float32Dense) => {
+            let floats: Vec<f32> = v.as_f64_slice().iter().map(|&x| x as f32).try_collect()?;
+            Ok(Vector::from_f32(&floats)?)
+        }
         (VectorType::Float32Dense, VectorType::Float32Sparse) => {
             dense_to_sparse(v.dims, v.as_f32_slice(), |value| value)
         }
@@ -23,10 +25,12 @@ pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> R
             dense_to_sparse(v.dims, v.as_f64_slice(), |value| value as f32)
         }
         (VectorType::Float32Sparse, VectorType::Float32Dense) => {
-            Ok(Vector::from_f32(sparse_to_dense(&v, |value| value)?))
+            Ok(Vector::from_f32(&sparse_to_dense(&v, |value| value)?)?)
         }
         (VectorType::Float32Sparse, VectorType::Float64Dense) => {
-            Ok(Vector::from_f64(sparse_to_dense(&v, |value| value as f64)?))
+            Ok(Vector::from_f64(&sparse_to_dense(&v, |value| {
+                value as f64
+            })?)?)
         }
         // Float1Bit conversions
         (VectorType::Float32Dense, VectorType::Float1Bit) => {
@@ -39,13 +43,13 @@ pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> R
             let floats: Vec<f32> = bits_of_1bit(&v)
                 .map(|bit| if bit { 1.0 } else { -1.0 })
                 .try_collect()?;
-            Ok(Vector::from_f32(floats))
+            Ok(Vector::from_f32(&floats)?)
         }
         (VectorType::Float1Bit, VectorType::Float64Dense) => {
             let floats: Vec<f64> = bits_of_1bit(&v)
                 .map(|bit| if bit { 1.0 } else { -1.0 })
                 .try_collect()?;
-            Ok(Vector::from_f64(floats))
+            Ok(Vector::from_f64(&floats)?)
         }
         // Float8 conversions
         (VectorType::Float32Dense, VectorType::Float8) => {
@@ -60,7 +64,7 @@ pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> R
                 .iter()
                 .map(|&q| alpha * q as f32 + shift)
                 .try_collect()?;
-            Ok(Vector::from_f32(floats))
+            Ok(Vector::from_f32(&floats)?)
         }
         (VectorType::Float8, VectorType::Float64Dense) => {
             let (quantized, alpha, shift) = v.as_f8_data();
@@ -68,7 +72,7 @@ pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> R
                 .iter()
                 .map(|&q| alpha as f64 * q as f64 + shift as f64)
                 .try_collect()?;
-            Ok(Vector::from_f64(floats))
+            Ok(Vector::from_f64(&floats)?)
         }
         // Cross-conversions via intermediate
         (VectorType::Float1Bit, VectorType::Float8) => {
@@ -109,7 +113,7 @@ fn dense_to_sparse<T: Copy + PartialEq + From<f32>>(
         idx.try_push(i as u32)?;
         values.try_push(to_f32(value))?;
     }
-    Ok(Vector::from_f32_sparse(dims, values, idx)?)
+    Ok(Vector::from_f32_sparse(dims, &values, &idx)?)
 }
 
 /// Returns the dense entries of the sparse vector `v`, with each value
@@ -268,7 +272,7 @@ mod tests {
     /// Test that all 5x5 type conversions succeed and produce correct type/dims.
     #[test]
     fn test_vector_convert_all_types() {
-        let source = Vector::from_f32(crate::alloc::vec![1.0, 0.5, 2.0]);
+        let source = Vector::from_f32(&[1.0, 0.5, 2.0]).unwrap();
 
         let all_types = [
             VectorType::Float32Dense,
@@ -299,7 +303,7 @@ mod tests {
     /// Lossless conversions roundtrip exactly.
     #[test]
     fn test_vector_convert_lossless_roundtrip() {
-        let vf32 = Vector::from_f32(crate::alloc::vec![1.0, 0.0, 2.0]);
+        let vf32 = Vector::from_f32(&[1.0, 0.0, 2.0]).unwrap();
 
         // f32 -> f64 -> f32 is exact
         let via_f64 = vector_convert(
@@ -388,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_vector_convert_empty_to_f8() {
-        let empty_f32 = Vector::from_f32(crate::alloc::vec![]);
+        let empty_f32 = Vector::from_f32(&[]).unwrap();
         let f8 = vector_convert(empty_f32, VectorType::Float8).unwrap();
         assert_eq!(f8.dims, 0);
         assert_eq!(f8.vector_type, VectorType::Float8);

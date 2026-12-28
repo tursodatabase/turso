@@ -1493,10 +1493,7 @@ mod immutable_record {
         payload: Value,
     }
 
-    // SAFETY: all ImmutableRecord instances are intended to be used in a single thread
-    // by a single connection.
-    unsafe impl Send for ImmutableRecord {}
-    unsafe impl Sync for ImmutableRecord {}
+    crate::assert::assert_send_sync!(ImmutableRecord);
 
     impl Clone for ImmutableRecord {
         fn clone(&self) -> Self {

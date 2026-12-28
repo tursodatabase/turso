@@ -12,7 +12,7 @@ use crate::{
         Arc, RwLock,
     },
     translate::collate::CollationSeq,
-    types::{AsValueRef, IOCompletions, IOResult, Value, ValueRef},
+    types::{validate_utf8, AsValueRef, IOCompletions, IOResult, Value, ValueRef},
     vdbe::metrics::HashJoinMetrics,
     CompletionError, Numeric, Result,
 };
@@ -395,13 +395,16 @@ impl HashEntry {
                         "HashEntry: buffer too small for text".to_string(),
                     ));
                 }
-                // SAFETY: We serialized this data ourselves, so it should be valid UTF-8.
-                // Skipping validation here for performance in the spill/reload path.
-                // Doing checked utf8 construction here is a massive performance hit.
-                let bytes = buf[offset..offset + str_len as usize].to_vec();
-                let s = unsafe { String::from_utf8_unchecked(bytes) };
+                // We wrote this text ourselves, but it comes back from a file.
+                let bytes = &buf[offset..offset + str_len as usize];
+                let Some(text) = validate_utf8(bytes) else {
+                    mark_unlikely();
+                    return Err(LimboError::Corrupt(
+                        "HashEntry: text is not UTF-8".to_string(),
+                    ));
+                };
                 offset += str_len as usize;
-                Value::Text(s.into())
+                Value::Text(text.to_owned().into())
             }
             BLOB_HASH => {
                 let (blob_len, varint_len) = read_varint(&buf[offset..])?;
@@ -4109,6 +4112,18 @@ mod hashtests {
             res.is_err(),
             "invalid type tag should be rejected as corrupt"
         );
+    }
+
+    #[test]
+    fn test_deserialize_rejects_text_that_is_not_utf8() {
+        let entry = HashEntry::new(1, vec![Value::Text("abc".into())], 7);
+        let mut buf = std::vec::Vec::new();
+        entry.serialize(1, &mut buf).unwrap();
+        let text = buf.windows(3).position(|bytes| bytes == b"abc").unwrap();
+        buf[text] = 0xFF;
+
+        let res = HashEntry::deserialize(&buf, 1);
+        assert!(matches!(res, Err(LimboError::Corrupt(_))));
     }
 
     fn insert_many_force_spill(ht: &mut HashTable, start: i64, count: i64) {

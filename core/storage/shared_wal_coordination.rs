@@ -310,14 +310,15 @@ fn next_shared_owner_instance_id() -> u32 {
 /// has been recycled by an unrelated process.
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
+    use rustix::{
+        io::Errno,
+        process::{test_kill_process, Pid},
+    };
+
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
-    }
-    let rc = unsafe { libc::kill(pid as i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    matches!(test_kill_process(pid), Ok(()) | Err(Errno::PERM))
 }
 
 #[cfg(target_os = "windows")]

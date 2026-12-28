@@ -7,7 +7,6 @@ use crate::sync::Arc;
 use crate::turso_assert;
 use crate::{Buffer, LimboError, IO};
 
-use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
@@ -90,23 +89,15 @@ impl std::ops::DerefMut for ArenaBuffer {
 /// Static Buffer pool managing multiple memory arenas
 /// of which `[ArenaBuffer]`s are returned for requested allocations
 pub struct BufferPool {
-    inner: UnsafeCell<PoolInner>,
-}
-
-unsafe impl Sync for BufferPool {}
-unsafe impl Send for BufferPool {}
-crate::assert::assert_send_sync!(BufferPool);
-
-struct PoolInner {
     /// An instance of the program's IO, used for registering
     /// Arena's with io_uring.
     io: Option<Arc<dyn IO>>,
     /// An Arena which returns `ArenaBuffer`s of size `db_page_size`.
-    page_arena: Option<Arc<Arena>>,
+    page_arena: OnceLock<Arc<Arena>>,
     /// An Arena which returns `ArenaBuffer`s of size `db_page_size`
     /// plus 24 byte `WAL_FRAME_HEADER_SIZE`, preventing the fragmentation
     /// or complex book-keeping needed to use the same arena for both sizes.
-    wal_frame_arena: Option<Arc<Arena>>,
+    wal_frame_arena: OnceLock<Arc<Arena>>,
     /// The size of each `Arena`, in bytes.
     arena_size: usize,
     /// The `[Database::page_size]`, which the `page_arena` will use to
@@ -114,9 +105,7 @@ struct PoolInner {
     db_page_size: OnceLock<usize>,
 }
 
-unsafe impl Sync for PoolInner {}
-unsafe impl Send for PoolInner {}
-crate::assert::assert_send_sync!(PoolInner);
+crate::assert::assert_send_sync!(BufferPool);
 
 impl Default for BufferPool {
     fn default() -> Self {
@@ -144,119 +133,17 @@ impl BufferPool {
             { "arena_size": arena_size, "min": Self::MIN_ARENA_SIZE, "max": Self::MAX_ARENA_SIZE }
         );
         Self {
-            inner: UnsafeCell::new(PoolInner {
-                page_arena: None,
-                wal_frame_arena: None,
-                arena_size,
-                db_page_size: OnceLock::new(),
-                io: None,
-            }),
+            page_arena: OnceLock::new(),
+            wal_frame_arena: OnceLock::new(),
+            arena_size,
+            db_page_size: OnceLock::new(),
+            io: None,
         }
     }
 
-    /// Request a `Buffer` of size `len`
+    /// Request a `Buffer` of size `len`. It is a temporary thread local buffer
+    /// if the pool has no arenas yet or its arena is full.
     #[inline]
-    pub fn allocate(&self, len: usize) -> Buffer {
-        self.inner().allocate(len)
-    }
-
-    /// Request a `Buffer` the size of the `db_page_size` the `BufferPool` was initialized with.
-    #[inline]
-    pub fn get_page(&self) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_db_page_buffer()
-    }
-
-    /// Request a `Buffer` the size of the `db_page_size`, as
-    /// [`BufferPool::get_page`] does, with all its bytes set to zero.
-    #[inline]
-    pub(super) fn get_zeroed_page(&self) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_zeroed_db_page_buffer()
-    }
-
-    /// Request a `Buffer` for use with a WAL frame,
-    /// `[Database::page_size] + `WAL_FRAME_HEADER_SIZE`
-    #[inline]
-    pub fn get_wal_frame(&self) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_wal_frame_buffer()
-    }
-
-    /// Request a `Buffer` for a WAL frame, as [`BufferPool::get_wal_frame`]
-    /// does, that holds `header` and then `page`.
-    #[inline]
-    pub(super) fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_wal_frame_buffer_from(header, page)
-    }
-
-    #[inline]
-    fn inner(&self) -> &PoolInner {
-        unsafe { &*self.inner.get() }
-    }
-
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn inner_mut(&self) -> &mut PoolInner {
-        unsafe { &mut *self.inner.get() }
-    }
-
-    /// Create a static `BufferPool` initialize the pool to the default page size, **without**
-    /// populating the Arenas. Arenas will not be created until `[BufferPool::finalize_page_size]`,
-    /// and the pool will temporarily return temporary buffers to prevent reallocation of the
-    /// arena if the page size is set to something other than the default value.
-    pub fn begin_init(io: &Arc<dyn IO>, arena_size: usize) -> Arc<Self> {
-        let pool = Arc::new(BufferPool::new(arena_size));
-        let inner = pool.inner_mut();
-        // Just store the IO handle, don't create arena yet
-        if inner.io.is_none() {
-            inner.io = Some(Arc::clone(io));
-        }
-        pool
-    }
-
-    /// Call when `[Database::db_state]` is initialized, providing the `page_size` to allocate
-    /// an arena for the pool. Before this call, the pool will use temporary buffers which are
-    /// cached in thread local storage.
-    pub fn finalize_with_page_size(&self, page_size: usize) -> crate::Result<()> {
-        let inner = self.inner_mut();
-        tracing::trace!("finalize page size called with size {page_size}");
-        if page_size != BufferPool::DEFAULT_PAGE_SIZE {
-            // so far we have handed out some temporary buffers, since the page size is not
-            // default, we need to clear the cache so they aren't reused for other operations.
-            TEMP_BUFFER_CACHE.with(|cache| {
-                cache.borrow_mut().reinit_cache(page_size);
-            });
-        }
-        if inner.page_arena.is_some() {
-            tracing::trace!("Buffer pool already initialized, skipping finalize");
-            return Ok(());
-        }
-
-        // Tries to atomically (guarenteed by the OnceLock) initialize the page size for the inner pool.
-        // If it succeeds, we now have to initialize the arenas.
-        // If the initialization fails, this means the arenas have already been initialized by a previous thread
-        // This avoids a potential TOCTOU race, where 2 threads could try to initalize the arena at the same time
-        // after checking the `db_page_size`
-        if inner.db_page_size.set(page_size).is_ok() {
-            inner.init_arenas()?;
-        };
-        Ok(())
-    }
-}
-
-impl PoolInner {
-    #[inline]
-    fn get_db_page_size(&self) -> usize {
-        *(self
-            .db_page_size
-            .get()
-            .unwrap_or(&BufferPool::DEFAULT_PAGE_SIZE))
-    }
-
-    /// Allocate a buffer of the given length from the pool, falling back to
-    /// temporary thread local buffers if the pool is not initialized or is full.
     pub fn allocate(&self, len: usize) -> Buffer {
         turso_assert!(len > 0, "Cannot allocate zero-length buffer");
 
@@ -267,33 +154,38 @@ impl PoolInner {
         if len == wal_frame_size {
             return self
                 .wal_frame_arena
-                .as_ref()
+                .get()
                 .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
                 .unwrap_or_else(|| Buffer::new_temporary(len));
         }
         // For all other sizes, use regular arena
         self.page_arena
-            .as_ref()
+            .get()
             .and_then(|arena| Arena::try_alloc(arena, len))
             .unwrap_or_else(|| Buffer::new_temporary(len))
     }
 
-    fn get_db_page_buffer(&mut self) -> Buffer {
+    /// Request a `Buffer` the size of the `db_page_size` the `BufferPool` was initialized with.
+    #[inline]
+    pub fn get_page(&self) -> Buffer {
         let db_page_size = self.get_db_page_size();
         self.page_arena
-            .as_ref()
+            .get()
             .and_then(|arena| Arena::try_alloc(arena, db_page_size))
             .unwrap_or_else(|| Buffer::new_temporary(db_page_size))
     }
 
-    fn get_zeroed_db_page_buffer(&mut self) -> Buffer {
+    /// Request a `Buffer` the size of the `db_page_size`, as
+    /// [`BufferPool::get_page`] does, with all its bytes set to zero.
+    #[inline]
+    pub(super) fn get_zeroed_page(&self) -> Buffer {
         let db_page_size = self.get_db_page_size();
         // A slot of the arena keeps the bytes of its last page, so it is set
         // to zero here. When the arena is full, new_temporary_zeroed sets
         // only a reused buffer to zero: a new one is zero when allocated.
         match self
             .page_arena
-            .as_ref()
+            .get()
             .and_then(|arena| Arena::try_alloc(arena, db_page_size))
         {
             Some(buffer) => {
@@ -304,15 +196,21 @@ impl PoolInner {
         }
     }
 
-    fn get_wal_frame_buffer(&mut self) -> Buffer {
+    /// Request a `Buffer` for use with a WAL frame,
+    /// `[Database::page_size] + `WAL_FRAME_HEADER_SIZE`
+    #[inline]
+    pub fn get_wal_frame(&self) -> Buffer {
         let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
         self.wal_frame_arena
-            .as_ref()
+            .get()
             .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
             .unwrap_or_else(|| Buffer::new_temporary(len))
     }
 
-    fn get_wal_frame_buffer_from(&mut self, header: &[u8], page: &[u8]) -> Buffer {
+    /// Request a `Buffer` for a WAL frame, as [`BufferPool::get_wal_frame`]
+    /// does, that holds `header` and then `page`.
+    #[inline]
+    pub(super) fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
         let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
         turso_assert!(
             header.len() + page.len() == len,
@@ -324,7 +222,7 @@ impl PoolInner {
         // buffer of zeros that the two copies write over.
         match self
             .wal_frame_arena
-            .as_ref()
+            .get()
             .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
         {
             Some(buffer) => {
@@ -337,8 +235,49 @@ impl PoolInner {
         }
     }
 
-    /// Allocate a new arena for the pool to use
-    fn init_arenas(&mut self) -> crate::Result<()> {
+    /// Create a static `BufferPool` initialize the pool to the default page size, **without**
+    /// populating the Arenas. Arenas will not be created until `[BufferPool::finalize_page_size]`,
+    /// and the pool will temporarily return temporary buffers to prevent reallocation of the
+    /// arena if the page size is set to something other than the default value.
+    pub fn begin_init(io: &Arc<dyn IO>, arena_size: usize) -> Arc<Self> {
+        // Just store the IO handle, don't create arena yet
+        Arc::new(BufferPool {
+            io: Some(Arc::clone(io)),
+            ..BufferPool::new(arena_size)
+        })
+    }
+
+    /// Call when `[Database::db_state]` is initialized, providing the `page_size` to allocate
+    /// an arena for the pool. Before this call, the pool will use temporary buffers which are
+    /// cached in thread local storage.
+    pub fn finalize_with_page_size(&self, page_size: usize) -> crate::Result<()> {
+        tracing::trace!("finalize page size called with size {page_size}");
+        if page_size != BufferPool::DEFAULT_PAGE_SIZE {
+            // so far we have handed out some temporary buffers, since the page size is not
+            // default, we need to clear the cache so they aren't reused for other operations.
+            TEMP_BUFFER_CACHE.with(|cache| {
+                cache.borrow_mut().reinit_cache(page_size);
+            });
+        }
+        if self.page_arena.get().is_some() {
+            tracing::trace!("Buffer pool already initialized, skipping finalize");
+            return Ok(());
+        }
+
+        // Tries to atomically (guarenteed by the OnceLock) initialize the page size of the pool.
+        // If it succeeds, we now have to initialize the arenas.
+        // If the initialization fails, this means the arenas have already been initialized by a previous thread
+        // This avoids a potential TOCTOU race, where 2 threads could try to initalize the arena at the same time
+        // after checking the `db_page_size`
+        if self.db_page_size.set(page_size).is_ok() {
+            self.init_arenas()?;
+        };
+        Ok(())
+    }
+
+    /// Allocate the arenas of the pool. Only the thread that set `db_page_size`
+    /// calls this, so each arena is set once.
+    fn init_arenas(&self) -> crate::Result<()> {
         let db_page_size = self.get_db_page_size();
         let arena_size = self.arena_size;
 
@@ -353,7 +292,9 @@ impl PoolInner {
                     arena_size / (1024 * 1024),
                     db_page_size
                 );
-                self.page_arena = Some(Arc::new(arena));
+                self.page_arena
+                    .set(Arc::new(arena))
+                    .expect("the page arena is created once");
             }
             Err(e) => {
                 tracing::error!("Failed to create arena: {:?}", e);
@@ -373,7 +314,9 @@ impl PoolInner {
                     arena_size / (1024 * 1024),
                     wal_frame_size
                 );
-                self.wal_frame_arena = Some(Arc::new(arena));
+                self.wal_frame_arena
+                    .set(Arc::new(arena))
+                    .expect("the WAL frame arena is created once");
             }
             Err(e) => {
                 tracing::error!("Failed to create WAL frame arena: {:?}", e);
@@ -384,6 +327,14 @@ impl PoolInner {
         }
 
         Ok(())
+    }
+
+    #[inline]
+    fn get_db_page_size(&self) -> usize {
+        *(self
+            .db_page_size
+            .get()
+            .unwrap_or(&BufferPool::DEFAULT_PAGE_SIZE))
     }
 }
 
@@ -575,11 +526,7 @@ mod arena {
 
 /// Shuttle tests for concurrent buffer pool operations.
 ///
-/// These tests target the `unsafe impl Sync/Send` on:
-/// - `ArenaBuffer`: Raw pointer access across threads
-/// - `BufferPool`: UnsafeCell-based interior mutability
-/// - `PoolInner`: Shared mutable state
-///
+/// These tests target the raw pointer access of `ArenaBuffer` across threads.
 #[cfg(all(shuttle, test))]
 mod shuttle_tests {
     use super::*;
@@ -1562,11 +1509,9 @@ mod shuttle_tests {
         );
     }
 
-    /// Test concurrent access through inner_mut().
-    /// Multiple threads calling get_page() and get_wal_frame() simultaneously
-    /// access different PoolInner fields through the unsynchronized inner_mut().
+    /// Multiple threads call get_page() and get_wal_frame() at the same time.
     #[test]
-    fn shuttle_concurrent_inner_mut_access() {
+    fn shuttle_concurrent_page_and_wal_frame_access() {
         shuttle::check_random(
             || {
                 let pool = create_test_pool();

@@ -1,3 +1,4 @@
+use crate::alloc::{TryReserveError, TursoVecExt};
 use crate::assert::assert_send_sync;
 use crate::connection::DeferredFkViolations;
 use crate::database::AuthenticatedHeader;
@@ -20,7 +21,7 @@ use crate::storage::{
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
 use crate::sync::atomic::{
-    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -39,7 +40,6 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
-use std::cell::UnsafeCell;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -87,7 +87,7 @@ impl HeaderRef {
     pub(crate) fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
         let content = self.0.get_contents();
-        bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
+        bytemuck::from_bytes::<DatabaseHeader>(&content.as_slice()[0..DatabaseHeader::SIZE])
     }
 }
 
@@ -127,13 +127,17 @@ pub use page_inner::PageInner;
 mod page_inner {
     use super::*;
 
+    /// The state of a page. A B-tree seek reads the first fields for each page on its path.
+    /// `repr(C)` keeps those fields together, so that they share a cache line.
+    #[repr(C)]
     pub struct PageInner {
         pub flags: AtomicUsize,
-        id: usize,
-        /// Where the b-tree page header starts: after the database header on
-        /// page 1, at the start of every other page. Kept next to the id so a
-        /// header read does not test the id every time.
-        header_offset: u8,
+        /// Start and length of the bytes of `buffer`, kept outside it so a page
+        /// read does not take the lock and does not go through the `Option`, the
+        /// `Arc` and the `Buffer` variant on every access.
+        data_ptr: AtomicPtr<u8>,
+        data_len: AtomicUsize,
+        id: AtomicUsize,
         /// If >0, the page is pinned and not eligible for eviction from the page cache.
         /// The reason this is a counter is that multiple nested code paths may signal that
         /// a page must not be evicted from the page cache, so even if an inner code path
@@ -143,31 +147,27 @@ mod page_inner {
         /// Note that `PageCache::clear` evicts the pages even if pinned, so as long as
         /// we clear the page cache on errors, pins will not 'leak'.
         pub(in crate::storage) pin_count: AtomicUsize,
+        /// Where the b-tree page header starts: after the database header on
+        /// page 1, at the start of every other page. Kept here so a header read
+        /// does not test the id every time.
+        header_offset: AtomicU8,
         /// The WAL frame number this page was loaded from (0 if loaded from main DB file)
         /// This tracks which version of the page we have in memory
         pub(super) wal_tag: AtomicU64,
         /// The actual page data buffer. None if not loaded.
-        buffer: Option<Arc<Buffer>>,
-        /// Start and length of the bytes of `buffer`, kept next to it so a page
-        /// read does not go through the `Option`, the `Arc` and the `Buffer`
-        /// variant on every access.
-        data_ptr: std::ptr::NonNull<u8>,
-        data_len: usize,
+        buffer: Mutex<Option<Arc<Buffer>>>,
         /// Overflow cells during btree operations
-        pub overflow_cells: crate::alloc::Vec<OverflowCell>,
+        overflow_cells: Mutex<crate::alloc::Vec<OverflowCell>>,
+        /// The length of `overflow_cells`. Each insert reads it, and most pages never
+        /// have an overflow cell, so it can be read without the lock.
+        overflow_cell_count: AtomicUsize,
     }
-
-    // SAFETY: data_ptr and data_len only cache the address and length of the
-    // bytes owned by `buffer`, an `Arc<Buffer>` that is itself Send and Sync, so
-    // PageInner can cross threads exactly as it could before the cache existed.
-    unsafe impl Send for PageInner {}
-    unsafe impl Sync for PageInner {}
 
     // Methods moved from PageContent - these provide btree page access
     impl PageInner {
         /// Creates a new PageInner from an `Arc<Buffer>`.
         pub fn new(buffer: Arc<Buffer>) -> Self {
-            let mut inner = Self::unloaded(0);
+            let inner = Self::unloaded(0);
             inner.set_buffer(buffer);
             inner
         }
@@ -181,39 +181,56 @@ mod page_inner {
         pub(super) fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
-                id,
-                header_offset: Self::header_offset_of(id),
+                id: AtomicUsize::new(id),
+                header_offset: AtomicU8::new(Self::header_offset_of(id)),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
-                buffer: None,
-                data_ptr: std::ptr::NonNull::dangling(),
-                data_len: 0,
-                overflow_cells: crate::alloc::vec![],
+                buffer: Mutex::new(None),
+                data_ptr: AtomicPtr::new(std::ptr::NonNull::dangling().as_ptr()),
+                data_len: AtomicUsize::new(0),
+                overflow_cells: Mutex::new(crate::alloc::vec![]),
+                overflow_cell_count: AtomicUsize::new(0),
             }
         }
 
         /// The page data buffer, if loaded.
         #[inline]
-        pub fn buffer(&self) -> Option<&Arc<Buffer>> {
-            self.buffer.as_ref()
+        pub fn buffer(&self) -> Option<Arc<Buffer>> {
+            self.buffer.lock().clone()
         }
 
         /// Installs the page data buffer.
-        pub(in crate::storage) fn set_buffer(&mut self, buffer: Arc<Buffer>) {
-            self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
-                .expect("a page buffer is never at address zero");
-            self.data_len = buffer.len();
-            self.buffer = Some(buffer);
+        pub(in crate::storage) fn set_buffer(&self, buffer: Arc<Buffer>) {
+            let mut slot = self.buffer.lock();
+            self.data_ptr.store(buffer.as_mut_ptr(), Ordering::Relaxed);
+            self.data_len.store(buffer.len(), Ordering::Relaxed);
+            *slot = Some(buffer);
         }
 
         /// Removes the page data buffer, leaving the page unloaded.
-        pub(in crate::storage) fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
-            self.data_ptr = std::ptr::NonNull::dangling();
-            self.data_len = 0;
-            self.buffer.take()
+        pub(in crate::storage) fn take_buffer(&self) -> Option<Arc<Buffer>> {
+            let mut slot = self.buffer.lock();
+            self.data_len.store(0, Ordering::Relaxed);
+            self.data_ptr
+                .store(std::ptr::NonNull::dangling().as_ptr(), Ordering::Relaxed);
+            slot.take()
         }
 
-        /// Returns the page data as a mutable slice.
+        /// Returns the page data for reads.
+        #[inline(always)]
+        pub fn as_slice(&self) -> &[u8] {
+            // SAFETY: the address and the length are valid as in [PageInner::as_ptr]. The
+            // caller must not write to the page while the slice is in use.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.data_ptr.load(Ordering::Relaxed),
+                    self.data_len.load(Ordering::Relaxed),
+                )
+            }
+        }
+
+        /// Returns the page data as a mutable slice, for writes. Reads use
+        /// [PageInner::as_slice].
         #[inline(always)]
         #[allow(clippy::mut_from_ref)]
         pub fn as_ptr(&self) -> &mut [u8] {
@@ -223,28 +240,33 @@ mod page_inner {
             // length zero, which is valid for an empty slice.
             //
             // The returned `&mut [u8]` must be exclusive: no other `&[u8]` or `&mut [u8]`
-            // into this buffer may be live while it exists. `Page::get` reaches
-            // `PageInner` through `UnsafeCell`. The locked flag marks I/O in flight, and
-            // the pin count prevents eviction; neither excludes another reader. Callers
-            // must enforce this exclusivity.
-            unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
+            // into this buffer may be live while it exists, and the buffer must stay on the
+            // page. The locked flag marks I/O in flight, and the pin count prevents
+            // eviction; neither excludes another reader. Callers must enforce this.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.data_ptr.load(Ordering::Relaxed),
+                    self.data_len.load(Ordering::Relaxed),
+                )
+            }
         }
 
         /// The position where page content starts. It's 100 for page 1 (database file header is 100 bytes),
         /// 0 for all other pages.
         #[inline(always)]
         pub fn offset(&self) -> usize {
-            self.header_offset as usize
+            self.header_offset.load(Ordering::Relaxed) as usize
         }
 
         #[inline]
         pub fn id(&self) -> usize {
-            self.id
+            self.id.load(Ordering::Relaxed)
         }
 
-        pub(in crate::storage) fn set_id(&mut self, id: usize) {
-            self.id = id;
-            self.header_offset = Self::header_offset_of(id);
+        pub(in crate::storage) fn set_id(&self, id: usize) {
+            self.id.store(id, Ordering::Relaxed);
+            self.header_offset
+                .store(Self::header_offset_of(id), Ordering::Relaxed);
         }
 
         const fn header_offset_of(id: usize) -> u8 {
@@ -254,176 +276,148 @@ mod page_inner {
                 0
             }
         }
+
+        /// The cells that did not fit on the page. The page is locked for other uses of its
+        /// overflow cells while the returned value lives.
+        pub(in crate::storage) fn overflow_cells(
+            &self,
+        ) -> impl std::ops::Deref<Target = crate::alloc::Vec<OverflowCell>> + '_ {
+            self.overflow_cells.lock()
+        }
+
+        #[inline]
+        pub(in crate::storage) fn overflow_cell_count(&self) -> usize {
+            self.overflow_cell_count.load(Ordering::Relaxed)
+        }
+
+        #[inline]
+        pub(in crate::storage) fn has_overflow_cells(&self) -> bool {
+            self.overflow_cell_count() > 0
+        }
+
+        pub(in crate::storage) fn push_overflow_cell(
+            &self,
+            cell: OverflowCell,
+        ) -> std::result::Result<(), TryReserveError> {
+            let mut cells = self.overflow_cells.lock();
+            cells.try_push(cell)?;
+            self.overflow_cell_count
+                .store(cells.len(), Ordering::Relaxed);
+            Ok(())
+        }
+
+        pub(in crate::storage) fn set_overflow_cells(
+            &self,
+            new_cells: crate::alloc::Vec<OverflowCell>,
+        ) -> crate::alloc::Vec<OverflowCell> {
+            let mut cells = self.overflow_cells.lock();
+            self.overflow_cell_count
+                .store(new_cells.len(), Ordering::Relaxed);
+            std::mem::replace(&mut *cells, new_cells)
+        }
+
+        /// Removes the overflow cells and returns them. The page keeps no capacity for them:
+        /// most pages never get an overflow cell again after a balance.
+        pub(in crate::storage) fn take_overflow_cells(&self) -> crate::alloc::Vec<OverflowCell> {
+            self.set_overflow_cells(crate::alloc::vec![])
+        }
+
+        pub(in crate::storage) fn clear_overflow_cells(&self) {
+            if self.has_overflow_cells() {
+                self.take_overflow_cells();
+            }
+        }
     }
 }
 
-impl PageInner {
-    /// Removes the overflow cells and frees their list. Without this, a page
-    /// in the cache keeps the capacity of the list after a balance, and most
-    /// pages never get an overflow cell again.
-    pub(super) fn clear_overflow_cells(&mut self) {
-        self.overflow_cells = crate::alloc::vec![];
+/// The bytes of a page, to read several things from it. [PageInner] loads the address, the
+/// length and the header offset of its bytes again for each read, and the compiler cannot
+/// combine those loads, because the fields are atomic. A [PageBytes] loads them once.
+#[derive(Clone, Copy)]
+pub(super) struct PageBytes<'a> {
+    bytes: &'a [u8],
+    header_offset: usize,
+}
+
+impl<'a> PageBytes<'a> {
+    /// The position where page content starts, as [PageInner::offset] gives it.
+    #[inline(always)]
+    pub(super) fn offset(self) -> usize {
+        self.header_offset
     }
 
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn read_u8(&self, pos: usize) -> u8 {
-        let buf = self.as_ptr();
-        buf[self.offset() + pos]
+    fn read_u8(self, pos: usize) -> u8 {
+        let buf = self.bytes;
+        buf[self.header_offset + pos]
     }
 
     /// Read a u16 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn read_u16(&self, pos: usize) -> u16 {
-        let pos = self.offset() + pos;
-        let bytes = &self.as_ptr()[pos..pos + 2];
+    fn read_u16(self, pos: usize) -> u16 {
+        let pos = self.header_offset + pos;
+        let bytes = &self.bytes[pos..pos + 2];
         u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline]
-    fn read_u32(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
-        read_u32(buf, self.offset() + pos)
-    }
-
-    /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset() + pos] = value;
-    }
-
-    /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
-    #[inline(always)]
-    fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+    fn read_u32(self, pos: usize) -> u32 {
+        let buf = self.bytes;
+        read_u32(buf, self.header_offset + pos)
     }
 
     #[inline]
-    pub fn page_type(&self) -> crate::Result<PageType> {
+    pub(super) fn page_type(self) -> crate::Result<PageType> {
         self.read_u8(BTREE_PAGE_TYPE).try_into()
     }
 
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
+    pub(super) fn read_u16_no_offset(self, pos: usize) -> u16 {
+        let buf = self.bytes;
         u16::from_be_bytes([buf[pos], buf[pos + 1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
+    fn read_u32_no_offset(self, pos: usize) -> u32 {
+        let buf = self.bytes;
         u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
     }
 
-    /// Write a u16 at the given absolute offset (no db header offset).
-    #[inline(always)]
-    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a u32 at the given absolute offset (no db header offset).
-    #[inline(always)]
-    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
-    }
-
-    pub(super) fn write_page_type(&self, value: u8) {
-        self.write_u8(BTREE_PAGE_TYPE, value);
-    }
-
-    pub(super) fn write_rightmost_ptr(&self, value: u32) {
-        self.write_u32(BTREE_RIGHTMOST_PTR, value);
-    }
-
-    pub(super) fn write_first_freeblock(&self, value: u16) {
-        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
-    }
-
-    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
-        self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
-        self.write_freeblock_size(offset, size);
-    }
-
-    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
-        self.write_u16_no_offset(offset as usize + 2, size);
-    }
-
-    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
-        self.write_u16_no_offset(offset as usize, next_block);
-    }
-
-    pub(super) fn read_freeblock(&self, offset: u16) -> (u16, u16) {
+    #[inline]
+    pub(super) fn read_freeblock(self, offset: u16) -> (u16, u16) {
         (
             self.read_u16_no_offset(offset as usize),
             self.read_u16_no_offset(offset as usize + 2),
         )
     }
 
-    #[inline(always)]
-    pub(super) fn write_cell_count(&self, value: u16) {
-        self.write_u16(BTREE_CELL_COUNT, value);
-    }
-
-    #[inline(always)]
-    pub(super) fn write_cell_content_area(&self, value: usize) {
-        turso_debug_assert!(value <= PageSize::MAX as usize);
-        let value = value as u16;
-        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
-    }
-
-    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
-        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
-    }
-
     #[inline]
-    pub fn first_freeblock(&self) -> u16 {
+    pub(super) fn first_freeblock(self) -> u16 {
         self.read_u16(BTREE_FIRST_FREEBLOCK)
     }
 
     #[inline(always)]
-    pub fn cell_count(&self) -> usize {
+    pub(super) fn cell_count(self) -> usize {
         self.read_u16(BTREE_CELL_COUNT) as usize
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_size(&self) -> usize {
+    pub(super) fn cell_pointer_array_size(self) -> usize {
         self.cell_count() * CELL_PTR_SIZE_BYTES
     }
 
     #[inline]
-    pub fn unallocated_region_start(&self) -> usize {
+    pub(super) fn unallocated_region_start(self) -> usize {
         let (cell_ptr_array_start, cell_ptr_array_size) = self.cell_pointer_array_offset_and_size();
         cell_ptr_array_start + cell_ptr_array_size
     }
 
     #[inline]
-    pub fn unallocated_region_size(&self) -> usize {
-        self.cell_content_area() as usize - self.unallocated_region_start()
-    }
-
-    #[inline]
-    pub fn cell_content_area(&self) -> u32 {
+    pub(super) fn cell_content_area(self) -> u32 {
         let offset = self.read_u16(BTREE_CELL_CONTENT_AREA);
         if offset == 0 {
             PageSize::MAX
@@ -433,21 +427,21 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn header_size(&self) -> usize {
+    fn header_size(self) -> usize {
         let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
         (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
             + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
     }
 
     #[inline]
-    pub fn num_frag_free_bytes(&self) -> u8 {
+    pub(super) fn num_frag_free_bytes(self) -> u8 {
         self.read_u8(BTREE_FRAGMENTED_BYTES_COUNT)
     }
 
     #[inline(always)]
-    pub(super) fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
-        let buf = self.as_ptr();
-        let header = self.offset();
+    pub(super) fn btree_free_space_fields(self) -> BtreeFreeSpaceFields {
+        let buf = self.bytes;
+        let header = self.header_offset;
         let window = &buf[header..header + LEAF_PAGE_HEADER_SIZE_BYTES];
         let is_interior = window[BTREE_PAGE_TYPE] <= PageType::TableInterior as u8;
         let cell_content_area = u16::from_be_bytes([
@@ -473,7 +467,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn rightmost_pointer(&self) -> crate::Result<Option<u32>> {
+    fn rightmost_pointer(self) -> crate::Result<Option<u32>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => {
                 Ok(Some(self.read_u32(BTREE_RIGHTMOST_PTR)))
@@ -482,22 +476,21 @@ impl PageInner {
         }
     }
 
+    /// Where the page number of the rightmost child is in the bytes of this page.
     #[inline]
-    pub(super) fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
+    pub(super) fn rightmost_pointer_offset(self) -> crate::Result<Option<usize>> {
         match self.page_type()? {
-            PageType::IndexInterior | PageType::TableInterior => Ok(Some(unsafe {
-                self.as_ptr()
-                    .as_mut_ptr()
-                    .add(self.offset() + BTREE_RIGHTMOST_PTR)
-            })),
+            PageType::IndexInterior | PageType::TableInterior => {
+                Ok(Some(self.header_offset + BTREE_RIGHTMOST_PTR))
+            }
             PageType::IndexLeaf | PageType::TableLeaf => Ok(None),
         }
     }
 
     #[inline]
-    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell> {
+    pub(super) fn cell_get(self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'a>> {
         tracing::trace!("cell_get(idx={})", idx);
-        let buf = self.as_ptr();
+        let buf = self.bytes;
 
         let ncells = self.cell_count();
         turso_assert_less_than!(idx, ncells,
@@ -508,14 +501,13 @@ impl PageInner {
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
 
-        let static_buf: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) };
-        read_btree_cell(static_buf, self, cell_pointer, usable_size)
+        read_btree_cell(buf, self.page_type()?, cell_pointer, usable_size)
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_interior_read_rowid(self, idx: usize) -> crate::Result<i64> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableInterior)));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -528,12 +520,12 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+    fn cell_interior_read_left_child_page(self, idx: usize) -> crate::Result<u32> {
         turso_debug_assert!(matches!(
             self.page_type(),
             Ok(PageType::TableInterior) | Ok(PageType::IndexInterior)
         ));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -552,30 +544,21 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_leaf_read_rowid(self, idx: usize) -> crate::Result<i64> {
         Ok(self.cell_table_leaf_read_header(idx)?.rowid)
     }
 
-    /// The bytes at `start..start + size` of this page, None when the range
-    /// is not inside it. The slice is valid as long as the page is alive.
-    #[inline(always)]
-    pub(super) fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
-        let payload = self.as_ptr().get(start..start + size)?;
-        // SAFETY: valid as long as page is alive
-        Some(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) })
-    }
-
-    /// Optimistic decoder: returns the bytes and index of a cell payload if it is entirely on the page.
+    /// Optimistic decoder: returns the offset and size of a cell payload if it is entirely on the page.
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
     pub(super) fn decode_leaf_cell_without_overflow(
-        &self,
+        self,
         cell_index: usize,
         limits: &PayloadLimits,
-    ) -> Option<(&'static [u8], usize)> {
-        let buf = self.as_ptr();
-        let header = self.offset();
+    ) -> Option<(usize, usize)> {
+        let buf = self.bytes;
+        let header = self.header_offset;
         let page_type = *buf.get(header + BTREE_PAGE_TYPE)?;
         let is_table = page_type == PageType::TableLeaf as u8;
         if !is_table && page_type != PageType::IndexLeaf as u8 {
@@ -600,25 +583,21 @@ impl PageInner {
         if size > max_local as u64 {
             return None;
         }
-        let payload = buf.get(start..start + size as usize)?;
-        // SAFETY: valid as long as page is alive
-        Some((
-            unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) },
-            start,
-        ))
+        let size = size as usize;
+        (start + size <= buf.len()).then_some((start, size))
     }
 
     /// Reads the two varints that start a table leaf cell: the payload size
     /// and the rowid. The payload starts right after them.
     #[inline(always)]
     pub(super) fn cell_table_leaf_read_header(
-        &self,
+        self,
         idx: usize,
     ) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let pointer_slot =
-            self.offset() + LEAF_PAGE_HEADER_SIZE_BYTES + (idx * CELL_PTR_SIZE_BYTES);
+            self.header_offset + LEAF_PAGE_HEADER_SIZE_BYTES + (idx * CELL_PTR_SIZE_BYTES);
         // Bound-check the array entry: `idx` is the untrusted on-disk cell count.
         crate::assert_or_bail_corrupt!(
             pointer_slot + CELL_PTR_SIZE_BYTES <= buf.len(),
@@ -642,28 +621,15 @@ impl PageInner {
     ///
     /// This bypasses the full `cell_get()` to `read_btree_cell()` path for
     /// record reads and index binary-search hot loops.
-    /// The returned slice is valid as long as the page is alive.
     ///
-    /// Returns: (payload_slice, payload_size, first_overflow_page)
-    #[inline(always)]
-    pub(super) fn cell_read_payload_ptr(
-        &self,
-        idx: usize,
-        limits: PayloadLimits,
-    ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
-        let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
-        Ok((payload, payload_size, first_overflow))
-    }
-
-    /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
-    /// the page in second place.
+    /// Returns: (payload_slice, offset of the payload on the page, payload_size, first_overflow_page)
     #[inline(always)]
     pub(super) fn cell_read_payload_at(
-        &self,
+        self,
         cell_idx: usize,
         limits: PayloadLimits,
-    ) -> crate::Result<(&'static [u8], usize, u64, Option<u32>)> {
-        let buf = self.as_ptr();
+    ) -> crate::Result<(&'a [u8], usize, u64, Option<u32>)> {
+        let buf = self.bytes;
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (cell_idx * CELL_PTR_SIZE_BYTES);
         let cell_offset = self.read_u16(cell_pointer) as usize;
@@ -721,11 +687,7 @@ impl PageInner {
                 payload_end,
                 buf.len()
             );
-            // SAFETY: valid as long as page is alive
-            let slice = unsafe {
-                std::mem::transmute::<&[u8], &'static [u8]>(&buf[payload_start..payload_end])
-            };
-            (slice, Some(first_overflow_page))
+            (&buf[payload_start..payload_end], Some(first_overflow_page))
         } else {
             let payload_end = payload_start + payload_size as usize;
             crate::assert_or_bail_corrupt!(
@@ -735,18 +697,14 @@ impl PageInner {
                 payload_end,
                 buf.len()
             );
-            // SAFETY: valid as long as page is alive
-            let slice = unsafe {
-                std::mem::transmute::<&[u8], &'static [u8]>(&buf[payload_start..payload_end])
-            };
-            (slice, None)
+            (&buf[payload_start..payload_end], None)
         };
 
         Ok((payload_slice, payload_start, payload_size, first_overflow))
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+    fn cell_pointer_array_offset_and_size(self) -> (usize, usize) {
         (
             self.cell_pointer_array_offset(),
             self.cell_pointer_array_size(),
@@ -754,20 +712,20 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset(&self) -> usize {
-        self.offset() + self.header_size()
+    pub(super) fn cell_pointer_array_offset(self) -> usize {
+        self.header_offset + self.header_size()
     }
 
     #[inline]
-    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
+    pub(super) fn cell_get_raw_start_offset(self, idx: usize) -> usize {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
     }
 
     #[inline]
-    pub fn cell_get_raw_region(
-        &self,
+    pub(super) fn cell_get_raw_region(
+        self,
         idx: usize,
         usable_size: usize,
     ) -> crate::Result<(usize, usize)> {
@@ -776,7 +734,7 @@ impl PageInner {
     }
 
     pub(super) fn cell_get_raw_region_and_overflow(
-        &self,
+        self,
         idx: usize,
         usable_size: usize,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
@@ -798,7 +756,7 @@ impl PageInner {
     // cell of a page, and a call returns its Result through memory.
     #[inline(always)]
     pub(super) fn _cell_get_raw_region_faster(
-        &self,
+        self,
         idx: usize,
         usable_size: usize,
         cell_count: usize,
@@ -818,14 +776,14 @@ impl PageInner {
     /// type for each cell to find the array.
     #[inline(always)]
     pub(super) fn cell_get_raw_region_at(
-        &self,
+        self,
         start: usize,
         usable_size: usize,
         max_local: usize,
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
+        let buf = self.bytes;
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
@@ -908,14 +866,14 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn is_leaf(&self) -> bool {
+    pub(super) fn is_leaf(self) -> bool {
         self.read_u8(BTREE_PAGE_TYPE) > PageType::TableInterior as u8
     }
 
     #[inline(always)]
-    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
-        let buf = self.as_ptr();
-        let base = self.offset();
+    fn leaf_and_cell_count(self) -> (bool, usize) {
+        let buf = self.bytes;
+        let base = self.header_offset;
         let header = &buf[base..base + BTREE_CELL_COUNT + 2];
         (
             header[BTREE_PAGE_TYPE] > PageType::TableInterior as u8,
@@ -926,9 +884,197 @@ impl PageInner {
     /// True for table pages (interior or leaf). A corrupt page type byte
     /// answers false; the record reader reports it when it parses the cell.
     #[inline(always)]
-    pub(super) fn is_table(&self) -> bool {
+    pub(super) fn is_table(self) -> bool {
         let page_type = self.read_u8(BTREE_PAGE_TYPE);
         page_type == PageType::TableLeaf as u8 || page_type == PageType::TableInterior as u8
+    }
+}
+
+impl PageInner {
+    /// The bytes of this page, for a run of reads with no write in between.
+    #[inline(always)]
+    pub(super) fn bytes(&self) -> PageBytes<'_> {
+        PageBytes {
+            bytes: self.as_slice(),
+            header_offset: self.offset(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn page_type(&self) -> crate::Result<PageType> {
+        self.bytes().page_type()
+    }
+
+    #[inline(always)]
+    pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
+        self.bytes().read_u16_no_offset(pos)
+    }
+
+    #[inline(always)]
+    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
+        self.bytes().read_u32_no_offset(pos)
+    }
+
+    #[inline(always)]
+    pub fn first_freeblock(&self) -> u16 {
+        self.bytes().first_freeblock()
+    }
+
+    #[inline(always)]
+    pub fn cell_count(&self) -> usize {
+        self.bytes().cell_count()
+    }
+
+    #[inline(always)]
+    pub fn unallocated_region_start(&self) -> usize {
+        self.bytes().unallocated_region_start()
+    }
+
+    #[inline(always)]
+    pub fn cell_content_area(&self) -> u32 {
+        self.bytes().cell_content_area()
+    }
+
+    #[inline(always)]
+    pub(super) fn header_size(&self) -> usize {
+        self.bytes().header_size()
+    }
+
+    #[inline(always)]
+    pub fn num_frag_free_bytes(&self) -> u8 {
+        self.bytes().num_frag_free_bytes()
+    }
+
+    #[inline(always)]
+    pub fn rightmost_pointer(&self) -> crate::Result<Option<u32>> {
+        self.bytes().rightmost_pointer()
+    }
+
+    #[inline(always)]
+    pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell<'_>> {
+        self.bytes().cell_get(idx, usable_size)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+        self.bytes().cell_interior_read_left_child_page(idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+        self.bytes().cell_table_leaf_read_rowid(idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+        self.bytes().cell_pointer_array_offset_and_size()
+    }
+
+    #[inline(always)]
+    pub(super) fn cell_pointer_array_offset(&self) -> usize {
+        self.bytes().cell_pointer_array_offset()
+    }
+
+    #[inline(always)]
+    pub fn cell_get_raw_region(
+        &self,
+        idx: usize,
+        usable_size: usize,
+    ) -> crate::Result<(usize, usize)> {
+        self.bytes().cell_get_raw_region(idx, usable_size)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_leaf(&self) -> bool {
+        self.bytes().is_leaf()
+    }
+
+    #[inline(always)]
+    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
+        self.bytes().leaf_and_cell_count()
+    }
+
+    /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u8(&self, pos: usize, value: u8) {
+        tracing::trace!("write_u8(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[self.offset() + pos] = value;
+    }
+
+    /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u16(&self, pos: usize, value: u16) {
+        tracing::trace!("write_u16(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline(always)]
+    fn write_u32(&self, pos: usize, value: u32) {
+        tracing::trace!("write_u32(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u16 at the given absolute offset (no db header offset).
+    #[inline(always)]
+    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
+        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u32 at the given absolute offset (no db header offset).
+    #[inline(always)]
+    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
+        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub(super) fn write_page_type(&self, value: u8) {
+        self.write_u8(BTREE_PAGE_TYPE, value);
+    }
+
+    pub(super) fn write_rightmost_ptr(&self, value: u32) {
+        self.write_u32(BTREE_RIGHTMOST_PTR, value);
+    }
+
+    pub(super) fn write_first_freeblock(&self, value: u16) {
+        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
+    }
+
+    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
+        self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
+        self.write_freeblock_size(offset, size);
+    }
+
+    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
+        self.write_u16_no_offset(offset as usize + 2, size);
+    }
+
+    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
+        self.write_u16_no_offset(offset as usize, next_block);
+    }
+
+    #[inline(always)]
+    pub(super) fn write_cell_count(&self, value: u16) {
+        self.write_u16(BTREE_CELL_COUNT, value);
+    }
+
+    #[inline(always)]
+    pub(super) fn write_cell_content_area(&self, value: usize) {
+        turso_debug_assert!(value <= PageSize::MAX as usize);
+        let value = value as u16;
+        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
+    }
+
+    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
+        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
     }
 
     fn write_database_header(&self, header: &DatabaseHeader) {
@@ -994,15 +1140,18 @@ fn unpack_tag_pair(tag: u64) -> (u64, u32) {
     (frame, epoch)
 }
 
-#[derive(Debug)]
 pub struct Page {
-    pub inner: UnsafeCell<PageInner>,
+    inner: PageInner,
 }
 
-// SAFETY: Page is thread-safe because we use atomic page flags to serialize
-// concurrent modifications.
-unsafe impl Send for Page {}
-unsafe impl Sync for Page {}
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("id", &self.inner.id())
+            .finish_non_exhaustive()
+    }
+}
+
 crate::assert::assert_send_sync!(Page);
 
 // Concurrency control of pages will be handled by the pager, we won't wrap Page with RwLock
@@ -1022,18 +1171,18 @@ impl Page {
     pub fn new(id: i64) -> Self {
         turso_assert_greater_than_or_equal!(id, 0);
         Self {
-            inner: UnsafeCell::new(PageInner::unloaded(id as usize)),
+            inner: PageInner::unloaded(id as usize),
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut PageInner {
-        unsafe { &mut *self.inner.get() }
+    #[inline]
+    pub fn get(&self) -> &PageInner {
+        &self.inner
     }
 
-    /// Returns a mutable reference to PageInner for accessing page contents.
+    /// Returns the PageInner for accessing page contents.
     /// Panics if the page buffer is not loaded.
-    pub fn get_contents(&self) -> &mut PageInner {
+    pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
         turso_debug_assert!(
             inner.buffer().is_some(),
@@ -1695,7 +1844,7 @@ impl SharedPagerState {
     ) -> Result<Self> {
         let page_size = init_page_1.as_ref().map_or(0, |page| {
             let contents = page.get_contents();
-            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_ptr()[0..DatabaseHeader::SIZE])
+            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_slice()[0..DatabaseHeader::SIZE])
                 .page_size
                 .get()
         });
@@ -1705,11 +1854,11 @@ impl SharedPagerState {
             let context = EncryptionContext::new(
                 cipher,
                 key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
+                contents.as_slice().len(),
             )?;
             Some(
                 context
-                    .encrypt_page(contents.as_ptr(), 1)?
+                    .encrypt_page(contents.as_slice(), 1)?
                     .into_boxed_slice(),
             )
         } else {
@@ -2277,7 +2426,7 @@ impl Pager {
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
-            let contents_buffer = contents.as_ptr();
+            let contents_buffer = contents.as_slice();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
@@ -2874,7 +3023,7 @@ impl Pager {
                     let page_content = ptrmap_page.get_contents();
                     let ptrmap_pg_no = page_content.id();
 
-                    let full_buffer_slice: &[u8] = page_content.as_ptr();
+                    let full_buffer_slice: &[u8] = page_content.as_slice();
 
                     // Ptrmap pages are not page 1, so their internal offset within their buffer should be 0.
                     // The actual page data starts at page_content.offset() within the full_buffer_slice.
@@ -4893,7 +5042,7 @@ impl Pager {
                             .into());
                         }
                         turso_assert!(
-                            page.get().overflow_cells.is_empty(),
+                            !page.get().has_overflow_cells(),
                             "dirty page still has overflow cells at commit time",
                             { "page_id": page.get().id() }
                         );
@@ -6196,7 +6345,7 @@ impl Pager {
                     header.freelist_trunk_page = next_trunk_page_id.into();
                     header.freelist_pages = (header.freelist_pages.get() - 1).into();
                     self.add_dirty(trunk_page)?;
-                    if !trunk_page.get_contents().overflow_cells.is_empty() {
+                    if trunk_page.get_contents().has_overflow_cells() {
                         crate::bail_corrupt_error!(
                             "freelist trunk page {} is in use by a b-tree",
                             trunk_page.get().id()
@@ -6232,7 +6381,7 @@ impl Pager {
                     );
                     let page_contents = trunk_page.get_contents();
                     self.add_dirty(leaf_page)?;
-                    if !leaf_page.get_contents().overflow_cells.is_empty() {
+                    if leaf_page.get_contents().has_overflow_cells() {
                         crate::bail_corrupt_error!(
                             "freelist leaf page {} is in use by a b-tree",
                             leaf_page.get().id()
@@ -6936,7 +7085,7 @@ mod tests {
 
     #[test]
     fn page_id_changes_keep_header_access_at_the_correct_offset() {
-        let mut page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
+        let page = super::PageInner::from_buffer(Buffer::new_temporary(4096));
         for id in [1, 2, 1, 0, usize::MAX] {
             page.set_id(id);
             assert_eq!(page.id(), id);

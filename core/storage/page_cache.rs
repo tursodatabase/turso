@@ -1,5 +1,4 @@
 use crate::sync::Arc;
-use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap as HashMap;
 use tracing::trace;
@@ -12,6 +11,7 @@ use turso_macros::spec;
 
 use super::pager::PageRef;
 use cache_map::PageCacheMap;
+use entry_queue::{EntryId, EntryQueue};
 
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_PAGE_CACHE_SIZE_IN_PAGES: usize = 2000;
@@ -36,9 +36,7 @@ pub struct PageCacheKey(usize);
 const CLEAR: u8 = 0;
 const REF_MAX: u8 = 3;
 
-/// An entry in the page cache.
-///
-/// The entry is stored in the intrusive linked list in PageCache::list`.
+/// An entry in the page cache. It is stored in `PageCache::queue`.
 struct PageCacheEntry {
     /// Key identifying this page
     key: PageCacheKey,
@@ -47,20 +45,15 @@ struct PageCacheEntry {
     /// Reference counter (SIEVE/GClock): starts at zero, bumped on access,
     /// decremented during eviction, only pages at 0 are evicted.
     ref_bit: u8,
-    /// Intrusive link for SIEVE queue
-    link: LinkedListLink,
 }
 
-intrusive_adapter!(EntryAdapter = Box<PageCacheEntry>: PageCacheEntry { link: LinkedListLink });
-
 impl PageCacheEntry {
-    fn new(key: PageCacheKey, page: PageRef) -> Box<Self> {
-        Box::new(Self {
+    const fn new(key: PageCacheKey, page: PageRef) -> Self {
+        Self {
             key,
             page,
             ref_bit: CLEAR,
-            link: LinkedListLink::new(),
-        })
+        }
     }
 
     #[inline]
@@ -90,7 +83,7 @@ pub enum SpillResult {
     CacheFull,
 }
 
-/// PageCache implements a variation of the SIEVE algorithm that maintains an intrusive linked list queue of
+/// PageCache implements a variation of the SIEVE algorithm that maintains a linked list queue of
 /// pages which keep a 'reference_bit' to determine how recently/frequently the page has been accessed.
 /// The bit is set to `Clear` on initial insertion and then bumped on each access and decremented
 /// during eviction scans.
@@ -103,12 +96,12 @@ pub enum SpillResult {
 pub struct PageCache {
     /// Capacity in pages
     capacity: usize,
-    /// Map of Key -> pointer to entry in the queue
+    /// Map of Key -> entry in the queue
     map: PageCacheMap,
-    /// The eviction queue (intrusive doubly-linked list)
-    queue: LinkedList<EntryAdapter>,
-    /// Clock hand cursor for SIEVE eviction (pointer to an entry in the queue, or null)
-    clock_hand: *mut PageCacheEntry,
+    /// The eviction queue (circular doubly-linked list)
+    queue: EntryQueue,
+    /// Clock hand for SIEVE eviction: an entry in the queue, or None if the queue is empty
+    clock_hand: Option<EntryId>,
     /// Threshold number of pages at which we start spilling dirty pages.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     spill_threshold: usize,
@@ -122,8 +115,6 @@ pub struct PageCache {
     spec_walk_asks: std::sync::atomic::AtomicUsize,
 }
 
-unsafe impl Send for PageCache {}
-unsafe impl Sync for PageCache {}
 crate::assert::assert_send_sync!(PageCache);
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -170,8 +161,8 @@ impl PageCache {
         Self {
             capacity,
             map: PageCacheMap::default(),
-            queue: LinkedList::new(EntryAdapter::new()),
-            clock_hand: std::ptr::null_mut(),
+            queue: EntryQueue::default(),
+            clock_hand: None,
             spill_threshold: spill_threshold.max(1),
             spill_enabled,
             evictable_count: 0,
@@ -184,28 +175,7 @@ impl PageCache {
     /// Follows the "next" direction: from tail/LRU through the list back to tail.
     /// With our insertion-after-hand strategy, this moves through entries in age order.
     fn advance_clock_hand(&mut self) {
-        if self.clock_hand.is_null() {
-            return;
-        }
-
-        unsafe {
-            let mut cursor = self.queue.cursor_mut_from_ptr(self.clock_hand);
-            cursor.move_next();
-
-            if cursor.get().is_some() {
-                self.clock_hand =
-                    cursor.as_cursor().get().unwrap() as *const _ as *mut PageCacheEntry;
-            } else {
-                // Reached end, wrap to front
-                let front_cursor = self.queue.front_mut();
-                if front_cursor.get().is_some() {
-                    self.clock_hand =
-                        front_cursor.as_cursor().get().unwrap() as *const _ as *mut PageCacheEntry;
-                } else {
-                    self.clock_hand = std::ptr::null_mut();
-                }
-            }
-        }
+        self.clock_hand = self.clock_hand.map(|hand| self.queue.next(hand));
     }
 
     pub fn contains_key(&self, key: &PageCacheKey) -> bool {
@@ -278,7 +248,7 @@ impl PageCache {
         ],
         captures: Arc::as_ptr(&value) as new_page,
         ensures: [
-            !self.clock_hand.is_null() || self.map.is_empty(),
+            self.clock_hand.is_some() || self.map.is_empty(),
             |out| out.is_err() || self.entry_page(&key).is_some_and(|p| Arc::as_ptr(p) == new_page),
             |out| out.is_err() || update_in_place || bypass_capacity || self.len() <= self.capacity,
         ],
@@ -292,8 +262,8 @@ impl PageCache {
     ) -> Result<(), CacheError> {
         trace!("insert(key={:?})", key);
 
-        if let Some(&entry_ptr) = self.map.get(&key) {
-            let entry = unsafe { &mut *entry_ptr };
+        if let Some(&id) = self.map.get(&key) {
+            let entry = &mut self.queue[id];
             let p = &entry.page;
 
             if !p.is_loaded() && !p.is_locked() {
@@ -331,25 +301,11 @@ impl PageCache {
 
         let entry = PageCacheEntry::new(key, value);
 
-        if self.clock_hand.is_null() {
-            // First entry - just push it
-            self.queue.push_back(entry);
-            let entry_ptr = self.queue.back().get().unwrap() as *const _ as *mut PageCacheEntry;
-            self.map.insert(key, entry_ptr);
-            self.clock_hand = entry_ptr;
-        } else {
-            // Insert after clock hand (in circular list semantics, this makes it the new head/MRU)
-            unsafe {
-                let mut cursor = self.queue.cursor_mut_from_ptr(self.clock_hand);
-                cursor.insert_after(entry);
-                // The inserted entry is now at the next position after clock hand
-                cursor.move_next();
-                let entry_ptr = cursor.get().ok_or_else(|| {
-                    CacheError::InternalError("Failed to get inserted entry pointer".into())
-                })? as *const PageCacheEntry as *mut PageCacheEntry;
-                self.map.insert(key, entry_ptr);
-            }
-        }
+        // Insert after the clock hand, which makes the entry the new head/MRU
+        let id = self.queue.insert_after(self.clock_hand, entry);
+        self.map.insert(key, id);
+        // The first entry gets the clock hand.
+        self.clock_hand.get_or_insert(id);
 
         // Update evictable count after successful insertion
         if is_evictable {
@@ -367,12 +323,11 @@ impl PageCache {
         ],
     )]
     fn _delete(&mut self, key: PageCacheKey, clean_page: bool) -> Result<(), CacheError> {
-        let Some(&entry_ptr) = self.map.get(&key) else {
+        let Some(&id) = self.map.get(&key) else {
             return Ok(());
         };
 
-        let entry = unsafe { &mut *entry_ptr };
-        let page = &entry.page;
+        let page = &self.queue[id].page;
 
         if page.is_locked() {
             return Err(CacheError::Locked {
@@ -390,48 +345,35 @@ impl PageCache {
             });
         }
 
-        self.remove_entry(key, entry_ptr, clean_page);
+        self.remove_entry(key, id, clean_page);
         Ok(())
     }
 
     #[spec(
-        requires: self.map.get(&key) == Some(&entry_ptr),
+        requires: self.map.get(&key) == Some(&id),
         captures: self.len() as old_len,
         ensures: [!self.contains_key(&key), self.len() + 1 == old_len],
     )]
-    fn remove_entry(
-        &mut self,
-        key: PageCacheKey,
-        entry_ptr: *mut PageCacheEntry,
-        clean_page: bool,
-    ) {
-        let entry = unsafe { &mut *entry_ptr };
-        let page = &entry.page;
+    fn remove_entry(&mut self, key: PageCacheKey, id: EntryId, clean_page: bool) {
+        self.map.remove(&key);
 
-        // Track evictable count before removing
-        let was_evictable = Self::counted_as_evictable(page);
+        // If clock hand points to this entry, advance it before removing
+        if self.clock_hand == Some(id) {
+            self.advance_clock_hand();
+            // If hand is still pointing to the same entry after advance, we're removing the last entry
+            if self.clock_hand == Some(id) {
+                self.clock_hand = None;
+            }
+        }
+
+        let page = self.queue.remove(id).page;
+
+        // Track evictable count before the page changes
+        let was_evictable = Self::counted_as_evictable(&page);
 
         if clean_page {
             page.clear_loaded();
             let _ = page.get().take_buffer();
-        }
-
-        // Remove from map first
-        self.map.remove(&key);
-
-        // If clock hand points to this entry, advance it before removing
-        if self.clock_hand == entry_ptr {
-            self.advance_clock_hand();
-            // If hand is still pointing to the same entry after advance, we're removing the last entry
-            if self.clock_hand == entry_ptr {
-                self.clock_hand = std::ptr::null_mut();
-            }
-        }
-
-        // Remove the entry from the queue
-        unsafe {
-            let mut cursor = self.queue.cursor_mut_from_ptr(entry_ptr);
-            cursor.remove();
         }
 
         // Update evictable count after successful removal
@@ -472,30 +414,28 @@ impl PageCache {
         },
     )]
     pub fn get(&mut self, key: &PageCacheKey) -> crate::Result<Option<PageRef>> {
-        let Some(&entry_ptr) = self.map.get(key) else {
+        let Some(&id) = self.map.get(key) else {
             return Ok(None);
         };
-
-        let entry = unsafe { &mut *entry_ptr };
-        let page = entry.page.clone();
 
         // Because we can abort a read_page completion, this means a page can be in the cache but be unloaded and unlocked.
         // However, if we do not evict that page from the page cache, we will return an unloaded page later which will trigger
         // assertions later on. This is worsened by the fact that page cache is not per `Statement`, so you can abort a completion
         // in one Statement, and trigger some error in the next one if we don't evict the page here.
-        if !page.is_loaded() && !page.is_locked() {
+        let entry = &mut self.queue[id];
+        if !entry.page.is_loaded() && !entry.page.is_locked() {
             self.delete(*key)?;
             return Ok(None);
         }
 
         entry.bump_ref();
-        Ok(Some(page))
+        Ok(Some(entry.page.clone()))
     }
 
     #[inline]
     pub fn peek(&mut self, key: &PageCacheKey, touch: bool) -> Option<PageRef> {
-        let &entry_ptr = self.map.get(key)?;
-        let entry = unsafe { &mut *entry_ptr };
+        let &id = self.map.get(key)?;
+        let entry = &mut self.queue[id];
         let page = entry.page.clone();
         if touch {
             entry.bump_ref();
@@ -574,10 +514,7 @@ impl PageCache {
     fn count_evictable_pages(&self) -> usize {
         self.map
             .values()
-            .filter(|&&entry_ptr| {
-                let entry = unsafe { &*entry_ptr };
-                Self::evictable(&entry.page)
-            })
+            .filter(|&&id| Self::evictable(&self.queue[id].page))
             .count()
     }
 
@@ -600,7 +537,7 @@ impl PageCache {
             && !page.is_pinned()
             && Arc::strong_count(page) == 1
             && page.get().id().ne(&DatabaseHeader::PAGE_ID)
-            && page.get().overflow_cells.is_empty()
+            && !page.get().has_overflow_cells()
     }
 
     #[inline]
@@ -624,9 +561,8 @@ impl PageCache {
         requires: self.entry_page(&key).is_none_or(|p| !p.is_dirty() || p.is_spilled()),
     )]
     pub(super) fn notify_page_dirty(&mut self, key: PageCacheKey) {
-        if let Some(&entry_ptr) = self.map.get(&key) {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
+        if let Some(&id) = self.map.get(&key) {
+            let page = &self.queue[id].page;
             // Page was evictable (clean or spilled) before becoming dirty,
             // now it's dirty && !spilled, so not evictable
             if page.get().id() != DatabaseHeader::PAGE_ID {
@@ -644,9 +580,8 @@ impl PageCache {
         requires: self.entry_page(&key).is_some_and(|p| p.is_dirty() && !p.is_spilled()),
     )]
     pub(super) fn notify_page_spilled(&mut self, key: PageCacheKey) {
-        if let Some(&entry_ptr) = self.map.get(&key) {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
+        if let Some(&id) = self.map.get(&key) {
+            let page = &self.queue[id].page;
             // Page was dirty && !spilled (not evictable), now it's spilled (evictable)
             if page.get().id() != DatabaseHeader::PAGE_ID {
                 self.evictable_count += 1;
@@ -669,9 +604,8 @@ impl PageCache {
         const EST_SPILL: usize = 128;
         let mut spillable: Vec<PinGuard> = Vec::with_capacity(EST_SPILL);
 
-        for (_, &entry_ptr) in self.map.iter() {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
+        for &id in self.map.values() {
+            let page = &self.queue[id].page;
             if Self::spillable(page) {
                 spillable.push(PinGuard::new(page.clone()));
             }
@@ -763,47 +697,19 @@ impl PageCache {
         let max_examinations = self.len().saturating_mul(REF_MAX as usize + 1);
 
         while examined < max_examinations {
-            // Clock hand should never be null here since we checked len() > 0
-            turso_assert!(
-                !self.clock_hand.is_null(),
-                "page_cache: clock hand is null during eviction",
-                { "entries": self.len() }
-            );
-
-            let entry_ptr = self.clock_hand;
-            let entry = unsafe { &mut *entry_ptr };
-            let key = entry.key;
-            let page = &entry.page;
-
-            let evictable = Self::evictable(page);
+            let id = self
+                .clock_hand
+                .expect("a cache that is not empty has a clock hand");
+            let entry = &mut self.queue[id];
+            let evictable = Self::evictable(&entry.page);
 
             if evictable && entry.ref_bit == CLEAR {
                 turso_assert!(
-                    Self::counted_as_evictable(page),
+                    Self::counted_as_evictable(&entry.page),
                     "mismatched evictable count state"
                 );
-
-                // Evict this entry
-                self.advance_clock_hand();
-                // Check if clock hand wrapped back to the same entry (meaning this is the only/last entry)
-                if self.clock_hand == entry_ptr {
-                    self.clock_hand = std::ptr::null_mut();
-                }
-
-                self.map.remove(&key);
-                // Clean the page
-                page.clear_loaded();
-                let _ = page.get().take_buffer();
-
-                // Remove from queue
-                unsafe {
-                    let mut cursor = self.queue.cursor_mut_from_ptr(entry_ptr);
-                    cursor.remove();
-                }
-
-                // Update evictable count after successful eviction
-                self.evictable_count = self.evictable_count.saturating_sub(1);
-
+                let key = entry.key;
+                self.remove_entry(key, id, true);
                 return Ok(());
             } else if evictable {
                 // Decrement ref bit and continue
@@ -832,8 +738,8 @@ impl PageCache {
     )]
     pub fn clear(&mut self, clear_dirty: bool) -> Result<(), CacheError> {
         // Check all pages are clean
-        for &entry_ptr in self.map.values() {
-            let entry = unsafe { &*entry_ptr };
+        for &id in self.map.values() {
+            let entry = &self.queue[id];
             if entry.page.is_dirty() && !clear_dirty {
                 return Err(CacheError::Dirty {
                     pgno: entry.page.get().id(),
@@ -842,15 +748,15 @@ impl PageCache {
         }
 
         // Clean all pages
-        for &entry_ptr in self.map.values() {
-            let entry = unsafe { &*entry_ptr };
+        for &id in self.map.values() {
+            let entry = &self.queue[id];
             entry.page.clear_loaded();
             let _ = entry.page.get().take_buffer();
         }
 
         self.map.clear();
         self.queue.clear();
-        self.clock_hand = std::ptr::null_mut();
+        self.clock_hand = None;
         self.evictable_count = 0;
         Ok(())
     }
@@ -908,8 +814,8 @@ impl PageCache {
         &self,
         max_frame: u64,
     ) -> impl Iterator<Item = (PageCacheKey, &PageRef)> {
-        self.map.iter().filter_map(move |(&key, &entry_ptr)| {
-            let page = unsafe { &(*entry_ptr).page };
+        self.map.iter().filter_map(move |(&key, &id)| {
+            let page = &self.queue[id].page;
             page.is_clean_with_wal_frame_after(max_frame)
                 .then_some((key, page))
         })
@@ -932,8 +838,8 @@ impl PageCache {
         ],
         ensures: [
             self.spec_cache_integrity_ok(),
-            self.map.iter().all(|(key, &entry_ptr)| {
-            let page = unsafe { &(*entry_ptr).page };
+            self.map.iter().all(|(key, &id)| {
+            let page = &self.queue[id].page;
             !tx_dirty_pages.contains(key.0 as u32)
                 && !page.is_dirty()
                 && !page.is_locked()
@@ -954,17 +860,17 @@ impl PageCache {
         // set are looked up in the map, and the scan looks up a page in the set
         // only when the page check selects it. Both ways select the same pages.
         let look_up_dirty_pages = tx_dirty_pages.len() < self.map.len() as u64;
-        let mut uncommitted: Vec<(PageCacheKey, *mut PageCacheEntry)> = Vec::new();
+        let mut uncommitted: Vec<(PageCacheKey, EntryId)> = Vec::new();
         if look_up_dirty_pages {
             for page_id in tx_dirty_pages {
                 let key = PageCacheKey::new(page_id as usize);
-                if let Some(&entry_ptr) = self.map.get(&key) {
-                    uncommitted.push((key, entry_ptr));
+                if let Some(&id) = self.map.get(&key) {
+                    uncommitted.push((key, id));
                 }
             }
         }
-        for (&key, &entry_ptr) in self.map.iter() {
-            let page = unsafe { &(*entry_ptr).page };
+        for (&key, &id) in self.map.iter() {
+            let page = &self.queue[id].page;
             let in_dirty_pages = || tx_dirty_pages.contains(key.0 as u32);
             let discard = if look_up_dirty_pages {
                 // The loop above took the pages of `tx_dirty_pages`.
@@ -973,12 +879,12 @@ impl PageCache {
                 in_dirty_pages() || page.must_discard_on_rollback(committed_max_frame)
             };
             if discard {
-                uncommitted.push((key, entry_ptr));
+                uncommitted.push((key, id));
             }
         }
-        for (key, entry_ptr) in uncommitted {
-            let page = unsafe { (*entry_ptr).page.clone() };
-            self.remove_entry(key, entry_ptr, true);
+        for (key, id) in uncommitted {
+            let page = self.queue[id].page.clone();
+            self.remove_entry(key, id, true);
             page.clear_dirty();
         }
     }
@@ -989,9 +895,7 @@ impl PageCache {
 
         tracing::debug!("page_cache_len={}", self.map.len());
 
-        let mut cursor = self.queue.front();
-        let mut i = 0;
-        while let Some(entry) = cursor.get() {
+        for (i, (_, entry)) in self.queue.iter_from(self.clock_hand).enumerate() {
             let page = &entry.page;
             tracing::debug!(
                 "slot={}, page={:?}, flags={}, pin_count={}, ref_bit={:?}",
@@ -1001,8 +905,6 @@ impl PageCache {
                 page.get().pin_count.load(Ordering::SeqCst),
                 entry.ref_bit,
             );
-            cursor.move_next();
-            i += 1;
         }
     }
 
@@ -1032,13 +934,11 @@ impl PageCache {
 
         // Count entries in queue
         let mut queue_len = 0;
-        let mut cursor = self.queue.front();
         let mut seen_keys = HashSet::default();
 
-        while let Some(entry) = cursor.get() {
+        for (_, entry) in self.queue.iter_from(self.clock_hand) {
             queue_len += 1;
             seen_keys.insert(entry.key);
-            cursor.move_next();
         }
 
         assert_eq!(map_len, queue_len, "map and queue length mismatch");
@@ -1057,21 +957,21 @@ impl PageCache {
         }
 
         // Verify clock hand
-        if !self.clock_hand.is_null() {
+        if let Some(hand) = self.clock_hand {
             assert!(map_len > 0, "clock hand set but map is empty");
-            let hand_key = unsafe { (*self.clock_hand).key };
+            let hand_key = self.queue[hand].key;
             assert!(
                 self.map.contains_key(&hand_key),
                 "clock hand points to non-existent entry"
             );
         } else {
-            assert_eq!(map_len, 0, "clock hand null but map not empty");
+            assert_eq!(map_len, 0, "no clock hand but map not empty");
         }
     }
 
     /// Returns true if `map` and `queue` hold the same entries, each key maps to
     /// its own entry, no key is above the page number bound of `map`, and
-    /// `clock_hand` points at one of the entries (or is null when the cache is
+    /// `clock_hand` points at one of the entries (or at none when the cache is
     /// empty). It does not allocate, so specs can call it on hot paths.
     /// The aretta-books differential-testing harness reads it through
     /// `expose_pub` as `inspect_cache_integrity_ok` (accessor A-04). NEVER use in
@@ -1084,24 +984,19 @@ impl PageCache {
     fn cache_integrity_ok(&self) -> bool {
         let max_pgno = self.map.max_pgno();
         let mut queue_len = 0;
-        for entry in self.queue.iter() {
+        for (id, entry) in self.queue.iter_from(self.clock_hand) {
             queue_len += 1;
             if entry.key.0 > max_pgno {
                 return false;
             }
-            let entry_ptr = entry as *const PageCacheEntry as *mut PageCacheEntry;
-            if self.map.get(&entry.key) != Some(&entry_ptr) {
+            if self.map.get(&entry.key) != Some(&id) {
                 return false;
             }
         }
         if queue_len != self.map.len() {
             return false;
         }
-        if self.clock_hand.is_null() {
-            return self.map.is_empty();
-        }
-        let hand_key = unsafe { (*self.clock_hand).key };
-        self.map.get(&hand_key) == Some(&self.clock_hand)
+        self.clock_hand.is_some() || self.map.is_empty()
     }
 
     /// Returns true if a spec must not walk all entries this time.
@@ -1146,7 +1041,7 @@ impl PageCache {
     fn counted_as_evictable_len(&self) -> usize {
         self.map
             .values()
-            .filter(|&&entry_ptr| Self::counted_as_evictable(unsafe { &(*entry_ptr).page }))
+            .filter(|&&id| Self::counted_as_evictable(&self.queue[id].page))
             .count()
     }
 
@@ -1155,20 +1050,18 @@ impl PageCache {
     fn unevictable_len(&self) -> usize {
         self.map
             .values()
-            .filter(|&&entry_ptr| !Self::evictable(unsafe { &(*entry_ptr).page }))
+            .filter(|&&id| !Self::evictable(&self.queue[id].page))
             .count()
     }
 
     #[cfg(anodized_panic)]
     fn entry_page(&self, key: &PageCacheKey) -> Option<&PageRef> {
-        self.map
-            .get(key)
-            .map(|&entry_ptr| unsafe { &(*entry_ptr).page })
+        self.map.get(key).map(|&id| &self.queue[id].page)
     }
 
     #[cfg(test)]
     fn ref_of(&self, key: &PageCacheKey) -> Option<u8> {
-        self.map.get(key).map(|&ptr| unsafe { (*ptr).ref_bit })
+        self.map.get(key).map(|&id| self.queue[id].ref_bit)
     }
 }
 
@@ -1178,8 +1071,120 @@ impl Default for PageCache {
     }
 }
 
+mod entry_queue {
+    use super::PageCacheEntry;
+    use std::ops::{Index, IndexMut};
+
+    /// Names an entry of an [EntryQueue] until the entry is removed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct EntryId(u32);
+
+    /// A circular doubly-linked list. The entries are in one Vec and link to each other by
+    /// position. A removed entry leaves a free position, which the next insert uses.
+    #[derive(Default)]
+    pub(super) struct EntryQueue {
+        slots: Vec<Option<Linked>>,
+        free: Vec<EntryId>,
+    }
+
+    struct Linked {
+        entry: PageCacheEntry,
+        prev: EntryId,
+        next: EntryId,
+    }
+
+    impl EntryQueue {
+        /// Inserts `entry` after the entry `position`. The queue must be empty if `position`
+        /// is None.
+        pub(super) fn insert_after(
+            &mut self,
+            position: Option<EntryId>,
+            entry: PageCacheEntry,
+        ) -> EntryId {
+            let id = self.free.pop().unwrap_or_else(|| {
+                let id =
+                    u32::try_from(self.slots.len()).expect("the page cache has too many pages");
+                self.slots.push(None);
+                EntryId(id)
+            });
+            let (prev, next) = match position {
+                Some(position) => (position, self.next(position)),
+                None => (id, id),
+            };
+            self.slots[id.0 as usize] = Some(Linked { entry, prev, next });
+            self.linked_mut(prev).next = id;
+            self.linked_mut(next).prev = id;
+            id
+        }
+
+        pub(super) fn remove(&mut self, id: EntryId) -> PageCacheEntry {
+            let Linked { entry, prev, next } = self.slots[id.0 as usize]
+                .take()
+                .expect("the entry is in the queue");
+            if prev != id {
+                self.linked_mut(prev).next = next;
+                self.linked_mut(next).prev = prev;
+            }
+            self.free.push(id);
+            entry
+        }
+
+        /// The entry after `id`. The entry after the last one is the first one.
+        pub(super) fn next(&self, id: EntryId) -> EntryId {
+            self.linked(id).next
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.slots.clear();
+            self.free.clear();
+        }
+
+        /// All entries, in queue order, if `start` is one of them.
+        #[cfg(any(test, feature = "aristo-instr", anodized_panic))]
+        pub(super) fn iter_from(
+            &self,
+            start: Option<EntryId>,
+        ) -> impl Iterator<Item = (EntryId, &PageCacheEntry)> {
+            std::iter::successors(start, move |&id| {
+                Some(self.next(id)).filter(|&next| Some(next) != start)
+            })
+            .map(|id| (id, &self[id]))
+        }
+
+        #[inline]
+        fn linked(&self, id: EntryId) -> &Linked {
+            self.slots[id.0 as usize]
+                .as_ref()
+                .expect("the entry is in the queue")
+        }
+
+        #[inline]
+        fn linked_mut(&mut self, id: EntryId) -> &mut Linked {
+            self.slots[id.0 as usize]
+                .as_mut()
+                .expect("the entry is in the queue")
+        }
+    }
+
+    impl Index<EntryId> for EntryQueue {
+        type Output = PageCacheEntry;
+
+        #[inline]
+        fn index(&self, id: EntryId) -> &PageCacheEntry {
+            &self.linked(id).entry
+        }
+    }
+
+    impl IndexMut<EntryId> for EntryQueue {
+        #[inline]
+        fn index_mut(&mut self, id: EntryId) -> &mut PageCacheEntry {
+            &mut self.linked_mut(id).entry
+        }
+    }
+}
+
 mod cache_map {
-    use super::{HashMap, PageCacheEntry, PageCacheKey};
+    use super::{EntryId, HashMap, PageCacheKey};
     use std::ops::Deref;
     use turso_macros::spec;
 
@@ -1190,7 +1195,7 @@ mod cache_map {
     /// change to the map goes through a method that keeps the bound.
     #[derive(Default)]
     pub(super) struct PageCacheMap {
-        entries: HashMap<PageCacheKey, *mut PageCacheEntry>,
+        entries: HashMap<PageCacheKey, EntryId>,
         /// No key has a page number above `max_pgno`. A removal does not lower
         /// it, so it can be above every key.
         max_pgno: usize,
@@ -1199,7 +1204,7 @@ mod cache_map {
     /// Reads go to the inner map. There is no `DerefMut`, so changes must use
     /// the methods of `PageCacheMap`, which keep the bound.
     impl Deref for PageCacheMap {
-        type Target = HashMap<PageCacheKey, *mut PageCacheEntry>;
+        type Target = HashMap<PageCacheKey, EntryId>;
 
         fn deref(&self) -> &Self::Target {
             &self.entries
@@ -1207,8 +1212,8 @@ mod cache_map {
     }
 
     impl PageCacheMap {
-        pub(super) fn insert(&mut self, key: PageCacheKey, entry_ptr: *mut PageCacheEntry) {
-            self.entries.insert(key, entry_ptr);
+        pub(super) fn insert(&mut self, key: PageCacheKey, id: EntryId) {
+            self.entries.insert(key, id);
             self.max_pgno = self.max_pgno.max(key.0);
         }
 
@@ -2226,7 +2231,7 @@ mod tests {
 
         // Delete single element
         assert!(cache.delete(key1).is_ok());
-        assert!(cache.clock_hand.is_null());
+        assert!(cache.clock_hand.is_none());
 
         // Insert after empty should work
         let key2 = insert_page(&mut cache, 2);
@@ -2248,11 +2253,11 @@ mod tests {
         // Force eviction
         let _key4 = insert_page(&mut cache, 4);
 
-        // Hand should exist (not null)
+        // Hand should exist
         let new_hand = cache.clock_hand;
-        assert!(!new_hand.is_null());
+        assert!(new_hand.is_some());
         // Hand moved during sweep (exact position depends on eviction)
-        assert!(initial_hand.is_null() || new_hand != initial_hand || cache.len() < 2);
+        assert!(initial_hand.is_none() || new_hand != initial_hand || cache.len() < 2);
         cache.verify_cache_integrity();
     }
 

@@ -756,7 +756,7 @@ impl SharedBufferView {
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        unsafe { self.data.as_ref().as_ptr().add(self.start) }
+        self.as_slice().as_ptr()
     }
 }
 
@@ -948,18 +948,9 @@ impl Buffer {
 
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Heap(buf) => {
-                // SAFETY: The buffer is guaranteed to be valid for the lifetime of the slice
-                unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) }
-            }
+            Self::Heap(buf) => buf,
             Self::Shared(buf) => buf.as_slice(),
-            Self::HeapView { data, start } => {
-                // SAFETY: `start` was bounds-checked at construction; the buffer
-                // is valid for the lifetime of the returned slice.
-                unsafe {
-                    std::slice::from_raw_parts(data.as_ptr().add(*start), data.len() - *start)
-                }
-            }
+            Self::HeapView { data, start } => &data[*start..],
             Self::Pooled(buf) => buf,
         }
     }
@@ -973,7 +964,7 @@ impl Buffer {
         match self {
             Self::Heap(buf) => buf.as_ptr(),
             Self::Shared(buf) => buf.as_ptr(),
-            Self::HeapView { data, start } => unsafe { data.as_ptr().add(*start) },
+            Self::HeapView { data, start } => data[*start..].as_ptr(),
             Self::Pooled(buf) => buf.as_ptr(),
         }
     }
@@ -982,7 +973,7 @@ impl Buffer {
         match self {
             Self::Heap(buf) => buf.as_ptr() as *mut u8,
             Self::Shared(_) => panic!("Buffer::Shared is immutable"),
-            Self::HeapView { data, start } => unsafe { (data.as_ptr() as *mut u8).add(*start) },
+            Self::HeapView { data, start } => data[*start..].as_ptr() as *mut u8,
             Self::Pooled(buf) => buf.as_ptr() as *mut u8,
         }
     }
@@ -1054,7 +1045,7 @@ mod buffer_tests {
 
         assert_eq!(shared.len(), 3);
         assert_eq!(shared.as_slice(), &[2, 3, 4]);
-        assert_eq!(shared.as_ptr(), unsafe { data.as_ref().as_ptr().add(2) });
+        assert_eq!(shared.as_ptr(), data.as_ref().as_ref()[2..].as_ptr());
         assert_eq!(buffer.len(), 3);
         assert_eq!(buffer.as_slice(), &[2, 3, 4]);
         assert_eq!(buffer.as_ptr(), shared.as_ptr());

@@ -2430,6 +2430,56 @@ fn test_child_pointer_back_to_root_returns_error(db: TempDatabase) {
     }
 }
 
+/// A freelist that lists a leaf of a table gives that leaf to a balance as a new page. The
+/// INSERT must fail, because a reuse of the page destroys the rows on it.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn insert_fails_when_the_freelist_lists_the_full_leaf() {
+    let db = TempDatabase::builder().build();
+    let path = db.path.clone();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b);")
+        .unwrap();
+    // Four rows fill a page of 4096 bytes.
+    conn.execute(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 60)
+         INSERT INTO t SELECT n * 10, zeroblob(900) FROM r;",
+    )
+    .unwrap();
+    conn.execute("CREATE TABLE dropped(b);").unwrap();
+    conn.execute(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20)
+         INSERT INTO dropped SELECT zeroblob(900) FROM r;",
+    )
+    .unwrap();
+    conn.execute("DROP TABLE dropped;").unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+    drop(db);
+
+    let root = read_page(&path, 2);
+    assert_eq!(root[0], 0x05, "expected an interior table page");
+    let first_cell = read_u16_be(&root, 12) as usize;
+    let first_leaf: [u8; 4] = root[first_cell..first_cell + 4].try_into().unwrap();
+    let header = read_page(&path, 1);
+    let trunk_id = u32::from_be_bytes(header[32..36].try_into().unwrap()) as u64;
+    let mut trunk = read_page(&path, trunk_id);
+    let leaf_count = u32::from_be_bytes(trunk[4..8].try_into().unwrap());
+    assert!(leaf_count > 0, "expected a freelist trunk page with leaves");
+    trunk[8..12].copy_from_slice(&first_leaf);
+    write_page(&path, trunk_id, &trunk);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let err = conn
+        .execute("INSERT INTO t VALUES (5, zeroblob(900));")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("is in use by a b-tree"),
+        "unexpected error: {err}"
+    );
+}
+
 #[cfg(not(feature = "checksum"))]
 fn assert_statement_fails_without_panic(conn: &Arc<turso_core::Connection>, sql: &str, what: &str) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -85,28 +85,30 @@ mod cmath {
 // we use exactly same math function as SQLite in tests in order to avoid mismatch in the differential tests due to floating-point precision issues
 #[cfg(test)]
 mod cmath {
-    extern "C" {
-        pub(super) fn exp(x: f64) -> f64;
-        pub(super) fn log(x: f64) -> f64;
-        pub(super) fn log10(x: f64) -> f64;
-        pub(super) fn log2(x: f64) -> f64;
-        pub(super) fn pow(x: f64, y: f64) -> f64;
+    // SAFETY: each function has this signature in the C math library, takes its arguments by
+    // value, and is defined for every f64.
+    unsafe extern "C" {
+        pub(super) safe fn exp(x: f64) -> f64;
+        pub(super) safe fn log(x: f64) -> f64;
+        pub(super) safe fn log10(x: f64) -> f64;
+        pub(super) safe fn log2(x: f64) -> f64;
+        pub(super) safe fn pow(x: f64, y: f64) -> f64;
 
-        pub(super) fn sin(x: f64) -> f64;
-        pub(super) fn sinh(x: f64) -> f64;
-        pub(super) fn asin(x: f64) -> f64;
-        pub(super) fn asinh(x: f64) -> f64;
+        pub(super) safe fn sin(x: f64) -> f64;
+        pub(super) safe fn sinh(x: f64) -> f64;
+        pub(super) safe fn asin(x: f64) -> f64;
+        pub(super) safe fn asinh(x: f64) -> f64;
 
-        pub(super) fn cos(x: f64) -> f64;
-        pub(super) fn cosh(x: f64) -> f64;
-        pub(super) fn acos(x: f64) -> f64;
-        pub(super) fn acosh(x: f64) -> f64;
+        pub(super) safe fn cos(x: f64) -> f64;
+        pub(super) safe fn cosh(x: f64) -> f64;
+        pub(super) safe fn acos(x: f64) -> f64;
+        pub(super) safe fn acosh(x: f64) -> f64;
 
-        pub(super) fn tan(x: f64) -> f64;
-        pub(super) fn tanh(x: f64) -> f64;
-        pub(super) fn atan(x: f64) -> f64;
-        pub(super) fn atanh(x: f64) -> f64;
-        pub(super) fn atan2(x: f64, y: f64) -> f64;
+        pub(super) safe fn tan(x: f64) -> f64;
+        pub(super) safe fn tanh(x: f64) -> f64;
+        pub(super) safe fn atan(x: f64) -> f64;
+        pub(super) safe fn atanh(x: f64) -> f64;
+        pub(super) safe fn atan2(x: f64, y: f64) -> f64;
     }
 
     // SQLite's M_PI constant (same value as SQLite's func.c)
@@ -1162,29 +1164,28 @@ impl Value {
             return Value::Null;
         }
 
-        #[allow(unused_unsafe)]
         let result = match function {
-            MathFunc::Acos => unsafe { cmath::acos(f) },
-            MathFunc::Acosh => unsafe { cmath::acosh(f) },
-            MathFunc::Asin => unsafe { cmath::asin(f) },
-            MathFunc::Asinh => unsafe { cmath::asinh(f) },
-            MathFunc::Atan => unsafe { cmath::atan(f) },
-            MathFunc::Atanh => unsafe { cmath::atanh(f) },
+            MathFunc::Acos => cmath::acos(f),
+            MathFunc::Acosh => cmath::acosh(f),
+            MathFunc::Asin => cmath::asin(f),
+            MathFunc::Asinh => cmath::asinh(f),
+            MathFunc::Atan => cmath::atan(f),
+            MathFunc::Atanh => cmath::atanh(f),
             MathFunc::Ceil | MathFunc::Ceiling => libm::ceil(f),
-            MathFunc::Cos => unsafe { cmath::cos(f) },
-            MathFunc::Cosh => unsafe { cmath::cosh(f) },
+            MathFunc::Cos => cmath::cos(f),
+            MathFunc::Cosh => cmath::cosh(f),
             MathFunc::Degrees => cmath::degrees(f),
-            MathFunc::Exp => unsafe { cmath::exp(f) },
+            MathFunc::Exp => cmath::exp(f),
             MathFunc::Floor => libm::floor(f),
-            MathFunc::Ln => unsafe { cmath::log(f) },
-            MathFunc::Log10 => unsafe { cmath::log10(f) },
-            MathFunc::Log2 => unsafe { cmath::log2(f) },
+            MathFunc::Ln => cmath::log(f),
+            MathFunc::Log10 => cmath::log10(f),
+            MathFunc::Log2 => cmath::log2(f),
             MathFunc::Radians => cmath::radians(f),
-            MathFunc::Sin => unsafe { cmath::sin(f) },
-            MathFunc::Sinh => unsafe { cmath::sinh(f) },
+            MathFunc::Sin => cmath::sin(f),
+            MathFunc::Sinh => cmath::sinh(f),
             MathFunc::Sqrt => libm::sqrt(f),
-            MathFunc::Tan => unsafe { cmath::tan(f) },
-            MathFunc::Tanh => unsafe { cmath::tanh(f) },
+            MathFunc::Tan => cmath::tan(f),
+            MathFunc::Tanh => cmath::tanh(f),
             MathFunc::Trunc => libm::trunc(f),
             _ => unreachable!("Unexpected mathematical unary function {:?}", function),
         };
@@ -1201,11 +1202,10 @@ impl Value {
             return Value::Null;
         };
 
-        #[allow(unused_unsafe)]
         let result = match function {
-            MathFunc::Atan2 => unsafe { cmath::atan2(lhs, rhs) },
+            MathFunc::Atan2 => cmath::atan2(lhs, rhs),
             MathFunc::Mod => libm::fmod(lhs, rhs),
-            MathFunc::Pow | MathFunc::Power => unsafe { cmath::pow(lhs, rhs) },
+            MathFunc::Pow | MathFunc::Power => cmath::pow(lhs, rhs),
             _ => unreachable!("Unexpected mathematical binary function {:?}", function),
         };
 
@@ -1216,7 +1216,6 @@ impl Value {
     /// always computes log(X)/log(B). Special-casing base 2 or 10 to call
     /// their dedicated logarithm functions looks more accurate but shifts
     /// the result by 1 ulp relative to SQLite's ratio.
-    #[allow(unused_unsafe)]
     pub fn exec_math_log(&self, base: Option<&Value>) -> Value {
         // SQLite's logFunc type-checks the base, but reads X of log(B, X) with
         // sqlite3_value_double(), so log(10, '100abc') and log(10, x'313030') are 2.0.
@@ -1236,19 +1235,19 @@ impl Value {
         let base = match base.map(|value| Numeric::from_value_strict(value).map(|v| v.to_f64())) {
             Some(Some(base)) => base,
             Some(None) => return Value::Null,
-            None => return Value::from_f64(unsafe { cmath::log10(f) }),
+            None => return Value::from_f64(cmath::log10(f)),
         };
 
         if base <= 0.0 {
             return Value::Null;
         }
 
-        let log_base = unsafe { cmath::log(base) };
+        let log_base = cmath::log(base);
         if log_base <= 0.0 {
             return Value::Null;
         }
 
-        Value::from_f64(unsafe { cmath::log(f) } / log_base)
+        Value::from_f64(cmath::log(f) / log_base)
     }
 
     pub fn exec_add(&self, rhs: &Value) -> Value {

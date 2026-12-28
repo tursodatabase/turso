@@ -726,6 +726,23 @@ void test_sqlite3_column_type()
         }
     }
 
+    // A column that the row does not have reads as NULL.
+    int missing_columns[] = {-1, 5, 6};
+    for (int i = 0; i < 3; i++) {
+        int column = missing_columns[i];
+        assert(sqlite3_column_type(stmt, column) == SQLITE_NULL);
+        assert(sqlite3_column_int64(stmt, column) == 0);
+        assert(sqlite3_column_double(stmt, column) == 0.0);
+        assert(sqlite3_column_text(stmt, column) == NULL);
+        assert(sqlite3_column_blob(stmt, column) == NULL);
+        assert(sqlite3_column_bytes(stmt, column) == 0);
+    }
+
+    // A statement without a current row reads as NULL too.
+    rc = sqlite3_step(stmt);
+    assert(rc == SQLITE_DONE);
+    assert(sqlite3_column_type(stmt, 0) == SQLITE_NULL);
+
     printf("sqlite3_column_type test completed!\n");
 
     sqlite3_finalize(stmt);

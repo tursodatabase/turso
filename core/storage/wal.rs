@@ -25,7 +25,6 @@ use super::pager::{PageRef, Pager};
 use super::sqlite3_ondisk::{
     self, checksum_wal, DatabaseHeader, WalHeader, WAL_MAGIC_BE, WAL_MAGIC_LE,
 };
-use crate::fast_lock::SpinLock;
 use crate::io::clock::MonotonicInstant;
 use crate::io::{start_in_group, CompletionGroup};
 use crate::io::{File, IO};
@@ -2773,7 +2772,7 @@ struct InflightRead {
     completion: Completion,
     page_id: PageId,
     /// Buffer slot to contain the page content from the WAL read.
-    buf: Arc<SpinLock<Option<Arc<Buffer>>>>,
+    buf: Arc<Mutex<Option<Arc<Buffer>>>>,
 }
 
 /// WriteBatch is a collection of pages that are being checkpointed together. It is used to
@@ -3149,7 +3148,7 @@ impl fmt::Debug for WalFile {
 /// Authoritative WAL metadata currently shared by all connections in a process.
 pub struct WalSharedMetadata {
     pub enabled: AtomicBool,
-    pub(crate) wal_header: Arc<SpinLock<WalHeader>>,
+    pub(crate) wal_header: Arc<Mutex<WalHeader>>,
     pub(super) min_frame: AtomicU64,
     pub max_frame: AtomicU64,
     pub(crate) nbackfills: AtomicU64,
@@ -3184,7 +3183,7 @@ pub struct WalSharedRuntime {
     // inline, so such a page needs no allocation for its list. Two frames take
     // the room of the pointer and the length of a list on the heap, so the
     // list has the size of a Vec.
-    pub frame_cache: Arc<SpinLock<FxHashMap<u64, SmallVec<[u64; 2]>>>>,
+    pub frame_cache: Arc<Mutex<FxHashMap<u64, SmallVec<[u64; 2]>>>>,
     /// Upper bound on the frame numbers in `frame_cache` for the active WAL
     /// generation. `cache_frame` sets it to the frame that it caches, and
     /// `rollback_cache` lowers it to the rollback target, which can be above
@@ -3221,9 +3220,9 @@ pub struct WalSharedRuntime {
     pub(super) epoch: AtomicU32,
     /// Tracks how far the process-local `frame_cache` is known to be complete
     /// for overflow fallback in the current WAL generation.
-    pub(super) overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
+    pub(super) overflow_fallback_coverage: Arc<Mutex<OverflowFallbackCoverage>>,
     /// Every checkpoint of this WAL stops at this frame. See [`CheckpointFrameCap`].
-    pub(crate) checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
+    pub(crate) checkpoint_frame_cap: Mutex<Option<CheckpointFrameCap>>,
     #[cfg(test)]
     pub(super) frames_compared: AtomicU64,
 }
@@ -4338,14 +4337,10 @@ impl Wal for WalFile {
         if frame_id <= self.max_frame.load(Ordering::Acquire) {
             // just validate if page content from the frame matches frame in the WAL
             let offset = self.frame_offset(frame_id);
-            let conflict = Arc::new(Mutex::new(false));
-
-            // HACK: *mut u8 can't be shared between threads safely, cast it to usize then
-            // for the time of writing this comment - this is *safe* as the function immediately call synchronous method wait_for_completion and hold necessary references
-            let (page_ptr, page_len) = (page.as_ptr() as usize, page.len());
+            let frame_page = Arc::new(Mutex::new(None));
 
             let complete = Box::new({
-                let conflict = conflict.clone();
+                let frame_page = frame_page.clone();
                 move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
                     let Ok((buf, bytes_read)) = res else {
                         return None; // IO error already captured in completion
@@ -4361,10 +4356,7 @@ impl Wal for WalFile {
                             actual: bytes_read as usize,
                         });
                     }
-                    let page = unsafe { std::slice::from_raw_parts(page_ptr as *mut u8, page_len) };
-                    if buf.as_slice() != page {
-                        *conflict.lock() = true;
-                    }
+                    *frame_page.lock() = Some(buf);
                     None
                 }
             });
@@ -4379,7 +4371,11 @@ impl Wal for WalFile {
                 None,
             )?;
             self.io.wait_for_completion(c)?;
-            return if *conflict.lock() {
+            let frame_page = frame_page.lock();
+            let frame_page = frame_page
+                .as_ref()
+                .expect("a WAL frame read that succeeds stores its buffer");
+            return if frame_page.as_slice() != page {
                 Err(LimboError::Conflict(format!(
                     "frame content differs from the WAL: frame_id={frame_id}"
                 )))
@@ -4945,7 +4941,7 @@ impl Wal for WalFile {
 
         for (idx, page) in pages.iter().enumerate() {
             let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
+            let plain = page.get_contents().as_slice();
 
             // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
             // however it might not be present in this batch so we cannot assert its presence
@@ -5123,7 +5119,7 @@ impl Wal for WalFile {
                 &header,
                 page_number,
                 frame_db_size,
-                page.get_contents().as_ptr(),
+                page.get_contents().as_slice(),
                 &page_transform,
             )?;
             if !stale {
@@ -5761,11 +5757,8 @@ impl WalFile {
                         if let Some(cached_page) =
                             pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
                         {
-                            let buffer = cached_page
-                                .get_contents()
-                                .buffer()
-                                .expect("buffer missing")
-                                .clone();
+                            let buffer =
+                                cached_page.get_contents().buffer().expect("buffer missing");
                             {
                                 ongoing_chkpt
                                     .pending_writes
@@ -6131,7 +6124,7 @@ impl WalFile {
         group: &mut CompletionGroup,
     ) -> Result<InflightRead> {
         let offset = self.frame_offset(frame_id);
-        let buf_slot = Arc::new(SpinLock::new(None));
+        let buf_slot = Arc::new(Mutex::new(None));
         tracing::debug!(
             "Issuing WAL read: page_id={}, frame_id={}, offset={}",
             page_id,
@@ -6575,7 +6568,7 @@ impl WalFileShared {
         let shared = WalFileShared {
             metadata: WalSharedMetadata {
                 enabled: AtomicBool::new(true),
-                wal_header: Arc::new(SpinLock::new(wal_header)),
+                wal_header: Arc::new(Mutex::new(wal_header)),
                 min_frame: AtomicU64::new(0),
                 max_frame: AtomicU64::new(snapshot.max_frame),
                 nbackfills: AtomicU64::new(snapshot.nbackfills),
@@ -6586,7 +6579,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(wal_is_initialized),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                frame_cache: Arc::new(Mutex::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
                 file: Some(file),
                 read_locks,
@@ -6594,10 +6587,10 @@ impl WalFileShared {
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(snapshot.checkpoint_epoch),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
+                overflow_fallback_coverage: Arc::new(Mutex::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                checkpoint_frame_cap: SpinLock::new(None),
+                checkpoint_frame_cap: Mutex::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6658,7 +6651,7 @@ impl WalFileShared {
         Self {
             metadata: WalSharedMetadata {
                 enabled: AtomicBool::new(false),
-                wal_header: Arc::new(SpinLock::new(wal_header)),
+                wal_header: Arc::new(Mutex::new(wal_header)),
                 min_frame: AtomicU64::new(0),
                 max_frame: AtomicU64::new(0),
                 nbackfills: AtomicU64::new(0),
@@ -6669,7 +6662,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                frame_cache: Arc::new(Mutex::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
                 file: None,
                 read_locks,
@@ -6677,10 +6670,10 @@ impl WalFileShared {
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(0),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
+                overflow_fallback_coverage: Arc::new(Mutex::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                checkpoint_frame_cap: SpinLock::new(None),
+                checkpoint_frame_cap: Mutex::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6702,7 +6695,7 @@ impl WalFileShared {
         let shared = WalFileShared {
             metadata: WalSharedMetadata {
                 enabled: AtomicBool::new(true),
-                wal_header: Arc::new(SpinLock::new(wal_header)),
+                wal_header: Arc::new(Mutex::new(wal_header)),
                 min_frame: AtomicU64::new(0),
                 max_frame: AtomicU64::new(0),
                 nbackfills: AtomicU64::new(0),
@@ -6713,7 +6706,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                frame_cache: Arc::new(Mutex::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
                 file: Some(file),
                 read_locks,
@@ -6721,10 +6714,10 @@ impl WalFileShared {
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(0),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
+                overflow_fallback_coverage: Arc::new(Mutex::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                checkpoint_frame_cap: SpinLock::new(None),
+                checkpoint_frame_cap: Mutex::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },

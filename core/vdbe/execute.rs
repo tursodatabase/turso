@@ -67,7 +67,15 @@ use crate::vector::{
     vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
 };
 use crate::{
-    connection::Row,
+    error::{
+        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
+        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
+        SQLITE_ERROR, SQLITE_FULL,
+    },
+    function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
+    translate::emitter::TransactionMode,
+};
+use crate::{
     get_cursor, info, is_attached_db,
     storage::wal::CheckpointResult,
     turso_assert,
@@ -80,15 +88,6 @@ use crate::{
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
     Database, DatabaseStorage, Double, IOExt, MvCursor, OpenFlags, QueryMode, Statement,
     TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
-};
-use crate::{
-    error::{
-        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
-        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
-        SQLITE_ERROR, SQLITE_FULL,
-    },
-    function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
-    translate::emitter::TransactionMode,
 };
 use branches::{mark_unlikely, unlikely};
 use either::Either;
@@ -2995,11 +2994,7 @@ pub(super) fn op_result_row(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
-    let row = Row {
-        values: &state.registers[*start_reg] as *const Register,
-        count: *count,
-    };
-    state.result_row = Some(row);
+    state.result_row = Some(*start_reg..*start_reg + *count);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Row)
 }
@@ -19538,18 +19533,19 @@ pub(super) fn op_filter_add(
         insn
     );
 
+    let filter = state
+        .bloom_filters
+        .get_or_insert_with(Box::default)
+        .entry(*cursor_id)
+        .or_default();
     if *num_keys == 1 {
-        let reg: *const Register = &state.registers[*key_reg];
-        let value = unsafe { &*reg }.get_value();
-        let filter = state.get_or_create_bloom_filter(*cursor_id);
-        filter.insert_value(value);
+        filter.insert_value(state.registers[*key_reg].get_value());
     } else {
-        let values: Vec<Value> = (0..*num_keys)
-            .map(|i| state.registers[*key_reg + i].get_value().clone())
+        let values: Vec<&Value> = state.registers[*key_reg..*key_reg + *num_keys]
+            .iter()
+            .map(Register::get_value)
             .collect();
-        let filter = state.get_or_create_bloom_filter(*cursor_id);
-        let value_refs: Vec<&Value> = values.iter().collect();
-        filter.insert_values(&value_refs);
+        filter.insert_values(&values);
     }
 
     state.pc += 1;

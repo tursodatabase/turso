@@ -3174,9 +3174,6 @@ impl Database {
         any(target_os = "linux", target_os = "android")
     ))]
     pub(crate) fn path_allows_shared_wal_coordination(path: &Path) -> Result<bool> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
         let probe_path = if path.exists() {
             path
         } else {
@@ -3184,21 +3181,8 @@ impl Database {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
         };
-        let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|_| {
-            LimboError::InvalidArgument(format!(
-                "path contains interior NUL bytes: {}",
-                probe_path.display()
-            ))
-        })?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        let rc = unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(io_error(
-                std::io::Error::last_os_error(),
-                "statfs shared WAL coordination path",
-            ));
-        }
-        let stat = unsafe { stat.assume_init() };
+        let stat = rustix::fs::statfs(probe_path)
+            .map_err(|e| io_error(e.into(), "statfs shared WAL coordination path"))?;
         Ok(Self::filesystem_magic_allows_shared_wal(
             stat.f_type as libc::c_long,
         ))
@@ -3210,9 +3194,6 @@ impl Database {
         not(any(target_os = "linux", target_os = "android"))
     ))]
     pub(crate) fn path_allows_shared_wal_coordination(path: &Path) -> Result<bool> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
         let probe_path = if path.exists() {
             path
         } else {
@@ -3220,30 +3201,20 @@ impl Database {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
         };
-        let c_path = CString::new(probe_path.as_os_str().as_bytes()).map_err(|_| {
-            LimboError::InvalidArgument(format!(
-                "path contains interior NUL bytes: {}",
-                probe_path.display()
-            ))
-        })?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        let rc = unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(io_error(
-                std::io::Error::last_os_error(),
-                "statfs shared WAL coordination path",
-            ));
-        }
-        let stat = unsafe { stat.assume_init() };
+        let stat = rustix::fs::statfs(probe_path)
+            .map_err(|e| io_error(e.into(), "statfs shared WAL coordination path"))?;
         // macOS and other BSDs expose the filesystem type as a
         // null-terminated string in f_fstypename rather than an
         // integer magic number.
-        let fs_type = unsafe {
-            std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr())
-                .to_str()
-                .unwrap_or("")
-        };
-        Ok(Self::filesystem_type_allows_shared_wal(fs_type))
+        let fs_type: Vec<u8> = stat
+            .f_fstypename
+            .iter()
+            .map(|&byte| byte as u8)
+            .take_while(|&byte| byte != 0)
+            .collect();
+        Ok(Self::filesystem_type_allows_shared_wal(
+            str::from_utf8(&fs_type).unwrap_or(""),
+        ))
     }
 
     #[cfg(all(target_os = "windows", target_pointer_width = "64"))]

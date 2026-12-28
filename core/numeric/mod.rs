@@ -1,5 +1,9 @@
 use crate::util::trim_ascii_whitespace;
-use crate::{turso_debug_assert, types::AsValueRef, Value, ValueRef};
+use crate::{
+    turso_debug_assert,
+    types::{validate_utf8, AsValueRef},
+    Value, ValueRef,
+};
 
 pub mod double;
 
@@ -1040,6 +1044,7 @@ pub fn format_float(v: f64) -> String {
 /// Format `0.d1d2d3... * 10^(exp + 1)`, where `digits` are d1, d2, d3 and so
 /// on, as `[-]i.f`. Both `i` and `f` have at least one digit.
 fn format_decimal(negative: bool, digits: &[u8], exp: i32) -> String {
+    let digits = ascii_digits(digits);
     let decimal_pos = exp + 1;
     let mut out = String::with_capacity(digits.len() + 24);
     if negative {
@@ -1047,7 +1052,7 @@ fn format_decimal(negative: bool, digits: &[u8], exp: i32) -> String {
     }
     if decimal_pos > 0 {
         let int_len = (decimal_pos as usize).min(digits.len());
-        push_ascii_digits(&mut out, &digits[..int_len]);
+        out.push_str(&digits[..int_len]);
         for _ in int_len..decimal_pos as usize {
             out.push('0');
         }
@@ -1059,7 +1064,7 @@ fn format_decimal(negative: bool, digits: &[u8], exp: i32) -> String {
         out.push('0');
     }
     match digits.get(decimal_pos.max(0) as usize..) {
-        Some(frac) if !frac.is_empty() => push_ascii_digits(&mut out, frac),
+        Some(frac) if !frac.is_empty() => out.push_str(frac),
         _ => out.push('0'),
     }
     out
@@ -1075,7 +1080,7 @@ fn format_scientific(negative: bool, digits: &[u8], exp: i32) -> String {
     out.push(digits.first().copied().unwrap_or(b'0') as char);
     out.push('.');
     match digits.get(1..) {
-        Some(rest) if !rest.is_empty() => push_ascii_digits(&mut out, rest),
+        Some(rest) if !rest.is_empty() => out.push_str(ascii_digits(rest)),
         _ => out.push('0'),
     }
     out.push('e');
@@ -1086,13 +1091,13 @@ fn format_scientific(negative: bool, digits: &[u8], exp: i32) -> String {
     for _ in exp_digits.len()..width {
         out.push('0');
     }
-    push_ascii_digits(&mut out, exp_digits);
+    out.push_str(ascii_digits(exp_digits));
     out
 }
 
-fn push_ascii_digits(out: &mut String, digits: &[u8]) {
-    // SAFETY: `digits` holds only the ASCII bytes b'0'..=b'9'.
-    out.push_str(unsafe { str::from_utf8_unchecked(digits) });
+#[inline]
+fn ascii_digits(digits: &[u8]) -> &str {
+    validate_utf8(digits).expect("digits are ASCII")
 }
 
 /// The decimal text of an `i64`, the same text as `i64::to_string()`, in a
@@ -1117,9 +1122,9 @@ impl IntegerText {
         Self { buf, start }
     }
 
+    #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        // SAFETY: the text is ASCII digits, after a minus sign when negative.
-        unsafe { str::from_utf8_unchecked(&self.buf[self.start..]) }
+        validate_utf8(&self.buf[self.start..]).expect("a sign and digits are ASCII")
     }
 }
 

@@ -1191,21 +1191,17 @@ fn update_column_used_masks(
         propagate_outer_refs_from_plan(table_refs, child_plan)?;
     }
 
-    // Collect raw plan pointers to avoid cloning while sidestepping borrow rules.
-    let from_clause_plans = table_refs
+    // A derived table is behind an Arc, so its plan can be read while `table_refs` changes.
+    let from_clause_subqueries = table_refs
         .joined_tables()
         .iter()
         .filter_map(|t| match &t.table {
-            Table::FromClauseSubquery(from_clause_subquery) => {
-                Some(from_clause_subquery.plan.as_ref() as *const Plan)
-            }
+            Table::FromClauseSubquery(from_clause_subquery) => Some(from_clause_subquery.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
-    for plan in from_clause_plans {
-        // SAFETY: plans live within table_refs for the duration of this function.
-        let plan = unsafe { &*plan };
-        propagate_outer_refs_from_plan(table_refs, plan)?;
+    for from_clause_subquery in &from_clause_subqueries {
+        propagate_outer_refs_from_plan(table_refs, &from_clause_subquery.plan)?;
     }
     Ok(())
 }
