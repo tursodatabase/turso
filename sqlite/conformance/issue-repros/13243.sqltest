@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13243
+# asinh() and acosh() return Inf for finite arguments above about 9e307
+
+@database :memory:
+
+@issue 13243
+test issue-13243 {
+    SELECT asinh(1e308), acosh(1e308), asinh(-1e308), asinh(1.7976931348623157e308);
+}
+expect {
+709.889355822726|709.889355822726|-709.889355822726|710.475860073944
+}

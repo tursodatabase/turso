@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13962
+# Casting a function name to regproc or a schema name to regnamespace gives 0
+
+@database :memory:
+
+test regproc-and-regnamespace-text-input {
+    SELECT 'int4in'::regproc::text, 'pg_catalog'::regnamespace::text;
+}
+expect {
+    int4in|pg_catalog
+}

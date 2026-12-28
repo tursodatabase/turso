@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13990
+# A WINDOW clause that defines the same window name twice runs in the PostgreSQL frontend
+
+@database :memory:
+
+@issue 13990
+test duplicate-window {
+    select sum(1) over w from (select 1 a) s window w as (), w as ();
+}
+@sqlstate 42P20
+expect error {
+}

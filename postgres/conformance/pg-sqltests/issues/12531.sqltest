@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12531
+# pg_get_function_arguments and pg_get_function_result always return NULL
+
+@database :memory:
+
+test function-arguments-result {
+    SELECT pg_get_function_arguments(2508), pg_get_function_result(2508);
+}
+expect {
+    oid, boolean|text
+}

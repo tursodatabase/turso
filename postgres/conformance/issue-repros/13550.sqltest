@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13550
+# UNIQUE with system column panics
+
+@database :memory:
+
+@issue 13550
+test unique-system-column {
+    CREATE TABLE v0 (c1 int, c2 int, UNIQUE (c1, xmin));
+}
+@sqlstate 42704
+expect error {
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13274
+# Comparing values of a domain over an enum type succeeds where PostgreSQL refuses
+
+@database :memory:
+
+test domain-over-enum-compare {
+    CREATE TYPE color AS ENUM ('a','b');
+    CREATE DOMAIN shade AS color;
+    SELECT 'a'::shade < 'b'::shade;
+}
+@sqlstate 42883
+expect error {
+}

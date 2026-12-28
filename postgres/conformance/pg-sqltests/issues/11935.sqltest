@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11935
+# inside EXISTS, a date_trunc call with argument types PostgreSQL rejects runs without error
+
+@database :memory:
+
+test date_trunc-in-exists {
+    CREATE TABLE t (x int);
+    INSERT INTO t VALUES (1);
+    SELECT EXISTS (SELECT date_trunc('day', CAST('x' AS text)) FROM t);
+}
+@sqlstate 42883
+expect error {
+}

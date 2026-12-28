@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11437
+# An unaliased true or false result column is named true/false instead of column<N>
+
+@database :memory:
+
+@issue 11437
+test issue-11437 {
+    CREATE VIEW v AS SELECT true, false, NULL, 1;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    column1
+    column2
+    NULL
+    1
+}

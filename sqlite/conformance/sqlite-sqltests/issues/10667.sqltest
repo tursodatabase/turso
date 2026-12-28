@@ -1,0 +1,30 @@
+# https://github.com/tursodatabase/turso/issues/10667
+# FK child/parent key comparison ignores column affinity
+
+@database :memory:
+
+test regression-10667-a {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE s3(k TEXT PRIMARY KEY);
+    CREATE TABLE a(x INTEGER REFERENCES s3(k));
+    INSERT INTO s3 VALUES('8');
+    INSERT INTO a VALUES(8);
+    DELETE FROM s3;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test regression-10667-b {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE s3(k TEXT PRIMARY KEY);
+    CREATE TABLE a2(id INTEGER PRIMARY KEY REFERENCES s3(k) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO a2 VALUES(5);
+    INSERT INTO s3 VALUES(5);
+    COMMIT;
+    SELECT count(*) FROM a2;
+}
+expect {
+    1
+}

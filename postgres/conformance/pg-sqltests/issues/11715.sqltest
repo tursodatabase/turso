@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11715
+# Code smell: Non-superuser gets a permission error, not does not exist, for missing objects
+
+@database :memory:
+
+test non-superuser-drop-missing-table {
+    DROP ROLE IF EXISTS r11715a;
+    CREATE ROLE r11715a;
+    SET ROLE r11715a;
+    DROP TABLE nope;
+}
+@sqlstate 42P01
+expect error {
+}
+
+test non-superuser-nextval-missing-sequence {
+    DROP ROLE IF EXISTS r11715b;
+    CREATE ROLE r11715b;
+    SET ROLE r11715b;
+    SELECT nextval('nope');
+}
+@sqlstate 42P01
+expect error {
+}
+

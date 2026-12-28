@@ -1,0 +1,17 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9055
+# A CTE that shadows an outer CTE with the same name is reported as a circular reference
+
+@database :memory:
+
+test issue-9055 {
+    WITH q AS (WITH a(v) AS (VALUES(4)) SELECT v FROM a),
+             a AS (SELECT v FROM q)
+        SELECT v FROM a;
+}
+expect {
+    4
+}
+
+

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11962
+# tursopg: CURRENT_DATE, LOCALTIME and CURRENT_TIME return SQLite text with whole seconds
+
+@database :memory:
+
+test current-date-arithmetic {
+    SELECT CURRENT_DATE + 1 > CURRENT_DATE;
+}
+expect {
+    t
+}

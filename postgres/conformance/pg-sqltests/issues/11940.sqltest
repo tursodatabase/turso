@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11940
+# tursopg: pg_input_is_valid returns false for types it does not check, and for types that do not exist
+
+@database :memory:
+
+test pg-input-is-valid-timetz {
+    SELECT pg_input_is_valid('12:00+02', 'timetz');
+}
+expect {
+    t
+}
+
+test pg-input-is-valid-int-array {
+    SELECT pg_input_is_valid('{1,2}', 'int4[]');
+}
+expect {
+    t
+}
+
+test pg-input-is-valid-unknown-type {
+    SELECT pg_input_is_valid('1', 'nosuchtype');
+}
+@sqlstate 42704
+expect error {
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13881
+# jsonb_set with a PostgreSQL text[] path fails with bad JSON path
+
+@database :memory:
+
+test jsonb-set-text-array-path {
+    SELECT jsonb_set('[1,2]','{0}','5');
+}
+expect {
+    [5, 2]
+}

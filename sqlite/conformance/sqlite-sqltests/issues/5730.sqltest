@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/5730
+# Turso's case-insensitive behaviour for tables and views does not match SQLite
+
+@database :memory:
+
+test issue-5730-table {
+    CREATE TABLE é(a);
+    CREATE TABLE É(a);
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    2
+}
+
+test issue-5730-view {
+    CREATE VIEW é AS SELECT 1;
+    CREATE VIEW É AS SELECT 1;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    2
+}

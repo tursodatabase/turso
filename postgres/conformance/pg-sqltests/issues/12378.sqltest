@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12378
+# Turso's jsonb parsing and the new @> reader both stop at MAX_JSON_DEPTH = 1000
+
+@database :memory:
+
+test jsonb-nesting-depth-1001 {
+    CREATE TABLE dd(d jsonb);
+    INSERT INTO dd VALUES ((repeat('[',1001) || repeat(']',1001))::jsonb);
+    SELECT d @> '[]' FROM dd;
+}
+expect {
+    t
+}

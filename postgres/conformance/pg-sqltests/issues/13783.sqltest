@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13783
+# Code smell: Foreign key names from CREATE TABLE repeat and change after a column rename
+
+@database :memory:
+
+test duplicate-fk-names {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE);
+    CREATE TABLE c (pid int REFERENCES p(id), FOREIGN KEY (pid) REFERENCES p(u));
+    SELECT conname FROM pg_constraint WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    c_pid_fkey
+    c_pid_fkey1
+}

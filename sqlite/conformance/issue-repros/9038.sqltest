@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/9038
+# AND/OR in the SELECT list evaluate the operand that SQLite skips, so a valid query fails
+
+@database :memory:
+
+@issue 9038
+test issue-9038 {
+    SELECT 0 AND json_extract('bare','$.a');
+        -- SQLite: 0   turso: Parse error: malformed JSON
+    SELECT CASE WHEN (SELECT abs(-9223372036854775807 - 1)) AND 0 THEN 'y' ELSE 'n' END;
+}
+expect {
+    0
+    n
+}

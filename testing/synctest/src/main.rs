@@ -227,9 +227,14 @@ fn run_all(
         });
     }
     drop(sender);
-    let (mut passed, mut failed) = (0, 0);
+    let (mut passed, mut known, mut failed) = (0, 0, 0);
     for (label, outcome, elapsed) in receiver {
         match outcome {
+            Outcome::KnownIssue(note) => {
+                passed += 1;
+                known += 1;
+                println!("ISSUE {label} ({elapsed:.1?}, {note})");
+            }
             Outcome::Passed(note) => {
                 passed += 1;
                 match note {
@@ -248,7 +253,7 @@ fn run_all(
         }
     }
     println!(
-        "\n{passed} passed, {failed} failed, {skipped} skipped in {:.1?}",
+        "\n{passed} passed ({known} known issue), {failed} failed, {skipped} skipped in {:.1?}",
         started.elapsed()
     );
     failed
@@ -268,7 +273,11 @@ fn load_files(paths: &[PathBuf]) -> Result<Vec<(PathBuf, TestFile)>> {
         .map(|path| {
             let source = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            let file = parser::parse(&source).with_context(|| format!("{}", path.display()))?;
+            let mut file = parser::parse(&source).with_context(|| format!("{}", path.display()))?;
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            for test in &mut file.tests {
+                test.dir = dir.clone();
+            }
             Ok((path, file))
         })
         .collect()

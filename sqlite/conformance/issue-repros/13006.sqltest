@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13006
+# FK parent column names lose their case
+
+@database :memory:
+
+@issue 13006
+test issue-13006 {
+    CREATE TABLE p(Aa PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(AA), y, FOREIGN KEY(y) REFERENCES p(aA));
+    ALTER TABLE c ADD COLUMN z;
+    SELECT sql FROM sqlite_schema WHERE name='c';
+    SELECT "to" FROM pragma_foreign_key_list('c');
+}
+expect {
+    CREATE TABLE c(x REFERENCES p(AA), y, z, FOREIGN KEY(y) REFERENCES p(aA))
+    aA
+    AA
+}

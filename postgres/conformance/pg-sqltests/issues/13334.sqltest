@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13334
+# Dropping and re-creating schema public gives it oid 2200 again in pg_namespace
+
+@database :memory:
+
+test public-new-oid {
+    DROP SCHEMA public;
+    CREATE SCHEMA public;
+    SELECT oid <> 2200 FROM pg_namespace WHERE nspname='public';
+}
+expect {
+    t
+}

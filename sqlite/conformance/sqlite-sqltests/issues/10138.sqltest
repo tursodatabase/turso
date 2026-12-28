@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10138
+# An aggregate over an outer column placed inside a FROM subquery of a scalar subquery is rejected with 'misuse of aggrega
+
+@database :memory:
+
+test issue-10138 {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES (3,1),(1,2),(2,3),(1,4),(3,5);
+    SELECT a, (SELECT w FROM (SELECT sum(t.b) w)) FROM t GROUP BY a;
+}
+expect {
+    1|6
+    2|3
+    3|6
+}
+
+

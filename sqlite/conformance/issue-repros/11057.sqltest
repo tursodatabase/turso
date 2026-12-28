@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11057
+# update_cache_size in core/translate/pragma.rs raises any cache size below…
+
+@database :memory:
+
+@issue 11057
+test issue-11057 {
+    PRAGMA cache_size=5;
+    PRAGMA cache_size;
+}
+expect {
+    5
+}

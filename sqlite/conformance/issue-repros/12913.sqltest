@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12913
+# differential fuzzer: HEX(blob || real) replaces invalid UTF-8 bytes
+
+@database :memory:
+
+@issue 12913
+test issue-12913 {
+    SELECT HEX(X'FF80' || 691308.9857318355);
+}
+expect {
+    FF803639313330382E393835373331383335
+}

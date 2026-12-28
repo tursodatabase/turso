@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/10395
+# Compound SELECT: ORDER BY `x ISNULL` does not match a result column written `x IS NULL` (and NOTNULL / NOT NULL / IS NOT NULL)
+
+@database :memory:
+
+@issue 10395
+test issue-10395 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (NULL);
+    SELECT a IS NULL FROM t UNION ALL SELECT 2 ORDER BY a ISNULL;
+    SELECT a ISNULL FROM t UNION ALL SELECT 2 ORDER BY a IS NULL;
+    SELECT a IS NOT NULL FROM t UNION ALL SELECT 2 ORDER BY a NOTNULL;
+    SELECT a IS NOT NULL FROM t UNION ALL SELECT 2 ORDER BY a NOT NULL;
+}
+expect {
+    0
+    1
+    2
+    0
+    1
+    2
+    0
+    1
+    2
+    0
+    1
+    2
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10607
+# compound limit subquery
+
+@database :memory:
+
+test compound-limit-subquery {
+    SELECT 1 UNION ALL SELECT 2 LIMIT (SELECT 1);
+}
+expect {
+    1
+}

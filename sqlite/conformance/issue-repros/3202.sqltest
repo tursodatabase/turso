@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/3202
+# Allow intermediate non-UTF8 strings on `Value::Text`
+
+@database :memory:
+@issue 3202
+test issue-3202 {
+    SELECT hex(lower(x'ffff'));
+}
+expect {
+    FFFF
+}

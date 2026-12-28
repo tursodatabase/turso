@@ -1,0 +1,17 @@
+
+# https://github.com/tursodatabase/turso/issues/7644
+# ALTER TABLE RENAME COLUMN fails with "trigger table not found" when a TEMP trigger exists on the table
+
+@database :memory:
+
+test issue-7644 {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TRIGGER trg BEFORE UPDATE ON t BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN a TO a2;
+    SELECT group_concat(name) FROM pragma_table_info('t');
+}
+expect {
+    a2,b
+}
+
+

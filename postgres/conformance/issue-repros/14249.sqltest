@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14249
+# DROP and DELETE change the wrong object when two schemas share a name
+
+@database :memory:
+
+@issue 14249
+test drop-index-finds-table-first {
+    CREATE SCHEMA s;
+    CREATE TABLE s.x (a int);
+    CREATE TABLE public.t (a int);
+    CREATE INDEX x ON public.t (a);
+    SET search_path = s, public;
+    DROP INDEX x;
+}
+@sqlstate 42809
+expect error {
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/3947
+# INSERT ... SELECT ... ON CONFLICT should be a parse error
+
+@database :memory:
+
+@issue 3947
+test issue-3947 {
+    CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE t2 (id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO t2 SELECT id, name FROM t1 ON CONFLICT DO NOTHING;
+}
+expect error {
+    syntax error
+}

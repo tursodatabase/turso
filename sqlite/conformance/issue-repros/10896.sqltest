@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10896
+# index_xinfo coll uppercases collation names that SQLite prints as written
+
+@database :memory:
+
+@issue 10896
+test issue-10896 {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a COLLATE nocase);
+    PRAGMA index_xinfo('i');
+}
+expect {
+    0|0|a|0|nocase|1
+    1|-1||0|BINARY|0
+}

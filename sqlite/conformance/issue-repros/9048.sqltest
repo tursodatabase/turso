@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9048
+# ALTER TABLE RENAME TO also renames a trigger that has the same name as the table
+
+@database :memory:
+
+@issue 9048
+test issue-9048 {
+    CREATE TABLE ft(a INTEGER);
+    CREATE TABLE ts(a INTEGER);
+    CREATE TRIGGER ts AFTER INSERT ON ft BEGIN SELECT 1; END;
+    ALTER TABLE ts RENAME TO ts2;
+    SELECT type, name FROM sqlite_master WHERE type='trigger';
+}
+expect {
+    trigger|ts
+}

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/10397
+# PRAGMA table_info / table_list keep a view's old column list after its table changes (ADD COLUMN, DROP TABLE) until the database is reopened
+
+@database :memory:
+
+@issue 10397
+test issue-10397 {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT 1 FROM t;
+    ALTER TABLE t ADD COLUMN c;
+    SELECT name FROM pragma_table_info('v');
+    SELECT name, ncol FROM pragma_table_list WHERE type = 'view' ORDER BY name;
+    DROP TABLE t;
+    SELECT name, ncol FROM pragma_table_list WHERE type = 'view' ORDER BY name;
+}
+expect {
+    a
+    b
+    c
+    v|3
+    w|1
+    v|0
+    w|0
+}

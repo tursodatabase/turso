@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11049
+# Regex operators lowered to REGEXP return NULL for an invalid regex instead of an error
+
+@database :memory:
+
+test invalid-regex-tilde {
+    SELECT 'a' ~ '[a';
+}
+@sqlstate 2201B
+expect error {
+}
+
+test invalid-regex-similar-to {
+    SELECT 'a' SIMILAR TO '[a';
+}
+@sqlstate 2201B
+expect error {
+}

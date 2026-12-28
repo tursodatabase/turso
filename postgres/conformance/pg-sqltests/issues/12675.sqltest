@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12675
+# Code smell: Arrays, booleans and bytea print as stored values in ::text, concat, format, ||
+
+@database :memory:
+
+test text-of-stored-values {
+    SELECT ('{1,2}'::int[])::text, concat(true,''), 'x'||true, concat('ab'::bytea,'');
+}
+expect {
+    {1,2}|t|xtrue|\x6162
+}

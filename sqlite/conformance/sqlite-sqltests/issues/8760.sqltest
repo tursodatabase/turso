@@ -1,0 +1,29 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8760
+# A GROUP BY sorter drops COLLATE inside an aggregate, so a stored count is wrong
+
+@database :memory:
+
+test issue-8760 {
+    CREATE TABLE t(g INT, a TEXT COLLATE NOCASE);
+    CREATE TABLE u(g INT PRIMARY KEY, n INT);
+    INSERT INTO t VALUES(1,'x'),(1,'X');
+    SELECT g, sum(a='X') FROM t GROUP BY g;
+    INSERT INTO u SELECT g, count(*) FILTER (WHERE a='X') FROM t GROUP BY g;
+    SELECT n FROM u;
+    CREATE INDEX ix ON t(g) WHERE g>0;
+    SELECT g, sum(a='X') FROM t GROUP BY g;
+    SELECT g, sum('X'=a) FROM t GROUP BY g;
+    CREATE INDEX iy ON t(g);
+    SELECT g, sum(a='X') FROM t GROUP BY g;
+}
+expect {
+    1|2
+    2
+    1|2
+    1|2
+    1|2
+}
+
+

@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11063
+# CREATE INDEX term validation uses generic messages and a different error order…
+
+@database :memory:
+
+@issue 11063
+test issue-11063-a {
+    CREATE TABLE t(a,b);
+    CREATE INDEX i ON t(foo(t.a));
+}
+expect error {
+    the "\." operator prohibited in index expressions
+}
+
+@issue 11063
+test issue-11063-d {
+    CREATE TABLE t(a,b);
+    CREATE TABLE t2(a, UNIQUE(t2.a));
+}
+expect error {
+    the "\." operator prohibited in index expressions
+}

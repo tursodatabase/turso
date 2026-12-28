@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14085
+# UPDATE OR IGNORE scans a covering index
+
+@database :memory:
+
+@issue 14085
+test issue-14085 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    UPDATE OR IGNORE t SET u = 30;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+1|30|2.5
+2|20|1.25
+}

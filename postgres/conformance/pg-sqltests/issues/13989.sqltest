@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13989
+# A built-in function called with the wrong number of arguments gives SQLSTATE 42601
+
+@database :memory:
+
+test builtin-wrong-argument-count {
+    SELECT abs(1,2);
+}
+@sqlstate 42883
+expect error {
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11291
+# WITHOUT ROWID table ignores COLLATE in PRIMARY KEY(...), and corrupts SQLite-created files
+
+@database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
+
+@issue 11291
+test issue-11291-a {
+    CREATE TABLE t(a, b, PRIMARY KEY(a COLLATE nocase, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES('A', 1);
+    INSERT INTO t VALUES('a', 1);
+}
+expect error {
+    UNIQUE constraint failed: t\.a, t\.b
+}

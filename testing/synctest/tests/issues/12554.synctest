@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12554
+# An MVCC logical pull fails on a remote DROP COLUMN plus a RENAME COLUMN to the dropped name.
+
+@issue 12554
+test pull-drop-column-and-rename-to-its-name {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(id TEXT PRIMARY KEY, house TEXT, patronus TEXT, wand TEXT);
+    server exec INSERT INTO t VALUES ('a', 'Gryffindor', 'Stag', 'Holly');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN house;
+    server exec ALTER TABLE t RENAME COLUMN wand TO house;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    current error {
+        duplicate column name
+    }
+    a exec SELECT id, patronus, house FROM t;
+    expect {
+        a|Stag|Holly
+    }
+}

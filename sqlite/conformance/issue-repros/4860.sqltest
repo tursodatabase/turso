@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/4860
+# Concat operator handles blobs differently
+
+@database :memory:
+
+@issue 4860
+test issue-4860 {
+    SELECT hex(X'ABCD' || X'1234'), typeof(X'ABCD' || X'1234');
+}
+expect {
+    ABCD1234|text
+}

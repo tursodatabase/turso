@@ -1,0 +1,17 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9039
+# jsonb_extract returns text instead of a JSONB blob for arrays and objects
+
+@database :memory:
+
+test issue-9039 {
+    SELECT typeof(jsonb_extract(jsonb('{"a":[1]}'), '$.a'));
+    SELECT typeof(jsonb_extract(jsonb('{"a":{"b":1}}'), '$.a'));
+}
+expect {
+    blob
+    blob
+}
+
+

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/12811
+# decimal literal written without quotes loses digits past 15 significant
+
+@database :memory:
+
+test literal-int8-cast {
+    SELECT 9007199254740993.4::int8, 0.49999999999999999999::int8;
+}
+expect {
+    9007199254740993|0
+}
+
+test literal-numeric-insert {
+    CREATE TABLE t(v numeric(30,20));
+    INSERT INTO t VALUES (0.49999999999999999999);
+    SELECT v, v::int4 FROM t;
+}
+expect {
+    0.49999999999999999999|0
+}

@@ -1,0 +1,36 @@
+# https://github.com/tursodatabase/turso/issues/11017
+# INSERT and DELETE with RETURNING send the command tag SELECT
+
+@database :memory:
+
+@issue 11017
+@wire
+test returning-dml-command-tags {
+    Q CREATE TABLE t (x int)
+    Q INSERT INTO t VALUES (1) RETURNING x
+    Q DELETE FROM t RETURNING x
+}
+expect {
+    C CREATE TABLE
+    Z I
+    T x:23
+    D 1
+    C INSERT 0 1
+    Z I
+    T x:23
+    D 1
+    C DELETE 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    T x:23
+    D 1
+    C SELECT 1
+    Z I
+    T x:23
+    D 1
+    C SELECT 1
+    Z I
+}

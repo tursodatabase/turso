@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/10802
+# tursopg: jsonb accepts JSON5, keeps duplicate keys and key order, and || joins the text
+
+@database :memory:
+
+test jsonb-json5-key {
+    SELECT '{a:1}'::jsonb;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test jsonb-concat {
+    SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
+}
+expect {
+    {"a": 1, "b": 2}
+}
+
+test jsonb-duplicate-keys {
+    CREATE TABLE t (j jsonb);
+    INSERT INTO t VALUES ('{"a":1,"a":2}'), ('{"b":1, "a":2}');
+    SELECT j FROM t;
+}
+expect {
+    {"a": 2}
+    {"a": 2, "b": 1}
+}

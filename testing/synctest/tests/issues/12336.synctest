@@ -1,0 +1,36 @@
+# https://github.com/tursodatabase/turso/issues/12336
+# After the server checkpoints its MVCC logical log, a pull resumes an old revision in the new log and misses rows.
+
+@issue 12336
+test pull-after-server-log-checkpoint {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    server exec PRAGMA wal_checkpoint(TRUNCATE);
+    server exec INSERT INTO t VALUES (1, 'value-001');
+    server exec INSERT INTO t VALUES (2, 'value-002');
+    server exec INSERT INTO t VALUES (3, 'value-003');
+    server exec INSERT INTO t VALUES (4, 'value-004');
+    server exec INSERT INTO t VALUES (5, 'value-005');
+    a init
+    # The client does not pull these rows before the checkpoint.
+    server exec INSERT INTO t VALUES (6, 'value-006');
+    server exec INSERT INTO t VALUES (7, 'value-007');
+    server exec INSERT INTO t VALUES (8, 'value-008');
+    # The server starts a new logical log.
+    server exec PRAGMA wal_checkpoint(TRUNCATE);
+    server exec INSERT INTO t VALUES (9, 'value-009');
+    server exec INSERT INTO t VALUES (10, 'value-010');
+    server exec INSERT INTO t VALUES (11, 'value-011');
+    server exec INSERT INTO t VALUES (12, 'value-012');
+    server exec INSERT INTO t VALUES (13, 'value-013');
+    server exec INSERT INTO t VALUES (14, 'value-014');
+    server exec INSERT INTO t VALUES (15, 'value-015');
+    a pull
+    a exec SELECT count(*) FROM t;
+    expect {
+        15
+    }
+    current {
+        7
+    }
+}

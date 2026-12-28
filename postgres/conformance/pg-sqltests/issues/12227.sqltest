@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12227
+# Code smell: tursopg treats bytea array elements as nested arrays in ||, unnest and output
+
+@database :memory:
+
+test bytea-array-concat {
+    SELECT array_length(ARRAY['ab'::bytea] || 'x'::bytea, 1);
+}
+expect {
+    2
+}
+
+test bytea-array-unnest {
+    SELECT * FROM unnest(ARRAY['ab'::bytea]);
+}
+expect {
+    \x6162
+}
+
+test nested-int-array-output {
+    SELECT replace(replace(ARRAY[ARRAY[1,2],ARRAY[3,4]]::text, '{', '<'), '}', '>');
+}
+expect {
+    <<1,2>,<3,4>>
+}

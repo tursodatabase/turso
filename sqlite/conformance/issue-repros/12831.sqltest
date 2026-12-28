@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12831
+# differential fuzzer: blob || blob returns blob, SQLite returns text
+
+@database :memory:
+
+@issue 12831
+test issue-12831 {
+    SELECT typeof(X'6B32354A' || X'3F62345E'), NULL IN (SELECT 1 WHERE 0), DATE('6BkvdzVF4CCP6LWiW');
+}
+expect {
+    text|0|
+}

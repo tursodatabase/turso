@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/13554
+# tursopg: a numeric value compared with an int PRIMARY KEY column finds the wrong rows
+
+@database :memory:
+
+test eq-numeric {
+    CREATE TABLE t (c int PRIMARY KEY);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT c FROM t WHERE c = 2.0;
+}
+expect {
+    2
+}
+
+test gt-numeric {
+    CREATE TABLE t (c int PRIMARY KEY);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT c FROM t WHERE c > 1.5 ORDER BY c;
+}
+expect {
+    2
+    3
+}
+
+test lt-numeric {
+    CREATE TABLE t (c int PRIMARY KEY);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT c FROM t WHERE c < 2.5 ORDER BY c;
+}
+expect {
+    1
+    2
+}

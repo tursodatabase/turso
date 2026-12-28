@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12637
+# UNION and VALUES keep a later text literal as text instead of the first row's type
+
+@database :memory:
+
+test union-literal-type {
+    SELECT 1::int4 UNION SELECT '01';
+}
+expect {
+    1
+}
+
+test values-literal-uuid {
+    SELECT u FROM (VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid), ('zz')) v(u);
+}
+@sqlstate 22P02
+expect error {
+}

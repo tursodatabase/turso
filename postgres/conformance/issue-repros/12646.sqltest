@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/12646
+# CREATE VIEW on a table that does not exist still creates the view
+
+@database :memory:
+
+@issue 12646
+test view-on-missing-table {
+    CREATE VIEW v AS SELECT id FROM nope;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@issue 12646
+test view-after-failed-view {
+    CREATE VIEW v AS SELECT 1;
+    SELECT * FROM v;
+}
+expect {
+    1
+}

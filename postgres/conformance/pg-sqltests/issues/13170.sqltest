@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13170
+# Inserting 2 or '2' into a column of a domain over numeric fails
+
+@database :memory:
+
+test domain-numeric-insert {
+    CREATE DOMAIN dn AS numeric;
+    CREATE TABLE t(a dn);
+    INSERT INTO t VALUES ('2');
+    INSERT INTO t VALUES (2);
+    SELECT a FROM t;
+}
+expect {
+    2
+    2
+}

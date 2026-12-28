@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13238
+# TEMP view reading a main table breaks on RENAME COLUMN
+
+@database :memory:
+
+@issue 13238
+test issue-13238 {
+    CREATE TABLE t(a,b);
+    INSERT INTO t VALUES(1,2);
+    CREATE TEMP VIEW tv AS SELECT a FROM t;
+    ALTER TABLE t RENAME COLUMN a TO x;
+    SELECT * FROM tv;
+}
+expect {
+    1
+}

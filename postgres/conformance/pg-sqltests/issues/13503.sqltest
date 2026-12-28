@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13503
+# count(*) or sum() compared with a quoted number returns false in PostgreSQL mode
+
+@database :memory:
+
+test aggregate-compared-with-quoted-number {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (1), (2), (1);
+    SELECT sum(i) = '4', count(*) = '3', max(i) = '2' FROM t;
+}
+expect {
+    t|t|t
+}

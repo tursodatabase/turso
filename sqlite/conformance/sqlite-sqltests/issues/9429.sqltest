@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9429
+# Turso rejects case-only RENAME COLUMN
+
+@database :memory:
+
+test rename-column-case-only {
+    CREATE TABLE t(a);
+    ALTER TABLE t RENAME a TO A;
+    INSERT INTO t VALUES (1);
+    SELECT name FROM pragma_table_info('t');
+    SELECT A FROM t;
+}
+expect {
+    A
+    1
+}

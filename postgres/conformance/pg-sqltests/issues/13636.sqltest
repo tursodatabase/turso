@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13636
+# psql dn+ and dp fail with function array_to_string does not exist
+
+@database :memory:
+
+test array_to_string-of-nspacl {
+    CREATE SCHEMA dn;
+    CREATE ROLE r13636;
+    GRANT USAGE ON SCHEMA dn TO r13636;
+    SELECT array_to_string(nspacl, ',') FROM pg_namespace WHERE nspname = 'dn';
+}
+expect {
+    postgres=UC/postgres,r13636=U/postgres
+}

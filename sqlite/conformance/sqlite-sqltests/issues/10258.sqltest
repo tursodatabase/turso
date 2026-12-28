@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10258
+# ALTER TABLE ADD COLUMN with a column CHECK that refers to any other column (even the rowid) always fails on a non-empty 
+
+@database :memory:
+
+test issue-10258 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x INT, c INT);
+    INSERT INTO t VALUES(1, 10, 5);
+    ALTER TABLE t ADD COLUMN d INT DEFAULT 0 CHECK(x = 10);
+    SELECT * FROM t;
+}
+expect {
+    1|10|5|0
+}
+
+

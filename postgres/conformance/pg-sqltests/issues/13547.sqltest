@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13547
+# Casting an aggregate result to numeric fails with 'cannot store INT value'
+
+@database :memory:
+
+test cast-sum-to-numeric {
+    CREATE TABLE t (x int);
+    INSERT INTO t VALUES (1),(2),(3);
+    SELECT sum(x)::numeric FROM t;
+}
+expect {
+    6
+}

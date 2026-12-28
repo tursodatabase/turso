@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12987
+# CREATE SCHEMA "Auth" and CREATE SCHEMA auth make one schema
+
+@database :memory:
+
+test quoted-schema-case-sensitive {
+    CREATE SCHEMA "Auth";
+    CREATE SCHEMA auth;
+    SELECT nspname FROM pg_namespace WHERE lower(nspname)='auth' ORDER BY nspname COLLATE "C";
+}
+expect {
+    Auth
+    auth
+}

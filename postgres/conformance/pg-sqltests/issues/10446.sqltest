@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10446
+# tursopg: substring(s from start for len) mishandles negative start and negative length
+
+@database :memory:
+
+test substring-negative-start {
+    SELECT substring('abc' from -1 for 3);
+}
+expect {
+    a
+}
+
+test substring-negative-length {
+    SELECT substring('abcdef' from 2 for -1);
+}
+@sqlstate 22011
+expect error {
+}

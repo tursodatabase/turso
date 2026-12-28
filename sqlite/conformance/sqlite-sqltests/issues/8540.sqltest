@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/8540
+# CREATE TABLE accepts a window function as a column DEFAULT
+
+@database :memory:
+
+test issue-8540 {
+    CREATE TABLE d(id INTEGER, v INTEGER DEFAULT (count(*) OVER ()));
+}
+expect error {
+    is not constant
+}

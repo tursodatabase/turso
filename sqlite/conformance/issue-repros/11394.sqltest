@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11394
+# A write after SAVEPOINT fails with 'database snapshot is stale' once another connection has committed
+
+@database :temp:
+
+@issue 11394
+test issue-11394 {
+    CREATE TABLE t(x);
+    SAVEPOINT s;
+    @conn b
+    INSERT INTO t VALUES(1);
+    @conn main
+    SELECT count(*) FROM t;
+    INSERT INTO t VALUES(2);
+    RELEASE s;
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+    2
+}

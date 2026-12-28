@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11588
+# PRAGMA journal_mode=mvcc sets changes() and total_changes() to 1
+
+@database :temp:
+
+@issue 11588
+@skip-if sqlite "Turso-only feature"
+@skip-if mvcc "the database is in MVCC mode already, so the pragma does not switch it"
+test issue-11588 {
+    PRAGMA journal_mode=mvcc;
+    SELECT changes(), total_changes();
+}
+expect {
+    mvcc
+    0|0
+}

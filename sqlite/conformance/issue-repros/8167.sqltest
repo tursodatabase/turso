@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/8167
+# FTS: documented single-term prefix search 'data*' is silently ignored — `*` is swallowed into the term
+
+@database :memory:
+
+@issue 8167
+@skip-if sqlite "Turso-only feature"
+test issue-8167 {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO t (name) VALUES ('data'), ('big bad wolf'), ('database'), ('data warehouse');
+    CREATE INDEX t_fts ON t USING fts (name);
+    SELECT id FROM t WHERE fts_match(name, 'dat*') ORDER BY id;
+    SELECT '--';
+    SELECT id FROM t WHERE fts_match(name, 'data*') ORDER BY id;
+}
+expect {
+    1
+    3
+    4
+    --
+    1
+    3
+    4
+}

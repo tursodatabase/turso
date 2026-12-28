@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/11946
+# Execute of a portal that does not exist gives 26000; PostgreSQL gives 34000
+
+@database :memory:
+
+@issue 11946
+@wire
+test execute-of-unknown-portal {
+    E nope
+    S
+}
+expect {
+    E 34000
+    Z I
+}
+expect @tursopg {
+    E 26000
+    Z I
+}

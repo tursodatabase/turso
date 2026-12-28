@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11533
+# postgres frontend: VACUUM fails after ALTER TABLE ADD/DROP/RENAME with syntax error at or near STRICT
+
+@database :memory:
+
+@issue 11533
+test vacuum-after-add-column {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    INSERT INTO t VALUES (1, 'a');
+    ALTER TABLE t ADD COLUMN w int;
+    VACUUM;
+    SELECT * FROM t;
+}
+expect {
+    1|a|
+}

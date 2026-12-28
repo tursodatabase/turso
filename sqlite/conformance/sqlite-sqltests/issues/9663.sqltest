@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9663
+# A partial index whose WHERE clause reads rowid makes every INSERT fail with "no such column: rowid"
+
+@database :memory:
+
+test issue-9663 {
+    CREATE TABLE p (x INTEGER, y INTEGER);
+    CREATE INDEX p_x_late ON p (x) WHERE rowid > 1;
+    INSERT INTO p VALUES (1, 1);
+    SELECT count(*) FROM p;
+}
+expect {
+    1
+}
+
+

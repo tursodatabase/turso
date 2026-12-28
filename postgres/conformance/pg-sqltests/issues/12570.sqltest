@@ -1,0 +1,61 @@
+# https://github.com/tursodatabase/turso/issues/12570
+# tursopg: math functions return NULL or Inf instead of erroring on out-of-range input
+
+@database :memory:
+
+test sqrt-negative {
+    SELECT sqrt(-1::float8);
+}
+@sqlstate 2201F
+expect error {
+}
+
+test ln-zero {
+    SELECT ln(0::float8);
+}
+@sqlstate 2201E
+expect error {
+}
+
+test ln-negative {
+    SELECT ln(-1::float8);
+}
+@sqlstate 2201E
+expect error {
+}
+
+test log-zero {
+    SELECT log(0::float8);
+}
+@sqlstate 2201E
+expect error {
+}
+
+test log10-zero {
+    SELECT log10(0::float8);
+}
+@sqlstate 2201E
+expect error {
+}
+
+test power-zero-negative {
+    SELECT power(0::float8, -1::float8);
+}
+@sqlstate 2201F
+expect error {
+}
+
+test power-negative-fractional {
+    SELECT power(-1::float8, 0.5::float8);
+}
+@sqlstate 2201F
+expect error {
+}
+
+test exp-overflow {
+    SELECT exp(1000::float8);
+}
+@sqlstate 22003
+expect error {
+}
+

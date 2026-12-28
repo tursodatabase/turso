@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11892
+# Every sequence whose name has uppercase letters is created lowercased
+
+@database :memory:
+
+test quoted-sequence {
+    CREATE SEQUENCE "Foo";
+    SELECT relname FROM pg_class WHERE relkind='S';
+    SELECT nextval('"Foo"');
+}
+expect {
+    Foo
+    1
+}

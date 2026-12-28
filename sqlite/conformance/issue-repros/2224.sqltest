@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/2224
+# BTreeTable::to_sql loses original whitespace provided in CREATE TABLE command
+
+@database :memory:
+
+@issue 2224
+test issue-2224 {
+    create table t     (x);
+    select sql from sqlite_schema;
+}
+expect {
+    CREATE TABLE t     (x)
+}

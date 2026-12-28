@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/10495
+# UPDATE/DELETE of a parent key with no UNIQUE index does not report foreign key mismatch
+
+@database :memory:
+
+@issue 10495
+test issue-10495-update {
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x, y REFERENCES p(b));
+    INSERT INTO p VALUES (1, 1);
+    PRAGMA foreign_keys=1;
+    UPDATE p SET b=7;
+}
+expect error {
+    foreign key mismatch
+}
+
+@issue 10495
+test issue-10495-delete {
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x, y REFERENCES p(b));
+    INSERT INTO p VALUES (1, 1);
+    PRAGMA foreign_keys=1;
+    DELETE FROM p;
+}
+expect error {
+    foreign key mismatch
+}

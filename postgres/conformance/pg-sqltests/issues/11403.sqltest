@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11403
+# tursopg: a VALUES row with a different length is accepted, writes wrong data, and can panic
+
+@database :memory:
+
+test short-values-row {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2), (3);
+}
+@sqlstate 42601
+expect error {
+}
+
+test long-values-row {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2), (3, 4, 5);
+}
+@sqlstate 42601
+expect error {
+}

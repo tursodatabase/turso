@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13340
+# Column defaults of serial columns show internal sequence names
+
+@database :memory:
+
+test serial-default-text {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t (id serial, v int);
+    CREATE TABLE "x.y" (id serial);
+    SELECT table_name, column_default FROM information_schema.columns WHERE column_name='id' ORDER BY 1;
+}
+expect {
+    t|nextval('s.t_id_seq'::regclass)
+    x.y|nextval('"x.y_id_seq"'::regclass)
+}

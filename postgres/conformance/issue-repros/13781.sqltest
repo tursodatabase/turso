@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/13781
+# DROP TABLE on index
+
+@database :memory:
+
+@issue 13781
+test drop-table-if-exists-index {
+    CREATE TABLE t (id int); CREATE INDEX ti ON t(id);
+    DROP TABLE IF EXISTS ti;
+}
+@sqlstate 42809
+expect error {
+}
+
+@issue 13781
+test drop-table-index {
+    CREATE TABLE t (id int); CREATE INDEX ti ON t(id);
+    DROP TABLE ti;
+}
+@sqlstate 42809
+expect error {
+}

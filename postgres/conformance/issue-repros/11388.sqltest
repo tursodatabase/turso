@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/11388
+# tursopg: avg() of a bigint column returns double precision instead of numeric
+
+@database :memory:
+
+@issue 11388
+test avg-bigint-window {
+    CREATE TABLE e(id int, ns bigint);
+    INSERT INTO e VALUES (1, 1734600000000000001), (2, 1734600000000000001);
+    SELECT avg(ns) FROM e;
+    SELECT avg(ns) OVER () FROM e;
+}
+expect {
+    1734600000000000001
+    1734600000000000001
+    1734600000000000001
+}

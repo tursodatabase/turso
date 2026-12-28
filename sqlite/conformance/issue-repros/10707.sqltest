@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10707
+# Unqualified rowid counts a FROM subquery as a rowid source and reports ambiguity (core/translate rowid resolution)
+
+@database :memory:
+
+@issue 10707
+test issue-10707 {
+    CREATE TABLE u(a);
+    INSERT INTO u VALUES(5);
+    SELECT rowid FROM (SELECT 1) JOIN u;
+}
+expect {
+    1
+}

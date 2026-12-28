@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13575
+# core: a call of an SQL function puts the whole expression under the 48-level limit
+
+@database :memory:
+
+@issue 13575
+test sql-function-in-deep-condition {
+    CREATE TABLE t (id int, tenant text);
+    CREATE FUNCTION cur() RETURNS text LANGUAGE sql STABLE
+      AS 'SELECT nullif(current_setting(''app.tenant'', true), '''')';
+    SELECT count(*) FROM t WHERE tenant = cur() AND (id = 1 OR id = 2 OR id = 3 OR id = 4 OR id = 5 OR id = 6 OR id = 7 OR id = 8 OR id = 9 OR id = 10 OR id = 11 OR id = 12 OR id = 13 OR id = 14 OR id = 15 OR id = 16 OR id = 17 OR id = 18 OR id = 19 OR id = 20 OR id = 21 OR id = 22 OR id = 23 OR id = 24 OR id = 25 OR id = 26 OR id = 27 OR id = 28 OR id = 29 OR id = 30 OR id = 31 OR id = 32 OR id = 33 OR id = 34 OR id = 35 OR id = 36 OR id = 37 OR id = 38 OR id = 39 OR id = 40 OR id = 41 OR id = 42 OR id = 43 OR id = 44 OR id = 45 OR id = 46 OR id = 47 OR id = 48 OR id = 49 OR id = 50 OR id = 51 OR id = 52 OR id = 53 OR id = 54 OR id = 55 OR id = 56 OR id = 57 OR id = 58 OR id = 59 OR id = 60);
+}
+expect {
+    0
+}

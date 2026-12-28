@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10931
+# Unique and primary key constraint names are rebuilt from the current table and column names
+
+@database :memory:
+
+test unique-name-after-rename-column {
+    CREATE TABLE t(a TEXT UNIQUE, b int);
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    t_a_key
+}

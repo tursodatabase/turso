@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13777
+# blob concat via CASE returns blob
+
+@database :memory:
+
+@issue 13777
+test issue-13777 {
+    SELECT typeof(CASE WHEN 372587 THEN x'5742' ELSE 'a' END || x'4A6C');
+}
+expect {
+text
+}

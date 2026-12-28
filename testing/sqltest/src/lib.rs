@@ -4,6 +4,7 @@ mod comparison;
 pub mod format_real;
 mod gap;
 mod gap_removals;
+mod isolate;
 mod matrix_oracle;
 pub mod output;
 pub mod parser;
@@ -15,6 +16,7 @@ pub use backends::{
     BackendError, DatabaseInstance, DefaultDatabaseResolver, QueryResult, SqlBackend,
 };
 pub use comparison::{ComparisonResult, compare};
+pub use matrix_oracle::format_value;
 pub use output::{Format, OutputFormat, create_output};
 pub use parser::ast::{
     DatabaseConfig, DatabaseLocation, Expectation, SetupRef, SnapshotCase, TestCase, TestFile,

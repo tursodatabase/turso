@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/14182
+# tursopg: a domain DEFAULT with coalesce(.., 'h') uses the wrong table after a rename
+
+@database :memory:
+
+@issue 14182
+test domain-default-regclass-after-rename {
+    CREATE TABLE h (a int);
+    CREATE DOMAIN d AS regclass DEFAULT coalesce(NULL::regclass, 'public.h');
+    CREATE TABLE t (k int, b d);
+    ALTER TABLE h RENAME TO h2;
+    CREATE TABLE h (a int);
+    INSERT INTO t (k) VALUES (1);
+    SELECT b FROM t;
+}
+expect {
+    h2
+}

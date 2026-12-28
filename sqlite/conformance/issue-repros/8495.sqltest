@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/8495
+# 2 inconsistencies with sqlite
+
+@database :memory:
+
+@issue 8495
+test issue-8495-not-null-after-references {
+    CREATE TABLE "tasks" ("id" TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE "task_alarms" ("id" TEXT NOT NULL, "taskID" TEXT REFERENCES "tasks"("id") ON DELETE CASCADE NOT NULL);
+    SELECT "notnull" FROM pragma_table_info('task_alarms') WHERE name='taskID';
+}
+expect {
+    1
+}

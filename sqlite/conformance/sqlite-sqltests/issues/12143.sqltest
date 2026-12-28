@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12143
+# INSERT OR REPLACE with ON CONFLICT DO NOTHING fails on another UNIQUE column…
+
+@database :memory:
+
+test regression-12143-a {
+    CREATE TABLE p1(a UNIQUE, b UNIQUE);
+    INSERT INTO p1 VALUES(1,1);
+    INSERT OR REPLACE INTO p1 VALUES(3,1) ON CONFLICT(a) DO NOTHING;
+    SELECT * FROM p1;
+}
+expect {
+    3|1
+}

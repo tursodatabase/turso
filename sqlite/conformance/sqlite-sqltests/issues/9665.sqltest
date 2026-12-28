@@ -1,0 +1,51 @@
+@database :memory:
+
+test issue-9665-1 {
+    CREATE TABLE t (x INTEGER);
+    CREATE TABLE u (y INTEGER);
+    CREATE TABLE other (x INTEGER);
+    SELECT nosuch.x FROM t;
+}
+expect error {
+    no such column: nosuch.x
+}
+
+test issue-9665-2 {
+    CREATE TABLE t (x INTEGER);
+    CREATE TABLE u (y INTEGER);
+    CREATE TABLE other (x INTEGER);
+    SELECT t.x FROM t AS z;
+}
+expect error {
+    no such column: t.x
+}
+
+test issue-9665-3 {
+    CREATE TABLE t (x INTEGER);
+    CREATE TABLE u (y INTEGER);
+    CREATE TABLE other (x INTEGER);
+    SELECT other.x FROM t JOIN u;
+}
+expect error {
+    no such column: other.x
+}
+
+test issue-9665-4 {
+    CREATE TABLE t (x INTEGER);
+    CREATE TABLE u (y INTEGER);
+    CREATE TABLE other (x INTEGER);
+    UPDATE t SET x = other.x;
+}
+expect error {
+    no such column: other.x
+}
+
+test issue-9665-5 {
+    CREATE TABLE t (x INTEGER);
+    CREATE TABLE u (y INTEGER);
+    CREATE TABLE other (x INTEGER);
+    DELETE FROM t WHERE other.x = 1;
+}
+expect error {
+    no such column: other.x
+}

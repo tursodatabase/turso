@@ -63,6 +63,9 @@ pub fn compare(actual: &QueryResult, expectation: &Expectation) -> ComparisonRes
         Expectation::Error { sqlstate, pattern } => {
             compare_error(actual, sqlstate.as_deref(), pattern.as_deref())
         }
+        Expectation::AbnormalEnd(end) => {
+            ComparisonResult::mismatch(format!("expected {end}, but the SQL ran to the end"))
+        }
     }
 }
 
@@ -118,6 +121,8 @@ fn compare_error(
 /// messages, because two regexes can match the same message.
 pub(crate) fn may_match_same_output(a: &Expectation, b: &Expectation) -> bool {
     match (a, b) {
+        (Expectation::AbnormalEnd(a), Expectation::AbnormalEnd(b)) => a == b,
+        (Expectation::AbnormalEnd(_), _) | (_, Expectation::AbnormalEnd(_)) => false,
         (Expectation::Error { sqlstate: a, .. }, Expectation::Error { sqlstate: b, .. }) => {
             // compare_error checks a SQLSTATE only when the block names one.
             match (a, b) {

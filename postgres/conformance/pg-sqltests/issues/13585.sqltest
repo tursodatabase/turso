@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/13585
+# a call casts an argument that has no implicit cast to the parameter type
+
+@database :memory:
+
+test text-param-given-integer {
+    CREATE FUNCTION tx(x text) RETURNS int LANGUAGE sql AS 'SELECT length(x)';
+    SELECT tx(12345);
+}
+@sqlstate 42883
+expect error {
+}
+
+test int-param-given-numeric {
+    CREATE FUNCTION add1(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add1(2.7);
+}
+@sqlstate 42883
+expect error {
+}

@@ -6,12 +6,12 @@ use query_result_oracle::{
 use sqltest::format_real::format_real;
 use sqltest::{
     backends::{
-        BackendError, DatabaseFileHandle, DatabaseInstance, DefaultDatabaseResolver, QueryResult,
-        SqlBackend,
+        BackendError, DatabaseFileHandle, DatabaseInstance, DefaultDatabaseResolver,
+        MAIN_CONNECTION, QueryResult, SqlBackend,
     },
     parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 use turso::{Builder, Connection, Database, Value};
@@ -147,8 +147,10 @@ impl SqlBackend for RustBackend {
         }
 
         Ok(Box::new(RustDatabaseInstance {
-            _db: db,
+            db,
+            path: (!matches!(config.location, DatabaseLocation::Memory)).then_some(db_path),
             conn,
+            other_conns: HashMap::new(),
             _temp_file: temp_file,
         }))
     }
@@ -157,9 +159,13 @@ impl SqlBackend for RustBackend {
 /// A database instance backed by Turso Rust bindings
 struct RustDatabaseInstance {
     /// The database handle (kept alive for the connection)
-    _db: Database,
+    db: Database,
+    /// The database file, which `@reopen` opens again. None for an in-memory database.
+    path: Option<String>,
     /// The connection to execute queries on
     conn: Connection,
+    /// Connections that a test opened with `@conn NAME`, by name
+    other_conns: HashMap<String, Connection>,
     /// Keep temp file alive - deleted when dropped
     _temp_file: Option<NamedTempFile>,
 }
@@ -208,6 +214,8 @@ impl RustDatabaseInstance {
         sql: &str,
         verify_materialized_views: bool,
     ) -> Result<QueryResult, turso::Error> {
+        #[cfg(debug_assertions)]
+        inject_debug_fault(sql);
         let mut all_rows = Vec::new();
         let mut remaining = sql;
 
@@ -395,6 +403,31 @@ impl RustDatabaseInstance {
     }
 }
 
+/// Test-only faults for the tests of `sqltest run --isolate`: when the
+/// `SQLTEST_DEBUG_FAULTS` environment variable is set, SQL that contains
+/// `'sqltest-debug-abort'` aborts the process, SQL that contains
+/// `'sqltest-debug-abort-in-child'` aborts the child process of an isolated
+/// run, and SQL that contains `'sqltest-debug-hang'` blocks forever.
+#[cfg(debug_assertions)]
+fn inject_debug_fault(sql: &str) {
+    if std::env::var_os("SQLTEST_DEBUG_FAULTS").is_none() {
+        return;
+    }
+    if sql.contains("'sqltest-debug-abort'") {
+        std::process::abort();
+    }
+    if sql.contains("'sqltest-debug-abort-in-child'")
+        && std::env::args().any(|arg| arg == "--isolate-child")
+    {
+        std::process::abort();
+    }
+    if sql.contains("'sqltest-debug-hang'") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+}
+
 fn to_typed_value(value: Value) -> TypedValue {
     match value {
         Value::Null => TypedValue::Null,
@@ -436,6 +469,60 @@ impl DatabaseInstance for RustDatabaseInstance {
             Ok(result) => Ok(result),
             Err(error) => Ok(QueryResult::error(error.to_string())),
         }
+    }
+
+    async fn execute_on(
+        &mut self,
+        connection: &str,
+        sql: &str,
+    ) -> Result<QueryResult, BackendError> {
+        if connection == MAIN_CONNECTION {
+            return self.execute(sql).await;
+        }
+        let other = match self.other_conns.get(connection) {
+            Some(conn) => conn.clone(),
+            None => {
+                let conn = self
+                    .db
+                    .connect()
+                    .map_err(|e| BackendError::Execute(format!("cannot open connection: {e}")))?;
+                self.other_conns
+                    .insert(connection.to_string(), conn.clone());
+                conn
+            }
+        };
+        // `execute` runs on `self.conn`; point it at the named connection for this call.
+        let main = std::mem::replace(&mut self.conn, other);
+        let result = self.execute(sql).await;
+        self.conn = main;
+        result
+    }
+
+    async fn reopen(&mut self) -> Result<(), BackendError> {
+        let Some(path) = self.path.clone() else {
+            return Err(BackendError::NotAvailable(
+                "@reopen needs a database file: use @database :temp:".to_string(),
+            ));
+        };
+        let error = |e: turso::Error| BackendError::Execute(format!("reopen failed: {e}"));
+        // Turso shares one database object per file while any handle to it lives, so every
+        // handle must go before the file opens again. An in-memory database holds the
+        // fields meanwhile.
+        let placeholder = Builder::new_local(":memory:")
+            .build()
+            .await
+            .map_err(error)?;
+        let placeholder_conn = placeholder.connect().map_err(error)?;
+        self.other_conns.clear();
+        drop(std::mem::replace(&mut self.conn, placeholder_conn));
+        drop(std::mem::replace(&mut self.db, placeholder));
+        let db = apply_turso_experimental_features(Builder::new_local(&path))
+            .build()
+            .await
+            .map_err(error)?;
+        self.conn = db.connect().map_err(error)?;
+        self.db = db;
+        Ok(())
     }
 
     async fn close(self: Box<Self>) -> Result<DatabaseFileHandle, BackendError> {
@@ -515,6 +602,36 @@ mod tests {
         // Invalid UTF-8 uses replacement character (U+FFFD)
         let result = value_to_string(&Value::Blob(vec![0xFF, 0xFE]));
         assert!(result.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn test_reopen_drops_every_handle() {
+        let backend = RustBackend::new().with_mvcc(true);
+        let config = DatabaseConfig {
+            location: DatabaseLocation::TempFile,
+            readonly: false,
+        };
+        let mut db = backend.create_database(&config).await.unwrap();
+        let threshold = "PRAGMA mvcc_checkpoint_threshold";
+        let default = db.execute(threshold).await.unwrap().rows;
+        db.execute_on("other", "CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .await
+            .unwrap();
+        let changed = db
+            .execute("PRAGMA mvcc_checkpoint_threshold = 12345")
+            .await
+            .unwrap();
+        assert!(!changed.is_error(), "{:?}", changed.error);
+        assert_ne!(db.execute(threshold).await.unwrap().rows, default);
+        db.reopen().await.unwrap();
+        // A setting of the database object resets only if the reopen dropped that object.
+        assert_eq!(db.execute(threshold).await.unwrap().rows, default);
+        let rows = db
+            .execute_on("other", "SELECT x FROM t")
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec!["1".to_string()]]);
     }
 
     #[tokio::test]

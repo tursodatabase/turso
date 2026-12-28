@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14247
+# SELECT pg_catalog.pg_class.relname FROM s.pg_class crashes tursopg
+
+@database :memory:
+
+@issue 14247
+test schema-qualified-column-wrong-from {
+    CREATE SCHEMA s;
+    CREATE TABLE s.pg_class (relname text);
+    SELECT pg_catalog.pg_class.relname FROM s.pg_class;
+}
+@sqlstate 42P01
+expect error {
+}

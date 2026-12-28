@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13815
+# INSERT into a table with an identity column needs USAGE on its sequence
+
+@database :memory:
+
+@issue 13815
+test identity-insert-without-sequence-privilege {
+    CREATE TABLE g (id int, a int, c int GENERATED ALWAYS AS IDENTITY);
+    CREATE ROLE r13815;
+    GRANT INSERT ON g TO r13815;
+    SET ROLE r13815;
+    INSERT INTO g (id, a) VALUES (1, 2);
+    RESET ROLE;
+    SELECT id, a, c FROM g;
+}
+expect {
+    1|2|1
+}

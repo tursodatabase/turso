@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11239
+# ALTER TABLE DROP COLUMN fails when a view on the table calls a function with a…
+
+@database :memory:
+
+@issue 11239
+test issue-11239 {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT abs(a,2) FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT 'ok';
+}
+expect {
+    ok
+}

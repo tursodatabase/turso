@@ -41,7 +41,7 @@
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run clean && npm run build",
     "dev": "tsup --watch",
-    "test": "ava integration-tests/*.test.mjs"
+    "test": "ava integration-tests/*.test.mjs integration-tests/issues/*.test.mjs"
   },
   "overrides": {
     "esbuild": "0.28.2",

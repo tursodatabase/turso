@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/12118
+# Any trigger whose body deletes parent rows
+
+@database :memory:
+
+test regression-12118-a {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO log VALUES(OLD.id); DELETE FROM p WHERE id = OLD.id+1; END;
+    INSERT INTO p VALUES(1),(2),(3),(4);
+    INSERT INTO c VALUES(1,1),(2,2),(3,3),(4,4);
+    DELETE FROM p WHERE id=1;
+    SELECT * FROM p ORDER BY id;
+    SELECT '-';
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    3
+    4
+    -
+    1
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13583
+# tursopg: an invalid literal for a parameter that the body does not read gives no error
+
+@database :memory:
+
+test unread-parameter-invalid-literal {
+    CREATE FUNCTION u(x int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+    SELECT u('abc');
+}
+@sqlstate 22P02
+expect error {
+}

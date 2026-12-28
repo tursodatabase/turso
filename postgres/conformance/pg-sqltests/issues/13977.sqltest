@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13977
+# unary minus unknown
+
+@database :memory:
+
+test unary-minus-unknown-literal {
+    SELECT - '5';
+}
+@sqlstate 42725
+expect error {
+}
+
+test unary-minus-null {
+    SELECT - NULL;
+}
+@sqlstate 42725
+expect error {
+}

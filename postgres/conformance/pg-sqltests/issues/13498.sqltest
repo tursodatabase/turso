@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13498
+# Two foreign keys on the same column get the same constraint name
+
+@database :memory:
+
+test fk-same-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE a2 (id int, FOREIGN KEY (x) REFERENCES p, x int REFERENCES p);
+    SELECT conname FROM pg_constraint WHERE contype='f' ORDER BY oid;
+}
+expect {
+    a2_x_fkey
+    a2_x_fkey1
+}

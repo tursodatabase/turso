@@ -1,0 +1,30 @@
+# https://github.com/tursodatabase/turso/issues/13226
+# INSERT and UPDATE column lists are not resolved against the table's columns
+
+@database :memory:
+
+test insert-quoted-uppercase {
+    CREATE TABLE c2 (a int, b int);
+    INSERT INTO c2 ("A", b) VALUES (9, 9);
+}
+@sqlstate 42703
+expect error {
+}
+
+test update-quoted-uppercase {
+    CREATE TABLE c2 (a int, b int);
+    INSERT INTO c2 VALUES (1, 1);
+    UPDATE c2 SET a = 5, "A" = 7;
+}
+@sqlstate 42703
+expect error {
+}
+
+test insert-case-distinct-unicode {
+    CREATE TABLE t ("É" int, "é" int);
+    INSERT INTO t ("É", "é") VALUES (1, 2);
+    SELECT * FROM t;
+}
+expect {
+    1|2
+}

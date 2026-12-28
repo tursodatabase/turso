@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11030
+# INSERT ... VALUES with fewer values than the table has columns
+
+@database :memory:
+
+@issue 11030
+test insert-fewer-values {
+    CREATE TABLE b (id int, y text);
+    INSERT INTO b VALUES (1);
+    SELECT * FROM b;
+}
+expect {
+    1|
+}

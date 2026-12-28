@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11900
+# tursopg: pg_proc shows now() and the other stable functions as volatile
+
+@database :memory:
+
+test provolatile-stable {
+    SELECT proname, provolatile FROM pg_proc
+    WHERE proname IN ('now', 'statement_timestamp', 'transaction_timestamp', 'clock_timestamp')
+    ORDER BY proname;
+}
+expect {
+    clock_timestamp|v
+    now|s
+    statement_timestamp|s
+    transaction_timestamp|s
+}

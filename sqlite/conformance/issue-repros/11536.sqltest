@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11536
+# CREATE ... IF NOT EXISTS / DROP ... IF EXISTS that does nothing fails with "database is locked" while another connection writes
+
+@database :temp:
+
+@issue 11536
+test issue-11536 {
+    CREATE TABLE t(x);
+    CREATE INDEX i ON t(x);
+    BEGIN IMMEDIATE;
+    @conn b
+    CREATE TABLE IF NOT EXISTS t(x);
+    CREATE INDEX IF NOT EXISTS i ON t(x);
+    DROP TABLE IF EXISTS nosuch;
+    DROP INDEX IF EXISTS nosuch;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    2
+}

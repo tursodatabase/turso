@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10309
+# INSERT OR REPLACE with recursive_triggers=ON does not fire DELETE triggers for the replaced row
+
+@database :memory:
+
+@issue 10309
+test issue-10309 {
+    PRAGMA recursive_triggers=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x UNIQUE);
+    INSERT INTO t(x) VALUES ('b');
+    CREATE TRIGGER td AFTER DELETE ON t WHEN old.x='b' BEGIN DELETE FROM t WHERE x='a'; INSERT INTO t(x) VALUES ('trig'); END;
+    INSERT OR REPLACE INTO t(x) VALUES ('a'),('b');
+    SELECT * FROM t;
+}
+expect {
+    3|b
+    4|trig
+}

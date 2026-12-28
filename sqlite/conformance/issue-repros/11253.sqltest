@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11253
+# The 'unknown datatype' error for STRICT tables names the type without its…
+
+@database :memory:
+@issue 11253
+test issue-11253 {
+    CREATE TABLE t(c VARCHAR(10)) STRICT;
+}
+expect error {
+    unknown datatype for t.c: "VARCHAR\(10\)"
+}

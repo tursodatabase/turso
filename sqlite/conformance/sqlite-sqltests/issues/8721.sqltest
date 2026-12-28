@@ -1,0 +1,39 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8721
+# ORDER BY an expression over an alias binds to the alias, not the column
+
+@database :memory:
+
+test issue-8721 {
+    CREATE TABLE t(a INT, b INT);
+    CREATE TABLE d(k INT PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1,30),(2,20),(3,10);
+    SELECT b AS a FROM t ORDER BY abs(a);
+    INSERT OR REPLACE INTO d SELECT 1, b AS a FROM t ORDER BY abs(a);
+    SELECT k||'='||v FROM d;
+    SELECT b AS a FROM t ORDER BY a;
+    SELECT b AS a FROM t ORDER BY t.a;
+    SELECT b AS a FROM t ORDER BY abs(t.a);
+    SELECT b AS x FROM t ORDER BY abs(x);
+}
+expect {
+    30
+    20
+    10
+    1=10
+    10
+    20
+    30
+    30
+    20
+    10
+    30
+    20
+    10
+    10
+    20
+    30
+}
+
+

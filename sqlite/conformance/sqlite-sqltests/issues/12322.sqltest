@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12322
+# When a result column alias has the same name as a column of a FROM table
+
+@database :memory:
+
+test regression-12322-a {
+    CREATE TABLE t(b, c);
+    INSERT INTO t VALUES(1,NULL),(2,5);
+    SELECT b, count(*) AS c FROM t GROUP BY b HAVING c > 0;
+}
+expect {
+    2|1
+}

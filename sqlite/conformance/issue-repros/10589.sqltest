@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10589
+# json_error_position off by one after non-space JSON5 whitespace before missing separator
+
+@database :memory:
+
+@issue 10589
+test issue-10589 {
+    SELECT json_error_position('{"a":1'||char(11)||'x}'), json_error_position('{a'||char(0xa0)||'}');
+}
+expect {
+    7|3
+}

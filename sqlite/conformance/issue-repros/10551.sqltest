@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10551
+# A self-referencing ON DELETE CASCADE chain a few hundred rows deep overflows the native stack and aborts the process, wh
+
+@database :memory:
+
+@issue 10551
+test issue-10551 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER REFERENCES t(id) ON DELETE CASCADE);
+    WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM s WHERE x<500) INSERT INTO t SELECT x, CASE WHEN x>1 THEN x-1 END FROM s;
+    DELETE FROM t WHERE id=1;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+expect @rust crash

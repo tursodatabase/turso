@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/7146
+# Invalid CTE column in short-circuited UPDATE predicate is accepted and mutates data
+@database :memory:
+test t7146 {
+CREATE TABLE x(a, b);
+INSERT INTO x(a) VALUES (1);
+CREATE TABLE z(q INTEGER, p INTEGER);
+CREATE TABLE y(id INTEGER PRIMARY KEY, d INTEGER);
+UPDATE x SET b = 1 WHERE 1 OR (SELECT d FROM y ORDER BY id, MAX(0, d, EXISTS (WITH c AS (SELECT * FROM z WHERE p) SELECT DISTINCT c0 FROM c WHERE c0 ORDER BY c0)) LIMIT 1) RETURNING a, b;
+}
+expect error {
+    no such column: c0
+}

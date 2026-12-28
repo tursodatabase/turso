@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13741
+# UPDATE self-reference matches parent key only under NOCASE
+
+@database :memory:
+
+@issue 13741
+test issue-13741 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE UNIQUE, pk TEXT REFERENCES t(k));
+    INSERT INTO t VALUES(1,'A',NULL);
+    UPDATE t SET pk='a';
+    SELECT * FROM t;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

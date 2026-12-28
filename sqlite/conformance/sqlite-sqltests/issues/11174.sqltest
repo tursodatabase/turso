@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11174
+# Code smell: ALTER TABLE ADD COLUMN checks existing rows differently from integrity_check
+
+@database :memory:
+
+test issue-11174 {
+    CREATE TABLE t(a INT, b INT AS ('x') VIRTUAL) STRICT;
+    INSERT INTO t(a) VALUES (1);
+    ALTER TABLE t ADD COLUMN c INT AS (1) VIRTUAL;
+}
+expect error {
+}

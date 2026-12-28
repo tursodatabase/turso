@@ -1,0 +1,16 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9066
+# pragma_index_xinfo returns an empty string instead of NULL as the name of the rowid entry
+
+@database :memory:
+
+test issue-9066 {
+    CREATE TABLE pk(a, b, PRIMARY KEY(a, b));
+    SELECT seqno, cid, name, typeof(name) FROM pragma_index_xinfo('sqlite_autoindex_pk_1') WHERE cid = -1;
+}
+expect {
+    2|-1||null
+}
+
+

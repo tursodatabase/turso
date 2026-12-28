@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11435
+# percentile_disc with a fraction that uses a GROUP BY column fails instead of using it
+
+@database :memory:
+
+test percentile-disc-group-by-fraction {
+    CREATE TABLE t (a INT);
+    INSERT INTO t VALUES (1),(2);
+    SELECT a, percentile_disc(a*0.1) WITHIN GROUP (ORDER BY a) FROM t GROUP BY a ORDER BY a;
+}
+expect {
+    1|1
+    2|2
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13084
+# case blob concat zeroblob
+
+@database :memory:
+
+@issue 13084
+test issue-13084 {
+    SELECT typeof(CASE WHEN 4.5 THEN X'00' ELSE X'53' END || ZEROBLOB(9));
+}
+expect {
+    text
+}

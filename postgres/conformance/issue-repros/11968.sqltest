@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11968
+# tursopg: 'now' date and time input is refused with 22007, and DEFAULT 'now' is accepted then fails on INSERT
+
+@database :memory:
+
+@issue 11968
+test default-now-literal {
+    CREATE TABLE d (a int, b timestamptz DEFAULT 'now');
+    INSERT INTO d (a) VALUES (1);
+    SELECT a, b IS NOT NULL FROM d;
+}
+expect {
+    1|t
+}

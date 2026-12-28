@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14204
+# tursopg: 'integer'::regtype gives a user type named int4
+
+@database :memory:
+
+@issue 14204
+test regtype-keyword-user-type {
+    CREATE TYPE public.int4 AS ENUM ('q');
+    SET search_path = public, pg_catalog;
+    SELECT 'integer'::regtype = 23::regtype, 'int4'::regtype = 23::regtype;
+}
+expect {
+    t|f
+}

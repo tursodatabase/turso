@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10209
+# When a query has HAVING and no GROUP BY, a column outside any aggregate (in SELECT or HAVING) reads as NULL. SQLite retu
+
+@database :memory:
+
+test issue-10209 {
+    CREATE TABLE t(id int PRIMARY KEY, x int, y int);
+    INSERT INTO t VALUES (1,1,100),(2,2,200);
+    SELECT x, max(y) FROM t HAVING max(y) > 0;
+    SELECT max(y) FROM t HAVING x > 0;
+}
+expect {
+    2|200
+    200
+}
+
+

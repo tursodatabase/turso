@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11904
+# Bind does not check the number of parameter values; a missing value reads as NULL
+
+@database :memory:
+
+@issue 11904
+@wire
+test bind-with-a-missing-value {
+    P "" "SELECT $1::int8 AS v"
+    B "" ""
+    E ""
+    S
+}
+expect {
+    1
+    E 08P01
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    D
+    C SELECT 1
+    Z I
+}

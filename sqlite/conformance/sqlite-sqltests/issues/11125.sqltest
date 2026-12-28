@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11125
+# Code smell: json_each and json_tree show JSON5 \v in a key as \u0009 in fullkey and path
+
+@database :memory:
+
+test json5-vt-escape-in-fullkey-and-path {
+    SELECT fullkey FROM json_each('{"a\vb":1}');
+    SELECT path, fullkey FROM json_tree('{"a\vb":{"c":1}}') ORDER BY id;
+}
+expect {
+    $."a\vb"
+    $|$
+    $|$."a\vb"
+    $."a\vb"|$."a\vb".c
+}

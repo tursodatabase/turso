@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10398
+# sqlite_schema.sql holds a re-serialized statement instead of the original text, and keeps IF NOT EXISTS
+
+@database :memory:
+
+@issue 10398
+test issue-10398 {
+    CREATE TABLE t(a  INT, b VARCHAR(10) DEFAULT -5, c);
+    CREATE INDEX IF NOT EXISTS i ON t(a);
+    CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END;
+    CREATE VIEW v AS SELECT a+1 AS x FROM t;
+    ALTER TABLE t RENAME COLUMN c TO [d];
+    SELECT sql FROM sqlite_schema;
+    SELECT name, dflt_value FROM pragma_table_info('t') WHERE dflt_value IS NOT NULL;
+}
+expect {
+    CREATE TABLE t(a  INT, b VARCHAR(10) DEFAULT -5, "d")
+    CREATE INDEX i ON t(a)
+    CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END
+    CREATE VIEW v AS SELECT a+1 AS x FROM t
+    b|-5
+}

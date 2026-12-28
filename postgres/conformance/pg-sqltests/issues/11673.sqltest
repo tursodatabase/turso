@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/11673
+# tursopg: median() and two-argument percentile_cont() work, where PostgreSQL refuses them
+
+@database :memory:
+
+test median {
+    SELECT median(x) FROM (VALUES (1), (2), (4)) v(x);
+}
+@sqlstate 42883
+expect error {
+}
+
+test percentile-cont-two-args {
+    SELECT percentile_cont(x, 0.5) FROM (VALUES (1), (2), (4)) v(x);
+}
+@sqlstate 42809
+expect error {
+}
+
+test regexp-function {
+    SELECT regexp('a', 'a');
+}
+@sqlstate 42883
+expect error {
+}
+
+test uuid7-function {
+    SELECT uuid7();
+}
+@sqlstate 42883
+expect error {
+}

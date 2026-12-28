@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9277
+# Self-referencing ON DELETE CASCADE fails with a false "Corrupt database: Invalid page type: 0"
+
+@database :memory:
+
+test issue-9277 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, p REFERENCES t ON DELETE CASCADE, pad);
+    INSERT INTO t WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM s WHERE x<35) SELECT x, NULL, zeroblob(450) FROM s;
+    UPDATE t SET p = 35 WHERE id BETWEEN 30 AND 34;
+    PRAGMA foreign_keys=ON;
+    DELETE FROM t WHERE id + 0 = 35;
+    SELECT count(*) FROM t;
+}
+expect {
+    29
+}
+
+

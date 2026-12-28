@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11396
+# tursopg: a partial index with an invalid numeric literal makes every insert fail
+
+@database :memory:
+
+test partial-index-invalid-numeric-literal {
+    CREATE TABLE t (c NUMERIC(10, 1));
+    CREATE INDEX i ON t (c) WHERE c > 'x';
+}
+@sqlstate 22P02
+expect error {
+}
+
+test expression-index-invalid-numeric-literal {
+    CREATE TABLE t (c numeric(10, 2));
+    CREATE INDEX i ON t ((c = 'S'));
+}
+@sqlstate 22P02
+expect error {
+}

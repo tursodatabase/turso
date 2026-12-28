@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14183
+# tursopg: panic for an outer aggregate in a function in FROM
+
+@database :memory:
+
+@issue 14183
+test outer-aggregate-in-from-function {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT (SELECT max(x) FROM unnest(array_agg(t.id)) AS u(x)) FROM t;
+}
+expect {
+    2
+}

@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11431
+# type name _int4
+
+@database :memory:
+
+test create-table-array-of-domain-underscore {
+    CREATE DOMAIN pd AS int;
+    CREATE TABLE tq (a _pd);
+    INSERT INTO tq VALUES ('{1,2}');
+    SELECT a FROM tq;
+}
+expect {
+    {1,2}
+}
+
+test cast-to-underscore-int4 {
+    SELECT CAST('{1,2}' AS _int4);
+}
+expect {
+    {1,2}
+}

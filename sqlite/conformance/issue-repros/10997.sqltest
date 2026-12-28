@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10997
+# Index-method attachments keep the old table name after ALTER TABLE RENAME TO
+
+@database :memory:
+
+@issue 10997
+@skip-if sqlite "Turso-only feature"
+test issue-10997 {
+    CREATE TABLE t(a TEXT, b TEXT);
+    CREATE INDEX idx ON t USING fts(a, b);
+    INSERT INTO t VALUES ('hello','x');
+    ALTER TABLE t RENAME TO t2;
+    SELECT rowid FROM t2 WHERE fts_match(a, b, 'hello');
+}
+expect {
+    1
+}

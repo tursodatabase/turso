@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12234
+# make_timestamp in the PostgreSQL frontend returns a binary blob
+
+@database :memory:
+
+test make-timestamp {
+    SELECT make_timestamp(2020,1,2,3,4,5);
+}
+expect {
+    2020-01-02 03:04:05
+}

@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/9593
+# numeric(p,s) comparisons
+
+@database :memory:
+
+test numeric-compare {
+    CREATE TABLE t(n numeric(10,2));
+    INSERT INTO t VALUES (10), (-10), (1.5);
+    SELECT n, n > -5, n IN (2, 10), NULLIF(n, 10), n = 1.505 FROM t ORDER BY n;
+}
+expect {
+    -10.00|f|f|-10.00|f
+    1.50|t|f|1.50|f
+    10.00|t|t||f
+}
+
+test numeric-lt-big {
+    CREATE TABLE t(n numeric(10,2));
+    INSERT INTO t VALUES (10), (-10), (1.5);
+    SELECT n < 1e12 FROM t;
+}
+expect {
+    t
+    t
+    t
+}

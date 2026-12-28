@@ -1,0 +1,36 @@
+# https://github.com/tursodatabase/turso/issues/11064
+# Code smell: Four separate functions validate expressions in CHECK, generated columns and indexes
+
+@database :memory:
+
+test index-expression-qualified-column {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(abs(t.a));
+}
+expect error {
+    operator prohibited in index expressions
+}
+
+test date-in-generated-column-and-partial-index {
+    CREATE TABLE t(a, b AS (date(a)));
+    CREATE INDEX i ON t(a) WHERE date(a) > '2000';
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test current-date-in-partial-index {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a) WHERE current_date > '2000';
+}
+expect error {
+    non-deterministic functions prohibited in partial index WHERE clauses
+}
+
+test current-date-in-generated-column {
+    CREATE TABLE t(a, b AS (current_date));
+}
+expect error {
+    non-deterministic functions prohibited in generated columns
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13872
+# ALTER TABLE RENAME COLUMN reformats view SQL
+
+@database :memory:
+
+@issue 13872
+test issue-13872 {
+    CREATE TABLE t(a,b);
+    CREATE VIEW v AS SELECT count( * ), replace(a,'x','y') FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT sql FROM sqlite_schema WHERE name='v';
+}
+expect {
+CREATE VIEW v AS SELECT count( * ), replace(a,'x','y') FROM t
+}

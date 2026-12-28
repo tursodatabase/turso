@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11625
+# tursopg: quoted names that differ only in case name the same table or column
+
+@database :memory:
+
+test quoted-table-names-differ-by-case {
+    CREATE TABLE "Foo" (x int);
+    CREATE TABLE foo (y int);
+    INSERT INTO "Foo" VALUES (1);
+    INSERT INTO foo VALUES (2);
+    SELECT * FROM "Foo";
+    SELECT * FROM foo;
+}
+expect {
+    1
+    2
+}
+
+test quoted-column-names-differ-by-case {
+    CREATE TABLE t2 ("A" int, a int);
+    INSERT INTO t2 VALUES (1, 2);
+    SELECT "A", a FROM t2;
+}
+expect {
+    1|2
+}

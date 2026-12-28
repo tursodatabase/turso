@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12945
+# table named unnest
+
+@database :memory:
+
+test table-named-unnest {
+    CREATE TABLE unnest (a int);
+    INSERT INTO unnest VALUES (1);
+    INSERT INTO public.unnest VALUES (1);
+    SELECT * FROM unnest;
+}
+expect {
+    1
+    1
+}

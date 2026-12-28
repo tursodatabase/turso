@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/8368
+# Compound SELECT with a CAST arm silently corrupts integers above 2^53
+
+@database :memory:
+
+@issue 8368
+test issue-8368 {
+    CREATE TABLE t(i INTEGER);
+    INSERT INTO t VALUES(9007199254740993);
+    CREATE TABLE probe AS
+          SELECT v FROM (SELECT CAST(i AS REAL) AS v FROM t UNION ALL SELECT i FROM t);
+    SELECT typeof(v), quote(v) FROM probe;
+}
+expect {
+    real|9.007199254740992e+15
+    integer|9007199254740993
+}

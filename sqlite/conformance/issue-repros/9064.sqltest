@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9064
+# Numeric literals with a misplaced underscore are accepted
+
+@database :memory:
+@issue 9064
+test issue-9064-dot {
+    SELECT 1._5;
+}
+expect error {
+    unrecognized token: "1._5"
+}
+@issue 9064
+test issue-9064-exp {
+    SELECT 1e_2;
+}
+expect error {
+    unrecognized token: "1e_2"
+}

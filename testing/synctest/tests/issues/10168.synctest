@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10168
+# Bootstrap into a local-only database keeps its old WAL, and the old WAL frames hide the remote schema.
+
+@issue 10168
+test bootstrap-over-local-database-with-wal {
+    server exec CREATE TABLE remote_t(x);
+    # The fixture is a plain database in WAL mode. Its WAL has the frames of
+    # CREATE TABLE local_t(x) and one row.
+    a init from fixtures/10168-local.db
+    a exec SELECT name FROM sqlite_schema WHERE name = 'remote_t';
+    expect {
+        remote_t
+    }
+    current {
+    }
+}

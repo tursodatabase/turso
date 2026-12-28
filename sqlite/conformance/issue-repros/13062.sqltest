@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13062
+# PRAGMA table_info wrong column names for TEMP view over main table
+
+@database :memory:
+
+@issue 13062
+test issue-13062 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x, y); CREATE TEMP VIEW v AS SELECT X, rowid, likely(X) FROM t; SELECT name FROM pragma_table_info('v');
+}
+expect {
+    x
+    id
+    x:1
+}

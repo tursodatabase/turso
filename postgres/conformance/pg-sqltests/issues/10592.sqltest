@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10592
+# ORDER BY on a set operation accepts a column qualified by a table name (t.a), which PG rejects
+
+@database :memory:
+
+test set-operation-order-by-qualified {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t UNION SELECT a FROM u ORDER BY t.a;
+}
+@sqlstate 42P01
+expect error {
+}

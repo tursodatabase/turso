@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/9603
+# tursopg: CREATE DOMAIN ignores the type modifiers of the base type
+
+@database :memory:
+
+test domain-numeric-scale {
+    CREATE DOMAIN num2 AS numeric(10,2);
+    CREATE TABLE t(a num2);
+    INSERT INTO t VALUES (0.1);
+    SELECT a FROM t;
+}
+expect {
+    0.10
+}
+
+test domain-varchar-length {
+    CREATE DOMAIN v3 AS varchar(3);
+    CREATE TABLE s(x v3);
+    INSERT INTO s VALUES ('abcdef');
+}
+@sqlstate 22001
+expect error {
+}

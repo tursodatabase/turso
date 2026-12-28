@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14120
+# Calling a SQL function panics when an index has part of its body as a key
+
+@database :memory:
+
+test sql-function-over-expression-index {
+    CREATE TABLE t (m int, k int);
+    INSERT INTO t VALUES (1,5),(NULL,6);
+    CREATE FUNCTION f2(a int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT a IS NULL OR a > 1';
+    CREATE INDEX i ON t ((m IS NULL));
+    SELECT f2(m) FROM t ORDER BY k;
+}
+expect {
+    f
+    t
+}

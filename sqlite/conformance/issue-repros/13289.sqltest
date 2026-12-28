@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13289
+# Simple CASE rejects equal-width row values
+
+@database :memory:
+
+@issue 13289
+test issue-13289 {
+    SELECT CASE (1, 2) WHEN (1, 2) THEN 'hit' ELSE 'miss' END;
+}
+expect {
+    hit
+}

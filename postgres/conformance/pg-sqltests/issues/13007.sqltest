@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13007
+# tursopg renames an unnamed foreign key in pg_constraint after RENAME COLUMN
+
+@database :memory:
+
+test fk-name-after-rename-column {
+    CREATE TABLE fp (a int PRIMARY KEY);
+    CREATE TABLE fc (a int REFERENCES fp (a), b int);
+    ALTER TABLE fc RENAME COLUMN a TO "Zz";
+    SELECT conname FROM pg_constraint WHERE conrelid = 'fc'::regclass AND contype='f';
+}
+expect {
+    fc_a_fkey
+}

@@ -1,0 +1,45 @@
+# https://github.com/tursodatabase/turso/issues/9799
+# A pull puts the values of a local insert in the wrong columns after a remote DROP COLUMN and ADD COLUMN.
+
+@issue 9799
+test wal-pull-pending-insert-after-drop-add-column {
+    server exec CREATE TABLE t(k TEXT PRIMARY KEY, n TEXT, v TEXT);
+    b init
+    b exec INSERT INTO t VALUES ('a', 'x', 'y');
+    server exec ALTER TABLE t DROP COLUMN n;
+    server exec ALTER TABLE t ADD COLUMN c TEXT;
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT k, v, c FROM t;
+    expect {
+        a|y|
+    }
+    current {
+        a|x|y
+    }
+}
+
+@issue 9799
+test mvcc-pull-pending-insert-after-drop-add-column {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE tasks(id TEXT PRIMARY KEY, legacy_note TEXT, title TEXT NOT NULL) STRICT;
+    a init
+    a exec INSERT INTO tasks (id, legacy_note, title) VALUES ('t1', 'legacy note', 'Buy milk');
+    server exec BEGIN;
+    server exec ALTER TABLE tasks DROP COLUMN legacy_note;
+    server exec ALTER TABLE tasks ADD COLUMN category TEXT;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT title, category FROM tasks WHERE id = 't1';
+    expect {
+        Buy milk|
+    }
+    current {
+        legacy note|Buy milk
+    }
+}

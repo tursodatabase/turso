@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14267
+# INSERT with ON CONFLICT fails on row its REPLACE primary key would remove
+
+@database :memory:
+
+@issue 14267
+test issue-14267 {
+    create table t(id integer primary key on conflict replace, c unique, b unique); insert into t values(1,1,1); insert into t values(1,1,2) on conflict(b) do nothing; select * from t;
+}
+expect {
+    1|1|2
+}

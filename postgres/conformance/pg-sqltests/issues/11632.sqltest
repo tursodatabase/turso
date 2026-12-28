@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11632
+# tursopg: bytea does not read the hex input format
+
+@database :memory:
+
+test bytea-hex-cast {
+    SELECT '\x0aff'::bytea, length('\x0aff'::bytea);
+}
+expect {
+    \x0aff|2
+}
+
+test bytea-hex-insert {
+    CREATE TABLE b (x bytea);
+    INSERT INTO b VALUES ('\x0aff');
+    SELECT x, length(x) FROM b;
+}
+expect {
+    \x0aff|2
+}

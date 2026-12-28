@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13199
+# A "char" column stores a whole string instead of one byte
+
+@database :memory:
+
+test quoted-char-column {
+    create table t (a "char");
+    insert into t values ('ab');
+    select a from t;
+}
+expect {
+    a
+}

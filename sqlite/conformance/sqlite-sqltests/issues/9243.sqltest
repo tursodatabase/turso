@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/9243
+# LEFT JOIN returns a wrong rowid or panics with "index cursor should have a record"
+
+@database :memory:
+
+test issue-9243-end-of-index {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b, c);
+    CREATE INDEX i2 ON t2(b);
+    INSERT INTO t1 VALUES (2);
+    INSERT INTO t2 VALUES (2, 0);
+    SELECT 'r', t2.rowid IS NULL FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND t2.b = 1 AND t2.c;
+}
+expect {
+    r|1
+}
+
+test issue-9243-wrong-rowid {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b, c);
+    CREATE INDEX i2 ON t2(b);
+    INSERT INTO t1 VALUES (2);
+    INSERT INTO t2 VALUES (2, 0), (3, 0);
+    SELECT 'r', t2.rowid IS NULL FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND t2.b = 1 AND t2.c;
+}
+expect {
+    r|1
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13145
+# CREATE VIEW and TRIGGER accept parameters
+
+@database :memory:
+
+@issue 13145
+test issue-13145 {
+    CREATE VIEW v AS SELECT ?1;
+}
+expect error {
+}

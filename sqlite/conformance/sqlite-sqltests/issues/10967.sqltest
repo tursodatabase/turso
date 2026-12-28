@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10967
+# core/json: array insert through path writes header one byte short
+
+@database :memory:
+
+test regression-10967-a {
+    SELECT hex(jsonb_insert('[]','$[#]',1)), json_insert('[]','$[#]',1,'$[#]',2);
+}
+expect {
+    2B1331|[1,2]
+}

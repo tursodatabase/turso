@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12020
+# tursopg: format_type() returns unknown for a domain, so \dT shows unknown
+
+@database :memory:
+
+test format-type-domain {
+    CREATE DOMAIN dint AS int;
+    SELECT typname, typtype, format_type(oid, NULL) FROM pg_type WHERE typname = 'dint';
+}
+expect {
+    dint|d|dint
+}

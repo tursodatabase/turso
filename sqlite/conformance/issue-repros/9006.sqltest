@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/9006
+# Implement PRAGMA writable_schema
+
+@database :memory:
+
+@issue 9006
+test issue-9006 {
+    PRAGMA writable_schema=ON;
+    PRAGMA writable_schema;
+}
+expect {
+    1
+}

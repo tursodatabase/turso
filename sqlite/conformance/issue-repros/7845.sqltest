@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/7845
+# DROP COLUMN validates qualified CTE columns against same-named schema tables
+
+@database :memory:
+
+@issue 7845
+test issue-7845 {
+    CREATE TABLE a(x);
+    CREATE TABLE b(y);
+    CREATE TABLE c(z, keep);
+    CREATE TABLE cte_0(missing);
+    CREATE TRIGGER trg AFTER INSERT ON a BEGIN INSERT INTO b WITH cte_0 AS (SELECT 1 AS y) SELECT cte_0.missing FROM cte_0; END;
+    ALTER TABLE c DROP COLUMN z;
+}
+expect error {
+    no such column: cte_0.missing
+}

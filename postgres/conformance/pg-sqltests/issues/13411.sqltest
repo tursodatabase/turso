@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13411
+# sum(length(x)) on a column of type name fails with misuse of aggregate
+
+@database :memory:
+
+test sum-length-name {
+    CREATE TABLE nn (x name);
+    INSERT INTO nn VALUES ('abc');
+    SELECT sum(length(x)) FROM nn;
+}
+expect {
+    3
+}

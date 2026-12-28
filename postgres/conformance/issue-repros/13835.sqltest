@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13835
+# CREATE FUNCTION COST with digit separators fails with invalid number
+
+@database :memory:
+
+@issue 13835
+test cost-digit-separator {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 1_000.5 AS 'select 1';
+    SELECT f();
+}
+expect {
+    1
+}

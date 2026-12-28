@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14093
+# INSERT, UPDATE and DELETE fail on a user table named like a system catalog
+
+@database :memory:
+
+test insert-into-user-table-named-pg_policy {
+    CREATE TABLE public.pg_policy(a int);
+    INSERT INTO public.pg_policy VALUES (1);
+    SELECT * FROM public.pg_policy;
+}
+expect {
+    1
+}

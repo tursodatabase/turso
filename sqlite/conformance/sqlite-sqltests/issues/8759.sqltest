@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/8759
+
+@database :memory:
+
+test issue-8759 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE UNIQUE INDEX i1 ON t(k);
+    CREATE TABLE u(x INTEGER);
+    INSERT INTO t VALUES(1,10),(2,20);
+    INSERT INTO u VALUES(1);
+    CREATE TRIGGER tg0 BEFORE INSERT ON t BEGIN DELETE FROM u WHERE x=1; END;
+    CREATE TRIGGER tg1 AFTER DELETE ON u BEGIN UPDATE t SET k=k*2 WHERE id=1; END;
+    INSERT OR IGNORE INTO t VALUES(3,30);
+}
+expect error {
+    UNIQUE constraint failed: t.k
+}

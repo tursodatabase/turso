@@ -1,5 +1,7 @@
 //! Parser for `.synctest` files. See `README.md` for the format.
 
+use std::path::PathBuf;
+
 use anyhow::{Result, anyhow, bail};
 
 /// A parsed `.synctest` file.
@@ -75,6 +77,10 @@ pub struct Test {
     pub line: usize,
     /// `@skip` lines before the test.
     pub(crate) skips: Vec<Skip>,
+    /// `@issue N` before the test: the test reproduces the open issue N.
+    pub(crate) issue: Option<u64>,
+    /// The directory of the test file. `init from <path>` is relative to it.
+    pub dir: PathBuf,
     pub(crate) items: Vec<Item>,
 }
 
@@ -92,6 +98,12 @@ pub(crate) enum Item {
         line: usize,
         task: String,
         expect: Option<Expect>,
+        current: Option<Expect>,
+    },
+    /// `cancel <task>`: drop a running task before its end.
+    Cancel {
+        line: usize,
+        task: String,
     },
     /// `interleave { ... }`: start the tasks of the block, then run them to their ends in
     /// every order of their yields. The test runs once per order.
@@ -110,6 +122,8 @@ pub(crate) struct Step {
     /// `<step> &name`: run the step as a task with this name.
     pub(crate) task: Option<String>,
     pub(crate) expect: Option<Expect>,
+    /// `current` blocks: the wrong answer that the step gives today in an `@issue` test.
+    pub(crate) current: Option<Expect>,
 }
 
 /// The actor that runs a step.
@@ -125,10 +139,8 @@ pub(crate) const DEFAULT_CONNECTION: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
-    /// Open the client's local database and bootstrap it from the server. With `ungated`,
-    /// the connections of the client do not check the sync busy gate of the SDK (as in the
-    /// JavaScript binding), so they can run statements while a pull runs.
-    Init { ungated: bool },
+    /// Open the client's local database and bootstrap it from the server.
+    Init(InitOptions),
     /// Run SQL.
     Exec(String),
     /// Pull changes from the server. The result is one row: `true` if changes were applied.
@@ -143,6 +155,38 @@ pub(crate) enum Command {
     Reopen,
     /// Close one connection. An open transaction on it is rolled back.
     Close,
+    /// Close the client, copy its local files to a backup with this name, then open it again.
+    Backup(String),
+    /// Close the client, replace its local files with the backup with this name, then open
+    /// it again.
+    Restore(String),
+}
+
+/// The options of `init`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InitOptions {
+    /// The connections of the client do not check the sync busy gate of the SDK (as in the
+    /// JavaScript binding), so they can run statements while a pull runs.
+    pub(crate) ungated: bool,
+    /// `from <path>`: before the open, copy this database file (and its `-wal` file, if it
+    /// exists) to the local database of the client.
+    pub(crate) from: Option<String>,
+    pub(crate) pull_bytes_threshold: Option<usize>,
+    pub(crate) partial: Option<PartialOptions>,
+}
+
+/// The partial sync options of `init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartialOptions {
+    pub(crate) strategy: PartialStrategy,
+    pub(crate) segment_size: Option<usize>,
+    pub(crate) prefetch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PartialStrategy {
+    Prefix(usize),
+    Query(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +204,10 @@ pub(crate) enum Expect {
         runners: Vec<Runner>,
         expect: Box<Expect>,
     },
+    /// `current crash`: the server, the client or the driver crashes.
+    Crash,
+    /// `current hang`: the step does not finish in the step timeout.
+    Hang,
 }
 
 impl Expect {
@@ -197,6 +245,7 @@ pub fn parse(source: &str) -> Result<TestFile> {
         runner_tags: Vec::new(),
     };
     let mut pending_skips = Vec::new();
+    let mut pending_issue: Option<u64> = None;
     while pos < lines.len() {
         let line_no = pos + 1;
         let line = lines[pos].trim();
@@ -208,8 +257,23 @@ pub fn parse(source: &str) -> Result<TestFile> {
             let skip = parse_skip(rest, line_no, "@skip-file", &mut file.runner_tags)?;
             file.skips.push(skip);
         } else if let Some(rest) = line.strip_prefix("@skip") {
+            if pending_issue.is_some() {
+                bail!("line {line_no}: a test cannot have both `@issue` and `@skip`");
+            }
             let skip = parse_skip(rest, line_no, "@skip", &mut file.runner_tags)?;
             pending_skips.push(skip);
+        } else if let Some(rest) = line.strip_prefix("@issue") {
+            if pending_issue.is_some() {
+                bail!("line {line_no}: a test can have only one `@issue`");
+            }
+            if !pending_skips.is_empty() {
+                bail!("line {line_no}: a test cannot have both `@issue` and `@skip`");
+            }
+            let number = rest.trim();
+            let Some(number) = number.parse::<u64>().ok().filter(|n| *n > 0) else {
+                bail!("line {line_no}: expected `@issue N` with a positive number, not `{number}`");
+            };
+            pending_issue = Some(number);
         } else if let Some(rest) = line.strip_prefix("test ") {
             let Some(name) = rest.trim().strip_suffix('{') else {
                 bail!("line {line_no}: expected `test <name> {{`");
@@ -229,10 +293,16 @@ pub fn parse(source: &str) -> Result<TestFile> {
             if interleaves > 1 {
                 bail!("line {line_no}: a test can have only one `interleave` block");
             }
+            let issue = pending_issue.take();
+            if issue.is_none() && has_current(&items) {
+                bail!("line {line_no}: test `{name}` has a `current` block but no `@issue`");
+            }
             file.tests.push(Test {
                 name: name.to_string(),
                 line: line_no,
                 skips: std::mem::take(&mut pending_skips),
+                issue,
+                dir: PathBuf::from("."),
                 items,
             });
         } else {
@@ -242,7 +312,19 @@ pub fn parse(source: &str) -> Result<TestFile> {
     if !pending_skips.is_empty() {
         bail!("`@skip` at the end of the file has no test");
     }
+    if pending_issue.is_some() {
+        bail!("`@issue` at the end of the file has no test");
+    }
     Ok(file)
+}
+
+fn has_current(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Step(step) => step.current.is_some(),
+        Item::Wait { current, .. } => current.is_some(),
+        Item::Interleave { steps, .. } => steps.iter().any(|step| step.current.is_some()),
+        Item::Advance { .. } | Item::Cancel { .. } => false,
+    })
 }
 
 fn parse_skip(rest: &str, line_no: usize, kind: &str, tags: &mut Vec<RunnerTag>) -> Result<Skip> {
@@ -329,6 +411,32 @@ fn parse_items(
             continue;
         }
         let (word, rest) = split_word(line);
+        if word == "current" || word.starts_with("current[") {
+            let current = parse_current(line, line_no, lines, pos, tags)?;
+            let slot = match items.last_mut() {
+                Some(Item::Step(Step {
+                    task: None,
+                    current,
+                    ..
+                }))
+                | Some(Item::Wait { current, .. }) => current,
+                Some(Item::Step(Step {
+                    task: Some(task), ..
+                })) => bail!(
+                    "line {line_no}: a task has no result yet; put `current` after `wait {task}`"
+                ),
+                _ => bail!("line {line_no}: `current` must follow a step or a `wait`"),
+            };
+            *slot = Some(match slot.take() {
+                None => current,
+                Some(Expect::AnyOf(mut all)) => {
+                    all.push(current);
+                    Expect::AnyOf(all)
+                }
+                Some(first) => Expect::AnyOf(vec![first, current]),
+            });
+            continue;
+        }
         let item = match word {
             "step" => {
                 let (task, count) = split_word(rest);
@@ -357,6 +465,16 @@ fn parse_items(
                     line: line_no,
                     task: rest.to_string(),
                     expect: None,
+                    current: None,
+                }
+            }
+            "cancel" => {
+                if !is_name(rest) {
+                    bail!("line {line_no}: expected `cancel <task>`");
+                }
+                Item::Cancel {
+                    line: line_no,
+                    task: rest.to_string(),
                 }
             }
             "interleave" => {
@@ -425,21 +543,30 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
             }
             Command::Exec(sql.trim().to_string())
         }
-        "init" => match args {
-            "" => Command::Init { ungated: false },
-            "ungated" => Command::Init { ungated: true },
-            other => bail!("line {line_no}: unknown `init` option `{other}`: expected `ungated`"),
-        },
+        "init" => Command::Init(parse_init_options(args, line_no)?),
         "pull" => Command::Pull,
         "push" => Command::Push,
         "sync" => Command::Sync,
         "checkpoint" => Command::Checkpoint,
         "reopen" => Command::Reopen,
         "close" => Command::Close,
+        "backup" | "restore" => {
+            if !is_name(args) {
+                bail!("line {line_no}: expected `<client> {command} <name>`");
+            }
+            match command {
+                "backup" => Command::Backup(args.to_string()),
+                _ => Command::Restore(args.to_string()),
+            }
+        }
         "" => bail!("line {line_no}: missing command after `{}`", line.trim()),
         other => bail!("line {line_no}: unknown command `{other}`"),
     };
-    if !matches!(command, Command::Exec(_) | Command::Init { .. }) && !args.is_empty() {
+    if !matches!(
+        command,
+        Command::Exec(_) | Command::Init(_) | Command::Backup(_) | Command::Restore(_)
+    ) && !args.is_empty()
+    {
         bail!(
             "line {line_no}: `{}` takes no arguments",
             command_name(&command)
@@ -472,7 +599,11 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
             (Target::Server, _) => false,
             (_, command) => !matches!(
                 command,
-                Command::Init { .. } | Command::Reopen | Command::Close
+                Command::Init(_)
+                    | Command::Reopen
+                    | Command::Close
+                    | Command::Backup(_)
+                    | Command::Restore(_)
             ),
         };
         if !can_run_as_task {
@@ -488,7 +619,98 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
         command,
         task: task.map(str::to_string),
         expect: None,
+        current: None,
     })
+}
+
+/// Parses the options of `init`: `ungated`, `from <path>` and `name=value` options of the
+/// sync configuration. A value can be in double quotes.
+fn parse_init_options(args: &str, line_no: usize) -> Result<InitOptions> {
+    let mut options = InitOptions::default();
+    let mut strategy = None;
+    let mut segment_size = None;
+    let mut prefetch = false;
+    let number = |name: &str, value: &str| -> Result<usize> {
+        value
+            .parse()
+            .map_err(|_| anyhow!("line {line_no}: `{name}` needs a number, not `{value}`"))
+    };
+    let mut tokens = split_quoted(args, line_no)?.into_iter();
+    while let Some(token) = tokens.next() {
+        let (name, value) = match token.split_once('=') {
+            Some((name, value)) => (name, Some(value.trim_matches('"'))),
+            None => (token.as_str(), None),
+        };
+        match (name, value) {
+            ("ungated", None) => options.ungated = true,
+            ("from", None) => {
+                let Some(path) = tokens.next() else {
+                    bail!("line {line_no}: expected `init from <path>`");
+                };
+                options.from = Some(path.trim_matches('"').to_string());
+            }
+            ("pull_bytes_threshold", Some(value)) => {
+                options.pull_bytes_threshold = Some(number(name, value)?)
+            }
+            ("partial_bootstrap_strategy_prefix", Some(value)) => {
+                strategy = Some(PartialStrategy::Prefix(number(name, value)?))
+            }
+            ("partial_bootstrap_strategy_query", Some(value)) => {
+                strategy = Some(PartialStrategy::Query(value.to_string()))
+            }
+            ("partial_bootstrap_segment_size", Some(value)) => {
+                segment_size = Some(number(name, value)?)
+            }
+            ("partial_bootstrap_prefetch", None) => prefetch = true,
+            _ => bail!(
+                "line {line_no}: unknown `init` option `{token}`: expected `ungated`, \
+                 `from <path>`, `pull_bytes_threshold=N`, `partial_bootstrap_strategy_prefix=N`, \
+                 `partial_bootstrap_strategy_query=\"SQL\"`, `partial_bootstrap_segment_size=N` \
+                 or `partial_bootstrap_prefetch`"
+            ),
+        }
+    }
+    match strategy {
+        Some(strategy) => {
+            options.partial = Some(PartialOptions {
+                strategy,
+                segment_size,
+                prefetch,
+            })
+        }
+        None if segment_size.is_some() || prefetch => bail!(
+            "line {line_no}: partial sync options need `partial_bootstrap_strategy_prefix` or \
+             `partial_bootstrap_strategy_query`"
+        ),
+        None => {}
+    }
+    Ok(options)
+}
+
+/// Splits `text` on whitespace outside double quotes. The quotes stay in the words.
+fn split_quoted(text: &str, line_no: usize) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c.is_whitespace() && !quoted {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if quoted {
+        bail!("line {line_no}: a quote is not closed");
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    Ok(words)
 }
 
 fn parse_target(word: &str, line_no: usize) -> Result<Target> {
@@ -499,7 +721,10 @@ fn parse_target(word: &str, line_no: usize) -> Result<Target> {
         Some((client, connection)) => (client, connection),
         None => (word, DEFAULT_CONNECTION),
     };
-    if matches!(client, "step" | "wait" | "interleave" | "test" | "expect") {
+    if matches!(
+        client,
+        "step" | "wait" | "interleave" | "test" | "expect" | "current" | "cancel"
+    ) {
         bail!("line {line_no}: `{client}` is a keyword and cannot name a client");
     }
     if !is_name(client) || !is_name(connection) {
@@ -543,6 +768,49 @@ fn parse_expect(
     Ok(Expect::Only {
         runners,
         expect: Box::new(expect),
+    })
+}
+
+/// Parses a `current` block: `current [runners] [unordered|error] {`, `current [runners] crash`
+/// or `current [runners] hang`.
+fn parse_current(
+    line: &str,
+    line_no: usize,
+    lines: &[&str],
+    pos: &mut usize,
+    tags: &mut Vec<RunnerTag>,
+) -> Result<Expect> {
+    let (header, runners) = take_runner_tags(line, line_no)?;
+    let modifier = header
+        .trim()
+        .strip_prefix("current")
+        .unwrap_or_default()
+        .trim();
+    let current = match modifier {
+        "crash" => Expect::Crash,
+        "hang" => Expect::Hang,
+        _ => {
+            let Some(modifier) = modifier.strip_suffix('{') else {
+                bail!(
+                    "line {line_no}: expected `current [runners] [unordered|error] {{`, `current crash` or `current hang`"
+                );
+            };
+            parse_expect_body(modifier.trim(), line_no, lines, pos)?
+        }
+    };
+    let Some(runners) = runners else {
+        return Ok(current);
+    };
+    tags.push(RunnerTag {
+        line: line_no,
+        runners: runners.clone(),
+        kind: format!("current {}", modifier.trim_end_matches('{').trim())
+            .trim()
+            .to_string(),
+    });
+    Ok(Expect::Only {
+        runners,
+        expect: Box::new(current),
     })
 }
 
@@ -609,7 +877,7 @@ fn take_runner_tags(text: &str, line_no: usize) -> Result<(String, Option<Vec<Ru
 
 pub(crate) fn command_name(command: &Command) -> &'static str {
     match command {
-        Command::Init { .. } => "init",
+        Command::Init(_) => "init",
         Command::Exec(_) => "exec",
         Command::Pull => "pull",
         Command::Push => "push",
@@ -617,6 +885,8 @@ pub(crate) fn command_name(command: &Command) -> &'static str {
         Command::Checkpoint => "checkpoint",
         Command::Reopen => "reopen",
         Command::Close => "close",
+        Command::Backup(_) => "backup",
+        Command::Restore(_) => "restore",
     }
 }
 
@@ -824,6 +1094,99 @@ test t {
     }
 
     #[test]
+    fn parses_issue_and_new_steps() {
+        let file = parse(
+            r#"
+@issue 8129
+test t {
+    a init from fixtures/old.db ungated pull_bytes_threshold=1024
+    a init partial_bootstrap_strategy_query="SELECT * FROM t WHERE x = 'a b'" partial_bootstrap_segment_size=4096 partial_bootstrap_prefetch
+    a init partial_bootstrap_strategy_prefix=8192
+    a backup snap
+    a restore snap
+    a pull &p
+    cancel p
+    a pull &q
+    wait q
+    expect {
+        true
+    }
+    current [js] error {
+        busy
+    }
+    current crash
+    a push
+    current {
+        1
+    }
+}
+"#,
+        )
+        .unwrap();
+        let test = &file.tests[0];
+        assert_eq!(test.issue, Some(8129));
+        let steps = steps(test);
+        assert_eq!(
+            steps[0].command,
+            Command::Init(InitOptions {
+                ungated: true,
+                from: Some("fixtures/old.db".into()),
+                pull_bytes_threshold: Some(1024),
+                partial: None,
+            })
+        );
+        assert_eq!(
+            steps[1].command,
+            Command::Init(InitOptions {
+                partial: Some(PartialOptions {
+                    strategy: PartialStrategy::Query("SELECT * FROM t WHERE x = 'a b'".into()),
+                    segment_size: Some(4096),
+                    prefetch: true,
+                }),
+                ..InitOptions::default()
+            })
+        );
+        assert_eq!(
+            steps[2].command,
+            Command::Init(InitOptions {
+                partial: Some(PartialOptions {
+                    strategy: PartialStrategy::Prefix(8192),
+                    segment_size: None,
+                    prefetch: false,
+                }),
+                ..InitOptions::default()
+            })
+        );
+        assert_eq!(steps[3].command, Command::Backup("snap".into()));
+        assert_eq!(steps[4].command, Command::Restore("snap".into()));
+        assert!(matches!(&test.items[6], Item::Cancel { task, .. } if task == "p"));
+        let Item::Wait {
+            expect: Some(_),
+            current: Some(current),
+            ..
+        } = &test.items[8]
+        else {
+            panic!("{:?}", test.items[8])
+        };
+        assert_eq!(current.for_runner(Runner::Rust), Some(Expect::Crash));
+        assert_eq!(
+            current.for_runner(Runner::Js),
+            Some(Expect::AnyOf(vec![
+                Expect::Error(Some("busy".into())),
+                Expect::Crash
+            ]))
+        );
+        assert_eq!(
+            steps[7].current,
+            Some(Expect::Rows {
+                rows: vec!["1".into()],
+                unordered: false
+            })
+        );
+        assert_eq!(file.runner_tags[0].kind, "current error");
+    }
+
+    #[test]
     fn rejects_bad_input() {
         for (source, message) in [
             ("test t {\n a exec SELECT 1\n}", "must end with `;`"),
@@ -847,6 +1210,48 @@ test t {
                 "unknown runner `py`",
             ),
             ("@skip [js \"x\"\ntest t {\n}", "not closed with `]`"),
+            (
+                "@issue 1\n@skip \"x\"\ntest t {\n}",
+                "both `@issue` and `@skip`",
+            ),
+            (
+                "@skip \"x\"\n@issue 1\ntest t {\n}",
+                "both `@issue` and `@skip`",
+            ),
+            ("@issue 1\n@issue 2\ntest t {\n}", "only one `@issue`"),
+            ("@issue 0\ntest t {\n}", "positive number"),
+            ("@issue x\ntest t {\n}", "positive number"),
+            ("@issue 1\n", "has no test"),
+            (
+                "test t {\n a pull\n current {\n }\n}",
+                "`current` block but no `@issue`",
+            ),
+            (
+                "@issue 1\ntest t {\n a pull &p\n current crash\n}",
+                "after `wait p`",
+            ),
+            ("@issue 1\ntest t {\n current hang\n}", "must follow a step"),
+            (
+                "@issue 1\ntest t {\n a pull\n current boom\n}",
+                "expected `current",
+            ),
+            ("test t {\n cancel\n}", "expected `cancel <task>`"),
+            (
+                "test t {\n a backup\n}",
+                "expected `<client> backup <name>`",
+            ),
+            ("test t {\n a restore b &p\n}", "cannot run as a task"),
+            ("test t {\n a.c backup b\n}", "applies to the whole client"),
+            ("test t {\n a init fast\n}", "unknown `init` option `fast`"),
+            ("test t {\n a init from\n}", "expected `init from <path>`"),
+            (
+                "test t {\n a init pull_bytes_threshold=x\n}",
+                "needs a number",
+            ),
+            (
+                "test t {\n a init partial_bootstrap_prefetch\n}",
+                "need `partial_bootstrap_strategy_prefix`",
+            ),
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(error.contains(message), "{source:?}: {error}");

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11137
+# search_path quoted schema
+
+@database :memory:
+
+test search-path-quoted {
+    CREATE SCHEMA "MyS"; CREATE TABLE public.t (x int); CREATE TABLE "MyS".t (x int);
+    SET search_path = "MyS", public;
+    INSERT INTO t VALUES (7);
+    SELECT count(*) FROM "MyS".t;
+    SELECT count(*) FROM public.t;
+}
+expect {
+    1
+    0
+}

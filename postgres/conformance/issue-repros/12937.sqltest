@@ -1,0 +1,31 @@
+# https://github.com/tursodatabase/turso/issues/12937
+# nextval($1) and setval($1, n) fail with 42601
+
+@database :memory:
+
+@issue 12937
+@wire
+test nextval-with-parameter {
+    Q CREATE SEQUENCE sq
+    P "" "SELECT nextval($1)"
+    B "" "" "sq"
+    E ""
+    S
+}
+expect {
+    C CREATE SEQUENCE
+    Z I
+    1
+    2
+    D 1
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    C CREATE SEQUENCE
+    Z I
+    1
+    2
+    E 0A000
+    Z I
+}

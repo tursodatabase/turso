@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12172
+# Every JSON text that uses the lowercase JSON5 infinity spellings 'inf' or…
+
+@database :memory:
+
+@issue 12172
+test issue-12172 {
+    SELECT json('[inf]'), json_extract('[inf]','$[0]');
+}
+expect {
+    [9e999]|Inf
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14020
+# differential fuzzer correlated-subqueries failure seed 13623511039119453762
+
+@database :memory:
+
+@issue 14020
+test issue-14020 {
+    CREATE TABLE t(a);
+    SELECT NOT EXISTS (SELECT a FROM t), typeof(X'766B7B77677726632C2B' || X'522E39575C6458525C344E7E77'), - '4ngO' / 'rwtK';
+}
+expect {
+    1|text|
+}

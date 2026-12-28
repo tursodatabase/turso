@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12099
+# Policy conditions are not type-checked when the policy is created
+
+@database :memory:
+
+test policy-is-not-true-text {
+    CREATE TABLE t (a int, b text);
+    CREATE POLICY p ON t USING (b IS NOT TRUE);
+}
+@sqlstate 42804
+expect error {
+}

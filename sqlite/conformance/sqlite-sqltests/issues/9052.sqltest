@@ -1,0 +1,20 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9052
+# A join on a WITHOUT ROWID table fails with "HashBuild: cursor has no rowid"
+
+@database :memory:
+
+@skip-if mvcc "MVCC does not support WITHOUT ROWID tables"
+test issue-9052 {
+    CREATE TABLE w(v INTEGER, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE other(k TEXT, x INTEGER);
+    INSERT INTO w VALUES (10, 'a');
+    INSERT INTO other VALUES ('a', 100);
+    SELECT w.v, other.x FROM w JOIN other ON w.k = other.k;
+}
+expect {
+    10|100
+}
+
+

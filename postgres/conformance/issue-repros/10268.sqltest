@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10268
+# tursopg: a query with 16 nested subqueries fails with failed to decode Protobuf message
+
+@database :memory:
+
+@issue 10268
+test sixteen-nested-subqueries {
+    SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1))))))))))))))));
+}
+expect {
+    1
+}

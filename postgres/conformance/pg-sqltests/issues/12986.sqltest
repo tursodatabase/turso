@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/12986
+# CREATE TABLE accepts a foreign key to a missing table, a view
+
+@database :memory:
+
+test fk-missing-table {
+    CREATE SCHEMA a;
+    CREATE TABLE c (id int, pid int REFERENCES a.nosuch (id));
+}
+@sqlstate 42P01
+expect error {
+}
+
+test fk-no-unique-constraint {
+    CREATE TABLE p (id int, t text UNIQUE);
+    CREATE TABLE c3 (x int REFERENCES p (id));
+}
+@sqlstate 42830
+expect error {
+}

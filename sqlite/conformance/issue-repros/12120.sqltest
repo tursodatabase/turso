@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12120
+# Every foreign key whose parent column list is a permutation of a UNIQUE index…
+
+@database :memory:
+
+@issue 12120
+test issue-12120 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a, b, UNIQUE(a,b));
+    CREATE TABLE c(x, y, FOREIGN KEY(x,y) REFERENCES p(b,a));
+    INSERT INTO p VALUES(1,2);
+    INSERT INTO c VALUES(2,1);
+}
+expect {
+}

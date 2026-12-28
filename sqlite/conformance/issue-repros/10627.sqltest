@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10627
+# Window functions that take ORDER BY inside their argument list are rejected, but SQLite accepts them
+
+@database :memory:
+
+@issue 10627
+test issue-10627 {
+    CREATE TABLE t(a,b);
+    INSERT INTO t VALUES(-1,2);
+    SELECT row_number(ORDER BY a) OVER () FROM t;
+}
+expect {
+    1
+}

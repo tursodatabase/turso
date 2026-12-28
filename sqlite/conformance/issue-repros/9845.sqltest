@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/9845
+# `->`/`->>` ignore the `'[N]'` abbreviated path form, so `'["a","b"]' ->> '[0]'` returns NULL
+
+@database :memory:
+
+@issue 9845
+test issue-9845 {
+    SELECT '["a","b",["c","d"]]' ->> '[0]';
+    SELECT '["a","b",["c","d"]]' ->> '[#-1]';
+    SELECT '["a","b",["c","d"]]' ->> '[2][1]';
+    SELECT '{"[0]":5}' ->> '[0]';
+}
+expect {
+    a
+    ["c","d"]
+    d
+    
+}

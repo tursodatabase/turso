@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12708
+# An inner join ON clause that names a column of a table joined later fails with…
+
+@database :memory:
+
+test issue-12708 {
+    CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE d(w);
+    INSERT INTO a VALUES(1); INSERT INTO b VALUES(2); INSERT INTO d VALUES(3);
+    SELECT * FROM a JOIN b ON w = y+1 JOIN d ON 1;
+}
+expect {
+    1|2|3
+}

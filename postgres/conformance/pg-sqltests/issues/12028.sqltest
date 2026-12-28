@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12028
+# Code smell: tursopg runs and lists SQLite-only functions such as datetime() and typeof()
+
+@database :memory:
+
+test sqlite-only-function {
+    SELECT datetime('2024-01-01');
+}
+@sqlstate 42883
+expect error {
+}

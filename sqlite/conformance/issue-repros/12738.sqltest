@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/12738
+# wal_checkpoint reports busy because of a reader on read mark 0 where SQLite does not
+
+@database :temp:
+
+@issue 12738
+test issue-12738 {
+    PRAGMA journal_mode=WAL;
+    PRAGMA wal_autocheckpoint=0;
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES(1);
+    PRAGMA wal_checkpoint(TRUNCATE);
+    @conn b
+    BEGIN;
+    SELECT count(*) FROM t;
+    @conn main
+    INSERT INTO t VALUES(2);
+    PRAGMA wal_checkpoint(PASSIVE);
+}
+expect {
+    wal
+    0
+    0|0|0
+    1
+    0|1|0
+}

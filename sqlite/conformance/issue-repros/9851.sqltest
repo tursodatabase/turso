@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/9851
+# An uncorrelated scalar subquery runs before the scan, so it raises errors SQLite never reaches
+
+@database :memory:
+
+@issue 9851
+test issue-9851 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (9223372036854775807), (1);
+    CREATE TABLE e(x);
+    SELECT 'q1', (SELECT sum(a) FROM t) FROM e;
+        -- e is empty
+    SELECT 'q2', CASE WHEN 0 THEN (SELECT sum(a) FROM t) END;
+        -- branch never taken
+    SELECT 'q3', coalesce(1, (SELECT sum(a) FROM t));
+        -- never reached
+    SELECT 'q4', 1 FROM t WHERE NULL AND (SELECT sum(a) FROM t);
+}
+expect {
+    q2|
+    q3|1
+}

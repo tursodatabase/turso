@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/6333
+# ALTER TABLE RENAME COLUMN incorrectly rewrites column ref inside CTE that shadows table
+@database :memory:
+test t6333-col {
+    CREATE TABLE src(a, b);
+    CREATE TABLE dst(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER trig AFTER INSERT ON dst BEGIN INSERT INTO log WITH src AS (SELECT 100 AS b) SELECT b FROM src; END;
+    ALTER TABLE src RENAME COLUMN b TO c;
+    INSERT INTO dst VALUES(1);
+    SELECT * FROM log;
+}
+expect {
+    100
+}
+test t6333-tbl {
+    CREATE TABLE src(z);
+    CREATE TABLE dst(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER trig AFTER INSERT ON dst BEGIN INSERT INTO log WITH src AS (SELECT 100 AS v) SELECT v FROM src; END;
+    ALTER TABLE src RENAME TO src2;
+    INSERT INTO dst VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    100
+}

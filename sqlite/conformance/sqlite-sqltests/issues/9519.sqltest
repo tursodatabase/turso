@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/9519
+# An aggregate two subquery levels down that reads only outer columns is computed in the wrong query
+
+@database :memory:
+
+test issue-9519 {
+    CREATE TABLE t1(a INT);
+    INSERT INTO t1 VALUES (1), (2), (NULL);
+    SELECT (SELECT sum(t1.a)) FROM t1;
+    SELECT (SELECT (SELECT sum(t1.a))) FROM t1;
+}
+expect {
+    3
+    3
+}
+
+

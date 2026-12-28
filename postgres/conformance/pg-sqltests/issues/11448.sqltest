@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/11448
+# tursopg: numeric(p,s) and varchar(n) parameters are checked at INSERT, not CREATE TABLE
+
+@database :memory:
+
+test numeric-scale-over-precision {
+    CREATE TABLE a(x numeric(2,5));
+    INSERT INTO a VALUES (0.00012);
+    SELECT x FROM a;
+}
+expect {
+    0.00012
+}
+
+test numeric-zero-precision {
+    CREATE TABLE c(x numeric(0,0));
+}
+@sqlstate 22023
+expect error {
+}
+
+test varchar-zero {
+    CREATE TABLE d(x varchar(0));
+}
+@sqlstate 22023
+expect error {
+}

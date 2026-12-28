@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/9075
+# A multi-column subquery on the left side of IN is rejected
+
+@database :memory:
+
+@issue 9075
+test issue-9075 {
+    SELECT (SELECT 1, 2) IN (SELECT 1, 2);
+    SELECT (SELECT 1, 2) IN (VALUES(1, 2));
+}
+expect {
+    1
+    1
+}

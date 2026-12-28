@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11952
+# CASE and COALESCE accept two types that cannot be matched, and functions then read the value as a number
+
+@database :memory:
+
+test coalesce-date-int {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('2024-01-01');
+    SELECT coalesce(d, 5) FROM t;
+}
+@sqlstate 42804
+expect error {
+}
+
+test case-date-int {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('2024-01-01');
+    SELECT CASE WHEN true THEN d ELSE 5 END FROM t;
+}
+@sqlstate 42804
+expect error {
+}

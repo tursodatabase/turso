@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/8724
+# IN over a compound SELECT with EXCEPT loses the comparison affinity
+
+@database :memory:
+
+@issue 8724
+test issue-8724 {
+    CREATE TABLE t(a INTEGER);
+    INSERT INTO t VALUES(1),(2),(3);
+    SELECT quote(a IN (SELECT '1' EXCEPT SELECT '9')) FROM t WHERE a=1;
+    DELETE FROM t WHERE a IN (SELECT '1' EXCEPT SELECT '9');
+    SELECT group_concat(a) FROM t;
+    CREATE TABLE u(a INTEGER);
+    INSERT INTO u VALUES(1);
+    SELECT quote(a IN (SELECT '1')) FROM u;
+    SELECT quote(a IN (SELECT '1' UNION SELECT '9')) FROM u;
+    SELECT quote(a IN (SELECT 1 EXCEPT SELECT 9)) FROM u;
+}
+expect {
+    1
+    2,3
+    1
+    1
+    1
+}

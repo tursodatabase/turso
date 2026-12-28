@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9602
+# tursopg: numeric columns without precision and casts to numeric use floating point
+
+@database :memory:
+
+test numeric-column-keeps-digits {
+    CREATE TABLE w(x numeric);
+    INSERT INTO w VALUES ('12345678901234567890');
+    SELECT x FROM w;
+}
+expect {
+    12345678901234567890
+}
+
+test numeric-cast-keeps-digits {
+    SELECT '12345678901234567890.12345'::numeric(30,5);
+}
+expect {
+    12345678901234567890.12345
+}

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/10178
+# A push commits the batch after a failed statement, so a table rebuild loses the table.
+
+@issue 10178
+test push-table-rebuild {
+    a init
+    a exec CREATE TABLE t(x);
+    a exec INSERT INTO t VALUES (1), (2);
+    a push
+    # Add a column with a table rebuild, as drizzle-kit does.
+    a exec CREATE TABLE __new_t(x, y);
+    a exec INSERT INTO __new_t(x) SELECT x FROM t;
+    a exec DROP TABLE t;
+    a exec ALTER TABLE __new_t RENAME TO t;
+    a push
+    expect {
+    }
+    current error {
+        syntax error
+    }
+    server exec SELECT count(*) FROM t;
+    expect {
+        2
+    }
+}

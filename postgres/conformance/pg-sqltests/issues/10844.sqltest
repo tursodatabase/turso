@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10844
+# postgres: CREATE SCHEMA (ATTACH) is not undone by ROLLBACK
+
+@database :memory:
+
+test rollback-create-schema {
+    BEGIN;
+    CREATE SCHEMA e;
+    CREATE TABLE e.t(x int);
+    ROLLBACK;
+    SELECT nspname FROM pg_namespace WHERE nspname='e';
+}
+expect {
+}

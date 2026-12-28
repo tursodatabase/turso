@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10326
+# INSERT OR IGNORE/REPLACE of NULL into STRICT TEXT PK errors instead of ignoring/using default
+
+@database :memory:
+
+test issue-10326 {
+    CREATE TABLE t(a TEXT PRIMARY KEY DEFAULT 'z', b INT) STRICT;
+    INSERT OR IGNORE INTO t VALUES(NULL,2);
+    INSERT OR REPLACE INTO t VALUES(NULL,1);
+    SELECT * FROM t;
+}
+expect {
+    z|1
+}
+
+

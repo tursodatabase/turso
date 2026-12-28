@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12044
+# pg_indexes shows an index on owner COLLATE C without its COLLATE
+
+@database :memory:
+
+test indexdef-collate {
+    CREATE TABLE q (id int primary key, owner text);
+    CREATE INDEX qj ON q (owner COLLATE "C");
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'qj';
+}
+expect {
+    CREATE INDEX qj ON public.q USING btree (owner COLLATE "C")
+}

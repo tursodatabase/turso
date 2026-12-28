@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10973
+# INSERT ON CONFLICT DO UPDATE SET n = excluded.<int primary key col> yields NULL
+
+@database :memory:
+
+test excluded-int-primary-key {
+    CREATE TABLE t (id int PRIMARY KEY, v text UNIQUE, n int DEFAULT 0);
+    INSERT INTO t VALUES (1,'a',0),(2,'b',0);
+    INSERT INTO t VALUES (3,'b',0) ON CONFLICT (v) DO UPDATE SET n = excluded.id;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|a|0
+    2|b|3
+}

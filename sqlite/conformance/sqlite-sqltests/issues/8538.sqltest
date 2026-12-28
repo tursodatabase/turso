@@ -1,0 +1,24 @@
+
+# https://github.com/tursodatabase/turso/issues/8538
+# jsonb_insert and jsonb_set that grow an array return a malformed blob
+
+@database :memory:
+
+test issue-8538 {
+    SELECT json(jsonb_insert('[]','$[#]',1));
+    SELECT hex(jsonb_insert('[]','$[#]',1));
+    SELECT hex(jsonb_insert('[]','$[#]',1,'$[#]',2));
+    SELECT hex(jsonb_insert('{"t":[[[]]]}','$.t[0][0][#]',1));
+    SELECT json(jsonb_insert('{"t":[]}','$.t[#]',1));
+    SELECT json(json_insert('[]','$[#]',1));
+}
+expect {
+    [1]
+    2B1331
+    4B13311332
+    7C17744B3B2B1331
+    {"t":[1]}
+    [1]
+}
+
+

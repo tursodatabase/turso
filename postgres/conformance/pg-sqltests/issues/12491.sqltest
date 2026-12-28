@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12491
+# Every implicit conversion of a boolean to text in the PostgreSQL frontend prints 1 or 0
+
+@database :memory:
+
+test boolean-to-text-concat {
+    SELECT concat('', true) AS a, 'x' || true AS b, concat_ws(',', '', 1, true) AS c;
+}
+expect {
+    t|xtrue|,1,t
+}

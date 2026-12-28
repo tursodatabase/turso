@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/5419
+# total_changes() counts internal sqlite_master writes in MVCC mode
+
+@database :memory:
+
+test issue-5419 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, val INTEGER);
+    INSERT INTO t VALUES(1, 10);
+    INSERT INTO t VALUES(2, 20);
+    INSERT INTO t VALUES(3, 30);
+    SELECT total_changes();
+}
+expect {
+    3
+}

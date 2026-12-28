@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/9082
+# A correlated column of a WITHOUT ROWID table inside a subquery reads as NULL
+
+@database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
+
+@issue 9082
+test issue-9082 {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b INTEGER, c TEXT);
+    CREATE TABLE t3(a INTEGER, b INTEGER, c TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    INSERT INTO t1 VALUES (1, 2, 'y'), (2, 5, 'xy'), (5, 3, 'z');
+    INSERT INTO t3 VALUES (1, 2, 'X'), (1, 3, 'X'), (2, 0, 'xy'), (3, 1, 'z'), (3, 2, 'y');
+    SELECT count(*) FROM t1 AS x JOIN t3 AS y ON x.b = y.b WHERE EXISTS (SELECT 1 FROM t3 AS w WHERE y.c IS NULL);
+    SELECT count(*) FROM t1 AS x JOIN t3 AS y ON x.b = y.b
+          JOIN t1 AS z ON EXISTS (SELECT 1 FROM t1 AS w WHERE y.c IS NULL);
+    SELECT count(*) FROM t1 AS x JOIN t3 AS y ON x.b = y.b JOIN t1 AS z ON y.c IS NULL;
+}
+expect {
+    0
+    0
+    0
+}

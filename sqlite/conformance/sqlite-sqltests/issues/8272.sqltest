@@ -1,0 +1,47 @@
+
+# https://github.com/tursodatabase/turso/issues/8272
+# UNION/INTERSECT/EXCEPT return wrong rows: a plain column on the left arm loses its BINARY collation to the right arm
+
+@database :memory:
+
+test issue-8272 {
+    CREATE TABLE q(x, y TEXT);
+    INSERT INTO q VALUES(1,'a'),(2,'B'),(NULL,'c'),('3','z');
+    CREATE TABLE p(x, y TEXT COLLATE NOCASE);
+    INSERT INTO p VALUES(1,'A'),(2,'b'),(NULL,'C'),(3,NULL),(2,'B'),(1.0,'a');
+    SELECT y FROM q INTERSECT SELECT y FROM p;
+}
+expect {
+    B
+    a
+}
+
+
+setup s {
+    CREATE TABLE q(x, y TEXT);
+    INSERT INTO q VALUES(1,'a'),(2,'B'),(NULL,'c'),('3','z');
+    CREATE TABLE p(x, y TEXT COLLATE NOCASE);
+    INSERT INTO p VALUES(1,'A'),(2,'b'),(NULL,'C'),(3,NULL),(2,'B'),(1.0,'a');
+}
+@setup s
+test t8272-except {
+    SELECT y FROM q EXCEPT SELECT y FROM p;
+}
+expect unordered {
+    c
+    z
+}
+@setup s
+test t8272-union {
+    SELECT quote(y) FROM (SELECT y FROM q UNION SELECT y FROM p);
+}
+expect unordered {
+    NULL
+    'A'
+    'B'
+    'C'
+    'a'
+    'b'
+    'c'
+    'z'
+}

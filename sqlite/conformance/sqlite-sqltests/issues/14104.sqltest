@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14104
+# Recursive CTE with NULL NOT IN (SELECT ... FROM rc) panics at core/vdbe/mod.rs:1487:32: cursor id 1 is None
+
+@database :memory:
+
+test fixed-14104 {
+    WITH rc(c0) AS (SELECT 1 UNION SELECT r.c0 + 1 FROM rc AS r WHERE r.c0 < 100) SELECT c0 FROM (SELECT c0 FROM rc AS a1) AS a2 WHERE (NULL NOT IN (SELECT a2.c0 AS c0 FROM rc AS a4));
+    SELECT 1;
+}
+expect {
+    1
+}

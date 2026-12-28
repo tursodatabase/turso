@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10665
+# Correlated HAVING subquery that reads a GROUP BY column not in the SELECT list sees no value (aggregation emitter)
+
+@database :memory:
+
+test issue-10665 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1),(2);
+    SELECT count(*) FROM t GROUP BY a HAVING (SELECT a) > 0;
+}
+expect {
+    1
+    1
+}
+
+

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10676
+# Whole-database ANALYZE does not clear sqlite_stat1 first (translate_analyze needs OP_Clear)
+
+@database :memory:
+
+@issue 10676
+test issue-10676 {
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES('x',NULL,'1');
+    ANALYZE;
+    SELECT * FROM sqlite_stat1;
+}
+expect {
+}

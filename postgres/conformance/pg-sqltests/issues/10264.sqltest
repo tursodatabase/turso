@@ -1,0 +1,42 @@
+# https://github.com/tursodatabase/turso/issues/10264
+# tursopg: ->>, @> on jsonb return no rows, and ?, #>, #>> are unsupported
+
+@database :memory:
+
+setup t {
+    CREATE TABLE t (id int, j jsonb);
+    INSERT INTO t VALUES (1, '{"n":1}'), (2, '{"a":2,"n":2}');
+}
+
+@setup t
+test arrow-text-compare {
+    SELECT id FROM t WHERE j ->> 'n' = '2';
+}
+expect {
+    2
+}
+
+@setup t
+test contains {
+    SELECT id FROM t WHERE j @> '{"n":1}';
+}
+expect {
+    1
+}
+
+@setup t
+test has-key {
+    SELECT id FROM t WHERE j ? 'a';
+}
+expect {
+    2
+}
+
+@setup t
+test path-text {
+    SELECT j #>> '{n}' FROM t ORDER BY id;
+}
+expect {
+    1
+    2
+}

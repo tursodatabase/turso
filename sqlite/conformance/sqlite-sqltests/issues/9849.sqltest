@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/9849
+# Text-to-REAL conversion through column affinity and sum()/total()/avg() gives a different double than CAST or a literal
+
+@database :memory:
+
+test issue-9849 {
+    CREATE TABLE r(x REAL);
+    INSERT INTO r VALUES ('2e218'), (2e218);
+    SELECT 'q1', x = 2e218, x = CAST('2e218' AS REAL) FROM r;
+    SELECT 'q2', count(DISTINCT x) FROM r;
+    SELECT 'q3', sum('2e218') = 2e218, total('2e218') = 2e218, avg('2e218') = 2e218;
+    SELECT 'q4', sum('1.0e-300') = CAST('1.0e-300' AS REAL);
+}
+expect {
+    q1|1|1
+    q1|1|1
+    q2|1
+    q3|1|1|1
+    q4|1
+}
+
+

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11771
+# Code smell: tursopg: a cast to boolean, json, uuid or inet skips the checks a column runs
+
+@database :memory:
+
+test cast-to-boolean {
+    SELECT 2::boolean, 't'::boolean;
+}
+expect {
+    t|t
+}
+
+test cast-bad-json {
+    SELECT 'bad'::json;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test cast-bad-uuid {
+    SELECT 'abc'::uuid;
+}
+@sqlstate 22P02
+expect error {
+}

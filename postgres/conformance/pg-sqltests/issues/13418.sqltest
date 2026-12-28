@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13418
+# CREATE TABLE with an unknown column type gives a syntax error code
+
+@database :memory:
+
+test unknown-column-type {
+    CREATE TABLE z(a nosuchtype);
+}
+@sqlstate 42704
+expect error {
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11980
+# tursopg compares text with date instead of refusing with 42883
+
+@database :memory:
+
+test text-equals-date {
+    SELECT '2000-01-01'::text = '2000-01-01'::date;
+}
+@sqlstate 42883
+expect error {
+}
+
+test check-text-date {
+    CREATE TABLE n1 (s text, d date, CHECK (s <> d));
+}
+@sqlstate 42883
+expect error {
+}

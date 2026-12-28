@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10561
+# An inner WITH on an INSERT body reuses a CTE name from the INSERT's own WITH
+
+@database :memory:
+
+test insert-inner-with-values {
+    CREATE TABLE t(a int);
+    WITH c AS (SELECT 1 AS x) INSERT INTO t WITH c AS (SELECT 2 AS x) VALUES ((SELECT x FROM c));
+    SELECT * FROM t;
+}
+expect {
+    2
+}
+
+test insert-inner-with-select {
+    CREATE TABLE w (x int);
+    WITH c AS (SELECT 1 AS x) INSERT INTO w WITH c AS (SELECT 2 AS x) SELECT x FROM c;
+    SELECT * FROM w;
+}
+expect {
+    2
+}

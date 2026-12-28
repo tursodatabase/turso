@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14211
+# ON CONFLICT does not match a unique index on lower(b) COLLATE NOCASE
+
+@database :memory:
+
+@issue 14211
+test issue-14211 {
+    CREATE TABLE t(b TEXT); CREATE UNIQUE INDEX u ON t(lower(b) COLLATE NOCASE);
+    INSERT INTO t VALUES('q');
+    INSERT INTO t VALUES('Q') ON CONFLICT(lower(b) COLLATE NOCASE) DO UPDATE SET b='up';
+    SELECT b FROM t;
+}
+expect {
+    up
+}

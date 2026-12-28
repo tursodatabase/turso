@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11574
+# Every integer literal above the bigint range becomes a REAL
+
+@database :memory:
+
+test big-literals {
+    SELECT 9223372036854775808, 0xFFFFFFFFFFFFFFFFFFFFFFFF;
+}
+expect {
+    9223372036854775808|79228162514264337593543950335
+}

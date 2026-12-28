@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12388
+# tursopg: a timestamptz column of a VALUES subquery compares as text
+
+@database :memory:
+
+test values-timestamptz {
+    SET TimeZone = 'UTC';
+    SELECT count(*) FROM (VALUES ('2024-03-05 12:34:56+02'::timestamptz)) v(x) WHERE x = '2024-03-05 10:34:56+00';
+}
+expect {
+    1
+}

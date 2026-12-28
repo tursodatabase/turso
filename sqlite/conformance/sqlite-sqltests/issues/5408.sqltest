@@ -1,0 +1,92 @@
+
+# https://github.com/tursodatabase/turso/issues/5408
+# fk actions and nocase bugs
+
+@database :memory:
+
+test issue-5408 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id TEXT PRIMARY KEY COLLATE NOCASE);
+    CREATE TABLE c(pid TEXT REFERENCES p(id) ON DELETE CASCADE);
+    INSERT INTO p VALUES('A');
+    INSERT INTO c VALUES('a');
+    DELETE FROM p WHERE id='A';
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+
+test t5408-2 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE c(pid TEXT REFERENCES p(id) ON UPDATE CASCADE);
+INSERT INTO p VALUES('A');
+INSERT INTO c VALUES('a');
+UPDATE p SET id='B' WHERE id='A';
+SELECT quote(pid) FROM c;
+}
+expect {
+'B'
+}
+test t5408-3 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE c(pid TEXT REFERENCES p(id) ON DELETE SET NULL);
+INSERT INTO p VALUES('A');
+INSERT INTO c VALUES('a');
+DELETE FROM p WHERE id='A';
+SELECT quote(pid) FROM c;
+}
+expect {
+NULL
+}
+test t5408-4 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE c(pid TEXT DEFAULT 'Z' REFERENCES p(id) ON DELETE SET DEFAULT);
+INSERT INTO p VALUES('A');
+INSERT INTO p VALUES('Z');
+INSERT INTO c VALUES('a');
+DELETE FROM p WHERE id='A';
+SELECT quote(pid) FROM c;
+}
+expect {
+'Z'
+}
+test t5408-5 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(a TEXT COLLATE NOCASE, b INT, PRIMARY KEY(a,b));
+CREATE TABLE c(ca TEXT, cb INT, FOREIGN KEY(ca,cb) REFERENCES p(a,b) ON DELETE CASCADE);
+INSERT INTO p VALUES('A',1);
+INSERT INTO c VALUES('a',1);
+DELETE FROM p WHERE a='A' AND b=1;
+SELECT count(*) FROM c;
+}
+expect {
+0
+}
+test t5408-6 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE p(id TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE c(pid TEXT REFERENCES p(id) ON DELETE RESTRICT);
+INSERT INTO p VALUES('A');
+INSERT INTO c VALUES('a');
+DELETE FROM p WHERE id='A';
+}
+expect error {
+FOREIGN KEY constraint failed
+}
+test t5408-7 {
+PRAGMA foreign_keys=ON;
+CREATE TABLE users(email TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE sessions(email TEXT REFERENCES users(email) ON DELETE CASCADE);
+INSERT INTO users VALUES('A@x.com'),('B@x.com');
+INSERT INTO sessions VALUES('a@x.com'),('b@x.com');
+DELETE FROM users;
+SELECT count(*) FROM sessions;
+}
+expect {
+0
+}

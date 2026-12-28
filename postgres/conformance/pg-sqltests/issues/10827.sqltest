@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/10827
+# postgres: json/jsonb input not validated as strict JSON
+
+@database :memory:
+
+test jsonb-insert-json5 {
+    CREATE TABLE jt (j jsonb);
+    INSERT INTO jt VALUES ('{a:1}');
+}
+@sqlstate 22P02
+expect error {
+}
+
+test jsonb-cast-garbage {
+    SELECT 'not json'::jsonb;
+}
+@sqlstate 22P02
+expect error {
+}
+
+test json-cast-garbage {
+    SELECT 'not json'::json;
+}
+@sqlstate 22P02
+expect error {
+}

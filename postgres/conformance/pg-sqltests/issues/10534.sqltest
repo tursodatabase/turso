@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10534
+# similar to classes
+
+@database :memory:
+
+test similar-class {
+    SELECT CASE WHEN '[a' SIMILAR TO '[[]a' THEN 1 ELSE 0 END, CASE WHEN 'a&&b' SIMILAR TO 'a[&&]+b' THEN 1 ELSE 0 END, CASE WHEN '~' SIMILAR TO '[a~~b]' THEN 1 ELSE 0 END;
+}
+expect {
+    1|1|1
+}
+
+test similar-unbalanced {
+    SELECT 'a' SIMILAR TO '[a';
+}
+@sqlstate 2201B
+expect error {
+}

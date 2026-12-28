@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/13058
+# ALTER TABLE rejects valid triggers that use a CTE or a table-valued function
+
+@database :memory:
+
+@issue 13058
+test issue-13058 {
+    CREATE TABLE t(a,b,c);
+    CREATE TABLE u(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT (WITH cte(b) AS (SELECT b FROM t) SELECT b FROM cte); END;
+    CREATE TRIGGER tr2 AFTER INSERT ON u BEGIN SELECT (SELECT value FROM json_each(new.x)); END;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT 1;
+}
+expect {
+    1
+}

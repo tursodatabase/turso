@@ -1,0 +1,47 @@
+# https://github.com/tursodatabase/turso/issues/14123
+# INSERT, UPDATE and DELETE with RETURNING report the command tag SELECT
+
+@database :memory:
+
+@issue 14123
+@wire
+test returning-command-tags {
+    Q CREATE TABLE tagt(a int)
+    Q INSERT INTO tagt VALUES (1), (2) RETURNING a
+    Q UPDATE tagt SET a = 3 WHERE a = 1 RETURNING a
+    Q DELETE FROM tagt WHERE a = 3 RETURNING a
+}
+expect {
+    C CREATE TABLE
+    Z I
+    T a:23
+    D 1
+    D 2
+    C INSERT 0 2
+    Z I
+    T a:23
+    D 3
+    C UPDATE 1
+    Z I
+    T a:23
+    D 3
+    C DELETE 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    T a:23
+    D 1
+    D 2
+    C SELECT 2
+    Z I
+    T a:23
+    D 3
+    C SELECT 1
+    Z I
+    T a:23
+    D 3
+    C SELECT 1
+    Z I
+}

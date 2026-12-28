@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10738
+# tursopg: time zones other than numeric UTC offsets are not supported
+
+@database :memory:
+
+@issue 10738
+test set-time-zone {
+    SET TIME ZONE 'Europe/Helsinki';
+    SELECT '2026-10-08 12:00+00'::timestamptz;
+}
+expect {
+    2026-10-08 15:00:00+03
+}
+

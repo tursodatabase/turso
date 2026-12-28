@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10422
+# generate_series declares INTEGER column types where SQLite declares none
+
+@database :memory:
+
+@issue 10422
+test issue-10422 {
+    SELECT name, type FROM pragma_table_xinfo('generate_series');
+    CREATE TABLE t AS SELECT value, start FROM generate_series(1,2);
+    SELECT sql FROM sqlite_schema WHERE name='t';
+}
+expect {
+    value|
+    start|
+    stop|
+    step|
+    CREATE TABLE t(value,start NUM)
+}

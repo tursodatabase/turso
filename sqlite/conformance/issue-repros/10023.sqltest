@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10023
+# json_error_position reports a value after the top-level value at that value instead of at position 1
+
+@database :memory:
+
+@issue 10023
+test issue-10023 {
+    SELECT json_error_position('1 2'), json_error_position('"a""a"');
+}
+expect {
+    1|1
+}

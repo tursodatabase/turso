@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11059
+# Code smell: Integer PRAGMAs reject quoted values and parse numbers differently from SQLite
+
+@database :memory:
+
+@issue 11059
+test issue-11059-max-page-count-negative {
+    PRAGMA max_page_count = -5;
+}
+expect {
+    4294967294
+}
+
+@issue 11059
+test issue-11059-max-page-count-float {
+    PRAGMA max_page_count = 1.9e3;
+}
+expect {
+    4294967294
+}

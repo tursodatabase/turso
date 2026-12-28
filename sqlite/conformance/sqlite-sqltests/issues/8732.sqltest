@@ -1,0 +1,29 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8732
+# INSERT OR IGNORE discards the ON CONFLICT DO UPDATE arm
+
+@database :memory:
+
+test issue-8732 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER);
+    INSERT INTO t VALUES(1,1);
+    INSERT OR IGNORE INTO t VALUES(1,10) ON CONFLICT(a) DO UPDATE SET b=excluded.b RETURNING a,b;
+    SELECT b, changes() FROM t;
+    CREATE TABLE u(a INTEGER PRIMARY KEY, b INTEGER);
+    INSERT INTO u VALUES(1,1);
+    INSERT OR FAIL INTO u VALUES(1,10) ON CONFLICT(a) DO UPDATE SET b=excluded.b;
+    SELECT b FROM u;
+    CREATE TABLE v(a INTEGER PRIMARY KEY ON CONFLICT IGNORE, b INTEGER);
+    INSERT INTO v VALUES(1,1);
+    INSERT INTO v VALUES(1,10) ON CONFLICT(a) DO UPDATE SET b=excluded.b;
+    SELECT b FROM v;
+}
+expect {
+    1|10
+    10|1
+    10
+    10
+}
+
+

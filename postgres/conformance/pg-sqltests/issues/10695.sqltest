@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/10695
+# tursopg: float8 values print in a different format than Postgres
+
+@database :memory:
+
+test float8-whole {
+    SELECT 1::float8;
+}
+expect {
+    1
+}
+
+test float8-negative-zero-text {
+    SELECT ('-0'::float8)::text;
+}
+expect {
+    -0
+}
+
+test float8-exponent {
+    SELECT 1e20::float8;
+}
+expect {
+    1e+20
+}
+
+test float8-coalesce-integer {
+    SELECT coalesce(NULL::float8, 9007199254740993) AS a, coalesce(NULL::float8, 1000000000000000) AS b;
+}
+expect {
+    9.007199254740992e+15|1e+15
+}

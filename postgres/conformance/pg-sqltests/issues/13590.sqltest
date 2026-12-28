@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13590
+# WHERE relname = '12.0' matches a table named 12 in pg_class and other catalogs
+
+@database :memory:
+
+test catalog-name-compared-as-number {
+    CREATE SCHEMA "12";
+    CREATE TABLE "12"(a int);
+    SELECT nspname FROM pg_namespace WHERE nspname = '012';
+    SELECT relname FROM pg_class WHERE relname = '12.0';
+}
+expect {
+}
+
+test catalog-name-ordering-as-number {
+    CREATE SCHEMA "12";
+    SELECT count(*) FROM pg_namespace WHERE nspname = '12' AND nspname < '2';
+}
+expect {
+    1
+}

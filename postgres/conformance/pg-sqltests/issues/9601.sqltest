@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/9601
+# tursopg: real and float4 values are not rounded to single precision
+
+@database :memory:
+
+test real-cast {
+    SELECT (1.0/3)::real AS r, 0.1::real::float8 AS d;
+}
+expect {
+    0.33333334|0.10000000149011612
+}
+
+test real-column {
+    CREATE TABLE t(a real);
+    INSERT INTO t VALUES (1.0/3);
+    SELECT a FROM t;
+}
+expect {
+    0.33333334
+}

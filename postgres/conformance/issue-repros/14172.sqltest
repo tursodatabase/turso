@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14172
+# CREATE INDEX accepts more than 32 columns
+
+@database :memory:
+
+@issue 14172
+test index-with-33-columns {
+    CREATE TABLE brkt(a int);
+    CREATE INDEX brkix ON brkt(a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a);
+}
+@sqlstate 54011
+expect error {
+}

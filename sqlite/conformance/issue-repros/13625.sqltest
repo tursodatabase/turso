@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13625
+# single-row INSERT with bad child FK
+
+@database :memory:
+
+@issue 13625
+test issue-13625 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(nope));
+    INSERT INTO p VALUES(1);
+    SELECT * FROM p;
+}
+expect {
+    1
+}

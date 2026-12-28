@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13086
+# An untyped string in VALUES next to a float8 row is not read as float8
+
+@database :memory:
+
+test values-float8-inf {
+    SELECT x FROM (VALUES ('inf'), (1::float8)) v(x);
+}
+expect {
+    Infinity
+    1
+}

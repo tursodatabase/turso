@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13185
+# blob || blob compared as blob
+
+@database :memory:
+
+@issue 13185
+test issue-13185 {
+    CREATE TABLE t(c INTEGER);
+    INSERT INTO t VALUES(1);
+    SELECT (x'2E4D' || x'4722') < QUOTE(c) FROM t;
+}
+expect {
+1
+}

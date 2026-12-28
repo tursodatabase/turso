@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/10743
+# core/json: an unterminated /* or // comment is accepted as if it ran to the end of the input
+
+@database :memory:
+
+@issue 10743
+test issue-10743-error-position {
+    SELECT json_error_position('[1/*]'), json_error_position('/*1'), json_valid('[1/*]', 6);
+}
+expect {
+    3|1|0
+}
+
+@issue 10743
+test issue-10743-json-refuses {
+    SELECT json('[1/*]');
+}
+expect error {
+    malformed JSON
+}

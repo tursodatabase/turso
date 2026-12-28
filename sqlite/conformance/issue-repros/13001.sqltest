@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13001
+# CTE column list names are lowercased
+
+@database :memory:
+
+@issue 13001
+test issue-13001 {
+    CREATE TABLE c AS WITH w(Q, q) AS (SELECT 1, 2) SELECT * FROM w;
+    SELECT name FROM pragma_table_info('c');
+}
+expect {
+    Q
+    q:1
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12294
+# HAVING on a query whose only aggregate is in HAVING runs instead of failing
+
+@database :memory:
+
+test regression-12294-a {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1),(2),(3);
+    SELECT a FROM t HAVING max(a) > 0;
+}
+expect error {
+    HAVING clause on a non-aggregate query
+}

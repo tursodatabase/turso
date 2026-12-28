@@ -1,0 +1,35 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8723
+# An implicit column COLLATE leaks through || into WHERE, so DELETE overreaches
+
+@database :memory:
+
+test issue-8723 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, e TEXT COLLATE NOCASE);
+    INSERT INTO t VALUES(1,'A'),(2,'a');
+    SELECT id FROM t WHERE (e || '') = 'a';
+    DELETE FROM t WHERE (e || '') = 'a';
+    SELECT id FROM t;
+    DELETE FROM t;
+    INSERT INTO t VALUES(1,'A'),(2,'a');
+    SELECT id FROM t WHERE e = 'a';
+    SELECT id FROM t WHERE CAST(e AS TEXT) = 'a';
+    CREATE TABLE u(id INTEGER PRIMARY KEY, e TEXT);
+    INSERT INTO u VALUES(1,'A'),(2,'a');
+    SELECT id FROM u WHERE (e || '') = 'a';
+    SELECT id FROM u WHERE (e COLLATE NOCASE || '') = 'a';
+}
+expect {
+    2
+    1
+    1
+    2
+    1
+    2
+    2
+    1
+    2
+}
+
+

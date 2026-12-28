@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10625
+# A DISTINCT aggregate whose argument is an expression over a column with a declared collation (such as y || '') removes d
+
+@database :memory:
+
+test issue-10625 {
+    CREATE TABLE t(g, x, y COLLATE nocase);
+    INSERT INTO t VALUES (1,3,'c'),(1,1,'A'),(2,2,'b'),(1,2,'B');
+    SELECT count(DISTINCT y || '') FROM t;
+}
+expect {
+    4
+}
+
+

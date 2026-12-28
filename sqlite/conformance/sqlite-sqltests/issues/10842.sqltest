@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10842
+# In a subquery, the ORDER BY clause can refer to columns of outer queries
+
+@database :memory:
+
+test issue-10842 {
+    SELECT (SELECT u.y FROM (SELECT 2 AS y) AS u ORDER BY t.x) FROM (SELECT 1 AS x) AS t;
+}
+expect error {
+    no such column: t.x
+}

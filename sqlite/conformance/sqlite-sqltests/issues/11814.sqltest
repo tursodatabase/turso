@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11814
+# Table-valued PRAGMAs treat a schema-only constraint as the table argument
+
+@database :memory:
+
+test regression-11814-a {
+    CREATE TABLE "main"(a, b);
+    SELECT name FROM pragma_table_info WHERE schema='main';
+}
+expect {
+}

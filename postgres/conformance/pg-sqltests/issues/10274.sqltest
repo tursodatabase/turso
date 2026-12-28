@@ -1,0 +1,34 @@
+# https://github.com/tursodatabase/turso/issues/10274
+# views are missing from pg_class, regclass resolves to 0, attnotnull is false for primary keys
+
+@database :memory:
+
+setup s {
+    CREATE TABLE t (id int PRIMARY KEY);
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+}
+
+@setup s
+test regclass-is-not-zero {
+    SELECT 't'::regclass::oid <> 0;
+}
+expect {
+    t
+}
+
+@setup s
+test attnotnull-of-primary-key {
+    SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0;
+}
+expect {
+    id|t
+}
+
+@setup s
+test pg_enum-exists {
+    SELECT enumlabel FROM pg_enum ORDER BY enumsortorder;
+}
+expect {
+    sad
+    happy
+}

@@ -1,0 +1,44 @@
+# Issue tests: reproducers of open GitHub issues
+#
+#   sqltest run examples/issue.sqltest --backend rust
+#
+# The default `expect` block is the correct answer (the SQLite answer). The
+# optional `expect @<backend>` block is the current wrong answer of Turso on
+# that backend. A Turso backend passes the test when the issue still
+# reproduces, and fails it when Turso gives the correct answer: then remove
+# `@issue` and the override, and move the test to sqlite-sqltests/issues/.
+#
+# The second test shows the failure of a fixed issue, so this file fails on
+# purpose.
+
+@database :memory:
+
+# Issue #13235 reproduces: Turso refuses a schema-qualified column of a view.
+@issue 13235
+test qualified-view-column {
+    CREATE VIEW v1 AS SELECT 1 AS a;
+    SELECT main.v1.a FROM main.v1;
+}
+# SQLite's answer
+expect {
+    1
+}
+# Turso's current answer (wrong)
+expect @rust error {
+    no such column: main.v1.a
+}
+
+# Issue #3308 is fixed: Turso now truncates the real number, as SQLite does.
+# The run fails with "issue #3308 fixed".
+@issue 3308
+test printf-d-truncates-real {
+    SELECT printf('%d', 3.9);
+}
+# SQLite's answer
+expect {
+    3
+}
+# Turso's old answer (wrong)
+expect @rust {
+    3.9
+}

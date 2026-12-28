@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11060
+# tursopg: non-integer constant in ORDER BY is accepted
+
+@database :memory:
+
+test order-by-non-integer-constant {
+    SELECT 1 AS x ORDER BY 1.0;
+}
+@sqlstate 42601
+expect error {
+}

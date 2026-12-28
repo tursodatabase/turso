@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/14106
+# NTH_VALUE inside CASE with window panics
+
+@database :memory:
+
+test issue-14106 {
+    CREATE TABLE tp (c0 INTEGER NOT NULL, c1 TEXT);
+    INSERT INTO tp VALUES (1, '1');
+    SELECT CASE (NULL - MIN(NULL, MAX(6) OVER (PARTITION BY NULL)))
+             WHEN 0 THEN NULL
+             WHEN UNICODE(NTH_VALUE(a2.c0, 2) OVER (PARTITION BY DATETIME('start of day'))) THEN '{"k": -1, "a": [1, 2, 3]}'
+             ELSE CASE WHEN TRUE THEN '{"k": -1, "a": [1, 2, 3]}' ELSE '{"k": 2, "a": [0]}' END
+           END AS c0
+    FROM (SELECT NULL AS c0 FROM tp AS a1) AS a2
+    ORDER BY 1;
+}
+expect {
+    {"k": -1, "a": [1, 2, 3]}
+}

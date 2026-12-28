@@ -1,0 +1,31 @@
+# https://github.com/tursodatabase/turso/issues/12473
+# After a push fails on a UNIQUE constraint, a second push reports success and the row never gets to the remote.
+
+@issue 12473
+test push-retry-after-unique-failure {
+    server exec CREATE TABLE tags(id TEXT PRIMARY KEY, name TEXT NOT NULL, deleted_at_ms INTEGER) STRICT;
+    server exec CREATE UNIQUE INDEX tags_live_name ON tags(name) WHERE deleted_at_ms IS NULL;
+    server exec CREATE TABLE sentinels(id TEXT PRIMARY KEY) STRICT;
+    a init
+    b init
+    a exec BEGIN IMMEDIATE;
+        INSERT INTO tags VALUES ('tag-A', 'same name', NULL);
+        INSERT INTO sentinels VALUES ('sentinel-A');
+        COMMIT;
+    b exec BEGIN IMMEDIATE;
+        INSERT INTO tags VALUES ('tag-B', 'same name', NULL);
+        INSERT INTO sentinels VALUES ('sentinel-B');
+        COMMIT;
+    a push
+    b push
+    expect error {
+        UNIQUE constraint failed
+    }
+    # The changes of B are not on the remote, so the retry must fail again.
+    b push
+    expect error {
+        UNIQUE constraint failed
+    }
+    current {
+    }
+}

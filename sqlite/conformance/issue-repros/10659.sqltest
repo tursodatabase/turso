@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10659
+# parser: INSERT ... SELECT ... FROM tbl ON CONFLICT accepted; SQLite parses ON as join constraint
+
+@database :memory:
+
+@issue 10659
+test issue-10659 {
+    CREATE TABLE c(x);
+    INSERT INTO c VALUES(1);
+    CREATE TABLE t(a, b INTEGER PRIMARY KEY);
+    INSERT INTO t(a) SELECT x FROM c ON CONFLICT DO NOTHING;
+}
+expect error {
+    near "DO": syntax error
+}

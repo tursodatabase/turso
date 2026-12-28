@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10518
+# a serial column in a schema whose name has a dot or a single quote cannot be created or used
+
+@database :memory:
+
+test serial-in-quoted-schema {
+    CREATE SCHEMA "q'r";
+    CREATE TABLE "q'r".t (id serial, x int);
+    INSERT INTO "q'r".t (x) VALUES (1);
+    SELECT * FROM "q'r".t;
+}
+expect {
+    1|1
+}

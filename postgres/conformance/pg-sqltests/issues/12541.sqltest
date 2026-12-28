@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12541
+# varchar(n) rejects trailing spaces past n
+
+@database :memory:
+
+test varchar-trailing-spaces {
+    create table v(c varchar(3));
+    insert into v values ('abc   ');
+    select * from v;
+}
+expect {
+    abc
+}

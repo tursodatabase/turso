@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/9430
+# An MVCC pull does not see a swap of two columns, because it matches columns by name.
+# With the local sync server the client loses the value of column a. With Turso Cloud the
+# issue shows the old order (x|A1|B1).
+
+@issue 9430
+test mvcc-pull-swapped-columns {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE core (id TEXT PRIMARY KEY, a TEXT, b TEXT);
+    server exec INSERT INTO core VALUES ('x', 'A1', 'B1');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE core RENAME COLUMN a TO t;
+    server exec ALTER TABLE core RENAME COLUMN b TO a;
+    server exec ALTER TABLE core RENAME COLUMN t TO b;
+    server exec COMMIT;
+    server exec SELECT id, a, b FROM core;
+    expect {
+        x|B1|A1
+    }
+    a pull
+    a exec SELECT id, a, b FROM core;
+    expect {
+        x|B1|A1
+    }
+    current {
+        x||B1
+    }
+}

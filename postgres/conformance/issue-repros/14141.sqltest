@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14141
+# ADD COLUMN NOT NULL reports a later row's DEFAULT error, not the earlier NULL
+
+@database :memory:
+
+@issue 14141
+test add-column-not-null-volatile-default {
+    CREATE SEQUENCE s;
+    CREATE TABLE t(a int);
+    INSERT INTO t VALUES(1),(2);
+    ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 1/nullif(2-nextval('s'),1);
+}
+@sqlstate 23502
+expect error {
+}

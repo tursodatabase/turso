@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10564
+# sequences of serial/smallserial keep the bigint range
+
+@database :memory:
+
+test smallserial-sequence-range {
+    CREATE TABLE t(id smallserial, v int);
+    SELECT setval('t_id_seq', 40000);
+}
+@sqlstate 22003
+expect error {
+}

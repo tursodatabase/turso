@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11626
+# SQLite-only functions such as typeof(), sqlite_version(), instr() and printf() work
+
+@database :memory:
+
+test typeof-does-not-exist {
+    SELECT typeof(1);
+}
+@sqlstate 42883
+expect error {
+}
+
+test sqlite-version-does-not-exist {
+    SELECT sqlite_version();
+}
+@sqlstate 42883
+expect error {
+}
+
+test sqlite-functions-not-in-pg_proc {
+    SELECT count(*) FROM pg_proc WHERE proname IN ('typeof', 'sqlite_version', 'instr', 'printf');
+}
+expect {
+    0
+}

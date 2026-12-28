@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13836
+# inet operators >>= and <<= fail with Unsupported operator
+
+@database :memory:
+
+test inet-contains-or-equals {
+    SELECT '10.0.0.0/8'::inet >>= '10.1.0.0/16'::inet, '10.1.0.0/16'::inet <<= '10.0.0.0/8'::inet;
+}
+expect {
+    t|t
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13071
+# Code smell: tursopg: array casts and array column writes skip the element type's cast rules
+
+@database :memory:
+
+test bytea-array-cast-from-text {
+    SELECT '{"1"}'::bytea[] = ARRAY['1'::bytea];
+}
+expect {
+    t
+}
+
+test int-array-to-jsonb-array-cast {
+    SELECT ARRAY[1,2]::jsonb[];
+}
+@sqlstate 42846
+expect error {
+}

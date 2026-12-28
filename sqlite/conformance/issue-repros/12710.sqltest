@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12710
+# TEMP trigger on main table breaks RENAME COLUMN
+
+@database :memory:
+
+@issue 12710
+test issue-12710 {
+    CREATE TABLE m(x);
+    CREATE TEMP TABLE m(q);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.m BEGIN SELECT new.x; END;
+    ALTER TABLE main.m RENAME COLUMN x TO y;
+    SELECT 1;
+}
+expect {
+    1
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11475
+# uuid cast normalization
+
+@database :memory:
+
+test uuid-upper-eq {
+    SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
+}
+expect {
+    t
+}
+
+test uuid-braced {
+    SELECT CAST('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}' AS uuid);
+}
+expect {
+    a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+}

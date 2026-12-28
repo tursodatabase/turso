@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14130
+# A window function on the left of IN (SELECT ...) fails with a misuse error
+
+@database :memory:
+
+@issue 14130
+test issue-14130 {
+    SELECT row_number() OVER () IN (SELECT 1);
+}
+expect {
+1
+}

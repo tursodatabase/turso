@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/8708
+# Dropping an index on a child FK column lets the parent DELETE orphan it
+@database :memory:
+test t8708 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x TEXT REFERENCES p(id));
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES('1');
+    CREATE INDEX ic ON c(x);
+    DROP INDEX ic;
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13987
+# A WINDOW clause that names a missing column is accepted when no function uses it
+
+@database :memory:
+
+@issue 13987
+test window-missing-column {
+    CREATE TABLE t(a int);
+    SELECT a FROM t WINDOW w AS (ORDER BY x);
+}
+@sqlstate 42703
+expect error {
+}

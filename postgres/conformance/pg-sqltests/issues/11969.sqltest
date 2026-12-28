@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11969
+# a float8 result holding an integer is sent as that integer
+
+@database :memory:
+
+test float8-above-2-53 {
+    SELECT coalesce(NULL::float8, 9007199254740993);
+}
+expect {
+    9.007199254740992e+15
+}

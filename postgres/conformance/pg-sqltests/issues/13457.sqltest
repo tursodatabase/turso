@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13457
+# pg_get_expr shows an internal type name for a cast to an enum in a schema
+
+@database :memory:
+
+test pg_get_expr-enum-cast {
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('a','b');
+    CREATE TABLE t (m s.mood DEFAULT 'a'::s.mood);
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    'a'::s.mood
+}

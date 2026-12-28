@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10853
+# a type modifier in a cast is not supported
+
+@database :memory:
+
+test cast-numeric-with-modifier {
+    SELECT cast(0.1 as numeric(10,2));
+}
+expect {
+    0.10
+}

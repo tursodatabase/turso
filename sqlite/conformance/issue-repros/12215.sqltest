@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12215
+# `0 AND RAISE(IGNORE)` outside a trigger fails in Turso but returns 0 in SQLite
+
+@database :memory:
+
+@issue 12215
+test issue-12215 {
+    SELECT 0 AND RAISE(IGNORE);
+    CREATE TABLE t(a, b AS (0 AND RAISE(IGNORE)));
+    INSERT INTO t(a) VALUES(1);
+    SELECT * FROM t;
+}
+expect {
+    0
+    1|0
+}

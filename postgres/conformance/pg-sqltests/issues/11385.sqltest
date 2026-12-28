@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11385
+# tursopg: percentile_cont in a GROUP BY query panics with a slice index error
+
+@database :memory:
+
+test percentile-cont-group-by {
+    CREATE TABLE t(a float8);
+    INSERT INTO t VALUES (0.5);
+    SELECT percentile_cont(a, a) FROM t GROUP BY a;
+}
+@sqlstate 42809
+expect error {
+}

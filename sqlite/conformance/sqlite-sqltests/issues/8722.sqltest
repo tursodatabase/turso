@@ -1,0 +1,33 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8722
+# GROUP BY over a wrapper keeps NOCASE, so a dedup DELETE removes a live row
+
+@database :memory:
+
+test issue-8722 {
+    CREATE TABLE t(e TEXT COLLATE NOCASE, n TEXT);
+    INSERT INTO t VALUES('a','x'),('A','y');
+    CREATE TABLE u(e TEXT, n TEXT);
+    INSERT INTO u VALUES('a','x'),('A','y');
+    SELECT count(*) FROM t GROUP BY (e || '');
+    DELETE FROM t WHERE rowid NOT IN (SELECT min(rowid) FROM t GROUP BY trim(e));
+    SELECT e FROM t ORDER BY rowid;
+    CREATE TABLE v(e TEXT COLLATE NOCASE, n TEXT);
+    INSERT INTO v VALUES('a','x'),('A','y');
+    SELECT count(*) FROM v GROUP BY e;
+    SELECT count(*) FROM u GROUP BY (e || '');
+    SELECT count(*) FROM v GROUP BY CAST(e AS TEXT);
+}
+expect {
+    1
+    1
+    a
+    A
+    2
+    1
+    1
+    2
+}
+
+

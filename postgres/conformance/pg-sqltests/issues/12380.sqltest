@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12380
+# A generated column that casts text to an enum is accepted
+
+@database :memory:
+
+test generated-enum-cast {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE t (a text, m text GENERATED ALWAYS AS ((a::mood)::text) STORED);
+}
+@sqlstate 42P17
+expect error {
+}

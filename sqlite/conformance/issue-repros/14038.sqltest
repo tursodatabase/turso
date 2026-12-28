@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/14038
+# A subquery runs and can fail even when OR does not need its value
+
+@database :memory:
+
+@issue 14038
+test issue-14038 {
+    CREATE TABLE t(a);
+    CREATE TABLE s(x);
+    INSERT INTO t VALUES(1);
+    INSERT INTO s VALUES(-9223372036854775808);
+    SELECT a FROM t WHERE 1 OR EXISTS (SELECT 1 FROM s WHERE abs(x)=t.a);
+}
+expect {
+    1
+}

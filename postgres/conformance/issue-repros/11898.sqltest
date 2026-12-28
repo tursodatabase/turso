@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11898
+# the TimeZone startup parameter is ignored
+
+@database :memory:
+
+@issue 11898
+@wire
+@startup TimeZone=America/New_York
+test time-zone-in-startup {
+    Q SELECT '2024-01-05 10:00:00'::timestamptz AS v
+}
+expect {
+    T v:1184
+    D 2024-01-05 10:00:00-05
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    E 0A000
+}

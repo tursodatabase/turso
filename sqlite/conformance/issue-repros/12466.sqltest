@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12466
+# CTE with more column names than SELECT
+
+@database :memory:
+
+@issue 12466
+test issue-12466 {
+    CREATE TABLE t(a,b); INSERT INTO t VALUES(1,2),(3,4);
+    WITH c1(x,y) AS (SELECT a FROM t), c2 AS (SELECT * FROM c1) SELECT * FROM c2;
+}
+expect error {
+    table c1 has 1 values for 2 columns
+}

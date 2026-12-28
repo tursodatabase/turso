@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10318
+# duplicate object keys: ->> takes the first value, PostgreSQL takes the last
+
+@database :memory:
+
+test arrow-text-duplicate-key {
+    SELECT '{"a":1,"a":2}'::jsonb ->> 'a';
+}
+expect {
+    2
+}

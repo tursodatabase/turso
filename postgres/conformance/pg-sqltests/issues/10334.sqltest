@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10334
+# bytea LIKE never matches
+
+@database :memory:
+
+test bytea-like {
+    SELECT '\x6162'::bytea LIKE 'ab';
+}
+expect {
+    t
+}

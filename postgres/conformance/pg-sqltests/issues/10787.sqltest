@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/10787
+# tursopg: a uuid column compared with uppercase or braced text matches only when the column has an index
+
+@database :memory:
+
+test uuid-upper-no-index {
+    CREATE TABLE t (id uuid);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+    SELECT count(*) FROM t WHERE id = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11';
+}
+expect {
+    1
+}
+
+test uuid-braced-no-index {
+    CREATE TABLE t (id uuid);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+    SELECT count(*) FROM t WHERE id = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}';
+}
+expect {
+    1
+}

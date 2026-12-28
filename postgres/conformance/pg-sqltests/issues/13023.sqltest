@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13023
+# pg_attribute.attlen is -1 for every column
+
+@database :memory:
+
+test attlen {
+    CREATE TABLE un(n name, i int2, b boolean);
+    SELECT attname, atttypid, attlen, attalign FROM pg_attribute WHERE attrelid='un'::regclass AND attnum>0 ORDER BY attnum;
+}
+expect {
+    n|19|64|c
+    i|21|2|s
+    b|16|1|c
+}

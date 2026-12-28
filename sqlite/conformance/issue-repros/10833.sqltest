@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10833
+# `<tbl>.*` reports ambiguity when two FROM items share a name but no column
+
+@database :memory:
+
+@issue 10833
+test issue-10833 {
+    CREATE TABLE t(a);
+    CREATE TEMP TABLE t(b);
+    INSERT INTO main.t VALUES(1);
+    INSERT INTO temp.t VALUES(2);
+    SELECT t.* FROM main.t, temp.t;
+}
+expect {
+    1|2
+}

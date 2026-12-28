@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14201
+# ON CONFLICT DO UPDATE fails CHECK on unchanged column
+
+@database :memory:
+
+@issue 14201
+test issue-14201 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK(a>0), b);
+    PRAGMA ignore_check_constraints=ON;
+    INSERT INTO t VALUES(1,-1,0);
+    PRAGMA ignore_check_constraints=OFF;
+    INSERT INTO t VALUES(1,1,1) ON CONFLICT(id) DO UPDATE SET b=5;
+    SELECT * FROM t;
+}
+expect {
+    1|-1|5
+}

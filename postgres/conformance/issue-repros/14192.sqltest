@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14192
+# FROM t, t without aliases runs instead of failing with a duplicate table name
+
+@database :memory:
+
+@issue 14192
+test from-duplicate-unnest {
+    SELECT 1 FROM unnest(ARRAY[1]), unnest(ARRAY[1]);
+}
+@sqlstate 42712
+expect error {
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/6070
+# add support for create temp triggers
+
+@database :memory:
+
+test issue-6070 {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;
+    INSERT INTO t VALUES (5);
+    SELECT x FROM log;
+}
+expect {
+    5
+}

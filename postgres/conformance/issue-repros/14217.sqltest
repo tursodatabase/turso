@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14217
+# An unnamed CHECK that uses a column with COLLATE gets the wrong name
+
+@database :memory:
+
+@issue 14217
+test check-name-collate {
+    CREATE TABLE t(b text, CHECK((b COLLATE "C") > 'a'));
+    SELECT conname FROM pg_constraint WHERE conrelid='t'::regclass;
+}
+expect {
+    t_b_check
+}

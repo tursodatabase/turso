@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/5178
+# INSTEAD OF Triggers on Views Rejected with '\''no such table'\'' Error
+
+@database :memory:
+
+@issue 5178
+test issue-5178 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT);
+    CREATE VIEW v AS SELECT * FROM t;
+    SELECT * FROM v;
+    CREATE TRIGGER trv INSTEAD OF INSERT ON v BEGIN
+          INSERT INTO t VALUES(NEW.id, NEW.val);
+        END;
+}
+expect {
+}

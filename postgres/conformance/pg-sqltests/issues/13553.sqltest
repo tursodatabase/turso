@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13553
+# tursopg: a cast to char(n) with a very large n allocates n bytes and can abort the process
+
+@database :memory:
+
+test cast-char-huge-length {
+    SELECT CAST('a' AS char(2147483644));
+}
+@sqlstate 22023
+expect error {
+}

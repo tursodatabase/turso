@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/9605
+# tursopg: sum() and avg() of a numeric(p,s) column return a floating-point value
+
+@database :memory:
+
+test sum-avg-numeric {
+    CREATE TABLE t(x numeric(12,2));
+    INSERT INTO t VALUES (1.50),(2.50);
+    SELECT sum(x), avg(x) FROM t;
+}
+expect {
+    4.00|2.0000000000000000
+}

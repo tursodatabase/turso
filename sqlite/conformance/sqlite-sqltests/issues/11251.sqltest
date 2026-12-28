@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11251
+# Any CHECK constraint whose function call has a wrong argument count, e.g
+
+@database :memory:
+
+test check-wrong-argument-count {
+    CREATE TABLE t(a INT CHECK(abs() > 0));
+}
+expect error {
+    wrong number of arguments
+}

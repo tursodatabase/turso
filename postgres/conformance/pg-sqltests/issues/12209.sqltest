@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12209
+# In a WITH clause without RECURSIVE, a CTE is visible inside its own body and earlier CTEs
+
+@database :memory:
+
+test cte-scope {
+    CREATE TABLE b(x int);
+    INSERT INTO b VALUES (3);
+    SELECT * FROM (WITH a AS (SELECT x FROM b), b AS (SELECT 1 AS x) SELECT x FROM a) s;
+}
+expect {
+    3
+}

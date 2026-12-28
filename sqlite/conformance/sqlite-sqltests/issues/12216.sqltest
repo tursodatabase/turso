@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12216
+# Every scalar subquery that has its own FROM and puts an aggregate over only…
+
+@database :memory:
+
+test regression-12216-a {
+    CREATE TABLE t(a INTEGER, b INTEGER);
+    INSERT INTO t VALUES(1,2),(3,4),(5,6);
+    SELECT b, (SELECT count(*) FROM t t2 WHERE t2.a < max(t.a)) FROM t GROUP BY b ORDER BY b;
+}
+expect {
+    2|0
+    4|1
+    6|2
+}

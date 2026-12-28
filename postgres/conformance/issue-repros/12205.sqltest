@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12205
+# Every view and materialized view created through the PostgreSQL frontend is missing from pg_class
+
+@database :memory:
+
+@issue 12205
+test view-in-pg-class {
+    CREATE TABLE t(a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' ORDER BY c.relname;
+}
+expect {
+    t
+    v
+}

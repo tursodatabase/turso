@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/3264
+# Preserve spaces in column types
+
+@database :memory:
+
+@issue 3264
+test issue-3264 {
+    CREATE TABLE t1 (a,name varchar ( 255));
+    CREATE TABLE t2 (a,name varchar( 255));
+    SELECT sql FROM sqlite_schema ORDER BY name;
+}
+expect {
+    CREATE TABLE t1 (a,name varchar ( 255))
+    CREATE TABLE t2 (a,name varchar( 255))
+}

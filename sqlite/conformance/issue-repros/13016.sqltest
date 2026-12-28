@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13016
+# blob concat returns blob
+
+@database :memory:
+
+@issue 13016
+test issue-13016 {
+    SELECT typeof(x'7E' || zeroblob(3)), - NOT 'u';
+}
+expect {
+text|-1
+}

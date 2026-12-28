@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/7641
+# ALTER TABLE is rejected when an unrelated trigger body contains a CTE
+
+@database :memory:
+
+@issue 7641
+test issue-7641 {
+    CREATE TABLE a(x);
+    CREATE TABLE b(y);
+    CREATE TABLE c(z);
+    CREATE TRIGGER trg AFTER INSERT ON a BEGIN
+          INSERT INTO b WITH cte_0 AS (SELECT 1 AS y) SELECT y FROM cte_0;
+        END;
+    ALTER TABLE c RENAME TO c2;
+    SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;
+}
+expect {
+    a
+    b
+    c2
+}

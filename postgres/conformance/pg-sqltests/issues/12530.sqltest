@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12530
+# oidvector as text
+
+@database :memory:
+
+test oidvector-subscript {
+    SELECT proargtypes[0], 16 = ANY(proargtypes), array_length(proargtypes,1), proargtypes = '26 16'::oidvector FROM pg_proc WHERE oid = 2508;
+}
+expect {
+    26|t|2|t
+}

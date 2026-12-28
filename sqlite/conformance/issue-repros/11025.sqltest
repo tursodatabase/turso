@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11025
+# ATTACH rejects a subquery as the filename or schema name
+
+@database :memory:
+
+@issue 11025
+test issue-11025-a {
+    ATTACH (SELECT ':memory:') AS aux;
+    ATTACH ':memory:' AS (SELECT 'aux2');
+    SELECT name FROM pragma_database_list;
+}
+expect {
+    main
+    aux
+    aux2
+}

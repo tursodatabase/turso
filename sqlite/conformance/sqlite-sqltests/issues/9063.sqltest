@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/9063
+
+@database :memory:
+
+test issue-9063 {
+    CREATE TABLE t(a INTEGER);
+    ALTER TABLE t ADD COLUMN b INTEGER DEFAULT (a + 1);
+}
+expect error {
+    default value of column \[b\] is not constant
+}

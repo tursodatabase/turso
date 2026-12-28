@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13394
+# differential fuzzer correlated-subqueries failure seed 2334973066211421403
+
+@database :memory:
+
+test issue-13394 {
+    SELECT NULLIF(X'63797530' || X'56463540682F', 'UkXgH3J3dwE1t18bAL2' BETWEEN X'64285647' AND 'xSNjdrofvC') AS expr0;
+}
+expect {
+    cyu0VF5@h/
+}

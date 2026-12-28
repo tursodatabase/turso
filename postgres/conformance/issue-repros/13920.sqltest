@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13920
+# ALTER SEQUENCE OWNED BY is refused for a sequence that OWNED BY gave to an identity column
+
+@database :memory:
+
+@issue 13920
+test alter-sequence-owned-by-twice {
+    CREATE TABLE t(a int GENERATED ALWAYS AS IDENTITY, b int, c int);
+    CREATE SEQUENCE s;
+    ALTER SEQUENCE s OWNED BY t.a;
+    ALTER SEQUENCE s OWNED BY t.c;
+    SELECT c.relname, a.attname, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid WHERE d.objid = 's'::regclass;
+}
+expect {
+    t|c|a
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10750
+# tursopg: inserting numeric text with leading or trailing spaces fails
+
+@database :memory:
+
+test numeric-insert-spaces {
+    CREATE TABLE nm (v numeric(10,2));
+    INSERT INTO nm VALUES (' 2.5');
+    INSERT INTO nm VALUES ('2.5 ');
+    SELECT v FROM nm;
+}
+expect {
+    2.50
+    2.50
+}

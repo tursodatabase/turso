@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/11677
+# tursopg: to_char with a NULL format returns a string instead of NULL
+
+@database :memory:
+
+test to-char-null-format {
+    SELECT to_char(1, NULL) IS NULL;
+}
+expect {
+    t
+}

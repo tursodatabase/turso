@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/14101
+# Concatenating an oid with a string literal fails
+
+@database :memory:
+
+test oid-concat-literal {
+    SELECT 5::oid || 'a';
+}
+expect {
+    5a
+}

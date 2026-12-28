@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/6483
+# CAST(blob AS TEXT) incorrectly replaces invalid bytes with U+FFFD
+
+@database :memory:
+
+@issue 6483
+test issue-6483 {
+    SELECT typeof(CAST(x'CAFE' AS TEXT)), hex(CAST(x'CAFE' AS TEXT));
+}
+expect {
+    text|CAFE
+}

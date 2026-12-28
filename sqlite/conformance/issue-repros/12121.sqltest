@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12121
+# PRAGMA foreign_key_list with a negative number as its argument does not find…
+
+@database :memory:
+
+@issue 12121
+test issue-12121 {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE "-1"(a REFERENCES p);
+    PRAGMA foreign_key_list(-1);
+}
+expect {
+    0|0|p|a||NO ACTION|NO ACTION|NONE
+}

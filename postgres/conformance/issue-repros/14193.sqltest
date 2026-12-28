@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/14193
+# PostgreSQL: repeated column names in a subquery or CREATE TABLE AS become a:1
+
+@database :memory:
+
+@issue 14193
+test ambiguous-subquery-column {
+    SELECT a FROM (SELECT 1 AS a, 2 AS a) s;
+}
+@sqlstate 42702
+expect error {
+}
+
+@issue 14193
+test ctas-repeated-column {
+    CREATE TABLE c AS SELECT 1 AS a, 2 AS a;
+}
+@sqlstate 42701
+expect error {
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/8273
+# IN constraints are silently dropped when building vtab constraints: wrong results, and an unbounded scan in generate_series
+
+@database :memory:
+
+@issue 8273
+test issue-8273 {
+    SELECT count(*) FROM json_each WHERE json IN ('[1,2,3]');
+}
+expect {
+    3
+}

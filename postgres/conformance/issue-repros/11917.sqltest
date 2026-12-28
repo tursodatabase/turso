@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11917
+# no ParameterStatus after SET changes a reported setting
+
+@database :memory:
+
+@issue 11917
+@wire
+@params application_name
+test parameter-status-after-set {
+    Q SET application_name = 'x'
+}
+expect {
+    S application_name=sqltest
+    C SET
+    S application_name=x
+    Z I
+}
+expect @tursopg {
+    S application_name=sqltest
+    C SET
+    Z I
+}

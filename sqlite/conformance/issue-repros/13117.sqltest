@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13117
+# differential fuzzer: blob || blob BETWEEN text bounds differs from SQLite
+
+@database :memory:
+
+@issue 13117
+test issue-13117 {
+    SELECT quote(X'5E266E68' || X'47377931' BETWEEN STRFTIME('5nnic9ZnWpO', 'k55tgoSjj9P4t601') AND RTRIM('yHVRnxrl8PnzS36fXj8'));
+}
+expect {
+    NULL
+}

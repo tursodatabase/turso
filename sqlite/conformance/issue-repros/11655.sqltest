@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11655
+# `||` on two blobs gives a BLOB where SQLite gives TEXT, so `k = x'41' || x'42'` misses `'AB'`
+
+@database :memory:
+
+@issue 11655
+test issue-11655 {
+    CREATE TABLE t(k TEXT);
+    INSERT INTO t VALUES ('AB');
+    SELECT count(*) FROM t WHERE k = x'41' || x'42';
+}
+expect {
+    1
+}

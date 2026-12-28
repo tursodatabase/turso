@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13220
+# max and min of equal numerics return the first value, PostgreSQL the last
+
+@database :memory:
+
+test max-min-numeric-tie {
+    CREATE TABLE a(x numeric);
+    INSERT INTO a VALUES (1.0),(1.00);
+    SELECT max(x)::text, min(x)::text FROM a;
+}
+expect {
+    1.00|1.00
+}

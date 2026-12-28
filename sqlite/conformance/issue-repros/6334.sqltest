@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/6334
+# ALTER TABLE RENAME COLUMN silently succeeds when it introduces ambiguous column in trigger
+
+@database :memory:
+
+@issue 6334
+test issue-6334 {
+    CREATE TABLE src(a, b);
+    CREATE TABLE other(a, d);
+    CREATE TABLE dst(x);
+    CREATE TRIGGER trig AFTER INSERT ON dst BEGIN SELECT b FROM src JOIN other ON src.a = other.a WHERE src.a = new.x; END;
+    ALTER TABLE other RENAME COLUMN d TO b;
+}
+expect error {
+    ambiguous column name: b
+}

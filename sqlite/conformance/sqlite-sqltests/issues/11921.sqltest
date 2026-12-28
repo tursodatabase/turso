@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11921
+# UPSERT: excluded.<rowid alias> reads NULL in a STRICT table
+
+@database :memory:
+
+test regression-11921-a {
+    CREATE TABLE s(id INTEGER PRIMARY KEY, i INTEGER) STRICT;
+    INSERT INTO s VALUES (1, 3);
+    INSERT INTO s VALUES (1, 4) ON CONFLICT(id) DO UPDATE SET i = excluded.id + 100;
+    SELECT * FROM s;
+}
+expect {
+    1|101
+}

@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11863
+# In the PostgreSQL frontend, storing a value in an integer column does not do assignment cast
+
+@database :memory:
+
+test int-out-of-range {
+    CREATE TABLE n (k int, y integer);
+    INSERT INTO n VALUES (1, 3000000000);
+}
+@sqlstate 22003
+expect error {
+}
+
+test default-rounded-into-int-key {
+    CREATE TABLE p (id integer PRIMARY KEY DEFAULT 2.5, v text);
+    INSERT INTO p (v) VALUES ('a');
+    SELECT id, v FROM p;
+}
+expect {
+    3|a
+}

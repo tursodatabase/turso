@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10845
+# Internal SQL that Turso builds puts database/schema names in without quoting
+
+@database :memory:
+
+test schema-name-with-space {
+    CREATE SCHEMA "s s";
+    CREATE TABLE "s s".x (a int);
+    INSERT INTO "s s".x VALUES (1);
+    SELECT * FROM "s s".x;
+}
+expect {
+    1
+}

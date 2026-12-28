@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/9268
+
+@database :memory:
+
+test issue-9268 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c AS (nullif(a, 0)) NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    INSERT INTO t(id, a) VALUES (1, 5) ON CONFLICT(id) DO UPDATE SET a = 0;
+}
+expect error {
+    NOT NULL constraint failed: t.c
+}

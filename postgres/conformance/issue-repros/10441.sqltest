@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10441
+# tursopg: int PRIMARY KEY becomes a rowid alias, so omitted/NULL keys are auto-assigned instead of raising NOT NULL violation
+
+@database :memory:
+
+@issue 10441
+test add-primary-key-column-to-populated-table {
+    CREATE TABLE t (id int, v int);
+    INSERT INTO t VALUES (1, 2);
+    ALTER TABLE t ADD COLUMN c int PRIMARY KEY;
+}
+@sqlstate 23502
+expect error {
+}

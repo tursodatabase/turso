@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11210
+# Code smell: ALTER TABLE ADD COLUMN accepts column types that CREATE TABLE refuses
+
+@database :temp:
+
+@skip-if mvcc "MVCC refuses VACUUM with uncheckpointed changes"
+test add-column-array-type-vacuum {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN y int[];
+    VACUUM;
+    SELECT * FROM t;
+}
+expect {
+    1|
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13604
+# A string literal with COLLATE compared to a date or an integer fails
+
+@database :memory:
+
+test collate-literal-date {
+    SELECT date '2020-01-01' = ('2020-01-01' COLLATE "C");
+}
+expect {
+    t
+}
+
+test collate-literal-int {
+    SELECT 1 = ('1' COLLATE "C");
+}
+expect {
+    t
+}

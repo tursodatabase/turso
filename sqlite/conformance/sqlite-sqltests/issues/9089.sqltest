@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9089
+# An aggregate of the outer query inside a correlated subquery in the select list is rejected
+
+@database :memory:
+
+test issue-9089 {
+    CREATE TABLE t2(a INTEGER, b INTEGER, c TEXT);
+    CREATE TABLE t3(a INTEGER PRIMARY KEY, b INTEGER, c TEXT);
+    INSERT INTO t2 VALUES(1,1,'p'),(2,5,'q'),(3,9,'r');
+    INSERT INTO t3 VALUES(1,2,'x'),(2,6,'x'),(3,8,'y');
+    SELECT x.c, count(*), (SELECT count(*) FROM t2 AS y WHERE y.b > min(x.b)) AS r1 FROM t3 AS x GROUP BY x.c ORDER BY x.c;
+}
+expect {
+    x|2|2
+    y|1|1
+}

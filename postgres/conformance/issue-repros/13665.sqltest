@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13665
+# pg_class has no rows for the indexes of the system catalogs
+
+@database :memory:
+
+@issue 13665
+test catalog-index-classes {
+    SELECT count(*) FROM pg_class WHERE relkind = 'i' AND oid < 16384;
+}
+expect {
+    163
+}

@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/10271
+# tursopg: BEGIN READ ONLY allows writes, and a transaction continues after an error
+
+@database :memory:
+
+test read-only-rejects-insert {
+    CREATE TABLE t (id int PRIMARY KEY);
+    BEGIN READ ONLY;
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 25006
+expect error {
+}
+
+test aborted-transaction-ignores-commands {
+    CREATE TABLE t (id int PRIMARY KEY);
+    BEGIN;
+    INSERT INTO t VALUES (2);
+    INSERT INTO t VALUES (2);
+}
+@sqlstate 23505
+expect error {
+}

@@ -1,0 +1,51 @@
+
+# https://github.com/tursodatabase/turso/issues/8374
+# Collation-opaque expression wrappers on a compound-SELECT arm lose the BINARY default (silent wrong rows)
+
+@database :memory:
+
+test issue-8374 {
+    CREATE TABLE p(y TEXT COLLATE NOCASE);
+    CREATE TABLE q(y TEXT);
+    INSERT INTO p VALUES('A'),('b');
+    INSERT INTO q VALUES('a'),('B');
+    SELECT p.y || '' FROM p UNION SELECT q.y || '' FROM q;
+}
+expect {
+    A
+    B
+    a
+    b
+}
+
+
+setup s {
+    CREATE TABLE p(y TEXT COLLATE NOCASE);
+    CREATE TABLE q(y TEXT);
+    INSERT INTO p VALUES('A'),('b');
+    INSERT INTO q VALUES('a'),('B');
+}
+@setup s
+test t8374-intersect {
+    SELECT p.y || '' FROM p INTERSECT SELECT q.y || '' FROM q;
+}
+expect {
+}
+@setup s
+test t8374-except {
+    SELECT substr(p.y,1) FROM p EXCEPT SELECT q.y FROM q;
+}
+expect unordered {
+    A
+    b
+}
+@setup s
+test t8374-union-fn {
+    SELECT trim(p.y) FROM p UNION SELECT coalesce(q.y,'') FROM q;
+}
+expect unordered {
+    A
+    B
+    a
+    b
+}

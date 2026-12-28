@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10496
+# UPDATE that changes no key column fails with mismatch when some FK into the table cannot be resolved
+
+@database :memory:
+
+@issue 10496
+test issue-10496 {
+    CREATE TABLE c(x, w);
+    CREATE TABLE d(r REFERENCES c);
+    INSERT INTO c VALUES(1,1);
+    PRAGMA foreign_keys=1;
+    UPDATE c SET w=3;
+    SELECT * FROM c;
+}
+expect {
+    1|3
+}

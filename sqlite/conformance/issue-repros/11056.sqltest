@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11056
+# PRAGMA max_page_count reads its value by casting the parsed number instead of…
+
+@database :memory:
+
+@issue 11056
+test issue-11056 {
+    PRAGMA max_page_count=4294967297;
+    PRAGMA max_page_count;
+}
+expect {
+    4294967294
+    4294967294
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14159
+# CREATE TABLE AS gives an array column attndims 1 instead of 0
+
+@database :memory:
+
+@issue 14159
+test ctas-attndims {
+    create table a1(q int[]);
+    create table a2 as select q from a1;
+    select attrelid::regclass, attndims from pg_attribute where attrelid in ('a1'::regclass,'a2'::regclass) and attnum>0 order by 1;
+}
+expect {
+    a1|1
+    a2|0
+}

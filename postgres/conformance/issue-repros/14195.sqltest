@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14195
+# UPDATE with a correlated subquery on the same table reads rows it already updated
+
+@database :memory:
+
+@issue 14195
+test update-correlated-subquery-same-table {
+    CREATE TABLE z(a int, b int);
+    INSERT INTO z VALUES (1,1), (2,2), (3,3);
+    UPDATE z SET b = (SELECT i.b FROM z i WHERE i.a = z.a - 1);
+    SELECT * FROM z ORDER BY a;
+}
+expect {
+    1|
+    2|1
+    3|2
+}

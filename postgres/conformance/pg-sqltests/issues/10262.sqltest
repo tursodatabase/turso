@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/10262
+# tursopg: timestamptz rejects short UTC offsets, drops microseconds, and + interval returns a number
+
+@database :memory:
+
+test timestamptz-short-offset {
+    SELECT '2026-10-08 14:00:00+02'::timestamptz = '2026-10-08 12:00:00Z'::timestamptz;
+}
+expect {
+    t
+}
+
+test timestamptz-plus-interval {
+    SET TimeZone = 'UTC';
+    SELECT '2026-10-08 12:00:00Z'::timestamptz + interval '1 day';
+}
+expect {
+    2026-10-09 12:00:00+00
+}
+
+test timestamptz-infinity {
+    SELECT 'infinity'::timestamptz;
+}
+expect {
+    infinity
+}

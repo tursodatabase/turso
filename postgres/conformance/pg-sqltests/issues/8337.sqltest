@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/8337
+# postgres: missing numeric overflow error for int4 type
+
+@database :memory:
+
+test int4-cast-overflow {
+    SELECT 2147483649::int4;
+}
+@sqlstate 22003
+expect error {
+}

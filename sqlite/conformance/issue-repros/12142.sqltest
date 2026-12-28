@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12142
+# Every PRAGMA table_info / table_xinfo on a view whose columns come from…
+
+@database :memory:
+
+@issue 12142
+test issue-12142 {
+    CREATE TABLE t(a,b);
+    CREATE VIEW v AS SELECT * FROM t;
+    PRAGMA table_xinfo(v);
+}
+expect {
+    0|a|BLOB|0||0|0
+    1|b|BLOB|0||0|0
+}

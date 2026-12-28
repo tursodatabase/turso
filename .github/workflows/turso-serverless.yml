@@ -38,3 +38,6 @@ jobs:
     
     - name: Build
       run: npm run build
+
+    - name: Run issue reproducers
+      run: npx ava integration-tests/issues/*.test.mjs

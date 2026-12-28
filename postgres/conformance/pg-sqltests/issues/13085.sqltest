@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13085
+# 1e400
+
+@database :memory:
+
+test float8-cast-out-of-range {
+    SELECT 1e400::float8;
+}
+@sqlstate 22003
+expect error {
+}
+
+test literal-1e400-is-numeric {
+    SELECT 1e400 > 1e300::numeric;
+}
+expect {
+    t
+}

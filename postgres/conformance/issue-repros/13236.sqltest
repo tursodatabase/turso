@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/13236
+# PostgreSQL frontend: renaming a table column also renames the view's column
+
+@database :memory:
+
+@issue 13236
+test view-column-after-rename {
+    CREATE SCHEMA s;
+    CREATE TABLE s.t(a int);
+    INSERT INTO s.t VALUES (1);
+    CREATE VIEW s.v AS SELECT a FROM s.t;
+    ALTER TABLE s.t RENAME COLUMN a TO x;
+    SELECT attname FROM pg_attribute WHERE attrelid = 's.v'::regclass AND attnum > 0;
+}
+expect {
+    a
+}

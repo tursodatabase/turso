@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/12158
+# tursopg: ON DELETE CASCADE does not delete child rows
+
+@database :memory:
+
+test on-delete-cascade {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (id int REFERENCES p (id) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}

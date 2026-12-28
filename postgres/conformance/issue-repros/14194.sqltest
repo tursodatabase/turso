@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/14194
+# tursopg runs an outer query's aggregate that reads a nested CTE
+
+@database :memory:
+
+@issue 14194
+test outer-aggregate-nested-cte {
+    CREATE TABLE o (x int);
+    INSERT INTO o VALUES (1), (2), (2), (10);
+    SELECT (WITH c AS (SELECT 1 AS p) SELECT sum(o.x + (SELECT p FROM c))) FROM o;
+}
+@sqlstate 0A000
+expect error {
+}

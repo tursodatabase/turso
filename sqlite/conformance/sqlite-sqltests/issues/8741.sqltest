@@ -1,0 +1,30 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8741
+# A subquery in INSERT ... RETURNING reports what the AFTER INSERT trigger wrote
+
+@database :memory:
+
+test issue-8741 {
+    CREATE TABLE t(a INTEGER PRIMARY KEY);
+    CREATE TABLE u(a INTEGER);
+    CREATE TABLE v(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES(1);
+    INSERT INTO v VALUES(1);
+    CREATE TRIGGER ai AFTER INSERT ON t BEGIN UPDATE u SET a=a+1; END;
+    CREATE TRIGGER av AFTER UPDATE ON v BEGIN UPDATE u SET a=a+1; END;
+    CREATE TRIGGER dv AFTER DELETE ON v BEGIN UPDATE u SET a=a+1; END;
+    INSERT INTO t VALUES(1) RETURNING a, (SELECT a FROM u);
+    INSERT INTO t VALUES(2),(3) RETURNING a, (SELECT a FROM u);
+    UPDATE v SET a=5 RETURNING (SELECT a FROM u);
+    DELETE FROM v RETURNING (SELECT a FROM u);
+}
+expect {
+    1|1
+    2|2
+    3|2
+    4
+    5
+}
+
+

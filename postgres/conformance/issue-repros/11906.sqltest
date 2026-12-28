@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/11906
+# a parameter value that fails to decode gives the wrong SQLSTATE
+
+@database :memory:
+
+@issue 11906
+@wire
+test bad-int8-parameter {
+    P "" "SELECT $1 AS v" 20
+    B "" "" "abc"
+    E ""
+    S
+}
+expect {
+    1
+    E 22P02
+    Z I
+}
+expect @tursopg {
+    1
+    2
+    E 0A000
+    Z I
+}

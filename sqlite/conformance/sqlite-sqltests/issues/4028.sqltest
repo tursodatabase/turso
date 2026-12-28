@@ -1,0 +1,34 @@
+
+# https://github.com/tursodatabase/turso/issues/4028
+# should allow using pseduo-cols(eg:new)  inside a subquery within a trigger
+
+@database :memory:
+
+test issue-4028 {
+    CREATE TABLE t (
+            id INT PRIMARY KEY,
+            n TEXT,
+            m INT
+        );
+    CREATE TABLE t1 (
+            eid INT PRIMARY KEY,
+            d INT
+        );
+    CREATE TRIGGER trg AFTER INSERT ON t
+        BEGIN
+            INSERT INTO t1(eid, d)
+            SELECT NEW.id,
+                   COALESCE((SELECT d FROM t1 WHERE eid = NEW.m), -1) + 1;
+        END;
+    INSERT INTO t VALUES (1, 'CEO', NULL);
+    INSERT INTO t VALUES (2, 'VP', 1);
+    INSERT INTO t VALUES (3, 'Manager', 2);
+    SELECT * FROM t1 ORDER BY eid;
+}
+expect {
+    1|0
+    2|1
+    3|2
+}
+
+

@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/8742
+# A TEXT column matches a table-valued function's number, so DELETE loses rows
+
+@database :memory:
+
+@issue 8742
+test issue-8742 {
+    CREATE TABLE t(x TEXT);
+    CREATE TABLE u(x TEXT);
+    CREATE TABLE w(c ANY, d);
+    INSERT INTO t VALUES('1'),('01'),('x');
+    INSERT INTO u VALUES('1'),('01'),('x');
+    INSERT INTO w VALUES(1,1);
+    SELECT count(*) FROM t JOIN json_each('[1]') ON x = value;
+    SELECT count(*) FROM t JOIN generate_series(1,1) ON x = value;
+    DELETE FROM u WHERE x IN (SELECT value FROM json_each('[1]'));
+    SELECT group_concat(x) FROM u;
+    SELECT count(*) FROM t JOIN w ON t.x = w.c;
+    SELECT count(*) FROM t JOIN w ON t.x = w.d;
+}
+expect {
+    0
+    0
+    1,01,x
+    2
+    0
+}

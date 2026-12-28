@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11100
+# abs() on a numeric(p,s) value returns a float, so the scale is lost.
+
+@database :memory:
+
+test abs-numeric-scale {
+    CREATE TABLE p (v numeric(10,2));
+    INSERT INTO p VALUES (1.5);
+    SELECT abs(-v) FROM p;
+}
+expect {
+    1.50
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10210
+# Quoted INTEGER PRIMARY KEY is not a rowid alias
+
+@database :memory:
+
+@issue 10210
+test issue-10210 {
+    CREATE TABLE t(a "INTEGER" PRIMARY KEY, b);
+    INSERT INTO t VALUES(5,1);
+    SELECT a, rowid FROM t;
+}
+expect {
+    5|5
+}

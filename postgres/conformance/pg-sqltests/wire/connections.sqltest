@@ -1,0 +1,17 @@
+# A wire test on two connections to one database.
+
+@database :temp:
+
+@wire
+test wire-test-on-two-connections {
+    Q CREATE TABLE t (a int)
+    @conn other
+    Q SELECT a FROM t
+}
+expect {
+    C CREATE TABLE
+    Z I
+    T a:23
+    C SELECT 0
+    Z I
+}

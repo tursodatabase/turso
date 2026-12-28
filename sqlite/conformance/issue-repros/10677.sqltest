@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10677
+# Bare ANALYZE analyzes only main, not attached databases (resolve_analyze_targets None branch)
+
+@database :temp:
+
+@issue 10677
+test issue-10677 {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.u(a);
+    CREATE INDEX aux.ui ON u(a);
+    INSERT INTO aux.u VALUES(1);
+    ANALYZE;
+    SELECT * FROM aux.sqlite_stat1;
+}
+expect {
+    u|ui|1 1
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13454
+# printf('%hd', 5) prints 5 where SQLite prints nothing
+
+@database :memory:
+
+@issue 13454
+test issue-13454 {
+    select printf('%hd', 5), printf('a%hd', 5);
+}
+expect {
+    |a
+}

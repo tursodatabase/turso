@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11138
+# tursopg: WHERE on a time column without an index does not match '12:00'
+
+@database :memory:
+
+test time-eq-string {
+    CREATE TABLE scan_m(x time);
+    INSERT INTO scan_m VALUES ('12:00');
+    SELECT count(*) FROM scan_m WHERE x = '12:00';
+}
+expect {
+    1
+}

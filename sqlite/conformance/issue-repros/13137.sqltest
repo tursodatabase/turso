@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/13137
+# comparison of a blob with a concatenation of blobs
+
+@database :memory:
+
+@issue 13137
+test issue-13137 {
+    CREATE TABLE t(c);
+    INSERT INTO t VALUES(X'00'),(X'4142');
+    SELECT hex(c), c <= (c || c) FROM t ORDER BY 1;
+}
+expect {
+    00|0
+    4142|0
+}

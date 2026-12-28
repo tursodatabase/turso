@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12636
+# casts to bytea and jsonb
+
+@database :memory:
+
+test bool-to-bytea {
+    SELECT true::bytea;
+}
+@sqlstate 42846
+expect error {
+}
+
+test uuid-to-bytea {
+    SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid::bytea;
+}
+@sqlstate 42846
+expect error {
+}
+
+test uuid-to-jsonb {
+    SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid::jsonb;
+}
+@sqlstate 42846
+expect error {
+}

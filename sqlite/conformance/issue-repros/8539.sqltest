@@ -1,0 +1,23 @@
+# https://github.com/tursodatabase/turso/issues/8539
+# An unpaired surrogate escape is dropped, and a high one eats the character after it
+
+@database :memory:
+
+@issue 8539
+test issue-8539 {
+    SELECT length(json_extract('["a\ud800b"]','$[0]'));
+    SELECT hex(json_extract('["a\ud800bcd"]','$[0]'));
+    SELECT hex(json_extract('["a\udc00bcd"]','$[0]'));
+    CREATE TABLE t(a TEXT PRIMARY KEY, b);
+    INSERT INTO t VALUES(json_extract('["a\ud800b"]','$[0]'),1);
+    INSERT INTO t VALUES(json_extract('["a"]','$[0]'),2);
+    SELECT count(*) FROM t;
+    SELECT hex(json_extract('["\ud83d\ude00"]','$[0]'));
+}
+expect {
+    3
+    61EDA080626364
+    61EDB080626364
+    2
+    F09F9880
+}

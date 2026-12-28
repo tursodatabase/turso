@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/11018
+# CREATE TABLE IF NOT EXISTS ... AS on an existing table sends SELECT 0, not CREATE TABLE AS
+
+@database :memory:
+
+@issue 11018
+@wire
+test create-table-if-not-exists-as-on-existing-table {
+    Q CREATE TABLE t1 (x int)
+    Q CREATE TABLE IF NOT EXISTS t1 AS SELECT 1 AS x
+}
+expect {
+    C CREATE TABLE
+    Z I
+    N 42P07
+    C CREATE TABLE AS
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    C SELECT 0
+    Z I
+}

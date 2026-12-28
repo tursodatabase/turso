@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13775
+# ADD COLUMN accepts REFERENCES column with non-NULL default on non-empty table
+
+@database :memory:
+
+@issue 13775
+test issue-13775 {
+    PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(a); INSERT INTO c VALUES(1); ALTER TABLE c ADD COLUMN d REFERENCES p DEFAULT 5; PRAGMA foreign_key_check;
+}
+expect error {
+    Cannot add a REFERENCES column with non-NULL default value
+}

@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/12367
+# UPSERT: a conflict target selects a different UNIQUE index than in SQLite
+
+@database :memory:
+
+@issue 12367
+test issue-12367 {
+    CREATE TABLE t(b INTEGER PRIMARY KEY, n INTEGER, c TEXT);
+    INSERT INTO t VALUES (-1, 5, 'old');
+    CREATE UNIQUE INDEX i1 ON t(n, n);
+    CREATE UNIQUE INDEX i2 ON t(n, b);
+    INSERT INTO t(n, b) VALUES (5, 1) ON CONFLICT (n, b) DO UPDATE SET c = 'new';
+    SELECT * FROM t;
+}
+expect {
+    -1|5|new
+}

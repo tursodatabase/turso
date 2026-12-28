@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13782
+# pg_constraint lists foreign keys in table order, not creation order
+
+@database :memory:
+
+test fk-creation-order {
+    CREATE TABLE p (id int primary key);
+    CREATE TABLE a (pid int);
+    CREATE TABLE b (pid int references p(id));
+    ALTER TABLE a ADD CONSTRAINT a_fk FOREIGN KEY (pid) REFERENCES p(id);
+    SELECT conname FROM pg_constraint WHERE contype='f' ORDER BY oid;
+}
+expect {
+    b_pid_fkey
+    a_fk
+}

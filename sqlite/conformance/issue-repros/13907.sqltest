@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13907
+# blob concat compare
+
+@database :memory:
+
+@issue 13907
+test issue-13907 {
+    SELECT (X'2D67366762' || X'71315C34652D7C7E58') <= REPLACE('GY8', 'WWTtt3RYZ2', '4QKqi4fiXhqc9') AS expr0 WHERE - 850853;
+}
+expect {
+    1
+}

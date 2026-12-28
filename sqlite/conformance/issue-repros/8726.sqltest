@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/8726
+# A recursive CTE whose arm joins two tables stops after one level
+
+@database :memory:
+
+@issue 8726
+test issue-8726 {
+    CREATE TABLE t(id INTEGER, p INTEGER);
+    CREATE TABLE s(id INTEGER);
+    INSERT INTO t VALUES(2,1),(3,2),(4,3),(5,4);
+    INSERT INTO s VALUES(2),(3),(4),(5);
+    WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT t.id FROM r JOIN t ON t.p=r.id JOIN s ON s.id=t.id) SELECT group_concat(id) FROM (SELECT id FROM r ORDER BY id);
+    CREATE INDEX i ON s(id) WHERE id>0;
+    WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT t.id FROM r JOIN t ON t.p=r.id JOIN s ON s.id=t.id) SELECT group_concat(id) FROM (SELECT id FROM r ORDER BY id);
+    WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT t.id FROM r JOIN t ON t.p=r.id) SELECT group_concat(id) FROM (SELECT id FROM r ORDER BY id);
+    DROP INDEX i;
+    CREATE INDEX j ON s(id);
+    WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT t.id FROM r JOIN t ON t.p=r.id JOIN s ON s.id=t.id) SELECT group_concat(id) FROM (SELECT id FROM r ORDER BY id);
+}
+expect {
+    1,2,3,4,5
+    1,2,3,4,5
+    1,2,3,4,5
+    1,2,3,4,5
+}

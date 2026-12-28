@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/11589
+# Code smell: Internal SQL run by the engine changes changes() and last_insert_rowid()
+
+@database :temp:
+
+@issue 11589
+@skip-if mvcc "database is already in MVCC mode, so the switch does not run"
+test issue-11589-mvcc-switch {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (2);
+    INSERT INTO t VALUES (3);
+    PRAGMA journal_mode=mvcc;
+    SELECT changes(), total_changes(), last_insert_rowid();
+}
+expect {
+    wal
+    1|3|3
+}
+
+@issue 11589
+test issue-11589-cdc {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (2);
+    INSERT INTO t VALUES (3);
+    PRAGMA unstable_capture_data_changes_conn('full');
+    SELECT changes(), total_changes(), last_insert_rowid();
+}
+expect {
+    1|3|3
+}

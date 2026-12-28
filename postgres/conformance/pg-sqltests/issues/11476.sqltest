@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/11476
+# In tursopg, 't', 'true', 'yes' and 'on' convert to boolean false
+
+@database :memory:
+
+test text-to-boolean {
+    SELECT 't'::boolean, 'true'::boolean, CAST('yes' AS boolean), 'on'::boolean, '1'::boolean;
+    CREATE TABLE bb(b boolean);
+    INSERT INTO bb VALUES (true);
+    SELECT count(*) FROM bb WHERE b = 't';
+    SELECT count(*) FROM bb WHERE b = 't'::boolean;
+}
+expect {
+    t|t|t|t|t
+    1
+    1
+}

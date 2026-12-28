@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/10681
+# pragma_integrity_check/pragma_quick_check vtabs lack hidden arg/schema columns (missing Result1|SchemaOpt flags in pragm
+
+@database :memory:
+
+@issue 10681
+test issue-10681 {
+    CREATE TABLE t(a);
+    SELECT quick_check, arg, schema FROM pragma_quick_check('t','main');
+    SELECT * FROM pragma_integrity_check('t');
+}
+expect {
+    ok|t|main
+    ok
+}

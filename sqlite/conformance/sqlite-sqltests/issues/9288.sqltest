@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/9288
+# INSERT ... SELECT FROM sqlite_sequence reads the sqlite_sequence row that the same INSERT writes
+
+@database :memory:
+
+@skip-if mvcc "with MVCC, sqlite_sequence has no row for b after an INSERT of 0 rows"
+test issue-9288 {
+    CREATE TABLE b(id INTEGER PRIMARY KEY AUTOINCREMENT, x);
+    INSERT INTO b(x) SELECT seq FROM sqlite_sequence;
+    SELECT * FROM b;
+    SELECT * FROM sqlite_sequence;
+}
+expect {
+    b|0
+}
+
+

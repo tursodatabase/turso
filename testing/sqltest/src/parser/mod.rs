@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod lexer;
 mod sql_complete;
+mod wire;
 
 use ast::*;
 use lexer::{SpannedToken, Token, tokenize};
@@ -187,6 +188,10 @@ impl Parser {
                     | Token::AtCrossCheckIntegrity
                     | Token::AtSqliteReference
                     | Token::AtGap
+                    | Token::AtIssue
+                    | Token::AtWire(_)
+                    | Token::AtParams(_)
+                    | Token::AtStartup(_)
                     | Token::AtVar
                     | Token::Test
                     | Token::Snapshot
@@ -342,6 +347,10 @@ impl Parser {
         let mut sqlite_reference = false;
         let mut matrix_vars: Vec<MatrixVar> = Vec::new();
         let mut gap: Option<String> = None;
+        let mut issue: Option<u64> = None;
+        let mut wire: Option<String> = None;
+        let mut wire_params: Option<Vec<String>> = None;
+        let mut wire_startup: Option<Vec<(String, String)>> = None;
 
         // Parse decorators
         loop {
@@ -422,12 +431,66 @@ impl Parser {
                     gap = Some(self.expect_string()?);
                     self.skip_newlines_and_comments();
                 }
+                Some(Token::AtIssue) => {
+                    self.advance();
+                    if issue.is_some() {
+                        return Err(self.error("a test takes one @issue number".to_string()));
+                    }
+                    issue = Some(self.expect_issue_number()?);
+                    self.skip_newlines_and_comments();
+                }
+                Some(Token::AtWire(arg)) => {
+                    let arg = arg.clone();
+                    if wire.is_some() {
+                        return Err(self.error("a test takes one @wire".to_string()));
+                    }
+                    if !arg.is_empty() && arg != "messages" {
+                        return Err(self.error(format!(
+                            "@wire takes no argument or `messages`, got `{arg}`"
+                        )));
+                    }
+                    self.advance();
+                    wire = Some(arg);
+                    self.skip_newlines_and_comments();
+                }
+                Some(Token::AtParams(arg)) => {
+                    let parsed = wire::parse_params(arg).map_err(|e| self.error(e))?;
+                    if wire_params.replace(parsed).is_some() {
+                        return Err(self.error("a test takes one @params".to_string()));
+                    }
+                    self.advance();
+                    self.skip_newlines_and_comments();
+                }
+                Some(Token::AtStartup(arg)) => {
+                    let parsed = wire::parse_startup(arg).map_err(|e| self.error(e))?;
+                    if wire_startup.replace(parsed).is_some() {
+                        return Err(self.error("a test takes one @startup".to_string()));
+                    }
+                    self.advance();
+                    self.skip_newlines_and_comments();
+                }
                 _ => break,
             }
         }
 
         if gap.is_some() && !matches!(self.peek(), Some(Token::Test)) {
             return Err(self.error("@compat-gap is only valid before a test".to_string()));
+        }
+        if issue.is_some() && !matches!(self.peek(), Some(Token::Test)) {
+            return Err(self.error("@issue is only valid before a test".to_string()));
+        }
+        if wire.is_some() && !matches!(self.peek(), Some(Token::Test)) {
+            return Err(self.error("@wire is only valid before a test".to_string()));
+        }
+        if wire.is_none() && (wire_params.is_some() || wire_startup.is_some()) {
+            return Err(self.error("@params and @startup need @wire".to_string()));
+        }
+        if issue.is_some() && gap.is_some() {
+            return Err(self.error(
+                "a test cannot have both @issue and @compat-gap: a gap records a difference \
+                 from PostgreSQL, an issue records a bug that a fix removes"
+                    .to_string(),
+            ));
         }
         // Now check if it's a test, snapshot or matrix
         if !matrix_vars.is_empty() && !matches!(self.peek(), Some(Token::Matrix)) {
@@ -514,6 +577,15 @@ impl Parser {
                 self.expect_token(Token::Test)?;
                 let (name, name_span) = self.expect_identifier_with_span()?;
                 let sql = self.expect_block_content()?.trim().to_string();
+                let wire = match wire {
+                    Some(arg) => Some(WireTest {
+                        steps: wire::parse_body(&sql).map_err(|e| self.error(e))?,
+                        show_messages: arg == "messages",
+                        params: wire_params.unwrap_or_default(),
+                        startup: wire_startup.unwrap_or_default(),
+                    }),
+                    None => None,
+                };
 
                 self.skip_newlines_and_comments();
 
@@ -539,6 +611,9 @@ impl Parser {
                         };
 
                     let expectation = self.parse_expectation(sqlstate)?;
+                    if let Expectation::AbnormalEnd(end) = expectation {
+                        self.check_abnormal_end_block(end, backend_qualifier, issue)?;
+                    }
 
                     if let Some(b) = backend_qualifier {
                         if overrides.contains_key(&b) {
@@ -573,6 +648,8 @@ impl Parser {
                     sql,
                     expectations: Expectations { default, overrides },
                     gap,
+                    issue,
+                    wire,
                     modifiers: CaseModifiers {
                         setups: test_setups,
                         skip,
@@ -604,6 +681,30 @@ impl Parser {
             return Err(self.error(SQLSTATE_PLACEMENT_ERROR.to_string()));
         }
         Ok(Some(code))
+    }
+
+    fn expect_issue_number(&mut self) -> Result<u64, ParseError> {
+        let word = match self.peek() {
+            Some(Token::DigitWord(word)) => word.clone(),
+            Some(token) => {
+                return Err(self.error(format!(
+                    "expected a positive issue number after @issue, got {token}"
+                )));
+            }
+            None => {
+                return Err(self
+                    .error("expected a positive issue number after @issue, got EOF".to_string()));
+            }
+        };
+        match word.parse::<u64>() {
+            Ok(number) if number > 0 => {
+                self.advance();
+                Ok(number)
+            }
+            _ => Err(self.error(format!(
+                "invalid issue number '{word}': an issue number is a positive integer"
+            ))),
+        }
     }
 
     fn expect_sqlstate_code(&mut self) -> Result<String, ParseError> {
@@ -674,11 +775,62 @@ impl Parser {
                 let rows = content.split('\n').map(|s| s.trim().to_string()).collect();
                 Ok(Expectation::Exact(rows))
             }
+            Some(Token::Identifier(word)) if word == "crash" || word == "hang" => {
+                let end = if word == "crash" {
+                    ast::AbnormalEnd::Crash
+                } else {
+                    ast::AbnormalEnd::Hang
+                };
+                let word = word.clone();
+                self.advance();
+                if matches!(self.peek(), Some(Token::BlockContent(_)))
+                    && !self.expect_block_content()?.trim().is_empty()
+                {
+                    return Err(self.error(format!(
+                        "an `expect {word}` block must be empty: it records no output"
+                    )));
+                }
+                Ok(Expectation::AbnormalEnd(end))
+            }
             Some(token) => {
                 Err(self.error(format!("expected expect modifier or block, got {token}")))
             }
             None => Err(self.error("expected expect block, got EOF".to_string())),
         }
+    }
+
+    /// Rejects an `expect crash` or `expect hang` block where it has no
+    /// meaning. Such a block records how Turso ends today, so only an override
+    /// of an `@issue` test for a backend that runs Turso can have it.
+    fn check_abnormal_end_block(
+        &self,
+        end: ast::AbnormalEnd,
+        backend: Option<ast::Backend>,
+        issue: Option<u64>,
+    ) -> Result<(), ParseError> {
+        let word = match end {
+            ast::AbnormalEnd::Crash => "crash",
+            ast::AbnormalEnd::Hang => "hang",
+        };
+        let Some(backend) = backend else {
+            return Err(self.error(format!(
+                "`expect {word}` needs a backend, for example `expect @rust {word}`: the default \
+                 block of an @issue test is the correct answer"
+            )));
+        };
+        if matches!(backend, ast::Backend::Sqlite | ast::Backend::Postgres) {
+            return Err(self.error(format!(
+                "`expect @{backend} {word}` is not valid: the {backend} backend runs a reference \
+                 engine, and a {word} block records how Turso ends"
+            )));
+        }
+        if issue.is_none() {
+            return Err(self.error(format!(
+                "`expect @{backend} {word}` needs @issue: only an issue test records that Turso \
+                 crashes or hangs"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_skip_condition(&mut self) -> Result<ast::SkipCondition, ParseError> {
@@ -868,6 +1020,27 @@ impl Parser {
                 message: "setup blocks are not allowed in readonly database files".to_string(),
                 span: None,
                 help: Some("Remove setup blocks or use a writable database".to_string()),
+            });
+        }
+
+        // Rule 3b: Connections of one test, and a reopened database, share a database file
+        let all_temp = file
+            .databases
+            .iter()
+            .all(|db| matches!(db.location, DatabaseLocation::TempFile));
+        if !all_temp
+            && let Some(test) = file
+                .tests
+                .iter()
+                .find(|t| crate::backends::needs_shared_file(&t.sql))
+        {
+            return Err(ParseError::ValidationError {
+                message: format!(
+                    "test '{}' uses @conn or @reopen, which need a database file",
+                    test.name
+                ),
+                span: None,
+                help: Some("Declare only `@database :temp:` in this file".to_string()),
             });
         }
 
@@ -1455,6 +1628,61 @@ expect {
             file.tests[0].expectations.for_backend(ast::Backend::Postgres),
             Expectation::Exact(rows) if rows == &vec!["1".to_string()]
         ));
+    }
+
+    #[test]
+    fn test_conn_needs_temp_database() {
+        let test = "test t {\n    SELECT 1;\n    @conn other\n    SELECT 2;\n}\nexpect {\n    1\n    2\n}\n";
+        let err = parse(&format!("@database :memory:\n\n{test}")).unwrap_err();
+        assert!(err.to_string().contains("@conn"), "{err}");
+        let reopen =
+            "test r {\n    SELECT 1;\n    @reopen\n    SELECT 2;\n}\nexpect {\n    1\n    2\n}\n";
+        assert!(parse(&format!("@database :memory:\n\n{reopen}")).is_err());
+        assert!(parse(&format!("@database :temp:\n\n{reopen}")).is_ok());
+        let file = parse(&format!("@database :temp:\n\n{test}")).unwrap();
+        assert_eq!(file.tests.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_wire_test() {
+        let input = "@database :memory:\n\n\
+            @wire messages\n@params TimeZone\n@startup application_name=w\n\
+            test w {\n    P \"\" \"SELECT $1::int4 \\{\\}\" 23\n    B \"\" \"\" \"42\"\n    E \"\"\n    S\n}\n\
+            expect {\n    1\n}\n\
+            test plain {\n    SELECT 1;\n}\nexpect {\n    1\n}\n";
+        let file = parse(input).unwrap();
+        let wire = file.tests[0].wire.as_ref().unwrap();
+        assert!(wire.show_messages);
+        assert_eq!(wire.params, ["TimeZone"]);
+        assert_eq!(
+            wire.startup,
+            [("application_name".to_string(), "w".to_string())]
+        );
+        assert_eq!(wire.steps.len(), 4);
+        assert!(matches!(
+            &wire.steps[0],
+            WireStep::Message { tag: b'P', body } if body.starts_with(b"\0SELECT $1::int4 {}\0")
+        ));
+        assert_eq!(file.tests[1].wire, None);
+    }
+
+    #[test]
+    fn test_reject_bad_wire_tests() {
+        let body = "test w {\n    Q SELECT 1\n}\nexpect {\n    1\n}\n";
+        for decorators in [
+            "@wire verbose\n",
+            "@params TimeZone\n",
+            "@wire\n@wire\n",
+            "@wire\n@startup database=x\n",
+        ] {
+            let input = format!("@database :memory:\n\n{decorators}{body}");
+            assert!(parse(&input).is_err(), "{decorators}");
+        }
+        let input = "@database :memory:\n\n@wire\ntest w {\n    P \"\" \"SELECT 1\"\n}\nexpect {\n    1\n}\n";
+        let err = parse(input).unwrap_err();
+        assert!(err.to_string().contains("`Q` or `S`"), "{err}");
+        let input = "@database :memory:\n\n@wire\nsetup s {\n    SELECT 1;\n}\n";
+        assert!(parse(input).is_err());
     }
 
     #[test]
@@ -2462,6 +2690,149 @@ snapshot trigger-plan {
         assert!(matches!(result, Err(ParseError::ValidationError { .. })));
         if let Err(ParseError::ValidationError { message, .. }) = result {
             assert!(message.contains("2 SQL statements"));
+        }
+    }
+
+    #[test]
+    fn issue_decorator_records_the_issue_number() {
+        let file = parse(
+            "@database :memory:\n\n@issue 1234\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust {\n    2\n}\n",
+        )
+        .unwrap();
+        assert_eq!(file.tests[0].issue, Some(1234));
+        let file = parse("@database :memory:\n\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\n")
+            .unwrap();
+        assert_eq!(file.tests[0].issue, None);
+    }
+
+    #[test]
+    fn issue_decorator_rejects_invalid_uses() {
+        let cases = [
+            ("@issue 0", "positive integer"),
+            ("@issue 12a", "positive integer"),
+            ("@issue 1.5", "positive issue number"),
+            ("@issue abc", "positive issue number"),
+            ("@issue \"12\"", "positive issue number"),
+            ("@issue 99999999999999999999", "positive integer"),
+            ("@issue 1\n@issue 2", "one @issue"),
+            (
+                "@issue 1\n@compat-gap \"type:bool\"",
+                "both @issue and @compat-gap",
+            ),
+            (
+                "@compat-gap \"type:bool\"\n@issue 1",
+                "both @issue and @compat-gap",
+            ),
+        ];
+        for (decorators, expected) in cases {
+            let input = format!(
+                "@database :memory:\n\n{decorators}\ntest t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n"
+            );
+            let err = crate::gap::parse_with_gap_lints(&input)
+                .expect_err(&format!("{decorators} must not parse"));
+            assert!(format!("{err}").contains(expected), "{decorators}: {err}");
+        }
+        assert!(
+            parse(
+                "@database :memory:\n\n@issue -1\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\n"
+            )
+            .is_err()
+        );
+        let err = parse("@database :memory:\n\n@issue 1\nsnapshot s {\n    SELECT 1;\n}\n")
+            .expect_err("@issue on a snapshot must not parse");
+        assert!(
+            format!("{err}").contains("only valid before a test"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn crash_and_hang_blocks_parse_in_issue_tests() {
+        let cases = [
+            (
+                "expect @rust crash\n",
+                Backend::Rust,
+                ast::AbnormalEnd::Crash,
+            ),
+            (
+                "expect @cli hang {}\n",
+                Backend::Cli,
+                ast::AbnormalEnd::Hang,
+            ),
+            (
+                "expect @js crash {\n}\n",
+                Backend::Js,
+                ast::AbnormalEnd::Crash,
+            ),
+            (
+                "expect @tursopg hang\n# comment\n",
+                Backend::Tursopg,
+                ast::AbnormalEnd::Hang,
+            ),
+        ];
+        for (block, backend, end) in cases {
+            let input = format!(
+                "@database :memory:\n\n@issue 1\ntest t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n{block}"
+            );
+            let file = parse(&input).unwrap_or_else(|err| panic!("{block}: {err}"));
+            assert_eq!(
+                file.tests[0].expectations.overrides.get(&backend),
+                Some(&Expectation::AbnormalEnd(end)),
+                "{block}"
+            );
+        }
+        let input = "@database :memory:\n\n@issue 1\ntest t {\n    SELECT 1;\n}\nexpect {\n    1\n}\nexpect @rust crash\n\ntest u {\n    SELECT 2;\n}\nexpect {\n    2\n}\n";
+        let file = parse(input).unwrap();
+        assert_eq!(file.tests.len(), 2);
+        assert_eq!(file.tests[1].issue, None);
+    }
+
+    #[test]
+    fn crash_and_hang_blocks_are_rejected_outside_turso_overrides_of_issue_tests() {
+        let cases = [
+            (
+                "@issue 1\n",
+                "expect crash\n",
+                "`expect crash` needs a backend",
+            ),
+            (
+                "@issue 1\n",
+                "expect hang {}\n",
+                "`expect hang` needs a backend",
+            ),
+            (
+                "",
+                "expect @rust crash\n",
+                "`expect @rust crash` needs @issue",
+            ),
+            ("", "expect @cli hang\n", "`expect @cli hang` needs @issue"),
+            (
+                "@issue 1\n",
+                "expect @sqlite crash\n",
+                "the sqlite backend runs a reference engine",
+            ),
+            (
+                "@issue 1\n",
+                "expect @postgres hang\n",
+                "the postgres backend runs a reference engine",
+            ),
+            (
+                "@issue 1\n",
+                "expect @rust crash {\n    boom\n}\n",
+                "an `expect crash` block must be empty",
+            ),
+            (
+                "@issue 1\n",
+                "@sqlstate 42P01\nexpect @rust crash\n",
+                "@sqlstate",
+            ),
+        ];
+        for (decorators, block, expected) in cases {
+            let input = format!(
+                "@database :memory:\n\n{decorators}test t {{\n    SELECT 1;\n}}\nexpect {{\n    1\n}}\n{block}"
+            );
+            let err = parse(&input).expect_err(&format!("{decorators}{block} must not parse"));
+            assert!(format!("{err}").contains(expected), "{block}: {err}");
         }
     }
 }

@@ -1,0 +1,10 @@
+# https://github.com/tursodatabase/turso/issues/14105
+# MIN LEAD window panic
+
+@database :memory:
+
+test issue-14105 {
+    SELECT CASE MIN(1, LEAD(1) OVER (PARTITION BY DATE())) WHEN NULL THEN NULL END ORDER BY 1, 1 ASC;
+}
+expect {
+}

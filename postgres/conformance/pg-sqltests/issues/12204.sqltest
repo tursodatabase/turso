@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12204
+# PRIMARY KEY or UNIQUE index listed in pg_indexes under the engine internal name
+
+@database :memory:
+
+test pg-indexes-names {
+    CREATE TABLE t(a int primary key, b text unique);
+    SELECT indexname FROM pg_indexes WHERE tablename='t' ORDER BY 1;
+}
+expect {
+    t_b_key
+    t_pkey
+}

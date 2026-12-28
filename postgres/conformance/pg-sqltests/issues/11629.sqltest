@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11629
+# tursopg: CREATE INDEX refuses IMMUTABLE frontend functions such as quote_ident()
+
+@database :memory:
+
+test index-on-quote-ident {
+    CREATE TABLE p (name text, pat text);
+    CREATE INDEX p_q ON p (quote_ident(name));
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'p_q';
+}
+expect {
+    1
+}
+
+test partial-index-with-textlike {
+    CREATE TABLE p (name text, pat text);
+    CREATE INDEX p_l ON p (name) WHERE textlike(name, pat);
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'p_l';
+}
+expect {
+    1
+}

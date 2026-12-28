@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/8129
+# After a client restores its local files from a backup, push silently drops the new writes.
+
+@issue 8129
+test push-after-restore-from-backup {
+    server exec CREATE TABLE t(id TEXT PRIMARY KEY);
+    a init
+    a exec INSERT INTO t VALUES ('one');
+    a push
+    a backup before
+    a exec INSERT INTO t VALUES ('two');
+    a push
+    a restore before
+    a exec INSERT INTO t VALUES ('three');
+    a push
+    server exec SELECT id FROM t ORDER BY id;
+    expect {
+        one
+        three
+        two
+    }
+    current {
+        one
+        two
+    }
+}

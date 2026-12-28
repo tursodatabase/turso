@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13171
+# differential fuzzer: blob || zeroblob returns blob, SQLite returns text
+
+@database :memory:
+
+@issue 13171
+test issue-13171 {
+    SELECT typeof(X'4722576C' || ZEROBLOB(8)), hex(X'4722576C' || ZEROBLOB(8)), UNIXEPOCH('BPplP3GWsnXnCbpaGoa7IHyojgAId');
+}
+expect {
+    text|4722576C0000000000000000|
+}

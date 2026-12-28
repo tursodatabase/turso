@@ -1,0 +1,29 @@
+
+
+# https://github.com/tursodatabase/turso/issues/8718
+# An upsert with a conflict target aborts on a table declared ON CONFLICT REPLACE
+
+@database :memory:
+
+test issue-8718 {
+    CREATE TABLE t(a UNIQUE ON CONFLICT REPLACE, b);
+    CREATE TABLE u(a UNIQUE ON CONFLICT REPLACE, b);
+    CREATE TABLE v(a UNIQUE ON CONFLICT IGNORE, b UNIQUE);
+    CREATE INDEX i ON t(b);
+    CREATE INDEX j ON u(b);
+    INSERT INTO t(a,b) VALUES('x',1);
+    INSERT INTO u(a,b) VALUES('x',1);
+    INSERT INTO v(a,b) VALUES('x',1);
+    INSERT INTO t(a,b) VALUES('y',2) ON CONFLICT(a) DO UPDATE SET b=9;
+    INSERT INTO t(a,b) VALUES('x',3) ON CONFLICT(a) DO NOTHING;
+    INSERT INTO u(a,b) VALUES('z',4) ON CONFLICT DO UPDATE SET b=9;
+    SELECT group_concat(b) FROM (SELECT b FROM u ORDER BY b);
+    INSERT INTO v(a,b) VALUES('x',2) ON CONFLICT(a) DO UPDATE SET b=9;
+    SELECT b FROM v;
+}
+expect {
+    1,4
+    9
+}
+
+

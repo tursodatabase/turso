@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13214
+# A PRIMARY KEY or UNIQUE constraint on a column the table does not have fails with 42601 and shows an internal table name
+
+@database :memory:
+
+test unique-on-missing-column {
+    CREATE TABLE t (a int, UNIQUE (nosuch));
+}
+@sqlstate 42703
+expect error {
+}

@@ -1,0 +1,82 @@
+# https://github.com/tursodatabase/turso/issues/12932
+# a second Execute of a portal runs a finished statement again, or loses a suspended unnamed portal
+
+@database :memory:
+
+@issue 12932
+@wire
+test second-execute-of-finished-insert-portal {
+    Q CREATE TABLE t (i int)
+    P s "INSERT INTO t VALUES ($1)"
+    B p s "1"
+    E p
+    E p
+    S
+    Q SELECT count(*) FROM t
+}
+expect {
+    C CREATE TABLE
+    Z I
+    1
+    2
+    C INSERT 0 1
+    E 55000
+    Z I
+    T count:20
+    D 0
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    1
+    2
+    C INSERT 0 1
+    C INSERT 0 1
+    Z I
+    T count:20
+    D 2
+    C SELECT 1
+    Z I
+}
+
+@issue 12932
+@wire
+test suspended-unnamed-portal-continues {
+    Q CREATE TABLE t (id int PRIMARY KEY)
+    Q INSERT INTO t VALUES (1), (2)
+    P "" "SELECT id FROM t WHERE id >= $1 UNION ALL SELECT 99"
+    B "" "" "1"
+    E "" 1
+    E "" 1
+    E "" 0
+    S
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 2
+    Z I
+    1
+    2
+    D 1
+    s
+    D 2
+    s
+    D 99
+    C SELECT 1
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 2
+    Z I
+    1
+    2
+    D 1
+    s
+    E 26000
+    Z I
+}

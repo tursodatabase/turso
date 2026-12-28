@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11214
+# Every column of a VALUES list used as a FROM-clause subquery or CTE body gets…
+
+@database :memory:
+
+@issue 11214
+test issue-11214 {
+    SELECT column1 = 20 FROM (VALUES (CAST('20' AS TEXT)));
+}
+expect {
+    1
+}

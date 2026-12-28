@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10442
+# int (int4) columns are not range-checked
+
+@database :memory:
+
+test int4-column-range {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (3000000000);
+}
+@sqlstate 22003
+expect error {
+}

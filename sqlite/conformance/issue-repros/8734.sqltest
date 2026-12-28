@@ -1,0 +1,33 @@
+# https://github.com/tursodatabase/turso/issues/8734
+# UPDATE re-runs a window subquery per row, so a rank rewrite collapses
+
+@database :memory:
+
+@issue 8734
+test issue-8734 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO t VALUES(1,1),(2,2),(3,3),(4,4);
+    UPDATE t SET v = (SELECT q FROM (SELECT id AS iid, row_number() OVER (ORDER BY v DESC) AS q FROM t) WHERE iid = t.id);
+    SELECT id, v FROM t ORDER BY id;
+    CREATE TABLE u(id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO u VALUES(1,1),(2,2),(3,3);
+    UPDATE u SET v = (SELECT q FROM (SELECT id AS iid, sum(v) OVER () AS q FROM u) WHERE iid = u.id);
+    SELECT id, v FROM u ORDER BY id;
+    CREATE TABLE w(id INTEGER PRIMARY KEY, x INTEGER, y INTEGER);
+    INSERT INTO w VALUES(1,1,0),(2,2,0),(3,3,0),(4,4,0);
+    UPDATE w SET y = (SELECT q FROM (SELECT id AS iid, row_number() OVER (ORDER BY x DESC) AS q FROM w) WHERE iid = w.id);
+    SELECT id, y FROM w ORDER BY id;
+}
+expect {
+    1|4
+    2|3
+    3|2
+    4|1
+    1|6
+    2|6
+    3|6
+    1|4
+    2|3
+    3|2
+    4|1
+}

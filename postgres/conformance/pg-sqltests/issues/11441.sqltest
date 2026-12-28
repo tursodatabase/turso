@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11441
+# A domain CHECK can read other columns of the table that uses the domain
+
+@database :memory:
+
+test domain-check-other-column {
+    CREATE DOMAIN d AS integer CHECK (other > 0);
+}
+@sqlstate 42703
+expect error {
+}
+
+test domain-check-qualified-column {
+    CREATE DOMAIN d AS int CHECK (x.x > 0);
+}
+@sqlstate 42P01
+expect error {
+}

@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/11000
+# ADD COLUMN default for old rows
+
+@database :memory:
+
+@issue 11000
+test issue-11000 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 1e3;
+    ALTER TABLE t ADD COLUMN c TEXT DEFAULT .5;
+    ALTER TABLE t ADD COLUMN d INTEGER DEFAULT 0.0;
+    SELECT b,typeof(b),c,d,typeof(d) FROM t;
+}
+expect {
+    1000|integer|.5|0|integer
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13579
+# core: a function call keeps its schema in the function name
+
+@database :memory:
+
+@issue 13579
+test function-name-with-uppercase {
+    CREATE FUNCTION "MyF"() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT "MyF"();
+}
+expect {
+    1
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13417
+# A column of an unsupported built-in type such as point silently becomes text
+
+@database :memory:
+
+test point-column-insert {
+    CREATE TABLE p(a point);
+    INSERT INTO p VALUES ('zzz');
+}
+@sqlstate 22P02
+expect error {
+}

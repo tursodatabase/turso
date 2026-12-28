@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12318
+# tursopg: jsonb - text returns 0 instead of deleting the key
+
+@database :memory:
+
+test jsonb-minus-key {
+    SELECT '{"a":1,"b":2}'::jsonb - 'a';
+}
+expect {
+    {"b": 2}
+}
+
+test jsonb-minus-array-element {
+    SELECT '["a","b"]'::jsonb - 'a';
+}
+expect {
+    ["b"]
+}

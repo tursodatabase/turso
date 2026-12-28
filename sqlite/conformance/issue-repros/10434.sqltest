@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10434
+# ANALYZE of an internal sqlite_* table (sqlite_schema, sqlite_master, sqlite_temp_master, sqlite_stat1) writes stat rows;
+
+@database :memory:
+
+@issue 10434
+test issue-10434 {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    ANALYZE t;
+    ANALYZE sqlite_schema;
+    ANALYZE sqlite_stat1;
+    SELECT * FROM sqlite_stat1;
+}
+expect {
+    t||1
+}

@@ -1,0 +1,93 @@
+# Messages of the simple query protocol: command tags, an empty query and
+# the status in ReadyForQuery.
+
+@database :memory:
+
+@wire
+test command-tags {
+    Q CREATE TABLE t (a int)
+    Q INSERT INTO t VALUES (1), (2)
+    Q UPDATE t SET a = a + 1
+    Q SELECT a FROM t ORDER BY a
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 2
+    Z I
+    C UPDATE 2
+    Z I
+    T a:23
+    D 2
+    D 3
+    C SELECT 2
+    Z I
+}
+
+@wire
+test empty-query {
+    Q
+}
+expect {
+    I
+    Z I
+}
+
+@wire
+test status-of-a-failed-transaction {
+    Q BEGIN
+    Q SELECT 1/0
+    Q SELECT 1
+    Q ROLLBACK
+}
+expect {
+    C BEGIN
+    Z T
+    E 22012
+    Z E
+    E 25P02
+    Z E
+    C ROLLBACK
+    Z I
+}
+
+@wire messages
+test error-with-its-message {
+    Q SELECT 1/0
+}
+expect {
+    E 22012 division by zero
+    Z I
+}
+
+@wire
+test copy-to-stdout {
+    Q CREATE TABLE t (a int, b text)
+    Q INSERT INTO t VALUES (1, 'x')
+    Q COPY t TO STDOUT
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 1
+    Z I
+    H
+    d 1\tx\n
+    c
+    C COPY 1
+    Z I
+}
+
+@wire
+@params application_name
+@startup application_name=wire-test
+test startup-parameter-comes-back-in-parameter-status {
+    Q SELECT 1 AS one
+}
+expect {
+    S application_name=wire-test
+    T one:23
+    D 1
+    C SELECT 1
+    Z I
+}

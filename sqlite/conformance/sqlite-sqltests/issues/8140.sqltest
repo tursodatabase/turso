@@ -1,0 +1,27 @@
+# https://github.com/tursodatabase/turso/issues/8140
+# execute_batch rejects valid DDL and backfill statements as one migration
+
+@database :memory:
+
+test issue-8140 {
+    CREATE TABLE turns (id TEXT PRIMARY KEY) STRICT;
+    CREATE TABLE attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, attempt_number INTEGER NOT NULL, FOREIGN KEY (turn_id) REFERENCES turns (id)) STRICT;
+    INSERT INTO turns VALUES ('turn-1');
+    INSERT INTO attempts VALUES ('attempt-1', 'turn-1', 1);
+    BEGIN IMMEDIATE;
+    ALTER TABLE turns ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0);
+    CREATE TABLE steps (turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal > 0), PRIMARY KEY (turn_id, ordinal), FOREIGN KEY (turn_id) REFERENCES turns (id)) STRICT;
+    INSERT INTO steps (turn_id, ordinal) SELECT DISTINCT turn_id, 1 FROM attempts;
+    CREATE TABLE attempts_v2 (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, step_ordinal INTEGER NOT NULL CHECK (step_ordinal > 0), attempt_number INTEGER NOT NULL, UNIQUE (turn_id, attempt_number), FOREIGN KEY (turn_id) REFERENCES turns (id), FOREIGN KEY (turn_id, step_ordinal) REFERENCES steps (turn_id, ordinal)) STRICT;
+    INSERT INTO attempts_v2 (id, turn_id, step_ordinal, attempt_number) SELECT id, turn_id, 1, attempt_number FROM attempts;
+    DROP TABLE attempts;
+    ALTER TABLE attempts_v2 RENAME TO attempts;
+    CREATE TABLE calls (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, step_ordinal INTEGER NOT NULL, FOREIGN KEY (turn_id, step_ordinal) REFERENCES steps (turn_id, ordinal)) STRICT;
+    COMMIT;
+    SELECT * FROM attempts;
+    SELECT * FROM steps;
+}
+expect {
+    attempt-1|turn-1|1|1
+    turn-1|1
+}

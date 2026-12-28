@@ -1,0 +1,34 @@
+
+# https://github.com/tursodatabase/turso/issues/8698
+# A window function overwrites last_insert_rowid(), so the next row is misfiled
+
+@database :memory:
+
+test issue-8698 {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT);
+    INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');
+    INSERT INTO t(k) VALUES('f');
+    SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY k) FROM t WHERE id<3);
+    SELECT last_insert_rowid();
+    SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY k) FROM t WHERE id<5);
+    SELECT last_insert_rowid();
+    INSERT INTO t(k) VALUES('g');
+    SELECT last_insert_rowid();
+    SELECT count(*) FROM (SELECT k FROM t WHERE id<3 ORDER BY k);
+    SELECT last_insert_rowid();
+    SELECT count(*) FROM (SELECT k FROM t WHERE id<3 GROUP BY k);
+    SELECT last_insert_rowid();
+}
+expect {
+    2
+    6
+    4
+    6
+    7
+    2
+    7
+    2
+    7
+}
+
+

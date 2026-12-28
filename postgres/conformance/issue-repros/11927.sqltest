@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11927
+# a byte that is not valid UTF-8 in query text becomes U+FFFD, not error 22021
+
+@database :memory:
+
+@issue 11927
+@wire
+test invalid-utf8-in-query-text {
+    X Q 53454c454354206f637465745f6c656e677468282761ff62272900
+}
+expect {
+    E 22021
+    Z I
+}
+expect @tursopg {
+    T octet_length:23
+    D 5
+    C SELECT 1
+    Z I
+}

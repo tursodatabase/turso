@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11029
+# The PostgreSQL frontend does not type-check DEFAULT expressions against the column type
+
+@database :memory:
+
+test boolean-default-numeric-column {
+    CREATE TABLE a (id int, x numeric DEFAULT true);
+}
+@sqlstate 42804
+expect error {
+}
+
+test boolean-default-add-column {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN g numeric DEFAULT random() < 2;
+}
+@sqlstate 42804
+expect error {
+}

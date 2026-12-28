@@ -1,0 +1,9 @@
+{
+  "files": [
+    {"path": "pg-sqltests/issues/400.sqltest", "duration_ms": 1, "results": [
+      {"name": "cast", "outcome": "passed", "duration_ms": 1}]},
+    {"path": "issue-repros/401.sqltest", "duration_ms": 1, "results": [
+      {"name": "sqlstate", "outcome": "failed", "reason": "issue #401: tursopg returns error XX000, correct answer error 22P02, recorded tursopg answer error 42883; tursopg gives neither answer", "duration_ms": 1}]}
+  ],
+  "summary": {"total": 2, "passed": 1, "failed": 1, "skipped": 0, "errors": 0, "duration_ms": 2}
+}

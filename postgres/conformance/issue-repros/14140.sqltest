@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/14140
+# CREATE TABLE accepts a column declared both NULL and NOT NULL
+
+@database :memory:
+
+@issue 14140
+test null-and-not-null-column {
+    CREATE TABLE t(a int NULL NOT NULL);
+}
+@sqlstate 42601
+expect error {
+}

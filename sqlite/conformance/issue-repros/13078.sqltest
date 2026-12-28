@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13078
+# differential fuzzer balanced failure seed 3720121868509714447
+
+@database :memory:
+
+@issue 13078
+test issue-13078 {
+    SELECT typeof(X'60324A6D6A54' || X'5B3460493D50'), 878919 IN (~X'54755C', EXISTS (SELECT 1 FROM (SELECT 1 WHERE 0)), ROUND(-405319.2559950785));
+}
+expect {
+    text|0
+}

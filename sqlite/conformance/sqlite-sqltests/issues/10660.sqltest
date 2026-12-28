@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/10660
+# upsert target resolution rejects ON CONFLICT(rowid) on tables without INTEGER PRIMARY KEY
+
+@database :memory:
+
+test issue-10660 {
+    CREATE TABLE u(a);
+    INSERT INTO u(rowid,a) VALUES (1, 1) ON CONFLICT(rowid) DO UPDATE SET a = 2;
+    INSERT INTO u(rowid,a) VALUES (1, 1) ON CONFLICT(rowid) DO UPDATE SET a = 2;
+    SELECT * FROM u;
+}
+expect {
+    2
+}
+
+

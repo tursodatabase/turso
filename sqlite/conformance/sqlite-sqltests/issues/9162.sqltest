@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/9162
+# Differential divergence: Incorrect truthiness evaluation of QUOTE() scalar string expression in WHERE clause
+
+@database :memory:
+
+test quote-of-negated-hex-in-where {
+    CREATE TEMP TABLE tbl_incredible_nieuwenhuis (col_persistent_anark INTEGER PRIMARY KEY, col_fabulous_weyde TEXT) STRICT;
+    INSERT INTO temp.tbl_incredible_nieuwenhuis VALUES(-935052, 'YrgsgTmlLGMKkAPar');
+    SELECT 1 FROM "temp".tbl_incredible_nieuwenhuis AS t681 WHERE QUOTE (- HEX ('53SanI7K3Al07'));
+}
+expect {
+    1
+}

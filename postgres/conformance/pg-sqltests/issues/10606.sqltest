@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10606
+# ON CONFLICT DO UPDATE SET pk = excluded.pk + 10 fails with datatype mismatch
+
+@database :memory:
+
+test on-conflict-update-pk {
+    CREATE TABLE s (id int primary key, v int);
+    INSERT INTO s VALUES (2,0);
+    INSERT INTO s VALUES (2,5) ON CONFLICT (id) DO UPDATE SET id = excluded.id + 10;
+    SELECT * FROM s;
+}
+expect {
+    12|0
+}

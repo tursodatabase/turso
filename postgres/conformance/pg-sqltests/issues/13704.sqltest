@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13704
+# A function call on a subquery column of literal or cast values is not refused
+
+@database :memory:
+
+test upper-of-float-subquery-column {
+    SELECT upper(x) FROM (SELECT 1.5::float8 AS x) u;
+}
+@sqlstate 42883
+expect error {
+}

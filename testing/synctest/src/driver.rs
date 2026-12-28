@@ -13,6 +13,7 @@
 //! With [`IoKind::Yield`], the database file IO of a client completes only when the client
 //! steps its IO, so a task also yields at each page read and write.
 
+use crate::parser::{InitOptions, PartialStrategy};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -22,7 +23,9 @@ use turso_sdk_kit::rsapi::{
     Numeric, TursoConnection, TursoDatabaseConfig, TursoError, TursoStatement, TursoStatusCode,
     Value,
 };
-use turso_sync_sdk_kit::rsapi::{TursoDatabaseSync, TursoDatabaseSyncConfig};
+use turso_sync_sdk_kit::rsapi::{
+    PartialBootstrapStrategy, PartialSyncOpts, TursoDatabaseSync, TursoDatabaseSyncConfig,
+};
 use turso_sync_sdk_kit::sync_engine_io::SyncEngineIoRequest;
 use turso_sync_sdk_kit::turso_async_operation::{
     TursoAsyncOperationResult, TursoDatabaseAsyncOperation,
@@ -140,8 +143,8 @@ fn local_path(path: &str) -> String {
 /// A sync client: a local database that syncs with the server.
 pub(crate) struct Client {
     pub(crate) path: String,
-    /// The connections do not check the sync busy gate of the SDK.
-    pub(crate) ungated: bool,
+    /// The `init` options. `reopen` and `restore` open the client again with them.
+    pub(crate) options: InitOptions,
     io: Arc<ClientIo>,
 }
 
@@ -155,7 +158,7 @@ impl Client {
         port: u16,
         timeout: Duration,
         core_io: Arc<dyn IO>,
-        ungated: bool,
+        options: &InitOptions,
     ) -> Result<Self> {
         let db_config = TursoDatabaseConfig {
             path: path.to_string(),
@@ -176,10 +179,22 @@ impl Client {
             long_poll_timeout_ms: None,
             bootstrap_if_empty: true,
             reserved_bytes: None,
-            partial_sync_opts: None,
+            partial_sync_opts: options.partial.as_ref().map(|partial| PartialSyncOpts {
+                bootstrap_strategy: Some(match &partial.strategy {
+                    PartialStrategy::Prefix(length) => {
+                        PartialBootstrapStrategy::Prefix { length: *length }
+                    }
+                    PartialStrategy::Query(query) => PartialBootstrapStrategy::Query {
+                        query: query.clone(),
+                    },
+                }),
+                // The SDK uses its default size for 0.
+                segment_size: partial.segment_size.unwrap_or(0),
+                prefetch: partial.prefetch,
+            }),
             remote_encryption_key: None,
             push_operations_threshold: None,
-            pull_bytes_threshold: None,
+            pull_bytes_threshold: options.pull_bytes_threshold,
             pull_parallel_requests: None,
             logical_mvcc_pull: None,
             busy_timeout_ms: None,
@@ -194,14 +209,14 @@ impl Client {
         run_operation(&io, &io.sync.create()).context("failed to create the client database")?;
         Ok(Self {
             path: path.to_string(),
-            ungated,
+            options: options.clone(),
             io,
         })
     }
 
     /// Opens a new connection to the local database.
     pub(crate) fn connect(&self) -> Result<Arc<TursoConnection>> {
-        let op = if self.ungated {
+        let op = if self.options.ungated {
             self.io.sync.connect_ungated()
         } else {
             self.io.sync.connect()

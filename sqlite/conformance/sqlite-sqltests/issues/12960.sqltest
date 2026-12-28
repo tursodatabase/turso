@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/12960
+# FK fails in trigger that inserts child row then fixes it
+
+@database :memory:
+
+test issue-12960 {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(r PRIMARY KEY);
+    CREATE TABLE c(r REFERENCES p(r));
+    CREATE TABLE s(x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO c VALUES(99); DELETE FROM c WHERE r=99; END;
+    INSERT INTO s VALUES(1);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}

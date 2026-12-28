@@ -1,0 +1,17 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9042
+# CASE x WHEN y uses the collation of y instead of x
+
+@database :memory:
+
+test issue-9042 {
+    CREATE TABLE cs(l TEXT, r TEXT COLLATE NOCASE);
+    INSERT INTO cs VALUES('a', 'A');
+    SELECT l = r, CASE l WHEN r THEN 1 ELSE 0 END FROM cs;
+}
+expect {
+    0|0
+}
+
+

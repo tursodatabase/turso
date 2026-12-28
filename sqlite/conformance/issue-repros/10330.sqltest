@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10330
+# PRAGMA recursive_triggers=on is ignored: a trigger that inserts into its own table fires only one level deep
+
+@database :memory:
+
+@issue 10330
+test issue-10330 {
+    pragma recursive_triggers=on;
+    create table r(n);
+    create trigger rt after insert on r when new.n < 5 begin insert into r values (new.n+1); end;
+    insert into r values (1);
+    select count(*) from r;
+    pragma recursive_triggers;
+}
+expect {
+    5
+    1
+}

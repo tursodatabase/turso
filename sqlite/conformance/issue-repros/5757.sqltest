@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/5757
+# BLOB bytes replaced with UTF-8 replacement character in string contexts
+
+@database :memory:
+
+@issue 5757
+test issue-5757 {
+    SELECT hex(x'AB' || 'text');
+    SELECT hex('text' || x'AB');
+    SELECT hex(printf('%s', x'AB'));
+    SELECT hex(REPLACE(X'010203040503', X'03', X'FF'));
+}
+expect {
+    AB74657874
+    74657874AB
+    AB
+    0102FF0405FF
+}

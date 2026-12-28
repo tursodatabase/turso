@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12791
+# json_valid rejects arrays nested 501 deep that SQLite accepts
+
+@database :memory:
+
+@issue 12791
+test issue-12791 {
+    SELECT json_valid(printf('%.501c0%.501c','[',']'));
+}
+expect {
+    1
+}

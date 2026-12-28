@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/9594
+# numeric(p,s) column truncates extra fractional digits instead of rounding them
+
+@database :memory:
+
+test numeric-scale-rounds {
+    CREATE TABLE t(id int, x numeric(10,2));
+    INSERT INTO t VALUES (1, '1.005'), (2, '2.999'), (3, '0.995'), (4, '-1.005');
+    SELECT x FROM t ORDER BY id;
+}
+expect {
+    1.01
+    3.00
+    1.00
+    -1.01
+}

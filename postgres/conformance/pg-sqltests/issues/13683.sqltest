@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13683
+# SELECT -'1' returns -1 instead of failing with 'operator is not unique'
+
+@database :memory:
+
+test minus-unknown {
+    SELECT -'1';
+}
+@sqlstate 42725
+expect error {
+}

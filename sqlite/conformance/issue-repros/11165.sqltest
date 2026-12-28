@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11165
+# INSERT ... ON CONFLICT DO UPDATE on a STRICT table with a generated column…
+
+@database :memory:
+
+@issue 11165
+test issue-11165-a {
+    CREATE TABLE t(id INT PRIMARY KEY, a INT, b TEXT NOT NULL, c INT AS (a+1)) STRICT;
+    INSERT INTO t(id,a,b) VALUES(1,1,'x');
+    INSERT INTO t(id,a,b) VALUES(1,1,'y') ON CONFLICT(id) DO UPDATE SET a='x', b=NULL;
+}
+expect error {
+    cannot store TEXT value in INT column t\.a
+}

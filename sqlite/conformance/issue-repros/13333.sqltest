@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13333
+# zeroblob concat case
+
+@database :memory:
+
+@issue 13333
+test issue-13333 {
+    SELECT typeof(CASE WHEN 1 THEN ZEROBLOB(3) END), typeof(X'3233' || X'3520'), typeof(CASE WHEN 1 THEN ZEROBLOB(3) END || 'a');
+}
+expect {
+    blob|text|text
+}

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/10513
+# tursopg: casts from real/numeric to int2/int4/int8 truncate instead of rounding
+
+@database :memory:
+
+test cast-rounds {
+    SELECT 3.7::int4, (-3.7)::int4, 2.5::numeric::int4, 2.5::float8::int4, 3.5::float8::int4, int4(3.7), int2(3.7);
+}
+expect {
+    4|-4|3|2|4|4|4
+}
+
+test cast-rounds-int8 {
+    SELECT 2.5::int8, 3.7::int8, 0.5::int8, 2.5::numeric::int8, 3.5::float8::int8;
+}
+expect {
+    3|4|1|3|4
+}
+
+test cast-rounds-out-of-range {
+    SELECT 2147483647.6::int4;
+}
+@sqlstate 22003
+expect error {
+}

@@ -1,0 +1,26 @@
+
+# https://github.com/tursodatabase/turso/issues/7765
+# JOIN fails when ON references a table alias defined later in FROM
+
+@database :memory:
+
+test issue-7765 {
+    CREATE TABLE a(x INT);
+    CREATE TABLE b(y INT);
+    CREATE TABLE c(z INT);
+    INSERT INTO a VALUES (1);
+    INSERT INTO b VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT * FROM a
+        JOIN b ON a.x = c.z
+        JOIN c ON b.y = c.z;
+    SELECT * FROM a
+        JOIN c ON a.x = c.z
+        JOIN b ON b.y = c.z;
+}
+expect {
+    1|1|1
+    1|1|1
+}
+
+

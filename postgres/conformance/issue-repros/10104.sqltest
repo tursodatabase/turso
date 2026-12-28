@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10104
+# USING join common column twice
+
+@database :memory:
+
+@issue 10104
+test using-dup {
+    CREATE TABLE a(x int, id int); CREATE TABLE b(y int, id int); CREATE TABLE c(z int, id int);
+    INSERT INTO a VALUES (1,1); INSERT INTO b VALUES (2,1); INSERT INTO c VALUES (3,1);
+    SELECT * FROM a JOIN b ON true JOIN c USING (id);
+}
+@sqlstate 42702
+expect error {
+}

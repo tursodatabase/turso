@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11891
+# PostgreSQL frontend accepts SQLite's hidden rowid column
+
+@database :memory:
+
+test insert-into-hidden-rowid {
+    CREATE TABLE p (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text);
+    INSERT INTO p (rowid, v) VALUES (50, 'x');
+}
+@sqlstate 42703
+expect error {
+}

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/12051
+# VALUES and compound column types: placeholder type and repeated checks
+
+@database :memory:
+
+test values-subquery-integer-compare {
+    SELECT '1' = (VALUES (CAST(1 AS INTEGER)));
+}
+expect {
+    t
+}
+
+test in-values-integer {
+    SELECT '1' IN (VALUES (CAST(1 AS INTEGER)));
+}
+expect {
+    t
+}
+
+test in-values-text-vs-int {
+    SELECT 1 IN (VALUES (CAST('1' AS TEXT)));
+}
+@sqlstate 42883
+expect error {
+}

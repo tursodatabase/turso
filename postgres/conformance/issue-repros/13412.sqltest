@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13412
+# View column names change after RENAME COLUMN of the base table
+
+@database :memory:
+
+@issue 13412
+test view-column-after-rename {
+    CREATE TABLE vt (x int);
+    INSERT INTO vt VALUES (1);
+    CREATE VIEW vv AS SELECT x FROM vt;
+    ALTER TABLE vt RENAME COLUMN x TO y;
+    SELECT attname FROM pg_attribute WHERE attrelid = 'vv'::regclass AND attnum > 0;
+}
+expect {
+    x
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13024
+# USING column after RIGHT JOIN parenthesized
+
+@database :memory:
+
+@issue 13024
+test issue-13024 {
+    CREATE TABLE t(a,b); INSERT INTO t VALUES(1,2);
+    SELECT b FROM t AS z RIGHT JOIN (t AS x JOIN t AS y USING(a)) USING(b);
+}
+expect {
+    2
+}

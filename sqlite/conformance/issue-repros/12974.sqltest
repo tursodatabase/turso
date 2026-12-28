@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12974
+# differential fuzzer: ZEROBLOB(n) || CASE ... returns blob instead of text
+
+@database :memory:
+
+@issue 12974
+test issue-12974 {
+    SELECT typeof(ZEROBLOB(51) || CASE WHEN X'38617D6F4158' THEN X'722B2860' WHEN X'74294F' THEN -21398.19 ELSE -647942.69 END);
+}
+expect {
+    text
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12320
+# tursopg: lpad/rpad with a non-positive length and a NULL fill return ''
+
+@database :memory:
+
+test pad-null-fill {
+    SELECT lpad('a', -1, NULL) IS NULL, rpad('a', 0, NULL) IS NULL;
+}
+expect {
+    t|t
+}

@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11104
+# SELECT 5::boolean prints 5 instead of true
+
+@database :memory:
+
+test int-literal-to-boolean {
+    SELECT 5::boolean;
+}
+expect {
+    t
+}
+
+test bigint-to-boolean-refused {
+    SELECT 5::bigint::boolean;
+}
+@sqlstate 42846
+expect error {
+}

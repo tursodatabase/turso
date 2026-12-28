@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/13518
+# Subscripting a text value returns NULL instead of an error
+
+@database :memory:
+
+test subscript-text {
+    SELECT (x)[1] FROM (SELECT '{a,b}'::text AS x) s;
+}
+@sqlstate 42804
+expect error {
+}

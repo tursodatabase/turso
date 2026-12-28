@@ -1,0 +1,17 @@
+
+# https://github.com/tursodatabase/turso/issues/6344
+# Compound SELECT LIMIT ignored when used as WHERE IN subquery
+
+@database :memory:
+
+test issue-6344 {
+    CREATE TABLE t(x INTEGER);
+    INSERT INTO t VALUES (1),(2),(3),(4),(5);
+    SELECT * FROM t WHERE x IN (SELECT 1 UNION SELECT 2 UNION SELECT 3 LIMIT 2);
+}
+expect {
+    1
+    2
+}
+
+

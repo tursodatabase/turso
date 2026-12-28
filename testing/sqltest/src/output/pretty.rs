@@ -1,7 +1,9 @@
 use super::{OutputFormat, outcome_symbol};
-use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
+use crate::parser::ast::DatabaseConfig;
+use crate::runner::{FileResult, IssueEnds, RunSummary, TestOutcome, TestResult};
 use owo_colors::{OwoColorize, Style, Styled};
 use std::io::{self, Write};
+use std::path::Path;
 
 /// Pretty human-readable output
 pub(super) struct PrettyOutput {
@@ -22,7 +24,7 @@ impl PrettyOutput {
         let symbol = outcome_symbol(outcome);
         let style = Style::new();
         let style = match outcome {
-            TestOutcome::Passed => style.green(),
+            TestOutcome::Passed | TestOutcome::KnownIssue { .. } => style.green(),
             TestOutcome::Failed { .. } => style.red(),
             TestOutcome::Skipped { .. } => style.yellow(),
             TestOutcome::Error { .. } => style.red().bold(),
@@ -41,6 +43,15 @@ impl Default for PrettyOutput {
 }
 
 impl OutputFormat for PrettyOutput {
+    fn write_planned(
+        &mut self,
+        _file: &Path,
+        _name: &str,
+        _database: &DatabaseConfig,
+        _issue_ends: Option<&IssueEnds>,
+    ) {
+    }
+
     fn write_test(&mut self, result: &TestResult) {
         let file_str = result.file.display().to_string();
 
@@ -64,6 +75,15 @@ impl OutputFormat for PrettyOutput {
                     self.outcome_colored(&result.outcome),
                     result.name,
                     duration_str.dimmed()
+                );
+            }
+            TestOutcome::KnownIssue { issue } => {
+                println!(
+                    "  [{}] {:<40} {} {}",
+                    self.outcome_colored(&result.outcome),
+                    result.name,
+                    duration_str.dimmed(),
+                    format!("(issue #{issue} reproduces)").yellow()
                 );
             }
             TestOutcome::Failed { .. } | TestOutcome::Error { .. } => {

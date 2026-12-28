@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/14096
+# COPY of a system catalog TO STDOUT says the table does not exist
+
+@database :memory:
+
+@issue 14096
+@wire
+test copy-system-catalog-to-stdout {
+    Q COPY pg_namespace(nspname) TO STDOUT
+}
+expect {
+    H
+    d pg_toast\n
+    d pg_catalog\n
+    d public\n
+    d information_schema\n
+    c
+    C COPY 4
+    Z I
+}
+expect @tursopg {
+    E 0A000
+    Z I
+}

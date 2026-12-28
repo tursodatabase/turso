@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12217
+# Every ORDER BY term that applies an aggregate to an alias of an aggregate…
+
+@database :memory:
+
+test regression-12217-a {
+    CREATE TABLE t(a INTEGER);
+    INSERT INTO t VALUES(1),(3);
+    SELECT sum(a) AS s FROM t ORDER BY sum(s);
+}
+expect error {
+    misuse of aliased aggregate s
+}

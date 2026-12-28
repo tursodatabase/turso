@@ -1,0 +1,16 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9077
+# DROP COLUMN refuses a column that has a column-level REFERENCES clause
+
+@database :memory:
+
+test issue-9077 {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(parent_id INTEGER REFERENCES parent(id), keep INTEGER);
+    ALTER TABLE c DROP COLUMN parent_id;
+}
+expect {
+}
+
+

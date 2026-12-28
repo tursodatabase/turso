@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/13976
+# A bigint DEFAULT of -9223372036854775808 fails with bigint out of range
+
+@database :memory:
+
+test bigint-min-default-after-alter {
+    CREATE TABLE t(a bigint DEFAULT -9223372036854775808, b int);
+    ALTER TABLE t ADD COLUMN c int;
+    INSERT INTO t DEFAULT VALUES;
+    SELECT * FROM t;
+}
+expect {
+    -9223372036854775808||
+}

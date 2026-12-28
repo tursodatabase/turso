@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12642
+# A domain over regclass or regtype does not accept a name
+
+@database :memory:
+
+test domain-regclass {
+    CREATE DOMAIN xd4 AS regclass;
+    SELECT 'pg_class'::xd4;
+}
+expect {
+    pg_class
+}

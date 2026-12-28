@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/11387
+# tursopg accepts invalid expressions
+
+@database :memory:
+
+@issue 11387
+test ungrouped-column {
+    CREATE TABLE v4 (c5 INT, c6 INT);
+    INSERT INTO v4 VALUES (1, 10), (2, 20), (2, 30), (2, 40), (5, 50);
+    SELECT c6 FROM v4 GROUP BY c5;
+}
+@sqlstate 42803
+expect error {
+}

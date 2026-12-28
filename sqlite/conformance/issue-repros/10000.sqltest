@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10000
+# INTEGER(10) PRIMARY KEY is treated as a rowid alias, unlike SQLite
+
+@database :memory:
+
+@issue 10000
+test issue-10000 {
+    CREATE TABLE t(a INTEGER(10) PRIMARY KEY, b);
+    INSERT INTO t VALUES (5, 'x');
+    SELECT rowid = a, rowid, a FROM t;
+}
+expect {
+    0|1|5
+}

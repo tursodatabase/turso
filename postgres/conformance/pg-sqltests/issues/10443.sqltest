@@ -1,0 +1,38 @@
+# https://github.com/tursodatabase/turso/issues/10443
+# lossy types
+
+@database :memory:
+
+test numeric-unconstrained {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES (12345678901234567890.123456789);
+    SELECT n FROM t;
+}
+expect {
+    12345678901234567890.123456789
+}
+
+test real-to-float8 {
+    CREATE TABLE r (r real);
+    INSERT INTO r VALUES (1.1);
+    SELECT r::float8 FROM r;
+}
+expect {
+    1.100000023841858
+}
+
+test money-wide {
+    CREATE TABLE m (m money);
+    INSERT INTO m VALUES (12345678901234567.89);
+    SELECT m FROM m;
+}
+expect {
+    $12,345,678,901,234,567.89
+}
+
+test timetz-offset {
+    SELECT '12:00:00+05'::timetz;
+}
+expect {
+    12:00:00+05
+}

@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/14018
+# Unqualified rowid fails beside a subquery or view, and in correlated subqueries
+
+@database :memory:
+
+@issue 14018
+test issue-14018-subquery {
+    CREATE TABLE u(a); INSERT INTO u VALUES(5);
+    SELECT rowid FROM (SELECT 1) s, u;
+}
+expect {
+    1
+}
+
+@issue 14018
+test issue-14018-correlated {
+    CREATE TABLE u(a); INSERT INTO u VALUES(5);
+    SELECT (SELECT rowid) FROM u;
+}
+expect {
+    1
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10277
+# postgres: SELECT schema.table.* treats the schema as the table name
+
+@database :memory:
+
+@issue 10277
+test schema-table-star {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES (1,2);
+    SELECT public.t.* FROM t;
+}
+expect {
+    1|2
+}

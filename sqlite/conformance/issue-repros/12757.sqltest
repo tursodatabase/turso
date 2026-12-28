@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12757
+# blob concat quote
+
+@database :memory:
+
+@issue 12757
+test issue-12757 {
+    SELECT QUOTE(X'3869' || X'746C') AS e1, typeof(X'38' || X'69');
+}
+expect {
+    '8itl'|text
+}

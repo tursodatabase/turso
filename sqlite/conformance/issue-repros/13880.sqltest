@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13880
+# differential fuzzer balanced failure seed 13831866078473764004
+@database :memory:
+@issue 13880
+test natural_right_join_same_alias {
+CREATE TABLE t(a, b, c);
+INSERT INTO t VALUES (-880150.4257692434, X'ff80', NULL);
+SELECT t46.a, hex(t46.b), t46.a, t46.c FROM t AS t46 NATURAL RIGHT JOIN t AS t46 WHERE t46.a;
+}
+expect {
+-880150.425769243|FF80|-880150.425769243|
+}

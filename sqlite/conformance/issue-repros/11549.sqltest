@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/11549
+# INSERT, UPDATE and upsert check STRICT types and conflicts in different orders
+
+@database :memory:
+
+@issue 11549
+test issue-11549-upsert {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT) STRICT;
+    INSERT INTO t VALUES(1,1);
+    INSERT INTO t VALUES(1,'zz') ON CONFLICT(id) DO UPDATE SET a=9;
+    SELECT * FROM t;
+}
+expect {
+    1|9
+}
+
+@issue 11549
+test issue-11549-or-ignore {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT) STRICT;
+    INSERT INTO t VALUES(1,1);
+    INSERT OR IGNORE INTO t VALUES(1,'zz');
+    SELECT * FROM t;
+}
+expect {
+    1|1
+}

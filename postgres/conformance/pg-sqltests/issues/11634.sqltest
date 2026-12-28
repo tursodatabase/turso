@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11634
+# tursopg: format() stops at %I and %L, and format('') is NULL
+
+@database :memory:
+
+test format-quote {
+    SELECT format('INSERT INTO %I VALUES(%L)', 'mytab', 'x'), format('%s|%I|%L', 'a b', 'a b', 'it''s');
+}
+expect {
+    INSERT INTO mytab VALUES('x')|a b|"a b"|'it''s'
+}
+
+test format-empty {
+    SELECT format('') IS NULL, length(format(''));
+}
+expect {
+    f|0
+}

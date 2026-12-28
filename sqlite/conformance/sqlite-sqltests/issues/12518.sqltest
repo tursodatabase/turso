@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12518
+# An aggregate of an outer column inside a compound subquery fails with misuse of aggregate function
+
+@database :memory:
+
+test issue-12518 {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO a VALUES(1,'q'),(3,'s');
+    SELECT (SELECT count(a.id) UNION SELECT 9 ORDER BY 1) FROM a;
+    SELECT 1 IN (SELECT count(a.id) UNION SELECT 9) FROM a;
+}
+expect {
+2
+0
+}

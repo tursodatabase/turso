@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/14191
+# SELECT DISTINCT ON a subquery fails with the same subquery in ORDER BY
+
+@database :memory:
+
+@issue 14191
+test distinct-on-subquery {
+    CREATE TABLE z(i int primary key, o oid, d text);
+    INSERT INTO z VALUES (1,2200,'a'),(2,11,'b');
+    SELECT DISTINCT ON ((SELECT q.o)) i FROM z q ORDER BY (SELECT q.o), i;
+}
+expect {
+    2
+    1
+}

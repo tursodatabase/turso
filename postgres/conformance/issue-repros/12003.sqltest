@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12003
+# simple-query statement that references $N with no parameters bound returns NULL
+
+@database :memory:
+
+@issue 12003
+test unbound-parameter {
+    SELECT $1;
+}
+@sqlstate 42P02
+expect error {
+}

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/13992
+# CREATE TABLE AS with two output columns of the same name succeeds
+
+@database :memory:
+
+@issue 13992
+test ctas-duplicate-names {
+    CREATE TABLE t AS SELECT 1 AS a, 2 AS a;
+}
+@sqlstate 42701
+expect error {
+}
+
+@issue 13992
+test select-into-duplicate-names {
+    SELECT 1 AS a, 2 AS a INTO t;
+}
+@sqlstate 42701
+expect error {
+}

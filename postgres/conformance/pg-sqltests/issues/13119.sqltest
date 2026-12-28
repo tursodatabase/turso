@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/13119
+# Code smell: VALUES and UNION do not convert string literals to the column's common type
+
+@database :memory:
+
+test values-string-literal-to-int {
+    SELECT x FROM (VALUES (1::int),('zz')) t(x);
+}
+@sqlstate 22P02
+expect error {
+}
+
+test union-inet-literal {
+    SELECT count(*) FROM (SELECT '1.2.3.4'::inet UNION SELECT '1.2.3.4/32') u;
+}
+expect {
+    1
+}

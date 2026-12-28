@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/10088
+# tursopg panics on INSERT ... VALUES (DEFAULT) when DEFAULT is the only value
+
+@database :memory:
+
+test insert-only-default {
+    CREATE TABLE t (x int DEFAULT 2);
+    INSERT INTO t VALUES (DEFAULT);
+    SELECT * FROM t;
+}
+expect {
+    2
+}

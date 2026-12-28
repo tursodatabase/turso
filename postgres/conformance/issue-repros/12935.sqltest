@@ -1,0 +1,39 @@
+# https://github.com/tursodatabase/turso/issues/12935
+# COPY ... TO STDOUT in the extended query protocol sends "COPY 0" and no rows
+
+@database :memory:
+
+@issue 12935
+@wire
+test copy-to-stdout-extended {
+    Q CREATE TABLE m (v int)
+    Q INSERT INTO m VALUES (1), (2)
+    P "" "COPY m TO STDOUT"
+    B "" ""
+    E ""
+    S
+}
+expect {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 2
+    Z I
+    1
+    2
+    H
+    d 1\n
+    d 2\n
+    c
+    C COPY 2
+    Z I
+}
+expect @tursopg {
+    C CREATE TABLE
+    Z I
+    C INSERT 0 2
+    Z I
+    1
+    2
+    C COPY 0
+    Z I
+}

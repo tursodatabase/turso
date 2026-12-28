@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12847
+# ALTER TABLE does not fail on trigger column error
+
+@database :memory:
+
+@issue 12847
+test issue-12847 {
+    CREATE TABLE t(a); CREATE TABLE u(x); CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b > 0 BEGIN INSERT INTO log VALUES (1); END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+}
+expect error {
+    error in trigger tr: no such column: b
+}

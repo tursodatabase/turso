@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10741
+# tursopg: greatest/least compare numeric(p,s) values by storage class, not by value
+
+@database :memory:
+
+test greatest-least-numeric {
+    CREATE TABLE g (id int, v numeric(10,2));
+    INSERT INTO g VALUES (1, 2.25), (2, 10.5);
+    SELECT greatest(v, 3), least(v, 3) FROM g ORDER BY id;
+}
+expect {
+    3|2.25
+    10.50|3
+}

@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13924
+# differential fuzzer ordered-aggregates failure
+@database :memory:
+@issue 13924
+test blob_col_concat {
+CREATE TABLE t(a BLOB);
+INSERT INTO t VALUES (X'31');
+SELECT typeof(X'4142' || a) FROM t;
+}
+expect {
+text
+}

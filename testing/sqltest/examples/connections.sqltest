@@ -1,0 +1,49 @@
+# Tests with several connections and with @reopen. Run on the rust and sqlite backends.
+@database :temp:
+
+setup t {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
+    INSERT INTO t VALUES (1, 'x'), (2, NULL);
+}
+
+@setup t
+test reader-keeps-its-snapshot {
+    BEGIN;
+    SELECT count(*) FROM t;
+    @conn writer
+    INSERT INTO t VALUES (3, 'z');
+    @conn main
+    SELECT count(*) FROM t;
+    COMMIT;
+    SELECT count(*), sum(a) * 1.0 FROM t;
+}
+expect {
+    2
+    2
+    3|6.0
+}
+
+@setup t
+test second-writer-gets-busy {
+    BEGIN IMMEDIATE;
+    INSERT INTO t VALUES (4, 'w');
+    @conn other
+    INSERT INTO t VALUES (5, 'v');
+}
+expect error {
+    locked
+}
+
+@setup t
+test reopen-keeps-committed-rows-only {
+    BEGIN;
+    INSERT INTO t VALUES (3, 'uncommitted');
+    CREATE TEMP TABLE tmp(y);
+    @reopen
+    SELECT count(*) FROM t;
+    SELECT count(*) FROM sqlite_temp_schema;
+}
+expect {
+    2
+    0
+}

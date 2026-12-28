@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/14155
+# WITH query named like a system catalog is ignored; the catalog is read
+
+@database :memory:
+
+test cte-shadows-catalog {
+    WITH pg_am AS (SELECT 1 AS c) SELECT * FROM pg_am;
+}
+expect {
+    1
+}

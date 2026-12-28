@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/10795
+# tursopg: CREATE TABLE accepts a DEFAULT that calls a missing function, and then reads of the uuid column fail
+
+@database :memory:
+
+test default-calls-missing-function {
+    CREATE TABLE t (id uuid DEFAULT nosuchfn(), name text);
+}
+@sqlstate 42883
+expect error {
+}

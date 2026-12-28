@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12458
+# string literal column names with quote
+
+@database :memory:
+
+@issue 12458
+test issue-12458 {
+    CREATE TABLE u("x'y", b, UNIQUE('x''y'));
+    CREATE TABLE v("x'y", b);
+    CREATE INDEX ix ON v('x''y');
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    ix
+    sqlite_autoindex_u_1
+    u
+    v
+}

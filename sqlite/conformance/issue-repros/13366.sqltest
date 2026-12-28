@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13366
+# differential fuzzer triggers failure seed 785210561874254820
+
+@database :memory:
+
+@issue 13366
+test issue-13366 {
+    CREATE TABLE t(a BLOB, b INT);
+    INSERT INTO t VALUES (x'0000', -856868);
+    SELECT DISTINCT typeof(a || a) AS e0, hex(a || a), b FROM t WHERE ~RTRIM('Z5S3ChZQFO6hhCzVgX11NGNLELFEZflkMHI88WtVsITR') ORDER BY b - NOT EXISTS (SELECT 1 FROM t WHERE 0) IS NULL ASC;
+    SELECT typeof(a || a), hex(a || a) FROM t;
+}
+expect {
+    text|00000000|-856868
+    text|00000000
+}

@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12224
+# tursopg casting bytea to text returns the raw bytes instead of \x hex
+
+@database :memory:
+
+test bytea-cast-to-text {
+    SELECT 'ab'::bytea::text;
+}
+expect {
+    \x6162
+}

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/13109
+# differential fuzzer ordered-aggregates failure seed 9579965046599027305
+@database :memory:
+@issue 13109
+test blob_concat_in_case {
+CREATE TABLE e(a);
+CREATE TABLE t(x);
+INSERT INTO t VALUES (1);
+SELECT typeof(CASE WHEN NOT EXISTS (SELECT a FROM e) THEN X'7B75' || X'7B25' WHEN - x THEN ~'w' END) FROM t;
+}
+expect {
+text
+}

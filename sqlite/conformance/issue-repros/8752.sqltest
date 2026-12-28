@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/8752
+# ADD COLUMN backfills a REFERENCES default that its own foreign key then refuses
+
+@database :memory:
+
+@issue 8752
+test issue-8752 {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    CREATE TABLE u(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(1);
+    INSERT INTO u VALUES(1),(2);
+    ALTER TABLE u ADD COLUMN k INTEGER DEFAULT 5 REFERENCES t(id);
+}
+expect error {
+    Cannot add a REFERENCES column with non-NULL default value
+}

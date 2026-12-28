@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12888
+# real values print as 1.0 instead of 1 in the PostgreSQL frontend
+
+@database :memory:
+
+test real-prints-without-fraction {
+    SELECT 1::real, 2::float4;
+}
+expect {
+    1|2
+}

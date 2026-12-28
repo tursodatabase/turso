@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10824
+# tursopg CREATE DOMAIN accepts conflicting NULL/NOT NULL and a repeated NOT NULL
+
+@database :memory:
+
+test domain-redundant-not-null {
+    CREATE DOMAIN m AS int DEFAULT 5 NOT NULL CHECK (VALUE > 0) NOT NULL;
+}
+@sqlstate 42P17
+expect error {
+}
+
+test domain-conflicting-null {
+    CREATE DOMAIN n AS int DEFAULT 4 NOT NULL NULL;
+}
+@sqlstate 42601
+expect error {
+}

@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/11246
+# Code smell: json_tree gives the wrong key and path for its first row with a root path
+
+@database :memory:
+
+@issue 11246
+test issue-11246-leading-zero {
+    SELECT key, path FROM json_tree('[[1],[2],[3]]', '$[01]') LIMIT 1;
+}
+expect {
+    1|$
+}
+
+@issue 11246
+test issue-11246-nested {
+    SELECT key, path FROM json_tree('{"a":[[1],[2]]}', '$.a[1]') LIMIT 1;
+}
+expect {
+    a[1]|$
+}

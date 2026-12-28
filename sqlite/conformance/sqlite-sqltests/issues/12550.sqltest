@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/12550
+# DELETE RETURNING with subquery on same table, index exists
+
+@database :memory:
+
+test issue-12550 {
+    CREATE TABLE t(v, w);
+    CREATE INDEX i ON t(v);
+    INSERT INTO t VALUES (1,'a'), (2,'b'), (2,'c');
+    DELETE FROM t WHERE v = 2 RETURNING (SELECT count(*) FROM t WHERE v = 2);
+}
+expect {
+    1
+    0
+}

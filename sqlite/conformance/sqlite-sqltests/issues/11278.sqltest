@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11278
+# PRAGMA table_info reports 'integer' instead of the declared 'INTEGER' for an INTEGER PRIMARY KEY column
+
+@database :memory:
+
+test regression-11278-a {
+    CREATE TABLE t(id integer primary key, x);
+    SELECT type FROM pragma_table_info('t') WHERE name='id';
+}
+expect {
+    INTEGER
+}

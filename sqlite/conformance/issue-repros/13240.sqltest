@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13240
+# ALTER TABLE RENAME COLUMN matches new and old in trigger bodies by text
+
+@database :memory:
+
+@issue 13240
+test issue-13240 {
+    CREATE TABLE t(a, b);
+    CREATE TABLE new(b);
+    INSERT INTO new VALUES ('tbl_b');
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.b FROM new; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+    INSERT INTO t VALUES (1, 'row_b');
+    SELECT x FROM log;
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.b FROM new; END
+    tbl_b
+}

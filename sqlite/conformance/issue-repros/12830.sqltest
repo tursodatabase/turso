@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/12830
+# jsonb_set and jsonb_insert store new key with a different JSONB type
+
+@database :memory:
+
+@issue 12830
+test issue-12830 {
+    SELECT hex(jsonb_set('{"a":1}','$.b',3)), hex(jsonb_insert('{}','$.b',3));
+}
+expect {
+    8C176113311A621333|4C1A621333
+}

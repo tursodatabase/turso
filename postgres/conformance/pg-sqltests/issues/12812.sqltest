@@ -1,0 +1,29 @@
+# https://github.com/tursodatabase/turso/issues/12812
+# A numeric without a type modifier is a float
+
+@database :memory:
+
+test numeric-to-int4-rounds-half-up {
+    CREATE TABLE t (u numeric);
+    INSERT INTO t VALUES (2.5), ('9007199254740993');
+    SELECT u::int4 FROM t WHERE u < 3;
+}
+expect {
+    3
+}
+
+test numeric-above-2-pow-53 {
+    CREATE TABLE t (u numeric);
+    INSERT INTO t VALUES (2.5), ('9007199254740993');
+    SELECT u::int8 FROM t WHERE u > 3;
+}
+expect {
+    9007199254740993
+}
+
+test numeric-literal-cast {
+    SELECT '2.5'::numeric::int4;
+}
+expect {
+    3
+}

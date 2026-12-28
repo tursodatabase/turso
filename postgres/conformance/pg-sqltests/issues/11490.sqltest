@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/11490
+# postgres: CREATE SEQUENCE and COPY FROM accept a repeated option instead of rejecting it
+
+@database :memory:
+
+test create-sequence-repeated-start {
+    CREATE SEQUENCE s START 1 START 2;
+}
+@sqlstate 42601
+expect error {
+}
+
+test create-sequence-cycle-no-cycle {
+    CREATE SEQUENCE s CYCLE NO CYCLE;
+}
+@sqlstate 42601
+expect error {
+}

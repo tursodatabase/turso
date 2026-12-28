@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/14185
+# ON DELETE SET DEFAULT with DEFAULT current_user stores the wrong role
+
+@database :memory:
+
+@issue 14185
+test set-default-current-user {
+    CREATE ROLE r14185;
+    CREATE TABLE p (k name PRIMARY KEY);
+    INSERT INTO p VALUES ('x'), ('postgres'), ('r14185');
+    CREATE TABLE c (k name DEFAULT current_user REFERENCES p ON DELETE SET DEFAULT);
+    INSERT INTO c VALUES ('x');
+    GRANT SELECT, DELETE ON p TO r14185;
+    SET ROLE r14185;
+    DELETE FROM p WHERE k = 'x';
+    RESET ROLE;
+    SELECT k FROM c;
+}
+expect {
+    postgres
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11102
+# BETWEEN with a volatile lhs and a non-literal bound evaluates lhs twice
+
+@database :memory:
+
+# The share of matches is 1/3 when the lhs is read once, and 4/9 when it is read twice.
+# With 30000 rows, the bounds below are more than 10 standard deviations from both.
+@issue 11102
+test issue-11102 {
+    CREATE TABLE t(x);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<30000) INSERT INTO t SELECT i FROM c;
+    SELECT count(*) BETWEEN 9000 AND 11500 FROM t WHERE abs(random())%3 BETWEEN x/x AND 1;
+}
+expect {
+    1
+}

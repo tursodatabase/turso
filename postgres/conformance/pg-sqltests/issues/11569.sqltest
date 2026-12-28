@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/11569
+# DROP SEQUENCE succeeds on any sequence that a column DEFAULT nextval uses
+
+@database :memory:
+
+test drop-sequence-used-by-default {
+    CREATE TABLE t(id serial);
+    DROP SEQUENCE t_id_seq;
+}
+@sqlstate 2BP01
+expect error {
+}

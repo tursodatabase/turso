@@ -1,0 +1,22 @@
+# https://github.com/tursodatabase/turso/issues/11862
+# update pk to null
+
+@database :memory:
+
+test update-pk-null {
+    CREATE TABLE t (id serial PRIMARY KEY, v text);
+    INSERT INTO t (v) VALUES ('a');
+    UPDATE t SET id = NULL;
+}
+@sqlstate 23502
+expect error {
+}
+
+test upsert-pk-null {
+    CREATE TABLE t (id serial PRIMARY KEY, v text);
+    INSERT INTO t (v) VALUES ('a');
+    INSERT INTO t (id, v) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET id = NULL;
+}
+@sqlstate 23502
+expect error {
+}

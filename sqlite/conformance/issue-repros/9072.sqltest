@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/9072
+# A table cannot have the name of a pragma table-valued function
+
+@database :memory:
+
+@issue 9072
+test issue-9072 {
+    CREATE TABLE pragma_table_info(x);
+    CREATE TEMP TABLE pragma_database_list(v);
+    INSERT INTO pragma_database_list VALUES (2);
+    SELECT * FROM pragma_database_list;
+}
+expect {
+    2
+}

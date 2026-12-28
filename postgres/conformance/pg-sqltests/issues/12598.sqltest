@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12598
+# Array comparisons with NULL elements return true or false where PostgreSQL returns NULL or the opposite
+
+@database :memory:
+
+test array-null-comparisons {
+    SELECT 2 = ANY('{1,NULL}'::int[]) IS NULL, NULL::int = ANY('{1}'::int[]) IS NULL, ARRAY[1,NULL] @> ARRAY[NULL::int], ARRAY[NULL::int] && ARRAY[NULL::int];
+}
+expect {
+    t|t|f|f
+}

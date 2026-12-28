@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14221
+# PRAGMA table_info(default) returns no columns
+
+@database :memory:
+
+@issue 14221
+test issue-14221 {
+    CREATE TABLE "default"(a);
+    PRAGMA table_info(default);
+}
+expect {
+0|a||0||0
+}

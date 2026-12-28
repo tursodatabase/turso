@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/12316
+# Every compound SELECT inside an expression subquery, whether in plain UPDATE SET
+
+@database :memory:
+
+test regression-12316-a {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, x);
+    INSERT INTO a VALUES(1,5);
+    UPDATE a SET x=(SELECT 1 UNION ALL SELECT 99 ORDER BY 1 DESC LIMIT 1) WHERE id=1;
+    SELECT * FROM a;
+}
+expect {
+    1|99
+}

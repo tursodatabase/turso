@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11039
+# rename table spelling
+
+@database :memory:
+
+test rename-spelling {
+    CREATE TABLE "Par"(k int primary key);
+    ALTER TABLE "Par" RENAME TO "NewP";
+    SELECT relname FROM pg_class WHERE relkind='r' AND relnamespace='public'::regnamespace;
+}
+expect {
+    NewP
+}

@@ -1,0 +1,15 @@
+# https://github.com/tursodatabase/turso/issues/11106
+# core/schema: declared INTEGER type not recognized as SQLite does
+
+@database :memory:
+
+@issue 11106
+test issue-11106 {
+    CREATE TABLE t(x "INTEGER" PRIMARY KEY AUTOINCREMENT, y);
+    INSERT INTO t(y) VALUES(1);
+    SELECT rowid,x,y FROM t;
+    CREATE TABLE g(a INTEGER GENERATED ALWAYS PRIMARY KEY AUTOINCREMENT, b);
+}
+expect {
+    1|1|1
+}

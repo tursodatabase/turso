@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12948
+# A push ignores every error of ALTER TABLE ADD COLUMN, so the remote does not get the column.
+
+@issue 12948
+test push-ignores-add-column-error {
+    server exec CREATE TABLE t(x TEXT PRIMARY KEY);
+    a init
+    # Another client writes a row. The client does not pull, so its copy of t is empty.
+    server exec INSERT INTO t VALUES ('remote');
+    a exec ALTER TABLE t ADD COLUMN c TEXT DEFAULT CURRENT_TIMESTAMP;
+    # The remote table has rows, so the remote refuses the non-constant default.
+    a push
+    expect error {
+        non-constant default
+    }
+    current {
+    }
+}

@@ -1,0 +1,14 @@
+# https://github.com/tursodatabase/turso/issues/10103
+# alias on a parenthesized join is ignored
+
+@database :memory:
+
+@issue 10103
+test alias-on-parenthesized-join {
+    CREATE TABLE a(x int); CREATE TABLE b(y int); CREATE TABLE c(z int);
+    INSERT INTO a VALUES (1); INSERT INTO b VALUES (2); INSERT INTO c VALUES (3);
+    SELECT j.y FROM a JOIN (b JOIN c ON true) AS j ON true;
+}
+expect {
+    2
+}

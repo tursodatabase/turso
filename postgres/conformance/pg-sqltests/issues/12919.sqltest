@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12919
+# Casting the result of jsonb -> to integer or boolean differs from PostgreSQL
+
+@database :memory:
+
+test jsonb-numeric-to-int {
+    SELECT ('{"a": 2.5}'::jsonb -> 'a')::int4;
+}
+expect {
+    3
+}
+
+test jsonb-numeric-to-bool {
+    SELECT ('{"a": 1}'::jsonb -> 'a')::bool;
+}
+@sqlstate 22023
+expect error {
+}

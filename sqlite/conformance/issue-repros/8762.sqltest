@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/8762
+# A VALUES arm gives a compound the wrong affinity, so a lookup misses rows
+
+@database :memory:
+
+@issue 8762
+test issue-8762 {
+    CREATE TABLE t(x TEXT, n INTEGER);
+    CREATE TABLE u(x TEXT);
+    INSERT INTO t VALUES('7',7),('9',8);
+    INSERT INTO u VALUES('7'),('9');
+    CREATE VIEW v AS SELECT x FROM t UNION ALL VALUES(NULL);
+    SELECT count(*) FROM v WHERE x = 7;
+    SELECT count(*) FROM u JOIN (SELECT n FROM t UNION VALUES(1),(2)) w ON u.x = w.n;
+    DELETE FROM u WHERE x IN (SELECT x FROM v WHERE x = 7);
+    SELECT group_concat(x) FROM u;
+    SELECT count(*) FROM (SELECT x FROM t UNION ALL SELECT NULL) WHERE x = 7;
+    SELECT count(*) FROM (SELECT n FROM t UNION VALUES(1)) z JOIN t ON t.x = z.n;
+}
+expect {
+    1
+    0
+    9
+    1
+    1
+}

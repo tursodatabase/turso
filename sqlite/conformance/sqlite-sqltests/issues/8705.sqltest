@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/8705
+# A CHECK over || stores the row it forbids, and SQLite calls the file corrupt
+@database :memory:
+test t8705-insert {
+    CREATE TABLE t(c TEXT COLLATE NOCASE, CHECK (c||'' = 'A'));
+    INSERT INTO t VALUES('a');
+}
+expect error {
+    CHECK constraint failed
+}
+test t8705-update {
+    CREATE TABLE u(c TEXT COLLATE NOCASE, CHECK (c||'' = 'A'));
+    INSERT INTO u VALUES('A');
+    UPDATE u SET c='a';
+}
+expect error {
+    CHECK constraint failed
+}
+test t8705-trim {
+    CREATE TABLE t(c TEXT COLLATE NOCASE, CHECK (trim(c) = 'A'));
+    INSERT INTO t VALUES('a');
+}
+expect error {
+    CHECK constraint failed
+}

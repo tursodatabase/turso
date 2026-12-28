@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/10706
+# json_tree root row path is wrong when the root path ends in an array index (core/json/vtab.rs path column)
+
+@database :memory:
+
+@issue 10706
+test issue-10706 {
+    SELECT path FROM json_tree('[[0,5]]','$[0][1]');
+}
+expect {
+    $
+}

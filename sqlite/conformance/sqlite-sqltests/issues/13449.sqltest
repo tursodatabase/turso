@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13449
+# trigger constraint error lost with OR IGNORE
+
+@database :memory:
+
+test issue-13449 {
+    CREATE TABLE s(k); CREATE TABLE x(v); CREATE TABLE u(v UNIQUE); CREATE TABLE z(v UNIQUE);
+    INSERT INTO u VALUES (1);
+    CREATE TRIGGER ty AFTER INSERT ON x BEGIN INSERT INTO u VALUES (1); END;
+    CREATE TRIGGER ts AFTER INSERT ON s BEGIN INSERT INTO x VALUES (1); INSERT OR IGNORE INTO z VALUES (1); END;
+    INSERT INTO s VALUES (1);
+    SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM x), (SELECT count(*) FROM z);
+}
+expect error {
+    UNIQUE constraint failed: u.v
+}

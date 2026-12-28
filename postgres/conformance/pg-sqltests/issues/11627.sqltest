@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11627
+# operators that must fail
+
+@database :memory:
+
+test int-concat-int {
+    SELECT 1 || 2;
+}
+@sqlstate 42883
+expect error {
+}
+
+test int-eq-text {
+    SELECT 1 = '1'::text;
+}
+@sqlstate 42883
+expect error {
+}
+
+test unknown-plus-unknown {
+    SELECT '1' + '2';
+}
+@sqlstate 42725
+expect error {
+}

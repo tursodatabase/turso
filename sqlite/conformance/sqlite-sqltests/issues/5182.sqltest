@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/5182
+# Aggregate Functions Return Row When LIMIT 0 Applied
+@database :memory:
+test t5182 {
+    CREATE TABLE t (id INTEGER, col INTEGER);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT COUNT(*) FROM t LIMIT 0;
+    SELECT SUM(col) FROM t LIMIT 0;
+    SELECT AVG(col) FROM t LIMIT 0;
+    SELECT MAX(col) FROM t LIMIT 0;
+}
+expect {
+}

@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11670
+# cast of a literal to boolean, inet or numeric does not convert or check
+
+@database :memory:
+
+test bool-literal-cast {
+    SELECT 'yes'::boolean, 'true'::boolean;
+}
+expect {
+    t|t
+}
+
+test numeric-literal-arith {
+    SELECT 1.50::numeric * 3;
+}
+expect {
+    4.50
+}
+
+test inet-literal-invalid {
+    SELECT 'x'::inet;
+}
+@sqlstate 22P02
+expect error {
+}

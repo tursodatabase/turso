@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/12438
+# A string literal used directly as a boolean operand of AND, OR, NOT
+
+@database :memory:
+
+test string-literal-bool-operand {
+    SELECT (1 < 2) AND 'true', NOT 'true';
+    SELECT 1 WHERE 'true';
+}
+expect {
+    t|f
+    1
+}

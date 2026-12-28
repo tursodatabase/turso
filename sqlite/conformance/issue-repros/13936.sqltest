@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13936
+# blob concat type
+
+@database :memory:
+
+@issue 13936
+test issue-13936 {
+    SELECT typeof(X'405D' || X'5C4A'), hex(X'405D' || X'5C4A');
+}
+expect {
+    text|405D5C4A
+}

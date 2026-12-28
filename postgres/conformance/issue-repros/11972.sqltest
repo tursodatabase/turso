@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/11972
+# SHOW of fixed parameter
+
+@database :memory:
+
+@issue 11972
+test show-extra-float-digits {
+    SET extra_float_digits = 3;
+    SHOW extra_float_digits;
+}
+expect {
+    3
+}
+
+@issue 11972
+test intervalstyle-space {
+    SET IntervalStyle = ' postgres';
+}
+@sqlstate 22023
+expect error {
+}

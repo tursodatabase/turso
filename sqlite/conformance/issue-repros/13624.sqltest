@@ -1,0 +1,41 @@
+# https://github.com/tursodatabase/turso/issues/13624
+# DELETE, UPDATE or multi-row INSERT on a parent table succeeds when its child key has no unique index
+
+@database :memory:
+
+@issue 13624
+test issue-13624-DELETE {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(b));
+    INSERT INTO p VALUES(1,1);
+    DELETE FROM p;
+}
+expect error {
+    foreign key mismatch
+}
+
+@issue 13624
+test issue-13624-UPDATE {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(b));
+    INSERT INTO p VALUES(1,1);
+    UPDATE p SET b=6;
+}
+expect error {
+    foreign key mismatch
+}
+
+@issue 13624
+test issue-13624-INSERT {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(b));
+    INSERT INTO p VALUES(1,1);
+    INSERT INTO p VALUES(2,2),(3,3);
+}
+expect error {
+    foreign key mismatch
+}
+

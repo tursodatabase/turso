@@ -1,0 +1,28 @@
+# https://github.com/tursodatabase/turso/issues/12041
+# text expression into timestamptz
+
+@database :memory:
+
+test insert-text-into-timestamptz {
+    CREATE TABLE wt (id int, t timestamptz, u uuid);
+    INSERT INTO wt (id, t) VALUES (1, '2024-01-01 00:00:00+00'::text);
+}
+@sqlstate 42804
+expect error {
+}
+
+test insert-text-into-uuid {
+    CREATE TABLE wt (id int, t timestamptz, u uuid);
+    INSERT INTO wt (id, u) VALUES (5, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text);
+}
+@sqlstate 42804
+expect error {
+}
+
+test insert-values-subquery-into-timestamptz {
+    CREATE TABLE d4 (id int, t timestamptz);
+    INSERT INTO d4 SELECT * FROM (VALUES (1, '2024-01-01')) v;
+}
+@sqlstate 42804
+expect error {
+}

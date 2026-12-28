@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/11208
+# COLLATE "C" accepted and dropped for numeric and non-text array types
+
+@database :memory:
+
+test collate-numeric-column {
+    CREATE TABLE ta(x numeric(10,2) COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+}
+
+test collate-numeric-expr {
+    SELECT 1.5::numeric COLLATE "C";
+}
+@sqlstate 42804
+expect error {
+}
+
+test collate-int-array {
+    CREATE TABLE tb(x int[] COLLATE "C");
+}
+@sqlstate 42804
+expect error {
+}

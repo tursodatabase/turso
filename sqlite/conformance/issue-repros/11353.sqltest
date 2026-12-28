@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/11353
+# Virtual table module names are matched case-sensitively
+
+@database :memory:
+
+@issue 11353
+@skip-if sqlite "Turso-only feature"
+test issue-11353 {
+    CREATE VIRTUAL TABLE z USING GENERATE_SERIES;
+}
+expect error {
+    not a virtual table
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/13774
+# blob || blob returns blob instead of text
+
+@database :memory:
+
+@issue 13774
+test issue-13774 {
+    SELECT typeof(X'41' || X'42'), X'41' || X'42';
+    CREATE TABLE t(c);
+    INSERT INTO t VALUES (X'61');
+    SELECT typeof(c || X'42'), typeof(X'' || c), 'B' < (X'' || c) FROM t;
+}
+expect {
+    text|AB
+    text|text|1
+}

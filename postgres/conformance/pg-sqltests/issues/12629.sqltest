@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12629
+# 'int4'::regtype returns 0 for every type name
+
+@database :memory:
+
+test regtype-output {
+    select 'int4'::regtype, 'regclass'::regtype;
+}
+expect {
+    integer|regclass
+}

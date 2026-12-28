@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14153
+# on conflict two partial indexes
+
+@database :memory:
+
+@issue 14153
+test partial-indexes-upsert {
+    CREATE TABLE q (a int, b int);
+    CREATE UNIQUE INDEX q_1 ON q (a) WHERE b > 0;
+    CREATE UNIQUE INDEX q_2 ON q (a) WHERE b > 5;
+    INSERT INTO q VALUES (1, 1);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT (a) WHERE b > 5 DO NOTHING;
+    SELECT count(*) FROM q;
+}
+expect {
+    1
+}

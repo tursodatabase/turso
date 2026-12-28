@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/12023
+# tursopg: DROP TYPE IF EXISTS on a built-in type succeeds; PostgreSQL refuses it with 2BP01
+
+@database :memory:
+
+test drop-type-if-exists-builtin {
+    DROP TYPE IF EXISTS int4;
+}
+@sqlstate 2BP01
+expect error {
+}
+
+test drop-type-missing {
+    DROP TYPE nosuchtype;
+}
+@sqlstate 42704
+expect error {
+}

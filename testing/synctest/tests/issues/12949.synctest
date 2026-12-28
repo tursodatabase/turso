@@ -1,0 +1,46 @@
+# https://github.com/tursodatabase/turso/issues/12949
+# A push sends a DROP without IF EXISTS, so the push fails when the remote already ran the same DROP.
+
+@issue 12949
+test push-same-drop-table-on-two-replicas {
+    server exec CREATE TABLE old(x INTEGER);
+    server exec CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    a init
+    b init
+    a exec DROP TABLE old;
+    b exec DROP TABLE old;
+    b exec INSERT INTO t VALUES (1, 'b');
+    a push
+    # The remote already has the result of the DROP, so the push must pass.
+    b push
+    expect {
+    }
+    current error {
+        no such table: old
+    }
+    server exec SELECT id, v FROM t;
+    expect {
+        1|b
+    }
+}
+
+@issue 12949
+test push-same-drop-column-on-two-replicas {
+    server exec CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    a init
+    b init
+    a exec ALTER TABLE t DROP COLUMN b;
+    b exec ALTER TABLE t DROP COLUMN b;
+    b exec INSERT INTO t VALUES (1, 'x');
+    a push
+    b push
+    expect {
+    }
+    current error {
+        no such column
+    }
+    server exec SELECT id, a FROM t;
+    expect {
+        1|x
+    }
+}

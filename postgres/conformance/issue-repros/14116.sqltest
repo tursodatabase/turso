@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/14116
+# ON UPDATE CASCADE keeps the old scale of a numeric key (2.50 to 2.5)
+
+@database :memory:
+
+@issue 14116
+test update-cascade-numeric-scale {
+    CREATE TABLE p (b numeric UNIQUE);
+    CREATE TABLE c (y numeric REFERENCES p(b) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (2.50);
+    INSERT INTO c VALUES (2.50);
+    UPDATE p SET b = 2.5;
+    SELECT p.b, c.y FROM p, c;
+}
+expect {
+    2.5|2.5
+}

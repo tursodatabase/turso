@@ -1,0 +1,25 @@
+# https://github.com/tursodatabase/turso/issues/8575
+# A compound SELECT ignores its own column's REAL affinity
+
+@database :memory:
+
+@issue 8575
+test issue-8575 {
+    CREATE TABLE p(amount REAL);
+    CREATE TABLE q(amount INTEGER);
+    INSERT INTO q VALUES(7);
+    CREATE VIEW v AS SELECT amount FROM p UNION ALL SELECT amount FROM q;
+    SELECT typeof(amount), amount/2 FROM v;
+    SELECT type FROM pragma_table_info('v');
+    CREATE TABLE aud(x);
+    INSERT INTO aud SELECT amount FROM v;
+    SELECT typeof(x), x FROM aud;
+    INSERT INTO p VALUES(7);
+    SELECT typeof(amount), amount/2 FROM p;
+}
+expect {
+    real|3.5
+    REAL
+    real|7.0
+    real|3.5
+}

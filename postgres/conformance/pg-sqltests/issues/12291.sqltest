@@ -1,0 +1,11 @@
+# https://github.com/tursodatabase/turso/issues/12291
+# A recursive CTE that reads itself on the nullable side of an outer join runs forever
+
+@database :memory:
+
+test recursive-cte-outer-join {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT t.m+1 FROM (SELECT 1 AS m) t LEFT JOIN r ON true WHERE t.m < 3) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+}

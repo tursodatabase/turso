@@ -1,0 +1,21 @@
+# https://github.com/tursodatabase/turso/issues/13450
+# FK actions do not force ABORT on child triggers
+
+@database :memory:
+
+@issue 13450
+test issue-13450 {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON UPDATE CASCADE);
+    CREATE TABLE u(v UNIQUE);
+    INSERT INTO u VALUES (1);
+    CREATE TRIGGER tc AFTER UPDATE ON c BEGIN INSERT OR IGNORE INTO u VALUES (1); END;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (10, 1);
+    UPDATE p SET id = 2;
+    SELECT * FROM c;
+}
+expect error {
+    UNIQUE constraint failed
+}

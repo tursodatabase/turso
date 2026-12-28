@@ -1,0 +1,28 @@
+
+
+# https://github.com/tursodatabase/turso/issues/9087
+# Row value NOT IN (subquery) gives NULL instead of true when a NULL component cannot change the result
+
+@database :memory:
+
+test issue-9087 {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,1),(4,2,2),(5,1,NULL),(6,NULL,9);
+    CREATE TABLE allow (a INTEGER, b INTEGER);
+    INSERT INTO allow VALUES (1,2),(2,1);
+    SELECT id FROM t WHERE (a,b) NOT IN (SELECT a,b FROM allow) ORDER BY id;
+    SELECT id, (a,b) NOT IN (SELECT a,b FROM allow) AS r FROM t ORDER BY id;
+}
+expect {
+    1
+    4
+    6
+    1|1
+    2|0
+    3|0
+    4|1
+    5|
+    6|1
+}
+
+

@@ -1,0 +1,13 @@
+# https://github.com/tursodatabase/turso/issues/14246
+# A user table replaces pg_shdescription and 11 other PostgreSQL system catalogs
+
+@database :memory:
+
+@issue 14246
+test user-table-shadow-catalog {
+    CREATE TABLE public.pg_shdescription (description text);
+    SELECT count(*) FROM pg_shdescription;
+}
+expect {
+    3
+}

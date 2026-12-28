@@ -1,0 +1,12 @@
+# https://github.com/tursodatabase/turso/issues/13713
+# A CASE of untyped string literals passed to an integer parameter is accepted
+
+@database :memory:
+
+test case-literals-int-param {
+    CREATE FUNCTION fi(x int) RETURNS text LANGUAGE sql AS 'SELECT ''ok'' || substr(x::text,1,0)';
+    SELECT fi(CASE WHEN true THEN '1' END);
+}
+@sqlstate 42883
+expect error {
+}

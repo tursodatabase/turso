@@ -1,0 +1,18 @@
+# https://github.com/tursodatabase/turso/issues/10594
+# View column named after a function call gets 'count (*)' instead of 'count(*)'
+
+@database :memory:
+
+@issue 10594
+test issue-10594 {
+    CREATE TABLE t(x, n);
+    INSERT INTO t VALUES(1,2);
+    CREATE VIEW v1 AS SELECT count(*) FROM t;
+    SELECT * FROM v1;
+    CREATE VIEW v2 AS SELECT x+1 FROM t;
+    SELECT "x+1" FROM v2;
+}
+expect {
+    1
+    2
+}

@@ -1,0 +1,16 @@
+# https://github.com/tursodatabase/turso/issues/11001
+# Expression codegen does not look through parentheses when it folds a unary…
+
+@database :memory:
+
+@issue 11001
+test issue-11001 {
+    SELECT -(9223372036854775808), typeof(-(9223372036854775808));
+    CREATE TABLE u(a, b DEFAULT (-(9223372036854775808)));
+    INSERT INTO u(a) VALUES(1);
+    SELECT b, typeof(b) FROM u;
+}
+expect {
+    -9223372036854775808|integer
+    -9223372036854775808|integer
+}

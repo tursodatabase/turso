@@ -1,0 +1,17 @@
+# https://github.com/tursodatabase/turso/issues/10822
+# WITHOUT ROWID autoindex join
+
+@database :memory:
+@skip-file-if mvcc "MVCC does not support WITHOUT ROWID tables"
+
+@issue 10822
+test issue-10822 {
+    CREATE TABLE l(x);
+    INSERT INTO l VALUES(1),(5);
+    CREATE TABLE r(a, b, g AS (coalesce(a,99)), PRIMARY KEY(b)) WITHOUT ROWID;
+    INSERT INTO r(a,b) VALUES(10,5);
+    SELECT x, g FROM l JOIN r ON r.b=l.x;
+}
+expect {
+    5|10
+}
