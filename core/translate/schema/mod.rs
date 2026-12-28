@@ -2183,19 +2183,7 @@ pub(super) fn translate_create_virtual_table(
     } = &vtab;
 
     let table_name = tbl_name.name.as_str().to_string();
-    let module_name_str = module_name.as_str().to_string();
-    let args_vec = args.clone();
-    let Some(vtab_module) = resolver
-        .catalog
-        .symbol_table
-        .vtab_modules
-        .get(&module_name_str)
-    else {
-        bail_parse_error!("no such module: {}", module_name_str);
-    };
-    if !vtab_module.module_kind.eq(&VTabKind::VirtualTable) {
-        bail_parse_error!("module {} is not a virtual table", module_name_str);
-    };
+    // Like SQLite, the name is checked before the module.
     if resolver
         .schema()
         .get_table(NamespaceId::ROOT, &table_name)
@@ -2210,6 +2198,19 @@ pub(super) fn translate_create_virtual_table(
             crate::util::identifier_token_for_error(&tbl_name.name)
         );
     }
+    let module_name_str = module_name.as_str().to_string();
+    let args_vec = args.clone();
+    let Some(vtab_module) = resolver
+        .catalog
+        .symbol_table
+        .vtab_modules
+        .get(&module_name_str)
+    else {
+        bail_parse_error!("no such module: {}", module_name_str);
+    };
+    if !vtab_module.module_kind.eq(&VTabKind::VirtualTable) {
+        bail_parse_error!("module {} is not a virtual table", module_name_str);
+    };
 
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
