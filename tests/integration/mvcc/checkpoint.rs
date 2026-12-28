@@ -7153,6 +7153,72 @@ fn passive_checkpoint_created_before_vacuum_writes_metadata_into_meta_table() {
     assert_integrity_ok(&conn);
 }
 
+/// A checkpoint created before VACUUM must not compact a sequence at its old root page.
+/// VACUUM gives the old root page of the backing table of `s` to `b`, and the compaction
+/// deleted every row of `b` except the last one.
+#[test]
+fn checkpoint_created_before_vacuum_compacts_sequence_at_its_new_root_page() {
+    for passive in [false, true] {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("vacuum.db");
+        let path = path.to_str().unwrap();
+        let root_of = |conn: &Arc<Connection>, name: &str| {
+            let sql = format!("SELECT rootpage FROM sqlite_schema WHERE name = '{name}'");
+            get_rows(conn, &sql)[0][0].clone()
+        };
+        let sequence_values = "SELECT value FROM __turso_internal_seq_s ORDER BY value";
+        {
+            let db = open_vacuum_db(path, passive);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            for sql in [
+                "CREATE TABLE a(x)",
+                "CREATE TABLE b(x)",
+                "PRAGMA journal_mode = 'mvcc'",
+                "PRAGMA mvcc_checkpoint_threshold = -1",
+                "CREATE SEQUENCE s",
+                "INSERT INTO b VALUES (10), (20), (30)",
+                "DROP TABLE a",
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            let old_sequence_root = root_of(&conn, "__turso_internal_seq_s");
+            let (_other, mut pragma, io) =
+                pause_journal_mode_wal(&db, CheckpointYieldPoint::BeforePrepareCheckpoint.point());
+
+            conn.execute("VACUUM").unwrap();
+            assert_eq!(root_of(&conn, "b"), old_sequence_root);
+            conn.execute("INSERT INTO b VALUES (1)").unwrap();
+            for _ in 0..2 {
+                conn.execute("BEGIN CONCURRENT").unwrap();
+                conn.execute("SELECT nextval('s')").unwrap();
+                conn.execute("COMMIT").unwrap();
+            }
+            assert!(get_rows(&conn, sequence_values).len() > 1);
+            step_until_done(&mut pragma, &io, "PRAGMA journal_mode = 'wal'");
+        }
+
+        let db = open_vacuum_db(path, passive);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            get_rows(&conn, "SELECT rowid, x FROM b ORDER BY rowid"),
+            [(1, 10), (2, 20), (3, 30), (4, 1)]
+                .map(|(rowid, x)| vec![Value::from_i64(rowid), Value::from_i64(x)]),
+            "passive: {passive}"
+        );
+        assert_eq!(
+            get_rows(&conn, sequence_values),
+            vec![vec![Value::from_i64(2)]],
+            "passive: {passive}"
+        );
+        assert_integrity_ok(&conn);
+    }
+}
+
 /// Opens the database at `path` as `open_vacuum_db` does. On the first open, creates tables in which VACUUM moves `__turso_internal_mvcc_meta` from root page 4 to
 /// root page 3 and gives root page 4 to the empty table `e`, and checkpoints them.
 fn open_db_with_meta_table_after_user_tables(path: &str, passive: bool) -> Arc<Database> {

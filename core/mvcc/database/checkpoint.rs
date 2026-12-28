@@ -822,43 +822,43 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 .current_root_page(&table_id)
                 .map(|rp| rp as i64)
         };
-        Ok(self
-            .connection
-            .with_schema(self.database_id, |schema| {
-                crate::without_allocation_faults!(
-                    // Checkpoint has already written table/index rows by the time sequence
-                    // compaction setup runs. An injected fault here can abort before the
-                    // checkpoint reaches its normal pager cleanup/retry path.
-                    // TODO: make sequence compaction setup resumable before re-enabling
-                    // fault injection for this collection.
-                    schema
-                        .all_sequences()
-                        .filter(|(_, seq)| !seq.cycle)
-                        .filter_map(|(namespace, seq)| {
-                            let backing_name =
-                                crate::translate::sequence::sequence_backing_table_name(
-                                    &mangle_name(namespace, &seq.name),
-                                );
-                            let bt = schema.get_btree_table(NamespaceId::ROOT, &backing_name)?;
-                            let backing_root = resolve_root(bt.root_page)?;
-                            // Resolve the MVCC table_id once per sequence so the
-                            // per-row purge in `ScanDelete` doesn't re-scan
-                            // `table_id_to_rootpage` on every deletion. Uses the
-                            // schema-side root (pre-resolve) because
-                            // `get_table_id_from_root_page` already understands
-                            // the negative uncheckpointed-sentinel encoding.
-                            let table_id = self.mvstore.get_table_id_from_root_page(bt.root_page);
-                            Some(SeqCompaction {
-                                backing_root,
-                                backing_num_cols: bt.columns().len(),
-                                table_id,
-                                increment_positive: seq.increment_by >= 0,
-                            })
-                        })
-                        .try_collect()
-                )
-            })
-            .expect(ALLOC_ERR_MSG))
+        // Use the shared schema, not the connection's cache, which can have the root pages from
+        // before a VACUUM. Another table can own them now, and its rows would be deleted. A
+        // commit publishes its schema before `snapshot_ts` can include it, so the shared schema
+        // does not have a sequence that this checkpoint destroyed.
+        let schema = self.connection.clone_shared_schema(self.database_id);
+        Ok(crate::without_allocation_faults!(
+            // Checkpoint has already written table/index rows by the time sequence
+            // compaction setup runs. An injected fault here can abort before the
+            // checkpoint reaches its normal pager cleanup/retry path.
+            // TODO: make sequence compaction setup resumable before re-enabling
+            // fault injection for this collection.
+            schema
+                .all_sequences()
+                .filter(|(_, seq)| !seq.cycle)
+                .filter_map(|(namespace, seq)| {
+                    let backing_name = crate::translate::sequence::sequence_backing_table_name(
+                        &mangle_name(namespace, &seq.name),
+                    );
+                    let bt = schema.get_btree_table(NamespaceId::ROOT, &backing_name)?;
+                    let backing_root = resolve_root(bt.root_page)?;
+                    // Resolve the MVCC table_id once per sequence so the
+                    // per-row purge in `ScanDelete` doesn't re-scan
+                    // `table_id_to_rootpage` on every deletion. Uses the
+                    // schema-side root (pre-resolve) because
+                    // `get_table_id_from_root_page` already understands
+                    // the negative uncheckpointed-sentinel encoding.
+                    let table_id = self.mvstore.get_table_id_from_root_page(bt.root_page);
+                    Some(SeqCompaction {
+                        backing_root,
+                        backing_num_cols: bt.columns().len(),
+                        table_id,
+                        increment_positive: seq.increment_by >= 0,
+                    })
+                })
+                .try_collect()
+        )
+        .expect(ALLOC_ERR_MSG))
     }
 
     fn refresh_checkpoint_bounds(&mut self) {
