@@ -29,8 +29,11 @@ use crate::schema::{
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
+use crate::translate::alter::database_uses_mvcc;
 use crate::translate::catalog::CatalogContext;
-use crate::translate::collate::CollationSeq;
+use crate::translate::code::{
+    delete_index_entry, insert_row, open_read, open_write, rowid, Rows, TableCursor,
+};
 use crate::translate::delete::emit_delete_of_dropped_table;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::{
@@ -48,7 +51,7 @@ use crate::util::{
 };
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral},
+    to_u32, {Cookie, InsertFlags, Insn, RegisterOrLiteral},
 };
 use crate::{bail_error, bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
@@ -56,6 +59,7 @@ use crate::{Connection, Value, MAIN_DB_ID};
 use crate::ast;
 use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
+use turso_macros::vdbe;
 
 pub(super) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
@@ -2510,135 +2514,37 @@ pub(super) fn translate_drop_table(
             cursor_id: ephemeral_cursor_id,
             is_table: true,
         });
-        let if_not_label = program.allocate_label();
-        program.emit_insn(Insn::IfNot {
-            reg: table_name_and_root_page_register,
-            target_pc: if_not_label,
-            jump_if_null: true, //  jump anyway
-        });
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: sqlite_schema_cursor_id_1,
-            root_page: 1i64,
-            db: database_id,
-        });
-
-        let schema_column_0_register = program.alloc_register();
-        let schema_column_1_register = program.alloc_register();
-        let schema_column_2_register = program.alloc_register();
-        let moved_to_root_page_register = program.alloc_register(); //  the register that will contain the root page number the last root page is moved to
-        let schema_column_4_register = program.alloc_register();
-        let prev_root_page_register = program.alloc_register(); //  the register that will contain the root page number that the last root page was on before VACUUM
-        let _r14 = program.alloc_register(); //  Unsure why this register is allocated but putting it in here to make comparison with SQLite easier
-        let new_record_register = program.alloc_register();
-
-        //  Loop to copy over row id's from the schema table for rows that have the same root page as the one that was moved
-        let copy_schema_to_temp_table_loop_end_label = program.allocate_label();
-        let copy_schema_to_temp_table_loop = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: sqlite_schema_cursor_id_1,
-            pc_if_empty: copy_schema_to_temp_table_loop_end_label,
-        });
-        program.preassign_label_to_next_insn(copy_schema_to_temp_table_loop);
-        // start loop on schema table
-        program.emit_column_or_rowid(sqlite_schema_cursor_id_1, 3, prev_root_page_register);
-        // The label and Insn::Ne are used to skip over any rows in the schema table that don't have the root page that was moved
-        let next_label = program.allocate_label();
-        program.emit_insn(Insn::Ne {
-            lhs: prev_root_page_register,
-            rhs: table_name_and_root_page_register,
-            target_pc: next_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.emit_insn(Insn::RowId {
-            cursor_id: sqlite_schema_cursor_id_1,
-            dest: schema_row_id_register,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: ephemeral_cursor_id,
-            key_reg: schema_row_id_register,
-            record_reg: schema_data_register,
-            flag: InsertFlags::new(),
-            table_name: "scratch_table".into(),
-        });
-
-        program.preassign_label_to_next_insn(next_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: sqlite_schema_cursor_id_1,
-            pc_if_next: copy_schema_to_temp_table_loop,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(copy_schema_to_temp_table_loop_end_label);
-        // End loop to copy over row id's from the schema table for rows that have the same root page as the one that was moved
-
-        program.preassign_label_to_next_insn(if_not_label);
-
-        // 5. Open a write cursor to the schema table and re-insert the records placed in the ephemeral table but insert the correct root page now
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: sqlite_schema_cursor_id_1,
-            root_page: 1i64.into(),
-            db: database_id,
-        });
-
-        // Loop to copy over row id's from the ephemeral table and then re-insert into the schema table with the correct root page
-        let copy_temp_table_to_schema_loop_end_label = program.allocate_label();
-        let copy_temp_table_to_schema_loop = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: ephemeral_cursor_id,
-            pc_if_empty: copy_temp_table_to_schema_loop_end_label,
-        });
-        program.preassign_label_to_next_insn(copy_temp_table_to_schema_loop);
-        //  start loop on schema table
-        program.emit_insn(Insn::RowId {
-            cursor_id: ephemeral_cursor_id,
-            dest: schema_row_id_register,
-        });
-        //  the next_label and Insn::NotExists are used to skip patching any rows in the schema table that don't have the row id that was written to the ephemeral table
-        let next_label = program.allocate_label();
-        program.emit_insn(Insn::NotExists {
-            cursor: sqlite_schema_cursor_id_1,
-            rowid_reg: schema_row_id_register,
-            target_pc: next_label,
-        });
-        program.emit_column_or_rowid(sqlite_schema_cursor_id_1, 0, schema_column_0_register);
-        program.emit_column_or_rowid(sqlite_schema_cursor_id_1, 1, schema_column_1_register);
-        program.emit_column_or_rowid(sqlite_schema_cursor_id_1, 2, schema_column_2_register);
         let root_page = table.get_root_page()?;
-        program.emit_insn(Insn::Integer {
-            value: root_page,
-            dest: moved_to_root_page_register,
-        });
-        program.emit_column_or_rowid(sqlite_schema_cursor_id_1, 4, schema_column_4_register);
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(schema_column_0_register),
-            count: to_u32(5),
-            dest_reg: to_u32(new_record_register),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Delete {
-            cursor_id: sqlite_schema_cursor_id_1,
-            table_name: SQLITE_TABLEID.into(),
-            is_part_of_update: false,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: sqlite_schema_cursor_id_1,
-            key_reg: schema_row_id_register,
-            record_reg: new_record_register,
-            flag: InsertFlags::new(),
-            table_name: SQLITE_TABLEID.into(),
-        });
-
-        program.preassign_label_to_next_insn(next_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: ephemeral_cursor_id,
-            pc_if_next: copy_temp_table_to_schema_loop,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(copy_temp_table_to_schema_loop_end_label);
-        // End loop to copy over row id's from the ephemeral table and then re-insert into the schema table with the correct root page
+        let schema = TableCursor::new(
+            sqlite_schema_cursor_id_1,
+            database_uses_mvcc(connection, database_id),
+        );
+        let code = vdbe! {
+            // The destroy moved the last root page of the database to the
+            // page of the table. Put the rowids of the schema rows that
+            // have the old root page in the ephemeral table.
+            if reg(table_name_and_root_page_register) != 0 {
+                open_read(sqlite_schema_cursor_id_1, 1, database_id);
+                for row in sqlite_schema_cursor_id_1.scan() {
+                    if row[3] == reg(table_name_and_root_page_register) {
+                        insert_row(
+                            ephemeral_cursor_id,
+                            rowid(row),
+                            reg(schema_data_register),
+                            {InsertFlags::new()}
+                        );
+                    }
+                }
+            }
+            // 5. Give each of these schema rows the new root page.
+            open_write(sqlite_schema_cursor_id_1, 1, database_id);
+            for moved in ephemeral_cursor_id.scan() {
+                for entry in schema.row_at(rowid(moved)) {
+                    update entry to (entry[0], entry[1], entry[2], {root_page}, entry[4]) uncounted;
+                }
+            }
+        };
+        code.emit(program)?;
     }
 
     // If the dropped table had AUTOINCREMENT, clear its `sqlite_sequence` row.
@@ -2655,9 +2561,6 @@ pub(super) fn translate_drop_table(
         s.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
     }) {
         let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-        let seq_table_name_reg = program.alloc_register();
-        let dropped_table_name_reg = program.emit_string8_new_reg(mangled_name.clone());
-        program.mark_last_insn_constant();
 
         program.emit_insn(Insn::OpenWrite {
             cursor_id: seq_cursor_id,
@@ -2665,42 +2568,15 @@ pub(super) fn translate_drop_table(
             db: database_id,
         });
 
-        let end_loop_label = program.allocate_label();
-        let loop_start_label = program.allocate_label();
-
-        program.emit_insn(Insn::Rewind {
-            cursor_id: seq_cursor_id,
-            pc_if_empty: end_loop_label,
-        });
-
-        program.preassign_label_to_next_insn(loop_start_label);
-
-        program.emit_column_or_rowid(seq_cursor_id, 0, seq_table_name_reg);
-
-        let continue_loop_label = program.allocate_label();
-        program.emit_insn(Insn::Ne {
-            lhs: seq_table_name_reg,
-            rhs: dropped_table_name_reg,
-            target_pc: continue_loop_label,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: resolver.schema().ident_rules().collation(),
-        });
-
-        program.emit_insn(Insn::Delete {
-            cursor_id: seq_cursor_id,
-            table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-            is_part_of_update: false,
-        });
-
-        program.preassign_label_to_next_insn(continue_loop_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: seq_cursor_id,
-            pc_if_next: loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-
-        program.preassign_label_to_next_insn(end_loop_label);
+        let name_collation = resolver.schema().ident_rules().collation();
+        let code = vdbe! {
+            for row in seq_cursor_id.scan() {
+                if row[0] == {&mangled_name} collate name_collation.clone() {
+                    delete row;
+                }
+            }
+        };
+        code.emit(program)?;
     }
 
     // Clean up turso_cdc_version entry for the dropped table (if version table exists)
@@ -2726,9 +2602,6 @@ pub(super) fn translate_drop_table(
             .as_ref()
             .map(|index| program.alloc_cursor_index(None, index))
             .transpose()?;
-        let ver_table_name_reg = program.alloc_register();
-        let dropped_name_reg = program.emit_string8_new_reg(mangled_name.clone());
-        program.mark_last_insn_constant();
 
         program.emit_insn(Insn::OpenWrite {
             cursor_id: ver_cursor_id,
@@ -2743,67 +2616,32 @@ pub(super) fn translate_drop_table(
             });
         }
 
-        let end_ver_loop_label = program.allocate_label();
-        let ver_loop_start_label = program.allocate_label();
-
-        program.emit_insn(Insn::Rewind {
-            cursor_id: ver_cursor_id,
-            pc_if_empty: end_ver_loop_label,
-        });
-
-        program.preassign_label_to_next_insn(ver_loop_start_label);
-
-        program.emit_column_or_rowid(ver_cursor_id, 0, ver_table_name_reg);
-
-        let continue_ver_label = program.allocate_label();
+        let version_index_cursor = match (&version_index, ver_index_cursor_id) {
+            (Some(index), Some(cursor_id)) => {
+                turso_assert_eq!(index.columns.len(), 1);
+                turso_assert!(index.has_rowid);
+                turso_assert!(index.where_clause.is_none());
+                turso_assert!(index.columns[0].expr.is_none());
+                Some((cursor_id, index.columns[0].pos_in_table))
+            }
+            _ => None,
+        };
+        let name_collation = resolver.schema().ident_rules().collation();
         // The table can have one version row for each spelling of its name.
-        program.emit_insn(Insn::Ne {
-            lhs: ver_table_name_reg,
-            rhs: dropped_name_reg,
-            target_pc: continue_ver_label,
-            flags: CmpInsFlags::default(),
-            collation: resolver.schema().ident_rules().collation(),
-        });
-
-        if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {
-            turso_assert_eq!(index.columns.len(), 1);
-            turso_assert!(index.has_rowid);
-            turso_assert!(index.where_clause.is_none());
-            turso_assert!(index.columns[0].expr.is_none());
-
-            let index_key_reg = program.alloc_registers(2);
-            program.emit_column_or_rowid(
-                ver_cursor_id,
-                index.columns[0].pos_in_table,
-                index_key_reg,
-            );
-            program.emit_insn(Insn::RowId {
-                cursor_id: ver_cursor_id,
-                dest: index_key_reg + 1,
-            });
-            program.emit_insn(Insn::IdxDelete {
-                start_reg: index_key_reg,
-                num_regs: 2,
-                cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-        }
-
-        program.emit_insn(Insn::Delete {
-            cursor_id: ver_cursor_id,
-            table_name: crate::cdc::TURSO_CDC_VERSION_TABLE_NAME.into(),
-            is_part_of_update: false,
-        });
-
-        program.preassign_label_to_next_insn(continue_ver_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: ver_cursor_id,
-            pc_if_next: ver_loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-
-        program.preassign_label_to_next_insn(end_ver_loop_label);
+        let code = vdbe! {
+            for row in ver_cursor_id.scan() {
+                if row[0] == {&mangled_name} collate name_collation.clone() {
+                    if let Some((index_cursor_id, key_column)) = version_index_cursor {
+                        let mut key[2];
+                        key[0] = row[key_column];
+                        key[1] = rowid(row);
+                        delete_index_entry(index_cursor_id, key);
+                    }
+                    delete row;
+                }
+            }
+        };
+        code.emit(program)?;
     }
 
     // Drop the in-memory structures for the table

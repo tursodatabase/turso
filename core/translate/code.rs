@@ -94,6 +94,13 @@ pub(super) enum Stmt<'a> {
         source: Scan,
         body: Code<'a>,
     },
+    /// Runs `body` one time when the table has the row of `source`.
+    /// `row` is the name of that row in `body`.
+    Lookup {
+        row: &'static str,
+        source: RowAt<'a>,
+        body: Code<'a>,
+    },
     /// Runs `then` when `cond` is true. Runs `otherwise` when `cond` is
     /// false or NULL.
     If {
@@ -583,6 +590,30 @@ pub(super) fn fk_counter_is_zero<'a>(counter: FkCounterKind) -> Expr<'a> {
     }
 }
 
+/// Opens `cursor_id` for reads on the B-tree with the root page
+/// `root_page` in the database `db`.
+pub(super) fn open_read<'a>(cursor_id: CursorID, root_page: i64, db: usize) -> Code<'a> {
+    Code::op(vec![], move |_, _| {
+        Ok(Insn::OpenRead {
+            cursor_id,
+            root_page,
+            db,
+        })
+    })
+}
+
+/// Opens `cursor_id` for writes on the B-tree with the root page
+/// `root_page` in the database `db`.
+pub(super) fn open_write<'a>(cursor_id: CursorID, root_page: i64, db: usize) -> Code<'a> {
+    Code::op(vec![], move |_, _| {
+        Ok(Insn::OpenWrite {
+            cursor_id,
+            root_page: root_page.into(),
+            db,
+        })
+    })
+}
+
 /// Stores `record` as the row with the rowid `rowid` in the table of
 /// `cursor_id`.
 pub(super) fn insert_row<'a>(
@@ -682,22 +713,36 @@ impl PartialEq for Call<'_> {
 }
 
 /// What a `for` statement of the language repeats its body for.
-pub(crate) trait LoopSource {
+pub(crate) trait LoopSource<'a> {
     /// What the body gets: the row of a cursor, or an item of a Rust
     /// range.
     type Item;
 
     /// Builds the statement of the loop. `row` is the name of the loop
     /// variable, and `body` builds the code of the body.
-    fn build<'a>(self, row: &'static str, body: impl FnMut(Self::Item) -> Code<'a>) -> Stmt<'a>;
+    fn build(self, row: &'static str, body: impl FnMut(Self::Item) -> Code<'a>) -> Stmt<'a>;
 }
 
 /// A loop of the program over the rows of a cursor.
-impl LoopSource for Scan {
+impl<'a> LoopSource<'a> for Scan {
     type Item = Var;
 
-    fn build<'a>(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
         Stmt::Scan {
+            row,
+            source: self,
+            body: body(Var(row)),
+        }
+    }
+}
+
+/// The body runs one time when the row is in the table, and the program
+/// has no loop.
+impl<'a> LoopSource<'a> for RowAt<'a> {
+    type Item = Var;
+
+    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+        Stmt::Lookup {
             row,
             source: self,
             body: body(Var(row)),
@@ -707,10 +752,10 @@ impl LoopSource for Scan {
 
 /// A Rust loop: the code gets the body one time for each item, and the
 /// program has no loop.
-impl LoopSource for Range<usize> {
+impl<'a> LoopSource<'a> for Range<usize> {
     type Item = usize;
 
-    fn build<'a>(self, _row: &'static str, mut body: impl FnMut(usize) -> Code<'a>) -> Stmt<'a> {
+    fn build(self, _row: &'static str, mut body: impl FnMut(usize) -> Code<'a>) -> Stmt<'a> {
         let mut code = Code::new();
         for item in self {
             code.push(Stmt::Block(body(item)));
@@ -723,6 +768,22 @@ impl LoopSource for Range<usize> {
 pub(super) trait Rows {
     /// All the rows of the cursor, from the first row to the last row.
     fn scan(self) -> Scan;
+
+    /// The row of the table of the cursor that has the rowid `rowid`. It
+    /// is no row when the table has no such row.
+    fn row_at<'a>(self, rowid: impl Into<Expr<'a>>) -> RowAt<'a>
+    where
+        Self: Sized,
+    {
+        let Scan {
+            cursor_id, mvcc, ..
+        } = self.scan();
+        RowAt {
+            cursor_id,
+            mvcc,
+            rowid: rowid.into(),
+        }
+    }
 }
 
 impl Rows for CursorID {
@@ -760,6 +821,16 @@ pub(crate) struct Scan {
     reverse: bool,
     /// The loop stops after its first row.
     only_first: bool,
+}
+
+/// The row of a table that a `for` statement finds by its rowid.
+/// [Rows::row_at] makes one.
+#[derive(Debug)]
+pub(super) struct RowAt<'a> {
+    cursor_id: CursorID,
+    /// See [Scan::mvcc].
+    mvcc: Option<bool>,
+    rowid: Expr<'a>,
 }
 
 impl Scan {
@@ -857,7 +928,7 @@ enum Binding {
     },
     Row {
         cursor_id: CursorID,
-        /// See [ScanSource::mvcc].
+        /// See [Scan::mvcc].
         mvcc: Option<bool>,
     },
     /// Labels in [Lowering::labels], from `first`. `count` is `None` for a
@@ -921,6 +992,7 @@ impl Lowering<'_> {
                 self.value_into(value, dest, Hoist::No)?;
             }
             Stmt::Scan { row, source, body } => self.scan(row, source, body)?,
+            Stmt::Lookup { row, source, body } => self.lookup_row(row, source, body)?,
             Stmt::If {
                 cond,
                 then,
@@ -1212,6 +1284,32 @@ impl Lowering<'_> {
             });
         }
         self.program.preassign_label_to_next_insn(labels.end);
+        Ok(())
+    }
+
+    fn lookup_row(&mut self, row: &'static str, source: RowAt, body: Code) -> Result<()> {
+        let RowAt {
+            cursor_id,
+            mvcc,
+            rowid,
+        } = source;
+        let rowid_reg = self.value(rowid)?;
+        let end = self.program.allocate_label();
+        self.program.emit_insn(Insn::NotExists {
+            cursor: cursor_id,
+            rowid_reg,
+            target_pc: end,
+        });
+
+        self.bindings.push((row, Binding::Row { cursor_id, mvcc }));
+        // There is one row, so `continue` and `break` both leave the body.
+        self.loops.push(LoopLabels { next: end, end });
+        let body_result = self.block(body);
+        self.loops.pop();
+        self.bindings.pop();
+        body_result?;
+
+        self.program.preassign_label_to_next_insn(end);
         Ok(())
     }
 
@@ -1780,6 +1878,32 @@ mod tests {
             };
             assert_eq!(pc_if_empty, target_pc);
         }
+    }
+
+    #[test]
+    fn row_at_runs_its_body_for_the_row_with_the_rowid() {
+        let insns = lower_on_table(|cursor| {
+            let table = TableCursor::new(cursor, false);
+            vdbe! {
+                let id = 7;
+                for row in table.row_at(id) {
+                    update row to (row[0], "x");
+                }
+                open_read(cursor, 1, 0);
+            }
+        })
+        .unwrap();
+        let [Insn::Integer { value: 7, dest }, Insn::NotExists {
+            rowid_reg,
+            target_pc,
+            ..
+        }, Insn::Column { column: 0, .. }, Insn::String8 { .. }, Insn::MakeRecord { .. }, Insn::RowId { .. }, Insn::Insert { .. }, Insn::OpenRead { .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(dest, rowid_reg);
+        assert!(matches!(target_pc, BranchOffset::Label(_)));
     }
 
     #[test]
