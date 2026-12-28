@@ -1,6 +1,6 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::code::{column, count, next, rewind, Code};
+use crate::translate::code::{column, count, next, rewind, Code, Rows};
 use crate::vdbe::CursorID;
 use turso_macros::vdbe;
 
@@ -344,7 +344,7 @@ fn delete_stat_rows(
     index: Option<&Index>,
 ) -> Code<'static> {
     vdbe! {
-        for row in stat_cursor {
+        for row in stat_cursor.scan() {
             let tbl = row[0];
             if tbl == table_name || tbl == normalized_table_name {
                 if let Some(index) = index {

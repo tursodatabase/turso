@@ -10,7 +10,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::alter::database_uses_mvcc;
-use crate::translate::code::TableCursor;
+use crate::translate::code::{Rows, TableCursor};
 use crate::translate::emitter::Resolver;
 use crate::translate::schema::sqlite_schema_rows::{
     emit_automatic_index_rows, open_sqlite_schema_for_write,
@@ -379,7 +379,7 @@ fn emit_rename_autoincrement_backing_table_entry(
     // table is internal: its sql comes from the name of the sequence, and
     // user DDL does not change it, so the old sql needs no rewrite.
     let code = vdbe! {
-        for row in schema {
+        for row in schema.scan() {
             if row[1] == &old_backing_name {
                 update row to (row[0], new_backing_name, new_backing_name, row[3], &new_backing_sql);
             }
@@ -414,7 +414,7 @@ fn emit_rename_sqlite_sequence_entry(
     // The write is the bookkeeping of the engine, so it is not a change
     // that `changes()` counts.
     let code = vdbe! {
-        for row in sequences {
+        for row in sequences.scan() {
             let name = row[0];
             if name == written_old_table_name || name == old_table_name_norm {
                 update row to (new_table_name, row[1]) uncounted;
