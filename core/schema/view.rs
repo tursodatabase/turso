@@ -1530,7 +1530,9 @@ pub(crate) fn columns_of_view(
 }
 
 /// The tables `select` reads, each with the namespace it is written
-/// with, if any. A name that is a CTE of the select is not a table.
+/// with, if any: the tables of its FROM clauses, and the table of each
+/// `x IN t`, which SQLite reads as `x IN (SELECT * FROM t)`. A name that is
+/// a CTE of the select is not a table.
 pub fn referenced_tables(
     rules: &dyn IdentRules,
     select: &ast::Select,

@@ -20,6 +20,28 @@ expect error {
     view cannot reference table in attached database: aux.categories
 }
 
+# SQLite reads `x IN t` as `x IN (SELECT * FROM t)`, so a view cannot read a
+# table of another database after IN either.
+test cross-db-view-rejected-in-table {
+    CREATE TABLE items (id INTEGER, category_id INTEGER);
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.ids (id INTEGER);
+    CREATE VIEW filtered_items AS SELECT * FROM items WHERE id IN aux.ids;
+}
+expect error {
+    view cannot reference table in attached database: aux.ids
+}
+
+test cross-db-view-rejected-in-table-in-a-subquery {
+    CREATE TABLE items (id INTEGER, category_id INTEGER);
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.ids (id INTEGER);
+    CREATE VIEW filtered_items AS SELECT (SELECT 1 IN aux.ids) FROM items;
+}
+expect error {
+    view cannot reference table in attached database: aux.ids
+}
+
 test cross-db-view-rejected-exists {
     CREATE TABLE logs (id INTEGER, ref_id INTEGER);
     ATTACH ':memory:' AS aux;

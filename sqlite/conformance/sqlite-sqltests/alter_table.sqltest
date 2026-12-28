@@ -2749,6 +2749,21 @@ expect error {
     error in trigger trig_invalid_temp_drop: no such table: missing_main_tbl_drop
 }
 
+# SQLite reads `x IN t` as `x IN (SELECT * FROM t)`. So a trigger that reads a
+# dropped table after IN stops ALTER TABLE too, as one that reads it in FROM
+# does.
+test alter-table-refuses-temp-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TEMP TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: q
+}
+
 # As in SQLite, DROP COLUMN checks the upsert of an INSERT of a trigger: its
 # conflict target and the SET and WHERE of its DO UPDATE. They read the
 # columns of the table of the INSERT, of the row `excluded`, and NEW and OLD.

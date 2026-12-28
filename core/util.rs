@@ -1730,12 +1730,14 @@ pub trait AstVisitor {
     /// leaves out its sub-expressions and the subqueries in them.
     fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl>;
 
-    /// Every table a FROM clause names.
+    /// Every table a FROM clause names, and the table of each `x IN t`,
+    /// which SQLite reads as `x IN (SELECT * FROM t)`.
     fn table(&mut self, _name: &ast::QualifiedName) -> Result<()> {
         Ok(())
     }
 
-    /// Every table-valued function a FROM clause calls.
+    /// Every table-valued function a FROM clause calls, and the function of
+    /// each `x IN f(..)`, which SQLite reads as `x IN (SELECT * FROM f(..))`.
     fn table_function(&mut self, _name: &ast::QualifiedName) -> Result<()> {
         Ok(())
     }
@@ -2579,6 +2581,26 @@ fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut V) 
                         return Ok(WalkControl::SkipChildren);
                     }
                     visit_select(rhs, visitor)?;
+                }
+                ast::Expr::InTable { lhs, rhs, args, .. } => {
+                    // As for `IN (SELECT ...)`, name resolution reaches the
+                    // left operand before the table, and the arguments of a
+                    // function after it, as the FROM clause of the SELECT.
+                    let resolve_order = visitor.resolve_from_before_columns();
+                    if resolve_order {
+                        visit_expr_with_subqueries(lhs, visitor)?;
+                    }
+                    if args.is_empty() {
+                        visitor.table(rhs)?;
+                    } else {
+                        visitor.table_function(rhs)?;
+                    }
+                    if resolve_order {
+                        for arg in args {
+                            visit_expr_with_subqueries(arg, visitor)?;
+                        }
+                        return Ok(WalkControl::SkipChildren);
+                    }
                 }
                 _ => {}
             }
