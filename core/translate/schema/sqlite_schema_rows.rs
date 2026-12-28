@@ -1,10 +1,10 @@
 //! Bytecode that writes rows of `sqlite_schema`, and the schema that its rows describe.
 
 use crate::ast;
-use crate::dialect::catalog::{StateRows, StoredSchema};
+use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
     AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
-    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, DropIndex,
+    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, Dialect, DropIndex,
     DropSequence, DropTable, DropTrigger, DropView, SchemaStateRow, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -26,7 +26,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{turso_assert, CaptureDataChangesExt, Connection, Result};
+use crate::{turso_assert, CaptureDataChangesExt, Connection, Result, SymbolTable};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
 /// with the SQL text that creates it.
@@ -100,6 +100,41 @@ impl Catalog for SqliteCatalog {
         Ok(())
     }
 
+    /// Builds the object from the text of `row`, which `dialect` reads.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &StoredSchemaRow<'_>,
+        syms: &SymbolTable,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        schema.handle_schema_row(
+            row.kind,
+            row.name,
+            row.table_name,
+            row.root_page,
+            row.definition,
+            syms,
+            unbuilt,
+            resolve_attached_db,
+            dialect,
+        )
+    }
+
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()> {
+        schema.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
+    }
+
     /// Builds each object from the text of its row, which the dialect of `connection`
     /// reads.
     fn build_schema(
@@ -149,19 +184,17 @@ impl Catalog for SqliteCatalog {
                 ))
         };
         for row in stored.rows {
-            fresh.handle_schema_row(
-                row.kind,
-                row.name,
-                row.table_name,
-                row.root_page,
-                row.definition,
+            catalog.add_stored_row(
+                &mut fresh,
+                row,
                 &syms,
                 &mut unbuilt,
                 &attached_resolver,
                 dialect.as_ref(),
             )?;
         }
-        fresh.populate_views_then_indices(
+        catalog.build_views_and_indexes(
+            &mut fresh,
             &dialect,
             &syms,
             unbuilt,

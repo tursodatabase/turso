@@ -282,7 +282,7 @@ pub(crate) struct StoredSchemaScope {
 
 /// Who gets the error when [Schema::bind_schema_expressions] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoredBindFailure {
+pub enum StoredBindFailure {
     /// A schema load. The schema is malformed.
     OfLoad,
     /// A schema change. The dialect picks the error
@@ -2259,12 +2259,15 @@ impl Schema {
                     // to consult. Any `CREATE TEMP TRIGGER ... ON aux.x` row
                     // maps to `Some(INVALID_DB_ID)` until a connection-scoped
                     // reparse runs with a real resolver.
-                    self.handle_schema_row(
-                        &ty,
-                        &name,
-                        &table_name,
-                        root_page,
-                        sql,
+                    dialect.catalog().add_stored_row(
+                        self,
+                        &crate::dialect::StoredSchemaRow {
+                            kind: &ty,
+                            name: &name,
+                            table_name: &table_name,
+                            root_page,
+                            definition: sql,
+                        },
                         syms,
                         unbuilt,
                         &|_| None,
@@ -2407,7 +2410,8 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    self.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        self,
                         dialect,
                         syms,
                         unbuilt,
