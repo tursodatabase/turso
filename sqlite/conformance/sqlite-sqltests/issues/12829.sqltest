@@ -3,6 +3,7 @@
 
 @database :temp:
 
+@backend rust
 test issue-12829 {
     CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE ON CONFLICT IGNORE, e);
     CREATE UNIQUE INDEX ie ON t(e);

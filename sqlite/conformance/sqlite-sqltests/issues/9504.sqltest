@@ -4,6 +4,7 @@
 @database :temp:
 
 @skip-if sqlite "Turso-only feature"
+@backend rust
 test issue-9504 {
     CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);
     INSERT INTO posts (title) VALUES ('a'), ('b');
