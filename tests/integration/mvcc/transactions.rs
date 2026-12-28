@@ -1356,6 +1356,40 @@ fn test_gc_incremental_concurrent_is_safe() {
     );
 }
 
+/// An UPDATE that keeps an index key deletes the B-tree entry and inserts it again. Only the
+/// deleted version is in the B-tree.
+#[test]
+fn test_update_that_keeps_index_key_adds_no_btree_resident_version() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_k ON t(k)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("UPDATE t SET k = k").unwrap();
+
+    let versions: Vec<(bool, bool)> = db
+        .get_mvcc_store()
+        .index_rows
+        .iter()
+        .flat_map(|index| {
+            index
+                .value()
+                .iter()
+                .flat_map(|entry| {
+                    let versions = entry.value().read();
+                    versions
+                        .iter()
+                        .map(|rv| (rv.end().is_some(), rv.btree_resident))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(versions, [(true, true), (false, false)]);
+}
+
 /// Index chains are swept by their own bounded, resumable cursor
 /// (`gc_index_cursor`), just like table rows — a single huge index can't force
 /// an unbounded pass. Aborted index garbage (Rule 1) is reclaimable

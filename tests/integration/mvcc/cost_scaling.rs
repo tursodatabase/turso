@@ -2893,6 +2893,24 @@ fn test_unique_index_probes_in_key_order_do_not_seek_again() {
     );
 }
 
+/// An insert probes the rowid and each UNIQUE index once. It adds an index entry by key,
+/// without a seek.
+#[test]
+fn test_index_insert_does_not_seek() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(
+        &conn,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, k INT)",
+    );
+    run(&conn, "CREATE INDEX t_k ON t(k)");
+    run(&conn, "INSERT INTO t VALUES (1, 1, 1)");
+    run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+    let (_, work) = run_measured(&conn, "INSERT INTO t VALUES (2, 2, 2)", &[]);
+    assert_eq!((work.mvcc_seeks, work.btree_seeks), (2, 2), "{work:?}");
+}
+
 /// When every row of a table is hidden, the first rowid allocation in a process reads the
 /// last row (there is none) and then steps forward. The step must not walk all the hidden
 /// rows again from the other end.
