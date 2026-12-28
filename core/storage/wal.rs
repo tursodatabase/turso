@@ -4447,13 +4447,10 @@ impl Wal for WalFile {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode)
             .inspect_err(|e| {
                 tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                // Drop the pages that the failed checkpoint read. Otherwise the
-                // next checkpoint of this connection writes these old page
-                // images to the database file.
-                if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
-                    oc.reset();
-                }
+                // Also drop the pages that the failed checkpoint read.
+                // Otherwise the next checkpoint of this connection writes
+                // these old page images to the database file.
+                self.abort_checkpoint();
             })
     }
 
@@ -4472,11 +4469,9 @@ impl Wal for WalFile {
         )
         .inspect_err(|e| {
             tracing::debug!("WAL checkpoint failed: {e}");
-            let _ = self.checkpoint_guard.write().take();
-            // Drop the pages that the failed checkpoint read. See `checkpoint`.
-            if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
-                oc.reset();
-            }
+            // Also drop the pages that the failed checkpoint read. See
+            // `checkpoint`.
+            self.abort_checkpoint();
         })
     }
 

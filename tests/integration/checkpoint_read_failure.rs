@@ -1,110 +1,17 @@
 //! Checkpoint with a WAL read that fails.
 //!
-//! [`ReadFailIo`] stores files in memory and, when armed, fails one read of
-//! the WAL file when the read is issued. A checkpoint that fails must not keep
-//! the pages that it collected for its next write batch: a later checkpoint of
-//! the same connection would write those old pages over newer data in the
-//! database file.
+//! [`UnreliableIo::fail_next_read`] fails one read of the WAL file when the
+//! read is issued. A checkpoint that fails must not keep the pages that it
+//! collected for its next write batch: a later checkpoint of the same
+//! connection would write those old pages over newer data in the database
+//! file.
 
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
-    Database, DatabaseOpts, File, OpenFlags, SessionRole, IO,
-};
+use turso_core::{ConnectOpts, Connection, Database, DatabaseOpts, OpenFlags, SessionRole};
 use turso_sqlite::SqliteDialect;
 
-struct ReadFailIo {
-    inner: Arc<dyn IO>,
-    wal_path: String,
-    /// Number of WAL reads to let through before one read fails. A negative
-    /// value disarms the injection.
-    reads_before_failure: Arc<AtomicI64>,
-}
-
-#[turso_macros::delegate(to = *self.inner)]
-impl Clock for ReadFailIo {}
-
-impl IO for ReadFailIo {
-    fn open_file(
-        &self,
-        path: &str,
-        flags: OpenFlags,
-        direct: bool,
-    ) -> turso_core::Result<Arc<dyn File>> {
-        let inner = self.inner.open_file(path, flags, direct)?;
-        let counter = (path == self.wal_path).then(|| self.reads_before_failure.clone());
-        Ok(Arc::new(ReadFailFile { inner, counter }))
-    }
-    fn remove_file(&self, path: &str) -> turso_core::Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn step(&self) -> turso_core::Result<()> {
-        self.inner.step()
-    }
-    fn cancel(&self, completions: &[Completion]) -> turso_core::Result<()> {
-        self.inner.cancel(completions)
-    }
-    fn drain_completions(&self, completions: &[Completion]) -> turso_core::Result<()> {
-        self.inner.drain_completions(completions)
-    }
-    fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
-        self.inner.file_id(path)
-    }
-    fn fill_bytes(&self, dest: &mut [u8]) {
-        self.inner.fill_bytes(dest)
-    }
-    fn generate_random_number(&self) -> i64 {
-        self.inner.generate_random_number()
-    }
-}
-
-struct ReadFailFile {
-    inner: Arc<dyn File>,
-    /// Set for the WAL file only.
-    counter: Option<Arc<AtomicI64>>,
-}
-
-impl File for ReadFailFile {
-    fn lock_file(&self, exclusive: bool) -> turso_core::Result<()> {
-        self.inner.lock_file(exclusive)
-    }
-    fn unlock_file(&self) -> turso_core::Result<()> {
-        self.inner.unlock_file()
-    }
-    fn pread(&self, pos: u64, c: Completion) -> turso_core::Result<Completion> {
-        if let Some(counter) = &self.counter {
-            if counter.load(Ordering::SeqCst) >= 0 && counter.fetch_sub(1, Ordering::SeqCst) == 0 {
-                // The read fails when it is issued, not in its completion.
-                return Err(turso_core::LimboError::CompletionError(
-                    CompletionError::IOError(
-                        std::io::ErrorKind::Other,
-                        "injected WAL read failure",
-                    ),
-                ));
-            }
-        }
-        self.inner.pread(pos, c)
-    }
-    fn pwrite(
-        &self,
-        pos: u64,
-        buffer: Arc<Buffer>,
-        c: Completion,
-    ) -> turso_core::Result<Completion> {
-        self.inner.pwrite(pos, buffer, c)
-    }
-    fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
-        self.inner.sync(c, sync_type)
-    }
-    fn truncate(&self, len: u64, c: Completion) -> turso_core::Result<Completion> {
-        self.inner.truncate(len, c)
-    }
-    fn size(&self) -> turso_core::Result<u64> {
-        self.inner.size()
-    }
-}
+use crate::unreliable_io::UnreliableIo;
 
 fn query_text(conn: &Arc<Connection>, sql: &str) -> anyhow::Result<Vec<String>> {
     let mut stmt = conn.prepare(sql)?;
@@ -130,14 +37,9 @@ fn wal_checkpoint(conn: &Arc<Connection>, mode: &str) -> anyhow::Result<i64> {
 #[test]
 fn failed_checkpoint_read_does_not_leave_stale_pages_for_next_checkpoint() -> anyhow::Result<()> {
     let db_path = "checkpoint-read-failure.db".to_string();
-    let reads_before_failure = Arc::new(AtomicI64::new(-1));
-    let io = Arc::new(ReadFailIo {
-        inner: Arc::new(turso_core::MemoryIO::new()),
-        wal_path: format!("{db_path}-wal"),
-        reads_before_failure: reads_before_failure.clone(),
-    });
+    let io = Arc::new(UnreliableIo::new());
     let db = Database::open_file_with_flags(
-        io,
+        io.clone(),
         &db_path,
         OpenFlags::default(),
         DatabaseOpts::new(),
@@ -170,13 +72,12 @@ fn failed_checkpoint_read_does_not_leave_stale_pages_for_next_checkpoint() -> an
         vec!["a1".to_string()]
     );
 
-    reads_before_failure.store(0, Ordering::SeqCst);
+    io.fail_next_read(&format!("{db_path}-wal"));
     let busy = wal_checkpoint(&checkpointer, "TRUNCATE")?;
     assert!(
-        reads_before_failure.load(Ordering::SeqCst) < 0,
+        !io.read_failure_pending(),
         "the injected WAL read failure did not happen"
     );
-    reads_before_failure.store(-1, Ordering::SeqCst);
     assert_eq!(busy, 1, "the checkpoint must fail when a WAL read fails");
 
     // Another connection writes a newer version of the page of a and copies
