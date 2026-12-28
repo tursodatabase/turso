@@ -2505,7 +2505,13 @@ expect {
     public
 }
 
-@compat-gap "function:pg_backend_pid"
+test backend-pid-is-positive-and-stays-the-same {
+    SELECT pg_backend_pid() > 0, pg_backend_pid() = pg_backend_pid();
+}
+expect {
+    t|t
+}
+
 test check-constraint-calls-an-integer-function {
     CREATE TABLE check_pid (pid int CHECK (pid = pg_backend_pid()));
     INSERT INTO check_pid VALUES (pg_backend_pid());
@@ -2513,10 +2519,6 @@ test check-constraint-calls-an-integer-function {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    function pg_backend_pid\(\) is not supported
 }
 
 test timestamptz-column-compares-with-now {

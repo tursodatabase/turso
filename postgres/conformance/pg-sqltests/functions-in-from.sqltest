@@ -196,15 +196,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:json_to_record"
 test json-to-record-with-a-column-of-a-domain-type {
     SELECT * FROM json_to_record('{"a":1}') AS x(a int, b information_schema.cardinal_number);
 }
 expect {
     1|
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A function in FROM sees the start times of its statement, the same as the
 # select list of the statement.
