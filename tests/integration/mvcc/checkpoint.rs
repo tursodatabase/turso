@@ -7185,6 +7185,43 @@ fn vacuum_returns_busy_while_passive_checkpoint_collects_rows() {
     assert_integrity_ok(&conn);
 }
 
+/// With the passive checkpoint, a transaction does not hold the blocking checkpoint lock.
+/// VACUUM must still find it, return Busy, and release all that it took.
+#[test]
+fn vacuum_returns_busy_while_transaction_is_open_with_passive_checkpoint() {
+    for begin in ["BEGIN", "BEGIN CONCURRENT"] {
+        for sql in ["SELECT * FROM b", "INSERT INTO b VALUES (2)"] {
+            let temp_dir = tempfile::TempDir::new().unwrap();
+            let path = temp_dir.path().join("vacuum.db");
+            let db = open_db_with_meta_table_after_user_tables(path.to_str().unwrap(), true);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("INSERT INTO b VALUES (1)").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let other = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            other.execute(begin).unwrap();
+            get_rows(&other, sql);
+
+            let result = conn.execute("VACUUM");
+            assert!(
+                matches!(result, Err(LimboError::Busy)),
+                "{begin}; {sql}: VACUUM must return Busy, got {result:?}"
+            );
+            other.execute("COMMIT").unwrap();
+            let rows = get_rows(&conn, "SELECT x FROM b ORDER BY x");
+
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute("VACUUM").unwrap();
+            assert_eq!(rows.len(), if sql.starts_with("INSERT") { 2 } else { 1 });
+            assert_eq!(get_rows(&other, "SELECT x FROM b ORDER BY x"), rows);
+            assert_integrity_ok(&conn);
+        }
+    }
+}
+
 /// A checkpoint created before VACUUM must not compact a sequence at its old root page.
 /// VACUUM gives the old root page of the backing table of `s` to `b`, and the compaction
 /// deleted every row of `b` except the last one.

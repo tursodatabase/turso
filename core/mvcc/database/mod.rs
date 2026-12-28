@@ -5231,24 +5231,34 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Acquire MVCC's stop-the-world gate for VACUUM.
     ///
-    /// This is the same lock used by MVCC checkpointing. All MVCC transactions
-    /// hold it in read mode for their whole lifetime, so acquiring it in write
-    /// mode proves there are no active MVCC transactions and prevents new ones
-    /// from starting until VACUUM releases it.
+    /// While VACUUM holds the gate, no MVCC transaction is active, none can
+    /// start, and no checkpoint runs. Returns `Busy` if a transaction or a
+    /// checkpoint is active.
+    ///
+    /// The gate takes the same lock as MVCC checkpointing. Transactions hold
+    /// that lock in read mode for their whole lifetime, but not with the
+    /// passive checkpoint. For them, the gate reads `txs` and claims
+    /// `checkpoint_gate` under the clock lock, where each transaction begins.
     pub(crate) fn try_begin_vacuum_gate(&self) -> Result<()> {
         if !self.blocking_checkpoint_lock.write() {
             return Err(LimboError::Busy);
         }
-        // A passive checkpoint does not hold the lock while it collects rows. It keeps the
-        // table ids it read before, and VACUUM changes them.
-        if !self.try_claim_checkpoint_gate(CheckpointGate::Vacuum) {
+        let mut has_active_tx = false;
+        let mut claimed = false;
+        self.clock.get_timestamp(|_| {
+            has_active_tx = !self.txs.is_empty();
+            // A passive checkpoint does not hold the lock while it collects rows. It keeps the
+            // table ids it read before, and VACUUM changes them.
+            claimed = !has_active_tx && self.try_claim_checkpoint_gate(CheckpointGate::Vacuum);
+        });
+        turso_assert!(
+            !has_active_tx || self.uses_passive_checkpoint(),
+            "MVCC vacuum gate acquired while transactions are still active"
+        );
+        if !claimed {
             self.blocking_checkpoint_lock.unlock();
             return Err(LimboError::Busy);
         }
-        turso_assert!(
-            self.txs.is_empty(),
-            "MVCC vacuum gate acquired while transactions are still active"
-        );
         Ok(())
     }
 
@@ -5274,6 +5284,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn release_checkpoint_gate(&self) {
         self.checkpoint_gate
             .store(CheckpointGate::Free as u8, Ordering::Release);
+    }
+
+    /// Whether VACUUM runs. A begin calls this under the clock lock before it adds its
+    /// transaction to `txs`, because VACUUM claims the gate under the same lock.
+    fn is_vacuum_running(&self) -> bool {
+        self.checkpoint_gate.load(Ordering::Acquire) == CheckpointGate::Vacuum as u8
     }
 
     /// Runs [`Self::reset_after_vacuum`] while holding the vacuum gate, as
@@ -6746,7 +6762,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             pager.mvcc_refresh_if_db_changed();
             let read_mark = WalPos::from_pair(pager.wal_pos());
             let mut schema_stale = false;
+            let mut vacuum_running = false;
             let begin_ts = self.clock.get_timestamp(|ts| {
+                if self.is_vacuum_running() {
+                    vacuum_running = true;
+                    return;
+                }
                 let schema_generation = self.schema_generation();
                 if expected_schema_generation.is_some_and(|exp| exp != schema_generation) {
                     schema_stale = true;
@@ -6760,8 +6781,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
                 });
             });
-            if schema_stale {
+            if schema_stale || vacuum_running {
                 unlock_checkpoint_guard();
+                if vacuum_running {
+                    return Err(LimboError::Busy);
+                }
                 return Err(LimboError::SchemaUpdated);
             }
             if acquires_checkpoint_guard {
@@ -6972,7 +6996,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let read_mark = WalPos::from_pair(pager.wal_pos());
         let mut schema_stale = false;
         let mut schema_change_unpublished = false;
+        let mut vacuum_running = false;
         let begin_ts = self.clock.get_timestamp(|ts| {
+            if self.is_vacuum_running() {
+                vacuum_running = true;
+                return;
+            }
             // Capture header (cookie) + schema_generation INSIDE the clock so they are
             // consistent with the root map at insert time: a passive publish runs under this
             // same clock, so it cannot interleave between this capture and the insert.
@@ -6999,11 +7028,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
             });
         });
-        if schema_stale || schema_change_unpublished {
+        if schema_stale || schema_change_unpublished || vacuum_running {
             if !passive {
                 self.blocking_checkpoint_lock.unlock();
             }
-            if schema_change_unpublished {
+            if schema_change_unpublished || vacuum_running {
                 return Err(LimboError::Busy);
             }
             return Err(LimboError::SchemaUpdated);
