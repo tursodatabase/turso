@@ -1,7 +1,7 @@
 //! PostgreSQL's errors for the statements that every dialect refuses.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
-use turso_core::dialect::{Refusal, SelfReference};
+use turso_core::dialect::{DropOfColumnReason, Refusal, SelfReference};
 use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -159,5 +159,44 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             ),
             None,
         ),
+        // FIXME(pg-drop-column-constraints): PostgreSQL drops each constraint and index of
+        // the table that uses the column (ATExecDropColumn in tablecmds.c deletes the column
+        // and what depends on it with DEPENDENCY_AUTO), and it accepts a table with no
+        // columns or with only generated columns. Core keeps the constraint or index, and
+        // needs one column that is not generated, so it refuses the drop.
+        Refusal::DropOfColumn {
+            table,
+            column,
+            reason,
+        } => {
+            let reason = match reason {
+                DropOfColumnReason::OnlyColumn => "the table has no other column".to_string(),
+                DropOfColumnReason::OnlyGeneratedColumnsLeft => {
+                    "each other column of the table is a generated column".to_string()
+                }
+                DropOfColumnReason::PrimaryKey => {
+                    "the primary key of the table uses the column".to_string()
+                }
+                DropOfColumnReason::Unique => {
+                    "a UNIQUE constraint of the table uses the column".to_string()
+                }
+                DropOfColumnReason::IndexKey { index, .. }
+                | DropOfColumnReason::IndexExpression { index }
+                | DropOfColumnReason::PartialIndexWhere { index } => {
+                    format!("the index \"{index}\" uses the column")
+                }
+                DropOfColumnReason::Check => {
+                    "a CHECK constraint of the table uses the column".to_string()
+                }
+            };
+            sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "DROP COLUMN of column \"{column}\" of table \"{table}\" is not supported: \
+                     {reason}"
+                ),
+                None,
+            )
+        }
     }
 }

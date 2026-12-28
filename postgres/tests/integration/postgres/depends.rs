@@ -313,3 +313,78 @@ fn a_refused_drop_names_the_column_after_another_column_is_dropped(db: TempDatab
         "default value for column c of table d depends on sequence s"
     );
 }
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_each_object_that_uses_it(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE POLICY first ON p USING (a = 1)",
+        "CREATE POLICY second ON p USING ((SELECT a) = 2)",
+        // The CHECK constraint, the primary key and the index have their own refusals,
+        // which must not hide the generated columns.
+        "CREATE TABLE g (a int PRIMARY KEY, b int, x int GENERATED ALWAYS AS (a + 1) STORED, \
+         y int GENERATED ALWAYS AS (a * 2) STORED, CHECK (a < b))",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE p DROP COLUMN a"),
+        "policy first on table p depends on column a of table p\n\
+         policy second on table p depends on column a of table p"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE g DROP COLUMN a"),
+        "column x of table g depends on column a of table g\n\
+         column y of table g depends on column a of table g"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_a_foreign_key_with_the_other_objects(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE m (a int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (a * 2) STORED)",
+        "CREATE TABLE mc (x int REFERENCES m (a))",
+        // PostgreSQL drops a foreign key of the table on itself with the column, so the
+        // key must not hide the policy.
+        "CREATE TABLE s (a int UNIQUE REFERENCES s (a), b int)",
+        "CREATE POLICY q ON s USING (a = 1)",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE m DROP COLUMN a"),
+        "column g of table m depends on column a of table m\n\
+         constraint mc_x_fkey on table mc depends on column a of table m"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE s DROP COLUMN a"),
+        "policy q on table s depends on column a of table s"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_an_object_that_uses_it_after_a_constant(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        // PostgreSQL's planner removes the comparison, but pg_depend has its column.
+        "CREATE TABLE t (b int PRIMARY KEY, c int, \
+         g bool GENERATED ALWAYS AS (false AND b = 1) STORED)",
+        "CREATE TABLE p (b int, c int)",
+        "CREATE POLICY q ON p USING (true OR (false AND b = 1))",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE t DROP COLUMN b"),
+        "column g of table t depends on column b of table t"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE p DROP COLUMN b"),
+        "policy q on table p depends on column b of table p"
+    );
+}

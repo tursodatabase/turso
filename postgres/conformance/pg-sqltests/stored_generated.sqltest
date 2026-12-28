@@ -411,7 +411,40 @@ test stored-generated-column-drop-referenced-column {
     ALTER TABLE t DROP COLUMN a;
 }
 @sqlstate 2BP01
-expect error {}
+expect error {
+    cannot drop column a of table t because other objects depend on it
+}
+
+# The CHECK constraint has its own refusal, which must not hide the generated column.
+test stored-generated-column-drop-referenced-column-in-check {
+    CREATE TABLE t (a int, x int, b int GENERATED ALWAYS AS (a * 2) STORED, CHECK (a < x));
+    ALTER TABLE t DROP COLUMN a;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column a of table t because other objects depend on it
+}
+
+# PostgreSQL's planner removes the comparison after `false AND`, but the generated
+# column still uses its column.
+test stored-generated-column-drop-column-read-after-a-constant {
+    CREATE TABLE t (b int, c int, g bool GENERATED ALWAYS AS (false AND b = 1) STORED);
+    ALTER TABLE t DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table t because other objects depend on it
+}
+
+# The primary key has its own refusal, which must not hide the generated column.
+test stored-generated-column-drop-primary-key-column-read-after-a-constant {
+    CREATE TABLE t (b int PRIMARY KEY, c int, g bool GENERATED ALWAYS AS (false AND b = 1) STORED);
+    ALTER TABLE t DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table t because other objects depend on it
+}
 
 # PostgreSQL's planner removes the comparison after `false AND`, but the catalog keeps the
 # expression as written.

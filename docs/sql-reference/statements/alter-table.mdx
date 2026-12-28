@@ -90,6 +90,8 @@ A column rename fails if:
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
+Through the PostgreSQL frontend, a rename of a column that a row-level security policy uses fails with SQLSTATE `0A000` (feature not supported). PostgreSQL renames the column in the policy too.
+
 ### Example
 
 ```sql
@@ -216,6 +218,11 @@ A column cannot be dropped if any of the following conditions are true:
 When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
+
+Through the PostgreSQL frontend, `DROP COLUMN` fails with these SQLSTATEs:
+
+- `2BP01` (dependent objects still exist), when an object that the statement does not drop uses the column: a generated column, a row-level security policy, or a foreign key of another table. The message is that of PostgreSQL, and the DETAIL names the objects.
+- `0A000` (feature not supported), when PostgreSQL drops the column but Turso cannot: the column is in the primary key or in a `UNIQUE` constraint, an index uses the column, a `CHECK` constraint of the table or of another column reads the column, the table has no other column, or each other column of the table is a generated column. The message gives the reason. `DROP COLUMN ... CASCADE` fails with `0A000` too.
 
 ### Examples
 
