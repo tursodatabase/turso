@@ -2,7 +2,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied, Reason}
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
 };
-use turso_pg_catalog::errcodes::*;
+use turso_pg_parser::errcodes::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -175,7 +175,7 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
 /// ends it.
 pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
     sqlstate_error(
-        turso_pg_catalog::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
+        turso_pg_parser::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of transaction block",
         None,
     )

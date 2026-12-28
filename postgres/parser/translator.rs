@@ -3,15 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
-use crate::pg_query;
-use crate::policy_condition::written_condition;
-use crate::ParseError;
-use pg_query::protobuf::JoinType as PgJoinType;
-use pg_query::{NodeRef, ParseResult};
-use turso_ast as ast;
-use turso_ast::GroupBy;
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_OBJECT_DEFINITION,
@@ -20,6 +12,14 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
+use crate::policy_condition::written_condition;
+use crate::ParseError;
+use pg_query::protobuf::JoinType as PgJoinType;
+use pg_query::{NodeRef, ParseResult};
+use turso_ast as ast;
+use turso_ast::GroupBy;
 
 mod type_names;
 

@@ -4,7 +4,7 @@
 //! Port of `transformContainerSubscripts` and the subscript handlers' transform methods.
 
 use turso_ast::{CoercionForm, CollationId, Expr, SubscriptIndex, TypeId, Typed};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::Report;

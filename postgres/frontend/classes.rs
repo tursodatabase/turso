@@ -56,13 +56,13 @@ use turso_core::{
 };
 
 use turso_core::MAIN_DB_ID;
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
+use turso_pg_parser::errcodes::{
     ERRCODE_DUPLICATE_OBJECT, ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE,
 };
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};

@@ -11,7 +11,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use turso_ast::{CollationId, ColumnTypes, Expr, Parameter, ParameterKind, Typed};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{format_type_be, TypeLookup, UNKNOWNOID};

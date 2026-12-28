@@ -13,7 +13,8 @@ use turso_ast::{
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
     UnaryOperator, Unresolved, ValueType,
 };
-use turso_pg_catalog::{errcodes, PG_CATALOG_NAMESPACE};
+use turso_pg_catalog::PG_CATALOG_NAMESPACE;
+use turso_pg_parser::errcodes;
 
 use crate::functions::anytime_typmod_check;
 use crate::functions::anytimestamp_typmod_check;

@@ -30,7 +30,7 @@ use turso_core::security::roles::RoleId;
 use turso_core::{
     CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
 };
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_IN_USE, ERRCODE_READ_ONLY_SQL_TRANSACTION,
 };

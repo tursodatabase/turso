@@ -45,7 +45,7 @@ writes the text to `PG_PROC_SQL_BODIES` in `../src/generated.rs`.
 
 `errcodes.txt` is `src/backend/utils/errcodes.txt` of the PostgreSQL source
 tree, copied verbatim. PostgreSQL's build makes `errcodes.h` from it. The
-generator writes `../src/errcodes.rs` from it: one constant for each error
+generator writes `../../parser/errcodes.rs` from it: one constant for each error
 code that `../raised-errcodes.txt` lists, with the name of the C macro and
 the SQLSTATE as its value. That list has the conditions that Turso raises.
 No code reads the table as data, so a constant for a condition that Turso
@@ -105,7 +105,7 @@ postgres/catalog/update.sh REL_18_4
 
 This replaces `postgres.bki`, `system_functions.sql`, `errcodes.txt`,
 `pin_oids.h`, `initdb.bki` and `VERSION`, and generates `src/generated.rs`
-and `src/errcodes.rs` again. It needs Docker for
+and `postgres/parser/errcodes.rs` again. It needs Docker for
 `initdb.bki`. The generator stops with an error when a new file has a column
 type or a quoting form that it does not know.
 

@@ -10,7 +10,7 @@ use turso_ast::typed::{
 use turso_ast::{
     CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
 };
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
