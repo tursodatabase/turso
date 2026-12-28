@@ -1,7 +1,8 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
-use crate::translate::emitter::emit_jump_if_other_spelling;
+use crate::translate::code::{Code, Expr, Var};
+use crate::vdbe::CursorID;
+use turso_macros::{vdbe, vdbe_expr};
 
 use crate::ast;
 use crate::{
@@ -271,126 +272,15 @@ pub(super) fn translate_analyze(
         }
 
         // Remove existing stat rows for this target before inserting fresh ones.
-        let rewind_done = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: stat_cursor,
-            pc_if_empty: rewind_done,
-        });
-        let loop_start = program.allocate_label();
-        program.preassign_label_to_next_insn(loop_start);
-
-        let tbl_col_reg = program.alloc_register();
-        program.emit_insn(Insn::Column {
-            cursor_id: stat_cursor,
-            column: 0,
-            dest: tbl_col_reg,
-            default: None,
-        });
-        // The rows of sqlite_stat1 have the names of tables and indexes as
-        // the CREATE statements wrote them, as in SQLite. A row that an
-        // older Turso version wrote has the normalized names, so the deletes
-        // find the rows of both spellings.
         let mangled_table_name = resolver.mangle_name(namespace, target_table.name.as_str());
         let normalized_table_name = resolver.mangle_name(namespace, &target_table.name.key());
-        let target_tbl_reg = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            value: normalized_table_name.clone(),
-            dest: target_tbl_reg,
-        });
-        program.mark_last_insn_constant();
-
-        let skip_label = program.allocate_label();
-        let table_matches_label = program.allocate_label();
-        emit_jump_if_other_spelling(
-            program,
-            tbl_col_reg,
+        delete_stat_rows(
+            stat_cursor,
             &mangled_table_name,
             &normalized_table_name,
-            table_matches_label,
-        );
-        program.emit_insn(Insn::Ne {
-            lhs: tbl_col_reg,
-            rhs: target_tbl_reg,
-            target_pc: skip_label,
-            flags: Default::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.preassign_label_to_next_insn(table_matches_label);
-
-        if let Some(idx) = target_index.clone() {
-            let idx_col_reg = program.alloc_register();
-            program.emit_insn(Insn::Column {
-                cursor_id: stat_cursor,
-                column: 1,
-                dest: idx_col_reg,
-                default: None,
-            });
-            let normalized_index_name = idx.name.key();
-            let target_idx_reg = program.alloc_register();
-            program.emit_insn(Insn::String8 {
-                value: normalized_index_name.clone(),
-                dest: target_idx_reg,
-            });
-            program.mark_last_insn_constant();
-            let index_matches_label = program.allocate_label();
-            emit_jump_if_other_spelling(
-                program,
-                idx_col_reg,
-                idx.name.as_str(),
-                &normalized_index_name,
-                index_matches_label,
-            );
-            program.emit_insn(Insn::Ne {
-                lhs: idx_col_reg,
-                rhs: target_idx_reg,
-                target_pc: skip_label,
-                flags: Default::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.preassign_label_to_next_insn(index_matches_label);
-            let rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::RowId {
-                cursor_id: stat_cursor,
-                dest: rowid_reg,
-            });
-            program.emit_insn(Insn::Delete {
-                cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".into(),
-                is_part_of_update: false,
-            });
-            program.emit_insn(Insn::Next {
-                cursor_id: stat_cursor,
-                pc_if_next: loop_start,
-                fullscan: false,
-                is_index: false,
-            });
-        } else {
-            let rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::RowId {
-                cursor_id: stat_cursor,
-                dest: rowid_reg,
-            });
-            program.emit_insn(Insn::Delete {
-                cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".into(),
-                is_part_of_update: false,
-            });
-            program.emit_insn(Insn::Next {
-                cursor_id: stat_cursor,
-                pc_if_next: loop_start,
-                fullscan: false,
-                is_index: false,
-            });
-        }
-
-        program.preassign_label_to_next_insn(skip_label);
-        program.emit_insn(Insn::Next {
-            cursor_id: stat_cursor,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(rewind_done);
+            target_index.as_deref(),
+        )
+        .emit(program)?;
 
         let target_cursor = program.alloc_cursor_id(CursorType::BTreeTable(target_table.clone()));
         program.emit_insn(Insn::OpenRead {
@@ -487,6 +377,49 @@ pub(super) fn translate_analyze(
     // FIXME: Emit LoadAnalysis
     // FIXME: Emit Expire
     Ok(())
+}
+
+/// Builds the code that deletes the rows of sqlite_stat1 for one table. When
+/// `index` is given, the code deletes only the row of that index.
+/// `stat_cursor` is a write cursor on sqlite_stat1.
+fn delete_stat_rows(
+    stat_cursor: CursorID,
+    table_name: &str,
+    normalized_table_name: &str,
+    index: Option<&Index>,
+) -> Code {
+    vdbe! {
+        for row in #stat_cursor {
+            let tbl = row[0];
+            if #{name_is(tbl, table_name, normalized_table_name)} {
+                #{match index {
+                    Some(index) => vdbe! {
+                        let idx = row[1];
+                        if #{name_is(idx, index.name.as_str(), &index.name.key())} {
+                            delete row;
+                        }
+                    },
+                    None => vdbe! {
+                        delete row;
+                    },
+                }}
+            }
+        }
+    }
+}
+
+/// Builds the condition that is true when `name` holds the name `written`.
+///
+/// The rows of sqlite_stat1 have the names of tables and indexes as the
+/// CREATE statements wrote them, as in SQLite. A row that an older Turso
+/// version wrote has the normalized names, so the condition accepts both
+/// spellings.
+fn name_is(name: Var, written: &str, normalized: &str) -> Expr {
+    if written == normalized {
+        vdbe_expr!(#name == #written)
+    } else {
+        vdbe_expr!(#name == #written || #name == #normalized)
+    }
 }
 
 /// Emit VDBE code to gather and insert statistics for a single index.

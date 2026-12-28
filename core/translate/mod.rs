@@ -12,6 +12,7 @@ pub(crate) mod alter;
 pub(crate) mod analyze;
 pub(crate) mod bind;
 pub(crate) mod catalog;
+mod code;
 pub(crate) mod collate;
 mod compound_select;
 mod delete;

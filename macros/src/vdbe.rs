@@ -1,0 +1,403 @@
+//! The parser and the code generator of the `vdbe!` and `vdbe_expr!` macros.
+//!
+//! The macros read a small language for VDBE code and generate Rust code
+//! that builds the tree of `turso_core::translate::code`. They do not emit
+//! instructions. The tree is lowered to instructions later, when the
+//! caller has put all the pieces of a program together.
+//!
+//! The grammar:
+//!
+//! ```text
+//! code   := stmt*
+//! stmt   := "let" name "=" expr ";"
+//!         | "for" name "in" splice "{" code "}"
+//!         | "if" expr "{" code "}" [ "else" "{" code "}" ]
+//!         | "continue" ";"
+//!         | "break" ";"
+//!         | "delete" name ";"
+//!         | splice [ ";" ]
+//! expr   := and ( "||" and )*
+//! and    := cmp ( "&&" cmp )*
+//! cmp    := atom [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) atom ]
+//! atom   := name "[" integer "]" | name | string | integer | splice
+//!         | "(" expr ")"
+//! splice := "#" rust_name | "#" "{" rust_expr "}"
+//! ```
+
+use proc_macro2::TokenStream;
+use quote::{quote, ToTokens};
+use syn::parse::{Parse, ParseStream};
+use syn::{braced, bracketed, parenthesized, token, Ident, LitInt, LitStr, Token};
+
+mod kw {
+    syn::custom_keyword!(delete);
+}
+
+/// Expands `vdbe! { code }` to a Rust expression of type `Code`.
+pub(crate) fn expand_code(input: TokenStream) -> TokenStream {
+    match syn::parse2::<Block>(input) {
+        Ok(block) => block.generate(None),
+        Err(err) => err.to_compile_error(),
+    }
+}
+
+/// Expands `vdbe_expr!(expr)` to a Rust expression of type `Expr`.
+pub(crate) fn expand_expr(input: TokenStream) -> TokenStream {
+    match syn::parse2::<Expr>(input) {
+        Ok(expr) => expr.generate(),
+        Err(err) => err.to_compile_error(),
+    }
+}
+
+/// The path of the module that holds the tree types.
+fn tree() -> TokenStream {
+    quote!(crate::translate::code)
+}
+
+/// A sequence of statements.
+struct Block(Vec<Stmt>);
+
+impl Parse for Block {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut stmts = Vec::new();
+        while !input.is_empty() {
+            stmts.push(input.parse()?);
+        }
+        Ok(Self(stmts))
+    }
+}
+
+impl Block {
+    /// Parses a block that is in braces.
+    fn parse_braced(input: ParseStream) -> syn::Result<Self> {
+        let content;
+        braced!(content in input);
+        content.parse()
+    }
+
+    /// Generates a Rust block that builds the `Code` of the statements.
+    ///
+    /// Each variable of the language is also a Rust local of type `Var`
+    /// with the same name, from the place that declares it to the end of
+    /// its block. A splice can thus give the variable to a Rust function.
+    /// `loop_row` is the row variable of the `for` loop that owns this
+    /// block.
+    fn generate(&self, loop_row: Option<&Ident>) -> TokenStream {
+        let row_handle = loop_row.map(var_handle);
+        let stmts = self.0.iter().map(Stmt::generate);
+        let tree = tree();
+        quote! {{
+            let mut __code = #tree::Code::new();
+            #row_handle
+            #(#stmts)*
+            __code
+        }}
+    }
+}
+
+/// Generates the Rust local that is the handle of the variable `name`.
+fn var_handle(name: &Ident) -> TokenStream {
+    let text = name.to_string();
+    let tree = tree();
+    quote! {
+        #[allow(unused_variables)]
+        let #name = #tree::Var(#text);
+    }
+}
+
+enum Stmt {
+    Let {
+        name: Ident,
+        value: Expr,
+    },
+    For {
+        row: Ident,
+        cursor: Splice,
+        body: Block,
+    },
+    If {
+        cond: Expr,
+        then: Block,
+        otherwise: Option<Block>,
+    },
+    Continue,
+    Break,
+    Delete {
+        row: Ident,
+    },
+    Splice(Splice),
+}
+
+impl Parse for Stmt {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(Token![let]) {
+            input.parse::<Token![let]>()?;
+            let name = input.parse()?;
+            input.parse::<Token![=]>()?;
+            let value = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Let { name, value })
+        } else if input.peek(Token![for]) {
+            input.parse::<Token![for]>()?;
+            let row = input.parse()?;
+            input.parse::<Token![in]>()?;
+            let cursor = input.parse()?;
+            let body = Block::parse_braced(input)?;
+            Ok(Self::For { row, cursor, body })
+        } else if input.peek(Token![if]) {
+            input.parse::<Token![if]>()?;
+            let cond = input.parse()?;
+            let then = Block::parse_braced(input)?;
+            let otherwise = if input.peek(Token![else]) {
+                input.parse::<Token![else]>()?;
+                Some(Block::parse_braced(input)?)
+            } else {
+                None
+            };
+            Ok(Self::If {
+                cond,
+                then,
+                otherwise,
+            })
+        } else if input.peek(Token![continue]) {
+            input.parse::<Token![continue]>()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Continue)
+        } else if input.peek(Token![break]) {
+            input.parse::<Token![break]>()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Break)
+        } else if input.peek(kw::delete) {
+            input.parse::<kw::delete>()?;
+            let row = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Delete { row })
+        } else if input.peek(Token![#]) {
+            let splice = input.parse()?;
+            if input.peek(Token![;]) {
+                input.parse::<Token![;]>()?;
+            }
+            Ok(Self::Splice(splice))
+        } else {
+            Err(input.error(
+                "expected a statement: `let`, `for`, `if`, `continue`, `break`, `delete` or a `#` splice",
+            ))
+        }
+    }
+}
+
+impl Stmt {
+    /// Generates Rust statements that add this statement to `__code`.
+    fn generate(&self) -> TokenStream {
+        let tree = tree();
+        match self {
+            Self::Let { name, value } => {
+                let text = name.to_string();
+                let value = value.generate();
+                let handle = var_handle(name);
+                quote! {
+                    __code.push(#tree::Stmt::Let { name: #text, value: #value });
+                    #handle
+                }
+            }
+            Self::For { row, cursor, body } => {
+                let text = row.to_string();
+                let body = body.generate(Some(row));
+                quote! {
+                    __code.push(#tree::Stmt::Scan { row: #text, cursor: #cursor, body: #body });
+                }
+            }
+            Self::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let cond = cond.generate();
+                let then = then.generate(None);
+                let otherwise = match otherwise {
+                    Some(block) => {
+                        let block = block.generate(None);
+                        quote!(Some(#block))
+                    }
+                    None => quote!(None),
+                };
+                quote! {
+                    __code.push(#tree::Stmt::If {
+                        cond: #cond,
+                        then: #then,
+                        otherwise: #otherwise,
+                    });
+                }
+            }
+            Self::Continue => quote!(__code.push(#tree::Stmt::Continue);),
+            Self::Break => quote!(__code.push(#tree::Stmt::Break);),
+            Self::Delete { row } => {
+                let text = row.to_string();
+                quote!(__code.push(#tree::Stmt::Delete { row: #text });)
+            }
+            Self::Splice(splice) => quote! {
+                __code.push(#tree::Stmt::Block(#tree::Code::from(#splice)));
+            },
+        }
+    }
+}
+
+/// A Rust expression that the caller gives: `#name` or `#{ expr }`.
+struct Splice(TokenStream);
+
+impl Parse for Splice {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        input.parse::<Token![#]>()?;
+        if input.peek(token::Brace) {
+            let content;
+            braced!(content in input);
+            let expr: syn::Expr = content.parse()?;
+            Ok(Self(expr.into_token_stream()))
+        } else {
+            let name: Ident = input.parse()?;
+            Ok(Self(name.into_token_stream()))
+        }
+    }
+}
+
+impl ToTokens for Splice {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        // The braces keep a block expression, such as a `match`, one value.
+        let expr = &self.0;
+        tokens.extend(quote!({ #expr }));
+    }
+}
+
+enum Expr {
+    Var(Ident),
+    Column { row: Ident, index: LitInt },
+    Text(LitStr),
+    Integer(LitInt),
+    Splice(Splice),
+    Binary(Box<Expr>, BinaryOp, Box<Expr>),
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Parse for Expr {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut lhs = Self::parse_and(input)?;
+        while input.peek(Token![||]) {
+            input.parse::<Token![||]>()?;
+            let rhs = Self::parse_and(input)?;
+            lhs = Self::Binary(Box::new(lhs), BinaryOp::Or, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+}
+
+impl Expr {
+    fn parse_and(input: ParseStream) -> syn::Result<Self> {
+        let mut lhs = Self::parse_comparison(input)?;
+        while input.peek(Token![&&]) {
+            input.parse::<Token![&&]>()?;
+            let rhs = Self::parse_comparison(input)?;
+            lhs = Self::Binary(Box::new(lhs), BinaryOp::And, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_comparison(input: ParseStream) -> syn::Result<Self> {
+        let lhs = Self::parse_atom(input)?;
+        // `<=` and `>=` come before `<` and `>`, which are their prefixes.
+        let op = if input.peek(Token![==]) {
+            input.parse::<Token![==]>()?;
+            BinaryOp::Eq
+        } else if input.peek(Token![!=]) {
+            input.parse::<Token![!=]>()?;
+            BinaryOp::Ne
+        } else if input.peek(Token![<=]) {
+            input.parse::<Token![<=]>()?;
+            BinaryOp::Le
+        } else if input.peek(Token![>=]) {
+            input.parse::<Token![>=]>()?;
+            BinaryOp::Ge
+        } else if input.peek(Token![<]) {
+            input.parse::<Token![<]>()?;
+            BinaryOp::Lt
+        } else if input.peek(Token![>]) {
+            input.parse::<Token![>]>()?;
+            BinaryOp::Gt
+        } else {
+            return Ok(lhs);
+        };
+        let rhs = Self::parse_atom(input)?;
+        Ok(Self::Binary(Box::new(lhs), op, Box::new(rhs)))
+    }
+
+    fn parse_atom(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(token::Paren) {
+            let content;
+            parenthesized!(content in input);
+            content.parse()
+        } else if input.peek(Token![#]) {
+            Ok(Self::Splice(input.parse()?))
+        } else if input.peek(LitStr) {
+            Ok(Self::Text(input.parse()?))
+        } else if input.peek(LitInt) {
+            Ok(Self::Integer(input.parse()?))
+        } else if input.peek(Ident) {
+            let name = input.parse()?;
+            if input.peek(token::Bracket) {
+                let content;
+                bracketed!(content in input);
+                let index = content.parse()?;
+                Ok(Self::Column { row: name, index })
+            } else {
+                Ok(Self::Var(name))
+            }
+        } else {
+            Err(input.error("expected a variable, a column, a literal or a `#` splice"))
+        }
+    }
+
+    /// Generates a Rust expression of type `Expr`.
+    fn generate(&self) -> TokenStream {
+        let tree = tree();
+        match self {
+            Self::Var(name) => {
+                let text = name.to_string();
+                quote!(#tree::Expr::Var(#text))
+            }
+            Self::Column { row, index } => {
+                let text = row.to_string();
+                quote!(#tree::Expr::Column { row: #text, index: #index })
+            }
+            Self::Text(text) => quote!(#tree::Expr::Text(::std::string::String::from(#text))),
+            Self::Integer(value) => quote!(#tree::Expr::Integer(#value)),
+            Self::Splice(splice) => quote!(#tree::Expr::from(#splice)),
+            Self::Binary(lhs, op, rhs) => {
+                let lhs = lhs.generate();
+                let rhs = rhs.generate();
+                let args = quote!(::std::boxed::Box::new(#lhs), ::std::boxed::Box::new(#rhs));
+                let compare =
+                    |op: TokenStream| quote!(#tree::Expr::Compare(#tree::CompareOp::#op, #args));
+                match op {
+                    BinaryOp::Or => quote!(#tree::Expr::Or(#args)),
+                    BinaryOp::And => quote!(#tree::Expr::And(#args)),
+                    BinaryOp::Eq => compare(quote!(Eq)),
+                    BinaryOp::Ne => compare(quote!(Ne)),
+                    BinaryOp::Lt => compare(quote!(Lt)),
+                    BinaryOp::Le => compare(quote!(Le)),
+                    BinaryOp::Gt => compare(quote!(Gt)),
+                    BinaryOp::Ge => compare(quote!(Ge)),
+                }
+            }
+        }
+    }
+}

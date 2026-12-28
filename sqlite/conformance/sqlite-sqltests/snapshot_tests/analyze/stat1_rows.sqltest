@@ -54,3 +54,34 @@ test insert-into-stat1-after-analyze-without-tables {
 expect {
     x|1
 }
+
+# ANALYZE of one table deletes the rows `WHERE tbl = 't'`, as SQLite does. A
+# row with a NULL name is not equal to a name, so it stays.
+test analyze-table-keeps-stat1-rows-with-null-tbl {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a);
+    INSERT INTO t VALUES (1);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES (NULL, NULL, 'x'), ('t', NULL, '9');
+    ANALYZE t;
+    SELECT quote(tbl), quote(idx), stat FROM sqlite_stat1 ORDER BY 1, 2;
+}
+expect {
+    't'|'i'|1 1
+    NULL|NULL|x
+}
+
+test analyze-index-keeps-stat1-rows-with-null-idx {
+    CREATE TABLE t(a);
+    CREATE INDEX i ON t(a);
+    INSERT INTO t VALUES (1);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES (NULL, NULL, 'x'), ('t', NULL, '9');
+    ANALYZE i;
+    SELECT quote(tbl), quote(idx), stat FROM sqlite_stat1 ORDER BY 1, 2;
+}
+expect {
+    't'|'i'|1 1
+    't'|NULL|9
+    NULL|NULL|x
+}
