@@ -762,6 +762,7 @@ pub enum AnalyzedExpression<'a> {
 /// Binds and types a stored expression, and keeps each SQL function call as an
 /// [ast::Typed::InlinableCall], which a printer reads. A catalog reads this tree to find what
 /// the expression uses. Stage 2 ([simplify]) makes the expression that core runs.
+/// Example: pg_depend says that `true OR b = 1` uses `b`, and stage 2 removes `b = 1`.
 pub(crate) fn analyze_stored_expression(
     expr: &mut Expr,
     what: AnalyzedExpression<'_>,

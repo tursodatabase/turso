@@ -281,7 +281,7 @@ pub trait StatementTyper {
     /// Simplifies a typed expression before core runs it, as the planner of the dialect does.
     /// A catalog or a printer reads the expression as written, before this step.
     /// Example: PostgreSQL's planner removes `1 / 0 = 1` from `true OR 1 / 0 = 1`, so the
-    /// expression is true.
+    /// expression is true. pg_depend still says that `true OR b = 1` uses `b`.
     ///
     /// Core calls this one time for each part of an expression, before it inlines the SQL
     /// function calls of that part. So the step must not change an aggregate call or the body
