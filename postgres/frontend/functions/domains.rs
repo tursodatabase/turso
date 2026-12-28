@@ -1,19 +1,12 @@
-//! Ports of `src/backend/utils/adt/domains.c`: the input of a value of a
-//! domain.
-//!
-//! Not here: `domain_recv`, and the CHECK constraints of a domain. A CHECK
-//! constraint is an expression, and a port has no evaluator of expressions.
-//! The frontend checks the constraints of a domain in a statement with its
-//! own nodes (CoerceToDomain).
+//! Ports of `src/backend/utils/adt/domains.c`: the input function of domains. The session
+//! evaluates the CHECK constraints (`Session::check_domain_value`).
 
 use turso_core::{Result, Value};
 use turso_pg_catalog::Oid;
 
 use crate::functions::call::{Call, INVALID_OID};
 use crate::functions::datum;
-use crate::functions::error::{
-    ereport, ERRCODE_DATATYPE_MISMATCH, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_NOT_NULL_VIOLATION,
-};
+use crate::functions::error::{ereport, ERRCODE_DATATYPE_MISMATCH, ERRCODE_NOT_NULL_VIOLATION};
 use crate::functions::lsyscache::{
     existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info, FmgrInfo,
     TYPTYPE_DOMAIN,
@@ -28,18 +21,11 @@ pub(super) const PORTS: &[Port] = ports![domain_in];
 /// domain. The function is not strict: a NULL text is checked too, so that
 /// NOT NULL refuses it.
 fn domain_in(call: &Call<'_>) -> Result<Value> {
-    let string = if call.is_null(0) {
-        Value::Null
-    } else {
-        datum::cstring(call.cstring(0))
-    };
     if call.is_null(1) {
         return Ok(Value::Null);
     }
     let domain_type = call.oid(1);
     let session = call.session();
-
-    // domain_state_setup
     let (base_type, typtypmod) = get_base_type_and_typmod(session, domain_type, -1)?;
     if base_type == domain_type {
         return Err(ereport(
@@ -50,27 +36,28 @@ fn domain_in(call: &Call<'_>) -> Result<Value> {
             ),
         ));
     }
-    let (proc, typioparam) = get_type_input_info(session, base_type)?;
-
-    // InputFunctionCall: a strict input function gives NULL for a NULL
-    // text without a call.
-    let is_null = matches!(string, Value::Null);
-    let value = FmgrInfo::new(call, proc, INVALID_OID).call(&[
-        string,
+    let (typiofunc, typioparam) = get_type_input_info(session, base_type)?;
+    // InputFunctionCall: a strict function is not called for a NULL, and the result is NULL.
+    let value = FmgrInfo::new(call, typiofunc, INVALID_OID).call(&[
+        call.datum(0).clone(),
         datum::oid(typioparam),
         datum::int32(typtypmod),
     ])?;
-    domain_check_input(session, is_null, domain_type)?;
+    domain_check_input(session, &value, domain_type)?;
     Ok(value)
 }
 
-/// `domain_check_input`: fails when the value breaks a constraint of the
-/// domain `domain_type` or of a domain under it. The constraints are those
-/// that `load_domaintype_info` of `typcache.c` collects: NOT NULL first when
-/// a domain of the stack has `typnotnull`, then the CHECK constraints.
-fn domain_check_input(session: &dyn Session, is_null: bool, domain_type: Oid) -> Result<()> {
+/// `domain_check_input`: fails when `value` violates a constraint of the domain `domain_type` or of
+/// a domain that it is based on. The constraints are those that `load_domaintype_info` of
+/// `typcache.c` collects: NOT NULL first when one of these domains has `typnotnull`, then the CHECK
+/// constraints.
+pub(super) fn domain_check_input(
+    session: &dyn Session,
+    value: &Value,
+    domain_type: Oid,
+) -> Result<()> {
     let mut not_null = false;
-    let mut checks = Vec::new();
+    let mut has_check = false;
     let mut typid = domain_type;
     loop {
         let row = existing_type_row(session, typid)?;
@@ -78,10 +65,10 @@ fn domain_check_input(session: &dyn Session, is_null: bool, domain_type: Oid) ->
             break;
         }
         not_null |= row.typnotnull;
-        checks.extend(session.domain_check_constraints(typid)?);
+        has_check |= session.domain_has_check(typid)?;
         typid = row.typbasetype;
     }
-    if not_null && is_null {
+    if not_null && matches!(value, Value::Null) {
         return Err(ereport(
             ERRCODE_NOT_NULL_VIOLATION,
             format!(
@@ -90,20 +77,8 @@ fn domain_check_input(session: &dyn Session, is_null: bool, domain_type: Oid) ->
             ),
         ));
     }
-    // FIXME(pg-domains): PostgreSQL evaluates each CHECK constraint of the
-    // stack of domains on the value, in the order of load_domaintype_info,
-    // and fails with 23514 "value for domain X violates check constraint
-    // "c"". A port has no evaluator of expressions. A Session method that
-    // evaluates the CHECK constraint of a domain on a value would replace
-    // this refusal.
-    if !checks.is_empty() {
-        return Err(ereport(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "the input of a value of the domain {} with a CHECK constraint is not supported here",
-                format_type_be(session, domain_type)?
-            ),
-        ));
+    if has_check {
+        session.check_domain_value(domain_type, value)?;
     }
     Ok(())
 }
@@ -150,7 +125,7 @@ mod tests {
             .pg_type(domain(16386, "pz", false), true)
             .pg_type(domain(16387, "d", false), true)
             .pg_type(over_nn, true)
-            .domain_check(16386, "pz_check");
+            .domain_check(16386);
         FixedSession::default().with_catalog(catalog)
     }
 
@@ -190,8 +165,9 @@ mod tests {
         assert_eq!(error(domain_input(Some("x"), 16385)).0, "22P02");
     }
 
+    /// The session of this test has no connection, so it cannot evaluate the constraint.
     #[test]
-    fn input_refuses_a_domain_with_a_check_constraint() {
+    fn input_asks_the_session_to_run_a_check_constraint() {
         assert_eq!(error(domain_input(Some("5"), 16386)).0, "0A000");
     }
 }

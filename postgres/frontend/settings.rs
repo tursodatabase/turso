@@ -35,6 +35,9 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The stack of domains whose CHECK constraints are being evaluated by input functions. It
+    /// detects recursion.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
     record_types: Mutex<RecordTypes>,
 }
 
@@ -47,6 +50,24 @@ struct RecordTypes {
 }
 
 impl PgSessionState {
+    /// Runs `check` with `domain` on the stack of domains being checked. None when it is already on
+    /// the stack: the CHECK is recursive.
+    pub(crate) fn check_domain<T>(
+        &self,
+        domain: turso_pg_catalog::Oid,
+        check: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
+        }
+        checked.push(domain);
+        drop(checked);
+        let result = check();
+        self.checked_domains.lock().unwrap().pop();
+        Some(result)
+    }
+
     /// Keeps what the CREATE FUNCTION statement with the text `sql`
     /// defines, for [`Self::take_created_function`].
     pub(crate) fn keep_created_function(

@@ -1652,10 +1652,7 @@ fn builtin_domain_constraints(
     assert_eq!(domain.typtype, 'd', "a CoerceToDomain node names a domain");
     // FIXME(pg-catalog): built-in domain CHECKs are only in conbin, which nothing
     // here reads.
-    if turso_pg_catalog::PG_CONSTRAINT
-        .iter()
-        .any(|constraint| constraint.contypid == domain.oid)
-    {
+    if builtin_domain_has_check(domain.oid) {
         return Err(LimboError::NotSupported(format!(
             "a value of the domain {} is not supported",
             domain.typname
@@ -2611,14 +2608,19 @@ pub(crate) fn enum_type(
     }))
 }
 
-/// See [crate::functions::Session::domain_check_constraints].
-pub(crate) fn domain_check_constraints(types: &TypeCatalog, domain: Oid) -> Vec<String> {
-    types
-        .domain_constraints(domain)
+/// See [crate::functions::Session::domain_has_check].
+pub(crate) fn domain_has_check(types: &TypeCatalog, domain: Oid) -> bool {
+    builtin_domain_has_check(domain)
+        || types
+            .domain_constraints(domain)
+            .iter()
+            .any(|constraint| constraint.check.is_some())
+}
+
+fn builtin_domain_has_check(domain: Oid) -> bool {
+    turso_pg_catalog::PG_CONSTRAINT
         .iter()
-        .filter(|constraint| constraint.check.is_some())
-        .map(|constraint| constraint.name.clone())
-        .collect()
+        .any(|constraint| constraint.contypid == domain)
 }
 
 /// [enum_type] of the enum that has this label oid.
