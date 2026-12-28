@@ -37,6 +37,7 @@ use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 use crate::classes::RelationClass;
 use crate::depends::{self, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid};
+use crate::node_tree::NodeTree;
 use crate::ruleutils::PrintMode;
 
 const NAME_COLUMN: usize = 1;
@@ -251,7 +252,8 @@ pub(crate) fn emit_new_policy_dependencies(
             ctx.analyze_new_expression(class.relnamespace, what, expr)
         };
         for analyzed in crate::ruleutils::analyzed_policy_condition(&analyze, table, condition)? {
-            uses.extend(ExpressionUses::of(analyzed, &class.columns)?);
+            let stored = NodeTree::of_analyzed(analyzed, table.columns(), &class.columns)?;
+            uses.extend(ExpressionUses::of(&stored));
         }
         dependencies.extend(uses.dependencies(address, table_oid, DependencyKind::Normal));
     }
