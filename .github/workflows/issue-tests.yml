@@ -1,0 +1,74 @@
+name: Issue tests
+
+# Runs the reproducers of open issues and the regression tests of fixed issues
+# on Turso, and uploads the results. On main, the results are the baseline. On
+# a pull request, issue-tests-comment.yml compares the results with the
+# baseline and writes the comment. That workflow has a token that can write,
+# also for pull requests from forks, and it runs the code of main, not the
+# code of the pull request.
+#
+# A fixed or a regressed issue does not fail this workflow. Only an error that
+# gives no results does.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same setting as sqltest.yml, whose "sqltest" cache entry has the
+  # dependencies of the debug test runners.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  issue-tests:
+    name: Run issue tests
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the comment script
+        run: python3 testing/sqltest/scripts/test_issue_diff.py
+      - uses: "./.github/shared/shared-rust-cache"
+        with:
+          name: sqltest
+      # Debug builds. Some reproducers expect a crash that only a debug
+      # assertion gives (for example issue 10551): a release build reports
+      # them as fixed. A debug build is also faster: locally, build and run
+      # took 144 s in debug and 298 s in release. The Makefiles build with
+      # --release when CI is set, so each call sets CI to an empty value.
+      - name: Build the test runners and tursopg
+        run: |
+          make -C sqlite/conformance build-runner CI=
+          make -C postgres/conformance build CI=
+      - name: Run the SQLite issue tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/issue-results"
+          make -C sqlite/conformance issue-results CI= PREBUILT=1 OUT="$RUNNER_TEMP/issue-results/sqlite.json"
+      - name: Run the PostgreSQL issue tests
+        run: make -C postgres/conformance issue-results CI= PREBUILT=1 OUT="$RUNNER_TEMP/issue-results/pg.json"
+      - name: Record the commit and the pull request
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # For a pull request, the checkout is the merge commit.
+          git rev-parse HEAD > "$RUNNER_TEMP/issue-results/sha"
+          if [ -n "$PR_NUMBER" ]; then
+            echo "$PR_NUMBER" > "$RUNNER_TEMP/issue-results/pr-number"
+          fi
+      - name: Write the results to the job summary
+        run: python3 testing/sqltest/scripts/issue-diff.py --head "$RUNNER_TEMP/issue-results" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: issue-results
+          path: ${{ runner.temp }}/issue-results/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && 30 || 7 }}

@@ -1,0 +1,93 @@
+name: Issue tests comment
+
+# Writes one comment on a pull request with the issues that the pull request
+# fixes or breaks, and edits the same comment on each push. issue-tests.yml
+# makes the results. This workflow runs on workflow_run, so it has a token that
+# can write also for pull requests from forks. It runs the code of main and
+# reads the results of the pull request only as data.
+
+on:
+  workflow_run:
+    workflows: ["Issue tests"]
+    types: [completed]
+
+concurrency:
+  # One comment at a time for each pull request branch, so that two runs do not
+  # both add a comment.
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  comment:
+    name: Comment on the pull request
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the results of the pull request and of main
+        id: download
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" -R "$REPO" -n issue-results -D "$RUNNER_TEMP/head"
+          pr=$(cat "$RUNNER_TEMP/head/pr-number")
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            echo "::error::The results have no valid pull request number"
+            exit 1
+          fi
+          # The code of the pull request wrote the number. Use it only when that
+          # pull request has the commit that the run tested. When the pull
+          # request has a newer commit, a newer run writes the comment.
+          pr_head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+          if [ "$pr_head" != "$HEAD_SHA" ]; then
+            echo "Pull request #$pr is now at $pr_head, not at $HEAD_SHA: no comment"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          base_run=$(gh run list -R "$REPO" --workflow issue-tests.yml --branch main \
+            --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$base_run" ] && gh run download "$base_run" -R "$REPO" -n issue-results -D "$RUNNER_TEMP/base"; then
+            echo "base_url=$GITHUB_SERVER_URL/$REPO/actions/runs/$base_run" >> "$GITHUB_OUTPUT"
+          else
+            echo "No results of main: the comment shows only the pull request"
+          fi
+      - name: Write the comment
+        if: steps.download.outputs.skip != 'true'
+        env:
+          BASE_URL: ${{ steps.download.outputs.base_url }}
+        run: |
+          python3 testing/sqltest/scripts/issue-diff.py \
+            --head "$RUNNER_TEMP/head" --base "$RUNNER_TEMP/base" ${BASE_URL:+--base-url "$BASE_URL"} \
+            > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Add or edit the comment
+        if: steps.download.outputs.skip != 'true'
+        env:
+          PR: ${{ steps.download.outputs.pr }}
+        run: |
+          set -euo pipefail
+          jq -n --rawfile body "$RUNNER_TEMP/comment.md" '{body: $body}' > "$RUNNER_TEMP/comment.json"
+          # The comment of this workflow starts with the marker that
+          # issue-diff.py writes.
+          ids=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- issue-tests -->"))) | .id')
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" --input "$RUNNER_TEMP/comment.json" > /dev/null
+          else
+            gh api "repos/$REPO/issues/$PR/comments" --input "$RUNNER_TEMP/comment.json" > /dev/null
+          fi
