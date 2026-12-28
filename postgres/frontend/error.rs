@@ -566,11 +566,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("cannot compare type ") {
-        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
-        // which ones. PostgreSQL itself reports 42883 for some of these, so this
-        // code differs from 42883 only where PostgreSQL also refuses.
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
@@ -578,7 +573,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else if msg.starts_with("cannot change ownership of identity sequence")
         || msg == "subqueries in policies are not supported"
         || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
