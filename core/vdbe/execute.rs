@@ -1292,7 +1292,7 @@ pub(super) fn op_open_read(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    let pager = pager_for_db(connection, pager, *db)?;
+    let pager = pager_for_db(connection, pager, *db)?.into_owned();
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
 
@@ -3127,7 +3127,6 @@ pub(crate) fn halt(
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
-    let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
@@ -3245,7 +3244,7 @@ pub(crate) fn halt(
             let deferred_violations = connection.clear_deferred_fk_violations();
             if deferred_violations.total() > 0 {
                 vtab_rollback_all(connection)?;
-                if let Some(mv_store) = mv_store.as_ref() {
+                if let Some(mv_store) = state.mv_store(connection) {
                     if let Some(tx_id) = connection.get_mv_tx_id() {
                         mv_store.rollback_tx(tx_id, pager.clone(), connection, MAIN_DB_ID);
                     }
@@ -4119,7 +4118,7 @@ fn op_transaction_inner(
     loop {
         match *state.active_op_state.transaction() {
             OpTransactionState::Start => {
-                let conn = connection.clone();
+                let conn = connection;
                 let mut started_secondary_tx = false;
                 // query_only refuses a statement that writes and a statement
                 // that starts a write transaction. COMMIT with change data
@@ -4295,13 +4294,8 @@ fn op_transaction_inner(
                                     return Ok(state.suspend_on_io(io));
                                 }
                             }
-                            match begin_fresh_mvcc_tx(
-                                mv_store,
-                                &pager,
-                                &effective_mode,
-                                &conn,
-                                None,
-                            ) {
+                            match begin_fresh_mvcc_tx(mv_store, &pager, &effective_mode, conn, None)
+                            {
                                 Ok(tx_id) => {
                                     conn.set_mv_tx_for_db(*db, Some((tx_id, effective_mode)));
                                     started_secondary_tx = true;
@@ -4324,7 +4318,7 @@ fn op_transaction_inner(
                                     &pager,
                                     tx_mode,
                                     Some(tx_id),
-                                    &conn,
+                                    conn,
                                     None,
                                     CheckpointReadLockState::NotHeld,
                                 )?;
@@ -4397,7 +4391,7 @@ fn op_transaction_inner(
                                 mv_store,
                                 &pager,
                                 &fresh_mode,
-                                &conn,
+                                conn,
                                 expected_schema_generation,
                             ) {
                                 Ok(tx_id) => {
@@ -4438,7 +4432,7 @@ fn op_transaction_inner(
                                     &pager,
                                     &actual_tx_mode,
                                     Some(tx_id),
-                                    &conn,
+                                    conn,
                                     None,
                                     CheckpointReadLockState::NotHeld,
                                 ) {
@@ -4667,7 +4661,9 @@ fn op_transaction_inner(
                                 pager.stop_use_subjournal();
                             }
                             result?;
-                            state.attached_savepoint_pagers.push(pager.clone());
+                            state
+                                .attached_savepoint_pagers
+                                .push(pager.clone().into_owned());
                         }
                     }
                 }
@@ -4741,19 +4737,20 @@ fn mv_store_for_db(
 /// The pager of database `db`. Every opcode receives the main pager of the
 /// connection, so only the temp and attached databases go through the
 /// catalog and its locks.
-fn pager_for_db(
+fn pager_for_db<'a>(
     connection: &Arc<Connection>,
-    main_pager: &Arc<Pager>,
+    main_pager: &'a Arc<Pager>,
     db: usize,
-) -> Result<Arc<Pager>> {
+) -> Result<std::borrow::Cow<'a, Arc<Pager>>> {
     if db == crate::MAIN_DB_ID {
         debug_assert!(
             Arc::ptr_eq(main_pager, &connection.pager.load()),
             "opcode pager is not the main pager of the connection"
         );
-        Ok(main_pager.clone())
+        Ok(std::borrow::Cow::Borrowed(main_pager))
     } else {
-        connection.get_pager_from_database_index(&db)
+        let pager = connection.get_pager_from_database_index(&db)?;
+        Ok(std::borrow::Cow::Owned(pager))
     }
 }
 
@@ -6198,11 +6195,11 @@ pub(super) enum OpSeekState {
 }
 
 pub(super) fn op_seek(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, is_index, start_reg, num_regs, target_pc) = match insn {
         Insn::SeekGE {
@@ -6287,16 +6284,7 @@ pub(super) fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
-    match seek_internal(
-        program,
-        state,
-        connection,
-        pager,
-        record_source,
-        *cursor_id,
-        is_index,
-        op,
-    ) {
+    match seek_internal(state, record_source, *cursor_id, is_index, op) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
                 let cursor = state.get_cursor(*cursor_id);
@@ -6339,24 +6327,16 @@ pub(super) enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
-#[expect(clippy::too_many_arguments)]
 fn seek_internal(
-    program: &Program,
     state: &mut ProgramState,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
     record_source: RecordSource,
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
 ) -> Result<SeekInternalResult> {
-    let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
     fn inner(
-        _program: &Program,
         state: &mut ProgramState,
-        _pager: &Arc<Pager>,
-        _mv_store: Option<&Arc<MvStore>>,
         record_source: RecordSource,
         cursor_id: usize,
         is_index: bool,
@@ -6637,16 +6617,7 @@ fn seek_internal(
         }
     }
 
-    let result = inner(
-        program,
-        state,
-        pager,
-        mv_store.as_ref(),
-        record_source,
-        cursor_id,
-        is_index,
-        op,
-    );
+    let result = inner(state, record_source, cursor_id, is_index, op);
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
     }
@@ -11587,7 +11558,7 @@ pub(super) fn op_insert(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         Insert {
@@ -11639,10 +11610,7 @@ pub(super) fn op_insert(
                     !cursor.as_btree_mut().has_rowid()
                 };
                 if let SeekInternalResult::IO(io) = seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     if is_without_rowid {
                         RecordSource::Packed {
                             record_reg: *record_reg,
@@ -12200,7 +12168,7 @@ pub(super) fn op_idx_delete(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxDelete {
@@ -12236,10 +12204,7 @@ pub(super) fn op_idx_delete(
         match state.active_op_state.idx_delete() {
             OpIdxDeleteState::Seeking => {
                 let found = match seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     RecordSource::Unpacked {
                         start_reg: *start_reg,
                         num_regs: *num_regs,
@@ -12310,8 +12275,8 @@ pub(super) fn op_idx_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         IdxInsert {
@@ -12384,10 +12349,7 @@ pub(super) fn op_idx_insert(
             }
 
             match seek_internal(
-                program,
                 state,
-                connection,
-                pager,
                 RecordSource::Packed { record_reg },
                 cursor_id,
                 true,
@@ -12541,8 +12503,9 @@ fn new_rowid_inner(
 
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
-    let has_mv_store = state.mv_store(connection).is_some();
-    if !has_mv_store && state.active_op_state.is_idle() {
+    if state.active_op_state.is_idle() {
+        // In MVCC mode, an ephemeral table and an attached database without MVCC have a B-tree
+        // cursor too. Such a cursor gets its new rowid as without MVCC.
         let cursor = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
         let new_rowid = cursor
             .downcast_mut::<BTreeCursor>()
@@ -12556,6 +12519,7 @@ fn new_rowid_inner(
             return Ok(InsnFunctionStepResult::Step);
         }
     }
+    let has_mv_store = state.mv_store(connection).is_some();
     loop {
         match *state.active_op_state.new_rowid() {
             OpNewRowidState::Start => {
@@ -12883,11 +12847,11 @@ pub(super) enum OpNoConflictState {
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
 pub(super) fn op_no_conflict(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         NoConflict {
@@ -12946,10 +12910,7 @@ pub(super) fn op_no_conflict(
             }
             OpNoConflictState::Seeking(record_source) => {
                 return match seek_internal(
-                    program,
                     state,
-                    connection,
-                    pager,
                     record_source,
                     *cursor_id,
                     true,
@@ -13070,7 +13031,7 @@ pub(super) fn op_open_write(
     }
     // A write statement runs OpenWrite for its table and for each of its indexes,
     // so the main database takes the fast paths that op_open_read also uses.
-    let pager = pager_for_db(connection, pager, *db)?;
+    let pager = pager_for_db(connection, pager, *db)?.into_owned();
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
 
@@ -16027,11 +15988,11 @@ pub(super) fn op_reset_once(
 }
 
 pub(super) fn op_found(
-    program: &Program,
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (cursor_id, target_pc, record_reg, num_regs) = match insn {
         Insn::NotFound {
@@ -16062,10 +16023,7 @@ pub(super) fn op_found(
         }
     };
     let seek_result = match seek_internal(
-        program,
         state,
-        connection,
-        pager,
         record_source,
         *cursor_id,
         true,

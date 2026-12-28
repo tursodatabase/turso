@@ -1979,14 +1979,25 @@ impl ProgramState {
     /// MVCC bootstrap connection: the same answer as `Database::get_mv_store`.
     #[inline(always)]
     pub(crate) fn db_mv_store(&mut self, connection: &Connection) -> &Option<Arc<MvStore>> {
-        let cache = self
-            .mv_store_cache
-            .get_or_insert_with(|| arc_swap::Cache::new(MvStoreHandle(connection.db.clone())));
+        // Each statement calls this several times, and the compiler does not inline
+        // `get_or_insert_with`.
+        let cache = match &mut self.mv_store_cache {
+            Some(cache) => cache,
+            cache @ None => cache.insert(Self::new_mv_store_cache(connection)),
+        };
         debug_assert!(
             std::ptr::eq(cache.arc_swap(), &connection.db.mv_store),
             "statement state used with a connection on another database"
         );
         cache.load()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_mv_store_cache(
+        connection: &Connection,
+    ) -> arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>> {
+        arc_swap::Cache::new(MvStoreHandle(connection.db.clone()))
     }
 
     #[inline]
@@ -4485,13 +4496,12 @@ impl Program {
             }
 
             let can_autocommit_now = state.can_autocommit_now(connection, self_counted);
-            let is_mvcc = state.mv_store(connection).is_some();
             let changed_shared_mvcc_auto_txn = !can_autocommit_now
                 && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 && state.n_change.load(Ordering::SeqCst) > 0;
             if changed_shared_mvcc_auto_txn {
                 turso_assert!(
-                    is_mvcc,
+                    state.mv_store(connection).is_some(),
                     "shared autocommit transaction needed full rollback outside MVCC"
                 );
                 // A writer changed rows in an MVCC autocommit transaction, but
