@@ -380,8 +380,8 @@ fn emit_rename_autoincrement_backing_table_entry(
     // user DDL does not change it, so the old sql needs no rewrite.
     let code = vdbe! {
         for row in schema {
-            if row[1] == old_backing_name {
-                update row to (row[0], new_backing_name, new_backing_name, row[3], new_backing_sql);
+            if row[1] == &old_backing_name {
+                update row to (row[0], new_backing_name, new_backing_name, row[3], &new_backing_sql);
             }
         }
     };

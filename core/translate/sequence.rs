@@ -17,6 +17,7 @@ use crate::dialect::{
 };
 use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
+use turso_macros::vdbe;
 
 use crate::ast;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
@@ -980,83 +981,20 @@ fn emit_sqlite_sequence_row_write_of_table(
         db: database_id,
     });
 
-    let name_reg = program.emit_string8_new_reg(name.to_string());
-
-    // Delete every existing row matching `name` or `normalized_name`.
-    let insert_label = program.allocate_label();
-    let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: sseq_cursor,
-        pc_if_empty: insert_label,
-    });
-    program.preassign_label_to_next_insn(loop_top_label);
-    let col_name_reg = program.alloc_register();
-    program.emit_column_or_rowid(sseq_cursor, 0, col_name_reg);
-    let delete_label = program.allocate_label();
-    crate::translate::emitter::emit_jump_if_other_spelling(
-        program,
-        col_name_reg,
-        normalized_name,
-        name,
-        delete_label,
-    );
-    program.emit_insn(Insn::Ne {
-        lhs: col_name_reg,
-        rhs: name_reg,
-        target_pc: skip_delete_label,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.preassign_label_to_next_insn(delete_label);
-    program.emit_insn(Insn::Delete {
-        cursor_id: sseq_cursor,
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-        // sqlite_sequence maintenance is excluded from changes().
-        is_part_of_update: true,
-    });
-    program.preassign_label_to_next_insn(skip_delete_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: sseq_cursor,
-        pc_if_next: loop_top_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(insert_label);
-
-    // Insert the new (name, seq) row with an auto-allocated rowid.
-    let col_base = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: name_reg,
-        dst_reg: col_base,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: value_reg,
-        dst_reg: col_base + 1,
-        extra_amount: 0,
-    });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(col_base),
-        count: to_u32(2),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: sseq_cursor,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: sseq_cursor,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-    });
+    // The write deletes each row of the name and adds a new row, because
+    // the table has no index to find the row with.
+    let code = vdbe! {
+        for row in sseq_cursor {
+            let row_name = row[0];
+            if row_name == normalized_name || row_name == name {
+                delete row uncounted;
+            }
+        }
+        insert into sseq_cursor values (name, reg(value_reg)) uncounted;
+    };
+    // The code is the same for each call, so an error here is a bug in it.
+    code.emit(program)
+        .expect("the code of the sqlite_sequence write is valid");
     program.emit_insn(Insn::Close {
         cursor_id: sseq_cursor,
     });

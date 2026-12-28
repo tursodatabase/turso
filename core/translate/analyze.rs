@@ -7,7 +7,7 @@ use turso_macros::vdbe;
 use crate::ast;
 use crate::{
     bail_error, bail_parse_error,
-    function::{Func, FuncCtx, ScalarFunc},
+    function::{Func, ScalarFunc},
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
     translate::{
@@ -18,7 +18,7 @@ use crate::{
     util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
-        insn::{to_u32, CmpInsFlags, Cookie, Insn, RegisterOrLiteral},
+        insn::{Cookie, Insn, RegisterOrLiteral},
     },
     Result,
 };
@@ -320,7 +320,7 @@ pub(super) fn translate_analyze(
                 &mangled_table_name,
                 &index,
                 database_id,
-            );
+            )?;
         }
     }
 
@@ -374,10 +374,10 @@ fn emit_index_stats(
     mangled_table_name: &str,
     index: &Arc<Index>,
     database_id: usize,
-) {
+) -> Result<()> {
     let n_cols = index.columns.len();
     if n_cols == 0 {
-        return;
+        return Ok(());
     }
 
     // Open the index cursor
@@ -388,177 +388,63 @@ fn emit_index_stats(
         db: database_id,
     });
 
-    // Allocate registers contiguously for stat_push(accum, chng):
-    let reg_accum = program.alloc_register();
-    let reg_chng = program.alloc_register();
+    let stat_init = Func::Scalar(ScalarFunc::StatInit);
+    let stat_push = Func::Scalar(ScalarFunc::StatPush);
+    let stat_get = Func::Scalar(ScalarFunc::StatGet);
+    let index_name = index.name.as_str();
 
-    // Registers for previous row values and comparison temp
-    let reg_prev_base = program.alloc_registers(n_cols);
-    let reg_temp = program.alloc_register();
+    // The program is the one that SQLite makes for an index (analyze.c,
+    // analyzeOneTable). `chng` is the number of leading columns of a row
+    // that are equal to those of the row before it. The first row has no
+    // row before it, so it jumps over the comparisons into the middle of
+    // the loop. A loop with two entries is not a `for` loop, so the code
+    // steps the cursor with labels.
+    let code = vdbe! {
+        // stat_push reads `accum` and `chng` as registers that are next to
+        // each other.
+        let mut accum;
+        let mut chng;
+        let mut prev[n_cols];
+        let mut column_value;
+        labels next_row, store_prev[n_cols], push;
 
-    // Initialize the accumulator with stat_init(n_cols)
-    // Reuse reg_chng temporarily for the n_cols argument
-    program.emit_insn(Insn::Integer {
-        value: n_cols as i64,
-        dest: reg_chng,
-    });
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(reg_chng),
-        dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatInit), 1),
-    });
+        chng = {n_cols as i64};
+        accum = call stat_init(chng);
+        if rewind(idx_cursor) {
+            chng = 0;
+            goto store_prev[0];
 
-    // Labels for control flow
-    let lbl_empty = program.allocate_label();
-    let lbl_loop = program.allocate_label();
-    let lbl_stat_push = program.allocate_label();
+            next_row:
+            chng = 0;
+            for i in 0..n_cols {
+                column_value = column(idx_cursor, i);
+                if column_value is not prev[i] collate index.columns[i].collation.clone() {
+                    goto store_prev[i];
+                }
+                chng = {i as i64 + 1};
+            }
+            // All the columns are equal: the row is a duplicate.
+            goto push;
 
-    // We need one label per column for the update_prev jump targets
-    let lbl_update_prev: Vec<_> = (0..n_cols).map(|_| program.allocate_label()).collect();
+            // A jump to `store_prev[i]` stores column `i` and all the
+            // columns after it.
+            for i in 0..n_cols {
+                store_prev[i]:
+                prev[i] = column(idx_cursor, i);
+            }
 
-    // Rewind the index cursor; if empty, skip to end
-    program.emit_insn(Insn::Rewind {
-        cursor_id: idx_cursor,
-        pc_if_empty: lbl_empty,
-    });
+            push:
+            accum = call stat_push(accum, chng);
+            if next(idx_cursor) {
+                goto next_row;
+            }
 
-    // First row: set chng=0 and jump to update all prev columns
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: reg_chng,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: lbl_update_prev[0],
-    });
-
-    // Main loop: compare columns to find change point
-    program.preassign_label_to_next_insn(lbl_loop);
-
-    // Set reg_chng = 0, then check each column
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: reg_chng,
-    });
-
-    for (i, lbl) in lbl_update_prev.iter().enumerate().take(n_cols) {
-        program.emit_insn(Insn::Column {
-            cursor_id: idx_cursor,
-            column: i,
-            dest: reg_temp,
-            default: None,
-        });
-        program.emit_insn(Insn::Ne {
-            lhs: reg_temp,
-            rhs: reg_prev_base + i,
-            target_pc: *lbl,
-            flags: CmpInsFlags::default().null_eq(),
-            collation: index.columns[i].collation.clone(),
-        });
-        // If columns match, increment chng and continue to next column
-        if i < n_cols - 1 {
-            program.emit_insn(Insn::Integer {
-                value: (i + 1) as i64,
-                dest: reg_chng,
-            });
+            // The stat is NULL for an index that has no row to count.
+            let stat = call stat_get(accum);
+            if stat is not null {
+                insert into stat_cursor values (mangled_table_name, index_name, stat);
+            }
         }
-    }
-
-    // All columns equal - chng = n_cols (duplicate row), jump over update section to stat_push
-    program.emit_insn(Insn::Integer {
-        value: n_cols as i64,
-        dest: reg_chng,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: lbl_stat_push,
-    });
-
-    // Update prev section: emit n_cols consecutive Column instructions that cascade
-    // When col i differs from prev, jump here to update prev[i], prev[i+1], ..., prev[n_cols-1]
-    for (i, lbl) in lbl_update_prev.iter().enumerate().take(n_cols) {
-        program.preassign_label_to_next_insn(*lbl);
-        program.emit_insn(Insn::Column {
-            cursor_id: idx_cursor,
-            column: i,
-            dest: reg_prev_base + i,
-            default: None,
-        });
-        // Fall through to next column update, then to stat_push
-    }
-
-    program.preassign_label_to_next_insn(lbl_stat_push);
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(reg_accum),
-        dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatPush), 2),
-    });
-
-    // Next iteration
-    program.emit_insn(Insn::Next {
-        cursor_id: idx_cursor,
-        pc_if_next: lbl_loop,
-        fullscan: false,
-        is_index: false,
-    });
-
-    // stat_get(accum) to get the final stat string
-    let reg_stat = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(reg_accum),
-        dest: crate::vdbe::insn::to_u32(reg_stat),
-        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatGet), 1),
-    });
-
-    // Skip insert if stat is NULL (empty index)
-    program.emit_insn(Insn::IsNull {
-        reg: reg_stat,
-        target_pc: lbl_empty,
-    });
-
-    // Insert record into sqlite_stat1
-    // Allocate contiguous registers for MakeRecord: tablename, indexname, stat
-    let record_start = program.alloc_registers(3);
-    program.emit_insn(Insn::String8 {
-        value: mangled_table_name.to_string(),
-        dest: record_start,
-    });
-    program.mark_last_insn_constant();
-    program.emit_insn(Insn::String8 {
-        value: index.name.as_str().to_string(),
-        dest: record_start + 1,
-    });
-    program.mark_last_insn_constant();
-    program.emit_insn(Insn::Copy {
-        src_reg: reg_stat,
-        dst_reg: record_start + 2,
-        extra_amount: 0,
-    });
-
-    let idx_record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(3),
-        dest_reg: to_u32(idx_record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    let idx_rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: stat_cursor,
-        rowid_reg: idx_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: stat_cursor,
-        key_reg: idx_rowid_reg,
-        record_reg: idx_record_reg,
-        flag: Default::default(),
-        table_name: "sqlite_stat1".into(),
-    });
-
-    // Label for empty index case, just skip the insert
-    program.preassign_label_to_next_insn(lbl_empty);
+    };
+    code.emit(program)
 }

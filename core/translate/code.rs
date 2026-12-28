@@ -10,12 +10,14 @@
 //! and [Code::emit] fails when the variable is not there.
 
 use crate::error::bail_error;
+use crate::function::{Func, FuncCtx};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn};
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
+use std::ops::Range;
 
 /// A sequence of statements.
 #[derive(Debug, Default)]
@@ -38,6 +40,7 @@ impl Code {
             program,
             bindings: Vec::new(),
             loops: Vec::new(),
+            labels: Vec::new(),
         };
         lowering.block(self)
     }
@@ -52,9 +55,23 @@ impl From<Option<Code>> for Code {
 
 #[derive(Debug)]
 pub(super) enum Stmt {
-    /// Computes `value` one time and gives its register the name `name`,
-    /// to the end of the block.
-    Let { name: &'static str, value: Expr },
+    /// Gives the name `name` to one register, or to `len` registers that
+    /// are next to each other, to the end of the block. `value` is
+    /// computed one time into the register. Only a `mutable` name can be
+    /// the target of an `Assign`.
+    Let {
+        name: &'static str,
+        mutable: bool,
+        len: Option<usize>,
+        value: Option<Expr>,
+    },
+    /// Computes `value` into the register of the mutable name `name`, or
+    /// into register `index` of its registers.
+    Assign {
+        name: &'static str,
+        index: Option<usize>,
+        value: Expr,
+    },
     /// Runs `body` for each row of the cursor of `source`, from the first
     /// row. The cursor is open before this statement. `row` is the name of
     /// the current row in `body`.
@@ -76,11 +93,29 @@ pub(super) enum Stmt {
     /// Leaves the innermost loop.
     #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     Break,
+    /// Declares the label `name`, or `count` labels with that name, to the
+    /// end of the block.
+    Labels {
+        name: &'static str,
+        count: Option<usize>,
+    },
+    /// Puts a label before the next statement.
+    Place(LabelRef),
+    /// Jumps to a label.
+    Goto(LabelRef),
     /// Deletes the current row of the loop whose row has the name `row`.
-    Delete { row: &'static str },
+    /// When `counted` is false, the write does not change `changes()` and
+    /// `total_changes()`.
+    Delete { row: &'static str, counted: bool },
     /// Adds a row with a new rowid to the table of `cursor`. `values` are
-    /// the columns of the row, in the order of the table.
-    Insert { cursor: CursorID, values: Vec<Expr> },
+    /// the columns of the row, in the order of the table. When `counted`
+    /// is false, the write does not change `changes()`, `total_changes()`
+    /// and `last_insert_rowid()`.
+    Insert {
+        cursor: CursorID,
+        values: Vec<Expr>,
+        counted: bool,
+    },
     /// Stores `values` as the columns of the current row of the loop whose
     /// row has the name `row`. The row keeps its rowid. When `counted` is
     /// false, `changes()` and `total_changes()` do not count the write.
@@ -89,17 +124,25 @@ pub(super) enum Stmt {
         values: Vec<Expr>,
         counted: bool,
     },
-    /// A piece of code with its own scope: its `Let` names end with it.
+    /// A piece of code with its own scope: its names end with it.
     Block(Code),
+}
+
+/// The label `name`, or label `index` of the labels with that name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LabelRef {
+    pub(crate) name: &'static str,
+    pub(crate) index: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Expr {
-    /// The value of a `Let` name.
+    /// The value of a `Let` name with one register.
     Var(&'static str),
-    /// The column `index` of the current row of a loop.
-    Column {
-        row: &'static str,
+    /// Register `index` of the registers of a name, or column `index` when
+    /// the name is the row of a loop.
+    Index {
+        name: &'static str,
         index: usize,
     },
     Text(String),
@@ -107,13 +150,32 @@ pub(crate) enum Expr {
     Null,
     /// The number of rows of the table of a cursor.
     Count(CursorID),
+    /// A register that Rust code wrote.
+    Register(usize),
     /// The value with the type of the affinity, as `CAST` gives it.
     Cast(Box<Expr>, Affinity),
-    /// A comparison of two values. Text compares as BINARY.
-    Compare(CompareOp, Box<Expr>, Box<Expr>),
+    /// The result of an SQL function.
+    Call(Call),
+    /// Column `index` of the current row of a cursor.
+    CursorColumn {
+        cursor: CursorID,
+        index: usize,
+    },
+    /// A comparison of two values. Text compares with `collation`, and as
+    /// BINARY when there is none.
+    Compare {
+        op: CompareOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        collation: Option<CollationSeq>,
+    },
     #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
+    /// Moves a cursor to its first row. True when there is a row.
+    Rewind(CursorID),
+    /// Moves a cursor to its next row. True when there is a row.
+    Next(CursorID),
 }
 
 impl From<&str> for Expr {
@@ -146,7 +208,79 @@ impl From<Var> for Expr {
     }
 }
 
-/// What a `for` loop reads.
+/// A call of an SQL function.
+#[derive(Debug)]
+pub(crate) struct Call {
+    pub(crate) func: Func,
+    pub(crate) args: Vec<Expr>,
+}
+
+/// Two calls are not the same value: a function can give a different
+/// result each time.
+impl PartialEq for Call {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+/// What a `for` statement of the language repeats its body for.
+pub(crate) trait LoopSource {
+    /// What the body gets: the row of a cursor, or an item of a Rust
+    /// range.
+    type Item;
+
+    /// Builds the statement of the loop. `row` is the name of the loop
+    /// variable, and `body` builds the code of the body.
+    fn build(self, row: &'static str, body: impl FnMut(Self::Item) -> Code) -> Stmt;
+}
+
+/// A loop of the program over the rows of a cursor.
+impl LoopSource for CursorID {
+    type Item = Var;
+
+    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code) -> Stmt {
+        Stmt::Scan {
+            row,
+            source: ScanSource {
+                cursor_id: self,
+                mvcc: None,
+            },
+            body: body(Var(row)),
+        }
+    }
+}
+
+/// A loop of the program over the rows of a table that the body updates.
+impl LoopSource for TableCursor {
+    type Item = Var;
+
+    fn build(self, row: &'static str, mut body: impl FnMut(Var) -> Code) -> Stmt {
+        Stmt::Scan {
+            row,
+            source: ScanSource {
+                cursor_id: self.cursor_id,
+                mvcc: Some(self.mvcc),
+            },
+            body: body(Var(row)),
+        }
+    }
+}
+
+/// A Rust loop: the code gets the body one time for each item, and the
+/// program has no loop.
+impl LoopSource for Range<usize> {
+    type Item = usize;
+
+    fn build(self, _row: &'static str, mut body: impl FnMut(usize) -> Code) -> Stmt {
+        let mut code = Code::new();
+        for item in self {
+            code.push(Stmt::Block(body(item)));
+        }
+        Stmt::Block(code)
+    }
+}
+
+/// What a loop of the program reads.
 #[derive(Debug)]
 pub(super) struct ScanSource {
     cursor_id: CursorID,
@@ -154,24 +288,6 @@ pub(super) struct ScanSource {
     /// not, and `None` when the caller did not say. An `Update` needs the
     /// answer.
     mvcc: Option<bool>,
-}
-
-impl From<CursorID> for ScanSource {
-    fn from(cursor_id: CursorID) -> Self {
-        Self {
-            cursor_id,
-            mvcc: None,
-        }
-    }
-}
-
-impl From<TableCursor> for ScanSource {
-    fn from(table: TableCursor) -> Self {
-        Self {
-            cursor_id: table.cursor_id,
-            mvcc: Some(table.mvcc),
-        }
-    }
 }
 
 /// A write cursor on a table, for a `for` loop that updates rows.
@@ -208,11 +324,15 @@ pub(super) enum CompareOp {
     Le,
     Gt,
     Ge,
+    /// Equal, with NULL equal to NULL.
+    Is,
+    /// Not equal, with NULL equal to NULL.
+    IsNot,
 }
 
 impl CompareOp {
-    /// The operator that is true when this one is false. Neither is true
-    /// when an operand is NULL.
+    /// The operator that is true when this one is false. For the first six
+    /// operators, neither is true when an operand is NULL.
     fn negated(self) -> Self {
         match self {
             Self::Eq => Self::Ne,
@@ -221,18 +341,39 @@ impl CompareOp {
             Self::Le => Self::Gt,
             Self::Gt => Self::Le,
             Self::Ge => Self::Lt,
+            Self::Is => Self::IsNot,
+            Self::IsNot => Self::Is,
         }
+    }
+
+    /// True for the operators that give NULL when an operand is NULL.
+    fn is_null_when_operand_is_null(self) -> bool {
+        !matches!(self, Self::Is | Self::IsNot)
     }
 }
 
 /// What a name refers to while the tree is lowered.
 #[derive(Clone, Copy)]
 enum Binding {
-    Register(usize),
+    Register {
+        reg: usize,
+        mutable: bool,
+    },
+    /// `len` registers that are next to each other, from `first`.
+    Registers {
+        first: usize,
+        len: usize,
+    },
     Row {
         cursor_id: CursorID,
         /// See [ScanSource::mvcc].
         mvcc: Option<bool>,
+    },
+    /// Labels in [Lowering::labels], from `first`. `count` is `None` for a
+    /// name that is one label.
+    Labels {
+        first: usize,
+        count: Option<usize>,
     },
 }
 
@@ -245,12 +386,20 @@ struct LoopLabels {
     end: BranchOffset,
 }
 
+/// A label that a `Labels` statement declared.
+struct DeclaredLabel {
+    offset: BranchOffset,
+    /// True when a `Place` statement put the label in the program.
+    placed: bool,
+}
+
 struct Lowering<'a> {
     program: &'a mut ProgramBuilder,
     /// The names in scope. The last binding of a name is the visible one.
     bindings: Vec<(&'static str, Binding)>,
     /// The loops around the current statement, the innermost last.
     loops: Vec<LoopLabels>,
+    labels: Vec<DeclaredLabel>,
 }
 
 impl Lowering<'_> {
@@ -265,9 +414,17 @@ impl Lowering<'_> {
 
     fn stmt(&mut self, stmt: Stmt) -> Result<()> {
         match stmt {
-            Stmt::Let { name, value } => {
-                let reg = self.value(value)?;
-                self.bindings.push((name, Binding::Register(reg)));
+            Stmt::Let {
+                name,
+                mutable,
+                len,
+                value,
+            } => self.let_stmt(name, mutable, len, value)?,
+            Stmt::Assign { name, index, value } => {
+                let dest = self.assign_target(name, index)?;
+                // The register changes later, so its value cannot move to
+                // the start of the program.
+                self.value_into(value, dest, Hoist::No)?;
             }
             Stmt::Scan { row, source, body } => self.scan(row, source, body)?,
             Stmt::If {
@@ -283,16 +440,49 @@ impl Lowering<'_> {
                 let target_pc = self.innermost_loop("break")?.end;
                 self.program.emit_insn(Insn::Goto { target_pc });
             }
-            Stmt::Delete { row } => {
+            Stmt::Labels { name, count } => {
+                let first = self.labels.len();
+                for _ in 0..count.unwrap_or(1) {
+                    let offset = self.program.allocate_label();
+                    self.labels.push(DeclaredLabel {
+                        offset,
+                        placed: false,
+                    });
+                }
+                self.bindings.push((name, Binding::Labels { first, count }));
+            }
+            Stmt::Place(label) => {
+                let declared = self.label(label)?;
+                if declared.placed {
+                    bail_error!(
+                        InternalError,
+                        "vdbe code: the label `{}` is at two places",
+                        label.name
+                    );
+                }
+                declared.placed = true;
+                let offset = declared.offset;
+                self.program.preassign_label_to_next_insn(offset);
+            }
+            Stmt::Goto(label) => {
+                let target_pc = self.label(label)?.offset;
+                self.program.emit_insn(Insn::Goto { target_pc });
+            }
+            Stmt::Delete { row, counted } => {
                 let (cursor_id, _) = self.row(row)?;
                 let table_name = self.table_name(cursor_id)?;
                 self.program.emit_insn(Insn::Delete {
                     cursor_id,
                     table_name,
-                    is_part_of_update: false,
+                    // The flag keeps the delete out of the change counts.
+                    is_part_of_update: !counted,
                 });
             }
-            Stmt::Insert { cursor, values } => {
+            Stmt::Insert {
+                cursor,
+                values,
+                counted,
+            } => {
                 let record_reg = self.record(cursor, values)?;
                 let rowid_reg = self.program.alloc_register();
                 self.program.emit_insn(Insn::NewRowid {
@@ -305,7 +495,11 @@ impl Lowering<'_> {
                     cursor,
                     key_reg: rowid_reg,
                     record_reg,
-                    flag: InsertFlags::new(),
+                    flag: if counted {
+                        InsertFlags::new()
+                    } else {
+                        InsertFlags::new().require_seek().skip_all_change_counts()
+                    },
                     table_name,
                 });
             }
@@ -317,6 +511,68 @@ impl Lowering<'_> {
             Stmt::Block(code) => self.block(code)?,
         }
         Ok(())
+    }
+
+    fn let_stmt(
+        &mut self,
+        name: &'static str,
+        mutable: bool,
+        len: Option<usize>,
+        value: Option<Expr>,
+    ) -> Result<()> {
+        let binding = match (len, value) {
+            (Some(len), None) => Binding::Registers {
+                first: self.program.alloc_registers(len),
+                len,
+            },
+            (None, None) => Binding::Register {
+                reg: self.program.alloc_register(),
+                mutable,
+            },
+            (None, Some(value)) => {
+                // An immutable name can share the register of an other
+                // immutable name. In all other cases the name needs its own
+                // register, because one of the two can change.
+                let shared = match self.register_of(&value)? {
+                    Some((reg, false)) if !mutable => Some(reg),
+                    _ => None,
+                };
+                let reg = match shared {
+                    Some(reg) => reg,
+                    None => {
+                        let reg = self.program.alloc_register();
+                        let hoist = if mutable { Hoist::No } else { Hoist::Yes };
+                        self.value_into(value, reg, hoist)?;
+                        reg
+                    }
+                };
+                Binding::Register { reg, mutable }
+            }
+            (Some(_), Some(_)) => {
+                bail_error!(
+                    InternalError,
+                    "vdbe code: `{name}` has several registers and one value"
+                )
+            }
+        };
+        self.bindings.push((name, binding));
+        Ok(())
+    }
+
+    /// Returns the register that an assignment to `name`, or to
+    /// `name[index]`, writes.
+    fn assign_target(&self, name: &'static str, index: Option<usize>) -> Result<usize> {
+        match (self.lookup(name)?, index) {
+            (Binding::Register { reg, mutable: true }, None) => Ok(reg),
+            (Binding::Register { mutable: false, .. }, None) => {
+                bail_error!(InternalError, "vdbe code: `{name}` is not `mut`")
+            }
+            (Binding::Registers { first, len }, Some(index)) if index < len => Ok(first + index),
+            _ => bail_error!(
+                InternalError,
+                "vdbe code: `{name}` is not a register that an assignment can write"
+            ),
+        }
     }
 
     fn update(&mut self, row: &'static str, values: Vec<Expr>, counted: bool) -> Result<()> {
@@ -386,12 +642,8 @@ impl Lowering<'_> {
             .any(|affinity| !matches!(affinity, Affinity::Blob | Affinity::None))
             .then(|| affinities.map(|affinity| affinity.aff_mask()).collect());
 
-        // `MakeRecord` reads registers that are next to each other.
         let count = values.len();
-        let start_reg = self.program.alloc_registers(count);
-        for (offset, value) in values.into_iter().enumerate() {
-            self.value_into(value, start_reg + offset)?;
-        }
+        let start_reg = self.values_in_a_row(values)?;
         let record_reg = self.program.alloc_register();
         self.program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(start_reg),
@@ -434,30 +686,23 @@ impl Lowering<'_> {
         body_result?;
 
         self.program.preassign_label_to_next_insn(labels.next);
-        self.program.emit_insn(Insn::Next {
-            cursor_id,
-            pc_if_next: start,
-            fullscan: false,
-            is_index: false,
-        });
+        self.program.emit_insn(next_row(cursor_id, start));
         self.program.preassign_label_to_next_insn(labels.end);
         Ok(())
     }
 
     fn if_stmt(&mut self, cond: Expr, then: Code, otherwise: Option<Code>) -> Result<()> {
-        // `if cond { continue; }` and `if cond { break; }` are one
-        // conditional jump. They do not need a jump over a `Goto`.
+        // An `if` whose body is only a jump is one conditional jump. It
+        // does not need a jump over a `Goto`.
         if otherwise.is_none() {
-            match then.stmts.as_slice() {
-                [Stmt::Continue] => {
-                    let target = self.innermost_loop("continue")?.next;
-                    return self.jump_if_true(cond, target);
-                }
-                [Stmt::Break] => {
-                    let target = self.innermost_loop("break")?.end;
-                    return self.jump_if_true(cond, target);
-                }
-                _ => {}
+            let target = match then.stmts.as_slice() {
+                [Stmt::Continue] => Some(self.innermost_loop("continue")?.next),
+                [Stmt::Break] => Some(self.innermost_loop("break")?.end),
+                [Stmt::Goto(label)] => Some(self.label(*label)?.offset),
+                _ => None,
+            };
+            if let Some(target) = target {
+                return self.jump_if_true(cond, target);
             }
         }
 
@@ -481,9 +726,12 @@ impl Lowering<'_> {
     /// code after the jump runs when `cond` is false or NULL.
     fn jump_if_true(&mut self, cond: Expr, target: BranchOffset) -> Result<()> {
         match cond {
-            Expr::Compare(op, lhs, rhs) => {
-                self.compare_jump(op, *lhs, *rhs, target, CmpInsFlags::default())
-            }
+            Expr::Compare {
+                op,
+                lhs,
+                rhs,
+                collation,
+            } => self.compare_jump(op, *lhs, *rhs, collation, target, CmpInsFlags::default()),
             Expr::And(lhs, rhs) => {
                 let not_true = self.program.allocate_label();
                 self.jump_if_not_true(*lhs, not_true)?;
@@ -498,6 +746,14 @@ impl Lowering<'_> {
                 self.jump_if_true(*lhs, target)?;
                 self.jump_if_true(*rhs, target)
             }
+            Expr::Next(cursor_id) => {
+                self.program.emit_insn(next_row(cursor_id, target));
+                Ok(())
+            }
+            Expr::Rewind(_) => bail_error!(
+                InternalError,
+                "vdbe code: use `rewind` as `if rewind(cursor) {{ .. }}`"
+            ),
             // A value is true when it is not zero and not NULL.
             value => {
                 let reg = self.value(value)?;
@@ -515,15 +771,21 @@ impl Lowering<'_> {
     /// NULL. The code after the jump runs when `cond` is true.
     fn jump_if_not_true(&mut self, cond: Expr, target: BranchOffset) -> Result<()> {
         match cond {
-            // The negated comparison does not jump when an operand is
-            // NULL, so the jump needs the flag for that case.
-            Expr::Compare(op, lhs, rhs) => self.compare_jump(
-                op.negated(),
-                *lhs,
-                *rhs,
-                target,
-                CmpInsFlags::default().jump_if_null(),
-            ),
+            Expr::Compare {
+                op,
+                lhs,
+                rhs,
+                collation,
+            } => {
+                // The negated comparison does not jump when an operand is
+                // NULL, so the jump needs the flag for that case.
+                let flags = if op.is_null_when_operand_is_null() {
+                    CmpInsFlags::default().jump_if_null()
+                } else {
+                    CmpInsFlags::default()
+                };
+                self.compare_jump(op.negated(), *lhs, *rhs, collation, target, flags)
+            }
             Expr::And(lhs, rhs) => {
                 self.jump_if_not_true(*lhs, target)?;
                 self.jump_if_not_true(*rhs, target)
@@ -536,6 +798,17 @@ impl Lowering<'_> {
                 self.program.preassign_label_to_next_insn(is_true);
                 Ok(())
             }
+            Expr::Rewind(cursor_id) => {
+                self.program.emit_insn(Insn::Rewind {
+                    cursor_id,
+                    pc_if_empty: target,
+                });
+                Ok(())
+            }
+            Expr::Next(_) => bail_error!(
+                InternalError,
+                "vdbe code: use `next` as `if next(cursor) {{ goto label; }}`"
+            ),
             value => {
                 let reg = self.value(value)?;
                 self.program.emit_insn(Insn::IfNot {
@@ -548,17 +821,29 @@ impl Lowering<'_> {
         }
     }
 
+    /// Emits the jump to `target_pc` that is taken when `lhs op rhs` is
+    /// true.
     fn compare_jump(
         &mut self,
         op: CompareOp,
         lhs: Expr,
         rhs: Expr,
+        collation: Option<CollationSeq>,
         target_pc: BranchOffset,
         flags: CmpInsFlags,
     ) -> Result<()> {
+        // A test for NULL has its own instructions.
+        if rhs == Expr::Null && !op.is_null_when_operand_is_null() {
+            let reg = self.value(lhs)?;
+            self.program.emit_insn(match op {
+                CompareOp::Is => Insn::IsNull { reg, target_pc },
+                _ => Insn::NotNull { reg, target_pc },
+            });
+            return Ok(());
+        }
         let lhs = self.value(lhs)?;
         let rhs = self.value(rhs)?;
-        let collation = CollationSeq::for_internal_values();
+        let collation = collation.unwrap_or(CollationSeq::for_internal_values());
         self.program.emit_insn(match op {
             CompareOp::Eq => Insn::Eq {
                 lhs,
@@ -602,43 +887,93 @@ impl Lowering<'_> {
                 flags,
                 collation,
             },
+            CompareOp::Is => Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation,
+            },
+            CompareOp::IsNot => Insn::Ne {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation,
+            },
         });
         Ok(())
+    }
+
+    /// Emits the instructions that compute `values` into registers that
+    /// are next to each other, as `MakeRecord` and `Function` read them.
+    /// Returns the first register. Values that are already in such
+    /// registers, in the same order, are not copied.
+    fn values_in_a_row(&mut self, values: Vec<Expr>) -> Result<usize> {
+        let mut registers = Vec::with_capacity(values.len());
+        for value in &values {
+            registers.push(self.register_of(value)?.map(|(reg, _)| reg));
+        }
+        if let Some(Some(first)) = registers.first() {
+            let in_a_row = registers
+                .iter()
+                .enumerate()
+                .all(|(offset, reg)| *reg == Some(first + offset));
+            if in_a_row {
+                return Ok(*first);
+            }
+        }
+        let start_reg = self.program.alloc_registers(values.len());
+        for (offset, value) in values.into_iter().enumerate() {
+            self.value_into(value, start_reg + offset, Hoist::Yes)?;
+        }
+        Ok(start_reg)
     }
 
     /// Emits the instructions that compute `expr`, and returns the register
     /// that holds the value.
     fn value(&mut self, expr: Expr) -> Result<usize> {
-        if let Expr::Var(name) = expr {
-            return self.var_register(name);
+        if let Some((reg, _)) = self.register_of(&expr)? {
+            return Ok(reg);
         }
         let dest = self.program.alloc_register();
-        self.value_into(expr, dest)?;
+        self.value_into(expr, dest, Hoist::Yes)?;
         Ok(dest)
     }
 
     /// Emits the instructions that compute `expr` in the register `dest`.
-    fn value_into(&mut self, expr: Expr, dest: usize) -> Result<()> {
+    fn value_into(&mut self, expr: Expr, dest: usize, hoist: Hoist) -> Result<()> {
+        if let Some((src_reg, _)) = self.register_of(&expr)? {
+            self.program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg: dest,
+                extra_amount: 0,
+            });
+            return Ok(());
+        }
         match expr {
             Expr::Var(name) => {
-                let src_reg = self.var_register(name)?;
-                self.program.emit_insn(Insn::Copy {
-                    src_reg,
-                    dst_reg: dest,
-                    extra_amount: 0,
-                });
+                bail_error!(InternalError, "vdbe code: `{name}` is a row, not a value")
             }
-            Expr::Column { row, index } => {
-                let (cursor_id, _) = self.row(row)?;
+            Expr::Register(_) => unreachable!("register_of gives each register"),
+            Expr::Index { name, index } => {
+                let (cursor_id, _) = self.row(name)?;
                 self.program.emit_column_or_rowid(cursor_id, index, dest);
+            }
+            Expr::CursorColumn { cursor, index } => {
+                self.program.emit_column_or_rowid(cursor, index, dest);
             }
             Expr::Text(text) => {
                 self.program.emit_string8(text, dest);
-                self.program.mark_last_insn_constant();
+                if hoist == Hoist::Yes {
+                    self.program.mark_last_insn_constant();
+                }
             }
             Expr::Integer(value) => {
                 self.program.emit_int(value, dest);
-                self.program.mark_last_insn_constant();
+                if hoist == Hoist::Yes {
+                    self.program.mark_last_insn_constant();
+                }
             }
             Expr::Null => self.program.emit_null(dest, None),
             Expr::Count(cursor_id) => self.program.emit_insn(Insn::Count {
@@ -647,13 +982,29 @@ impl Lowering<'_> {
                 exact: true,
             }),
             Expr::Cast(value, affinity) => {
-                self.value_into(*value, dest)?;
+                // The cast changes `dest` in place, so `dest` must get the
+                // value again each time.
+                self.value_into(*value, dest, Hoist::No)?;
                 self.program.emit_insn(Insn::Cast {
                     reg: dest,
                     affinity,
                 });
             }
-            Expr::Compare(..) | Expr::And(..) | Expr::Or(..) => {
+            Expr::Call(Call { func, args }) => {
+                let arg_count = args.len();
+                let start_reg = self.values_in_a_row(args)?;
+                self.program.emit_insn(Insn::Function {
+                    constant_mask: 0,
+                    start_reg: to_u32(start_reg),
+                    dest: to_u32(dest),
+                    func: FuncCtx::new(func, arg_count),
+                });
+            }
+            Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Rewind(_)
+            | Expr::Next(_) => {
                 bail_error!(
                     InternalError,
                     "vdbe code: a condition as a value is not supported"
@@ -663,13 +1014,30 @@ impl Lowering<'_> {
         Ok(())
     }
 
-    fn var_register(&self, name: &'static str) -> Result<usize> {
-        match self.lookup(name)? {
-            Binding::Register(reg) => Ok(reg),
-            Binding::Row { .. } => {
-                bail_error!(InternalError, "vdbe code: `{name}` is a row, not a value")
-            }
-        }
+    /// Returns the register that already holds `expr`, and whether the
+    /// register can change, when `expr` is the name of a register.
+    fn register_of(&self, expr: &Expr) -> Result<Option<(usize, bool)>> {
+        Ok(match *expr {
+            Expr::Var(name) => match self.lookup(name)? {
+                Binding::Register { reg, mutable } => Some((reg, mutable)),
+                _ => None,
+            },
+            Expr::Index { name, index } => match self.lookup(name)? {
+                Binding::Registers { first, len } => {
+                    if index >= len {
+                        bail_error!(
+                            InternalError,
+                            "vdbe code: `{name}[{index}]` is past the {len} registers of `{name}`"
+                        );
+                    }
+                    Some((first + index, true))
+                }
+                _ => None,
+            },
+            // The code does not know if the register changes.
+            Expr::Register(reg) => Some((reg, true)),
+            _ => None,
+        })
     }
 
     /// Returns the cursor of the row `name`, and whether its table uses
@@ -677,10 +1045,27 @@ impl Lowering<'_> {
     fn row(&self, name: &'static str) -> Result<(CursorID, Option<bool>)> {
         match self.lookup(name)? {
             Binding::Row { cursor_id, mvcc } => Ok((cursor_id, mvcc)),
-            Binding::Register(_) => {
-                bail_error!(InternalError, "vdbe code: `{name}` is a value, not a row")
-            }
+            _ => bail_error!(InternalError, "vdbe code: `{name}` is not a row"),
         }
+    }
+
+    fn label(&mut self, label: LabelRef) -> Result<&mut DeclaredLabel> {
+        let LabelRef { name, index } = label;
+        let position = match (self.lookup(name)?, index) {
+            (Binding::Labels { first, count: None }, None) => first,
+            (
+                Binding::Labels {
+                    first,
+                    count: Some(count),
+                },
+                Some(index),
+            ) if index < count => first + index,
+            _ => bail_error!(
+                InternalError,
+                "vdbe code: `{name}` with index {index:?} is not a label"
+            ),
+        };
+        Ok(&mut self.labels[position])
     }
 
     fn lookup(&self, name: &'static str) -> Result<Binding> {
@@ -696,6 +1081,25 @@ impl Lowering<'_> {
             Some(labels) => Ok(*labels),
             None => bail_error!(InternalError, "vdbe code: `{stmt}` is not in a loop"),
         }
+    }
+}
+
+/// Says if a constant that an instruction loads can move to the start of
+/// the program, where it runs one time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hoist {
+    Yes,
+    No,
+}
+
+/// The instruction that moves `cursor_id` to its next row, and jumps to
+/// `pc_if_next` when there is one.
+fn next_row(cursor_id: CursorID, pc_if_next: BranchOffset) -> Insn {
+    Insn::Next {
+        cursor_id,
+        pc_if_next,
+        fullscan: false,
+        is_index: false,
     }
 }
 
@@ -1079,5 +1483,266 @@ mod tests {
         assert_eq!((reg, src_reg), (target_reg, target_reg));
         assert_eq!(cast_reg, dst_reg);
         assert_ne!(cast_reg, target_reg);
+    }
+
+    /// Emits `code` into a new program, and returns the program.
+    fn lower_program(code: Code) -> Result<ProgramBuilder> {
+        let mut program = new_program();
+        code.emit(&mut program)?;
+        Ok(program)
+    }
+
+    #[test]
+    fn value_of_a_mut_register_stays_in_place() {
+        // The value of `fixed` can move to the start of the program. The
+        // values of `counter` cannot, because the register changes.
+        let fixed = lower_program(vdbe! { let fixed = 1; }).unwrap();
+        assert_eq!(fixed.constant_spans_next_idx(), 1);
+
+        let counter = lower_program(vdbe! { let mut counter = 1; counter = 2; }).unwrap();
+        assert_eq!(counter.constant_spans_next_idx(), 0);
+        let [Insn::Integer {
+            value: 1,
+            dest: first,
+        }, Insn::Integer {
+            value: 2,
+            dest: second,
+        }] = counter.insns.as_slice()
+        else {
+            panic!("unexpected instructions: {:?}", counter.insns);
+        };
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn let_of_a_mut_register_is_a_copy() {
+        let insns = lower_program(vdbe! {
+            let mut counter = 1;
+            let seen = counter;
+            let same = seen;
+            counter = same;
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { dest: counter, .. }, Insn::Copy {
+            src_reg,
+            dst_reg: seen,
+            ..
+        }, Insn::Copy {
+            src_reg: same,
+            dst_reg,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!((src_reg, dst_reg), (counter, counter));
+        assert_ne!(seen, counter);
+        // `same` shares the register of `seen`: neither can change.
+        assert_eq!(same, seen);
+    }
+
+    #[test]
+    fn registers_of_one_name_are_next_to_each_other() {
+        let insns = lower_program(vdbe! {
+            let mut slots[3];
+            slots[2] = 7;
+            slots[0] = slots[2];
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { dest, .. }, Insn::Copy {
+            src_reg, dst_reg, ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(src_reg, dest);
+        assert_eq!(dst_reg + 2, *dest);
+    }
+
+    #[test]
+    fn assignment_that_is_not_valid_fails() {
+        let not_mut = lower_program(vdbe! { let fixed = 1; fixed = 2; });
+        assert!(not_mut.is_err_and(|err| err.to_string().contains("`fixed` is not `mut`")));
+
+        let past_the_end = lower_program(vdbe! { let mut slots[2]; slots[2] = 1; });
+        assert!(past_the_end.is_err_and(|err| err.to_string().contains("an assignment can write")));
+
+        let read_past_the_end = lower_program(vdbe! { let mut slots[2]; let a = slots[5]; });
+        assert!(
+            read_past_the_end.is_err_and(|err| err.to_string().contains("past the 2 registers"))
+        );
+    }
+
+    #[test]
+    fn goto_jumps_to_a_label_before_and_after_it() {
+        let insns = lower_program(vdbe! {
+            labels top, done;
+            let mut counter = 0;
+            top:
+            if counter == 3 { goto done; }
+            counter = 1;
+            goto top;
+            done:
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { .. }, Insn::Integer { value: 3, .. }, Insn::Eq {
+            target_pc: to_done, ..
+        }, Insn::Integer { value: 1, .. }, Insn::Goto { target_pc: to_top }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(to_done, to_top);
+    }
+
+    #[test]
+    fn rust_loop_repeats_its_body_and_labels_have_an_index() {
+        let insns = lower_program(vdbe! {
+            labels step[2];
+            let mut slots[2];
+            goto step[1];
+            for i in 0..2 {
+                step[i]:
+                slots[i] = {i as i64};
+            }
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Goto { .. }, Insn::Integer {
+            value: 0,
+            dest: first,
+        }, Insn::Integer {
+            value: 1,
+            dest: second,
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(first + 1, *second);
+    }
+
+    #[test]
+    fn label_that_is_not_valid_fails() {
+        let two_places = lower_program(vdbe! { labels here; here: here: });
+        assert!(two_places.is_err_and(|err| err.to_string().contains("at two places")));
+
+        let no_index = lower_program(vdbe! { labels step[2]; goto step; });
+        assert!(no_index.is_err_and(|err| err.to_string().contains("is not a label")));
+
+        let past_the_end = lower_program(vdbe! { labels step[2]; goto step[2]; });
+        assert!(past_the_end.is_err_and(|err| err.to_string().contains("is not a label")));
+    }
+
+    #[test]
+    fn call_reads_arguments_that_are_next_to_each_other_in_place() {
+        use crate::function::ScalarFunc;
+        let upper = Func::Scalar(ScalarFunc::Upper);
+        let in_place = lower_program(vdbe! {
+            let mut pair[2];
+            let result = call upper(pair[0], pair[1]);
+        })
+        .unwrap()
+        .insns;
+        assert!(matches!(
+            in_place.as_slice(),
+            [Insn::Function { func, .. }] if func.arg_count == 2
+        ));
+
+        // The arguments are in the other order, so the call copies them.
+        let upper = Func::Scalar(ScalarFunc::Upper);
+        let copied = lower_program(vdbe! {
+            let mut pair[2];
+            let result = call upper(pair[1], pair[0]);
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Copy { dst_reg: first, .. }, Insn::Copy {
+            dst_reg: second, ..
+        }, Insn::Function { start_reg, .. }] = copied.as_slice()
+        else {
+            panic!("unexpected instructions: {copied:?}");
+        };
+        assert_eq!(
+            (*first, *second),
+            (*start_reg as usize, *start_reg as usize + 1)
+        );
+    }
+
+    #[test]
+    fn is_compares_with_null_equal_to_null() {
+        let insns = lower_program(vdbe! {
+            labels same, absent;
+            let mut left;
+            let mut right;
+            if left is right collate CollationSeq::NOCASE { goto same; }
+            if left is not null { goto absent; }
+            if left is null { goto absent; }
+            same:
+            absent:
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Eq {
+            flags, collation, ..
+        }, Insn::NotNull { .. }, Insn::IsNull { .. }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert!(flags.has_nulleq());
+        assert_eq!(*collation, CollationSeq::NOCASE);
+    }
+
+    #[test]
+    fn rewind_and_next_step_a_cursor_with_labels() {
+        let insns = lower(|cursor| {
+            vdbe! {
+                labels row;
+                if rewind(cursor) {
+                    row:
+                    let a = column(cursor, 1);
+                    if next(cursor) { goto row; }
+                }
+            }
+        })
+        .unwrap();
+        let [Insn::Rewind { pc_if_empty, .. }, Insn::Column { column: 1, .. }, Insn::Next { pc_if_next, .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(pc_if_empty, pc_if_next);
+    }
+
+    #[test]
+    fn uncounted_delete_and_insert_stay_out_of_the_change_counts() {
+        let insns = lower_on_table(|cursor| {
+            let value_reg = 40;
+            vdbe! {
+                for row in cursor {
+                    delete row uncounted;
+                }
+                insert into cursor values ("name", reg(value_reg)) uncounted;
+            }
+        })
+        .unwrap();
+        let [Insn::Rewind { .. }, Insn::Delete {
+            is_part_of_update: true,
+            ..
+        }, Insn::Next { .. }, Insn::String8 { dest, .. }, Insn::Copy {
+            src_reg: 40,
+            dst_reg,
+            ..
+        }, Insn::MakeRecord { .. }, Insn::NewRowid { .. }, Insn::Insert { flag, .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(dest + 1, *dst_reg);
+        assert_eq!(
+            flag.0,
+            InsertFlags::new().require_seek().skip_all_change_counts().0
+        );
     }
 }
