@@ -6,6 +6,7 @@ use crate::ast::{
 use crate::dialect::Refusal;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
+use crate::translate::code::{halt_with_error, insert_row, largest_rowid, max, new_rowid, record};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -913,7 +914,7 @@ pub(super) fn compile_insert(
         .autoincrement_meta
         .filter(|meta| meta.trigger_inserts_into_table)
     {
-        emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
+        emit_write_sqlite_sequence(program, meta)?;
     }
 
     // We need to emit NOT NULL constraints (and their actions) a first time for stored columns,
@@ -1526,7 +1527,7 @@ fn emit_epilogue(
     }
     program.preassign_label_to_next_insn(ctx.loop_labels.stmt_epilogue);
     if let Some(meta) = ctx.autoincrement_meta {
-        emit_write_sqlite_sequence(program, resolver, ctx.namespace.database_id, meta)?;
+        emit_write_sqlite_sequence(program, meta)?;
         program.emit_insn(Insn::Close {
             cursor_id: meta.seq_cursor_id,
         });
@@ -1573,12 +1574,7 @@ fn any_trigger_inserts_into(
         }))
 }
 
-fn emit_write_sqlite_sequence(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    meta: AutoincMeta,
-) -> Result<()> {
+fn emit_write_sqlite_sequence(program: &mut ProgramBuilder, meta: AutoincMeta) -> Result<()> {
     if meta.trigger_inserts_into_table {
         reload_autoincrement_state(program, meta);
     }
@@ -1598,8 +1594,6 @@ fn emit_write_sqlite_sequence(
     program.preassign_label_to_next_insn(write_label);
     emit_update_sqlite_sequence(
         program,
-        resolver,
-        database_id,
         meta.seq_cursor_id,
         meta.r_seq_rowid,
         meta.table_name_reg,
@@ -1781,31 +1775,10 @@ fn emit_rowid_generation(
             // The new rowid is one more than the largest of: the value of
             // sqlite_sequence, the rowids that this statement gave, and
             // the largest rowid of the table.
-            let mut largest_in_table;
-            let unused = Insn::NewRowid {
-                cursor: ctx.cursor_id,
-                rowid_reg: _,
-                prev_largest_reg: largest_in_table,
-            };
-            reg(key) = reg(meta.r_seq);
-            Insn::MemMax { dest_reg: key, src_reg: meta.r_max_rowid };
-            Insn::MemMax { dest_reg: key, src_reg: largest_in_table };
-            let mut max_rowid;
-            max_rowid = {i64::MAX};
-            if !Insn::Ne {
-                lhs: key,
-                rhs: max_rowid,
-                target_pc: _,
-                flags: Default::default(),
-                collation: CollationSeq::for_internal_values(),
-            } {
-                Insn::Halt {
-                    constraint_info: None,
-                    err_code: crate::error::SQLITE_FULL,
-                    description: CompactString::const_new("database or disk is full"),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                };
+            let largest_in_table = largest_rowid(ctx.cursor_id);
+            reg(key) = max(max(reg(meta.r_seq), reg(meta.r_max_rowid)), largest_in_table);
+            if reg(key) == {i64::MAX} {
+                halt_with_error({crate::error::SQLITE_FULL}, "database or disk is full");
             }
             reg(key) = reg(key) + 1;
             reg(meta.r_max_rowid) = reg(key);
@@ -4470,54 +4443,21 @@ fn build_constraints_to_check(
 
 fn emit_update_sqlite_sequence(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
     seq_cursor_id: usize,
     r_seq_rowid: usize,
     table_name_reg: usize,
     new_key_reg: usize,
 ) -> Result<()> {
-    let seq_table = get_valid_sqlite_sequence_table(resolver, database_id)?;
-    let affinity_str = seq_table
-        .columns()
-        .iter()
-        .map(|col| col.affinity().aff_mask())
-        .collect::<CompactString>();
+    let flags = autoincrement_bookkeeping_insert_flags();
     let code = vdbe! {
-        let mut record;
-        let mut columns[2];
-        columns[0] = reg(table_name_reg);
-        columns[1] = reg(new_key_reg);
-        Insn::MakeRecord {
-            start_reg: columns,
-            count: 2,
-            dest_reg: record,
-            index_name: None,
-            affinity_str: Some(affinity_str),
-        };
+        let row = record(seq_cursor_id, [reg(table_name_reg), reg(new_key_reg)]);
         if reg(r_seq_rowid) is null {
-            reg(r_seq_rowid) = Insn::NewRowid {
-                cursor: seq_cursor_id,
-                rowid_reg: _,
-                prev_largest_reg: 0,
-            };
-            Insn::Insert {
-                cursor: seq_cursor_id,
-                key_reg: r_seq_rowid,
-                record_reg: record,
-                flag: autoincrement_bookkeeping_insert_flags(),
-                table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-            };
+            reg(r_seq_rowid) = new_rowid(seq_cursor_id);
+            insert_row(seq_cursor_id, reg(r_seq_rowid), row, flags);
         } else {
             // A trigger may have moved the cursor or removed the row since
             // it was found.
-            Insn::Insert {
-                cursor: seq_cursor_id,
-                key_reg: r_seq_rowid,
-                record_reg: record,
-                flag: autoincrement_bookkeeping_insert_flags().require_seek(),
-                table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
-            };
+            insert_row(seq_cursor_id, reg(r_seq_rowid), row, flags.require_seek());
         }
     };
     code.emit(program)?;

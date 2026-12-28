@@ -4,6 +4,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
+use crate::translate::code::{fk_counter_is_zero, reset_change_count};
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
@@ -319,8 +320,8 @@ pub(super) fn emit_delete_of_dropped_table(
         // When no key references the table, skip the DELETE if both
         // counters of the transaction are zero.
         if {is_referenced}
-            || !Insn::FkIfZero { counter: deferred_keys, target_pc: _ }
-            || !Insn::FkIfZero { counter: immediate_keys, target_pc: _ }
+            || !fk_counter_is_zero(deferred_keys)
+            || !fk_counter_is_zero(immediate_keys)
         {
             emit(|program| {
                 program.with_deletes_rows_of_dropped_table(indexes, |program| {
@@ -344,16 +345,14 @@ pub(super) fn emit_delete_of_dropped_table(
             });
             // With PRAGMA defer_foreign_keys, COMMIT checks the violations
             // instead.
-            if {!resolver.defer_foreign_keys}
-                && !Insn::FkIfZero { counter: FkCounterKind::Statement, target_pc: _ }
-            {
+            if {!resolver.defer_foreign_keys} && !fk_counter_is_zero({FkCounterKind::Statement}) {
                 emit(|program| emit_fk_restrict_halt(program, None));
             }
         }
         // Like a DELETE statement, the DELETE sets `changes()` to the number
         // of rows that it deleted. The rows that DROP TABLE changes in the
         // schema table after this point do not count.
-        Insn::ResetCount;
+        reset_change_count();
     };
     code.emit(program)
 }

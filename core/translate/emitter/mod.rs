@@ -38,7 +38,7 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
-use crate::translate::code::{self, Code};
+use crate::translate::code::{self, delete_index_entry, Code};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -2354,12 +2354,7 @@ fn index_entry_delete<'a>(
             ));
         }
         key[column_count] = rowid;
-        Insn::IdxDelete {
-            start_reg: key,
-            num_regs: column_count + 1,
-            cursor_id: index_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        };
+        delete_index_entry(index_cursor_id, key);
     };
     if index.bound_where_clause().is_none() {
         return delete_entry;

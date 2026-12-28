@@ -14,7 +14,7 @@ use crate::function::{Func, FuncCtx};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, FkCounterKind, InsertFlags, Insn};
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
 use std::ops::Range;
@@ -28,6 +28,18 @@ pub(crate) struct Code<'a> {
 impl<'a> Code<'a> {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// The code of one operation that gives no value.
+    fn op(
+        operands: Vec<Expr<'a>>,
+        build: impl FnOnce(&Scope, &[usize]) -> Result<Insn> + 'a,
+    ) -> Self {
+        Self {
+            stmts: vec![Stmt::Op(Op::new(operands, move |scope, operands, ()| {
+                build(scope, operands)
+            }))],
+        }
     }
 
     pub(crate) fn push(&mut self, stmt: Stmt<'a>) {
@@ -108,8 +120,8 @@ pub(super) enum Stmt<'a> {
     /// When `counted` is false, the write does not change `changes()` and
     /// `total_changes()`.
     Delete { row: &'static str, counted: bool },
-    /// One instruction.
-    Insn(InsnOf<'a, ()>),
+    /// One operation that gives no value.
+    Op(Op<'a, ()>),
     /// Rust code that emits instructions of its own.
     Emit(EmitCode<'a>),
     /// Adds a row with a new rowid to the table of `cursor`. `values` are
@@ -157,8 +169,22 @@ pub(crate) enum Expr<'a> {
     Bool(bool),
     /// A register that Rust code allocated.
     Register(usize),
-    /// The value that one instruction gives.
-    Insn(InsnOf<'a, Reg>),
+    /// The value that one operation gives.
+    Op(Op<'a, usize>),
+    /// The value of `base` after one operation changed it in its
+    /// register.
+    InPlace {
+        base: Box<Expr<'a>>,
+        op: Op<'a, usize>,
+    },
+    /// The record of a row of the table of `cursor`. `values` are the
+    /// columns of the row, in the order of the table.
+    Record {
+        cursor: CursorID,
+        values: Vec<Expr<'a>>,
+    },
+    /// True when the condition is false. The condition is not NULL.
+    Not(Box<Expr<'a>>),
     /// The value plus an integer. The result is an integer.
     Add(Box<Expr<'a>>, i64),
     /// A value that Rust code computes with instructions of its own.
@@ -181,7 +207,7 @@ pub(crate) enum Expr<'a> {
     /// does not. When `true_when_it_jumps` is false, the condition is true
     /// when the instruction does not jump.
     Jump {
-        insn: InsnOf<'a, BranchOffset>,
+        op: Op<'a, BranchOffset>,
         true_when_it_jumps: bool,
     },
 }
@@ -237,7 +263,31 @@ impl<'a> Expr<'a> {
                 (Self::Bool(false), other) | (other, Self::Bool(false)) => other,
                 (lhs, rhs) => Self::Or(Box::new(lhs), Box::new(rhs)),
             },
+            Self::Not(cond) => match cond.folded() {
+                Self::Bool(known) => Self::Bool(!known),
+                cond => Self::Not(Box::new(cond)),
+            },
             other => other,
+        }
+    }
+
+    /// Returns the condition that is true when `self` is false. Only a
+    /// condition that is not NULL has one.
+    fn negated(self) -> Result<Self> {
+        match self {
+            Self::Jump {
+                op,
+                true_when_it_jumps,
+            } => Ok(Self::Jump {
+                op,
+                true_when_it_jumps: !true_when_it_jumps,
+            }),
+            Self::Not(cond) => Ok(*cond),
+            Self::Bool(known) => Ok(Self::Bool(!known)),
+            _ => bail_error!(
+                InternalError,
+                "vdbe code: `!` is for a condition that is true or false and not NULL"
+            ),
         }
     }
 
@@ -333,68 +383,66 @@ impl std::fmt::Debug for EmitCode<'_> {
     }
 }
 
-/// One instruction that is built when the code is lowered, because only
-/// then the registers of the names are known. `H` is what the lowering
-/// gives the instruction: `()` for a statement, the register of the result
-/// for a value, and the target of the jump for a condition.
-pub(crate) struct InsnOf<'a, H>(Box<InsnBuilder<'a, H>>);
+/// One operation of the VDBE: an instruction whose operands are values
+/// of the language. The instruction is built when the code is lowered,
+/// from the registers of `operands`, in their order. `H` is what the
+/// lowering adds: `()` for a statement, the register of the result for a
+/// value, and the target of the jump for a condition.
+///
+/// The functions of this file that name an operation, such as
+/// [new_rowid], build it. The code of a translator calls such a function
+/// and does not write an instruction.
+pub(super) struct Op<'a, H> {
+    operands: Vec<Expr<'a>>,
+    build: Box<OpBuilder<'a, H>>,
+}
 
-type InsnBuilder<'a, H> = dyn FnOnce(&Scope, H) -> Result<Insn> + 'a;
+type OpBuilder<'a, H> = dyn FnOnce(&Scope, &[usize], H) -> Result<Insn> + 'a;
 
-impl<'a, H> InsnOf<'a, H> {
-    pub(crate) fn new(build: impl FnOnce(&Scope, H) -> Result<Insn> + 'a) -> Self {
-        Self(Box::new(build))
-    }
-
-    fn build(self, scope: &Scope, hole: H) -> Result<Insn> {
-        (self.0)(scope, hole)
+impl<'a, H> Op<'a, H> {
+    fn new(
+        operands: Vec<Expr<'a>>,
+        build: impl FnOnce(&Scope, &[usize], H) -> Result<Insn> + 'a,
+    ) -> Self {
+        Self {
+            operands,
+            build: Box::new(build),
+        }
     }
 }
 
-impl<H> std::fmt::Debug for InsnOf<'_, H> {
+impl<H> std::fmt::Debug for Op<'_, H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("InsnOf")
+        f.debug_struct("Op")
+            .field("operands", &self.operands)
+            .finish_non_exhaustive()
     }
 }
 
-/// Two instructions are not the same value: the language cannot see what
+/// Two operations are not the same value: the language cannot see what
 /// they do.
-impl<H> PartialEq for InsnOf<'_, H> {
+impl<H> PartialEq for Op<'_, H> {
     fn eq(&self, _other: &Self) -> bool {
         false
     }
 }
 
-/// A register, as an operand of an instruction.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Reg(pub(crate) usize);
-
-/// The names that the code can see at one place.
-pub(crate) struct Scope<'s> {
+/// What an operation can read at its place in the code: the names in
+/// scope and the cursors of the program.
+struct Scope<'s> {
     bindings: &'s [(&'static str, Binding)],
+    program: &'s ProgramBuilder,
 }
 
 impl Scope<'_> {
-    /// Returns the register of the name `var`, or the first register of
-    /// its array.
-    pub(crate) fn register(&self, var: Var) -> Result<Reg> {
+    /// Returns the first register and the number of registers of the
+    /// array `var`.
+    fn registers(&self, var: Var) -> Result<(usize, usize)> {
         match self.lookup(var.0)? {
-            Binding::Register { reg, .. } => Ok(Reg(reg)),
-            Binding::Registers { first, .. } => Ok(Reg(first)),
-            Binding::Row { .. } | Binding::Labels { .. } => {
-                bail_error!(InternalError, "vdbe code: `{}` is not a register", var.0)
-            }
-        }
-    }
-
-    /// Returns register `index` of the array `var`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
-    fn register_at(&self, var: Var, index: usize) -> Result<Reg> {
-        match self.lookup(var.0)? {
-            Binding::Registers { first, len } if index < len => Ok(Reg(first + index)),
+            Binding::Registers { first, len } => Ok((first, len)),
             _ => bail_error!(
                 InternalError,
-                "vdbe code: `{}[{index}]` is not a register of an array",
+                "vdbe code: `{}` is not an array of registers",
                 var.0
             ),
         }
@@ -408,6 +456,16 @@ impl Scope<'_> {
         }
     }
 
+    fn table_name(&self, cursor_id: CursorID) -> Result<compact_str::CompactString> {
+        match self.program.btree_table_from_cursor(cursor_id) {
+            Some(table) => Ok(table.name.as_str().into()),
+            None => bail_error!(
+                InternalError,
+                "vdbe code: a row write needs a cursor on a table"
+            ),
+        }
+    }
+
     fn lookup(&self, name: &'static str) -> Result<Binding> {
         let found = self.bindings.iter().rev().find(|(bound, _)| *bound == name);
         match found {
@@ -417,48 +475,11 @@ impl Scope<'_> {
     }
 }
 
-/// A value that can be the field of an instruction with the type `T`. A
-/// Rust value is the field as it is. A name of the language is its
-/// register.
-pub(super) trait Operand<T> {
-    fn resolve(self, scope: &Scope) -> Result<T>;
-}
-
-impl<T> Operand<T> for T {
-    fn resolve(self, _scope: &Scope) -> Result<T> {
-        Ok(self)
-    }
-}
-
-impl Operand<usize> for Reg {
-    fn resolve(self, _scope: &Scope) -> Result<usize> {
-        Ok(self.0)
-    }
-}
-
-impl Operand<u32> for Reg {
-    fn resolve(self, _scope: &Scope) -> Result<u32> {
-        Ok(to_u32(self.0))
-    }
-}
-
-impl Operand<usize> for Var {
-    fn resolve(self, scope: &Scope) -> Result<usize> {
-        Ok(scope.register(self)?.0)
-    }
-}
-
-impl Operand<u32> for Var {
-    fn resolve(self, scope: &Scope) -> Result<u32> {
-        Ok(to_u32(scope.register(self)?.0))
-    }
-}
-
 /// The condition that moves `cursor_id` to its first row. It is true when
 /// there is a row.
 pub(super) fn rewind<'a>(cursor_id: CursorID) -> Expr<'a> {
     Expr::Jump {
-        insn: InsnOf::new(move |_, pc_if_empty| {
+        op: Op::new(vec![], move |_, _, pc_if_empty| {
             Ok(Insn::Rewind {
                 cursor_id,
                 pc_if_empty,
@@ -472,14 +493,16 @@ pub(super) fn rewind<'a>(cursor_id: CursorID) -> Expr<'a> {
 /// there is a row.
 pub(crate) fn next<'a>(cursor_id: CursorID) -> Expr<'a> {
     Expr::Jump {
-        insn: InsnOf::new(move |_, pc_if_next| Ok(next_row(cursor_id, pc_if_next))),
+        op: Op::new(vec![], move |_, _, pc_if_next| {
+            Ok(next_row(cursor_id, pc_if_next))
+        }),
         true_when_it_jumps: true,
     }
 }
 
 /// The number of rows of the table of `cursor_id`.
 pub(crate) fn count<'a>(cursor_id: CursorID) -> Expr<'a> {
-    Expr::Insn(InsnOf::new(move |_, Reg(target_reg)| {
+    Expr::Op(Op::new(vec![], move |_, _, target_reg| {
         Ok(Insn::Count {
             cursor_id,
             target_reg,
@@ -491,13 +514,127 @@ pub(crate) fn count<'a>(cursor_id: CursorID) -> Expr<'a> {
 /// The rowid of the current row of a loop, or of a cursor.
 pub(crate) fn rowid<'a>(source: impl Into<RowSource>) -> Expr<'a> {
     let source = source.into();
-    Expr::Insn(InsnOf::new(move |scope, Reg(dest)| {
+    Expr::Op(Op::new(vec![], move |scope, _, dest| {
         let cursor_id = match source {
             RowSource::Row(row) => scope.cursor(row)?,
             RowSource::Cursor(cursor_id) => cursor_id,
         };
         Ok(Insn::RowId { cursor_id, dest })
     }))
+}
+
+/// A rowid that no row of the table of `cursor_id` has.
+pub(super) fn new_rowid<'a>(cursor_id: CursorID) -> Expr<'a> {
+    Expr::Op(Op::new(vec![], move |_, _, rowid_reg| {
+        Ok(Insn::NewRowid {
+            cursor: cursor_id,
+            rowid_reg,
+            prev_largest_reg: 0,
+        })
+    }))
+}
+
+/// The largest rowid of the table of `cursor_id`, and 0 for a table that
+/// has no row.
+pub(super) fn largest_rowid<'a>(cursor_id: CursorID) -> Expr<'a> {
+    Expr::Emit(Emit::into(move |program, prev_largest_reg| {
+        // NewRowid gives the largest rowid next to the new rowid, which
+        // this value does not use.
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::NewRowid {
+            cursor: cursor_id,
+            rowid_reg,
+            prev_largest_reg,
+        });
+        Ok(())
+    }))
+}
+
+/// The larger of two integers.
+pub(crate) fn max<'a>(lhs: impl Into<Expr<'a>>, rhs: impl Into<Expr<'a>>) -> Expr<'a> {
+    Expr::InPlace {
+        base: Box::new(lhs.into()),
+        op: Op::new(vec![rhs.into()], |_, operands, dest_reg| {
+            Ok(Insn::MemMax {
+                dest_reg,
+                src_reg: operands[0],
+            })
+        }),
+    }
+}
+
+/// The record of a row of the table of `cursor_id`, with the affinities
+/// of its columns. `values` are the columns of the row, in the order of
+/// the table.
+pub(crate) fn record<'a>(cursor_id: CursorID, values: Vec<Expr<'a>>) -> Expr<'a> {
+    Expr::Record {
+        cursor: cursor_id,
+        values,
+    }
+}
+
+/// The condition that is true when the foreign key counter `counter` is
+/// zero.
+pub(super) fn fk_counter_is_zero<'a>(counter: FkCounterKind) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![], move |_, _, target_pc| {
+            Ok(Insn::FkIfZero { counter, target_pc })
+        }),
+        true_when_it_jumps: true,
+    }
+}
+
+/// Stores `record` as the row with the rowid `rowid` in the table of
+/// `cursor_id`.
+pub(super) fn insert_row<'a>(
+    cursor_id: CursorID,
+    rowid: impl Into<Expr<'a>>,
+    record: impl Into<Expr<'a>>,
+    flag: InsertFlags,
+) -> Code<'a> {
+    Code::op(vec![rowid.into(), record.into()], move |scope, operands| {
+        Ok(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: operands[0],
+            record_reg: operands[1],
+            flag,
+            table_name: scope.table_name(cursor_id)?,
+        })
+    })
+}
+
+/// Deletes the entry of the index of `cursor_id` whose key is in the
+/// array of registers `key`. The entry must exist.
+pub(super) fn delete_index_entry<'a>(cursor_id: CursorID, key: Var) -> Code<'a> {
+    Code::op(vec![], move |scope, _| {
+        let (start_reg, num_regs) = scope.registers(key)?;
+        Ok(Insn::IdxDelete {
+            start_reg,
+            num_regs,
+            cursor_id,
+            raise_error_if_no_matching_entry: true,
+        })
+    })
+}
+
+/// Stops the statement with the error `err_code` and the message
+/// `description`, and rolls its changes back.
+pub(super) fn halt_with_error<'a>(err_code: usize, description: &'static str) -> Code<'a> {
+    Code::op(vec![], move |_, _| {
+        Ok(Insn::Halt {
+            constraint_info: None,
+            err_code,
+            description: compact_str::CompactString::const_new(description),
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
+            description_reg: None,
+        })
+    })
+}
+
+/// Sets `changes()` to the number of rows that the statement changed up
+/// to this place, and counts from zero again.
+pub(super) fn reset_change_count<'a>() -> Code<'a> {
+    Code::op(vec![], |_, _| Ok(Insn::ResetCount))
 }
 
 /// Column `index` of the current row of `cursor_id`, for a cursor that has
@@ -804,16 +941,13 @@ impl Lowering<'_> {
                 });
             }
             Stmt::Emit(emit) => (emit.0)(self.program)?,
-            Stmt::Insn(insn) => {
-                let insn = insn.build(&self.scope(), ())?;
-                self.program.emit_insn(insn);
-            }
+            Stmt::Op(op) => self.op(op, ())?,
             Stmt::Insert {
                 cursor,
                 values,
                 counted,
             } => {
-                let record_reg = self.record(cursor, values)?;
+                let record_reg = self.record(cursor, values, None)?;
                 let rowid_reg = self.program.alloc_register();
                 self.program.emit_insn(Insn::NewRowid {
                     cursor,
@@ -913,7 +1047,7 @@ impl Lowering<'_> {
                 "vdbe code: `update {row}` needs a loop over a `TableCursor`"
             );
         };
-        let record_reg = self.record(cursor_id, values)?;
+        let record_reg = self.record(cursor_id, values, None)?;
         let rowid_reg = self.program.alloc_register();
         self.program.emit_insn(Insn::RowId {
             cursor_id,
@@ -945,9 +1079,14 @@ impl Lowering<'_> {
     }
 
     /// Emits the instructions that compute `values` and make a record of
-    /// them for the table of `cursor_id`. Returns the register of the
-    /// record.
-    fn record(&mut self, cursor_id: CursorID, values: Vec<Expr>) -> Result<usize> {
+    /// them for the table of `cursor_id`. The record goes to the register
+    /// `dest`, or to a new register. Returns the register of the record.
+    fn record(
+        &mut self,
+        cursor_id: CursorID,
+        values: Vec<Expr>,
+        dest: Option<usize>,
+    ) -> Result<usize> {
         let Some(table) = self.program.btree_table_from_cursor(cursor_id) else {
             bail_error!(
                 InternalError,
@@ -974,7 +1113,7 @@ impl Lowering<'_> {
 
         let count = values.len();
         let start_reg = self.values_in_a_row(values)?;
-        let record_reg = self.program.alloc_register();
+        let record_reg = dest.unwrap_or_else(|| self.program.alloc_register());
         self.program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(start_reg),
             count: to_u32(count),
@@ -986,13 +1125,7 @@ impl Lowering<'_> {
     }
 
     fn table_name(&self, cursor_id: CursorID) -> Result<compact_str::CompactString> {
-        match self.program.btree_table_from_cursor(cursor_id) {
-            Some(table) => Ok(table.name.as_str().into()),
-            None => bail_error!(
-                InternalError,
-                "vdbe code: a row write needs a cursor on a table"
-            ),
-        }
+        self.scope().table_name(cursor_id)
     }
 
     fn scan(&mut self, row: &'static str, source: ScanSource, body: Code) -> Result<()> {
@@ -1084,9 +1217,10 @@ impl Lowering<'_> {
                 self.jump_if_true(*rhs, target)
             }
             Expr::Jump {
-                insn,
+                op,
                 true_when_it_jumps,
-            } => self.jump(insn, true_when_it_jumps, target),
+            } => self.jump(op, true_when_it_jumps, target),
+            Expr::Not(cond) => self.jump_if_true(cond.negated()?, target),
             // A value is true when it is not zero and not NULL.
             value => {
                 let reg = self.value(value)?;
@@ -1134,9 +1268,10 @@ impl Lowering<'_> {
                 Ok(())
             }
             Expr::Jump {
-                insn,
+                op,
                 true_when_it_jumps,
-            } => self.jump(insn, !true_when_it_jumps, target),
+            } => self.jump(op, !true_when_it_jumps, target),
+            Expr::Not(cond) => self.jump_if_not_true(cond.negated()?, target),
             value => {
                 let reg = self.value(value)?;
                 self.program.emit_insn(Insn::IfNot {
@@ -1149,23 +1284,20 @@ impl Lowering<'_> {
         }
     }
 
-    /// Emits the instruction `insn`, which jumps or does not. The code
+    /// Emits the instruction of `op`, which jumps or does not. The code
     /// goes to `target` when the instruction jumps, if `to_target_when_it_jumps`
     /// is true, and when it does not jump, if not.
     fn jump(
         &mut self,
-        insn: InsnOf<BranchOffset>,
+        op: Op<BranchOffset>,
         to_target_when_it_jumps: bool,
         target: BranchOffset,
     ) -> Result<()> {
         if to_target_when_it_jumps {
-            let insn = insn.build(&self.scope(), target)?;
-            self.program.emit_insn(insn);
-            return Ok(());
+            return self.op(op, target);
         }
         let after = self.program.allocate_label();
-        let insn = insn.build(&self.scope(), after)?;
-        self.program.emit_insn(insn);
+        self.op(op, after)?;
         self.program.emit_insn(Insn::Goto { target_pc: target });
         self.program.preassign_label_to_next_insn(after);
         Ok(())
@@ -1286,9 +1418,11 @@ impl Lowering<'_> {
         if let Some((reg, _)) = self.register_of(&expr)? {
             return Ok(reg);
         }
-        if let Expr::Emit(Emit::Register(emit)) = expr {
-            return emit(self.program);
-        }
+        let expr = match expr {
+            Expr::Emit(Emit::Register(emit)) => return emit(self.program),
+            Expr::Record { cursor, values } => return self.record(cursor, values, None),
+            expr => expr,
+        };
         let dest = self.program.alloc_register();
         self.value_into(expr, dest, Hoist::Yes)?;
         Ok(dest)
@@ -1309,9 +1443,16 @@ impl Lowering<'_> {
                 bail_error!(InternalError, "vdbe code: `{name}` is a row, not a value")
             }
             Expr::Register(_) => unreachable!("register_of gives each register"),
-            Expr::Insn(insn) => {
-                let insn = insn.build(&self.scope(), Reg(dest))?;
-                self.program.emit_insn(insn);
+            Expr::Op(op) => self.op(op, dest)?,
+            Expr::InPlace { base, op } => {
+                let in_place = self.register_of(&base)?.is_some_and(|(reg, _)| reg == dest);
+                if !in_place {
+                    self.value_into(*base, dest, Hoist::No)?;
+                }
+                self.op(op, dest)?;
+            }
+            Expr::Record { cursor, values } => {
+                self.record(cursor, values, Some(dest))?;
             }
             Expr::Emit(Emit::Into(emit)) => emit(self.program, dest)?,
             Expr::Emit(Emit::Register(emit)) => {
@@ -1374,6 +1515,7 @@ impl Lowering<'_> {
             | Expr::And(..)
             | Expr::Or(..)
             | Expr::Bool(_)
+            | Expr::Not(_)
             | Expr::Jump { .. } => {
                 bail_error!(
                     InternalError,
@@ -1445,7 +1587,20 @@ impl Lowering<'_> {
     fn scope(&self) -> Scope<'_> {
         Scope {
             bindings: &self.bindings,
+            program: self.program,
         }
+    }
+
+    /// Emits the instruction of `op`, after the instructions that compute
+    /// its operands.
+    fn op<H>(&mut self, op: Op<H>, hole: H) -> Result<()> {
+        let mut operands = Vec::with_capacity(op.operands.len());
+        for operand in op.operands {
+            operands.push(self.value(operand)?);
+        }
+        let insn = (op.build)(&self.scope(), &operands, hole)?;
+        self.program.emit_insn(insn);
+        Ok(())
     }
 
     fn innermost_loop(&self, stmt: &str) -> Result<LoopLabels> {
@@ -2206,66 +2361,102 @@ mod tests {
     }
 
     #[test]
-    fn instruction_is_a_statement_a_value_and_a_condition() {
-        let insns = lower(|cursor_id| {
+    fn function_gets_values_of_the_language_as_operands() {
+        let insns = lower_on_table(|cursor_id| {
+            let flags = InsertFlags::new();
             vdbe! {
                 let mut key[2];
-                let mut largest;
                 key[0] = 1;
-                let id = Insn::NewRowid { cursor: cursor_id, rowid_reg: _, prev_largest_reg: largest };
-                Insn::MemMax { dest_reg: key[1], src_reg: id };
-                if !Insn::NotNull { reg: largest, target_pc: _ } {
-                    Insn::IdxDelete {
-                        start_reg: key,
-                        num_regs: 2,
-                        cursor_id,
-                        raise_error_if_no_matching_entry: true,
-                    };
-                }
-                if Insn::IsNull { reg: id, target_pc: _ } {
-                    Insn::Close { cursor_id };
-                }
+                let largest = largest_rowid(cursor_id);
+                key[1] = max(max(key[0], 7), largest);
+                let row = record(cursor_id, ["x", key[1]]);
+                insert_row(cursor_id, new_rowid(cursor_id), row, flags);
+                delete_index_entry(cursor_id, key);
             }
         })
         .unwrap();
         let [Insn::Integer {
             dest: first_key, ..
         }, Insn::NewRowid {
-            rowid_reg,
-            prev_largest_reg,
+            prev_largest_reg, ..
+        }, Insn::Copy { dst_reg, .. }, Insn::Integer {
+            value: 7,
+            dest: seven,
+        }, Insn::MemMax {
+            dest_reg,
+            src_reg: first_max,
+        }, Insn::MemMax {
+            src_reg: second_max,
             ..
-        }, Insn::MemMax { dest_reg, src_reg }, Insn::NotNull { reg, .. }, Insn::IdxDelete {
+        }, Insn::String8 { .. }, Insn::Copy { .. }, Insn::MakeRecord {
+            dest_reg: record_reg,
+            ..
+        }, Insn::NewRowid { rowid_reg, .. }, Insn::Insert {
+            key_reg,
+            record_reg: inserted,
+            ..
+        }, Insn::IdxDelete {
             start_reg,
             num_regs: 2,
             ..
-        }, Insn::IsNull { .. }, Insn::Goto { .. }, Insn::Close { .. }] = insns.as_slice()
+        }] = insns.as_slice()
         else {
             panic!("unexpected instructions: {insns:?}");
         };
+        assert_eq!(*dst_reg, first_key + 1);
+        assert_eq!(dest_reg, dst_reg);
+        assert_eq!(first_max, seven);
+        assert_eq!(second_max, prev_largest_reg);
+        assert_eq!(key_reg, rowid_reg);
+        assert_eq!(*inserted, *record_reg as usize);
         assert_eq!(start_reg, first_key);
-        assert_eq!(*dest_reg, first_key + 1);
-        assert_eq!(src_reg, rowid_reg);
-        assert_eq!(reg, prev_largest_reg);
     }
 
     #[test]
-    fn instruction_with_a_name_that_is_not_a_register_fails() {
-        let row_as_register = lower(|cursor_id| {
+    fn not_changes_a_condition_that_is_true_or_false() {
+        let insns = lower(|cursor_id| {
             vdbe! {
-                for row in cursor_id {
-                    Insn::MemMax { dest_reg: row, src_reg: row };
+                let mut seen;
+                if !rewind(cursor_id) {
+                    seen = 1;
+                }
+                if !next(cursor_id) {
+                    seen = 2;
                 }
             }
-        });
-        assert!(row_as_register.is_err_and(|err| err.to_string().contains("is not a register")));
+        })
+        .unwrap();
+        // `rewind` is true when it does not jump, so `!rewind` needs a
+        // jump over the jump. `!next` is one jump.
+        assert!(matches!(
+            insns.as_slice(),
+            [
+                Insn::Rewind { .. },
+                Insn::Goto { .. },
+                Insn::Integer { value: 1, .. },
+                Insn::Next { .. },
+                Insn::Integer { value: 2, .. }
+            ]
+        ));
 
-        let past_the_end = lower_program(vdbe! {
-            let mut key[2];
-            Insn::MemMax { dest_reg: key[2], src_reg: key[0] };
+        let not_a_value = lower_program(vdbe! {
+            let mut seen;
+            if !seen {
+                seen = 1;
+            }
         });
-        assert!(
-            past_the_end.is_err_and(|err| err.to_string().contains("not a register of an array"))
-        );
+        assert!(not_a_value.is_err_and(|err| err.to_string().contains("not NULL")));
+    }
+
+    #[test]
+    fn name_that_is_not_an_array_is_not_an_index_key() {
+        let not_an_array = lower(|cursor_id| {
+            vdbe! {
+                let mut key;
+                delete_index_entry(cursor_id, key);
+            }
+        });
+        assert!(not_an_array.is_err_and(|err| err.to_string().contains("not an array")));
     }
 
     #[test]
@@ -2279,7 +2470,7 @@ mod tests {
                     seen = 2;
                 }
                 // The known side of `||` and `&&` goes away.
-                if {known} || !Insn::NotNull { reg: seen, target_pc: _ } {
+                if {known} || !rewind({0}) {
                     seen = 3;
                 }
                 if {known} && seen {
@@ -2302,7 +2493,8 @@ mod tests {
             lower_with(false).as_slice(),
             [
                 Insn::Integer { value: 2, .. },
-                Insn::NotNull { .. },
+                Insn::Rewind { .. },
+                Insn::Goto { .. },
                 Insn::Integer { value: 3, .. }
             ]
         ));
@@ -2317,7 +2509,7 @@ mod tests {
                 program.emit_insn(Insn::ResetCount);
                 Ok(())
             });
-            Insn::ResetCount;
+            reset_change_count();
             seen = 2;
         })
         .unwrap()
