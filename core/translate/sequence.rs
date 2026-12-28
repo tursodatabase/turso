@@ -15,8 +15,7 @@ use crate::dialect::{
     AccessStatement, CatalogCmd, CmdContext, CmdOrigin, CreateSequence, DropSequence, NewOwner,
     OwnerColumn,
 };
-use crate::translate::code::rowid;
-use crate::translate::collate::CollationSeq;
+use crate::translate::code::{rowid, Rows, Scan};
 use std::sync::Arc;
 use turso_macros::vdbe;
 
@@ -36,9 +35,7 @@ use crate::translate::schema::{
 };
 use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
-use crate::vdbe::insn::{
-    to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
-};
+use crate::vdbe::insn::{to_u32, AddSequenceData, Cookie, InsertFlags, Insn, RegisterOrLiteral};
 use crate::vdbe::BranchOffset;
 use crate::Connection;
 use crate::Result;
@@ -190,26 +187,11 @@ fn open_backing_table_cursor(
     Ok((root_page, cursor_id))
 }
 
-/// Moves `cursor_id` to the row that holds the state of `seq`, which is the
-/// last row of an ascending sequence and the first of a descending one, or
-/// jumps to `pc_if_empty` when the backing table has no row.
-fn emit_seek_state_row(
-    program: &mut ProgramBuilder,
-    cursor_id: usize,
-    seq: &Sequence,
-    pc_if_empty: crate::vdbe::BranchOffset,
-) {
-    if seq.increment_by >= 0 {
-        program.emit_insn(Insn::Last {
-            cursor_id,
-            pc_if_empty,
-        });
-    } else {
-        program.emit_insn(Insn::Rewind {
-            cursor_id,
-            pc_if_empty,
-        });
-    }
+/// The row that holds the state of `seq`, which is the last row of an
+/// ascending sequence and the first of a descending one. It is no row when
+/// the backing table is empty.
+fn state_row(cursor_id: usize, seq: &Sequence) -> Scan {
+    cursor_id.scan().rev_if(seq.increment_by >= 0).first()
 }
 
 /// Emit bytecode that reads the current watermark of a sequence's backing
@@ -238,25 +220,15 @@ pub(crate) fn emit_disk_read_nextval(
 
     let col_base = program.alloc_registers(7);
     let was_empty_reg = program.alloc_register();
-    let have_row_label = program.allocate_label();
-    let empty_label = program.allocate_label();
-
-    program.emit_insn(Insn::Integer {
-        dest: was_empty_reg,
-        value: 0,
-    });
-    emit_seek_state_row(program, cursor_id, seq, empty_label);
-    program.emit_column_or_rowid(cursor_id, 0, col_base);
-    program.emit_column_or_rowid(cursor_id, 1, col_base + 1);
-    program.emit_insn(Insn::Goto {
-        target_pc: have_row_label,
-    });
-    program.preassign_label_to_next_insn(empty_label);
-    program.emit_insn(Insn::Integer {
-        dest: was_empty_reg,
-        value: 1,
-    });
-    program.preassign_label_to_next_insn(have_row_label);
+    let code = vdbe! {
+        reg(was_empty_reg) = 1;
+        for row in state_row(cursor_id, seq) {
+            reg(col_base) = row[0];
+            reg(col_base + 1) = row[1];
+            reg(was_empty_reg) = 0;
+        }
+    };
+    code.emit(program)?;
 
     program.emit_insn(Insn::SequenceComputeNext {
         data: Box::new(crate::vdbe::insn::SequenceComputeNextData {
@@ -280,7 +252,7 @@ pub(crate) fn emit_disk_read_nextval(
         value: 1,
     });
     emit_backing_table_row_insert(program, cursor_id, seq, col_base, target_register, seq_name);
-    write.emit_compaction(program, seq, seq_name, target_register);
+    write.emit_compaction(program, seq, target_register);
 
     program.emit_insn(Insn::Close { cursor_id });
 
@@ -363,26 +335,16 @@ pub(super) fn emit_sequence_state_read(
         root_page,
         db: database_id,
     });
-    let empty_label = program.allocate_label();
-    let done_label = program.allocate_label();
-    emit_seek_state_row(program, cursor_id, seq, empty_label);
-    program.emit_column_or_rowid(cursor_id, 0, value_reg);
-    program.emit_column_or_rowid(cursor_id, 1, is_called_reg);
-    program.emit_insn(Insn::Goto {
-        target_pc: done_label,
-    });
-    program.preassign_label_to_next_insn(empty_label);
-    program.emit_insn(Insn::Int64 {
-        _p1: 0,
-        out_reg: value_reg,
-        _p3: 0,
-        value: seq.start_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: is_called_reg,
-        value: 0,
-    });
-    program.preassign_label_to_next_insn(done_label);
+    // A sequence with no row has its start value, and no call used it.
+    let code = vdbe! {
+        reg(value_reg) = {seq.start_value};
+        reg(is_called_reg) = 0;
+        for row in state_row(cursor_id, seq) {
+            reg(value_reg) = row[0];
+            reg(is_called_reg) = row[1];
+        }
+    };
+    code.emit(program)?;
     program.emit_insn(Insn::Close { cursor_id });
     program.emit_insn(Insn::SequenceCommitInnerTx {
         db: database_id,
@@ -415,19 +377,10 @@ pub(super) fn emit_disk_advance_past(
     let cursor_id = write.cursor_id;
     let database_id = namespace.database_id;
 
-    let done_seek_label = program.allocate_label();
-    let do_advance_label = program.allocate_label();
-    let col_value_reg = program.alloc_register();
-
-    // Direction-aware seek to the current watermark row. If the backing
-    // table is empty, we always advance.
-    emit_seek_state_row(program, cursor_id, seq, do_advance_label);
-    program.emit_column_or_rowid(cursor_id, 0, col_value_reg);
-    let col_is_called_reg = program.alloc_register();
-    program.emit_column_or_rowid(cursor_id, 1, col_is_called_reg);
-
-    // Advance when the explicit rowid is the next id or later. For an
-    // ascending sequence:
+    let ascending = seq.increment_by >= 0;
+    let write_ref = &write;
+    // Advance when the explicit rowid is the next id or later, and always
+    // when the backing table is empty. For an ascending sequence:
     //
     //   rowid < value                    -> the rowid is behind; do nothing
     //   rowid > value                    -> advance
@@ -438,88 +391,65 @@ pub(super) fn emit_disk_advance_past(
     // it, an explicit rowid 1 left the next id at 1, and the next generated
     // id replaced that row. A descending sequence uses the same rule with
     // the comparisons reversed.
-    if seq.increment_by >= 0 {
-        program.emit_insn(Insn::Lt {
-            lhs: value_reg,
-            rhs: col_value_reg,
-            target_pc: done_seek_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.emit_insn(Insn::Gt {
-            lhs: value_reg,
-            rhs: col_value_reg,
-            target_pc: do_advance_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    } else {
-        program.emit_insn(Insn::Gt {
-            lhs: value_reg,
-            rhs: col_value_reg,
-            target_pc: done_seek_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.emit_insn(Insn::Lt {
-            lhs: value_reg,
-            rhs: col_value_reg,
-            target_pc: do_advance_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
-    program.emit_insn(Insn::If {
-        reg: col_is_called_reg,
-        target_pc: done_seek_label,
-        jump_if_null: false,
-    });
+    let code = vdbe! {
+        labels done;
+        for row in state_row(cursor_id, seq) {
+            let value = row[0];
+            let is_called = row[1];
+            if {ascending} && reg(value_reg) < value || {!ascending} && reg(value_reg) > value {
+                goto done;
+            }
+            if reg(value_reg) == value && is_called != 0 {
+                goto done;
+            }
+        }
+        emit(|program| {
+            let col_base = program.alloc_registers(7);
+            program.emit_insn(Insn::Copy {
+                src_reg: value_reg,
+                dst_reg: col_base,
+                extra_amount: 0,
+            });
+            program.emit_insn(Insn::Integer {
+                dest: col_base + 1,
+                value: 1,
+            });
+            emit_backing_table_row_insert(program, cursor_id, seq, col_base, value_reg, seq_name);
+            program.emit_insn(Insn::SetSequenceCurrval {
+                db: database_id,
+                namespace: namespace.id,
+                seq_name: seq_name.to_string(),
+                value_reg,
+            });
+            // `advance_past` is only emitted for AUTOINCREMENT (its call sites are
+            // gated on `mv_store_for_db`), and AUTOINCREMENT sequences are never
+            // CYCLE, so the CYCLE arm of the compaction is unreachable today. The
+            // non-CYCLE arm fires in the narrow case of an explicit-rowid INSERT
+            // inside `BEGIN ... COMMIT` (MVCC exclusive → SKIPPED path) and is
+            // otherwise skipped on the WRAPPED path.
+            write_ref.emit_compaction(program, seq, value_reg);
 
-    program.preassign_label_to_next_insn(do_advance_label);
-
-    let col_base = program.alloc_registers(7);
-    program.emit_insn(Insn::Copy {
-        src_reg: value_reg,
-        dst_reg: col_base,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: col_base + 1,
-        value: 1,
-    });
-    emit_backing_table_row_insert(program, cursor_id, seq, col_base, value_reg, seq_name);
-    program.emit_insn(Insn::SetSequenceCurrval {
-        db: database_id,
-        namespace: namespace.id,
-        seq_name: seq_name.to_string(),
-        value_reg,
-    });
-    // `advance_past` is only emitted for AUTOINCREMENT (its call sites are
-    // gated on `mv_store_for_db`), and AUTOINCREMENT sequences are never
-    // CYCLE, so the CYCLE arm of the compaction is unreachable today. The
-    // non-CYCLE arm fires in the narrow case of an explicit-rowid INSERT
-    // inside `BEGIN ... COMMIT` (MVCC exclusive → SKIPPED path) and is
-    // otherwise skipped on the WRAPPED path.
-    write.emit_compaction(program, seq, seq_name, value_reg);
-
-    // Mirror the watermark into `sqlite_sequence` ONLY when the
-    // advance branch actually fired. If `value_reg` does not advance the
-    // watermark we fall through to `done_seek_label` without
-    // updating the backing table — emitting the sync after the label
-    // would clobber `sqlite_sequence.seq` with a *lower* value than the
-    // engine's actual watermark, regressing the SQLite-compatibility
-    // row even though the engine's autoinc state is unchanged. Repro
-    // covered by `mvcc-autoinc-explicit-low-rowid-preserves-sqlite-sequence`
-    // in `sqlite/conformance/turso-sqltests/mvcc_sequence.sqltest`.
-    emit_autoincrement_sqlite_sequence_sync(
-        program,
-        resolver,
-        database_id,
-        &write.mangled_seq_name,
-        value_reg,
-    );
-
-    program.preassign_label_to_next_insn(done_seek_label);
+            // Mirror the watermark into `sqlite_sequence` ONLY when the
+            // advance branch actually fired. If `value_reg` does not advance the
+            // watermark the code jumps to `done` without
+            // updating the backing table — emitting the sync after the label
+            // would clobber `sqlite_sequence.seq` with a *lower* value than the
+            // engine's actual watermark, regressing the SQLite-compatibility
+            // row even though the engine's autoinc state is unchanged. Repro
+            // covered by `mvcc-autoinc-explicit-low-rowid-preserves-sqlite-sequence`
+            // in `sqlite/conformance/turso-sqltests/mvcc_sequence.sqltest`.
+            emit_autoincrement_sqlite_sequence_sync(
+                program,
+                resolver,
+                database_id,
+                &write_ref.mangled_seq_name,
+                value_reg,
+            );
+            Ok(())
+        });
+        done:
+    };
+    code.emit(program)?;
     program.emit_insn(Insn::Close { cursor_id });
 
     write.commit(program);
@@ -597,13 +527,7 @@ impl BackingTableWrite {
 
     /// Emits the compaction of the backing table after the insert of the
     /// watermark row whose value is in `keep_value_reg`.
-    fn emit_compaction(
-        &self,
-        program: &mut ProgramBuilder,
-        seq: &Sequence,
-        seq_name: &str,
-        keep_value_reg: usize,
-    ) {
+    fn emit_compaction(&self, program: &mut ProgramBuilder, seq: &Sequence, keep_value_reg: usize) {
         // Inline backing-table compaction has two distinct cases:
         //
         //   * CYCLE: load-bearing for wrap-correctness. After a wrap the
@@ -641,7 +565,7 @@ impl BackingTableWrite {
         // The "MVCC concurrent stays conflict-free" half of this contract
         // is enforced by `test_nextval_no_inner_tx_retry_on_concurrent_mvcc`.
         if seq.cycle {
-            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
+            emit_backing_table_compaction(program, self.cursor_id, keep_value_reg);
         } else {
             let skip_compact_label = program.allocate_label();
             // If path_kind_reg is truthy (== SEQ_PATH_WRAPPED), jump past
@@ -651,7 +575,7 @@ impl BackingTableWrite {
                 target_pc: skip_compact_label,
                 jump_if_null: false,
             });
-            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
+            emit_backing_table_compaction(program, self.cursor_id, keep_value_reg);
             program.preassign_label_to_next_insn(skip_compact_label);
         }
     }
@@ -701,26 +625,13 @@ pub(super) fn emit_autonomous_setval(
     let cursor_id = write.cursor_id;
 
     // The new state row replaces every row of the backing table.
-    let empty_label = program.allocate_label();
-    let loop_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: empty_label,
-    });
-    program.preassign_label_to_next_insn(loop_label);
-    program.emit_insn(Insn::Delete {
-        cursor_id,
-        table_name: seq_name.into(),
-        // Sequence storage is internal bookkeeping, not a SQL row change.
-        is_part_of_update: true,
-    });
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(empty_label);
+    // Sequence storage is internal bookkeeping, not an SQL row change.
+    let delete_rows = vdbe! {
+        for row in cursor_id.scan() {
+            delete row uncounted;
+        }
+    };
+    delete_rows.emit(program)?;
 
     let col_base = program.alloc_registers(7);
     program.emit_insn(Insn::Copy {
@@ -766,40 +677,18 @@ pub(super) fn emit_autonomous_setval(
 fn emit_backing_table_compaction(
     program: &mut ProgramBuilder,
     cursor_id: usize,
-    seq_name: &str,
     keep_value_reg: usize,
 ) {
-    let skip_label = program.allocate_label();
-    let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    program.preassign_label_to_next_insn(loop_top_label);
-    let row_value_reg = program.alloc_register();
-    program.emit_column_or_rowid(cursor_id, 0, row_value_reg);
-    program.emit_insn(Insn::Eq {
-        lhs: row_value_reg,
-        rhs: keep_value_reg,
-        target_pc: skip_delete_label,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_insn(Insn::Delete {
-        cursor_id,
-        table_name: seq_name.into(),
-        // Sequence compaction is internal bookkeeping, not a SQL row change.
-        is_part_of_update: true,
-    });
-    program.preassign_label_to_next_insn(skip_delete_label);
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_top_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(skip_label);
+    // Sequence compaction is internal bookkeeping, not an SQL row change.
+    let code = vdbe! {
+        for row in cursor_id.scan() {
+            if row[0] != reg(keep_value_reg) {
+                delete row uncounted;
+            }
+        }
+    };
+    code.emit(program)
+        .expect("the code of the compaction of a backing table is valid");
 }
 
 /// If `seq_name` names an AUTOINCREMENT-backing sequence (its name begins
@@ -876,7 +765,7 @@ pub fn emit_sqlite_sequence_row_read(
     let code = vdbe! {
         reg(value_reg) = 0;
         reg(rowid_reg) = null;
-        for row in seq_cursor_id {
+        for row in seq_cursor_id.scan() {
             let row_name = row[0];
             if row_name == reg(other_name_reg) || reg(name_reg) == row_name {
                 reg(name_reg) = row_name;
@@ -939,7 +828,7 @@ fn emit_sqlite_sequence_row_write_of_table(
     // The write deletes each row of the name and adds a new row, because
     // the table has no index to find the row with.
     let code = vdbe! {
-        for row in sseq_cursor {
+        for row in sseq_cursor.scan() {
             let row_name = row[0];
             if row_name == normalized_name || row_name == name {
                 delete row uncounted;

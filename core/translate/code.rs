@@ -86,12 +86,12 @@ pub(super) enum Stmt<'a> {
     },
     /// Computes `value` into `register`, which Rust code allocated.
     Store { register: usize, value: Expr<'a> },
-    /// Runs `body` for each row of the cursor of `source`, from the first
-    /// row. The cursor is open before this statement. `row` is the name of
-    /// the current row in `body`.
+    /// Runs `body` for the rows that `source` gives. The cursor is open
+    /// before this statement. `row` is the name of the current row in
+    /// `body`.
     Scan {
         row: &'static str,
-        source: ScanSource,
+        source: Scan,
         body: Code<'a>,
     },
     /// Runs `then` when `cond` is true. Runs `otherwise` when `cond` is
@@ -102,7 +102,6 @@ pub(super) enum Stmt<'a> {
         otherwise: Option<Code<'a>>,
     },
     /// Goes to the next row of the innermost loop.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     Continue,
     /// Leaves the innermost loop.
     Break,
@@ -694,32 +693,13 @@ pub(crate) trait LoopSource {
 }
 
 /// A loop of the program over the rows of a cursor.
-impl LoopSource for CursorID {
+impl LoopSource for Scan {
     type Item = Var;
 
     fn build<'a>(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
         Stmt::Scan {
             row,
-            source: ScanSource {
-                cursor_id: self,
-                mvcc: None,
-            },
-            body: body(Var(row)),
-        }
-    }
-}
-
-/// A loop of the program over the rows of a table that the body updates.
-impl LoopSource for TableCursor {
-    type Item = Var;
-
-    fn build<'a>(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
-        Stmt::Scan {
-            row,
-            source: ScanSource {
-                cursor_id: self.cursor_id,
-                mvcc: Some(self.mvcc),
-            },
+            source: self,
             body: body(Var(row)),
         }
     }
@@ -739,14 +719,66 @@ impl LoopSource for Range<usize> {
     }
 }
 
-/// What a loop of the program reads.
+/// A cursor that a `for` loop can read: `for row in cursor.scan()`.
+pub(super) trait Rows {
+    /// All the rows of the cursor, from the first row to the last row.
+    fn scan(self) -> Scan;
+}
+
+impl Rows for CursorID {
+    fn scan(self) -> Scan {
+        Scan {
+            cursor_id: self,
+            mvcc: None,
+            reverse: false,
+            only_first: false,
+        }
+    }
+}
+
+/// The body of the loop can update the rows.
+impl Rows for TableCursor {
+    fn scan(self) -> Scan {
+        Scan {
+            mvcc: Some(self.mvcc),
+            ..self.cursor_id.scan()
+        }
+    }
+}
+
+/// The rows that a `for` loop of the program reads. [Rows::scan] makes
+/// one, and the methods change the rows that it gives, as the methods of
+/// a Rust iterator do.
 #[derive(Debug)]
-pub(super) struct ScanSource {
+pub(crate) struct Scan {
     cursor_id: CursorID,
     /// True when the table keeps row versions (MVCC), false when it does
     /// not, and `None` when the caller did not say. An `Update` needs the
     /// answer.
     mvcc: Option<bool>,
+    /// The loop starts at the last row and goes to the first row.
+    reverse: bool,
+    /// The loop stops after its first row.
+    only_first: bool,
+}
+
+impl Scan {
+    /// The same rows in the opposite order when `reverse` is true.
+    pub(super) fn rev_if(self, reverse: bool) -> Self {
+        Self {
+            reverse: self.reverse != reverse,
+            ..self
+        }
+    }
+
+    /// Only the first row that the loop reads. The body does not run
+    /// when there is no row.
+    pub(crate) fn first(self) -> Self {
+        Self {
+            only_first: true,
+            ..self
+        }
+    }
 }
 
 /// A write cursor on a table, for a `for` loop that updates rows.
@@ -1128,16 +1160,34 @@ impl Lowering<'_> {
         self.scope().table_name(cursor_id)
     }
 
-    fn scan(&mut self, row: &'static str, source: ScanSource, body: Code) -> Result<()> {
-        let ScanSource { cursor_id, mvcc } = source;
-        let start = self.program.allocate_label();
-        let labels = LoopLabels {
-            next: self.program.allocate_label(),
-            end: self.program.allocate_label(),
-        };
-        self.program.emit_insn(Insn::Rewind {
+    fn scan(&mut self, row: &'static str, source: Scan, body: Code) -> Result<()> {
+        let Scan {
             cursor_id,
-            pc_if_empty: labels.end,
+            mvcc,
+            reverse,
+            only_first,
+        } = source;
+        let start = self.program.allocate_label();
+        let end = self.program.allocate_label();
+        let labels = LoopLabels {
+            // A loop of one row has no step to a next row.
+            next: if only_first {
+                end
+            } else {
+                self.program.allocate_label()
+            },
+            end,
+        };
+        self.program.emit_insn(if reverse {
+            Insn::Last {
+                cursor_id,
+                pc_if_empty: labels.end,
+            }
+        } else {
+            Insn::Rewind {
+                cursor_id,
+                pc_if_empty: labels.end,
+            }
         });
         self.program.preassign_label_to_next_insn(start);
 
@@ -1148,8 +1198,19 @@ impl Lowering<'_> {
         self.bindings.pop();
         body_result?;
 
-        self.program.preassign_label_to_next_insn(labels.next);
-        self.program.emit_insn(next_row(cursor_id, start));
+        if !only_first {
+            self.program.preassign_label_to_next_insn(labels.next);
+            self.program.emit_insn(if reverse {
+                Insn::Prev {
+                    cursor_id,
+                    pc_if_prev: start,
+                    fullscan: false,
+                    is_index: false,
+                }
+            } else {
+                next_row(cursor_id, start)
+            });
+        }
         self.program.preassign_label_to_next_insn(labels.end);
         Ok(())
     }
@@ -1658,7 +1719,7 @@ mod tests {
     fn scan_is_rewind_body_next() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     let a = row[2];
                 }
             }
@@ -1673,10 +1734,59 @@ mod tests {
     }
 
     #[test]
+    fn reverse_scan_is_last_body_prev() {
+        let insns = lower(|cursor| {
+            vdbe! {
+                for row in cursor.scan().rev_if(true) {
+                    let a = row[2];
+                }
+            }
+        })
+        .unwrap();
+        let [Insn::Last { pc_if_empty, .. }, Insn::Column { column: 2, .. }, Insn::Prev { pc_if_prev, .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(pc_if_empty, pc_if_prev);
+    }
+
+    #[test]
+    fn first_row_of_a_scan_has_no_step_to_a_next_row() {
+        for reverse in [false, true] {
+            let insns = lower(|cursor| {
+                vdbe! {
+                    for row in cursor.scan().rev_if(reverse).first() {
+                        if row[0] is null {
+                            continue;
+                        }
+                        let a = row[2];
+                    }
+                }
+            })
+            .unwrap();
+            // `continue` goes to the end of the loop: the jump of the
+            // positioning instruction and the jump of `continue` have the
+            // same target.
+            let [first, Insn::Column { column: 0, .. }, Insn::IsNull { target_pc, .. }, Insn::Column { column: 2, .. }] =
+                insns.as_slice()
+            else {
+                panic!("unexpected instructions: {insns:?}");
+            };
+            let pc_if_empty = match first {
+                Insn::Rewind { pc_if_empty, .. } if !reverse => pc_if_empty,
+                Insn::Last { pc_if_empty, .. } if reverse => pc_if_empty,
+                other => panic!("unexpected first instruction: {other:?}"),
+            };
+            assert_eq!(pc_if_empty, target_pc);
+        }
+    }
+
+    #[test]
     fn if_jumps_over_the_body_when_the_condition_is_null() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     if row[0] == "x" {
                         let a = row[1];
                     }
@@ -1696,7 +1806,7 @@ mod tests {
     fn if_else_runs_one_branch() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     if row[0] < 5 {
                         let a = row[1];
                     } else {
@@ -1720,7 +1830,7 @@ mod tests {
     fn if_continue_and_if_break_are_one_jump() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     let a = row[0];
                     if a == 1 { continue; }
                     if a == 2 { break; }
@@ -1748,7 +1858,7 @@ mod tests {
     fn and_or_conditions_jump_in_source_order() {
         let insns = lower(|cursor| {
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     let a = row[0];
                     if a > 1 && a < 9 || a == 0 { continue; }
                 }
@@ -1778,9 +1888,10 @@ mod tests {
             value.map(|value| vdbe! { if row[1] == value { continue; } })
         }
         let with_filter =
-            lower(|cursor| vdbe! { for row in cursor { skip_value(row, Some(7)); } }).unwrap();
+            lower(|cursor| vdbe! { for row in cursor.scan() { skip_value(row, Some(7)); } })
+                .unwrap();
         let without_filter =
-            lower(|cursor| vdbe! { for row in cursor { skip_value(row, None); } }).unwrap();
+            lower(|cursor| vdbe! { for row in cursor.scan() { skip_value(row, None); } }).unwrap();
         assert_eq!(with_filter.len(), 5);
         assert_eq!(without_filter.len(), 2);
     }
@@ -1790,7 +1901,7 @@ mod tests {
         let scan = |column: Option<i64>| {
             lower(|cursor| {
                 vdbe! {
-                    for row in cursor {
+                    for row in cursor.scan() {
                         if let Some(value) = column {
                             let a = row[0];
                             if a == value { continue; }
@@ -1827,7 +1938,7 @@ mod tests {
         let scan = |first: &str, second: &str| {
             lower(|cursor| {
                 vdbe! {
-                    for row in cursor {
+                    for row in cursor.scan() {
                         let a = row[0];
                         if a == first || a == second {
                             let b = row[1];
@@ -1867,7 +1978,7 @@ mod tests {
         let no_loop = lower(|_| vdbe! { continue; });
         assert!(no_loop.is_err_and(|err| err.to_string().contains("not in a loop")));
 
-        let not_a_table = lower(|cursor| vdbe! { for row in cursor { delete row; } });
+        let not_a_table = lower(|cursor| vdbe! { for row in cursor.scan() { delete row; } });
         assert!(not_a_table.is_err_and(|err| err.to_string().contains("cursor on a table")));
 
         let insert_not_a_table = lower(|cursor| vdbe! { insert into cursor values (1); });
@@ -1933,7 +2044,7 @@ mod tests {
         lower_on_table(|cursor| {
             let table = TableCursor::new(cursor, mvcc);
             vdbe! {
-                for row in table {
+                for row in table.scan() {
                     update row to ("x", row[1]) uncounted;
                 }
             }
@@ -1973,7 +2084,7 @@ mod tests {
     #[test]
     fn row_write_that_is_not_valid_fails() {
         let no_mvcc_answer =
-            lower_on_table(|cursor| vdbe! { for row in cursor { update row to ("x", 1); } });
+            lower_on_table(|cursor| vdbe! { for row in cursor.scan() { update row to ("x", 1); } });
         assert!(no_mvcc_answer.is_err_and(|err| err.to_string().contains("`TableCursor`")));
 
         let too_few_values = lower_on_table(|cursor| vdbe! { insert into cursor values ("x"); });
@@ -2247,7 +2358,7 @@ mod tests {
         let insns = lower_on_table(|cursor| {
             let value_reg = 40;
             vdbe! {
-                for row in cursor {
+                for row in cursor.scan() {
                     delete row uncounted;
                 }
                 insert into cursor values ("name", reg(value_reg)) uncounted;
@@ -2279,7 +2390,7 @@ mod tests {
             let (name_reg, seq_reg, rowid_reg) = (40, 41, 42);
             vdbe! {
                 reg(seq_reg) = 0;
-                for row in cursor {
+                for row in cursor.scan() {
                     let name = row[0];
                     if name == reg(name_reg) || reg(name_reg) == name {
                         reg(seq_reg) = row[1] + 0;

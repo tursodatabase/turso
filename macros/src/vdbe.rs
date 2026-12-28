@@ -49,7 +49,7 @@
 //!
 //! A `rust` is a Rust expression that is a path with field reads, calls
 //! and indexes, such as `table_name`, `index.name.as_str()` or
-//! `f(row, 1)`. It gives a cursor after `in`, a value in an expression,
+//! `f(row, 1)`. It gives the rows of a loop after `in`, a value in an expression,
 //! and a `Code` as a statement. `{ rust_expr }` is any Rust expression as
 //! a value. A variable of the language is a Rust local too, so the name of
 //! a variable is also a `rust`.
@@ -60,9 +60,13 @@
 //! `name[i]` is register `i` of such a variable, or column `i` when `name`
 //! is the row of a loop.
 //!
-//! Loops. `for row in cursor` runs its body for each row of a cursor.
-//! `for i in 0..n` is a Rust loop: the code gets the body one time for
-//! each `i`, and the program has no loop for it.
+//! Loops. The value after `in` says which rows the loop reads, as a Rust
+//! iterator does. `for row in cursor.scan()` runs its body for each row of
+//! a cursor, from the first row. Methods change the rows:
+//! `cursor.scan().rev_if(true)` starts at the last row, and
+//! `cursor.scan().first()` gives only the first row, so the body runs one
+//! time or not at all. `for i in 0..n` is a Rust loop: the code gets the
+//! body one time for each `i`, and the program has no loop for it.
 //!
 //! Jumps. `labels` declares labels, `name:` puts a label before the next
 //! statement, and `goto` jumps to it. Use them only for control flow that
