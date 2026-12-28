@@ -18,6 +18,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
         // 12, so `SELECT oid FROM t` fails with 42703.
         row_id_names: &[],
+        parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
     },
     queries: QueryFacts {

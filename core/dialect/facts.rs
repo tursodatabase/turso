@@ -61,6 +61,11 @@ pub struct NameFacts {
     /// column gets the first of these names that the table does not declare as a column.
     pub row_id_names: &'static [&'static str],
 
+    /// Whether NATURAL JOIN and USING match the hidden rowid columns of parenthesized joins.
+    /// Example: in SQLite, `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` has the join condition
+    /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
+    pub parenthesized_join_names_row_ids: bool,
+
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
@@ -252,6 +257,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_ROWID_", "ROWID", "OID"],
+        parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {

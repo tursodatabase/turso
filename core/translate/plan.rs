@@ -2720,6 +2720,18 @@ impl TableReferences {
 /// Records in `permissions` that the statement reads the column at `column`
 /// of `table`, or its rowid when `column` is None.
 fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    // The column can be the hidden rowid column of a table in a parenthesized join.
+    if let (Table::FromClauseSubquery(join), Some(column)) = (table, column) {
+        let is_rowid = table
+            .parenthesized_join_columns()
+            .is_some_and(|columns| columns[column].source.is_rowid());
+        if let (true, Plan::Select(plan)) = (is_rowid, join.plan.as_ref()) {
+            let Expr::RowId { table, .. } = plan.result_columns[column].expr else {
+                unreachable!("a rowid column of a parenthesized join reads a rowid");
+            };
+            plan.table_references.select_rowid(table);
+        }
+    }
     let Some(permissions) = permissions else {
         return;
     };

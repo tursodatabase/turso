@@ -1894,8 +1894,7 @@ fn parenthesized_join_output_columns(
             used_columns.push((source_table.internal_id, column_index));
         }
 
-        // A typed dialect has no rowid column.
-        if !source_table.table.has_rowid() || resolver.typing.has_typer() {
+        if !source_table.table.has_rowid() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
@@ -1937,7 +1936,15 @@ fn parenthesized_join_output_columns(
 
     let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
+    let names_row_ids = resolver.facts().names.parenthesized_join_names_row_ids;
     for column_index in 0..columns.len() {
+        if join_columns[column_index].source.is_rowid() && !names_row_ids {
+            // USING does not match a column with an empty name, and NATURAL JOIN skips a hidden
+            // column.
+            columns[column_index].name = String::new();
+            columns[column_index].set_hidden(true);
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;
