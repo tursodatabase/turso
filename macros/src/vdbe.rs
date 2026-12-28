@@ -10,26 +10,87 @@
 //! ```text
 //! code   := stmt*
 //! stmt   := "let" name "=" expr ";"
-//!         | "for" name "in" rust "{" code "}"
+//!         | "let" "mut" name [ "=" expr ] ";"
+//!         | "let" "mut" name "[" rust_expr "]" ";"
+//!         | target "=" expr ";"
+//!         | "reg" "(" rust_expr ")" "=" expr ";"
+//!         | "for" name "in" rust_expr "{" code "}"
 //!         | "if" expr "{" code "}" [ "else" "{" code "}" ]
 //!         | "if" "let" rust_pattern "=" rust_expr "{" code "}"
 //!               [ "else" "{" code "}" ]
 //!         | "continue" ";"
 //!         | "break" ";"
-//!         | "delete" name ";"
+//!         | "labels" target ( "," target )* ";"
+//!         | target ":"
+//!         | "goto" target ";"
+//!         | "delete" name [ "uncounted" ] ";"
+//!         | "delete" "from" rust "entry" name ";"
+//!         | "insert" "into" rust "values" "(" exprs ")" [ "uncounted" ] ";"
+//!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
 //!         | rust ";"
+//! target := name [ "[" rust_expr "]" ]
+//! exprs  := expr ( "," expr )*
 //! expr   := and ( "||" and )*
 //! and    := cmp ( "&&" cmp )*
-//! cmp    := atom [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) atom ]
-//! atom   := name "[" integer "]" | string | integer | rust | "(" expr ")"
-//! rust   := "&"* path ( "." member | "(" rust_args ")" )*
+//! cmp    := sum [ op sum [ "collate" rust ] ]
+//! sum    := atom [ "+" integer ]
+//! op     := "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is" "not"
+//! atom   := target | string | integer | "null"
+//!         | "count" "(" rust ")" | "cast" "(" expr "as" affinity ")"
+//!         | "call" rust_path "(" exprs ")"
+//!         | "column" "(" rust "," rust_expr ")"
+//!         | "reg" "(" rust_expr ")" | "rowid" "(" rust ")"
+//!         | "emit" "(" rust_closure ")"
+//!         | "rewind" "(" rust ")" | "next" "(" rust ")"
+//!         | rust | "{" rust_expr "}" | "(" expr ")"
+//! rust   := "&"* path ( "." member | "(" rust_args ")" | "[" rust_expr "]" )*
 //! ```
 //!
-//! A `rust` is a Rust expression that is a path with field reads and
-//! calls, such as `table_name`, `index.name.as_str()` or `f(row, 1)`. It
-//! gives a cursor after `in`, a value in an expression, and a `Code` as a
-//! statement. A variable of the language is a Rust local too, so the name
-//! of a variable is also a `rust`.
+//! A `rust` is a Rust expression that is a path with field reads, calls
+//! and indexes, such as `table_name`, `index.name.as_str()` or
+//! `f(row, 1)`. It gives a cursor after `in`, a value in an expression,
+//! and a `Code` as a statement. `{ rust_expr }` is any Rust expression as
+//! a value. A variable of the language is a Rust local too, so the name of
+//! a variable is also a `rust`.
+//!
+//! Variables. `let` gives a name to a value that does not change.
+//! `let mut` makes a register that an assignment can change, and
+//! `let mut name[n]` makes `n` registers that are next to each other.
+//! `name[i]` is register `i` of such a variable, or column `i` when `name`
+//! is the row of a loop.
+//!
+//! Loops. `for row in cursor` runs its body for each row of a cursor.
+//! `for i in 0..n` is a Rust loop: the code gets the body one time for
+//! each `i`, and the program has no loop for it.
+//!
+//! Jumps. `labels` declares labels, `name:` puts a label before the next
+//! statement, and `goto` jumps to it. Use them only for control flow that
+//! loops and `if` cannot give, such as a jump into the middle of a loop.
+//! `rewind(cursor)` moves a cursor to its first row and is true when there
+//! is one. `next(cursor)` moves it to the next row and is true when there
+//! is one. They are conditions for code that steps a cursor with labels.
+//!
+//! Values. `is` and `is not` compare with NULL equal to NULL. `collate`
+//! gives a comparison its collation. `call f(..)` calls the SQL function
+//! `f`, a Rust value of type `Func`. `column(cursor, i)` reads a column of
+//! the current row of a cursor that has no `for` loop. `reg(r)` is the
+//! register `r` that Rust code allocated, and the code can assign to it.
+//! `rowid(row)` is the rowid of the current row of a loop or of a cursor.
+//! `value + 1` adds an integer, and the result is an integer.
+//!
+//! Rust emitters. `emit(|program| ..)` is a value that Rust code computes
+//! with instructions of its own, when the code is lowered. The Rust code
+//! returns `Result<usize>`, the register of the value. With
+//! `emit(|program, dest| ..)` it returns `Result<()>` and computes the value
+//! into the register `dest`. Use them for an emitter that is not written in
+//! the language. The Rust code is a `move` closure.
+//!
+//! Rows. `insert` adds a row with a new rowid to the table of a cursor.
+//! `update` stores new column values in the current row of a loop, and
+//! `delete` removes that row. `delete from cursor entry key` removes the
+//! entry of an index whose key is in the array of registers `key`. `uncounted` keeps the write out of
+//! `changes()` and `total_changes()`.
+//! `count` is the number of rows of the table of a cursor.
 //!
 //! `if let` is a Rust `if let`. Rust decides which block the code gets
 //! when it builds the tree, and the program has no branch for it.
@@ -37,16 +98,40 @@
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::{braced, bracketed, parenthesized, token, Ident, LitInt, LitStr, Token};
 
 mod kw {
     syn::custom_keyword!(delete);
+    syn::custom_keyword!(insert);
+    syn::custom_keyword!(into);
+    syn::custom_keyword!(values);
+    syn::custom_keyword!(update);
+    syn::custom_keyword!(to);
+    syn::custom_keyword!(uncounted);
+    syn::custom_keyword!(null);
+    syn::custom_keyword!(count);
+    syn::custom_keyword!(reg);
+    syn::custom_keyword!(rowid);
+    syn::custom_keyword!(emit);
+    syn::custom_keyword!(from);
+    syn::custom_keyword!(entry);
+    syn::custom_keyword!(cast);
+    syn::custom_keyword!(is);
+    syn::custom_keyword!(not);
+    syn::custom_keyword!(collate);
+    syn::custom_keyword!(call);
+    syn::custom_keyword!(column);
+    syn::custom_keyword!(rewind);
+    syn::custom_keyword!(next);
+    syn::custom_keyword!(goto);
+    syn::custom_keyword!(labels);
 }
 
 /// Expands `vdbe! { code }` to a Rust expression of type `Code`.
 pub(crate) fn expand_code(input: TokenStream) -> TokenStream {
     match syn::parse2::<Block>(input) {
-        Ok(block) => block.generate(None),
+        Ok(block) => block.generate(),
         Err(err) => err.to_compile_error(),
     }
 }
@@ -92,15 +177,11 @@ impl Block {
     /// Each variable of the language is also a Rust local of type `Var`
     /// with the same name, from the place that declares it to the end of
     /// its block. The code can thus give the variable to a Rust function.
-    /// `loop_row` is the row variable of the `for` loop that owns this
-    /// block.
-    fn generate(&self, loop_row: Option<&Ident>) -> TokenStream {
-        let row_handle = loop_row.map(var_handle);
+    fn generate(&self) -> TokenStream {
         let stmts = self.0.iter().map(Stmt::generate);
         let tree = tree();
         quote! {{
             let mut __code = #tree::Code::new();
-            #row_handle
             #(#stmts)*
             __code
         }}
@@ -117,14 +198,84 @@ fn var_handle(name: &Ident) -> TokenStream {
     }
 }
 
+/// A name with an optional index: a variable, a register of a variable, a
+/// column of a row, or a label.
+struct Target {
+    name: Ident,
+    index: Option<syn::Expr>,
+}
+
+impl Parse for Target {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let name = input.parse()?;
+        let index = if input.peek(token::Bracket) {
+            let content;
+            bracketed!(content in input);
+            Some(content.parse()?)
+        } else {
+            None
+        };
+        Ok(Self { name, index })
+    }
+}
+
+impl Target {
+    /// Returns true when the next tokens are a target and then `punct`,
+    /// and `punct` is not the start of the longer token `longer`.
+    fn before<P: syn::parse::Peek + Copy, L: syn::parse::Peek + Copy>(
+        input: ParseStream,
+        punct: P,
+        longer: L,
+    ) -> bool {
+        if !input.peek(Ident) {
+            return false;
+        }
+        if input.peek2(token::Bracket) {
+            input.peek3(punct) && !input.peek3(longer)
+        } else {
+            input.peek2(punct) && !input.peek2(longer)
+        }
+    }
+
+    /// Generates the `Option<usize>` of the index.
+    fn index_tokens(&self) -> TokenStream {
+        match &self.index {
+            Some(index) => quote!(::std::option::Option::Some(#index)),
+            None => quote!(::std::option::Option::None),
+        }
+    }
+
+    /// Generates a Rust expression of type `LabelRef`.
+    fn label(&self) -> TokenStream {
+        let text = self.name.to_string();
+        let index = self.index_tokens();
+        let tree = tree();
+        quote!(#tree::LabelRef { name: #text, index: #index })
+    }
+}
+
 enum Stmt {
     Let {
         name: Ident,
+        mutable: bool,
+        len: Option<syn::Expr>,
+        value: Option<Expr>,
+    },
+    Assign {
+        target: Target,
         value: Expr,
     },
+    /// An assignment to a register that Rust code allocated.
+    Store {
+        register: syn::Expr,
+        value: Expr,
+    },
+    Labels(Vec<Target>),
+    Place(Target),
+    Goto(Target),
     For {
         row: Ident,
-        cursor: RustValue,
+        source: Box<syn::Expr>,
         body: Block,
     },
     If {
@@ -136,6 +287,21 @@ enum Stmt {
     Break,
     Delete {
         row: Ident,
+        uncounted: bool,
+    },
+    IndexDelete {
+        cursor: RustValue,
+        key: Ident,
+    },
+    Insert {
+        cursor: RustValue,
+        values: Vec<Expr>,
+        uncounted: bool,
+    },
+    Update {
+        row: Ident,
+        values: Vec<Expr>,
+        uncounted: bool,
     },
     /// A Rust `if let` that selects a block when the tree is built.
     IfLet {
@@ -152,18 +318,43 @@ impl Parse for Stmt {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         if input.peek(Token![let]) {
             input.parse::<Token![let]>()?;
-            let name = input.parse()?;
-            input.parse::<Token![=]>()?;
-            let value = input.parse()?;
+            let mutable = input.peek(Token![mut]);
+            if mutable {
+                input.parse::<Token![mut]>()?;
+            }
+            let Target { name, index: len } = input.parse()?;
+            let value = if input.peek(Token![=]) {
+                input.parse::<Token![=]>()?;
+                Some(input.parse()?)
+            } else {
+                None
+            };
             input.parse::<Token![;]>()?;
-            Ok(Self::Let { name, value })
+            if value.is_none() && !mutable {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a `let` with no value needs `mut`",
+                ));
+            }
+            if len.is_some() && value.is_some() {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a `let` of several registers has no value",
+                ));
+            }
+            Ok(Self::Let {
+                name,
+                mutable,
+                len,
+                value,
+            })
         } else if input.peek(Token![for]) {
             input.parse::<Token![for]>()?;
             let row = input.parse()?;
             input.parse::<Token![in]>()?;
-            let cursor = input.parse()?;
+            let source = Box::new(input.call(syn::Expr::parse_without_eager_brace)?);
             let body = Block::parse_braced(input)?;
-            Ok(Self::For { row, cursor, body })
+            Ok(Self::For { row, source, body })
         } else if input.peek(Token![if]) {
             input.parse::<Token![if]>()?;
             if input.peek(Token![let]) {
@@ -196,18 +387,81 @@ impl Parse for Stmt {
             input.parse::<Token![break]>()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Break)
+        } else if input.peek(kw::goto) && input.peek2(Ident) {
+            input.parse::<kw::goto>()?;
+            let target = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Goto(target))
+        } else if input.peek(kw::labels) && input.peek2(Ident) {
+            input.parse::<kw::labels>()?;
+            let labels = Punctuated::<Target, Token![,]>::parse_separated_nonempty(input)?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Labels(labels.into_iter().collect()))
+        } else if Target::before(input, Token![:], Token![::]) {
+            let target = input.parse()?;
+            input.parse::<Token![:]>()?;
+            Ok(Self::Place(target))
+        } else if Target::before(input, Token![=], Token![==]) {
+            let target = input.parse()?;
+            input.parse::<Token![=]>()?;
+            let value = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Assign { target, value })
+        } else if starts_store(input) {
+            input.parse::<kw::reg>()?;
+            let content;
+            parenthesized!(content in input);
+            let register = content.parse()?;
+            input.parse::<Token![=]>()?;
+            let value = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Store { register, value })
+        } else if input.peek(kw::delete) && input.peek2(kw::from) {
+            input.parse::<kw::delete>()?;
+            input.parse::<kw::from>()?;
+            let cursor = input.parse()?;
+            input.parse::<kw::entry>()?;
+            let key = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::IndexDelete { cursor, key })
         } else if input.peek(kw::delete) && input.peek2(Ident) {
             input.parse::<kw::delete>()?;
             let row = input.parse()?;
+            let uncounted = parse_uncounted(input)?;
             input.parse::<Token![;]>()?;
-            Ok(Self::Delete { row })
+            Ok(Self::Delete { row, uncounted })
+        } else if input.peek(kw::insert) && input.peek2(kw::into) {
+            input.parse::<kw::insert>()?;
+            input.parse::<kw::into>()?;
+            let cursor = input.parse()?;
+            input.parse::<kw::values>()?;
+            let values = Expr::parse_list(input)?;
+            let uncounted = parse_uncounted(input)?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Insert {
+                cursor,
+                values,
+                uncounted,
+            })
+        } else if input.peek(kw::update) && input.peek2(Ident) && input.peek3(kw::to) {
+            input.parse::<kw::update>()?;
+            let row = input.parse()?;
+            input.parse::<kw::to>()?;
+            let values = Expr::parse_list(input)?;
+            let uncounted = parse_uncounted(input)?;
+            input.parse::<Token![;]>()?;
+            Ok(Self::Update {
+                row,
+                values,
+                uncounted,
+            })
         } else if RustValue::starts(input) {
             let value = input.parse()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Rust(value))
         } else {
             Err(input.error(
-                "expected a statement: `let`, `for`, `if`, `continue`, `break`, `delete` or a Rust expression that gives a `Code`",
+                "expected a statement: `let`, an assignment, `for`, `if`, `continue`, `break`, `labels`, a label, `goto`, `delete`, `insert`, `update` or a Rust expression that gives a `Code`",
             ))
         }
     }
@@ -218,20 +472,76 @@ impl Stmt {
     fn generate(&self) -> TokenStream {
         let tree = tree();
         match self {
-            Self::Let { name, value } => {
+            Self::Let {
+                name,
+                mutable,
+                len,
+                value,
+            } => {
                 let text = name.to_string();
-                let value = value.generate();
+                let option = |tokens: Option<TokenStream>| match tokens {
+                    Some(tokens) => quote!(::std::option::Option::Some(#tokens)),
+                    None => quote!(::std::option::Option::None),
+                };
+                let len = option(len.as_ref().map(ToTokens::to_token_stream));
+                let value = option(value.as_ref().map(Expr::generate));
                 let handle = var_handle(name);
                 quote! {
-                    __code.push(#tree::Stmt::Let { name: #text, value: #value });
+                    __code.push(#tree::Stmt::Let {
+                        name: #text,
+                        mutable: #mutable,
+                        len: #len,
+                        value: #value,
+                    });
                     #handle
                 }
             }
-            Self::For { row, cursor, body } => {
-                let text = row.to_string();
-                let body = body.generate(Some(row));
+            Self::Store { register, value } => {
+                let value = value.generate();
                 quote! {
-                    __code.push(#tree::Stmt::Scan { row: #text, cursor: #cursor, body: #body });
+                    __code.push(#tree::Stmt::Store {
+                        register: #register,
+                        value: #value,
+                    });
+                }
+            }
+            Self::Assign { target, value } => {
+                let name = &target.name;
+                let index = target.index_tokens();
+                let value = value.generate();
+                quote! {
+                    __code.push(#tree::Stmt::Assign {
+                        name: #tree::Var::name(#name),
+                        index: #index,
+                        value: #value,
+                    });
+                }
+            }
+            Self::Labels(labels) => {
+                let labels = labels.iter().map(|label| {
+                    let text = label.name.to_string();
+                    let count = label.index_tokens();
+                    quote!(__code.push(#tree::Stmt::Labels { name: #text, count: #count });)
+                });
+                quote!(#(#labels)*)
+            }
+            Self::Place(target) => {
+                let label = target.label();
+                quote!(__code.push(#tree::Stmt::Place(#label));)
+            }
+            Self::Goto(target) => {
+                let label = target.label();
+                quote!(__code.push(#tree::Stmt::Goto(#label));)
+            }
+            Self::For { row, source, body } => {
+                let text = row.to_string();
+                let body = body.generate();
+                quote! {
+                    __code.push(#tree::LoopSource::build(
+                        #source,
+                        #text,
+                        |#[allow(unused_variables)] #row| #body,
+                    ));
                 }
             }
             Self::If {
@@ -240,10 +550,10 @@ impl Stmt {
                 otherwise,
             } => {
                 let cond = cond.generate();
-                let then = then.generate(None);
+                let then = then.generate();
                 let otherwise = match otherwise {
                     Some(block) => {
-                        let block = block.generate(None);
+                        let block = block.generate();
                         quote!(Some(#block))
                     }
                     None => quote!(None),
@@ -258,8 +568,45 @@ impl Stmt {
             }
             Self::Continue => quote!(__code.push(#tree::Stmt::Continue);),
             Self::Break => quote!(__code.push(#tree::Stmt::Break);),
-            Self::Delete { row } => {
-                quote!(__code.push(#tree::Stmt::Delete { row: #tree::Var::name(#row) });)
+            Self::Delete { row, uncounted } => quote! {
+                __code.push(#tree::Stmt::Delete {
+                    row: #tree::Var::name(#row),
+                    counted: !#uncounted,
+                });
+            },
+            Self::IndexDelete { cursor, key } => quote! {
+                __code.push(#tree::Stmt::IndexDelete {
+                    cursor: #cursor,
+                    key: #tree::Var::name(#key),
+                });
+            },
+            Self::Insert {
+                cursor,
+                values,
+                uncounted,
+            } => {
+                let values = values.iter().map(Expr::generate);
+                quote! {
+                    __code.push(#tree::Stmt::Insert {
+                        cursor: #cursor,
+                        values: ::std::vec![#(#values),*],
+                        counted: !#uncounted,
+                    });
+                }
+            }
+            Self::Update {
+                row,
+                values,
+                uncounted,
+            } => {
+                let values = values.iter().map(Expr::generate);
+                quote! {
+                    __code.push(#tree::Stmt::Update {
+                        row: #tree::Var::name(#row),
+                        values: ::std::vec![#(#values),*],
+                        counted: !#uncounted,
+                    });
+                }
             }
             Self::IfLet {
                 pattern,
@@ -267,9 +614,9 @@ impl Stmt {
                 then,
                 otherwise,
             } => {
-                let then = then.generate(None);
+                let then = then.generate();
                 let otherwise = otherwise.as_ref().map(|block| {
-                    let block = block.generate(None);
+                    let block = block.generate();
                     quote!(else { __code.push(#tree::Stmt::Block(#block)); })
                 });
                 quote! {
@@ -285,7 +632,27 @@ impl Stmt {
     }
 }
 
-/// A Rust expression that is a path with field reads and calls. It can
+/// Returns true when the next tokens are `reg(..) =`, the start of an
+/// assignment to a register of Rust code.
+fn starts_store(input: ParseStream) -> bool {
+    let ahead = input.fork();
+    ahead.parse::<kw::reg>().is_ok()
+        && ahead.parse::<proc_macro2::Group>().is_ok()
+        && ahead.peek(Token![=])
+        && !ahead.peek(Token![==])
+}
+
+/// Reads the optional word `uncounted` at the end of a row write, and returns
+/// true when it is there.
+fn parse_uncounted(input: ParseStream) -> syn::Result<bool> {
+    let uncounted = input.peek(kw::uncounted);
+    if uncounted {
+        input.parse::<kw::uncounted>()?;
+    }
+    Ok(uncounted)
+}
+
+/// A Rust expression that is a path with field reads, calls and indexes. It can
 /// stand before `{`, `==` and the other tokens of the language, because it
 /// does not contain them outside the parentheses of a call.
 struct RustValue(TokenStream);
@@ -310,7 +677,7 @@ impl Parse for RustValue {
             if input.peek(Token![.]) {
                 input.parse::<Token![.]>()?.to_tokens(&mut tokens);
                 input.parse::<syn::Member>()?.to_tokens(&mut tokens);
-            } else if input.peek(token::Paren) {
+            } else if input.peek(token::Paren) || input.peek(token::Bracket) {
                 input.parse::<proc_macro2::Group>()?.to_tokens(&mut tokens);
             } else {
                 return Ok(Self(tokens));
@@ -326,23 +693,43 @@ impl ToTokens for RustValue {
 }
 
 enum Expr {
-    Column { row: Ident, index: LitInt },
+    /// `name[index]`.
+    Target(Target),
     Text(LitStr),
     Integer(LitInt),
+    Null,
+    Count(RustValue),
+    Register(syn::Expr),
+    RowId(RustValue),
+    Emit(syn::ExprClosure),
+    Add(Box<Expr>, LitInt),
+    Cast(Box<Expr>, Ident),
+    Call {
+        func: syn::Path,
+        args: Vec<Expr>,
+    },
+    CursorColumn {
+        cursor: RustValue,
+        index: syn::Expr,
+    },
+    Rewind(RustValue),
+    Next(RustValue),
     Rust(RustValue),
+    /// `{ rust_expr }`.
+    RustBlock(syn::Expr),
     Binary(Box<Expr>, BinaryOp, Box<Expr>),
+    Compare {
+        lhs: Box<Expr>,
+        op: Ident,
+        rhs: Box<Expr>,
+        collation: Option<RustValue>,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum BinaryOp {
     Or,
     And,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
 }
 
 impl Parse for Expr {
@@ -358,6 +745,14 @@ impl Parse for Expr {
 }
 
 impl Expr {
+    /// Parses `( expr, expr, .. )`.
+    fn parse_list(input: ParseStream) -> syn::Result<Vec<Self>> {
+        let content;
+        parenthesized!(content in input);
+        let exprs = Punctuated::<Self, Token![,]>::parse_terminated(&content)?;
+        Ok(exprs.into_iter().collect())
+    }
+
     fn parse_and(input: ParseStream) -> syn::Result<Self> {
         let mut lhs = Self::parse_comparison(input)?;
         while input.peek(Token![&&]) {
@@ -369,31 +764,60 @@ impl Expr {
     }
 
     fn parse_comparison(input: ParseStream) -> syn::Result<Self> {
-        let lhs = Self::parse_atom(input)?;
+        let lhs = Self::parse_sum(input)?;
+        let span = input.span();
         // `<=` and `>=` come before `<` and `>`, which are their prefixes.
         let op = if input.peek(Token![==]) {
             input.parse::<Token![==]>()?;
-            BinaryOp::Eq
+            "Eq"
         } else if input.peek(Token![!=]) {
             input.parse::<Token![!=]>()?;
-            BinaryOp::Ne
+            "Ne"
         } else if input.peek(Token![<=]) {
             input.parse::<Token![<=]>()?;
-            BinaryOp::Le
+            "Le"
         } else if input.peek(Token![>=]) {
             input.parse::<Token![>=]>()?;
-            BinaryOp::Ge
+            "Ge"
         } else if input.peek(Token![<]) {
             input.parse::<Token![<]>()?;
-            BinaryOp::Lt
+            "Lt"
         } else if input.peek(Token![>]) {
             input.parse::<Token![>]>()?;
-            BinaryOp::Gt
+            "Gt"
+        } else if input.peek(kw::is) {
+            input.parse::<kw::is>()?;
+            if input.peek(kw::not) {
+                input.parse::<kw::not>()?;
+                "IsNot"
+            } else {
+                "Is"
+            }
         } else {
             return Ok(lhs);
         };
-        let rhs = Self::parse_atom(input)?;
-        Ok(Self::Binary(Box::new(lhs), op, Box::new(rhs)))
+        let rhs = Self::parse_sum(input)?;
+        let collation = if input.peek(kw::collate) {
+            input.parse::<kw::collate>()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        Ok(Self::Compare {
+            lhs: Box::new(lhs),
+            op: Ident::new(op, span),
+            rhs: Box::new(rhs),
+            collation,
+        })
+    }
+
+    fn parse_sum(input: ParseStream) -> syn::Result<Self> {
+        let value = Self::parse_atom(input)?;
+        if input.peek(Token![+]) {
+            input.parse::<Token![+]>()?;
+            return Ok(Self::Add(Box::new(value), input.parse()?));
+        }
+        Ok(value)
     }
 
     fn parse_atom(input: ParseStream) -> syn::Result<Self> {
@@ -406,11 +830,75 @@ impl Expr {
         } else if input.peek(LitInt) {
             Ok(Self::Integer(input.parse()?))
         } else if input.peek(Ident) && input.peek2(token::Bracket) {
-            let row = input.parse()?;
+            Ok(Self::Target(input.parse()?))
+        } else if input.peek(kw::call) && (input.peek2(Ident) || input.peek2(Token![::])) {
+            input.parse::<kw::call>()?;
+            let func = input.call(syn::Path::parse_mod_style)?;
+            let args = Self::parse_list(input)?;
+            Ok(Self::Call { func, args })
+        } else if input.peek(kw::column) && input.peek2(token::Paren) {
+            input.parse::<kw::column>()?;
             let content;
-            bracketed!(content in input);
+            parenthesized!(content in input);
+            let cursor = content.parse()?;
+            content.parse::<Token![,]>()?;
             let index = content.parse()?;
-            Ok(Self::Column { row, index })
+            Ok(Self::CursorColumn { cursor, index })
+        } else if input.peek(kw::rewind) && input.peek2(token::Paren) {
+            input.parse::<kw::rewind>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::Rewind(content.parse()?))
+        } else if input.peek(kw::next) && input.peek2(token::Paren) {
+            input.parse::<kw::next>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::Next(content.parse()?))
+        } else if input.peek(token::Brace) {
+            let content;
+            braced!(content in input);
+            Ok(Self::RustBlock(content.parse()?))
+        } else if input.peek(kw::null) {
+            input.parse::<kw::null>()?;
+            Ok(Self::Null)
+        } else if input.peek(kw::reg) && input.peek2(token::Paren) {
+            input.parse::<kw::reg>()?;
+            let content;
+            syn::parenthesized!(content in input);
+            Ok(Self::Register(content.parse()?))
+        } else if input.peek(kw::emit) && input.peek2(token::Paren) {
+            input.parse::<kw::emit>()?;
+            let content;
+            parenthesized!(content in input);
+            let mut closure: syn::ExprClosure = content.parse()?;
+            // The closure runs when the code is lowered, which can be after
+            // the function that builds the code returns.
+            closure.capture = Some(Token![move](closure.or1_token.span));
+            if !matches!(closure.inputs.len(), 1 | 2) {
+                return Err(syn::Error::new_spanned(
+                    &closure.inputs,
+                    "expected `|program|`, for code that returns its register, or `|program, dest|`, for code that writes the register `dest`",
+                ));
+            }
+            Ok(Self::Emit(closure))
+        } else if input.peek(kw::rowid) && input.peek2(token::Paren) {
+            input.parse::<kw::rowid>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::RowId(content.parse()?))
+        } else if input.peek(kw::count) && input.peek2(token::Paren) {
+            input.parse::<kw::count>()?;
+            let content;
+            parenthesized!(content in input);
+            Ok(Self::Count(content.parse()?))
+        } else if input.peek(kw::cast) && input.peek2(token::Paren) {
+            input.parse::<kw::cast>()?;
+            let content;
+            parenthesized!(content in input);
+            let value = content.parse()?;
+            content.parse::<Token![as]>()?;
+            let affinity = content.parse()?;
+            Ok(Self::Cast(Box::new(value), affinity))
         } else if RustValue::starts(input) {
             Ok(Self::Rust(input.parse()?))
         } else {
@@ -422,27 +910,96 @@ impl Expr {
     fn generate(&self) -> TokenStream {
         let tree = tree();
         match self {
-            Self::Column { row, index } => {
-                quote!(#tree::Expr::Column { row: #tree::Var::name(#row), index: #index })
+            Self::Target(target) => {
+                let name = &target.name;
+                let index = &target.index;
+                quote!(#tree::Expr::Index { name: #tree::Var::name(#name), index: #index })
             }
+            Self::Call { func, args } => {
+                let args = args.iter().map(Self::generate);
+                quote! {
+                    #tree::Expr::Call(#tree::Call {
+                        func: #func,
+                        args: ::std::vec![#(#args),*],
+                    })
+                }
+            }
+            Self::CursorColumn { cursor, index } => {
+                quote!(#tree::Expr::CursorColumn { cursor: #cursor, index: #index })
+            }
+            Self::Rewind(cursor) => quote!(#tree::Expr::Rewind(#cursor)),
+            Self::Next(cursor) => quote!(#tree::Expr::Next(#cursor)),
+            Self::RustBlock(value) => quote!(#tree::Expr::from(#value)),
             Self::Text(text) => quote!(#tree::Expr::Text(::std::string::String::from(#text))),
             Self::Integer(value) => quote!(#tree::Expr::Integer(#value)),
+            Self::Null => quote!(#tree::Expr::Null),
+            Self::Count(cursor) => quote!(#tree::Expr::Count(#cursor)),
+            Self::Register(register) => quote!(#tree::Expr::Register(#register)),
+            Self::Emit(closure) => {
+                let constructor = if closure.inputs.len() == 1 {
+                    quote!(register)
+                } else {
+                    quote!(into)
+                };
+                quote!(#tree::Expr::Emit(#tree::Emit::#constructor(#closure)))
+            }
+            Self::RowId(source) => quote!(#tree::Expr::RowId(::std::convert::From::from(#source))),
+            Self::Add(value, amount) => {
+                let value = value.generate();
+                quote!(#tree::Expr::Add(::std::boxed::Box::new(#value), #amount))
+            }
+            Self::Cast(value, affinity) => {
+                let value = value.generate();
+                let variant = match affinity.to_string().as_str() {
+                    "text" => quote!(Text),
+                    "integer" => quote!(Integer),
+                    "real" => quote!(Real),
+                    "numeric" => quote!(Numeric),
+                    "blob" => quote!(Blob),
+                    _ => {
+                        return syn::Error::new(
+                            affinity.span(),
+                            "expected `text`, `integer`, `real`, `numeric` or `blob`",
+                        )
+                        .to_compile_error()
+                    }
+                };
+                quote! {
+                    #tree::Expr::Cast(
+                        ::std::boxed::Box::new(#value),
+                        crate::vdbe::affinity::Affinity::#variant,
+                    )
+                }
+            }
             Self::Rust(value) => quote!(#tree::Expr::from(#value)),
             Self::Binary(lhs, op, rhs) => {
                 let lhs = lhs.generate();
                 let rhs = rhs.generate();
                 let args = quote!(::std::boxed::Box::new(#lhs), ::std::boxed::Box::new(#rhs));
-                let compare =
-                    |op: TokenStream| quote!(#tree::Expr::Compare(#tree::CompareOp::#op, #args));
                 match op {
                     BinaryOp::Or => quote!(#tree::Expr::Or(#args)),
                     BinaryOp::And => quote!(#tree::Expr::And(#args)),
-                    BinaryOp::Eq => compare(quote!(Eq)),
-                    BinaryOp::Ne => compare(quote!(Ne)),
-                    BinaryOp::Lt => compare(quote!(Lt)),
-                    BinaryOp::Le => compare(quote!(Le)),
-                    BinaryOp::Gt => compare(quote!(Gt)),
-                    BinaryOp::Ge => compare(quote!(Ge)),
+                }
+            }
+            Self::Compare {
+                lhs,
+                op,
+                rhs,
+                collation,
+            } => {
+                let lhs = lhs.generate();
+                let rhs = rhs.generate();
+                let collation = match collation {
+                    Some(collation) => quote!(::std::option::Option::Some(#collation)),
+                    None => quote!(::std::option::Option::None),
+                };
+                quote! {
+                    #tree::Expr::Compare {
+                        op: #tree::CompareOp::#op,
+                        lhs: ::std::boxed::Box::new(#lhs),
+                        rhs: ::std::boxed::Box::new(#rhs),
+                        collation: #collation,
+                    }
                 }
             }
         }

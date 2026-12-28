@@ -10,24 +10,27 @@
 //! and [Code::emit] fails when the variable is not there.
 
 use crate::error::bail_error;
+use crate::function::{Func, FuncCtx};
 use crate::translate::collate::CollationSeq;
+use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{CmpInsFlags, Insn};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn};
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
+use std::ops::Range;
 
 /// A sequence of statements.
 #[derive(Debug, Default)]
-pub(crate) struct Code {
-    stmts: Vec<Stmt>,
+pub(crate) struct Code<'a> {
+    stmts: Vec<Stmt<'a>>,
 }
 
-impl Code {
+impl<'a> Code<'a> {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, stmt: Stmt) {
+    pub(crate) fn push(&mut self, stmt: Stmt<'a>) {
         self.stmts.push(stmt);
     }
 
@@ -37,95 +40,374 @@ impl Code {
             program,
             bindings: Vec::new(),
             loops: Vec::new(),
+            labels: Vec::new(),
         };
         lowering.block(self)
     }
 }
 
 /// `None` is the empty code, so a function can return an optional piece.
-impl From<Option<Code>> for Code {
-    fn from(code: Option<Code>) -> Self {
+impl<'a> From<Option<Code<'a>>> for Code<'a> {
+    fn from(code: Option<Code<'a>>) -> Self {
         code.unwrap_or_default()
     }
 }
 
 #[derive(Debug)]
-pub(super) enum Stmt {
-    /// Computes `value` one time and gives its register the name `name`,
-    /// to the end of the block.
-    Let { name: &'static str, value: Expr },
-    /// Runs `body` for each row of `cursor`, from the first row. The cursor
-    /// is open before this statement. `row` is the name of the current row
-    /// in `body`.
+pub(super) enum Stmt<'a> {
+    /// Gives the name `name` to one register, or to `len` registers that
+    /// are next to each other, to the end of the block. `value` is
+    /// computed one time into the register. Only a `mutable` name can be
+    /// the target of an `Assign`.
+    Let {
+        name: &'static str,
+        mutable: bool,
+        len: Option<usize>,
+        value: Option<Expr<'a>>,
+    },
+    /// Computes `value` into the register of the mutable name `name`, or
+    /// into register `index` of its registers.
+    Assign {
+        name: &'static str,
+        index: Option<usize>,
+        value: Expr<'a>,
+    },
+    /// Computes `value` into `register`, which Rust code allocated.
+    Store { register: usize, value: Expr<'a> },
+    /// Runs `body` for each row of the cursor of `source`, from the first
+    /// row. The cursor is open before this statement. `row` is the name of
+    /// the current row in `body`.
     Scan {
         row: &'static str,
-        cursor: CursorID,
-        body: Code,
+        source: ScanSource,
+        body: Code<'a>,
     },
     /// Runs `then` when `cond` is true. Runs `otherwise` when `cond` is
     /// false or NULL.
     If {
-        cond: Expr,
-        then: Code,
-        otherwise: Option<Code>,
+        cond: Expr<'a>,
+        then: Code<'a>,
+        otherwise: Option<Code<'a>>,
     },
     /// Goes to the next row of the innermost loop.
     #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     Continue,
     /// Leaves the innermost loop.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     Break,
+    /// Declares the label `name`, or `count` labels with that name, to the
+    /// end of the block.
+    Labels {
+        name: &'static str,
+        count: Option<usize>,
+    },
+    /// Puts a label before the next statement.
+    Place(LabelRef),
+    /// Jumps to a label.
+    Goto(LabelRef),
     /// Deletes the current row of the loop whose row has the name `row`.
-    Delete { row: &'static str },
-    /// A piece of code with its own scope: its `Let` names end with it.
-    Block(Code),
+    /// When `counted` is false, the write does not change `changes()` and
+    /// `total_changes()`.
+    Delete { row: &'static str, counted: bool },
+    /// Deletes the entry of the index of `cursor` whose key is in the
+    /// registers of the name `key`. The entry must exist.
+    IndexDelete { cursor: CursorID, key: &'static str },
+    /// Adds a row with a new rowid to the table of `cursor`. `values` are
+    /// the columns of the row, in the order of the table. When `counted`
+    /// is false, the write does not change `changes()`, `total_changes()`
+    /// and `last_insert_rowid()`.
+    Insert {
+        cursor: CursorID,
+        values: Vec<Expr<'a>>,
+        counted: bool,
+    },
+    /// Stores `values` as the columns of the current row of the loop whose
+    /// row has the name `row`. The row keeps its rowid. When `counted` is
+    /// false, `changes()` and `total_changes()` do not count the write.
+    Update {
+        row: &'static str,
+        values: Vec<Expr<'a>>,
+        counted: bool,
+    },
+    /// A piece of code with its own scope: its names end with it.
+    Block(Code<'a>),
+}
+
+/// The label `name`, or label `index` of the labels with that name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LabelRef {
+    pub(crate) name: &'static str,
+    pub(crate) index: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Expr {
-    /// The value of a `Let` name.
+pub(crate) enum Expr<'a> {
+    /// The value of a `Let` name with one register.
     Var(&'static str),
-    /// The column `index` of the current row of a loop.
-    Column {
-        row: &'static str,
+    /// Register `index` of the registers of a name, or column `index` when
+    /// the name is the row of a loop.
+    Index {
+        name: &'static str,
         index: usize,
     },
     Text(String),
     Integer(i64),
-    /// A comparison of two values. Text compares as BINARY.
-    Compare(CompareOp, Box<Expr>, Box<Expr>),
+    Null,
+    /// The number of rows of the table of a cursor.
+    Count(CursorID),
+    /// A register that Rust code allocated.
+    Register(usize),
+    /// The rowid of the current row.
+    RowId(RowSource),
+    /// The value plus an integer. The result is an integer.
+    Add(Box<Expr<'a>>, i64),
+    /// A value that Rust code computes with instructions of its own.
+    Emit(Emit<'a>),
+    /// The value with the type of the affinity, as `CAST` gives it.
+    Cast(Box<Expr<'a>>, Affinity),
+    /// The result of an SQL function.
+    Call(Call<'a>),
+    /// Column `index` of the current row of a cursor.
+    CursorColumn {
+        cursor: CursorID,
+        index: usize,
+    },
+    /// A comparison of two values. Text compares with `collation`, and as
+    /// BINARY when there is none.
+    Compare {
+        op: CompareOp,
+        lhs: Box<Expr<'a>>,
+        rhs: Box<Expr<'a>>,
+        collation: Option<CollationSeq>,
+    },
     #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr<'a>>, Box<Expr<'a>>),
+    Or(Box<Expr<'a>>, Box<Expr<'a>>),
+    /// Moves a cursor to its first row. True when there is a row.
+    Rewind(CursorID),
+    /// Moves a cursor to its next row. True when there is a row.
+    Next(CursorID),
 }
 
-impl From<&str> for Expr {
+impl From<&str> for Expr<'_> {
     fn from(text: &str) -> Self {
         Self::Text(text.to_string())
     }
 }
 
-impl From<&String> for Expr {
+impl From<&String> for Expr<'_> {
     fn from(text: &String) -> Self {
         Self::Text(text.clone())
     }
 }
 
-impl From<String> for Expr {
+impl From<String> for Expr<'_> {
     fn from(text: String) -> Self {
         Self::Text(text)
     }
 }
 
-impl From<i64> for Expr {
+impl From<i64> for Expr<'_> {
     fn from(value: i64) -> Self {
         Self::Integer(value)
     }
 }
 
-impl From<Var> for Expr {
+impl From<Var> for Expr<'_> {
     fn from(var: Var) -> Self {
         Self::Var(var.0)
+    }
+}
+
+impl<'a> Expr<'a> {
+    /// Returns true when `self` and `other` are true for the same values:
+    /// they are equal, or they are the same comparison with the two sides
+    /// in the other order.
+    fn is_same_condition(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        match (self, other) {
+            (
+                Self::Compare {
+                    op: CompareOp::Eq | CompareOp::Ne | CompareOp::Is | CompareOp::IsNot,
+                    lhs,
+                    rhs,
+                    collation,
+                },
+                Self::Compare {
+                    op: other_op,
+                    lhs: other_lhs,
+                    rhs: other_rhs,
+                    collation: other_collation,
+                },
+            ) => {
+                matches!(self, Self::Compare { op, .. } if op == other_op)
+                    && lhs == other_rhs
+                    && rhs == other_lhs
+                    && collation == other_collation
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Rust code that emits the instructions of a value when the code is
+/// lowered. It lets the language use an emitter that is not written in the
+/// language.
+pub(crate) enum Emit<'a> {
+    /// The Rust code returns the register that holds the value.
+    Register(Box<EmitRegister<'a>>),
+    /// The Rust code computes the value into the register that it gets.
+    Into(Box<EmitInto<'a>>),
+}
+
+/// Rust code that emits a value and returns its register.
+type EmitRegister<'a> = dyn FnOnce(&mut ProgramBuilder) -> Result<usize> + 'a;
+
+/// Rust code that emits a value into the register that it gets.
+type EmitInto<'a> = dyn FnOnce(&mut ProgramBuilder, usize) -> Result<()> + 'a;
+
+impl<'a> Emit<'a> {
+    pub(crate) fn register(emit: impl FnOnce(&mut ProgramBuilder) -> Result<usize> + 'a) -> Self {
+        Self::Register(Box::new(emit))
+    }
+
+    pub(crate) fn into(emit: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()> + 'a) -> Self {
+        Self::Into(Box::new(emit))
+    }
+}
+
+impl std::fmt::Debug for Emit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Register(_) => "Emit::Register",
+            Self::Into(_) => "Emit::Into",
+        })
+    }
+}
+
+/// Two pieces of Rust code are not the same value: the language cannot
+/// see what they emit.
+impl PartialEq for Emit<'_> {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+/// The row that `rowid(..)` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowSource {
+    /// The current row of the loop whose row has this name.
+    Row(&'static str),
+    /// The current row of a cursor.
+    Cursor(CursorID),
+}
+
+impl From<Var> for RowSource {
+    fn from(row: Var) -> Self {
+        Self::Row(row.0)
+    }
+}
+
+impl From<CursorID> for RowSource {
+    fn from(cursor_id: CursorID) -> Self {
+        Self::Cursor(cursor_id)
+    }
+}
+
+/// A call of an SQL function.
+#[derive(Debug)]
+pub(crate) struct Call<'a> {
+    pub(crate) func: Func,
+    pub(crate) args: Vec<Expr<'a>>,
+}
+
+/// Two calls are not the same value: a function can give a different
+/// result each time.
+impl PartialEq for Call<'_> {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+/// What a `for` statement of the language repeats its body for.
+pub(crate) trait LoopSource {
+    /// What the body gets: the row of a cursor, or an item of a Rust
+    /// range.
+    type Item;
+
+    /// Builds the statement of the loop. `row` is the name of the loop
+    /// variable, and `body` builds the code of the body.
+    fn build<'a>(self, row: &'static str, body: impl FnMut(Self::Item) -> Code<'a>) -> Stmt<'a>;
+}
+
+/// A loop of the program over the rows of a cursor.
+impl LoopSource for CursorID {
+    type Item = Var;
+
+    fn build<'a>(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+        Stmt::Scan {
+            row,
+            source: ScanSource {
+                cursor_id: self,
+                mvcc: None,
+            },
+            body: body(Var(row)),
+        }
+    }
+}
+
+/// A loop of the program over the rows of a table that the body updates.
+impl LoopSource for TableCursor {
+    type Item = Var;
+
+    fn build<'a>(self, row: &'static str, mut body: impl FnMut(Var) -> Code<'a>) -> Stmt<'a> {
+        Stmt::Scan {
+            row,
+            source: ScanSource {
+                cursor_id: self.cursor_id,
+                mvcc: Some(self.mvcc),
+            },
+            body: body(Var(row)),
+        }
+    }
+}
+
+/// A Rust loop: the code gets the body one time for each item, and the
+/// program has no loop.
+impl LoopSource for Range<usize> {
+    type Item = usize;
+
+    fn build<'a>(self, _row: &'static str, mut body: impl FnMut(usize) -> Code<'a>) -> Stmt<'a> {
+        let mut code = Code::new();
+        for item in self {
+            code.push(Stmt::Block(body(item)));
+        }
+        Stmt::Block(code)
+    }
+}
+
+/// What a loop of the program reads.
+#[derive(Debug)]
+pub(super) struct ScanSource {
+    cursor_id: CursorID,
+    /// True when the table keeps row versions (MVCC), false when it does
+    /// not, and `None` when the caller did not say. An `Update` needs the
+    /// answer.
+    mvcc: Option<bool>,
+}
+
+/// A write cursor on a table, for a `for` loop that updates rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableCursor {
+    cursor_id: CursorID,
+    mvcc: bool,
+}
+
+impl TableCursor {
+    /// `mvcc` is true when the database of the table uses MVCC.
+    pub(crate) fn new(cursor_id: CursorID, mvcc: bool) -> Self {
+        Self { cursor_id, mvcc }
     }
 }
 
@@ -149,11 +431,15 @@ pub(super) enum CompareOp {
     Le,
     Gt,
     Ge,
+    /// Equal, with NULL equal to NULL.
+    Is,
+    /// Not equal, with NULL equal to NULL.
+    IsNot,
 }
 
 impl CompareOp {
-    /// The operator that is true when this one is false. Neither is true
-    /// when an operand is NULL.
+    /// The operator that is true when this one is false. For the first six
+    /// operators, neither is true when an operand is NULL.
     fn negated(self) -> Self {
         match self {
             Self::Eq => Self::Ne,
@@ -162,15 +448,40 @@ impl CompareOp {
             Self::Le => Self::Gt,
             Self::Gt => Self::Le,
             Self::Ge => Self::Lt,
+            Self::Is => Self::IsNot,
+            Self::IsNot => Self::Is,
         }
+    }
+
+    /// True for the operators that give NULL when an operand is NULL.
+    fn is_null_when_operand_is_null(self) -> bool {
+        !matches!(self, Self::Is | Self::IsNot)
     }
 }
 
 /// What a name refers to while the tree is lowered.
 #[derive(Clone, Copy)]
 enum Binding {
-    Register(usize),
-    Row(CursorID),
+    Register {
+        reg: usize,
+        mutable: bool,
+    },
+    /// `len` registers that are next to each other, from `first`.
+    Registers {
+        first: usize,
+        len: usize,
+    },
+    Row {
+        cursor_id: CursorID,
+        /// See [ScanSource::mvcc].
+        mvcc: Option<bool>,
+    },
+    /// Labels in [Lowering::labels], from `first`. `count` is `None` for a
+    /// name that is one label.
+    Labels {
+        first: usize,
+        count: Option<usize>,
+    },
 }
 
 /// The jump targets of a loop that is being lowered.
@@ -182,12 +493,20 @@ struct LoopLabels {
     end: BranchOffset,
 }
 
+/// A label that a `Labels` statement declared.
+struct DeclaredLabel {
+    offset: BranchOffset,
+    /// True when a `Place` statement put the label in the program.
+    placed: bool,
+}
+
 struct Lowering<'a> {
     program: &'a mut ProgramBuilder,
     /// The names in scope. The last binding of a name is the visible one.
     bindings: Vec<(&'static str, Binding)>,
     /// The loops around the current statement, the innermost last.
     loops: Vec<LoopLabels>,
+    labels: Vec<DeclaredLabel>,
 }
 
 impl Lowering<'_> {
@@ -202,11 +521,22 @@ impl Lowering<'_> {
 
     fn stmt(&mut self, stmt: Stmt) -> Result<()> {
         match stmt {
-            Stmt::Let { name, value } => {
-                let reg = self.value(value)?;
-                self.bindings.push((name, Binding::Register(reg)));
+            Stmt::Let {
+                name,
+                mutable,
+                len,
+                value,
+            } => self.let_stmt(name, mutable, len, value)?,
+            Stmt::Store { register, value } => {
+                self.value_into(value, register, Hoist::No)?;
             }
-            Stmt::Scan { row, cursor, body } => self.scan(row, cursor, body)?,
+            Stmt::Assign { name, index, value } => {
+                let dest = self.assign_target(name, index)?;
+                // The register changes later, so its value cannot move to
+                // the start of the program.
+                self.value_into(value, dest, Hoist::No)?;
+            }
+            Stmt::Scan { row, source, body } => self.scan(row, source, body)?,
             Stmt::If {
                 cond,
                 then,
@@ -220,27 +550,247 @@ impl Lowering<'_> {
                 let target_pc = self.innermost_loop("break")?.end;
                 self.program.emit_insn(Insn::Goto { target_pc });
             }
-            Stmt::Delete { row } => {
-                let cursor_id = self.row_cursor(row)?;
-                let Some(table) = self.program.btree_table_from_cursor(cursor_id) else {
+            Stmt::Labels { name, count } => {
+                let first = self.labels.len();
+                for _ in 0..count.unwrap_or(1) {
+                    let offset = self.program.allocate_label();
+                    self.labels.push(DeclaredLabel {
+                        offset,
+                        placed: false,
+                    });
+                }
+                self.bindings.push((name, Binding::Labels { first, count }));
+            }
+            Stmt::Place(label) => {
+                let declared = self.label(label)?;
+                if declared.placed {
                     bail_error!(
                         InternalError,
-                        "vdbe code: `delete {row}` needs a cursor on a table"
+                        "vdbe code: the label `{}` is at two places",
+                        label.name
                     );
-                };
-                let table_name = table.name.as_str().into();
+                }
+                declared.placed = true;
+                let offset = declared.offset;
+                self.program.preassign_label_to_next_insn(offset);
+            }
+            Stmt::Goto(label) => {
+                let target_pc = self.label(label)?.offset;
+                self.program.emit_insn(Insn::Goto { target_pc });
+            }
+            Stmt::Delete { row, counted } => {
+                let (cursor_id, _) = self.row(row)?;
+                let table_name = self.table_name(cursor_id)?;
                 self.program.emit_insn(Insn::Delete {
                     cursor_id,
                     table_name,
-                    is_part_of_update: false,
+                    // The flag keeps the delete out of the change counts.
+                    is_part_of_update: !counted,
                 });
             }
+            Stmt::IndexDelete { cursor, key } => {
+                let Binding::Registers { first, len } = self.lookup(key)? else {
+                    bail_error!(
+                        InternalError,
+                        "vdbe code: the key `{key}` of an index entry is not an array of registers"
+                    )
+                };
+                self.program.emit_insn(Insn::IdxDelete {
+                    start_reg: first,
+                    num_regs: len,
+                    cursor_id: cursor,
+                    raise_error_if_no_matching_entry: true,
+                });
+            }
+            Stmt::Insert {
+                cursor,
+                values,
+                counted,
+            } => {
+                let record_reg = self.record(cursor, values)?;
+                let rowid_reg = self.program.alloc_register();
+                self.program.emit_insn(Insn::NewRowid {
+                    cursor,
+                    rowid_reg,
+                    prev_largest_reg: 0,
+                });
+                let table_name = self.table_name(cursor)?;
+                self.program.emit_insn(Insn::Insert {
+                    cursor,
+                    key_reg: rowid_reg,
+                    record_reg,
+                    flag: if counted {
+                        InsertFlags::new()
+                    } else {
+                        InsertFlags::new().require_seek().skip_all_change_counts()
+                    },
+                    table_name,
+                });
+            }
+            Stmt::Update {
+                row,
+                values,
+                counted,
+            } => self.update(row, values, counted)?,
             Stmt::Block(code) => self.block(code)?,
         }
         Ok(())
     }
 
-    fn scan(&mut self, row: &'static str, cursor_id: CursorID, body: Code) -> Result<()> {
+    fn let_stmt(
+        &mut self,
+        name: &'static str,
+        mutable: bool,
+        len: Option<usize>,
+        value: Option<Expr>,
+    ) -> Result<()> {
+        let binding = match (len, value) {
+            (Some(len), None) => Binding::Registers {
+                first: self.program.alloc_registers(len),
+                len,
+            },
+            (None, None) => Binding::Register {
+                reg: self.program.alloc_register(),
+                mutable,
+            },
+            (None, Some(value)) => {
+                // An immutable name can share the register of an other
+                // immutable name. In all other cases the name needs its own
+                // register, because one of the two can change.
+                let shared = match self.register_of(&value)? {
+                    Some((reg, false)) if !mutable => Some(reg),
+                    _ => None,
+                };
+                let reg = match shared {
+                    Some(reg) => reg,
+                    None => {
+                        let reg = self.program.alloc_register();
+                        let hoist = if mutable { Hoist::No } else { Hoist::Yes };
+                        self.value_into(value, reg, hoist)?;
+                        reg
+                    }
+                };
+                Binding::Register { reg, mutable }
+            }
+            (Some(_), Some(_)) => {
+                bail_error!(
+                    InternalError,
+                    "vdbe code: `{name}` has several registers and one value"
+                )
+            }
+        };
+        self.bindings.push((name, binding));
+        Ok(())
+    }
+
+    /// Returns the register that an assignment to `name`, or to
+    /// `name[index]`, writes.
+    fn assign_target(&self, name: &'static str, index: Option<usize>) -> Result<usize> {
+        match (self.lookup(name)?, index) {
+            (Binding::Register { reg, mutable: true }, None) => Ok(reg),
+            (Binding::Register { mutable: false, .. }, None) => {
+                bail_error!(InternalError, "vdbe code: `{name}` is not `mut`")
+            }
+            (Binding::Registers { first, len }, Some(index)) if index < len => Ok(first + index),
+            _ => bail_error!(
+                InternalError,
+                "vdbe code: `{name}` is not a register that an assignment can write"
+            ),
+        }
+    }
+
+    fn update(&mut self, row: &'static str, values: Vec<Expr>, counted: bool) -> Result<()> {
+        let (cursor_id, mvcc) = self.row(row)?;
+        let Some(mvcc) = mvcc else {
+            bail_error!(
+                InternalError,
+                "vdbe code: `update {row}` needs a loop over a `TableCursor`"
+            );
+        };
+        let record_reg = self.record(cursor_id, values)?;
+        let rowid_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::RowId {
+            cursor_id,
+            dest: rowid_reg,
+        });
+        let table_name = self.table_name(cursor_id)?;
+        // With MVCC, an update is a delete and an insert. The delete ends
+        // the old version of the row before the insert writes the new one.
+        if mvcc {
+            self.program.emit_insn(Insn::Delete {
+                cursor_id,
+                table_name: table_name.clone(),
+                is_part_of_update: true,
+            });
+        }
+        let flag = if counted {
+            InsertFlags::new()
+        } else {
+            InsertFlags::new().skip_all_change_counts()
+        };
+        self.program.emit_insn(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: rowid_reg,
+            record_reg,
+            flag,
+            table_name,
+        });
+        Ok(())
+    }
+
+    /// Emits the instructions that compute `values` and make a record of
+    /// them for the table of `cursor_id`. Returns the register of the
+    /// record.
+    fn record(&mut self, cursor_id: CursorID, values: Vec<Expr>) -> Result<usize> {
+        let Some(table) = self.program.btree_table_from_cursor(cursor_id) else {
+            bail_error!(
+                InternalError,
+                "vdbe code: a row write needs a cursor on a table"
+            );
+        };
+        let columns = table.columns();
+        if columns.len() != values.len() {
+            bail_error!(
+                InternalError,
+                "vdbe code: {} values for the {} columns of {}",
+                values.len(),
+                columns.len(),
+                table.name.as_str()
+            );
+        }
+        // The record gets the affinities of the columns, as an INSERT
+        // gives them. BLOB and NONE change no value.
+        let affinities = columns.iter().map(|column| column.affinity());
+        let affinity_str = affinities
+            .clone()
+            .any(|affinity| !matches!(affinity, Affinity::Blob | Affinity::None))
+            .then(|| affinities.map(|affinity| affinity.aff_mask()).collect());
+
+        let count = values.len();
+        let start_reg = self.values_in_a_row(values)?;
+        let record_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(start_reg),
+            count: to_u32(count),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str,
+        });
+        Ok(record_reg)
+    }
+
+    fn table_name(&self, cursor_id: CursorID) -> Result<compact_str::CompactString> {
+        match self.program.btree_table_from_cursor(cursor_id) {
+            Some(table) => Ok(table.name.as_str().into()),
+            None => bail_error!(
+                InternalError,
+                "vdbe code: a row write needs a cursor on a table"
+            ),
+        }
+    }
+
+    fn scan(&mut self, row: &'static str, source: ScanSource, body: Code) -> Result<()> {
+        let ScanSource { cursor_id, mvcc } = source;
         let start = self.program.allocate_label();
         let labels = LoopLabels {
             next: self.program.allocate_label(),
@@ -252,7 +802,7 @@ impl Lowering<'_> {
         });
         self.program.preassign_label_to_next_insn(start);
 
-        self.bindings.push((row, Binding::Row(cursor_id)));
+        self.bindings.push((row, Binding::Row { cursor_id, mvcc }));
         self.loops.push(labels);
         let body_result = self.block(body);
         self.loops.pop();
@@ -260,30 +810,23 @@ impl Lowering<'_> {
         body_result?;
 
         self.program.preassign_label_to_next_insn(labels.next);
-        self.program.emit_insn(Insn::Next {
-            cursor_id,
-            pc_if_next: start,
-            fullscan: false,
-            is_index: false,
-        });
+        self.program.emit_insn(next_row(cursor_id, start));
         self.program.preassign_label_to_next_insn(labels.end);
         Ok(())
     }
 
     fn if_stmt(&mut self, cond: Expr, then: Code, otherwise: Option<Code>) -> Result<()> {
-        // `if cond { continue; }` and `if cond { break; }` are one
-        // conditional jump. They do not need a jump over a `Goto`.
+        // An `if` whose body is only a jump is one conditional jump. It
+        // does not need a jump over a `Goto`.
         if otherwise.is_none() {
-            match then.stmts.as_slice() {
-                [Stmt::Continue] => {
-                    let target = self.innermost_loop("continue")?.next;
-                    return self.jump_if_true(cond, target);
-                }
-                [Stmt::Break] => {
-                    let target = self.innermost_loop("break")?.end;
-                    return self.jump_if_true(cond, target);
-                }
-                _ => {}
+            let target = match then.stmts.as_slice() {
+                [Stmt::Continue] => Some(self.innermost_loop("continue")?.next),
+                [Stmt::Break] => Some(self.innermost_loop("break")?.end),
+                [Stmt::Goto(label)] => Some(self.label(*label)?.offset),
+                _ => None,
+            };
+            if let Some(target) = target {
+                return self.jump_if_true(cond, target);
             }
         }
 
@@ -307,9 +850,12 @@ impl Lowering<'_> {
     /// code after the jump runs when `cond` is false or NULL.
     fn jump_if_true(&mut self, cond: Expr, target: BranchOffset) -> Result<()> {
         match cond {
-            Expr::Compare(op, lhs, rhs) => {
-                self.compare_jump(op, *lhs, *rhs, target, CmpInsFlags::default())
-            }
+            Expr::Compare {
+                op,
+                lhs,
+                rhs,
+                collation,
+            } => self.compare_jump(op, *lhs, *rhs, collation, target, CmpInsFlags::default()),
             Expr::And(lhs, rhs) => {
                 let not_true = self.program.allocate_label();
                 self.jump_if_not_true(*lhs, not_true)?;
@@ -319,12 +865,29 @@ impl Lowering<'_> {
             }
             // `a || a` is `a`. The two sides are equal when Rust values
             // that are equal give them, such as two spellings of a name.
-            Expr::Or(lhs, rhs) if lhs == rhs => self.jump_if_true(*lhs, target),
+            Expr::Or(lhs, rhs) if lhs.is_same_condition(&rhs) => self.jump_if_true(*rhs, target),
             Expr::Or(lhs, rhs) => {
                 self.jump_if_true(*lhs, target)?;
                 self.jump_if_true(*rhs, target)
             }
-            other => not_a_condition(&other),
+            Expr::Next(cursor_id) => {
+                self.program.emit_insn(next_row(cursor_id, target));
+                Ok(())
+            }
+            Expr::Rewind(_) => bail_error!(
+                InternalError,
+                "vdbe code: use `rewind` as `if rewind(cursor) {{ .. }}`"
+            ),
+            // A value is true when it is not zero and not NULL.
+            value => {
+                let reg = self.value(value)?;
+                self.program.emit_insn(Insn::If {
+                    reg,
+                    target_pc: target,
+                    jump_if_null: false,
+                });
+                Ok(())
+            }
         }
     }
 
@@ -332,20 +895,28 @@ impl Lowering<'_> {
     /// NULL. The code after the jump runs when `cond` is true.
     fn jump_if_not_true(&mut self, cond: Expr, target: BranchOffset) -> Result<()> {
         match cond {
-            // The negated comparison does not jump when an operand is
-            // NULL, so the jump needs the flag for that case.
-            Expr::Compare(op, lhs, rhs) => self.compare_jump(
-                op.negated(),
-                *lhs,
-                *rhs,
-                target,
-                CmpInsFlags::default().jump_if_null(),
-            ),
+            Expr::Compare {
+                op,
+                lhs,
+                rhs,
+                collation,
+            } => {
+                // The negated comparison does not jump when an operand is
+                // NULL, so the jump needs the flag for that case.
+                let flags = if op.is_null_when_operand_is_null() {
+                    CmpInsFlags::default().jump_if_null()
+                } else {
+                    CmpInsFlags::default()
+                };
+                self.compare_jump(op.negated(), *lhs, *rhs, collation, target, flags)
+            }
             Expr::And(lhs, rhs) => {
                 self.jump_if_not_true(*lhs, target)?;
                 self.jump_if_not_true(*rhs, target)
             }
-            Expr::Or(lhs, rhs) if lhs == rhs => self.jump_if_not_true(*lhs, target),
+            Expr::Or(lhs, rhs) if lhs.is_same_condition(&rhs) => {
+                self.jump_if_not_true(*rhs, target)
+            }
             Expr::Or(lhs, rhs) => {
                 let is_true = self.program.allocate_label();
                 self.jump_if_true(*lhs, is_true)?;
@@ -353,21 +924,52 @@ impl Lowering<'_> {
                 self.program.preassign_label_to_next_insn(is_true);
                 Ok(())
             }
-            other => not_a_condition(&other),
+            Expr::Rewind(cursor_id) => {
+                self.program.emit_insn(Insn::Rewind {
+                    cursor_id,
+                    pc_if_empty: target,
+                });
+                Ok(())
+            }
+            Expr::Next(_) => bail_error!(
+                InternalError,
+                "vdbe code: use `next` as `if next(cursor) {{ goto label; }}`"
+            ),
+            value => {
+                let reg = self.value(value)?;
+                self.program.emit_insn(Insn::IfNot {
+                    reg,
+                    target_pc: target,
+                    jump_if_null: true,
+                });
+                Ok(())
+            }
         }
     }
 
+    /// Emits the jump to `target_pc` that is taken when `lhs op rhs` is
+    /// true.
     fn compare_jump(
         &mut self,
         op: CompareOp,
         lhs: Expr,
         rhs: Expr,
+        collation: Option<CollationSeq>,
         target_pc: BranchOffset,
         flags: CmpInsFlags,
     ) -> Result<()> {
+        // A test for NULL has its own instructions.
+        if rhs == Expr::Null && !op.is_null_when_operand_is_null() {
+            let reg = self.value(lhs)?;
+            self.program.emit_insn(match op {
+                CompareOp::Is => Insn::IsNull { reg, target_pc },
+                _ => Insn::NotNull { reg, target_pc },
+            });
+            return Ok(());
+        }
         let lhs = self.value(lhs)?;
         let rhs = self.value(rhs)?;
-        let collation = CollationSeq::for_internal_values();
+        let collation = collation.unwrap_or(CollationSeq::for_internal_values());
         self.program.emit_insn(match op {
             CompareOp::Eq => Insn::Eq {
                 lhs,
@@ -411,58 +1013,216 @@ impl Lowering<'_> {
                 flags,
                 collation,
             },
+            CompareOp::Is => Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation,
+            },
+            CompareOp::IsNot => Insn::Ne {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation,
+            },
         });
         Ok(())
+    }
+
+    /// Emits the instructions that compute `values` into registers that
+    /// are next to each other, as `MakeRecord` and `Function` read them.
+    /// Returns the first register. Values that are already in such
+    /// registers, in the same order, are not copied.
+    fn values_in_a_row(&mut self, values: Vec<Expr>) -> Result<usize> {
+        let mut registers = Vec::with_capacity(values.len());
+        for value in &values {
+            registers.push(self.register_of(value)?.map(|(reg, _)| reg));
+        }
+        if let Some(Some(first)) = registers.first() {
+            let in_a_row = registers
+                .iter()
+                .enumerate()
+                .all(|(offset, reg)| *reg == Some(first + offset));
+            if in_a_row {
+                return Ok(*first);
+            }
+        }
+        let start_reg = self.program.alloc_registers(values.len());
+        for (offset, value) in values.into_iter().enumerate() {
+            self.value_into(value, start_reg + offset, Hoist::Yes)?;
+        }
+        Ok(start_reg)
     }
 
     /// Emits the instructions that compute `expr`, and returns the register
     /// that holds the value.
     fn value(&mut self, expr: Expr) -> Result<usize> {
+        if let Some((reg, _)) = self.register_of(&expr)? {
+            return Ok(reg);
+        }
+        if let Expr::Emit(Emit::Register(emit)) = expr {
+            return emit(self.program);
+        }
+        let dest = self.program.alloc_register();
+        self.value_into(expr, dest, Hoist::Yes)?;
+        Ok(dest)
+    }
+
+    /// Emits the instructions that compute `expr` in the register `dest`.
+    fn value_into(&mut self, expr: Expr, dest: usize, hoist: Hoist) -> Result<()> {
+        if let Some((src_reg, _)) = self.register_of(&expr)? {
+            self.program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg: dest,
+                extra_amount: 0,
+            });
+            return Ok(());
+        }
         match expr {
-            Expr::Var(name) => match self.lookup(name)? {
-                Binding::Register(reg) => Ok(reg),
-                Binding::Row(_) => {
-                    bail_error!(InternalError, "vdbe code: `{name}` is a row, not a value")
-                }
-            },
-            Expr::Column { row, index } => {
-                let cursor_id = self.row_cursor(row)?;
-                let dest = self.program.alloc_register();
-                self.program.emit_insn(Insn::Column {
-                    cursor_id,
-                    column: index,
-                    dest,
-                    default: None,
+            Expr::Var(name) => {
+                bail_error!(InternalError, "vdbe code: `{name}` is a row, not a value")
+            }
+            Expr::Register(_) => unreachable!("register_of gives each register"),
+            Expr::RowId(source) => {
+                let cursor_id = match source {
+                    RowSource::Row(row) => self.row(row)?.0,
+                    RowSource::Cursor(cursor_id) => cursor_id,
+                };
+                self.program.emit_insn(Insn::RowId { cursor_id, dest });
+            }
+            Expr::Emit(Emit::Into(emit)) => emit(self.program, dest)?,
+            Expr::Emit(Emit::Register(emit)) => {
+                let src_reg = emit(self.program)?;
+                self.program.emit_insn(Insn::Copy {
+                    src_reg,
+                    dst_reg: dest,
+                    extra_amount: 0,
                 });
-                Ok(dest)
+            }
+            Expr::Add(value, amount) => {
+                let in_place = self
+                    .register_of(&value)?
+                    .is_some_and(|(reg, _)| reg == dest);
+                if !in_place {
+                    self.value_into(*value, dest, Hoist::No)?;
+                }
+                self.program.emit_insn(Insn::AddImm {
+                    register: dest,
+                    value: amount,
+                });
+            }
+            Expr::Index { name, index } => {
+                let (cursor_id, _) = self.row(name)?;
+                self.program.emit_column_or_rowid(cursor_id, index, dest);
+            }
+            Expr::CursorColumn { cursor, index } => {
+                self.program.emit_column_or_rowid(cursor, index, dest);
             }
             Expr::Text(text) => {
-                let dest = self.program.emit_string8_new_reg(text);
-                self.program.mark_last_insn_constant();
-                Ok(dest)
+                self.program.emit_string8(text, dest);
+                if hoist == Hoist::Yes {
+                    self.program.mark_last_insn_constant();
+                }
             }
             Expr::Integer(value) => {
-                let dest = self.program.alloc_register();
                 self.program.emit_int(value, dest);
-                self.program.mark_last_insn_constant();
-                Ok(dest)
+                if hoist == Hoist::Yes {
+                    self.program.mark_last_insn_constant();
+                }
             }
-            Expr::Compare(..) | Expr::And(..) | Expr::Or(..) => {
+            Expr::Null => self.program.emit_null(dest, None),
+            Expr::Count(cursor_id) => self.program.emit_insn(Insn::Count {
+                cursor_id,
+                target_reg: dest,
+                exact: true,
+            }),
+            Expr::Cast(value, affinity) => {
+                // The cast changes `dest` in place, so `dest` must get the
+                // value again each time.
+                self.value_into(*value, dest, Hoist::No)?;
+                self.program.emit_insn(Insn::Cast {
+                    reg: dest,
+                    affinity,
+                });
+            }
+            Expr::Call(Call { func, args }) => {
+                let arg_count = args.len();
+                let start_reg = self.values_in_a_row(args)?;
+                self.program.emit_insn(Insn::Function {
+                    constant_mask: 0,
+                    start_reg: to_u32(start_reg),
+                    dest: to_u32(dest),
+                    func: FuncCtx::new(func, arg_count),
+                });
+            }
+            Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Rewind(_)
+            | Expr::Next(_) => {
                 bail_error!(
                     InternalError,
                     "vdbe code: a condition as a value is not supported"
                 )
             }
         }
+        Ok(())
     }
 
-    fn row_cursor(&self, name: &'static str) -> Result<CursorID> {
+    /// Returns the register that already holds `expr`, and whether the
+    /// register can change, when `expr` is the name of a register.
+    fn register_of(&self, expr: &Expr) -> Result<Option<(usize, bool)>> {
+        Ok(match *expr {
+            Expr::Var(name) => match self.lookup(name)? {
+                Binding::Register { reg, mutable } => Some((reg, mutable)),
+                _ => None,
+            },
+            Expr::Index { name, index } => match self.lookup(name)? {
+                Binding::Registers { first, len } => {
+                    if index >= len {
+                        bail_error!(
+                            InternalError,
+                            "vdbe code: `{name}[{index}]` is past the {len} registers of `{name}`"
+                        );
+                    }
+                    Some((first + index, true))
+                }
+                _ => None,
+            },
+            // The code does not know if the register changes.
+            Expr::Register(reg) => Some((reg, true)),
+            _ => None,
+        })
+    }
+
+    /// Returns the cursor of the row `name`, and whether its table uses
+    /// MVCC when the loop says it.
+    fn row(&self, name: &'static str) -> Result<(CursorID, Option<bool>)> {
         match self.lookup(name)? {
-            Binding::Row(cursor_id) => Ok(cursor_id),
-            Binding::Register(_) => {
-                bail_error!(InternalError, "vdbe code: `{name}` is a value, not a row")
-            }
+            Binding::Row { cursor_id, mvcc } => Ok((cursor_id, mvcc)),
+            _ => bail_error!(InternalError, "vdbe code: `{name}` is not a row"),
         }
+    }
+
+    fn label(&mut self, label: LabelRef) -> Result<&mut DeclaredLabel> {
+        let LabelRef { name, index } = label;
+        let position = match (self.lookup(name)?, index) {
+            (Binding::Labels { first, count: None }, None) => first,
+            (
+                Binding::Labels {
+                    first,
+                    count: Some(count),
+                },
+                Some(index),
+            ) if index < count => first + index,
+            _ => bail_error!(
+                InternalError,
+                "vdbe code: `{name}` with index {index:?} is not a label"
+            ),
+        };
+        Ok(&mut self.labels[position])
     }
 
     fn lookup(&self, name: &'static str) -> Result<Binding> {
@@ -481,11 +1241,23 @@ impl Lowering<'_> {
     }
 }
 
-fn not_a_condition(expr: &Expr) -> Result<()> {
-    bail_error!(
-        InternalError,
-        "vdbe code: {expr:?} is not a condition; use a comparison"
-    )
+/// Says if a constant that an instruction loads can move to the start of
+/// the program, where it runs one time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hoist {
+    Yes,
+    No,
+}
+
+/// The instruction that moves `cursor_id` to its next row, and jumps to
+/// `pc_if_next` when there is one.
+fn next_row(cursor_id: CursorID, pc_if_next: BranchOffset) -> Insn {
+    Insn::Next {
+        cursor_id,
+        pc_if_next,
+        fullscan: false,
+        is_index: false,
+    }
 }
 
 #[cfg(test)]
@@ -505,7 +1277,7 @@ mod tests {
 
     /// Emits `code` into a new program that has one cursor, and returns
     /// the instructions.
-    fn lower(code: impl FnOnce(CursorID) -> Code) -> Result<Vec<Insn>> {
+    fn lower(code: impl FnOnce(CursorID) -> Code<'static>) -> Result<Vec<Insn>> {
         let mut program = new_program();
         let cursor = program.alloc_cursor_id(CursorType::Sorter);
         code(cursor).emit(&mut program)?;
@@ -632,7 +1404,7 @@ mod tests {
 
     #[test]
     fn code_reads_rust_values_and_calls_rust_functions() {
-        fn skip_value(row: Var, value: Option<i64>) -> Option<Code> {
+        fn skip_value(row: Var, value: Option<i64>) -> Option<Code<'static>> {
             value.map(|value| vdbe! { if row[1] == value { continue; } })
         }
         let with_filter =
@@ -709,7 +1481,7 @@ mod tests {
     fn let_name_ends_with_its_block() {
         // A Rust function takes the handle out of its block. Rust does not
         // allow that in code that one `vdbe!` holds.
-        fn keep(var: Var, out: &mut Option<Var>) -> Code {
+        fn keep(var: Var, out: &mut Option<Var>) -> Code<'static> {
             *out = Some(var);
             Code::new()
         }
@@ -728,7 +1500,525 @@ mod tests {
         let not_a_table = lower(|cursor| vdbe! { for row in cursor { delete row; } });
         assert!(not_a_table.is_err_and(|err| err.to_string().contains("cursor on a table")));
 
-        let not_a_condition = lower(|_| vdbe! { if 1 { let a = 2; } });
-        assert!(not_a_condition.is_err_and(|err| err.to_string().contains("is not a condition")));
+        let insert_not_a_table = lower(|cursor| vdbe! { insert into cursor values (1); });
+        assert!(insert_not_a_table.is_err_and(|err| err.to_string().contains("cursor on a table")));
+    }
+
+    /// Emits `code` into a new program that has one cursor on the table
+    /// `t(name TEXT, n INT)`, and returns the instructions.
+    fn lower_on_table(code: impl FnOnce(CursorID) -> Code<'static>) -> Result<Vec<Insn>> {
+        use crate::schema::{BTreeCharacteristics, BTreeTable, Column};
+        let table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
+            2,
+            "t".to_string(),
+            vec![],
+            vec![
+                Column::new_default_text("name".to_string(), "TEXT".to_string(), None),
+                Column::new_default_integer("n".to_string(), "INT".to_string(), None),
+            ],
+            BTreeCharacteristics::HAS_ROWID,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        let mut program = new_program();
+        let cursor = program.alloc_cursor_id(CursorType::BTreeTable(crate::sync::Arc::new(table)));
+        code(cursor).emit(&mut program)?;
+        Ok(program.insns)
+    }
+
+    #[test]
+    fn insert_makes_a_record_and_a_new_rowid() {
+        let insns =
+            lower_on_table(|cursor| vdbe! { insert into cursor values ("x", null); }).unwrap();
+        let [Insn::String8 { dest: first, .. }, Insn::Null { dest: second, .. }, Insn::MakeRecord {
+            start_reg,
+            count: 2,
+            dest_reg,
+            affinity_str: Some(_),
+            ..
+        }, Insn::NewRowid { rowid_reg, .. }, Insn::Insert {
+            key_reg,
+            record_reg,
+            flag,
+            table_name,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(
+            (*first, *second),
+            (*start_reg as usize, *start_reg as usize + 1)
+        );
+        assert_eq!((key_reg, *record_reg), (rowid_reg, *dest_reg as usize));
+        assert_eq!(flag.0, 0);
+        assert_eq!(table_name, "t");
+    }
+
+    /// The instructions of a loop that stores a new `name` in each row.
+    fn update_loop(mvcc: bool) -> Vec<Insn> {
+        lower_on_table(|cursor| {
+            let table = TableCursor::new(cursor, mvcc);
+            vdbe! {
+                for row in table {
+                    update row to ("x", row[1]) uncounted;
+                }
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn update_keeps_the_rowid_of_the_row() {
+        let insns = update_loop(false);
+        let [Insn::Rewind { .. }, Insn::String8 { .. }, Insn::Column { column: 1, .. }, Insn::MakeRecord { .. }, Insn::RowId { dest, .. }, Insn::Insert { key_reg, flag, .. }, Insn::Next { .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(dest, key_reg);
+        assert_eq!(flag.0, InsertFlags::new().skip_all_change_counts().0);
+    }
+
+    #[test]
+    fn update_with_mvcc_deletes_the_old_version_first() {
+        let insns = update_loop(true);
+        assert!(matches!(
+            &insns[4..],
+            [
+                Insn::RowId { .. },
+                Insn::Delete {
+                    is_part_of_update: true,
+                    ..
+                },
+                Insn::Insert { .. },
+                Insn::Next { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn row_write_that_is_not_valid_fails() {
+        let no_mvcc_answer =
+            lower_on_table(|cursor| vdbe! { for row in cursor { update row to ("x", 1); } });
+        assert!(no_mvcc_answer.is_err_and(|err| err.to_string().contains("`TableCursor`")));
+
+        let too_few_values = lower_on_table(|cursor| vdbe! { insert into cursor values ("x"); });
+        assert!(
+            too_few_values.is_err_and(|err| err.to_string().contains("1 values for the 2 columns"))
+        );
+    }
+
+    #[test]
+    fn value_is_a_condition_and_cast_changes_a_copy() {
+        let insns = lower_on_table(|cursor| {
+            vdbe! {
+                let rows = count(cursor);
+                if rows {
+                    insert into cursor values (cast(rows as text), rows);
+                }
+            }
+        })
+        .unwrap();
+        let [Insn::Count { target_reg, .. }, Insn::IfNot {
+            reg,
+            jump_if_null: true,
+            ..
+        }, Insn::Copy {
+            src_reg, dst_reg, ..
+        }, Insn::Cast {
+            reg: cast_reg,
+            affinity: Affinity::Text,
+        }, Insn::Copy { .. }, Insn::MakeRecord { .. }, Insn::NewRowid { .. }, Insn::Insert { .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!((reg, src_reg), (target_reg, target_reg));
+        assert_eq!(cast_reg, dst_reg);
+        assert_ne!(cast_reg, target_reg);
+    }
+
+    /// Emits `code` into a new program, and returns the program.
+    fn lower_program(code: Code) -> Result<ProgramBuilder> {
+        let mut program = new_program();
+        code.emit(&mut program)?;
+        Ok(program)
+    }
+
+    #[test]
+    fn value_of_a_mut_register_stays_in_place() {
+        // The value of `fixed` can move to the start of the program. The
+        // values of `counter` cannot, because the register changes.
+        let fixed = lower_program(vdbe! { let fixed = 1; }).unwrap();
+        assert_eq!(fixed.constant_spans_next_idx(), 1);
+
+        let counter = lower_program(vdbe! { let mut counter = 1; counter = 2; }).unwrap();
+        assert_eq!(counter.constant_spans_next_idx(), 0);
+        let [Insn::Integer {
+            value: 1,
+            dest: first,
+        }, Insn::Integer {
+            value: 2,
+            dest: second,
+        }] = counter.insns.as_slice()
+        else {
+            panic!("unexpected instructions: {:?}", counter.insns);
+        };
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn let_of_a_mut_register_is_a_copy() {
+        let insns = lower_program(vdbe! {
+            let mut counter = 1;
+            let seen = counter;
+            let same = seen;
+            counter = same;
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { dest: counter, .. }, Insn::Copy {
+            src_reg,
+            dst_reg: seen,
+            ..
+        }, Insn::Copy {
+            src_reg: same,
+            dst_reg,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!((src_reg, dst_reg), (counter, counter));
+        assert_ne!(seen, counter);
+        // `same` shares the register of `seen`: neither can change.
+        assert_eq!(same, seen);
+    }
+
+    #[test]
+    fn registers_of_one_name_are_next_to_each_other() {
+        let insns = lower_program(vdbe! {
+            let mut slots[3];
+            slots[2] = 7;
+            slots[0] = slots[2];
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { dest, .. }, Insn::Copy {
+            src_reg, dst_reg, ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(src_reg, dest);
+        assert_eq!(dst_reg + 2, *dest);
+    }
+
+    #[test]
+    fn assignment_that_is_not_valid_fails() {
+        let not_mut = lower_program(vdbe! { let fixed = 1; fixed = 2; });
+        assert!(not_mut.is_err_and(|err| err.to_string().contains("`fixed` is not `mut`")));
+
+        let past_the_end = lower_program(vdbe! { let mut slots[2]; slots[2] = 1; });
+        assert!(past_the_end.is_err_and(|err| err.to_string().contains("an assignment can write")));
+
+        let read_past_the_end = lower_program(vdbe! { let mut slots[2]; let a = slots[5]; });
+        assert!(
+            read_past_the_end.is_err_and(|err| err.to_string().contains("past the 2 registers"))
+        );
+    }
+
+    #[test]
+    fn goto_jumps_to_a_label_before_and_after_it() {
+        let insns = lower_program(vdbe! {
+            labels top, done;
+            let mut counter = 0;
+            top:
+            if counter == 3 { goto done; }
+            counter = 1;
+            goto top;
+            done:
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer { .. }, Insn::Integer { value: 3, .. }, Insn::Eq {
+            target_pc: to_done, ..
+        }, Insn::Integer { value: 1, .. }, Insn::Goto { target_pc: to_top }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(to_done, to_top);
+    }
+
+    #[test]
+    fn rust_loop_repeats_its_body_and_labels_have_an_index() {
+        let insns = lower_program(vdbe! {
+            labels step[2];
+            let mut slots[2];
+            goto step[1];
+            for i in 0..2 {
+                step[i]:
+                slots[i] = {i as i64};
+            }
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Goto { .. }, Insn::Integer {
+            value: 0,
+            dest: first,
+        }, Insn::Integer {
+            value: 1,
+            dest: second,
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(first + 1, *second);
+    }
+
+    #[test]
+    fn label_that_is_not_valid_fails() {
+        let two_places = lower_program(vdbe! { labels here; here: here: });
+        assert!(two_places.is_err_and(|err| err.to_string().contains("at two places")));
+
+        let no_index = lower_program(vdbe! { labels step[2]; goto step; });
+        assert!(no_index.is_err_and(|err| err.to_string().contains("is not a label")));
+
+        let past_the_end = lower_program(vdbe! { labels step[2]; goto step[2]; });
+        assert!(past_the_end.is_err_and(|err| err.to_string().contains("is not a label")));
+    }
+
+    #[test]
+    fn call_reads_arguments_that_are_next_to_each_other_in_place() {
+        use crate::function::ScalarFunc;
+        let upper = Func::Scalar(ScalarFunc::Upper);
+        let in_place = lower_program(vdbe! {
+            let mut pair[2];
+            let result = call upper(pair[0], pair[1]);
+        })
+        .unwrap()
+        .insns;
+        assert!(matches!(
+            in_place.as_slice(),
+            [Insn::Function { func, .. }] if func.arg_count == 2
+        ));
+
+        // The arguments are in the other order, so the call copies them.
+        let upper = Func::Scalar(ScalarFunc::Upper);
+        let copied = lower_program(vdbe! {
+            let mut pair[2];
+            let result = call upper(pair[1], pair[0]);
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Copy { dst_reg: first, .. }, Insn::Copy {
+            dst_reg: second, ..
+        }, Insn::Function { start_reg, .. }] = copied.as_slice()
+        else {
+            panic!("unexpected instructions: {copied:?}");
+        };
+        assert_eq!(
+            (*first, *second),
+            (*start_reg as usize, *start_reg as usize + 1)
+        );
+    }
+
+    #[test]
+    fn is_compares_with_null_equal_to_null() {
+        let insns = lower_program(vdbe! {
+            labels same, absent;
+            let mut left;
+            let mut right;
+            if left is right collate CollationSeq::NOCASE { goto same; }
+            if left is not null { goto absent; }
+            if left is null { goto absent; }
+            same:
+            absent:
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Eq {
+            flags, collation, ..
+        }, Insn::NotNull { .. }, Insn::IsNull { .. }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert!(flags.has_nulleq());
+        assert_eq!(*collation, CollationSeq::NOCASE);
+    }
+
+    #[test]
+    fn rewind_and_next_step_a_cursor_with_labels() {
+        let insns = lower(|cursor| {
+            vdbe! {
+                labels row;
+                if rewind(cursor) {
+                    row:
+                    let a = column(cursor, 1);
+                    if next(cursor) { goto row; }
+                }
+            }
+        })
+        .unwrap();
+        let [Insn::Rewind { pc_if_empty, .. }, Insn::Column { column: 1, .. }, Insn::Next { pc_if_next, .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(pc_if_empty, pc_if_next);
+    }
+
+    #[test]
+    fn uncounted_delete_and_insert_stay_out_of_the_change_counts() {
+        let insns = lower_on_table(|cursor| {
+            let value_reg = 40;
+            vdbe! {
+                for row in cursor {
+                    delete row uncounted;
+                }
+                insert into cursor values ("name", reg(value_reg)) uncounted;
+            }
+        })
+        .unwrap();
+        let [Insn::Rewind { .. }, Insn::Delete {
+            is_part_of_update: true,
+            ..
+        }, Insn::Next { .. }, Insn::String8 { dest, .. }, Insn::Copy {
+            src_reg: 40,
+            dst_reg,
+            ..
+        }, Insn::MakeRecord { .. }, Insn::NewRowid { .. }, Insn::Insert { flag, .. }] =
+            insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(dest + 1, *dst_reg);
+        assert_eq!(
+            flag.0,
+            InsertFlags::new().require_seek().skip_all_change_counts().0
+        );
+    }
+
+    #[test]
+    fn rust_register_takes_a_value_a_rowid_and_a_sum() {
+        let insns = lower(|cursor| {
+            let (name_reg, seq_reg, rowid_reg) = (40, 41, 42);
+            vdbe! {
+                reg(seq_reg) = 0;
+                for row in cursor {
+                    let name = row[0];
+                    if name == reg(name_reg) || reg(name_reg) == name {
+                        reg(seq_reg) = row[1] + 0;
+                        reg(seq_reg) = reg(seq_reg) + 1;
+                        reg(rowid_reg) = rowid(row);
+                        break;
+                    }
+                }
+            }
+        })
+        .unwrap();
+        // The two sides of `||` are the same comparison, so the code has
+        // the second one only.
+        let [Insn::Integer { value: 0, dest: 41 }, Insn::Rewind { .. }, Insn::Column { .. }, Insn::Ne { lhs: 40, rhs, .. }, Insn::Column {
+            column: 1,
+            dest: 41,
+            ..
+        }, Insn::AddImm {
+            register: 41,
+            value: 0,
+        }, Insn::AddImm {
+            register: 41,
+            value: 1,
+        }, Insn::RowId { dest: 42, .. }, Insn::Goto { .. }, Insn::Next { .. }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_ne!(*rhs, 40);
+    }
+
+    #[test]
+    fn rowid_reads_a_cursor_that_has_no_loop() {
+        let insns = lower(|cursor| vdbe! { let id = rowid(cursor); }).unwrap();
+        assert!(matches!(
+            insns.as_slice(),
+            [Insn::RowId { cursor_id, .. }] if *cursor_id == 0
+        ));
+    }
+
+    #[test]
+    fn emit_runs_rust_code_at_its_place_in_the_program() {
+        fn emit_integer(program: &mut ProgramBuilder, value: i64, dest: usize) -> Result<()> {
+            program.emit_insn(Insn::Integer { value, dest });
+            Ok(())
+        }
+        fn emit_new_integer(program: &mut ProgramBuilder, value: i64) -> Result<usize> {
+            let dest = program.alloc_register();
+            program.emit_insn(Insn::Integer { value, dest });
+            Ok(dest)
+        }
+        let insns = lower_program(vdbe! {
+            let mut slots[2];
+            slots[1] = emit(|program, dest| emit_integer(program, 7, dest));
+            if emit(|program| emit_new_integer(program, 8)) {
+                slots[0] = 1;
+            }
+        })
+        .unwrap()
+        .insns;
+        let [Insn::Integer {
+            value: 7,
+            dest: seven,
+        }, Insn::Integer {
+            value: 8,
+            dest: eight,
+        }, Insn::IfNot {
+            reg,
+            jump_if_null: true,
+            ..
+        }, Insn::Integer {
+            value: 1,
+            dest: one,
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(one + 1, *seven);
+        assert_eq!(reg, eight);
+    }
+
+    #[test]
+    fn index_entry_delete_reads_the_key_from_an_array() {
+        let insns = lower(|cursor| {
+            vdbe! {
+                let mut key[2];
+                let mut other;
+                key[0] = 1;
+                key[1] = rowid(cursor);
+                delete from cursor entry key;
+            }
+        })
+        .unwrap();
+        let [Insn::Integer { dest, .. }, Insn::RowId { .. }, Insn::IdxDelete {
+            start_reg,
+            num_regs: 2,
+            raise_error_if_no_matching_entry: true,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        assert_eq!(dest, start_reg);
+
+        let not_an_array = lower(|cursor| {
+            vdbe! {
+                let mut key;
+                delete from cursor entry key;
+            }
+        });
+        assert!(not_an_array.is_err_and(|err| err.to_string().contains("not an array")));
     }
 }

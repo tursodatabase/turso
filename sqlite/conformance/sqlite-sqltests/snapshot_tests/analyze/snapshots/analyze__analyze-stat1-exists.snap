@@ -22,51 +22,50 @@ addr  opcode       p1  p2  p3  p4                  p5  comment
    7  Next          0   4   0                       0
    8  OpenRead      1   2   0  k(3,B,B,B)           0  =items, root=2, iDb=0
    9  OpenRead      2   4   0  k(2,B)               0  =idx_items_category, root=4, iDb=0
-  10  Integer       1   6   0                       0  r[6]=1
-  11  Function      0   6   5  stat_init            0  r[5]=func(r[6])
+  10  Integer       1   5   0                       0  r[5]=1
+  11  Function      0   5   4  stat_init            0  r[4]=func(r[5])
   12  Rewind        2  29   0                       0  Rewind  idx_items_category
-  13  Integer       0   6   0                       0  r[6]=0
+  13  Integer       0   5   0                       0  r[5]=0
   14  Goto          0  20   0                       0
-  15    Integer     0   6   0                       0  r[6]=0
-  16    Column      2   0   8                       0  r[8]=idx_items_category.category
-  17    Ne          8   7  20  Binary               0  if r[8]!=r[7] goto 20
-  18    Integer     1   6   0                       0  r[6]=1
+  15    Integer     0   5   0                       0  r[5]=0
+  16    Column      2   0   7                       0  r[7]=idx_items_category.category
+  17    Ne          7   6  20  Binary               0  if r[7]!=r[6] goto 20
+  18    Integer     1   5   0                       0  r[5]=1
   19    Goto        0  21   0                       0
-  20    Column      2   0   7                       0  r[7]=idx_items_category.category
-  21    Function    0   5   5  stat_push            0  r[5]=func(r[5..6])
+  20    Column      2   0   6                       0  r[6]=idx_items_category.category
+  21    Function    0   4   4  stat_push            0  r[4]=func(r[4..5])
   22  Next          2  15   0                       0
-  23  Function      0   5   9  stat_get             0  r[9]=func(r[5])
-  24  IsNull        9  29   0                       0  if (r[9]==NULL) goto 29
-  25  Copy          9  12   0                       0  r[12]=r[9]
-  26  MakeRecord   10   3  13                       0  r[13]=mkrec(r[10..12])
-  27  NewRowid      0  14   0                       0  r[14]=rowid
-  28  Insert        0  13  14  sqlite_stat1         0  intkey=r[14] data=r[13]
+  23  Function      0   4   8  stat_get             0  r[8]=func(r[4])
+  24  IsNull        8  29   0                       0  if (r[8]==NULL) goto 29
+  25  Copy          8  11   0                       0  r[11]=r[8]
+  26  MakeRecord    9   3  12                       0  r[12]=mkrec(r[9..11])
+  27  NewRowid      0  13   0                       0  r[13]=rowid
+  28  Insert        0  12  13  sqlite_stat1         0  intkey=r[13] data=r[12]
   29  OpenRead      3   3   0  k(2,B)               0  =idx_items_name, root=3, iDb=0
-  30  Integer       1  16   0                       0  r[16]=1
-  31  Function      0  16  15  stat_init            0  r[15]=func(r[16])
+  30  Integer       1  15   0                       0  r[15]=1
+  31  Function      0  15  14  stat_init            0  r[14]=func(r[15])
   32  Rewind        3  49   0                       0  Rewind  idx_items_name
-  33  Integer       0  16   0                       0  r[16]=0
+  33  Integer       0  15   0                       0  r[15]=0
   34  Goto          0  40   0                       0
-  35    Integer     0  16   0                       0  r[16]=0
-  36    Column      3   0  18                       0  r[18]=idx_items_name.name
-  37    Ne         18  17  40  Binary               0  if r[18]!=r[17] goto 40
-  38    Integer     1  16   0                       0  r[16]=1
+  35    Integer     0  15   0                       0  r[15]=0
+  36    Column      3   0  17                       0  r[17]=idx_items_name.name
+  37    Ne         17  16  40  Binary               0  if r[17]!=r[16] goto 40
+  38    Integer     1  15   0                       0  r[15]=1
   39    Goto        0  41   0                       0
-  40    Column      3   0  17                       0  r[17]=idx_items_name.name
-  41    Function    0  15  15  stat_push            0  r[15]=func(r[15..16])
+  40    Column      3   0  16                       0  r[16]=idx_items_name.name
+  41    Function    0  14  14  stat_push            0  r[14]=func(r[14..15])
   42  Next          3  35   0                       0
-  43  Function      0  15  19  stat_get             0  r[19]=func(r[15])
-  44  IsNull       19  49   0                       0  if (r[19]==NULL) goto 49
-  45  Copy         19  22   0                       0  r[22]=r[19]
-  46  MakeRecord   20   3  23                       0  r[23]=mkrec(r[20..22])
-  47  NewRowid      0  24   0                       0  r[24]=rowid
-  48  Insert        0  23  24  sqlite_stat1         0  intkey=r[24] data=r[23]
+  43  Function      0  14  18  stat_get             0  r[18]=func(r[14])
+  44  IsNull       18  49   0                       0  if (r[18]==NULL) goto 49
+  45  Copy         18  21   0                       0  r[21]=r[18]
+  46  MakeRecord   19   3  22                       0  r[22]=mkrec(r[19..21])
+  47  NewRowid      0  23   0                       0  r[23]=rowid
+  48  Insert        0  22  23  sqlite_stat1         0  intkey=r[23] data=r[22]
   49  Halt          0   0   0                       0
   50  Transaction   0   2   4                       0  iDb=0 tx_mode=Write
   51  String8       0   3   0  items                0  r[3]='items'
-  52  String8       0   4   0  items                0  r[4]='items'
-  53  String8       0  10   0  items                0  r[10]='items'
-  54  String8       0  11   0  idx_items_category   0  r[11]='idx_items_category'
-  55  String8       0  20   0  items                0  r[20]='items'
-  56  String8       0  21   0  idx_items_name       0  r[21]='idx_items_name'
-  57  Goto          0   1   0                       0
+  52  String8       0   9   0  items                0  r[9]='items'
+  53  String8       0  10   0  idx_items_category   0  r[10]='idx_items_category'
+  54  String8       0  19   0  items                0  r[19]='items'
+  55  String8       0  20   0  idx_items_name       0  r[20]='idx_items_name'
+  56  Goto          0   1   0                       0

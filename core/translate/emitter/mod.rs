@@ -38,6 +38,7 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
+use crate::translate::code::{self, Code};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -62,7 +63,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use turso_macros::turso_assert;
+use turso_macros::{turso_assert, vdbe};
 
 pub(super) mod delete;
 pub(super) mod gencol;
@@ -1946,35 +1947,6 @@ pub(super) fn emit_cdc_explicit_commit_insns(
     Ok(())
 }
 
-/// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.
-/// Emits nothing when `spelling` is the same as `other_spelling`, which the
-/// caller compares.
-///
-/// A row of `sqlite_sequence` or `sqlite_stat1` names a table or an index
-/// in one of two spellings: the name as the CREATE statement wrote it, which
-/// SQLite and Turso write, or the normalized name, which older Turso
-/// versions wrote. A row with a third spelling names no object, as in SQLite.
-pub(super) fn emit_jump_if_other_spelling(
-    program: &mut ProgramBuilder,
-    name_reg: usize,
-    spelling: &str,
-    other_spelling: &str,
-    target_pc: BranchOffset,
-) {
-    if spelling == other_spelling {
-        return;
-    }
-    let spelling_reg = program.emit_string8_new_reg(spelling.to_string());
-    program.mark_last_insn_constant();
-    program.emit_insn(Insn::Eq {
-        lhs: name_reg,
-        rhs: spelling_reg,
-        target_pc,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-}
-
 /// Initialize the limit/offset counters and registers.
 /// In case of compound SELECTs, the limit counter is initialized only once,
 /// hence [LimitCtx::initialize_counter] being false in those cases.
@@ -2352,6 +2324,56 @@ pub(super) fn emit_columns_and_dependencies(
     )?;
 
     Ok(dml_ctx)
+}
+
+/// Builds the code that deletes the entry of `index` for the row under the
+/// table cursor. `rowid` is the rowid of that row. The code deletes nothing
+/// when the index is partial and the row is not in it.
+fn index_entry_delete<'a>(
+    resolver: &'a Resolver,
+    table_references: &'a TableReferences,
+    table_cursor_id: usize,
+    table_internal_id: TableInternalId,
+    index: &'a Index,
+    index_cursor_id: usize,
+    rowid: code::Expr<'a>,
+) -> Code<'a> {
+    let column_count = index.columns.len();
+    let delete_entry = vdbe! {
+        let mut key[column_count + 1];
+        for i in 0..column_count {
+            key[i] = emit(|program, dest| emit_index_column_value_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+                i,
+                dest,
+            ));
+        }
+        key[column_count] = rowid;
+        delete from index_cursor_id entry key;
+    };
+    if index.bound_where_clause().is_none() {
+        return delete_entry;
+    }
+    vdbe! {
+        if emit(|program| {
+            let is_in_index = emit_partial_index_where_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+            )?;
+            Ok(is_in_index.expect("the index has a WHERE clause"))
+        }) {
+            delete_entry;
+        }
+    }
 }
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
