@@ -65,7 +65,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres run-issue-repros gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres run-issue-repros issue-results gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -136,6 +136,15 @@ run-one-postgres: build-runner
 run-issue-repros: build
 	./with-postgres.sh sh -c '$(SQLTEST) run $(ISSUE_REPROS) --jobs $(POSTGRES_JOBS) --backend postgres --postgres-dsn "$$PG_DSN" --compat-gaps $(ARGS)'
 	$(SQLTEST) run $(ISSUE_REPROS) --backend tursopg --binary $(TURSOPG) --isolate --timeout 60 --compat-gaps $(ARGS)
+
+# Run the reproducers of open issues and the regression tests of fixed issues
+# on tursopg, and write the results as JSON to $(OUT). This run needs no
+# PostgreSQL server. CI compares the results of a pull request with the results
+# of main (see .github/workflows/issue-tests.yml). A failed test does not fail
+# this target: the target fails only when the runner writes no results.
+issue-results: build
+	$(if $(OUT),,$(error set OUT to the path of the JSON file))
+	$(SQLTEST) run $(ISSUE_REPROS) $(PG_TESTS)/issues --backend tursopg --binary $(TURSOPG) --isolate --timeout 60 --compat-gaps --output json $(ARGS) > $(OUT) || test -s $(OUT)
 
 # Print the counts of gap tests (known differences from PostgreSQL) as
 # Markdown tables, without running the tests.

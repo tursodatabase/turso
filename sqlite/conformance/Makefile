@@ -58,7 +58,7 @@ TURSO_TESTS := turso-sqltests
 ISSUE_REPROS := issue-repros
 SHARED_TESTS := ../../testing/shared-sqltests
 
-.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js build-js-bindings run-issue-repros
+.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js build-js-bindings run-issue-repros issue-results
 
 # Build everything
 all: build
@@ -136,6 +136,15 @@ run-js: build-runner build-js-bindings
 run-issue-repros: build-runner
 	$(TEST_RUNNER) run $(ISSUE_REPROS) --backend sqlite $(ARGS)
 	$(TEST_RUNNER) run $(ISSUE_REPROS) --backend rust --isolate --timeout 60 $(MVCC_FLAG) $(ARGS)
+
+# Run the reproducers of open issues and the regression tests of fixed issues
+# on Turso, and write the results as JSON to $(OUT). CI compares the results of
+# a pull request with the results of main (see .github/workflows/issue-tests.yml).
+# A failed test does not fail this target: the target fails only when the runner
+# writes no results.
+issue-results: build-runner
+	$(if $(OUT),,$(error set OUT to the path of the JSON file))
+	$(TEST_RUNNER) run $(ISSUE_REPROS) $(SQLITE_TESTS)/issues --backend rust --isolate --timeout 60 --output json $(ARGS) > $(OUT) || test -s $(OUT)
 
 # Alias for run
 test: run
