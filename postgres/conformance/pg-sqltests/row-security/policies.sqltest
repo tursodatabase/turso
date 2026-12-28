@@ -655,6 +655,27 @@ expect error {
     cannot change column "owner" of table "rp_docs_42" because policy "own" uses it
 }
 
+# PostgreSQL's planner removes the comparison after `true OR`, but the policy still
+# uses its column.
+test drop-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_62 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_62 USING (true OR level = 1);
+    ALTER TABLE rp_docs_62 DROP COLUMN level;
+}
+@sqlstate 2BP01
+expect error {}
+
+@skip-if postgres "PostgreSQL renames the column in the policy too"
+test rename-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_63 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_63 USING (true OR level = 1);
+    ALTER TABLE rp_docs_63 RENAME COLUMN level TO rank;
+}
+@sqlstate 2BP01
+expect error {
+    cannot change column "level" of table "rp_docs_63" because policy "low" uses it
+}
+
 @skip-if postgres "PostgreSQL supports ALTER POLICY ... RENAME"
 test alter-policy-rename-is-not-supported {
     CREATE TABLE rn_policy_docs (id INT PRIMARY KEY);

@@ -43,8 +43,6 @@ ONE_TEXT = {
     "catalog", "keymember", "hashfuncs", "fromfunc", "recunion", "ctas", "eqop", "opclass", "funcparam",
 }
 NOT_CASES = {"done", "typer", "typer_only", "sql_body", "strict_body"}
-# The methods of T that run a case of another kind.
-SAME_KIND = {"expr_differs": "expr"}
 
 # The user types of ../foreign_keys.rs.
 USER_TYPES = [
@@ -715,7 +713,6 @@ def cases(path):
         where = f"{os.path.basename(path)}:{line}"
         if kind in NOT_CASES:
             continue
-        kind = SAME_KIND.get(kind, kind)
         if kind not in ONE_TEXT | TWO_TEXTS:
             raise SystemExit(f"{where}: t.{kind} is no kind of case that this script knows")
         pattern = r"\s*" + STRING + (r"\s*,\s*" + STRING if kind in TWO_TEXTS else "")

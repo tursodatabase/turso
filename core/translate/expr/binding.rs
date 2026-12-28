@@ -545,7 +545,7 @@ pub(crate) fn bind_self_reference(
         self_reference_scope(kind, completion, false),
         resolver,
     )?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Binds a generated column's expression as [bind_self_reference] does, then casts it to the
@@ -561,7 +561,7 @@ pub(crate) fn bind_generated_column(
 ) -> Result<()> {
     let analyzed =
         analyze_generated_column(expr, table, column, internal_id, namespace, false, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// [bind_generated_column] for a generated column of the stored schema.
@@ -575,7 +575,7 @@ pub(crate) fn bind_stored_generated_column(
     let internal_id = TableInternalId::SELF_TABLE;
     let analyzed =
         analyze_generated_column(expr, table, column, internal_id, namespace, true, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_generated_column].
@@ -618,7 +618,7 @@ pub(crate) fn bind_stored_self_reference(
         self_reference_scope(kind, finish_mode_of(kind), true),
         resolver,
     )?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Binds the `value` of a `(SELECT value)` in a row security policy as a one-column query.
@@ -632,7 +632,7 @@ pub(crate) fn bind_policy_subquery_value(
 ) -> Result<Option<ast::ValueType>> {
     let (ty, analyzed) =
         analyze_policy_subquery_value(value, table, internal_id, namespace, false, resolver)?;
-    inline_calls(value, analyzed)?;
+    simplify(value, analyzed, resolver)?;
     Ok(ty)
 }
 
@@ -676,7 +676,7 @@ pub(crate) fn bind_column_default(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     let analyzed = analyze_column_default(expr, bind, column, resolver)?;
-    inline_calls(expr, analyzed)
+    simplify(expr, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_column_default].
@@ -718,7 +718,7 @@ pub(crate) fn bind_domain_check(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     let analyzed = analyze_domain_check(check, stored_schema, resolver)?;
-    inline_calls(check, analyzed)
+    simplify(check, analyzed, resolver)
 }
 
 /// Stage 1 of [bind_domain_check].
@@ -760,8 +760,9 @@ pub enum AnalyzedExpression<'a> {
 }
 
 /// Binds and types a stored expression, and keeps each SQL function call as an
-/// [ast::Typed::InlinableCall], which a printer reads. Stage 2 ([inline_calls]) replaces
-/// each call with the function's body for execution.
+/// [ast::Typed::InlinableCall], which a printer reads. A catalog reads this tree to find what
+/// the expression uses. Stage 2 ([simplify]) makes the expression that core runs.
+/// Example: pg_depend says that `true OR b = 1` uses `b`, and stage 2 removes `b = 1`.
 pub(crate) fn analyze_stored_expression(
     expr: &mut Expr,
     what: AnalyzedExpression<'_>,
@@ -910,9 +911,21 @@ fn analyze_self_reference(
             .check_qualified_name_in_schema_expression(place)?;
     }
     // PostgreSQL checks a generated column right after it binds it. CREATE INDEX checks index
-    // expressions only after it binds all of them.
+    // expressions only after it binds all of them. PostgreSQL makes the check on a planned copy
+    // of the expression (contain_mutable_functions_after_planning), and `expr` is still the
+    // expression as written.
+    // Example: `true OR random() > 0.5` is immutable, because the planner removes the call.
     if matches!(kind, SelfReference::GeneratedColumn) {
-        crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
+        let inlinable_calls = analyzed.inlinable_calls;
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_schema_expression_is_immutable(kind, &|| {
+                let mut planned = expr.clone();
+                simplify(&mut planned, Analyzed { inlinable_calls }, resolver)?;
+                expr_is_nondeterministic(&planned, resolver)
+            })?;
     }
     Ok((tables, analyzed))
 }
@@ -969,7 +982,7 @@ fn assign_generated_column(
 }
 
 /// Binds `top_level_expr` in two stages, as PostgreSQL does: name binding and typing
-/// ([analyze_names]), then inlining of SQL functions ([inline_calls]).
+/// ([analyze_names]), then the simplification of its planner ([simplify]).
 fn bind_names(
     top_level_expr: &mut ast::Expr,
     referenced_tables: Option<&mut TableReferences>,
@@ -984,10 +997,10 @@ fn bind_names(
         resolver,
         subquery_context,
     )?;
-    inline_calls(top_level_expr, analyzed)
+    simplify(top_level_expr, analyzed, resolver)
 }
 
-/// The result of stage 1 ([analyze_names]) that stage 2 ([inline_calls]) reads.
+/// The result of stage 1 ([analyze_names]) that stage 2 ([simplify]) reads.
 #[must_use]
 #[derive(Default)]
 struct Analyzed {
@@ -995,14 +1008,23 @@ struct Analyzed {
     inlinable_calls: usize,
 }
 
-/// Stage 2 of a bind: inlines the body of each [ast::Typed::InlinableCall], as PostgreSQL's
-/// planner does. Walks `expr` only when stage 1 wrote such a node.
-fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
-    if analyzed.inlinable_calls == 0 {
-        return Ok(());
+/// Stage 2 of a bind: makes the expression that core runs from the expression as written, as
+/// PostgreSQL's planner does (eval_const_expressions). The typer removes what the planner of
+/// its dialect removes, and then the body of each [ast::Typed::InlinableCall] is inlined.
+/// A catalog or a printer reads the result of stage 1, so stage 2 must not run for it.
+fn simplify(expr: &mut Expr, analyzed: Analyzed, resolver: &Resolver<'_>) -> Result<()> {
+    // The typer simplifies before the bodies are inlined, so it does not see an argument in
+    // the place of a `$n` of a body. PostgreSQL's planner computes a constant argument before
+    // it inlines the body, so `m(1 / 0 = 1)` fails also when the body of `m` is `true OR $1`.
+    // FIXME(pg-const-fold): constant folding of the arguments lets the typer simplify the
+    // inlined body too, as PostgreSQL does. `m(1 / c = 1)` is then true when `c` is 0.
+    resolver.typing.simplify(expr);
+    // Walk `expr` for the calls only when stage 1 wrote one.
+    if analyzed.inlinable_calls > 0 {
+        inline_sql_function_bodies(expr)?;
+        crate::translate::catalog::check_inlined_depth(expr)?;
     }
-    inline_sql_function_bodies(expr)?;
-    crate::translate::catalog::check_inlined_depth(expr)
+    Ok(())
 }
 
 /// Inlines the body of each [ast::Typed::InlinableCall] of `expr`: puts argument n in place of
@@ -1436,8 +1458,10 @@ fn wrap_as_inlinable_call(
     binding.inlined_functions.pop();
     binding.inlined_arguments.pop();
     bound?;
+    // Run stage 2 on the body, so that the checks below see what core computes. The typer
+    // keeps an arm of AND or OR that reads a `$n`, see [simplify].
+    resolver.typing.simplify(&mut body);
     if binding.inlinable_calls > calls_before {
-        // Inline the body's own calls, so that the checks below see what core computes.
         inline_sql_function_bodies(&mut body)?;
     }
     typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
@@ -1474,7 +1498,7 @@ fn wrap_as_inlinable_call(
         return Err(not_inlined("whose body has a COLLATE clause"));
     }
     for (arg, uses) in args.iter().zip(&uses) {
-        if *uses > 1 && expr_is_volatile(arg, resolver)? {
+        if *uses > 1 && argument_is_volatile(arg, resolver)? {
             return Err(not_inlined("that reads a volatile argument more than once"));
         }
     }
@@ -1666,7 +1690,7 @@ fn check_argument_of_subquery(
     // FIXME(pg-fmgr-sql): an SQL function executor replaces this.
     let subqueries = scope.query.map(|query| query.subqueries.borrow());
     let mut reads_aggregate = false;
-    let mut volatile = expr_is_volatile(arg, resolver)?;
+    let mut volatile = argument_is_volatile(arg, resolver)?;
     walk_expr(arg, &mut |node: &Expr| -> Result<WalkControl> {
         match node {
             Expr::AggregateOfEnclosingQuery {
@@ -1704,6 +1728,15 @@ fn check_argument_of_subquery(
     Err(LimboError::NotSupported(format!(
         "a call of the SQL function {name} that reads {why} in a subquery of its body is not supported"
     )))
+}
+
+/// True when the argument that core computes for a call of an SQL function is volatile.
+/// PostgreSQL's planner simplifies an argument before it inlines the body, so a call that the
+/// planner removes does not count. Example: `true OR random() > 0.5` is not volatile.
+fn argument_is_volatile(arg: &Expr, resolver: &Resolver<'_>) -> Result<bool> {
+    let mut planned = arg.clone();
+    resolver.typing.simplify(&mut planned);
+    expr_is_volatile(&planned, resolver)
 }
 
 /// Marks the columns that an argument copied into a body subquery reads as outer reads of
@@ -2009,7 +2042,7 @@ fn bind_set_returning_call(
         let analyzed = Analyzed {
             inlinable_calls: binding.inlinable_calls,
         };
-        inline_calls(argument, analyzed)?;
+        simplify(argument, analyzed, resolver)?;
     }
     let mut scan = crate::translate::expand::function_scan_table(
         std::mem::take(expr),
@@ -2153,9 +2186,17 @@ fn bind_typed_aggregate(
         collation: chosen.result.collation,
         input_collation: chosen.input_collation,
     }));
+    // add_aggregate_of_query copies the call into the query's aggregate list, and stage 2 does
+    // not reach that copy, so run it here. Example: the body of `f` in `sum(f(x))`.
+    // The typer's step leaves an aggregate call as it is, so give it each part of the call.
+    let Expr::Typed(aggregate) = &mut *expr else {
+        unreachable!("the call is the typed aggregate that this function made");
+    };
+    aggregate.for_each_child_mut(&mut |part: &mut Expr| -> Result<()> {
+        resolver.typing.simplify(part);
+        Ok(())
+    })?;
     if binding.inlinable_calls > 0 {
-        // add_aggregate_of_query copies the call into the query's aggregate list, and stage 2
-        // does not inline that copy. Example: the body of `f` in `sum(f(x))`.
         inline_sql_function_bodies(expr)?;
     }
     // The copy does not get the collations that the clause's finish sets later, so set them
@@ -2232,7 +2273,7 @@ struct NameBinding<'t, 'p, 'b> {
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
-    /// The number of [ast::Typed::InlinableCall] nodes, for stage 2 ([inline_calls]).
+    /// The number of [ast::Typed::InlinableCall] nodes, for stage 2 ([simplify]).
     inlinable_calls: usize,
     /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
     inlined_functions: Vec<ast::FunctionId>,
