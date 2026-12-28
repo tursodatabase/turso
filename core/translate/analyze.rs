@@ -1,6 +1,6 @@
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
-use crate::translate::code::Code;
+use crate::translate::code::{column, count, next, rewind, Code};
 use crate::vdbe::CursorID;
 use turso_macros::vdbe;
 

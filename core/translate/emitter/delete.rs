@@ -6,7 +6,7 @@ use crate::{
     schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
     sync::Arc,
     translate::{
-        code::Expr,
+        code::{rowid, Expr},
         emitter::{
             emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
             emit_program_for_select, gencol::emit_row_from_cursor, has_triggers_including_temp,
@@ -902,7 +902,7 @@ fn emit_delete_row_common(
                 internal_id,
                 &index,
                 index_cursor_id,
-                Expr::RowId(main_table_cursor_id.into()),
+                rowid(main_table_cursor_id),
             )
             .emit(program)?;
         }

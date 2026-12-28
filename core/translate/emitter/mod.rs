@@ -2354,7 +2354,12 @@ fn index_entry_delete<'a>(
             ));
         }
         key[column_count] = rowid;
-        delete from index_cursor_id entry key;
+        Insn::IdxDelete {
+            start_reg: key,
+            num_regs: column_count + 1,
+            cursor_id: index_cursor_id,
+            raise_error_if_no_matching_entry: true,
+        };
     };
     if index.bound_where_clause().is_none() {
         return delete_entry;
