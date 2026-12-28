@@ -91,18 +91,6 @@ pub(crate) fn print_stored_expression(
     Ok(deparse_expressions(conn, namespace, what, &[expr], mode)?.text)
 }
 
-/// `pg_index.indexprs` as pg_get_expr prints it: the keys joined by commas.
-pub(crate) fn print_index_expressions(
-    conn: &Connection,
-    namespace: NamespaceId,
-    table: &Table,
-    keys: &[&Expr],
-    mode: PrintMode,
-) -> Result<String> {
-    let what = AnalyzedExpression::IndexKey(table);
-    Ok(deparse_expressions(conn, namespace, what, keys, mode)?.text)
-}
-
 /// Prints one index key as pg_get_indexdef does: in parentheses unless it looks
 /// like a function call.
 /// Example: PostgreSQL prints the keys `lower((a)::text)` and `((a + b))`.
@@ -114,12 +102,27 @@ pub(crate) fn print_index_key(
     mode: PrintMode,
 ) -> Result<String> {
     let what = AnalyzedExpression::IndexKey(table);
-    let key = deparse_expressions(conn, namespace, what, &[expr], mode)?;
-    Ok(if looks_like_function(&key.analyzed[0]) {
+    deparse_expressions(conn, namespace, what, &[expr], mode).map(index_key_text)
+}
+
+/// [print_index_key] for the stored expression `tree` of a key of an index of
+/// the table `own`, whose columns have the numbers that come with it.
+pub(crate) fn print_index_key_tree(
+    conn: &Connection,
+    tree: &NodeTree,
+    own: (&Table, &ColumnNumbers),
+    mode: PrintMode,
+) -> Result<String> {
+    deparse_node_trees(conn, std::slice::from_ref(tree), Some(own), mode).map(index_key_text)
+}
+
+/// The text of the one index key that `key` has, as pg_get_indexdef prints it.
+fn index_key_text(key: Deparsed) -> String {
+    if looks_like_function(&key.analyzed[0]) {
         key.text
     } else {
         format!("({})", key.text)
-    })
+    }
 }
 
 /// Port of `looks_like_function`.
@@ -300,7 +303,7 @@ pub(crate) fn print_node_tree(
 
 /// The same as [print_node_tree], for several expressions of one table.
 /// The answer has the expressions with a comma between them.
-fn print_node_trees(
+pub(crate) fn print_node_trees(
     conn: &Connection,
     trees: &[NodeTree],
     own: Option<(&Table, &ColumnNumbers)>,

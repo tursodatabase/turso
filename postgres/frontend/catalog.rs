@@ -3909,38 +3909,19 @@ pub(crate) fn pg_get_indexdef(
     }))
 }
 
-/// `pg_index.indexprs` or `indpred` as pg_get_expr prints it. None when `stored`
-/// is not that form ([crate::indexes::StoredExpression]).
+/// `pg_index.indexprs` as pg_get_expr prints it: the keys joined by commas.
+/// None when `stored` is not that form. `indpred` holds one tree, which
+/// [stored_expression_text] prints.
 pub(crate) fn index_expression_text(
     conn: &Connection,
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
-    use crate::indexes::StoredExpression;
-    let stored = StoredExpression::parse(stored)?;
-    let (StoredExpression::Expressions(oid) | StoredExpression::Predicate(oid)) = stored;
-    let schema = conn.current_schema();
-    // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the index.
-    // The stored form only names the index, so a dropped one is refused.
-    let Some(index) = catalog_index_by_oid(&schema, oid) else {
-        return Some(Err(crate::environment::unsupported(
-            "pg_get_expr of an expression of a dropped index is not supported",
-        )));
-    };
-    Some(match stored {
-        StoredExpression::Expressions(_) => {
-            let table = Table::BTree(Arc::clone(&index.table));
-            let keys: Vec<&ast::Expr> = index
-                .columns
-                .iter()
-                .filter_map(|column| column.expression.as_deref())
-                .collect();
-            crate::ruleutils::print_index_expressions(conn, index.namespace, &table, &keys, mode)
-        }
-        StoredExpression::Predicate(_) => index.predicate_text(conn, mode).map(|predicate| {
-            predicate.expect("the row of an index has indpred only when the index is partial")
-        }),
-    })
+    let keys: Vec<NodeTree> = NodeTree::decode_list(stored)?
+        .iter()
+        .map(NodeTree::without_collate)
+        .collect();
+    Some(crate::ruleutils::print_node_trees(conn, &keys, None, mode))
 }
 
 fn index_definition(
@@ -3978,10 +3959,11 @@ fn index_key(
     column: &CatalogIndexColumn,
     mode: PrintMode,
 ) -> Result<String> {
-    match column.expression.as_deref() {
+    match &column.expression {
         Some(expression) => {
             let table = Table::BTree(Arc::clone(&index.table));
-            crate::ruleutils::print_index_key(conn, index.namespace, &table, expression, mode)
+            let own = (&table, &index.table_columns);
+            crate::ruleutils::print_index_key_tree(conn, expression, own, mode)
         }
         None => Ok(quote_identifier(&column.name)),
     }
@@ -4039,12 +4021,14 @@ pub(crate) struct CatalogIndex {
     table_oid: i64,
     namespace: NamespaceId,
     table: Arc<BTreeTable>,
+    /// The numbers of the columns of `table`.
+    table_columns: ColumnNumbers,
     name: String,
     columns: Vec<CatalogIndexColumn>,
     unique: bool,
     pub(crate) primary: bool,
-    /// The predicate, as the engine keeps it.
-    where_clause: Option<Box<ast::Expr>>,
+    /// The predicate: `indpred`.
+    predicate: Option<NodeTree>,
 }
 
 impl CatalogIndex {
@@ -4052,7 +4036,7 @@ impl CatalogIndex {
     /// that has no WHERE clause and no expression: an index that a foreign
     /// key can reference. None for any other index.
     pub(crate) fn plain_unique_key(&self) -> Option<Vec<usize>> {
-        if !self.unique || self.where_clause.is_some() {
+        if !self.unique || self.predicate.is_some() {
             return None;
         }
         self.key_positions().collect()
@@ -4068,12 +4052,12 @@ impl CatalogIndex {
 
     /// The predicate as pg_get_expr prints it. None when the index is not partial.
     fn predicate_text(&self, conn: &Connection, mode: PrintMode) -> Result<Option<String>> {
-        let Some(predicate) = self.where_clause.as_deref() else {
+        let Some(predicate) = &self.predicate else {
             return Ok(None);
         };
         let table = Table::BTree(Arc::clone(&self.table));
-        let what = AnalyzedExpression::IndexPredicate(&table);
-        print_stored_expression(conn, self.namespace, what, predicate, mode).map(Some)
+        let own = Some((&table, &self.table_columns));
+        crate::ruleutils::print_node_tree(conn, predicate, own, mode).map(Some)
     }
 }
 
@@ -4206,6 +4190,10 @@ fn catalog_index(
     btree: &Arc<BTreeTable>,
     table_oid: i64,
 ) -> CatalogIndex {
+    let table_columns = crate::classes::class_catalog(schema)
+        .and_then(|classes| classes.get_by_oid(table_oid))
+        .map(|table| table.columns.clone())
+        .expect("the table of an index has a class row");
     let Some(engine_name) = &class.engine_name else {
         let (position, column) = btree
             .get_rowid_alias_column()
@@ -4215,6 +4203,7 @@ fn catalog_index(
             table_oid,
             namespace,
             table: btree.clone(),
+            table_columns,
             name: class.relname.clone(),
             columns: vec![CatalogIndexColumn {
                 name: column.name.clone(),
@@ -4226,7 +4215,7 @@ fn catalog_index(
             }],
             unique: true,
             primary: true,
-            where_clause: None,
+            predicate: None,
         };
     };
     let index = schema
@@ -4247,11 +4236,15 @@ fn catalog_index(
                 .primary_key_columns
                 .iter()
                 .map(|(name, _)| btree.get_column(name).expect("primary key columns exist").0));
+    // `indexprs` has the expression of each key that is not a column, in the
+    // order of the keys.
+    let mut expressions = class.index_expressions.keys.iter();
     CatalogIndex {
         oid: class.oid,
         table_oid,
         namespace,
         table: btree.clone(),
+        table_columns,
         name: class.relname.clone(),
         columns: index
             .columns
@@ -4266,8 +4259,12 @@ fn catalog_index(
                         btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
-                    expression: expression
-                        .map(|expression| Box::new(without_collate(expression).clone())),
+                    expression: expression.map(|_| {
+                        expressions
+                            .next()
+                            .expect("the row of an index has each expression of its key")
+                            .without_collate()
+                    }),
                     collation: key_collation(schema, btree, index, key),
                     order: column.order,
                     nulls_order: index_columns_nulls_order(column, btree, for_constraint),
@@ -4276,7 +4273,7 @@ fn catalog_index(
             .collect(),
         unique: index.unique,
         primary,
-        where_clause: index.where_clause.clone(),
+        predicate: class.index_expressions.predicate.clone(),
     }
 }
 
@@ -4344,9 +4341,8 @@ fn index_columns_nulls_order(
 struct CatalogIndexColumn {
     name: String,
     position: usize,
-    /// The expression of the key, as the engine keeps it, without its COLLATE. None for a
-    /// column.
-    expression: Option<Box<ast::Expr>>,
+    /// The expression of the key, without its COLLATE. None for a column.
+    expression: Option<NodeTree>,
     /// The COLLATE that pg_get_indexdef prints after the key.
     collation: Option<ast::Name>,
     order: SortOrder,
