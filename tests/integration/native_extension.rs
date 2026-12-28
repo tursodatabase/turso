@@ -1450,6 +1450,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
             Some(&format!(
                 "create virtual table reloaded using argument_module{args}"
             )),
+            turso_core::MAIN_DB_ID,
             &conn.syms.read(),
             &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
             &|_| None,

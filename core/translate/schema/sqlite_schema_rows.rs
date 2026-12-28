@@ -116,6 +116,7 @@ impl Catalog for SqliteCatalog {
             row.table_name,
             row.root_page,
             row.definition,
+            row.database_id,
             syms,
             unbuilt,
             resolve_attached_db,

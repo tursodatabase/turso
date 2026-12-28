@@ -3190,6 +3190,7 @@ impl Connection {
                         table_name,
                         root_page: *root_page,
                         definition: sql.as_deref(),
+                        database_id: crate::MAIN_DB_ID,
                     },
                     &syms,
                     &mut unbuilt,
@@ -5808,7 +5809,10 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    /// The virtual tables that CREATE VIRTUAL TABLE made on this connection,
+    /// by database id and table name. Tables of the same name in different
+    /// databases are different tables.
+    pub(crate) vtabs: Arc<HashMap<(usize, String), Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5837,7 +5841,7 @@ impl Default for SymbolTable {
                 HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
             ),
             collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
-            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+            vtabs: shared_empty_map!(HashMap<(usize, String), Arc<VirtualTable>>),
             vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
             index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
             table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
