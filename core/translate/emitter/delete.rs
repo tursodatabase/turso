@@ -74,7 +74,7 @@ fn emit_row_loop_delete(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = if !plan.result_columns.is_empty() {
         let table_ref = plan.table_references.joined_tables().first().unwrap();
@@ -83,6 +83,7 @@ fn emit_row_loop_delete(
             &table_ref.table.legacy_name_ref(),
             &plan.result_columns,
             &plan.table_references,
+            table_ref.op.affects_max_1_row(),
         )?)
     } else {
         None
