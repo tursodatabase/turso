@@ -1346,6 +1346,14 @@ impl turso_core::Catalog for CatalogWithAStep {
             table_seen_by_each_load: self.table_seen_by_each_load.clone(),
         })]
     }
+
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> Result<Arc<turso_core::schema::Schema>> {
+        turso_core::SqliteCatalog.build_schema(connection, stored)
+    }
 }
 
 /// A step that reads one row and notes whether table `t` is in the schema
@@ -1397,6 +1405,86 @@ fn steps_of_the_catalog_run_after_the_engine_steps_at_open_and_at_reload() {
     conn.force_reparse_schema_without_publish().unwrap();
 
     assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false, true]);
+}
+
+/// A catalog that stores what SQLite's stores, and notes the rows of each schema that
+/// it builds.
+struct NotesSchemaBuilds {
+    /// One entry for each schema: the kind and the name of each of its rows.
+    builds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+impl turso_core::Catalog for NotesSchemaBuilds {
+    fn emit(
+        &self,
+        program: &mut turso_core::ProgramBuilder,
+        ctx: &turso_core::CmdContext<'_>,
+        cmd: &turso_core::CatalogCmd<'_>,
+    ) -> Result<()> {
+        turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> Result<Arc<turso_core::schema::Schema>> {
+        let rows = stored
+            .rows
+            .iter()
+            .filter(|row| !row.name.starts_with("__turso_internal_"))
+            .map(|row| format!("{} {}", row.kind, row.name))
+            .collect();
+        self.builds.lock().unwrap().push(rows);
+        turso_core::SqliteCatalog.build_schema(connection, stored)
+    }
+}
+
+/// MVCC log recovery does not build a schema itself. For each transaction of the log
+/// that changes the schema, it gives the rows to the catalog of the dialect, and reads
+/// the keys of the index entries with the schema that the catalog builds.
+#[test]
+fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-builds-mvcc-recovery.db";
+    let open = |builds: &Arc<std::sync::Mutex<Vec<Vec<String>>>>| {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesSchemaBuilds {
+                builds: builds.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let (_db, conn) = open(&builds);
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    // A statement builds its objects with `ParseSchema`, not with the catalog.
+    assert!(builds.lock().unwrap().is_empty());
+
+    let (_db, conn) = open(&builds);
+    assert_eq!(
+        *builds.lock().unwrap(),
+        [vec!["table t"], vec!["table t", "index i"]]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
 }
 
 /// A catalog that stores what SQLite's stores and notes the commands about
@@ -1472,6 +1560,14 @@ impl turso_core::Catalog for NotesCommands {
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> Result<Arc<turso_core::schema::Schema>> {
+        turso_core::SqliteCatalog.build_schema(connection, stored)
     }
 }
 

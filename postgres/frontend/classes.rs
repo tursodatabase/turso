@@ -1511,6 +1511,18 @@ impl Catalog for PostgresCatalog {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+
+    // FIXME(pg-stored-text): tursopg stores the text of each table and of each index in
+    // `sqlite_schema`, and the catalog of SQLite builds them from that text. When the
+    // rows of `pg_class`, `pg_attribute` and `pg_index` hold the whole definition, build
+    // the tables and the indexes from those rows here.
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> turso_core::Result<Arc<Schema>> {
+        SqliteCatalog.build_schema(connection, stored)
+    }
 }
 
 /// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does, and

@@ -150,8 +150,8 @@ pub use dialect::{
     Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
     DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
     GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
-    TempTriggerOfRenamedTable,
+    RewrittenTrigger, RewrittenView, SqliteCatalog, StateRows, StatementTimes, StoredSchema,
+    StoredSchemaRow, TableText, TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{

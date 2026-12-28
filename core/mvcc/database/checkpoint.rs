@@ -2,12 +2,14 @@ use crate::alloc::{
     ConcurrentAllocator, TryReserveError, TursoAllocator, TursoIteratorExt, TursoTryNewExt,
     TursoVecExt, Vec, ALLOC_ERR_MSG,
 };
+use crate::dialect::catalog::StateRows;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, DialectStateRows, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey,
-    RowVersion, RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
+    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
+use crate::mvcc::index_layouts::IndexLayouts;
 use crate::mvcc::sqlite_schema_row::{
     state_table_root_pages, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
 };
@@ -15,7 +17,7 @@ use crate::mvcc::sqlite_schema_row::{
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::schema::{Index, Schema, Table};
+use crate::schema::{Schema, Table};
 use crate::skiplist::base::RefEntry;
 use crate::skiplist::comparator::{BasicComparator, Comparator};
 use crate::skiplist::{SkipMap, SkiplistAllocator};
@@ -28,7 +30,7 @@ use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::types::IOResultOr;
-use crate::types::{IOCompletions, IOResult, ImmutableRecord, ImmutableRecordRef};
+use crate::types::{IOCompletions, IOResult, ImmutableRecord, ImmutableRecordRef, IndexInfo};
 use crate::{turso_assert, turso_assert_eq};
 use crate::{
     CheckpointResult, Completion, Connection, Database, IOExt, LimboError, Pager, Result, SyncMode,
@@ -337,9 +339,15 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// Index row changes to write: (row_id, row_version, is_delete). The table id of
     /// `row_id` is the index id.
     index_write_set: Vec<(RowID, RowVersion, bool)>,
-    /// Map from index_id to Index struct (for creating cursors)
-    /// This is populated when we process sqlite_schema rows for indexes
-    index_id_to_index: HashMap<MVTableId, Arc<Index>>,
+    /// The root of each index that exists at the snapshot, as `index_schema` has it, by
+    /// index id. An index that is not here does not exist at the snapshot, so the
+    /// checkpoint does not write its rows.
+    index_roots: HashMap<MVTableId, i64>,
+    /// The schema that has the indexes of `index_roots`. The checkpoint asks it for the
+    /// key layout of an index when it opens a cursor on the B-tree of that index. It is
+    /// the shared schema of the database, or in PASSIVE mode the schema that
+    /// `BuildLocalSchemaView` builds at `snapshot_ts`.
+    index_schema: Arc<Schema>,
     /// Result of the checkpoint
     checkpoint_result: Option<CheckpointResult>,
     /// Update connection's transaction state on checkpoint. If checkpoint was called as automatic
@@ -385,8 +393,6 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     snapshot_ts: u64,
     build_local_schema_sm: Option<StateMachine<BuildLocalSchemaViewStateMachine<Clock, A>>>,
     build_local_schema_began_read_tx: bool,
-    /// Snapshot-consistent schema built at `snapshot_ts`; drives `index_id_to_index` in PASSIVE mode.
-    local_schema: Option<Arc<Schema>>,
     owns_checkpoint_in_progress: bool,
     /// Roots allocated this checkpoint; published with `visible_from = durable_txid_max_new`.
     staged_roots: Vec<MVTableId>,
@@ -553,7 +559,6 @@ pub enum SpecialWrite {
     BTreeDestroyIndex {
         index_id: MVTableId,
         root_page: u64,
-        num_columns: usize,
     },
 }
 
@@ -863,17 +868,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
     fn refresh_schema_metadata(&mut self) {
         let schema = self.connection.clone_shared_schema(self.database_id);
-        self.index_id_to_index = schema
-            .all_indexes()
-            .filter(|index| index.is_btree_backed())
-            .map(|index| {
-                turso_assert!(index.root_page != 0, "index root_page must be non-zero");
-                (
-                    self.mvstore.get_table_id_from_root_page(index.root_page),
-                    index.clone(),
-                )
-            })
-            .collect();
+        self.index_roots = index_roots_by_id(schema.as_ref(), |root| {
+            Some(self.mvstore.get_table_id_from_root_page(root))
+        });
         self.mvcc_meta_table = schema
             .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
             .map(|table| {
@@ -888,6 +885,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             });
         self.durable_mvcc_metadata =
             !self.database.is_in_memory_db() && self.mvcc_meta_table.is_some();
+        self.index_schema = schema;
     }
 
     pub fn new(
@@ -919,20 +917,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // mode, MVCC checkpoint writes from the mv store back to the pager —
         // so the schema must match the pager being checkpointed.
         let schema = connection.clone_shared_schema(database_id);
-        let index_id_to_index = if mvstore.uses_passive_checkpoint() {
+        let index_roots = if mvstore.uses_passive_checkpoint() {
             HashMap::default()
         } else {
-            schema
-                .all_indexes()
-                .filter(|index| index.is_btree_backed())
-                .map(|index| {
-                    turso_assert!(index.root_page != 0, "index root_page must be non-zero");
-                    (
-                        mvstore.get_table_id_from_root_page(index.root_page),
-                        index.clone(),
-                    )
-                })
-                .collect()
+            index_roots_by_id(schema.as_ref(), |root| {
+                Some(mvstore.get_table_id_from_root_page(root))
+            })
         };
 
         let mvcc_meta_table = schema
@@ -977,7 +967,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             destroyed_tables: HashSet::default(),
             destroyed_indexes: HashSet::default(),
             index_write_set: crate::alloc::vec![],
-            index_id_to_index,
+            index_roots,
+            index_schema: schema,
             checkpoint_result: None,
             update_transaction_state,
             sync_mode,
@@ -1006,7 +997,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             snapshot_ts: u64::MAX,
             build_local_schema_sm: None,
             build_local_schema_began_read_tx: false,
-            local_schema: None,
             owns_checkpoint_in_progress: false,
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
@@ -1378,19 +1368,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 // index from the binding that owned this root at the drop ts.
                                 self.destroyed_indexes.insert(index_id);
 
-                                // DROP INDEX during checkpoint: schema may no longer contain the index definition.
-                                // Fixes DROP INDEX during checkpoint when the schema cache no longer
-                                // contains the index metadata; we only need a cursor to destroy pages so num_columns is not important.
-                                let num_columns = self
-                                    .index_id_to_index
-                                    .get(&index_id)
-                                    .map(|index| index.columns.len())
-                                    .unwrap_or(0);
-
                                 special_write = Some(SpecialWrite::BTreeDestroyIndex {
                                     index_id,
                                     root_page: root_page as u64,
-                                    num_columns,
                                 });
                             } else {
                                 // No binding owned this root at the drop ts: the index was
@@ -2064,7 +2044,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             return Ok(());
         }
 
-        // Patch the live db.schema (not local_schema, the checkpoint's private snapshot) so
+        // Patch the live db.schema (not index_schema, the checkpoint's private snapshot) so
         // clone_schema() propagates real root pages; negative placeholders would orphan the
         // new btree pages.
         let mut schema_ref = self.database.schema.lock();
@@ -2594,35 +2574,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 match sm.step(&())? {
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
                     IOResult::Done(schema) => {
-                        self.local_schema = Some(schema);
-                        let local = self
-                            .local_schema
-                            .as_ref()
-                            .expect("local_schema just set")
-                            .clone();
                         // Key each index by the binding that owns its root page AT snapshot_ts —
                         // the same id collect_index_rows uses (mvstore.index_rows is keyed by the
                         // owning id). Resolving at the *current* owner (u64::MAX) instead would,
                         // under concurrent page reuse, key a present index under a different (reused)
-                        // id, so WriteIndexRow would fail to find its Index struct and drop real
-                        // entries ("row N missing from index"). filter_map: an index whose root has
-                        // no binding covering the snapshot is not part of this snapshot.
-                        self.index_id_to_index = local
-                            .all_indexes()
-                            .filter(|index| index.is_btree_backed())
-                            .filter_map(|index| {
-                                turso_assert!(
-                                    index.root_page != 0,
-                                    "index root_page must be non-zero"
-                                );
-                                self.mvstore
-                                    .try_get_table_id_from_root_page_at(
-                                        index.root_page,
-                                        self.snapshot_ts,
-                                    )
-                                    .map(|id| (id, index.clone()))
-                            })
-                            .collect();
+                        // id, so WriteIndexRow would fail to find its key layout and drop real
+                        // entries ("row N missing from index"). An index whose root has no
+                        // binding covering the snapshot is not part of this snapshot.
+                        self.index_roots = index_roots_by_id(schema.as_ref(), |root| {
+                            self.mvstore
+                                .try_get_table_id_from_root_page_at(root, self.snapshot_ts)
+                        });
+                        self.index_schema = schema;
                         self.build_local_schema_sm = None;
                         if self.build_local_schema_began_read_tx {
                             self.pager.end_read_tx();
@@ -2834,17 +2797,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             // Undo-logged: reverted if the checkpoint fails before commit.
                             self.ckpt_rootmap_alloc(index_id, created_root_page as u64);
                             self.staged_roots.push(index_id);
-                            // Index struct should already be stored in index_id_to_index from collect_committed_versions
+                            // The schema of the snapshot has the index, so its rows can
+                            // be written later in this checkpoint.
                             turso_assert!(
-                                self.index_id_to_index.contains_key(&index_id),
-                                "checkpoint index struct missing before BTreeCreateIndex",
+                                self.index_roots.contains_key(&index_id),
+                                "checkpoint index missing from the schema before BTreeCreateIndex",
                                 { "index_id": i64::from(index_id) }
                             );
                         }
                         SpecialWrite::BTreeDestroyIndex {
                             index_id,
                             root_page,
-                            num_columns,
                         } => {
                             let known_root_page = self
                                 .mvstore
@@ -2859,23 +2822,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
                             let cursor = if let Some(cursor) = self.cursors.get(&known_root_page) {
                                 cursor.clone()
-                            } else if let Some(index) = self.index_id_to_index.get(&index_id) {
-                                let cursor = BTreeCursor::new_index(
+                            } else if let Some(layout) = self.index_key_layout(index_id)? {
+                                let cursor = BTreeCursor::new_with_index_info(
                                     self.pager.clone(),
                                     known_root_page as i64,
-                                    index.as_ref(),
-                                    num_columns,
-                                )?;
+                                    Some(layout),
+                                );
                                 let cursor = Arc::new(RwLock::new(cursor));
                                 self.cursors.insert(root_page, cursor.clone());
                                 cursor
                             } else {
                                 // DROP INDEX destroy path: schema may no longer contain the index definition.
-                                // We only need a cursor to destroy pages so num_columns is not important.
+                                // We only need a cursor to destroy pages. BTreeCursor does not
+                                // use the column count.
                                 Arc::new(RwLock::new(BTreeCursor::new_table(
                                     self.pager.clone(),
                                     known_root_page as i64,
-                                    num_columns,
+                                    0,
                                 )))
                             };
                             self.pager.io.block(|| cursor.write().btree_destroy())?;
@@ -3129,20 +3092,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     return Ok(TransitionResult::Continue);
                 }
 
-                // The index is absent from the snapshot schema (index_id_to_index is built from
-                // local_schema at snapshot_ts). That means the index does not exist at the
+                // The index is absent from the snapshot schema (index_roots is built from
+                // index_schema at snapshot_ts). That means the index does not exist at the
                 // checkpoint snapshot — it was dropped — so its whole btree is (or will be)
                 // destroyed wholesale. DROP does not tombstone each in-memory index-entry
                 // version, so collect_index_rows still picks them up as live inserts/tombstones;
                 // materializing them into the (possibly reused) root page would corrupt. Skip
                 // every entry for a snapshot-absent index, mirroring the destroyed_indexes skip.
-                let Some(index) = self.index_id_to_index.get(index_id) else {
+                if !self.index_roots.contains_key(index_id) {
                     self.state = CheckpointState::WriteIndexRow {
                         index_write_set_index: index_write_set_index + 1,
                         requires_seek: true,
                     };
                     return Ok(TransitionResult::Continue);
-                };
+                }
 
                 if *is_delete && !self.table_exists_for_snapshot(*index_id) {
                     self.state = CheckpointState::WriteIndexRow {
@@ -3161,12 +3124,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 let cursor = if let Some(cursor) = self.cursors.get(&root_page) {
                     cursor.clone()
                 } else {
-                    let cursor = BTreeCursor::new_index(
+                    let layout = self
+                        .index_key_layout(*index_id)?
+                        .expect("index_roots has the index");
+                    let cursor = BTreeCursor::new_with_index_info(
                         self.pager.clone(),
                         root_page as i64,
-                        index.as_ref(),
-                        index.columns.len(),
-                    )?;
+                        Some(layout),
+                    );
                     let cursor = Arc::new(RwLock::new(cursor));
                     self.cursors.insert(root_page, cursor.clone());
                     cursor
@@ -3599,6 +3564,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 ))
             }
         }
+    }
+
+    /// The key layout of the index `index_id`, for a cursor on the B-tree of the index.
+    /// None if the index does not exist at the snapshot.
+    fn index_key_layout(&self, index_id: MVTableId) -> Result<Option<Arc<IndexInfo>>> {
+        let Some(root) = self.index_roots.get(&index_id) else {
+            return Ok(None);
+        };
+        let layout = self
+            .index_schema
+            .index_key_layout_in(*root, TursoAllocator)?
+            .expect("index_schema has each index of index_roots");
+        Ok(Some(Arc::new(layout)))
     }
 }
 
@@ -4173,7 +4151,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     schema_rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    DialectStateRows::All(&self.state_rows),
+                    StateRows::All(&self.state_rows),
                     schema_cookie,
                     &tvfs,
                 )?;
@@ -4192,6 +4170,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
     }
 }
 
+/// The root of each index of `layouts`, by the id that `id_of_root` gives for the root.
+/// It leaves out an index whose root has no id.
+fn index_roots_by_id(
+    layouts: &impl IndexLayouts,
+    id_of_root: impl Fn(i64) -> Option<MVTableId>,
+) -> HashMap<MVTableId, i64> {
+    layouts
+        .index_roots()
+        .filter_map(|root| {
+            turso_assert!(root != 0, "index root_page must be non-zero");
+            id_of_root(root).map(|id| (id, root))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4200,7 +4193,7 @@ mod tests {
     use crate::mvcc::database::tests::MvccTestDbNoConn;
     use crate::mvcc::database::{Row, SortableIndexKey};
     use crate::translate::collate::CollationSeq;
-    use crate::types::{IndexInfo, KeyInfo};
+    use crate::types::KeyInfo;
 
     fn sqlite_schema_row_version(
         rowid: i64,

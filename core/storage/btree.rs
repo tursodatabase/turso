@@ -1311,18 +1311,17 @@ impl BTreeNodeState {
 }
 
 impl BTreeCursor {
-    pub fn new(pager: Arc<Pager>, root_page: i64, num_columns: usize) -> Self {
-        Self::new_with_index_info(pager, root_page, num_columns, None)
+    pub fn new(pager: Arc<Pager>, root_page: i64, _num_columns: usize) -> Self {
+        Self::new_with_index_info(pager, root_page, None)
     }
 
     // Inlined, so that `new_boxed_with_index_info` writes the fields into its
     // allocation. A call builds the cursor (1544 bytes) on the stack, and the
     // cursor is then copied into the allocation.
     #[inline(always)]
-    fn new_with_index_info(
+    pub(crate) fn new_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
-        _num_columns: usize,
         index_info: Option<Arc<IndexInfo>>,
     ) -> Self {
         let valid_state = if root_page == 1 && !pager.db_initialized() {
@@ -1393,31 +1392,21 @@ impl BTreeCursor {
     pub(crate) fn new_table_boxed(
         pager: Arc<Pager>,
         root_page: i64,
-        num_columns: usize,
+        _num_columns: usize,
     ) -> Box<Self> {
-        Self::new_boxed_with_index_info(pager, root_page, num_columns, None)
+        Self::new_boxed_with_index_info(pager, root_page, None)
     }
 
-    pub fn new_without_rowid_table(
-        pager: Arc<Pager>,
-        root_page: i64,
-        table: &BTreeTable,
-        num_columns: usize,
-    ) -> Self {
-        let index_info = Self::without_rowid_index_info(table);
-        Self::new_with_index_info(pager, root_page, num_columns, Some(index_info))
-    }
-
-    /// Like [Self::new_without_rowid_table], but on the heap (see
+    /// A cursor on the B-tree of a WITHOUT ROWID table, on the heap (see
     /// [Self::new_boxed_with_index_info]).
     pub(crate) fn new_without_rowid_table_boxed(
         pager: Arc<Pager>,
         root_page: i64,
         table: &BTreeTable,
-        num_columns: usize,
+        _num_columns: usize,
     ) -> Box<Self> {
         let index_info = Self::without_rowid_index_info(table);
-        Self::new_boxed_with_index_info(pager, root_page, num_columns, Some(index_info))
+        Self::new_boxed_with_index_info(pager, root_page, Some(index_info))
     }
 
     /// The key of a WITHOUT ROWID table: its primary key columns.
@@ -1442,13 +1431,12 @@ impl BTreeCursor {
         pager: Arc<Pager>,
         root_page: i64,
         index: &Index,
-        num_columns: usize,
+        _num_columns: usize,
     ) -> Result<Self> {
         let index_info = Arc::new(IndexInfo::new_from_index(index)?);
         Ok(Self::new_with_index_info(
             pager,
             root_page,
-            num_columns,
             Some(index_info),
         ))
     }
@@ -1457,13 +1445,12 @@ impl BTreeCursor {
         pager: Arc<Pager>,
         root_page: i64,
         index: &Index,
-        num_columns: usize,
+        _num_columns: usize,
     ) -> Result<Box<Self>> {
         let index_info = Arc::new(IndexInfo::new_from_index(index)?);
         Ok(Self::new_boxed_with_index_info(
             pager,
             root_page,
-            num_columns,
             Some(index_info),
         ))
     }
@@ -1475,7 +1462,6 @@ impl BTreeCursor {
     pub(crate) fn new_boxed_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
-        num_columns: usize,
         index_info: Option<Arc<IndexInfo>>,
     ) -> Box<Self> {
         let allocation = pager
@@ -1484,7 +1470,7 @@ impl BTreeCursor {
             .unwrap_or_else(Box::new_uninit);
         Box::write(
             allocation,
-            Self::new_with_index_info(pager, root_page, num_columns, index_info),
+            Self::new_with_index_info(pager, root_page, index_info),
         )
     }
 
