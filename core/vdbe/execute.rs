@@ -1508,13 +1508,7 @@ pub(super) fn op_vopen(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VOpen { cursor_id }, insn);
-    let (_, cursor_type) = program
-        .cursor_ref
-        .get(*cursor_id)
-        .expect("cursor_id should exist in cursor_ref");
-    let CursorType::VirtualTable(virtual_table) = cursor_type else {
-        panic!("VOpen on non-virtual table cursor");
-    };
+    let virtual_table = cursor_virtual_table(program, *cursor_id);
     let slot = state
         .cursors
         .get(*cursor_id)
@@ -1677,13 +1671,7 @@ pub(super) fn op_vupdate(
         },
         insn
     );
-    let (_, cursor_type) = program
-        .cursor_ref
-        .get(*cursor_id)
-        .expect("cursor_id should exist in cursor_ref");
-    let CursorType::VirtualTable(virtual_table) = cursor_type else {
-        panic!("VUpdate on non-virtual table cursor");
-    };
+    let virtual_table = cursor_virtual_table(program, *cursor_id);
     let allow_dbpage_write = {
         #[cfg(feature = "cli_only")]
         {
@@ -1867,6 +1855,21 @@ pub(super) fn op_vrename(
     vtab.1.rename(&name)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The virtual table that the program opens with the cursor `cursor_id`.
+fn cursor_virtual_table(
+    program: &Program,
+    cursor_id: super::CursorID,
+) -> &Arc<crate::VirtualTable> {
+    let (_, cursor_type) = program
+        .cursor_ref
+        .get(cursor_id)
+        .expect("cursor_id should exist in cursor_ref");
+    let CursorType::VirtualTable(virtual_table) = cursor_type else {
+        panic!("cursor {cursor_id} is not a virtual table cursor");
+    };
+    virtual_table
 }
 
 pub(super) fn op_open_pseudo(
