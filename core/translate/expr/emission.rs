@@ -228,27 +228,47 @@ pub fn process_returning_clause(
     Ok(result_columns)
 }
 
-/// Context for buffering RETURNING results into an ephemeral table
-/// instead of yielding them immediately via ResultRow.
-/// When used, the DML loop buffers each result row into the ephemeral table,
-/// and a scan-back loop after the DML loop yields them to the caller.
-pub struct ReturningBufferCtx {
-    /// Cursor ID of the ephemeral table to buffer results into
-    cursor_id: usize,
-    /// Number of RETURNING columns (used for scan-back)
-    num_columns: usize,
+/// Holds the RETURNING rows of a DML statement until the statement made all of
+/// its changes. Then [emit_returning_scan_back] gives them to the caller.
+pub(crate) enum ReturningBufferCtx {
+    /// An ephemeral table holds one row for each row that the statement changed.
+    EphemeralTable {
+        cursor_id: usize,
+        /// Number of RETURNING columns (used for scan-back)
+        num_columns: usize,
+    },
+    /// The statement changes at most one row, so its RETURNING row stays in
+    /// registers.
+    Registers {
+        start_reg: usize,
+        num_columns: usize,
+        /// 1 after the statement changed its row, 0 before that.
+        has_row_reg: usize,
+    },
 }
 
 impl ReturningBufferCtx {
-    /// Opens the ephemeral table that buffers the RETURNING rows of a statement that
-    /// changes `table_name`. The table's columns are the RETURNING columns, in order,
-    /// because that is the record each buffered row holds.
+    /// Opens the buffer for the RETURNING rows of a statement that changes
+    /// `table_name`. `max_one_row` tells that the statement changes at most one
+    /// row. The columns of an ephemeral table are the RETURNING columns, in
+    /// order, because that is the record each buffered row holds.
     pub(crate) fn open(
         program: &mut ProgramBuilder,
         table_name: &str,
         result_columns: &[ResultSetColumn],
         table_references: &TableReferences,
+        max_one_row: bool,
     ) -> Result<Self> {
+        let num_columns = result_columns.len();
+        if max_one_row {
+            let has_row_reg = program.alloc_register();
+            program.emit_int(0, has_row_reg);
+            return Ok(Self::Registers {
+                start_reg: program.alloc_registers(num_columns),
+                num_columns,
+                has_row_reg,
+            });
+        }
         let columns = result_columns
             .iter()
             .enumerate()
@@ -277,44 +297,64 @@ impl ReturningBufferCtx {
             cursor_id,
             is_table: true,
         });
-        Ok(Self {
+        Ok(Self::EphemeralTable {
             cursor_id,
-            num_columns: result_columns.len(),
+            num_columns,
         })
     }
 }
 
-/// Emit the scan-back loop that reads all buffered RETURNING rows from the
-/// ephemeral table and yields them via ResultRow. Called after all DML is complete.
+/// Yields the buffered RETURNING rows via ResultRow. Called after all DML is complete.
 pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &ReturningBufferCtx) {
     let end_label = program.allocate_label();
-    let scan_start = program.allocate_label();
+    match *buf {
+        ReturningBufferCtx::EphemeralTable {
+            cursor_id,
+            num_columns,
+        } => {
+            let scan_start = program.allocate_label();
+            program.emit_insn(Insn::Rewind {
+                cursor_id,
+                pc_if_empty: end_label,
+            });
+            program.preassign_label_to_next_insn(scan_start);
 
-    program.emit_insn(Insn::Rewind {
-        cursor_id: buf.cursor_id,
-        pc_if_empty: end_label,
-    });
-    program.preassign_label_to_next_insn(scan_start);
-
-    let result_start_reg = program.alloc_registers(buf.num_columns);
-    for i in 0..buf.num_columns {
-        program.emit_insn(Insn::Column {
-            cursor_id: buf.cursor_id,
-            column: i,
-            dest: result_start_reg + i,
-            default: None,
-        });
+            let result_start_reg = program.alloc_registers(num_columns);
+            for i in 0..num_columns {
+                program.emit_insn(Insn::Column {
+                    cursor_id,
+                    column: i,
+                    dest: result_start_reg + i,
+                    default: None,
+                });
+            }
+            program.emit_insn(Insn::ResultRow {
+                start_reg: result_start_reg,
+                count: num_columns,
+            });
+            program.emit_insn(Insn::Next {
+                cursor_id,
+                pc_if_next: scan_start,
+                fullscan: false,
+                is_index: false,
+            });
+        }
+        ReturningBufferCtx::Registers {
+            start_reg,
+            num_columns,
+            has_row_reg,
+        } => {
+            program.emit_insn(Insn::IfNot {
+                reg: has_row_reg,
+                target_pc: end_label,
+                jump_if_null: true,
+            });
+            program.emit_insn(Insn::ResultRow {
+                start_reg,
+                count: num_columns,
+            });
+        }
     }
-    program.emit_insn(Insn::ResultRow {
-        start_reg: result_start_reg,
-        count: buf.num_columns,
-    });
-    program.emit_insn(Insn::Next {
-        cursor_id: buf.cursor_id,
-        pc_if_next: scan_start,
-        fullscan: false,
-        is_index: false,
-    });
     program.preassign_label_to_next_insn(end_label);
 }
 
@@ -323,9 +363,8 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 /// are added to [Resolver::expr_to_reg_cache], meaning a reference to e.g tbl.col will effectively
 /// refer to a register where the OLD/NEW value of tbl.col is stored after an INSERT/UPDATE/DELETE.
 ///
-/// When `returning_buffer` is `Some`, the results are buffered into an ephemeral table
-/// instead of being yielded immediately. A subsequent call to `emit_returning_scan_back`
-/// will drain the buffer and yield the rows to the caller.
+/// The results go to `returning_buffer` instead of being yielded immediately. A subsequent
+/// call to `emit_returning_scan_back` will drain the buffer and yield the rows to the caller.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
@@ -346,7 +385,10 @@ pub(crate) fn emit_returning_results<'a>(
         seed_returning_row_image_in_cache(target, reg_columns_start, rowid_reg, resolver, layout)?;
 
     let result = (|| {
-        let result_start_reg = program.alloc_registers(result_columns.len());
+        let result_start_reg = match returning_buffer {
+            Some(ReturningBufferCtx::Registers { start_reg, .. }) => *start_reg,
+            _ => program.alloc_registers(result_columns.len()),
+        };
 
         for (i, result_column) in result_columns.iter().enumerate() {
             let reg = result_start_reg + i;
@@ -360,35 +402,41 @@ pub(crate) fn emit_returning_results<'a>(
             )?;
         }
 
-        if let Some(buf) = returning_buffer {
-            // Buffer into ephemeral table instead of yielding directly.
-            // All DML completes before any RETURNING rows are yielded to the caller.
-            let record_reg = program.alloc_register();
-            let eph_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::MakeRecord {
-                start_reg: crate::vdbe::insn::to_u32(result_start_reg),
-                count: crate::vdbe::insn::to_u32(result_columns.len()),
-                dest_reg: crate::vdbe::insn::to_u32(record_reg),
-                index_name: None,
-                affinity_str: None,
-            });
-            program.emit_insn(Insn::NewRowid {
-                cursor: buf.cursor_id,
-                rowid_reg: eph_rowid_reg,
-                prev_largest_reg: 0,
-            });
-            program.emit_insn(Insn::Insert {
-                cursor: buf.cursor_id,
-                key_reg: eph_rowid_reg,
-                record_reg,
-                flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: CompactString::default(),
-            });
-        } else {
-            program.emit_insn(Insn::ResultRow {
-                start_reg: result_start_reg,
-                count: result_columns.len(),
-            });
+        // Buffer the row instead of yielding it directly.
+        // All DML completes before any RETURNING rows are yielded to the caller.
+        match returning_buffer {
+            Some(ReturningBufferCtx::EphemeralTable { cursor_id, .. }) => {
+                let record_reg = program.alloc_register();
+                let eph_rowid_reg = program.alloc_register();
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: crate::vdbe::insn::to_u32(result_start_reg),
+                    count: crate::vdbe::insn::to_u32(result_columns.len()),
+                    dest_reg: crate::vdbe::insn::to_u32(record_reg),
+                    index_name: None,
+                    affinity_str: None,
+                });
+                program.emit_insn(Insn::NewRowid {
+                    cursor: *cursor_id,
+                    rowid_reg: eph_rowid_reg,
+                    prev_largest_reg: 0,
+                });
+                program.emit_insn(Insn::Insert {
+                    cursor: *cursor_id,
+                    key_reg: eph_rowid_reg,
+                    record_reg,
+                    flag: InsertFlags::new().is_ephemeral_table_insert(),
+                    table_name: CompactString::default(),
+                });
+            }
+            Some(ReturningBufferCtx::Registers { has_row_reg, .. }) => {
+                program.emit_int(1, *has_row_reg);
+            }
+            None => {
+                program.emit_insn(Insn::ResultRow {
+                    start_reg: result_start_reg,
+                    count: result_columns.len(),
+                });
+            }
         }
 
         Ok(())

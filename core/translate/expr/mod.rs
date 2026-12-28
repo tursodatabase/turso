@@ -103,12 +103,10 @@ pub(crate) use comparison::{comparison_of, key_operand, Comparison, HashUse, Rhs
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
-pub use emission::{
-    emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
-};
+pub use emission::{emit_function_call, emit_literal, process_returning_clause};
 pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
-    seed_returning_row_image_in_cache,
+    seed_returning_row_image_in_cache, ReturningBufferCtx,
 };
 pub use metadata::ConditionMetadata;
 pub use translator::{

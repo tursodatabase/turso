@@ -490,7 +490,7 @@ fn prepare_update_write_phase(
     let target_tables =
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
 
-    // Open an ephemeral table for buffering RETURNING results.
+    // Open a buffer for the RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
@@ -498,6 +498,7 @@ fn prepare_update_write_phase(
             &plan.target_table.table.legacy_name_ref(),
             returning,
             &target_tables,
+            plan.write_set_plan.is_none() && plan.target_table.op.affects_max_1_row(),
         )?),
         _ => None,
     };
