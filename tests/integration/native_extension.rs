@@ -1886,7 +1886,7 @@ fn virtual_table_connects_again_after_its_drop_is_rolled_back() {
         },
     ));
     assert_connects_again_after_rolled_back_drop(&conn, &queue, "native_store");
-    assert_eq!(*events.lock(), vec!["destroy"]);
+    assert_eq!(*events.lock(), vec!["destroy", "begin", "write", "commit"]);
 }
 
 /// The restored schema entry has the columns of the first declaration, so it
@@ -1925,6 +1925,35 @@ fn virtual_table_does_not_connect_again_with_different_columns() {
     changed.store(false, Ordering::SeqCst);
     let mut select = conn.prepare("SELECT value FROM v").unwrap();
     assert!(collect(&mut select, &queue).is_empty());
+}
+
+/// SQLite does not call commit or rollback on a virtual table after it
+/// calls destroy on it in the same transaction.
+#[test]
+fn transaction_end_does_not_call_a_dropped_virtual_table() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+            "native_store",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: rows.clone(),
+                events: events.clone(),
+                writable: true,
+            },
+        ));
+        conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO store(value) VALUES (1)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute("DROP TABLE store").unwrap();
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
+    }
 }
 
 /// A write to a virtual table needs a statement journal, also for one row,
@@ -2393,6 +2422,11 @@ fn assert_connects_again_after_rolled_back_drop(
     conn.execute("DROP TABLE again").unwrap();
     conn.execute("ROLLBACK").unwrap();
     assert!(query("SELECT value FROM again").is_empty());
+    query("INSERT INTO again(value) VALUES (7)");
+    assert_eq!(
+        query("SELECT value FROM again"),
+        vec![vec![Value::from_i64(7)]]
+    );
 }
 
 fn connection(options: OpenOptions) -> Arc<Connection> {
