@@ -5324,33 +5324,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.txs.is_empty(),
             "MVCC VACUUM reset requires no active transactions"
         );
-        // see the test `test_mvcc_plain_vacuum_active_write_tx_returns_busy`
-        self.drop_unused_row_versions();
-        let has_table_versions = self
-            .rows
-            .iter()
-            .any(|entry| !entry.value().read().is_empty());
+        // VACUUM copied the B-trees, so it would lose a commit that is only in the log. Do not
+        // check the row versions instead: some stay after every commit is checkpointed. Examples
+        // are versions that GC kept for a reader, a row that one transaction inserted and
+        // deleted, and the deletes of a sequence compaction, which the next checkpoint repeats.
         turso_assert!(
-            !has_table_versions,
-            "MVCC VACUUM reset requires checkpointed table versions to be cleared"
+            !self.has_uncheckpointed_log(),
+            "MVCC VACUUM reset requires a checkpointed log"
         );
-        let has_index_versions = self.index_rows.iter().any(|index_entry| {
-            index_entry
-                .value()
-                .iter()
-                .any(|entry| !entry.value().read().is_empty())
-        });
-        turso_assert!(
-            !has_index_versions,
-            "MVCC VACUUM reset requires checkpointed index versions to be cleared"
-        );
-        turso_assert!(
-            self.finalized_tx_states.is_empty(),
-            "MVCC VACUUM reset requires finalized transaction cache to be cleared"
-        );
-        // Drop empty buckets left by checkpoint GC: their table_ids reference
-        // pre-VACUUM root pages and can alias new objects after root-page
-        // reuse, corrupting `index_rows` lookups and SkipMap ordering.
+        self.live_version_count_approx.store(0, Ordering::Relaxed);
+        // Only row versions refer to finalized transactions.
+        self.finalized_tx_states.clear();
+        // The table_ids of these versions reference pre-VACUUM root pages and can
+        // alias new objects after root-page reuse, corrupting `index_rows` lookups
+        // and SkipMap ordering.
         self.rows.clear();
         self.index_rows.clear();
         self.checkpoint_dirty_table_keys.clear();

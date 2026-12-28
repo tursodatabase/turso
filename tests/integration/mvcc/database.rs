@@ -2185,6 +2185,24 @@ fn mvcc_reset_after_vacuum_clears_checkpointed_empty_version_buckets() {
     }
 }
 
+/// The VACUUM image does not have a DELETE that is not checkpointed. If the reset dropped its
+/// version, the deleted row would come back.
+#[test]
+#[should_panic(expected = "MVCC VACUUM reset requires a checkpointed log")]
+fn mvcc_reset_after_vacuum_rejects_uncheckpointed_delete() {
+    let db = MvccTestDb::new();
+    db.conn
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let schema = reparse_physical_schema(&db.conn);
+    db.conn.execute("DELETE FROM t WHERE x = 1").unwrap();
+
+    db.mvcc_store
+        .reset_after_vacuum_for_testing(DatabaseHeader::default(), schema.as_ref());
+}
+
 /// Each statement opens its index cursors with a new IndexInfo. The keys of an index share
 /// one IndexInfo, so that the index does not keep a copy for each statement that wrote to it.
 #[test]

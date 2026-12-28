@@ -7222,6 +7222,155 @@ fn vacuum_returns_busy_while_transaction_is_open_with_passive_checkpoint() {
     }
 }
 
+/// A passive checkpoint keeps row versions that it wrote while a reader was open. It also
+/// keeps them when it returns Busy after it wrote them, and a later checkpoint does not drop
+/// them. VACUUM must accept these versions after the reader ends.
+#[test]
+fn vacuum_succeeds_after_passive_checkpoint_kept_versions() {
+    for checkpoints in [
+        ["PRAGMA wal_checkpoint(PASSIVE)", "SELECT 1"],
+        [
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        ],
+    ] {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("vacuum.db");
+        let path = path.to_str().unwrap();
+        let expected = [1, 3, 4].map(|x| vec![Value::from_i64(x)]);
+        let query = "SELECT x FROM b INDEXED BY bx WHERE x > 0 ORDER BY x";
+        {
+            let db = open_db_with_meta_table_after_user_tables(path, true);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let reader = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("CREATE INDEX bx ON b(x)").unwrap();
+            conn.execute("INSERT INTO b VALUES (1), (2)").unwrap();
+            reader.execute("BEGIN").unwrap();
+            get_rows(&reader, query);
+            conn.execute("INSERT INTO b VALUES (3)").unwrap();
+            conn.execute("DELETE FROM b WHERE x = 2").unwrap();
+            let result = conn.execute(checkpoints[0]);
+            assert!(
+                matches!(result, Ok(()) | Err(LimboError::Busy)),
+                "{result:?}"
+            );
+            reader.execute("COMMIT").unwrap();
+            conn.execute(checkpoints[1]).unwrap();
+
+            conn.execute("VACUUM").unwrap();
+            conn.execute("INSERT INTO b VALUES (4)").unwrap();
+            assert_eq!(get_rows(&reader, query), expected);
+
+            // The next checkpoint must keep the versions that this reader needs.
+            reader.execute("BEGIN").unwrap();
+            get_rows(&reader, query);
+            conn.execute("UPDATE b SET x = x + 10").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            assert_eq!(get_rows(&reader, query), expected);
+            reader.execute("COMMIT").unwrap();
+            conn.execute("UPDATE b SET x = x - 10").unwrap();
+        }
+
+        let db = open_db_with_meta_table_after_user_tables(path, true);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(get_rows(&conn, query), expected);
+        assert_integrity_ok(&conn);
+    }
+}
+
+/// A commit writes no log frame for a row that the transaction itself inserted and deleted, so
+/// VACUUM runs without a checkpoint. The version of that row is above the durable boundary,
+/// but no commit is lost.
+#[test]
+fn vacuum_succeeds_after_transaction_deleted_its_own_insert() {
+    for passive in [false, true] {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("vacuum.db");
+        let path = path.to_str().unwrap();
+        let expected = [1, 2, 4].map(|x| vec![Value::from_i64(x)]);
+        let query = "SELECT x FROM t INDEXED BY tx WHERE x > 0 ORDER BY x";
+        {
+            let db = open_vacuum_db(path, passive);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.execute("CREATE INDEX tx ON t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (3)").unwrap();
+            conn.execute("DELETE FROM t WHERE x = 3").unwrap();
+            conn.execute("COMMIT").unwrap();
+
+            conn.execute("VACUUM").unwrap();
+            conn.execute("INSERT INTO t VALUES (4)").unwrap();
+            assert_eq!(get_rows(&conn, query), expected);
+        }
+
+        let db = open_vacuum_db(path, passive);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(get_rows(&conn, query), expected);
+        assert_integrity_ok(&conn);
+    }
+}
+
+/// A passive checkpoint compacts a sequence with deletes above the durable boundary, which it
+/// does not log. VACUUM must accept them. It can drop them, because the next checkpoint
+/// compacts the sequence again.
+#[test]
+fn vacuum_succeeds_after_passive_checkpoint_compacted_sequence() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("vacuum.db");
+    let path = path.to_str().unwrap();
+    let next_value = |conn: &Arc<Connection>| {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let value = get_rows(conn, "SELECT nextval('s')")[0][0]
+            .as_int()
+            .unwrap();
+        conn.execute("COMMIT").unwrap();
+        value
+    };
+    let sequence_values = "SELECT value FROM __turso_internal_seq_s ORDER BY value";
+    {
+        let db = open_vacuum_db(path, true);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE SEQUENCE s").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!([next_value(&conn), next_value(&conn)], [1, 2]);
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+
+        conn.execute("VACUUM").unwrap();
+        assert_eq!(next_value(&conn), 3);
+    }
+
+    let db = open_vacuum_db(path, true);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(next_value(&conn), 4);
+    // The first checkpoint records the deletes, and the second one writes them.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(
+        get_rows(&conn, sequence_values),
+        vec![vec![Value::from_i64(4)]]
+    );
+    assert_integrity_ok(&conn);
+}
+
 /// A checkpoint created before VACUUM must not compact a sequence at its old root page.
 /// VACUUM gives the old root page of the backing table of `s` to `b`, and the compaction
 /// deleted every row of `b` except the last one.
