@@ -1,0 +1,32 @@
+# https://github.com/tursodatabase/turso/issues/10147
+# A push applies the effect of a trigger two times when the remote has the same trigger.
+# The plain AFTER INSERT case of the issue body does not reproduce now. The ON UPDATE CASCADE
+# case of the issue comment does: the trigger on the child table fires two times. It needs
+# foreign keys on at the server.
+
+@issue 10147
+test push-fires-child-trigger-of-cascade-twice {
+    server exec PRAGMA foreign_keys = ON;
+    server exec CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    server exec CREATE TABLE c(id INTEGER PRIMARY KEY, pk REFERENCES p(k) ON UPDATE CASCADE);
+    server exec CREATE TABLE audit(id INTEGER PRIMARY KEY, msg);
+    server exec CREATE TRIGGER c_au AFTER UPDATE ON c BEGIN INSERT INTO audit(msg) VALUES ('c ' || new.id); END;
+    server exec INSERT INTO p VALUES (1, 10);
+    server exec INSERT INTO c VALUES (1, 10);
+    a init
+    a exec PRAGMA foreign_keys = ON;
+    a exec UPDATE p SET k = 20 WHERE id = 1;
+    a exec SELECT id, msg FROM audit ORDER BY id;
+    expect {
+        1|c 1
+    }
+    a push
+    server exec SELECT id, msg FROM audit ORDER BY id;
+    expect {
+        1|c 1
+    }
+    current {
+        1|c 1
+        2|c 1
+    }
+}

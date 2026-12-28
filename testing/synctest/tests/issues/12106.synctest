@@ -1,0 +1,36 @@
+# https://github.com/tursodatabase/turso/issues/12106
+# The sync busy gate fails a partly done MVCC COMMIT with "database is locked", but the COMMIT still happens.
+
+@issue 12106
+test gate-fails-partly-done-mvcc-commit {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY);
+    a init
+    # A remote change, so that the pull applies changes and turns on the gate.
+    server exec CREATE TABLE r(x);
+    a.w exec BEGIN;
+    a.w exec INSERT INTO t VALUES (1);
+    a.w exec COMMIT; &commit
+    step commit 1
+    # The pull turns on the sync busy gate while the COMMIT is partly done.
+    a pull &p
+    step p 3
+    wait commit
+    expect error {
+        locked
+    }
+    # If a fix lets the COMMIT through, the step does not match here and the test fails.
+    # Then change this step to expect no rows, and the count below to 1.
+    current error {
+        locked
+    }
+    wait p
+    # The COMMIT failed, so the row must not be in the table.
+    a.w exec SELECT count(*) FROM t;
+    expect {
+        0
+    }
+    current {
+        1
+    }
+}

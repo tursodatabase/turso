@@ -1,0 +1,19 @@
+# https://github.com/tursodatabase/turso/issues/5640
+# Push maps old CDC values to columns by position in the current schema, so DROP COLUMN + ADD COLUMN moves values to wrong columns.
+
+@issue 5640
+test push-after-drop-and-add-column {
+    server exec CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, temp TEXT, email TEXT);
+    a init
+    a exec INSERT INTO users VALUES (1, 'Alice', 'junk', 'alice@ex.com');
+    a exec ALTER TABLE users DROP COLUMN temp;
+    a exec ALTER TABLE users ADD COLUMN temp TEXT;
+    a push
+    server exec SELECT id, name, email, temp FROM users;
+    expect {
+        1|Alice|alice@ex.com|
+    }
+    current {
+        1|Alice|junk|
+    }
+}

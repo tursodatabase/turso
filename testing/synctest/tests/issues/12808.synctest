@@ -1,0 +1,75 @@
+# https://github.com/tursodatabase/turso/issues/12808
+# In a table without a primary key, a pull duplicates unpushed rows, and a push changes another row on the server.
+
+# The unpushed update of a local row has the rowid of the server row, so the push overwrites the server row.
+@issue 12808
+test wal-unpushed-insert-then-update-keeps-the-server-row {
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec UPDATE n SET v = 'local-edited' WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-edited
+        remote
+    }
+    current {
+        local
+        local-edited
+    }
+}
+
+# The unpushed delete of a local row has the rowid of the server row, so the push deletes the server row.
+@issue 12808
+test wal-unpushed-insert-then-delete-keeps-the-server-row {
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec DELETE FROM n WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        remote
+    }
+    current {
+        local
+    }
+}
+
+# With an MVCC server, a pull leaves an extra copy of an unpushed row.
+@issue 12808
+test mvcc-pull-keeps-one-copy-of-two-unpushed-inserts {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local-a');
+    a exec INSERT INTO n VALUES ('local-b');
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-a
+        local-b
+        remote
+    }
+    current {
+        local-a
+        local-b
+        local-b
+        remote
+    }
+}

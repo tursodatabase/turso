@@ -1,0 +1,20 @@
+# https://github.com/tursodatabase/turso/issues/6617
+# Last push wins: a later pushed UPDATE does not win over an earlier pushed DELETE of the same row.
+
+@issue 6617
+test later-update-does-not-win-over-earlier-delete {
+    server exec CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    server exec INSERT INTO t VALUES (1, 'base');
+    a init
+    b init
+    a exec DELETE FROM t WHERE id = 1;
+    a push
+    b exec UPDATE t SET v = 'client-b' WHERE id = 1;
+    b push
+    server exec SELECT id, v FROM t;
+    expect {
+        1|client-b
+    }
+    current {
+    }
+}

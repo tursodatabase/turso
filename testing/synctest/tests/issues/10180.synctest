@@ -1,0 +1,24 @@
+# https://github.com/tursodatabase/turso/issues/10180
+# An unpushed local DROP TABLE makes every later pull fail with "no such table".
+
+@issue 10180
+test pull-after-unpushed-drop-table {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE r(x);
+    a init
+    a exec CREATE TABLE t(x);
+    a push
+    a exec DROP TABLE t;
+    a pull
+    expect {
+        true
+    }
+    server exec INSERT INTO r VALUES (1);
+    a pull
+    expect {
+        true
+    }
+    current error {
+        no such table: t
+    }
+}

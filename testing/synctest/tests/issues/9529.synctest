@@ -1,0 +1,26 @@
+# https://github.com/tursodatabase/turso/issues/9529
+# An MVCC pull does not replay ALTER TABLE ... RENAME TO: the client keeps the old table and gets an empty new table.
+
+@issue 9529
+test mvcc-pull-table-rename {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (x, y);
+    server exec CREATE INDEX t_x ON t (x);
+    server exec INSERT INTO t VALUES (1, 2);
+    a init
+    server exec ALTER TABLE t RENAME TO u;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name FROM sqlite_schema WHERE tbl_name IN ('t', 'u') ORDER BY type, name;
+    expect {
+        index|t_x|u
+        table|u|u
+    }
+    current {
+        index|t_x|u
+        table|t|t
+        table|u|u
+    }
+}
