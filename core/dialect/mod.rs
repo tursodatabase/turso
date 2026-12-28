@@ -20,6 +20,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
+mod expression;
 mod facts;
 pub mod funcs;
 mod refusal;
@@ -42,6 +43,7 @@ pub use catalog::{
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::{DialectChecks, DroppedRelation, RowCountColumn};
+pub use expression::PreparedExpression;
 pub use facts::{
     DialectFacts, ForeignKeyFacts, NameFacts, QueryFacts, SchemaFacts, ValueFacts, WriteFacts,
     SQLITE_FACTS,
@@ -140,7 +142,7 @@ pub struct StatementTimes {
 impl StatementTimes {
     /// Times for a statement that starts at `now`. In autocommit mode the
     /// statement is its own transaction, unless a command set the times.
-    pub(crate) fn new(now: WallClockInstant, connection: &Connection) -> Self {
+    pub fn new(now: WallClockInstant, connection: &Connection) -> Self {
         let command = connection.command_times();
         let statement = command.map_or(now, |times| times.statement);
         let transaction = if connection.get_auto_commit() {
