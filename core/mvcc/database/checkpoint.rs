@@ -245,6 +245,7 @@ pub enum CheckpointYieldPoint {
     BeforePagerCommit,
     BeforePublishWindow,
     BeforeCollectTableRows,
+    BeforePrepareCheckpoint,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -871,6 +872,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         self.index_roots = index_roots_by_id(schema.as_ref(), |root| {
             Some(self.mvstore.get_table_id_from_root_page(root))
         });
+        self.refresh_mvcc_meta_table(&schema);
+        self.index_schema = schema;
+    }
+
+    fn refresh_mvcc_meta_table(&mut self, schema: &Schema) {
         self.mvcc_meta_table = schema
             .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
             .map(|table| {
@@ -885,7 +891,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             });
         self.durable_mvcc_metadata =
             !self.database.is_in_memory_db() && self.mvcc_meta_table.is_some();
-        self.index_schema = schema;
     }
 
     pub fn new(
@@ -2480,6 +2485,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn step_inner(&mut self, _context: &()) -> Result<TransitionResult<CheckpointResult>> {
         match &self.state {
             CheckpointState::PrepareCheckpoint => {
+                inject_transition_yield!(self, CheckpointYieldPoint::BeforePrepareCheckpoint);
                 let passive = self.mvstore.uses_passive_checkpoint();
                 if passive {
                     // The passive checkpoint acquires the blocking lock only after
@@ -2515,8 +2521,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
                     self.full_scan_generation = self.mvstore.checkpoint_full_scan_generation();
                     // Checkpoint state machines can be created before they are run.
-                    // Resample after serializing so already-durable index deletes are not replayed.
+                    // Resample after serializing so already-durable index deletes are not replayed,
+                    // and so the metadata row goes into the meta table after a VACUUM moved it.
                     self.refresh_checkpoint_bounds();
+                    let schema = self.connection.clone_shared_schema(self.database_id);
+                    self.refresh_mvcc_meta_table(&schema);
                     self.state = CheckpointState::BuildLocalSchemaView;
                 } else {
                     self.state = CheckpointState::AcquireLock;
