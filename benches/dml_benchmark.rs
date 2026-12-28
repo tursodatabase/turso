@@ -1,4 +1,5 @@
-//! INSERT, UPDATE, DELETE and CREATE INDEX statements that write many rows.
+//! INSERT, UPDATE, DELETE and CREATE INDEX statements that write many rows, and
+//! prepared statements that write one row and run many times in a transaction.
 //!
 //! `write_perf_benchmark` measures INSERT with more or fewer indexes, the UPDATE
 //! of one row by its primary key, and the DELETE of a range. These benchmarks
@@ -8,7 +9,8 @@
 //! triggers.
 //!
 //! Each measurement executes one prepared statement on a new WAL database on
-//! `MemoryIO`, including the commit. The setup is not measured.
+//! `MemoryIO`. The setup is not measured. A statement that writes many rows
+//! executes one time, and the measurement includes its commit.
 //!
 //! Run:  cargo bench -p turso_benches --bench dml_benchmark
 
@@ -16,7 +18,7 @@ use divan::{black_box, Bencher};
 use mimalloc::MiMalloc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, Statement};
+use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, Statement, Value};
 use turso_sqlite::SqliteDialect;
 
 #[global_allocator]
@@ -149,6 +151,46 @@ fn nested_triggers(bencher: Bencher) {
     );
 }
 
+#[turso_macros::divan_bench_single_call]
+fn insert_row(bencher: Bencher) {
+    bench_row_statement(
+        bencher,
+        "INSERT INTO t(a, b, c, d) VALUES (?1, 5, 'some text', 1.5)",
+    );
+}
+
+#[turso_macros::divan_bench_single_call]
+fn insert_row_returning(bencher: Bencher) {
+    bench_row_statement(
+        bencher,
+        "INSERT INTO t(a, b, c, d) VALUES (?1, 5, 'some text', 1.5) RETURNING id",
+    );
+}
+
+#[turso_macros::divan_bench_single_call]
+fn update_row(bencher: Bencher) {
+    bench_row_statement(bencher, "UPDATE t SET b = b + 1 WHERE id = ?1");
+}
+
+#[turso_macros::divan_bench_single_call]
+fn update_row_returning(bencher: Bencher) {
+    bench_row_statement(bencher, "UPDATE t SET b = b + 1 WHERE id = ?1 RETURNING b");
+}
+
+/// The row conflicts with a row on the primary key.
+#[turso_macros::divan_bench_single_call]
+fn upsert_row(bencher: Bencher) {
+    bench_row_statement(
+        bencher,
+        "INSERT INTO t(id, b) VALUES (?1, 1) ON CONFLICT(id) DO UPDATE SET b = b + excluded.b",
+    );
+}
+
+#[turso_macros::divan_bench_single_call]
+fn delete_row(bencher: Bencher) {
+    bench_row_statement(bencher, "DELETE FROM t WHERE id = ?1");
+}
+
 const INDEXES: &[&str] = &["CREATE INDEX t_a ON t(a)", "CREATE INDEX t_c ON t(c)"];
 
 /// Measures `sql` on a database with [TABLE] and the result of `setup`.
@@ -157,6 +199,24 @@ fn bench_statement(bencher: Bencher, setup: &[&str], sql: &str) {
         .with_inputs(|| prepare_statement(setup, sql))
         .bench_local_values(|mut statement| {
             black_box(&mut statement).run_ignore_rows().unwrap();
+            // The statement and its database are dropped after the measurement.
+            statement
+        });
+}
+
+/// Measures 200 executions of `sql` in one transaction on a database with
+/// [TABLE]. `?1` is the rowid of another row each time.
+fn bench_row_statement(bencher: Bencher, sql: &str) {
+    bencher
+        .with_inputs(|| prepare_statement(&["BEGIN"], sql))
+        .bench_local_values(|mut statement| {
+            for i in 1..=200 {
+                statement
+                    .bind_at(1.try_into().unwrap(), Value::from_i64(i * 7))
+                    .unwrap();
+                black_box(&mut statement).run_ignore_rows().unwrap();
+                statement.reset().unwrap();
+            }
             // The statement and its database are dropped after the measurement.
             statement
         });
