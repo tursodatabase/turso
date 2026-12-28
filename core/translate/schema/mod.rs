@@ -2124,6 +2124,8 @@ fn check_key_columns(
     Ok(())
 }
 
+/// The text of the new table for `sqlite_schema`. As in SQLite, it has no
+/// IF NOT EXISTS and no schema name.
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {
     let args = vtab
         .args
@@ -2131,11 +2133,6 @@ fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImp
         .map(|arg| arg.to_string())
         .collect::<Vec<String>>()
         .join(", ");
-    let if_not_exists = if vtab.if_not_exists {
-        "IF NOT EXISTS "
-    } else {
-        ""
-    };
     let module_args = vtab
         .args
         .iter()
@@ -2152,9 +2149,8 @@ fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImp
         "()"
     };
     format!(
-        "CREATE VIRTUAL TABLE {} {} USING {}{}\n /*{}{}*/",
+        "CREATE VIRTUAL TABLE {} USING {}{}\n /*{}{}*/",
         vtab.tbl_name.name.as_ident(),
-        if_not_exists,
         vtab.module_name.as_ident(),
         if args.is_empty() {
             String::new()

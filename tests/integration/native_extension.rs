@@ -1852,6 +1852,43 @@ fn create_virtual_table_writes_to_the_database_that_its_name_names() {
 }
 
 #[test]
+fn create_virtual_table_if_not_exists_creates_a_new_table() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "row_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(vec![(1, 4)])),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    for db in ["main", "temp"] {
+        // The second statement finds the table of the first one.
+        for _ in 0..2 {
+            conn.execute(format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS {db}.fresh USING row_store(a, b)"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            query(&format!("SELECT value FROM {db}.fresh")),
+            vec![vec![Value::from_i64(4)]]
+        );
+        // Like SQLite, the stored text has no IF NOT EXISTS and no schema name.
+        assert_eq!(
+            query(&format!("SELECT sql FROM {db}.sqlite_schema")),
+            vec![vec![Value::build_text(
+                "CREATE VIRTUAL TABLE fresh USING row_store(a, b)\n \
+                 /*fresh(value INTEGER, lower_bound INTEGER HIDDEN)*/"
+            )]]
+        );
+    }
+}
+
+#[test]
 fn create_virtual_table_checks_its_name_as_create_table_does() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
