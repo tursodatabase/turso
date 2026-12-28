@@ -5275,7 +5275,18 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
             self.altered_database_id,
         );
         if !exists {
-            self.missing = Some(name.name.as_str().to_string());
+            // As in SQLite, the error names the database of the name: its
+            // database name, or the database of a trigger outside temp,
+            // whose names SQLite reads in that database.
+            let database = match &name.namespace {
+                Some(database) => Some(database.as_str().to_string()),
+                None if self.trigger_database_id == crate::TEMP_DB_ID => None,
+                None => self.resolver.namespace_name(self.trigger_database_id),
+            };
+            self.missing = Some(match database {
+                Some(database) => format!("{database}.{}", name.name.as_str()),
+                None => name.name.as_str().to_string(),
+            });
         }
         Ok(())
     }

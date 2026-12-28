@@ -2764,6 +2764,46 @@ expect error {
     error in trigger g: no such table: q
 }
 
+# As in SQLite, the error names the database of the missing table: the
+# database of a trigger outside temp, whose names SQLite reads in that
+# database. A TEMP trigger reads its names in all databases, so its error
+# names only the table.
+test alter-table-refuses-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
+test alter-table-rename-to-refuses-trigger-that-reads-a-dropped-table-after-in {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 IN q; END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
+test alter-table-rename-column-refuses-trigger-that-reads-a-dropped-table-in-from {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(z);
+    CREATE TABLE q(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT * FROM q; END;
+    DROP TABLE q;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger g: no such table: main.q
+}
+
 # As in SQLite, DROP COLUMN checks the upsert of an INSERT of a trigger: its
 # conflict target and the SET and WHERE of its DO UPDATE. They read the
 # columns of the table of the INSERT, of the row `excluded`, and NEW and OLD.
@@ -5326,7 +5366,7 @@ test alter-table-rename-to-refuses-trigger-with-a-dropped-table-that-a-read-cte-
     ALTER TABLE t RENAME TO t2;
 }
 expect error {
-    error in trigger g: no such table: (main\.)?q
+    error in trigger g: no such table: main.q
 }
 
 # The check walks each part of a trigger once, so that it stays fast with
