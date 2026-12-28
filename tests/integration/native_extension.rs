@@ -2223,6 +2223,146 @@ fn transaction_end_does_not_call_a_dropped_virtual_table() {
     }
 }
 
+/// SQLite refuses to destroy a virtual table that has an open cursor, but an
+/// open statement on another table does not stop the DROP.
+#[test]
+fn drop_table_of_a_virtual_table_fails_while_a_statement_reads_it() {
+    for db in ["main", "temp"] {
+        for in_transaction in [false, true] {
+            let case = format!("{db} {in_transaction}");
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+                "native_store",
+                VTabKind::VirtualTable,
+                RowsModule {
+                    queue: queue.clone(),
+                    rows: Arc::new(Mutex::new(vec![(1, 13), (2, 27)])),
+                    events: events.clone(),
+                    writable: true,
+                },
+            ));
+            conn.execute(format!("CREATE VIRTUAL TABLE {db}.v0 USING native_store"))
+                .unwrap();
+            conn.execute(format!("ALTER TABLE {db}.v0 RENAME TO v"))
+                .unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+            events.lock().clear();
+            let drop_v = format!("DROP TABLE {db}.v");
+            if in_transaction {
+                conn.execute("BEGIN").unwrap();
+            }
+
+            let mut reader = conn.prepare(format!("SELECT value FROM {db}.v")).unwrap();
+            let first = finish(&queue, || {
+                Ok(match reader.step()? {
+                    StepResult::Row => IOResult::Done(reader.row().unwrap().get_value(0).clone()),
+                    StepResult::IO => IOResult::IO(reader.take_io_completions().unwrap()),
+                    other => panic!("unexpected step result {other:?}"),
+                })
+            });
+            assert_eq!(first, Value::from_i64(13), "{case}");
+            let err = conn.execute(&drop_v).unwrap_err();
+            assert!(matches!(err, LimboError::TableLocked), "{case}: {err}");
+            assert!(events.lock().is_empty(), "{case}");
+            assert_eq!(
+                collect(&mut reader, &queue),
+                vec![vec![Value::from_i64(27)]],
+                "{case}"
+            );
+
+            // The first reader is done but not reset, and the second reads another table.
+            let mut other = conn.prepare("SELECT x FROM t").unwrap();
+            assert!(matches!(other.step().unwrap(), StepResult::Row));
+            conn.execute(&drop_v).unwrap();
+            assert_eq!(*events.lock(), vec!["destroy"], "{case}");
+            assert_eq!(
+                collect(&mut other, &queue),
+                vec![vec![Value::from_i64(2)]],
+                "{case}"
+            );
+            if in_transaction {
+                conn.execute("COMMIT").unwrap();
+            }
+            let names = conn
+                .prepare(format!(
+                    "SELECT name FROM {db}.sqlite_schema WHERE name = 'v'"
+                ))
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert!(names.is_empty(), "{case}");
+        }
+    }
+}
+
+/// SQLite counts only the cursors of the connection that runs the DROP. A
+/// reader of another connection keeps its snapshot and reads its other rows.
+#[test]
+fn drop_table_of_a_virtual_table_ignores_the_readers_of_other_connections() {
+    for end in [None, Some("COMMIT"), Some("ROLLBACK")] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+            "native_store",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(vec![(1, 13), (2, 27)])),
+                events: events.clone(),
+                writable: true,
+            },
+        ));
+        writer
+            .execute("CREATE VIRTUAL TABLE v USING native_store")
+            .unwrap();
+        let other = writer
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let start_reader = |conn: &Arc<Connection>| {
+            let mut reader = conn.prepare("SELECT value FROM v").unwrap();
+            let first = finish(&queue, || {
+                Ok(match reader.step()? {
+                    StepResult::Row => IOResult::Done(reader.row().unwrap().get_value(0).clone()),
+                    StepResult::IO => IOResult::IO(reader.take_io_completions().unwrap()),
+                    other => panic!("unexpected step result {other:?}"),
+                })
+            });
+            assert_eq!(first, Value::from_i64(13), "{end:?}");
+            reader
+        };
+        let mut other_reader = start_reader(&other);
+
+        // The connection still refuses the DROP for a reader of its own.
+        let own_reader = start_reader(&writer);
+        let err = writer.execute("DROP TABLE v").unwrap_err();
+        assert!(matches!(err, LimboError::TableLocked), "{end:?}: {err}");
+        drop(own_reader);
+
+        if end.is_some() {
+            writer.execute("BEGIN").unwrap();
+        }
+        writer.execute("DROP TABLE v").unwrap();
+        assert_eq!(*events.lock(), vec!["destroy"], "{end:?}");
+        assert_eq!(
+            collect(&mut other_reader, &queue),
+            vec![vec![Value::from_i64(27)]],
+            "{end:?}"
+        );
+        if let Some(end) = end {
+            writer.execute(end).unwrap();
+        }
+        let names = writer
+            .prepare("SELECT name FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(names.is_empty(), end != Some("ROLLBACK"), "{end:?}");
+    }
+}
+
 /// A write to a virtual table needs a statement journal, also for one row,
 /// because the module can fail on each row. SQLite calls sqlite3MayAbort()
 /// for each write to a virtual table.
@@ -2534,6 +2674,7 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
     assert_drop_after_rolled_back_drop_destroys_once(&conn, &queue, "c_store_module", || {
         C_STORE_DESTROYS.with(|count| count.get())
     });
+    assert_drop_fails_while_a_statement_reads(&conn);
 }
 
 #[test]
@@ -2678,6 +2819,24 @@ fn c_and_native_tables_share_cursor_dispatch() {
             vec![Value::from_i64(2), Value::from_i64(17), Value::from_i64(17),],
         ]
     );
+}
+
+fn assert_drop_fails_while_a_statement_reads(conn: &Arc<Connection>) {
+    conn.execute("CREATE VIRTUAL TABLE read_by_statement USING c_store_module")
+        .unwrap();
+    conn.execute("INSERT INTO read_by_statement VALUES (4), (17)")
+        .unwrap();
+    let destroyed = C_STORE_DESTROYS.get();
+    let mut reader = conn.prepare("SELECT value FROM read_by_statement").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    let err = conn.execute("DROP TABLE read_by_statement").unwrap_err();
+    assert!(matches!(err, LimboError::TableLocked), "{err}");
+    assert_eq!(C_STORE_DESTROYS.get(), destroyed);
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    assert!(matches!(reader.step().unwrap(), StepResult::Done));
+    // The reader is done but not reset, so it does not stop the DROP.
+    conn.execute("DROP TABLE read_by_statement").unwrap();
+    assert_eq!(C_STORE_DESTROYS.get(), destroyed + 1);
 }
 
 fn assert_connects_again_after_rolled_back_drop(

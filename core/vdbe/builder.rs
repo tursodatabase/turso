@@ -2820,6 +2820,10 @@ impl ProgramBuilder {
             .insns
             .iter()
             .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
+        let destroys_virtual_table = self
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::VDestroy { .. }));
 
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could
@@ -2869,6 +2873,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            destroys_virtual_table,
             statement_times_at_compile: self.statement_times_at_compile,
         };
         Ok(prepared)

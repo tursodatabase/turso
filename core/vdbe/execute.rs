@@ -4147,6 +4147,15 @@ fn op_transaction_inner(
                 // part of its parent's DROP, which already passed these checks.
                 // The counts are released if this instruction fails or returns
                 // busy, so a DROP waiting on a lock does not block readers.
+                //
+                // A virtual table has no b-tree, so only a cursor on the table
+                // itself refuses its DROP, as in SQLite's sqlite3VtabCallDestroy.
+                // A cursor of another connection does not count there either.
+                // This also applies to a nested statement, because a module can
+                // run a DROP of the table that calls it.
+                if program.destroys_virtual_table && destroys_open_virtual_table(program, &conn) {
+                    return Err(LimboError::TableLocked.into());
+                }
                 if !conn.is_nested_stmt() && !state.is_active_read {
                     let other_readers = conn.n_active_read_statements.load(Ordering::SeqCst);
                     let other_destroyers = conn.n_active_destroy_statements.load(Ordering::SeqCst);
@@ -4155,7 +4164,7 @@ fn op_transaction_inner(
                     }
                     conn.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
                     state.is_active_read = true;
-                    if program.destroys_btree {
+                    if program.destroys_btree || program.destroys_virtual_table {
                         conn.n_active_destroy_statements
                             .fetch_add(1, Ordering::SeqCst);
                         state.is_active_destroy = true;
@@ -4700,6 +4709,16 @@ fn op_transaction_inner(
             }
         }
     }
+}
+
+/// Whether a statement of `connection` has a cursor open on a virtual table
+/// that `program` destroys.
+fn destroys_open_virtual_table(program: &Program, connection: &Connection) -> bool {
+    program.insns.iter().any(|insn| match insn {
+        Insn::VDestroy { db, table_name } => virtual_table_to_destroy(connection, *db, table_name)
+            .is_some_and(|vtab| connection.open_vtab_cursors.lock().contains(&vtab.id())),
+        _ => false,
+    })
 }
 
 /// As in SQLite, the table is found by its name in the schema of its

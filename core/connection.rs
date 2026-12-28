@@ -780,7 +780,8 @@ pub struct Connection {
     /// SQLite's `db->nVdbeRead`.
     pub(crate) n_active_read_statements: AtomicI32,
     /// How many of `n_active_read_statements` free a b-tree
-    /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
+    /// (`PreparedProgram::destroys_btree`) or destroy a virtual table
+    /// (`PreparedProgram::destroys_virtual_table`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
@@ -795,6 +796,10 @@ pub struct Connection {
     /// None until the first virtual table transaction, because most
     /// connections use no virtual table module with transactions.
     pub(crate) vtab_txn_states: RwLock<Option<Box<VirtualTablesById>>>,
+    /// The table id of each open cursor of this connection on a table of an
+    /// extension module. SQLite counts the same cursors in `sqlite3_vtab.nRef`,
+    /// which also belongs to one connection.
+    pub(crate) open_vtab_cursors: Mutex<Vec<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -1011,6 +1016,7 @@ impl Connection {
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(None),
+            open_vtab_cursors: Mutex::new(Vec::new()),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),

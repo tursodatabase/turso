@@ -293,7 +293,8 @@ impl VirtualTable {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
             }
             VirtualTableType::External(table) => Ok(VirtualTableCursor::new_external(
-                table.open(conn, self.vtab_id)?,
+                table.open(conn.clone(), self.vtab_id)?,
+                OpenVirtualTable::new(conn, self.vtab_id),
             )),
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
@@ -414,6 +415,8 @@ pub struct VirtualTableCursor {
     /// cursor in. The cursor keeps it, so that a filter for each row of an
     /// outer loop does not allocate.
     filter_args: crate::alloc::Vec<Value>,
+    /// Refuses a DROP of the table of an extension module while the cursor exists.
+    _open_table: Option<OpenVirtualTable>,
 }
 
 crate::assert::assert_send_sync!(VirtualTableCursor);
@@ -424,14 +427,16 @@ impl VirtualTableCursor {
             inner: VirtualTableCursorInner::Pragma(Box::new(cursor)),
             null_flag: false,
             filter_args: TursoAllocExt::new(),
+            _open_table: None,
         }
     }
 
-    fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
+    fn new_external(cursor: crate::ext::ExtensionCursor, open_table: OpenVirtualTable) -> Self {
         Self {
             inner: VirtualTableCursorInner::External(cursor),
             null_flag: false,
             filter_args: TursoAllocExt::new(),
+            _open_table: Some(open_table),
         }
     }
 
@@ -440,6 +445,7 @@ impl VirtualTableCursor {
             inner: VirtualTableCursorInner::Internal(cursor),
             null_flag: false,
             filter_args: TursoAllocExt::new(),
+            _open_table: None,
         }
     }
 
@@ -448,6 +454,7 @@ impl VirtualTableCursor {
             inner: VirtualTableCursorInner::Function(Box::new(cursor)),
             null_flag: false,
             filter_args: TursoAllocExt::new(),
+            _open_table: None,
         }
     }
 
@@ -613,6 +620,30 @@ fn copy_values(registers: &[Register]) -> crate::Result<crate::alloc::Vec<Value>
         values.try_push(register.get_value().try_clone()?)?;
     }
     Ok(values)
+}
+
+/// The entry of an open cursor in [`Connection::open_vtab_cursors`].
+struct OpenVirtualTable {
+    connection: Arc<Connection>,
+    vtab_id: u64,
+}
+
+impl OpenVirtualTable {
+    fn new(connection: Arc<Connection>, vtab_id: u64) -> Self {
+        connection.open_vtab_cursors.lock().push(vtab_id);
+        Self {
+            connection,
+            vtab_id,
+        }
+    }
+}
+
+impl Drop for OpenVirtualTable {
+    fn drop(&mut self) {
+        let mut open = self.connection.open_vtab_cursors.lock();
+        let index = open.iter().position(|id| *id == self.vtab_id);
+        open.swap_remove(index.expect("an open cursor has an entry in its connection"));
+    }
 }
 
 #[derive(Debug)]
