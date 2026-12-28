@@ -1340,6 +1340,155 @@ fn steps_of_the_catalog_run_after_the_engine_steps_at_open_and_at_reload() {
     assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false, true]);
 }
 
+/// A catalog that stores what SQLite's stores, and notes each stored row that it adds to
+/// a schema, and each time it builds the views and the indexes.
+struct NotesStoredRows {
+    notes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for NotesStoredRows {
+    fn add_stored_row(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        row: &turso_core::StoredSchemaRow<'_>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: &mut turso_core::schema::UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        self.notes
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", row.kind, row.name));
+        turso_core::SqliteCatalog.add_stored_row(
+            schema,
+            row,
+            syms,
+            unbuilt,
+            resolve_attached_db,
+            dialect,
+        )
+    }
+
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: turso_core::schema::UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<turso_core::schema::StoredBindFailure>,
+    ) -> Result<()> {
+        self.notes.lock().unwrap().push("build".to_string());
+        turso_core::SqliteCatalog.build_views_and_indexes(
+            schema,
+            dialect,
+            syms,
+            unbuilt,
+            mvcc_enabled,
+            bind,
+        )
+    }
+}
+
+/// Each read of stored schema rows gives the rows to the catalog of the dialect: the
+/// statement that stores a row, a reload of the schema, and the open of a database.
+#[test]
+fn each_read_of_stored_schema_rows_goes_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    let take_notes = || std::mem::take(&mut *notes.lock().unwrap());
+
+    {
+        let (_db, conn) = open();
+        // The open of a new database has no row.
+        assert_eq!(take_notes(), ["build"]);
+
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        assert_eq!(take_notes(), ["table t", "build"]);
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        assert_eq!(take_notes(), ["index i", "build"]);
+
+        conn.force_reparse_schema_without_publish().unwrap();
+        assert_eq!(take_notes(), ["table t", "index i", "build"]);
+        conn.close().unwrap();
+    }
+
+    let (_db, conn) = open();
+    assert_eq!(take_notes(), ["table t", "index i", "build"]);
+    let mut stmt = conn.prepare("SELECT count(*) FROM t INDEXED BY i").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// MVCC log recovery gives each row of each schema that it builds to the catalog of the
+/// dialect, and not to the catalog of SQLite.
+#[test]
+fn mvcc_recovery_gives_each_stored_row_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows-mvcc-recovery.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    {
+        let (_db, conn) = open();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    notes.lock().unwrap().clear();
+
+    let (_db, conn) = open();
+    let notes: Vec<String> = std::mem::take(&mut *notes.lock().unwrap())
+        .into_iter()
+        .filter(|note| !note.contains("__turso_internal_"))
+        .collect();
+    // The database file has only internal rows, and the open reads it two times. Recovery
+    // adds the last five notes: the log has a transaction with the table, and then a
+    // transaction with the table and the index.
+    assert_eq!(
+        notes,
+        ["build", "build", "table t", "build", "table t", "index i", "build"]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
 /// A catalog that stores what SQLite's stores, and notes the rows of each schema that
 /// it builds.
 struct NotesSchemaBuilds {

@@ -14762,12 +14762,15 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     };
                     let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
-                        schema.handle_schema_row(
-                            &row.ty,
-                            &row.name,
-                            &row.tbl_name,
-                            row.root_page,
-                            row.sql.as_deref(),
+                        dialect.catalog().add_stored_row(
+                            schema,
+                            &crate::dialect::StoredSchemaRow {
+                                kind: &row.ty,
+                                name: &row.name,
+                                table_name: &row.tbl_name,
+                                root_page: row.root_page,
+                                definition: row.sql.as_deref(),
+                            },
                             &syms,
                             &mut unbuilt,
                             &attached_resolver,
@@ -14786,7 +14789,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     if let Some(cookie) = temp_schema_cookie {
                         schema.schema_version = cookie;
                     }
-                    schema.populate_views_then_indices(
+                    dialect.catalog().build_views_and_indexes(
+                        schema,
                         &dialect,
                         &syms,
                         unbuilt,

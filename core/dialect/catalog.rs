@@ -3,7 +3,8 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
-use crate::dialect::SchemaStateRow;
+use crate::dialect::{Dialect, SchemaStateRow};
+use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
     schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
@@ -18,7 +19,7 @@ use crate::{
     util::renamed_automatic_index_name,
     vdbe::{builder::ProgramBuilder, insn::Insn},
     vtab::VirtualTable,
-    Connection, LimboError, Result, Value, MAIN_DB_ID,
+    Connection, LimboError, Result, SymbolTable, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
 
@@ -67,6 +68,37 @@ pub trait Catalog: Send + Sync {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         Vec::new()
     }
+
+    /// Adds the object that `row` describes to `schema`. Each read of stored schema rows
+    /// calls it for each row: the open of a database, a reload of the schema, and the
+    /// statement that just stored the row, such as `CREATE TABLE`. An object that needs
+    /// other rows first, such as an index or a view, goes to `unbuilt`, and
+    /// [`Catalog::build_views_and_indexes`] builds it later. `resolve_attached_db` gives
+    /// the id of the attached database that a name is for. `dialect` is the dialect of
+    /// the database. It must not run SQL.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &StoredSchemaRow<'_>,
+        syms: &SymbolTable,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()>;
+
+    /// Builds the objects that [`Catalog::add_stored_row`] put in `unbuilt`, when all
+    /// rows are read. `mvcc_enabled` says that the rows can lack an automatic index of a
+    /// table. With `bind` it also binds the expressions that the schema stores, and
+    /// `bind` says who gets the error. It must not run SQL.
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut Schema,
+        dialect: &crate::sync::Arc<dyn Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()>;
 
     /// The tables that hold the rows of this catalog that a schema needs before its other
     /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for

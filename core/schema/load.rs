@@ -326,16 +326,20 @@ impl LoadStep for SchemaRows {
         if !self.part.has(self.conn.db.dialect().as_ref(), ty, name) {
             return Ok(());
         }
-        Schema::try_make_mut(&mut load.schema)?.handle_schema_row(
-            ty,
-            name,
-            table_name,
-            root_page,
-            sql,
+        let dialect = self.conn.db.dialect();
+        dialect.catalog().add_stored_row(
+            Schema::try_make_mut(&mut load.schema)?,
+            &crate::dialect::StoredSchemaRow {
+                kind: ty,
+                name,
+                table_name,
+                root_page,
+                definition: sql,
+            },
             &self.conn.syms.read(),
             unbuilt,
             &attached_database_id,
-            self.conn.db.dialect().as_ref(),
+            dialect.as_ref(),
         )
     }
 }
@@ -602,12 +606,14 @@ impl LoadStep for ViewsAndIndexes {
             .unbuilt
             .take()
             .expect("views and indexes are built once");
-        Schema::try_make_mut(&mut load.schema)?.populate_views_then_indices(
-            &self.conn.db.dialect(),
+        let dialect = self.conn.db.dialect();
+        dialect.catalog().build_views_and_indexes(
+            Schema::try_make_mut(&mut load.schema)?,
+            &dialect,
             &self.conn.syms.read(),
             unbuilt,
             self.conn.mv_store().is_some(),
-            StoredBindFailure::of_load(self.conn.db.dialect().as_ref()),
+            StoredBindFailure::of_load(dialect.as_ref()),
         )?;
         Ok(None)
     }
