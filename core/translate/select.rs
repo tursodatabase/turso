@@ -47,6 +47,7 @@ use crate::HashSet;
 use crate::{vdbe::builder::ProgramBuilder, Result};
 use compact_str::CompactString;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 #[turso_macros::trace_stack]
 pub(super) fn translate_select(
@@ -2567,9 +2568,12 @@ fn replace_column_number_with_copy_of_column_expr(
 
 /// Resolves a compound SELECT ORDER BY term to a 0-based result column index.
 /// `root` is the root scope of the query, which a term binds in.
+/// `arm_columns` keeps the result columns of each SELECT of `all_plans` as a
+/// term compares with them, for all the terms of the ORDER BY.
 fn resolve_compound_order_by_expr(
     expr: &ast::Expr,
     all_plans: &[&SelectPlan],
+    arm_columns: &[CompoundArmColumns],
     root: &BindScope,
     resolver: &Resolver,
     term_number: usize,
@@ -2584,8 +2588,14 @@ fn resolve_compound_order_by_expr(
         // reference and carry the collation so it overrides the referenced
         // column's own collation when the compound result is sorted.
         ast::Expr::Collate(inner, collation_name) if !first_arm_name => {
-            let (col_idx, _) =
-                resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
+            let (col_idx, _) = resolve_compound_order_by_expr(
+                inner,
+                all_plans,
+                arm_columns,
+                root,
+                resolver,
+                term_number,
+            )?;
             let collation = TextCollation::new(collation_name.as_str())?;
             return Ok((col_idx, Some(CollationSeq::Text(collation))));
         }
@@ -2595,6 +2605,7 @@ fn resolve_compound_order_by_expr(
             return resolve_compound_order_by_expr(
                 &exprs[0],
                 all_plans,
+                arm_columns,
                 root,
                 resolver,
                 term_number,
@@ -2626,7 +2637,7 @@ fn resolve_compound_order_by_expr(
         }
     }
 
-    for plan in all_plans {
+    for (plan, arm_columns) in all_plans.iter().zip(arm_columns) {
         // As SQLite's resolveAsName, a bare name matches the alias of a
         // result column: an AS alias, or the name that a `*` gives its
         // column. Else the name resolves in the FROM clause of the SELECT, as
@@ -2654,7 +2665,6 @@ fn resolve_compound_order_by_expr(
             .bound_clauses
             .as_ref()
             .map_or(&[][..], |clauses| clauses.result_in_list_rules.as_slice());
-        let column_in_list_rules = |index: usize| in_list_rules.get(index).map(Vec::as_slice);
         // A bind error means only that the term is not an expression of this
         // arm. SQLite suppresses the error too (resolveOrderByTermToExprList
         // sets db->suppressErr) and tries the next arm, and reports that the
@@ -2665,17 +2675,9 @@ fn resolve_compound_order_by_expr(
         as_sqlite_parse_tree(&mut bound_expr, None, resolver)?;
         // An alias stands for its result column as SQLite's parser built it.
         let alias_columns = if first_arm_name {
-            Vec::new()
+            &[][..]
         } else {
-            plan.result_columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    let mut column = column.clone();
-                    as_sqlite_parse_tree(&mut column.expr, column_in_list_rules(index), resolver)?;
-                    Ok(column)
-                })
-                .collect::<Result<Vec<_>>>()?
+            arm_columns.alias_columns(plan, in_list_rules, resolver)?
         };
         let mut table_references = plan.table_references.clone();
         // The term is only compared with the result columns, so the error
@@ -2701,7 +2703,7 @@ fn resolve_compound_order_by_expr(
             // stands for the expression of that column. So `x+1` is `a+1` in
             // `SELECT a AS x, a+1 FROM t`. The term is only compared with the
             // result columns, so a subquery in the column is not copied.
-            term_scope.aliases = &alias_columns;
+            term_scope.aliases = alias_columns;
             term_scope.aliases_before_columns = false;
             term_scope.alias_is_result_column = true;
         }
@@ -2715,13 +2717,15 @@ fn resolve_compound_order_by_expr(
         {
             continue;
         }
-        for (index, result_column) in plan.result_columns.iter().enumerate() {
-            if term_is_result_column(
-                &bound_expr,
-                &result_column.expr,
-                column_in_list_rules(index),
-                resolver,
-            )? {
+        // As SQLite's sqlite3ExprCompare decides it, which compares the
+        // operands in the order written, so `a+1` is not `1+a`.
+        as_sqlite_tree(&mut bound_expr)?;
+        for index in 0..plan.result_columns.len() {
+            let trees = arm_columns.trees(plan, index, in_list_rules, resolver)?;
+            if trees
+                .iter()
+                .any(|tree| exprs_are_same_as_written(&bound_expr, tree))
+            {
                 return Ok((index, None));
             }
         }
@@ -2733,34 +2737,92 @@ fn resolve_compound_order_by_expr(
     );
 }
 
-/// Whether the bound compound ORDER BY term `term` is the expression of the
-/// result column `column`, as SQLite's sqlite3ExprCompare decides it. It
-/// compares the operands in the order written, so `a+1` is not `1+a`.
-/// `term` must have the tree of SQLite's parser, see [as_sqlite_parse_tree].
-/// `column_in_list_rules` are the rules of the IN lists of `column` as
-/// written, see [in_list_rules].
-fn term_is_result_column(
-    term: &ast::Expr,
-    column: &ast::Expr,
-    column_in_list_rules: Option<&[bool]>,
-    resolver: &Resolver,
-) -> Result<bool> {
-    let mut term = term.clone();
-    as_sqlite_tree(&mut term)?;
-    // A COLLATE of the result column does not keep the term from matching it.
-    for column in [column, skip_parens_and_collate(column)] {
-        let mut column = column.clone();
-        as_sqlite_parse_tree(&mut column, column_in_list_rules, resolver)?;
-        as_sqlite_tree(&mut column)?;
-        if exprs_are_same_as_written(&term, &column) {
-            return Ok(true);
+/// The result columns of a SELECT of a compound, as the terms of a compound
+/// ORDER BY compare with them. Each term needs them, so they are made once,
+/// when a term first needs them, and not once for each term.
+struct CompoundArmColumns {
+    /// The result columns as SQLite's parser built them, which an alias
+    /// stands for.
+    alias_columns: OnceCell<Vec<ResultSetColumn>>,
+    /// For each result column, the trees that a bound term must be to name
+    /// the column, see [Self::trees].
+    trees: Vec<OnceCell<[ast::Expr; 2]>>,
+}
+
+impl CompoundArmColumns {
+    fn new(plan: &SelectPlan) -> Self {
+        Self {
+            alias_columns: OnceCell::new(),
+            trees: plan
+                .result_columns
+                .iter()
+                .map(|_| OnceCell::new())
+                .collect(),
         }
     }
-    Ok(false)
+
+    /// The result columns of `plan` as SQLite's parser built them.
+    /// `in_list_rules` are the rules of their IN lists as written, see
+    /// [in_list_rules].
+    fn alias_columns(
+        &self,
+        plan: &SelectPlan,
+        in_list_rules: &[Vec<bool>],
+        resolver: &Resolver,
+    ) -> Result<&[ResultSetColumn]> {
+        if let Some(columns) = self.alias_columns.get() {
+            return Ok(columns);
+        }
+        let columns = plan
+            .result_columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let mut column = column.clone();
+                as_sqlite_parse_tree(
+                    &mut column.expr,
+                    in_list_rules.get(index).map(Vec::as_slice),
+                    resolver,
+                )?;
+                Ok(column)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self.alias_columns.get_or_init(|| columns))
+    }
+
+    /// The trees that a bound compound ORDER BY term, in the tree of
+    /// [as_sqlite_tree], must be to name the result column `index` of `plan`,
+    /// as SQLite's sqlite3ExprCompare decides it: the tree of the column, and
+    /// the tree of the column without its parentheses and COLLATE, because a
+    /// COLLATE of the result column does not keep the term from matching it.
+    fn trees(
+        &self,
+        plan: &SelectPlan,
+        index: usize,
+        in_list_rules: &[Vec<bool>],
+        resolver: &Resolver,
+    ) -> Result<&[ast::Expr; 2]> {
+        if let Some(trees) = self.trees[index].get() {
+            return Ok(trees);
+        }
+        let column = &plan.result_columns[index].expr;
+        let tree = |column: &ast::Expr| -> Result<ast::Expr> {
+            let mut column = column.clone();
+            as_sqlite_parse_tree(
+                &mut column,
+                in_list_rules.get(index).map(Vec::as_slice),
+                resolver,
+            )?;
+            as_sqlite_tree(&mut column)?;
+            Ok(column)
+        };
+        let trees = [tree(column)?, tree(skip_parens_and_collate(column))?];
+        Ok(self.trees[index].get_or_init(|| trees))
+    }
 }
 
 /// Makes `expr` the tree that SQLite binds for it where that tree differs
-/// from the tree of Turso, so that [term_is_result_column] compares what
+/// from the tree of Turso, so that a compound ORDER BY term compares what
 /// sqlite3ExprCompare compares. A column that is an alias of the rowid is the
 /// rowid of its table, as lookupName in resolve.c binds it. So `id` and
 /// `rowid` are the same expression when `id` is the INTEGER PRIMARY KEY of
@@ -3191,12 +3253,22 @@ fn resolve_compound_order_by(
     if order_by.is_empty() {
         return Ok(None);
     }
+    let arm_columns: Vec<CompoundArmColumns> = plans
+        .iter()
+        .map(|plan| CompoundArmColumns::new(plan))
+        .collect();
     order_by
         .iter()
         .enumerate()
         .map(|(index, term)| {
-            let (column, collation) =
-                resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
+            let (column, collation) = resolve_compound_order_by_expr(
+                &term.expr,
+                plans,
+                &arm_columns,
+                root,
+                resolver,
+                index + 1,
+            )?;
             Ok((
                 column,
                 term.order.unwrap_or(ast::SortOrder::Asc),
