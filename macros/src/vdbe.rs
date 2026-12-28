@@ -27,6 +27,7 @@
 //!         | "insert" "into" rust "values" "(" exprs ")" [ "uncounted" ] ";"
 //!         | "update" name "to" "(" exprs ")" [ "uncounted" ] ";"
 //!         | insn ";"
+//!         | "emit" "(" rust_closure ")" ";"
 //!         | rust ";"
 //! target := name [ "[" rust_expr "]" ]
 //! exprs  := expr ( "," expr )*
@@ -42,7 +43,7 @@
 //!         | "emit" "(" rust_closure ")"
 //!         | [ "!" ] insn
 //!         | rust | "{" rust_expr "}" | "(" expr ")"
-//! insn   := "Insn" "::" name "{" field ( "," field )* "}"
+//! insn   := "Insn" "::" name [ "{" field ( "," field )* "}" ]
 //! field  := name [ ":" ( "_" | target | rust_expr ) ]
 //! rust   := "&"* path ( "." member | "(" rust_args ")" | "[" rust_expr "]" )*
 //! ```
@@ -100,7 +101,14 @@
 //! returns `Result<usize>`, the register of the value. With
 //! `emit(|program, dest| ..)` it returns `Result<()>` and computes the value
 //! into the register `dest`. Use them for an emitter that is not written in
-//! the language. The Rust code is a `move` closure.
+//! the language. The Rust code is a `move` closure. As a statement,
+//! `emit(|program| ..);` gives no value, and the Rust code returns
+//! `Result<()>`.
+//!
+//! Conditions that Rust knows. A Rust `bool` in `{ }` is a condition that
+//! is known when the code is built: `if {has_index} { .. }`. The program
+//! gets only the block that runs, and no jump. In `&&` and `||`, such a
+//! condition removes itself or the other side.
 //!
 //! Rows. `insert` adds a row with a new rowid to the table of a cursor.
 //! `update` stores new column values in the current row of a loop, and
@@ -300,6 +308,8 @@ enum Stmt {
     },
     /// One instruction that has no hole.
     Insn(InsnLiteral),
+    /// Rust code that emits instructions of its own.
+    Emit(syn::ExprClosure),
     Insert {
         cursor: RustValue,
         values: Vec<Expr>,
@@ -423,6 +433,20 @@ impl Parse for Stmt {
             let value = input.parse()?;
             input.parse::<Token![;]>()?;
             Ok(Self::Store { register, value })
+        } else if input.peek(kw::emit) && input.peek2(token::Paren) {
+            input.parse::<kw::emit>()?;
+            let content;
+            parenthesized!(content in input);
+            let mut closure: syn::ExprClosure = content.parse()?;
+            closure.capture = Some(Token![move](closure.or1_token.span));
+            if closure.inputs.len() != 1 {
+                return Err(syn::Error::new_spanned(
+                    &closure.inputs,
+                    "expected `|program|`: Rust code that is a statement emits instructions and gives no value",
+                ));
+            }
+            input.parse::<Token![;]>()?;
+            Ok(Self::Emit(closure))
         } else if InsnLiteral::starts(input) {
             let insn: InsnLiteral = input.parse()?;
             if let Some(hole) = insn.holes().next() {
@@ -587,6 +611,9 @@ impl Stmt {
                 let insn = insn.generate();
                 quote!(__code.push(#tree::Stmt::Insn(#insn));)
             }
+            Self::Emit(closure) => {
+                quote!(__code.push(#tree::Stmt::Emit(#tree::EmitCode::new(#closure)));)
+            }
             Self::Insert {
                 cursor,
                 values,
@@ -703,24 +730,48 @@ impl InsnLiteral {
                     let index = target.index.as_ref().expect("an element has an index");
                     quote!(__scope.register_at(#array, #index)?)
                 }
+                // Only a name can be a name of the language. Another Rust
+                // expression is the field as it is, so that Rust can
+                // find its type from the field.
+                InsnField::Rust(value) if !is_local_name(value) => {
+                    return quote!(#name: #value);
+                }
                 InsnField::Rust(value) => value.to_token_stream(),
             };
             quote!(#name: #tree::Operand::resolve(#value, __scope)?)
         });
+        let fields = fields.collect::<Vec<_>>();
+        let body = (!fields.is_empty()).then(|| quote!({ #(#fields),* }));
         quote! {
             #tree::InsnOf::new(move |__scope: &#tree::Scope, __hole| {
-                ::std::result::Result::Ok(#path { #(#fields),* })
+                ::std::result::Result::Ok(#path #body)
             })
         }
     }
 }
 
+/// Returns true when `value` is one name that starts with a lowercase
+/// letter: a Rust local, or a name of the language.
+fn is_local_name(value: &syn::Expr) -> bool {
+    let syn::Expr::Path(path) = value else {
+        return false;
+    };
+    path.path.get_ident().is_some_and(|name| {
+        name.to_string()
+            .starts_with(|first: char| first.is_lowercase() || first == '_')
+    })
+}
+
 impl Parse for InsnLiteral {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let path = input.call(syn::Path::parse_mod_style)?;
+        let mut fields = Vec::new();
+        if !input.peek(token::Brace) {
+            // An instruction that has no field.
+            return Ok(Self { path, fields });
+        }
         let content;
         braced!(content in input);
-        let mut fields = Vec::new();
         while !content.is_empty() {
             let name: Ident = content.parse()?;
             let value = if !content.peek(Token![:]) {

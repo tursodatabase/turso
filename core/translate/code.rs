@@ -110,6 +110,8 @@ pub(super) enum Stmt<'a> {
     Delete { row: &'static str, counted: bool },
     /// One instruction.
     Insn(InsnOf<'a, ()>),
+    /// Rust code that emits instructions of its own.
+    Emit(EmitCode<'a>),
     /// Adds a row with a new rowid to the table of `cursor`. `values` are
     /// the columns of the row, in the order of the table. When `counted`
     /// is false, the write does not change `changes()`, `total_changes()`
@@ -151,6 +153,8 @@ pub(crate) enum Expr<'a> {
     Text(String),
     Integer(i64),
     Null,
+    /// A condition that Rust knows when it builds the code.
+    Bool(bool),
     /// A register that Rust code allocated.
     Register(usize),
     /// The value that one instruction gives.
@@ -171,7 +175,6 @@ pub(crate) enum Expr<'a> {
         rhs: Box<Expr<'a>>,
         collation: Option<CollationSeq>,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it yet"))]
     And(Box<Expr<'a>>, Box<Expr<'a>>),
     Or(Box<Expr<'a>>, Box<Expr<'a>>),
     /// A condition that one instruction tests: the instruction jumps or it
@@ -201,6 +204,12 @@ impl From<String> for Expr<'_> {
     }
 }
 
+impl From<bool> for Expr<'_> {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
 impl From<i64> for Expr<'_> {
     fn from(value: i64) -> Self {
         Self::Integer(value)
@@ -214,6 +223,24 @@ impl From<Var> for Expr<'_> {
 }
 
 impl<'a> Expr<'a> {
+    /// Returns the condition without the parts that Rust knows: in `&&`
+    /// and `||`, a [Expr::Bool] removes itself or the other side.
+    fn folded(self) -> Self {
+        match self {
+            Self::And(lhs, rhs) => match (lhs.folded(), rhs.folded()) {
+                (Self::Bool(false), _) | (_, Self::Bool(false)) => Self::Bool(false),
+                (Self::Bool(true), other) | (other, Self::Bool(true)) => other,
+                (lhs, rhs) => Self::And(Box::new(lhs), Box::new(rhs)),
+            },
+            Self::Or(lhs, rhs) => match (lhs.folded(), rhs.folded()) {
+                (Self::Bool(true), _) | (_, Self::Bool(true)) => Self::Bool(true),
+                (Self::Bool(false), other) | (other, Self::Bool(false)) => other,
+                (lhs, rhs) => Self::Or(Box::new(lhs), Box::new(rhs)),
+            },
+            other => other,
+        }
+    }
+
     /// Returns true when `self` and `other` are true for the same values:
     /// they are equal, or they are the same comparison with the two sides
     /// in the other order.
@@ -286,6 +313,23 @@ impl std::fmt::Debug for Emit<'_> {
 impl PartialEq for Emit<'_> {
     fn eq(&self, _other: &Self) -> bool {
         false
+    }
+}
+
+/// Rust code that emits instructions when the code is lowered.
+pub(crate) struct EmitCode<'a>(Box<EmitStatement<'a>>);
+
+type EmitStatement<'a> = dyn FnOnce(&mut ProgramBuilder) -> Result<()> + 'a;
+
+impl<'a> EmitCode<'a> {
+    pub(crate) fn new(emit: impl FnOnce(&mut ProgramBuilder) -> Result<()> + 'a) -> Self {
+        Self(Box::new(emit))
+    }
+}
+
+impl std::fmt::Debug for EmitCode<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmitCode")
     }
 }
 
@@ -759,6 +803,7 @@ impl Lowering<'_> {
                     is_part_of_update: !counted,
                 });
             }
+            Stmt::Emit(emit) => (emit.0)(self.program)?,
             Stmt::Insn(insn) => {
                 let insn = insn.build(&self.scope(), ())?;
                 self.program.emit_insn(insn);
@@ -977,6 +1022,13 @@ impl Lowering<'_> {
     }
 
     fn if_stmt(&mut self, cond: Expr, then: Code, otherwise: Option<Code>) -> Result<()> {
+        // Rust knows the condition, so the program gets one block and no
+        // jump.
+        let cond = match cond.folded() {
+            Expr::Bool(true) => return self.block(then),
+            Expr::Bool(false) => return otherwise.map_or(Ok(()), |code| self.block(code)),
+            cond => cond,
+        };
         // An `if` whose body is only a jump is one conditional jump. It
         // does not need a jump over a `Goto`.
         if otherwise.is_none() {
@@ -1318,7 +1370,11 @@ impl Lowering<'_> {
                     func: FuncCtx::new(func, arg_count),
                 });
             }
-            Expr::Compare { .. } | Expr::And(..) | Expr::Or(..) | Expr::Jump { .. } => {
+            Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Bool(_)
+            | Expr::Jump { .. } => {
                 bail_error!(
                     InternalError,
                     "vdbe code: a condition as a value is not supported"
@@ -2210,5 +2266,70 @@ mod tests {
         assert!(
             past_the_end.is_err_and(|err| err.to_string().contains("not a register of an array"))
         );
+    }
+
+    #[test]
+    fn condition_that_rust_knows_selects_a_block_without_a_jump() {
+        fn lower_with(known: bool) -> Vec<Insn> {
+            lower_program(vdbe! {
+                let mut seen;
+                if {known} {
+                    seen = 1;
+                } else {
+                    seen = 2;
+                }
+                // The known side of `||` and `&&` goes away.
+                if {known} || !Insn::NotNull { reg: seen, target_pc: _ } {
+                    seen = 3;
+                }
+                if {known} && seen {
+                    seen = 4;
+                }
+            })
+            .unwrap()
+            .insns
+        }
+        assert!(matches!(
+            lower_with(true).as_slice(),
+            [
+                Insn::Integer { value: 1, .. },
+                Insn::Integer { value: 3, .. },
+                Insn::IfNot { .. },
+                Insn::Integer { value: 4, .. }
+            ]
+        ));
+        assert!(matches!(
+            lower_with(false).as_slice(),
+            [
+                Insn::Integer { value: 2, .. },
+                Insn::NotNull { .. },
+                Insn::Integer { value: 3, .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn emit_statement_and_instruction_with_no_field_keep_their_place() {
+        let insns = lower_program(vdbe! {
+            let mut seen;
+            seen = 1;
+            emit(|program| {
+                program.emit_insn(Insn::ResetCount);
+                Ok(())
+            });
+            Insn::ResetCount;
+            seen = 2;
+        })
+        .unwrap()
+        .insns;
+        assert!(matches!(
+            insns.as_slice(),
+            [
+                Insn::Integer { value: 1, .. },
+                Insn::ResetCount,
+                Insn::ResetCount,
+                Insn::Integer { value: 2, .. }
+            ]
+        ));
     }
 }

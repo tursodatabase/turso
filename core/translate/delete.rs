@@ -23,6 +23,7 @@ use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOp
 use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
 use compact_str::CompactString;
+use turso_macros::vdbe;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -311,63 +312,50 @@ pub(super) fn emit_delete_of_dropped_table(
         return Ok(());
     }
 
-    let after_delete = program.allocate_label();
-    if !is_referenced {
-        // Skip the DELETE when both counters of the transaction are zero.
-        let deferred_keys_zero = program.allocate_label();
-        let run_delete = program.allocate_label();
-        program.emit_insn(Insn::FkIfZero {
-            counter: FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys),
-            target_pc: deferred_keys_zero,
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: run_delete,
-        });
-        program.preassign_label_to_next_insn(deferred_keys_zero);
-        program.emit_insn(Insn::FkIfZero {
-            counter: FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys),
-            target_pc: after_delete,
-        });
-        program.preassign_label_to_next_insn(run_delete);
-    }
-
     let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
-    program.with_deletes_rows_of_dropped_table(indexes, |program| {
-        let bound = bind_delete_clauses(
-            &mut program.binding(),
-            resolver,
-            tbl_name,
-            Arc::clone(table),
-            None,
-            vec![],
-            None,
-            &BindScope::default(),
-            connection,
-            namespace,
-            Command::Delete,
-        )?;
-        let mut plan = prepare_delete_plan(program, resolver, bound, connection)?;
-        optimize_delete_plan(program, &mut plan, resolver, connection)?;
-        emit_program(connection, resolver, program, plan)
-    })?;
-
-    // With PRAGMA defer_foreign_keys, COMMIT checks the violations instead.
-    if !resolver.defer_foreign_keys {
-        let no_violations = program.allocate_label();
-        program.emit_insn(Insn::FkIfZero {
-            counter: FkCounterKind::Statement,
-            target_pc: no_violations,
-        });
-        emit_fk_restrict_halt(program, None)?;
-        program.preassign_label_to_next_insn(no_violations);
-    }
-
-    program.preassign_label_to_next_insn(after_delete);
-    // Like a DELETE statement, the DELETE sets `changes()` to the number of
-    // rows that it deleted. The rows that DROP TABLE changes in the schema
-    // table after this point do not count.
-    program.emit_insn(Insn::ResetCount);
-    Ok(())
+    let deferred_keys = FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys);
+    let immediate_keys = FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys);
+    let code = vdbe! {
+        // When no key references the table, skip the DELETE if both
+        // counters of the transaction are zero.
+        if {is_referenced}
+            || !Insn::FkIfZero { counter: deferred_keys, target_pc: _ }
+            || !Insn::FkIfZero { counter: immediate_keys, target_pc: _ }
+        {
+            emit(|program| {
+                program.with_deletes_rows_of_dropped_table(indexes, |program| {
+                    let bound = bind_delete_clauses(
+                        &mut program.binding(),
+                        resolver,
+                        tbl_name,
+                        Arc::clone(table),
+                        None,
+                        vec![],
+                        None,
+                        &BindScope::default(),
+                        connection,
+                        namespace,
+                        Command::Delete,
+                    )?;
+                    let mut plan = prepare_delete_plan(program, resolver, bound, connection)?;
+                    optimize_delete_plan(program, &mut plan, resolver, connection)?;
+                    emit_program(connection, resolver, program, plan)
+                })
+            });
+            // With PRAGMA defer_foreign_keys, COMMIT checks the violations
+            // instead.
+            if {!resolver.defer_foreign_keys}
+                && !Insn::FkIfZero { counter: FkCounterKind::Statement, target_pc: _ }
+            {
+                emit(|program| emit_fk_restrict_halt(program, None));
+            }
+        }
+        // Like a DELETE statement, the DELETE sets `changes()` to the number
+        // of rows that it deleted. The rows that DROP TABLE changes in the
+        // schema table after this point do not count.
+        Insn::ResetCount;
+    };
+    code.emit(program)
 }
 
 /// Whether a program can read the indexes of `table` while the DELETE that
