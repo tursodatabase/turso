@@ -26,7 +26,7 @@ use crate::storage::btree::BTreeCursor;
 use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
-use crate::storage::pager::SavepointResult;
+use crate::storage::pager::{assert_sync_error_may_retry, SavepointResult};
 use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
@@ -2000,6 +2000,8 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     group_batch: Option<GroupBatch>,
     /// This state machine issued at least one `log_tx` (leader or exclusive).
     wrote_logical_log: bool,
+    /// The last logical-log fsync that this state machine submitted.
+    log_sync: Option<Completion>,
     /// The synchronous mode for fsync operations. When set to Off, fsync is skipped.
     sync_mode: SyncMode,
     _phantom: PhantomData<Clock>,
@@ -2133,6 +2135,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 pending_log_append_bytes: None,
                 group_batch: None,
                 wrote_logical_log: false,
+                log_sync: None,
                 sync_mode,
                 _phantom: PhantomData,
             },
@@ -2207,8 +2210,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
+    /// Returns the error of the last logical-log fsync, if it failed. With
+    /// `data_sync_retry` off, a failed fsync stops the process: the kernel can
+    /// drop the dirty pages of the log, and the log offset is already after
+    /// the lost frame. Later commits would append after it, and recovery
+    /// stops at the lost frame, so it would lose commits that returned Ok.
+    /// With `data_sync_retry` on, the kernel keeps the dirty pages, so the
+    /// next fsync of the log makes the frame durable.
+    fn check_log_sync(&self) -> Result<()> {
+        let Some(err) = self.log_sync.as_ref().and_then(Completion::get_error) else {
+            return Ok(());
+        };
+        let err = LimboError::CompletionError(err);
+        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), &err);
+        Err(err)
+    }
+
     fn cleanup_unfinished_commit(&mut self) {
         if !self.is_finalized {
+            // A failed fsync ends the statement before the commit steps
+            // again. The statement reset waits for the fsync, so this is
+            // the first code that sees the failure.
+            let _ = self.check_log_sync();
             self.release_group_claim();
             self.cleanup_mvcc_checkpoint_state();
             if self.pending_log_append_bytes.take().is_some() {
@@ -2217,11 +2240,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
             }
             if !matches!(self.state, CommitState::Checkpoint { .. }) {
-                self.mvcc_store.cleanup_dropped_commit(
+                // Read the global header before the cleanup publishes the
+                // header of this transaction.
+                let schema_did_change = self
+                    .committing_tx(&self.mvcc_store)
+                    .is_some_and(|tx| self.schema_did_change(&tx.header.read()));
+                let committed = self.mvcc_store.cleanup_dropped_commit(
                     self.tx_id,
                     self.connection.as_ref(),
                     self.db_id,
                 );
+                // A commit that wrote its log record is durable, so the
+                // cleanup commits it. Its schema change must become visible
+                // as well, because a checkpoint expects the schema to have
+                // each table and index that the log has.
+                if committed && schema_did_change {
+                    self.publish_schema();
+                }
             }
         }
 
@@ -2243,6 +2278,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             "Connection should not still reference an MVCC tx after a successful commit",
             { "tx_id": tx_id, "db_id": db_id }
         );
+    }
+
+    /// True if the transaction with header `tx_header` changes the schema.
+    fn schema_did_change(&self, tx_header: &DatabaseHeader) -> bool {
+        self.did_commit_schema_change
+            || self
+                .header
+                .read()
+                .as_ref()
+                .map(|header| header.schema_cookie.get())
+                != Some(tx_header.schema_cookie.get())
+    }
+
+    /// Makes the schema of the connection the schema of the database.
+    fn publish_schema(&self) {
+        if self.db_id == crate::MAIN_DB_ID {
+            let schema = self.connection.schema.read().clone();
+            self.connection.db.update_schema_if_newer(schema);
+        } else {
+            self.connection.publish_database_schema(self.db_id);
+        }
     }
 
     fn take_next_group_record(&mut self) -> bool {
@@ -3905,7 +3961,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.state = CommitState::EndCommitLogicalLog { end_ts: *end_ts };
                     return Ok(TransitionResult::Continue);
                 }
-                let c = mvcc_store.storage.sync(self.pager.get_sync_type())?;
+                let c = mvcc_store
+                    .storage
+                    .sync(self.pager.get_sync_type())
+                    .inspect_err(|err| {
+                        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), err)
+                    })?;
+                self.log_sync = Some(c.clone());
                 self.state = CommitState::EndCommitLogicalLog { end_ts: *end_ts };
                 if c.succeeded() {
                     Ok(TransitionResult::Continue)
@@ -3919,7 +3981,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.state = CommitState::GroupPrefixSynced { end_ts, ticket };
                     return Ok(TransitionResult::Continue);
                 }
-                let c = mvcc_store.storage.sync(self.pager.get_sync_type())?;
+                let c = mvcc_store
+                    .storage
+                    .sync(self.pager.get_sync_type())
+                    .inspect_err(|err| {
+                        assert_sync_error_may_retry(self.connection.get_data_sync_retry(), err)
+                    })?;
+                self.log_sync = Some(c.clone());
                 self.state = CommitState::GroupPrefixSynced { end_ts, ticket };
                 if c.succeeded() {
                     Ok(TransitionResult::Continue)
@@ -3928,6 +3996,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 }
             }
             CommitState::GroupPrefixSynced { end_ts, ticket } => {
+                self.check_log_sync()?;
                 self.commit_coordinator
                     .mark_durable(self.commit_coordinator.written_through());
                 if let Some(tx) = self.committing_tx(mvcc_store) {
@@ -3942,6 +4011,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 Ok(TransitionResult::Continue)
             }
             CommitState::EndCommitLogicalLog { end_ts } => {
+                self.check_log_sync()?;
                 let tx_unlocked = self
                     .committing_tx(mvcc_store)
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
@@ -3950,21 +4020,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         .mark_durable(self.commit_coordinator.written_through());
                 }
                 let tx_header = *tx_unlocked.header.read();
-                let schema_did_change = self.did_commit_schema_change
-                    || self
-                        .header
-                        .read()
-                        .as_ref()
-                        .map(|header| header.schema_cookie.get())
-                        != Some(tx_header.schema_cookie.get());
+                let schema_did_change = self.schema_did_change(&tx_header);
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
-                    if self.db_id == crate::MAIN_DB_ID {
-                        let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
-                    } else {
-                        self.connection.publish_database_schema(self.db_id);
-                    }
+                    self.publish_schema();
                 }
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
@@ -7550,7 +7609,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )
     }
 
-    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
+    /// Ends the transaction of a commit that a statement dropped. Returns true
+    /// if the transaction is committed.
+    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) -> bool {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
             match tx.state.load() {
@@ -7567,9 +7628,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
                         connection.set_mv_tx_for_db(db_id, None);
                     }
-                    return;
+                    return false;
                 }
                 self.rollback_tx_inner(tx_id, Some(connection), db_id);
+                false
             }
             Some(TransactionState::Committed(end_ts)) => {
                 // The dropped statement may have been interrupted mid
@@ -7590,6 +7652,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 crate::without_allocation_faults!(
                     self.finish_committed_tx(tx_id, connection, db_id)
                 );
+                true
             }
             Some(TransactionState::Aborted | TransactionState::Terminated) | None => {
                 if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
@@ -7598,6 +7661,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 if self.is_exclusive_tx(&tx_id) {
                     self.release_exclusive_tx(&tx_id);
                 }
+                false
             }
         }
     }

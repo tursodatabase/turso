@@ -455,24 +455,14 @@ impl CommitState {
     }
 
     fn cleanup_abandoned_mvcc_commit(&mut self, connection: &Connection) {
-        let db_id = match self {
+        let (db_id, attached) = match self {
             CommitState::CommittingAttachedMvcc {
                 state_machine,
-                db_id: attached_db_id,
+                db_id,
                 ..
-            } if !state_machine.is_finalized() => {
-                if connection
-                    .database_schemas()
-                    .write()
-                    .remove(attached_db_id)
-                    .is_some()
-                {
-                    connection.bump_prepare_context_generation();
-                }
-                *attached_db_id
-            }
+            } if !state_machine.is_finalized() => (*db_id, true),
             CommitState::CommittingMvcc { state_machine } if !state_machine.is_finalized() => {
-                crate::MAIN_DB_ID
+                (crate::MAIN_DB_ID, false)
             }
             _ => return, // no-op for already-finalized state machines and non-MVCC commit states
         };
@@ -486,6 +476,17 @@ impl CommitState {
         // The locks/exclusive slot the SM acquired are released by the same
         // cleanup path on drop.
         *self = CommitState::Ready;
+        // Remove the schema of the attached database only after the drop: if
+        // the drop commits the transaction, it publishes this schema.
+        if attached
+            && connection
+                .database_schemas()
+                .write()
+                .remove(&db_id)
+                .is_some()
+        {
+            connection.bump_prepare_context_generation();
+        }
         connection.end_abandoned_mvcc_commit(db_id);
 
         connection.rollback_attached_mvcc_txs(true);

@@ -179,8 +179,9 @@ struct UnreliableIoState {
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
     /// When set, the next fsync of this file fails or is aborted and makes
-    /// none of its writes durable.
-    failing_sync: Mutex<Option<(String, SyncFailure)>>,
+    /// none of its writes durable. When the flag is true, the fsync also drops
+    /// the unsynced writes of the file from the durable image.
+    failing_sync: Mutex<Option<(String, SyncFailure, bool)>>,
     /// The fsync that the next `step` fails and its error, for
     /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
     deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
@@ -281,7 +282,15 @@ impl UnreliableIo {
     /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
     /// none of the unsynced writes of the file durable.
     pub(crate) fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
-        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
+        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure, false));
+    }
+
+    /// Makes the next fsync of `path` fail as `failure` says, and drops the
+    /// unsynced writes of the file: a later fsync does not make them durable.
+    /// Linux does this after a failed fsync: it marks the dirty pages clean,
+    /// so reads still see the data, but the data is not on the disk.
+    pub(crate) fn fail_next_sync_dropping_writes(&self, path: &str, failure: SyncFailure) {
+        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure, true));
     }
 
     pub(crate) fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
@@ -483,7 +492,12 @@ impl File for UnreliableFile {
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
         {
             let mut failing = self.state.failing_sync.lock().unwrap();
-            if let Some((_, failure)) = failing.take_if(|(path, _)| *path == self.path) {
+            if let Some((_, failure, drop_writes)) =
+                failing.take_if(|(path, _, _)| *path == self.path)
+            {
+                if drop_writes {
+                    self.shadow.lock().unwrap().unsynced.clear();
+                }
                 let err =
                     CompletionError::IOError(std::io::ErrorKind::Other, "injected fsync error");
                 return match failure {
