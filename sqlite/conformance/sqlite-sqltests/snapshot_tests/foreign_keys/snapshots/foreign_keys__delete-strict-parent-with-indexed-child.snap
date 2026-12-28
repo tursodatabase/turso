@@ -14,17 +14,17 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode          p1  p2  p3  p4                           p5  comment
-   0  Init             0  23   0                                0  Start at 23
+   0  Init             0  22   0                                0  Start at 22
    1  OpenWrite        0  12   0                                0  root=12; iDb=0
    2  OpenWrite        1  13   0                                0  root=13; iDb=0
    3  String8          0   1   0  a                             0  r[1]='a'
-   4  SeekGE           1  22   1                                0  key=[1..1]
-   5    IdxGT          1  22   1                                0  key=[1..1]
+   4  SeekGE           1  21   1                                0  key=[1..1]
+   5    IdxGT          1  21   1                                0  key=[1..1]
    6    DeferredSeek   1   0   0                                0
    7    FinishSeek     0   0   0                                0
    8    RowId          0   2   0                                0  r[2]=p_strict.rowid
    9    Column         0   0   3                                0  r[3]=p_strict.k
-  10    IsNull         3  19   0                                0  if (r[3]==NULL) goto 19
+  10    IsNull         3  18   0                                0  if (r[3]==NULL) goto 18
   11    OpenRead       2  15   0  k(2,B)                        0  =c_strict_k, root=15, iDb=0
   12    Copy           3   4   0                                0  r[4]=r[3]
   13    Affinity       4   1   0                                0  r[4..5] = A
@@ -32,10 +32,9 @@ addr  opcode          p1  p2  p3  p4                           p5  comment
   15      IdxGT        2  18   4                                0  key=[4..4]
   16      FkCounter    1   0   0                                0
   17    Next           2  15   0                                0
-  18    Close          2   0   0                                0
-  19    Delete         0   0   0  p_strict                      0
-  20    Delete         1   0   0  sqlite_autoindex_p_strict_1   0
-  21  Next             1   5   0                                0
-  22  Halt             0   0   0                                0
-  23  Transaction      0   2  12                                0  iDb=0 tx_mode=Write
-  24  Goto             0   1   0                                0
+  18    Delete         0   0   0  p_strict                      0
+  19    Delete         1   0   0  sqlite_autoindex_p_strict_1   0
+  20  Next             1   5   0                                0
+  21  Halt             0   0   0                                0
+  22  Transaction      0   2  12                                0  iDb=0 tx_mode=Write
+  23  Goto             0   1   0                                0
