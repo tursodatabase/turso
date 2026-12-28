@@ -2184,11 +2184,11 @@ pub(super) fn translate_create_virtual_table(
 
     let table_name = tbl_name.name.as_str().to_string();
     // Like SQLite, the name is checked before the module.
-    if resolver
-        .schema()
-        .get_table(NamespaceId::ROOT, &table_name)
-        .is_some()
-    {
+    let namespace = resolver.resolve_namespace_for_create(tbl_name)?;
+    let database_id = namespace.database_id;
+    if resolver.with_schema(database_id, |schema| {
+        schema.get_table(namespace.id, &table_name).is_some()
+    }) {
         if *if_not_exists {
             return Ok(());
         }
@@ -2212,6 +2212,7 @@ pub(super) fn translate_create_virtual_table(
         bail_parse_error!("module {} is not a virtual table", module_name_str);
     };
 
+    program.begin_write_on_database(database_id, resolver)?;
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
     let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
@@ -2242,10 +2243,10 @@ pub(super) fn translate_create_virtual_table(
         module_name: module_name_reg,
         table_name: table_name_reg,
         args_reg,
-        db: crate::MAIN_DB_ID,
+        db: database_id,
     });
     let sql = create_vtable_body_to_str(&vtab, vtab_module.clone());
-    let cmd_context = CmdContext::new(connection, resolver, crate::MAIN_DB_ID);
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
@@ -2256,9 +2257,9 @@ pub(super) fn translate_create_virtual_table(
     )?;
 
     program.emit_insn(Insn::SetCookie {
-        db: crate::MAIN_DB_ID,
+        db: database_id,
         cookie: Cookie::SchemaVersion,
-        value: resolver.schema().schema_version as i32 + 1,
+        value: resolver.with_schema(database_id, |schema| schema.schema_version) as i32 + 1,
         p5: 0,
     });
     // The row of the table has the name as the statement wrote it.
@@ -2266,7 +2267,7 @@ pub(super) fn translate_create_virtual_table(
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
     program.emit_insn(Insn::ParseSchema {
-        db: crate::MAIN_DB_ID,
+        db: database_id,
         where_clause: Some(parse_schema_where_clause),
         trigger_target_database_id: None,
     });
