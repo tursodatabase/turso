@@ -11,10 +11,7 @@
 
 use divan::{black_box, Bencher};
 use mimalloc::MiMalloc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, Statement};
-use turso_sqlite::SqliteDialect;
+use turso_benches::prepare_on_new_database;
 
 #[global_allocator]
 static ALLOC: MiMalloc = MiMalloc;
@@ -86,32 +83,18 @@ fn four_columns_mvcc(bencher: Bencher) {
     );
 }
 
+/// Measures `sql` on a new database in `journal_mode` with 5,000 rows in `t`.
 fn bench_scan(bencher: Bencher, journal_mode: &str, sql: &str) {
-    let mut statement = prepare_statement(journal_mode, sql);
+    let journal_mode = format!("PRAGMA journal_mode = {journal_mode}");
+    let setup = [
+        journal_mode.as_str(),
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT)",
+        "INSERT INTO t SELECT value, value % 100, (value * 7919) % 10007, 'wörld ñandú ' || value \
+         FROM generate_series(1, 5000)",
+    ];
+    let mut statement = prepare_on_new_database(setup, sql);
     bencher.bench_local(|| {
         black_box(&mut statement).run_ignore_rows().unwrap();
         statement.reset().unwrap();
     });
-}
-
-fn prepare_statement(journal_mode: &str, sql: &str) -> Statement {
-    /// Each database gets its own file name, because a file name that is
-    /// open already gives the open Database again.
-    static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
-    #[allow(clippy::arc_with_non_send_sync)]
-    let io = Arc::new(MemoryIO::new());
-    let path = format!("condition-{}.db", NEXT_DB.fetch_add(1, Ordering::Relaxed));
-    let db = Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    for sql in [
-        format!("PRAGMA journal_mode = {journal_mode}").as_str(),
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT)",
-        "INSERT INTO t SELECT value, value % 100, (value * 7919) % 10007, 'wörld ñandú ' || value \
-         FROM generate_series(1, 5000)",
-    ] {
-        conn.execute(sql).unwrap();
-    }
-    conn.prepare(sql).unwrap()
 }
