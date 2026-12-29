@@ -1126,6 +1126,41 @@ fn failed_upsert_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Res
     Ok(())
 }
 
+/// The rollback of a statement journal ends the open SELECTs of the connection. A failed upsert of
+/// one row has no journal and nothing to undo, so an open SELECT returns all of its rows.
+#[turso_macros::test(mvcc)]
+fn open_select_continues_after_a_failed_upsert_of_one_row(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE)")?;
+    conn.execute("CREATE TABLE s(id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)")?;
+    conn.execute("INSERT INTO s VALUES(1), (2), (3)")?;
+    for sql in ["SELECT id FROM t", "SELECT id FROM s"] {
+        conn.execute("BEGIN")?;
+        conn.execute("UPDATE t SET a = 30 WHERE id = 3")?;
+        let mut select = conn.prepare(sql)?;
+        let mut ids = Vec::new();
+        select.run_with_row_callback(|row| {
+            if ids.is_empty() {
+                let err = conn
+                    .execute("INSERT INTO t VALUES(1, 9) ON CONFLICT(id) DO UPDATE SET a = 2")
+                    .expect_err("the DO UPDATE has a UNIQUE conflict");
+                assert!(
+                    format!("{err}").contains("UNIQUE constraint failed: t.a"),
+                    "{err}"
+                );
+            }
+            ids.push(row.get::<i64>(0)?);
+            Ok(())
+        })?;
+        assert_eq!(ids, vec![1, 2, 3], "{sql}");
+        conn.execute("ROLLBACK")?;
+    }
+    Ok(())
+}
+
 /// The triggers and the foreign key actions of a DO UPDATE arm run after the
 /// arm wrote its row, so an upsert of one row that has them needs a statement
 /// journal.

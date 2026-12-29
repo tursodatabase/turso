@@ -136,6 +136,20 @@ test fk-insert-child-missing-parent {
 expect error {
 }
 
+# An INSERT makes its index entries before it checks the foreign keys, so an error in the key
+# expression of an index comes first.
+@cross-check-integrity
+test fk-insert-child-missing-parent-with-index-expression-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(p_id REFERENCES p(id), a);
+    CREATE INDEX c_a ON c(abs(a));
+    INSERT INTO c VALUES (99, -9223372036854775808);
+}
+expect error {
+    integer overflow
+}
+
 @cross-check-integrity
 test fk-update-child-to-missing-parent {
     PRAGMA foreign_keys=ON;
