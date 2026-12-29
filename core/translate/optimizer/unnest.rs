@@ -1896,7 +1896,7 @@ fn is_inner_outer_comparison(
 }
 
 /// Return each table used by an expression.
-fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
+pub(in crate::translate) fn collect_table_refs(expr: &Expr) -> SmallVec<[TableInternalId; 2]> {
     let mut tables = SmallVec::new();
     walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
         if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {

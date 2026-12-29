@@ -514,9 +514,12 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         }
         if let Some(index) = index {
             if index.where_clause.is_some() {
-                let Some(predicate_terms) =
-                    partial_index_predicate_terms(index, self.rhs_table, branch_terms)
-                else {
+                let Some(predicate_terms) = partial_index_predicate_terms(
+                    index,
+                    self.rhs_table,
+                    self.planning_context.table_references,
+                    branch_terms,
+                ) else {
                     return Ok(None);
                 };
                 for idx in predicate_terms {
@@ -805,7 +808,13 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 // An unproven partial index cannot be the single-index alternative
                 // that suppresses intersection planning.
                 if index.where_clause.is_some()
-                    && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
+                    && partial_index_predicate_terms(
+                        index,
+                        table_reference,
+                        planning_context.table_references,
+                        where_clause,
+                    )
+                    .is_none()
                 {
                     continue;
                 }
