@@ -211,8 +211,19 @@ retain their existing transaction behavior.
 functions and casts are then looked up in `pg_catalog` at that place, and before the
 other schemas when the path does not name it. With `SET search_path = s, pg_catalog`,
 a table `s.pg_class` or a type `s.xml` is found before the one of `pg_catalog`.
-The body of a built-in SQL function looks up names only in
-`pg_catalog`, whatever `search_path` is.
+When `pg_catalog` is the first schema, `CREATE TABLE x (a int)` fails with SQLSTATE 42501, as
+`CREATE TABLE pg_catalog.x (a int)` always does. `CREATE TABLE AS`, `SELECT INTO` and
+`CREATE SEQUENCE` fail in the same way.
+
+Turso refuses these statements with SQLSTATE 0A000, where PostgreSQL lets a superuser run them:
+
+- a new type, domain or function in `pg_catalog`, such as `CREATE TYPE x AS ENUM ('a')` with
+  `pg_catalog` as the first schema
+- a new table or sequence in `information_schema`, such as
+  `CREATE TABLE information_schema.x (a int)`
+
+The body of a built-in SQL function looks up names only in `pg_catalog`, whatever `search_path`
+is.
 
 `current_setting(name, true)` returns NULL for unknown parameters.
 

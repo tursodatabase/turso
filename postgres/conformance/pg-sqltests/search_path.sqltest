@@ -937,6 +937,562 @@ expect {
     7
 }
 
+test pg-catalog-listed-first-is-the-current-schema {
+    SET search_path = pg_catalog, public;
+    SELECT current_schema(), current_schemas(false);
+}
+expect {
+    pg_catalog|{pg_catalog,public}
+}
+
+test create-table-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_first (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first"
+}
+
+test create-table-as-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_first AS SELECT 1 AS a;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first"
+}
+
+test create-sequence-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE SEQUENCE sp_first;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first"
+}
+
+test select-into-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    SELECT 1 AS a INTO sp_first;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first"
+}
+
+test select-into-from-a-cte-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    WITH c AS (SELECT 1 AS a) SELECT a INTO TABLE sp_first FROM c;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first"
+}
+
+# The sequence of a serial column is made before the table.
+test create-table-with-serial-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_first (a serial);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_first_a_seq"
+}
+
+test create-relations-in-public-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE public.t (a serial);
+    CREATE TABLE public.u AS SELECT 1 AS a;
+    SELECT 1 AS a INTO public.v;
+    CREATE SEQUENCE public.s;
+    CREATE INDEX i ON t (a);
+    ALTER TABLE u RENAME TO w;
+    SELECT relname, relnamespace::regnamespace FROM pg_class
+    WHERE relname IN ('t', 't_a_seq', 'u', 'v', 's', 'i', 'w') ORDER BY relname;
+}
+expect {
+    i|public
+    s|public
+    t|public
+    t_a_seq|public
+    v|public
+    w|public
+}
+
+test create-if-not-exists-of-a-catalog-table-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE IF NOT EXISTS pg_class (a int);
+    CREATE TABLE IF NOT EXISTS pg_class AS SELECT 1 AS a;
+    CREATE SEQUENCE IF NOT EXISTS pg_class;
+    SELECT relnamespace::regnamespace FROM pg_class WHERE relname = 'pg_class';
+}
+expect {
+    pg_catalog
+}
+
+test select-into-a-catalog-table-with-pg-catalog-listed-first {
+    SET search_path = pg_catalog, public;
+    SELECT 1 AS a INTO pg_class;
+}
+@sqlstate 42P07
+expect error {
+    relation "pg_class" already exists
+}
+
+test create-table-if-not-exists-in-pg-catalog {
+    CREATE TABLE IF NOT EXISTS pg_catalog."Sp_X" (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.Sp_X"
+}
+
+test create-table-with-identity-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a int GENERATED ALWAYS AS IDENTITY);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x_a_seq"
+}
+
+test create-table-as-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x AS SELECT 1 AS a;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test select-into-in-pg-catalog {
+    SELECT 1 AS a INTO pg_catalog.sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-sequence-in-pg-catalog {
+    CREATE SEQUENCE pg_catalog.sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+@compat-gap "syntax:create-table"
+test create-table-in-information-schema {
+    CREATE TABLE information_schema.sp_x (a int);
+    INSERT INTO information_schema.sp_x VALUES (1);
+    SELECT a FROM information_schema.sp_x;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a table or sequence in the schema information_schema is not supported
+}
+
+test create-if-not-exists-of-a-view-of-information-schema {
+    CREATE TABLE IF NOT EXISTS information_schema.tables (a int);
+    CREATE TABLE IF NOT EXISTS information_schema.tables AS SELECT 1 AS a;
+    CREATE SEQUENCE IF NOT EXISTS information_schema.tables;
+    SET search_path = information_schema, public;
+    CREATE TABLE IF NOT EXISTS tables AS SELECT 1 AS a;
+    SELECT count(*) FROM pg_class WHERE relname = 'tables' AND relkind <> 'v';
+}
+expect {
+    0
+}
+
+test create-table-with-the-name-of-a-view-of-information-schema {
+    CREATE TABLE information_schema.tables (a int);
+}
+@sqlstate 42P07
+expect error {
+    relation "tables" already exists
+}
+
+test create-table-twice-with-a-name-that-starts-like-a-view-of-information-schema {
+    CREATE TABLE pg_information_schema_foo (a int);
+    CREATE TABLE pg_information_schema_foo (a int);
+}
+@sqlstate 42P07
+expect error {
+    relation "pg_information_schema_foo" already exists
+}
+
+test create-sequence-with-the-name-of-a-view-of-information-schema {
+    CREATE SEQUENCE information_schema.tables;
+}
+@sqlstate 42P07
+expect error {
+    relation "tables" already exists
+}
+
+test select-into-with-the-name-of-a-view-of-information-schema {
+    SET search_path = information_schema, public;
+    SELECT 1 AS a INTO tables;
+}
+@sqlstate 42P07
+expect error {
+    relation "tables" already exists
+}
+
+test create-table-with-serial-and-an-unknown-type-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a serial, b nosuch);
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test create-table-with-serial-and-a-key-on-an-unknown-column-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a serial, PRIMARY KEY (zz));
+}
+@sqlstate 42703
+expect error {
+    column "zz" named in key does not exist
+}
+
+test create-table-with-an-unknown-type-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a nosuch);
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test select-into-of-an-unknown-column-in-pg-catalog {
+    SELECT nocol INTO pg_catalog.sp_x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test create-table-in-pg-catalog-by-another-role {
+    CREATE ROLE sp_table_creator;
+    SET ROLE sp_table_creator;
+    CREATE TABLE pg_catalog.sp_x (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
+}
+
+test create-table-in-information-schema-by-another-role {
+    CREATE ROLE sp_info_creator;
+    SET ROLE sp_info_creator;
+    CREATE TABLE information_schema.sp_x (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema information_schema
+}
+
+test create-table-if-not-exists-of-a-view-of-information-schema-by-another-role {
+    CREATE ROLE sp_info_view_creator;
+    SET ROLE sp_info_view_creator;
+    CREATE TABLE IF NOT EXISTS information_schema.tables (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema information_schema
+}
+
+test create-sequence-with-information-schema-listed-first-by-another-role {
+    CREATE ROLE sp_sequence_creator;
+    SET ROLE sp_sequence_creator;
+    SET search_path = information_schema, public;
+    CREATE SEQUENCE sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema information_schema
+}
+
+test select-into-of-an-unknown-column-by-another-role {
+    CREATE ROLE sp_into_col;
+    SET ROLE sp_into_col;
+    SET search_path = pg_catalog, public;
+    SELECT nocol INTO sp_x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test create-table-as-of-an-unknown-column-by-another-role {
+    CREATE ROLE sp_ctas_col;
+    SET ROLE sp_ctas_col;
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_x AS SELECT nocol;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test create-table-with-an-unknown-type-by-another-role {
+    CREATE ROLE sp_type_col;
+    SET ROLE sp_type_col;
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_x (a notype);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
+}
+
+test create-sequence-with-a-bad-option-by-another-role {
+    CREATE ROLE sp_seq_opt;
+    SET ROLE sp_seq_opt;
+    SET search_path = pg_catalog, public;
+    CREATE SEQUENCE sp_x INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}
+
+test create-table-as-with-the-name-of-a-catalog-by-another-role {
+    CREATE ROLE sp_ctas_taken;
+    SET ROLE sp_ctas_taken;
+    CREATE TABLE pg_catalog.pg_class AS SELECT 1 AS a;
+}
+@sqlstate 42P07
+expect error {
+    relation "pg_class" already exists
+}
+
+test create-table-in-pg-catalog-by-another-role-in-a-read-only-transaction {
+    CREATE ROLE sp_ro_table;
+    SET ROLE sp_ro_table;
+    BEGIN READ ONLY;
+    CREATE TABLE pg_catalog.sp_x (a int);
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TABLE in a read-only transaction
+}
+
+test create-table-as-in-pg-catalog-by-another-role-in-a-read-only-transaction {
+    CREATE ROLE sp_ro_into;
+    SET ROLE sp_ro_into;
+    BEGIN READ ONLY;
+    CREATE TABLE pg_catalog.sp_x AS SELECT 1 AS a;
+}
+@sqlstate 25006
+expect error {
+    in a read-only transaction
+}
+
+test create-table-with-pg-toast-listed-first {
+    SET search_path = pg_toast, public;
+    CREATE TABLE sp_x (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.sp_x"
+}
+
+test create-sequence-in-pg-toast {
+    CREATE SEQUENCE pg_toast.sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.sp_x"
+}
+
+test create-table-as-if-not-exists-of-a-catalog-by-another-role {
+    CREATE ROLE sp_ctas_skip;
+    SET ROLE sp_ctas_skip;
+    CREATE TABLE IF NOT EXISTS pg_catalog.pg_class AS SELECT 1 AS a;
+    SELECT relnamespace::regnamespace FROM pg_class WHERE relname = 'pg_class';
+}
+expect {
+    pg_catalog
+}
+
+test create-table-as-with-the-name-of-a-view-of-information-schema-by-another-role {
+    CREATE ROLE sp_ctas_view;
+    SET ROLE sp_ctas_view;
+    CREATE TABLE information_schema.tables AS SELECT 1 AS a;
+}
+@sqlstate 42P07
+expect error {
+    relation "tables" already exists
+}
+
+# PostgreSQL gives PUBLIC no USAGE on pg_toast.
+test pg-toast-listed-first-is-not-the-current-schema-of-another-role {
+    CREATE ROLE sp_toast;
+    SET ROLE sp_toast;
+    SET search_path = pg_toast, public;
+    SELECT current_schema();
+}
+expect {
+    public
+}
+
+test create-table-with-a-foreign-key-to-a-missing-table-in-information-schema {
+    CREATE TABLE information_schema.sp_x (a int REFERENCES sp_missing);
+}
+@sqlstate 42P01
+expect error {
+    relation "sp_missing" does not exist
+}
+
+test select-into-in-pg-catalog-with-a-function-of-a-missing-schema {
+    SELECT sp_missing.f() INTO pg_catalog.sp_x;
+}
+@sqlstate 3F000
+expect error {
+    schema "sp_missing" does not exist
+}
+
+test create-table-in-a-missing-schema-in-a-read-only-transaction {
+    BEGIN READ ONLY;
+    CREATE TABLE sp_missing.x (a int);
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TABLE in a read-only transaction
+}
+
+test create-table-with-an-unknown-type-in-a-read-only-transaction {
+    BEGIN READ ONLY;
+    CREATE TABLE sp_x (a nosuch);
+}
+@sqlstate 25006
+expect error {
+    cannot execute CREATE TABLE in a read-only transaction
+}
+
+test comment-on-table-in-pg-toast-by-another-role {
+    CREATE ROLE sp_toast_comment_on;
+    SET ROLE sp_toast_comment_on;
+    COMMENT ON TABLE pg_toast.nosuch IS 'x';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_toast
+}
+
+test lock-table-in-pg-toast-by-another-role {
+    CREATE ROLE sp_toast_lock;
+    SET ROLE sp_toast_lock;
+    BEGIN;
+    LOCK TABLE pg_toast.nosuch IN ACCESS SHARE MODE;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_toast
+}
+
+@compat-gap "syntax:create-table"
+test create-table-as-if-not-exists-with-a-catalog-name-in-information-schema {
+    CREATE TABLE IF NOT EXISTS information_schema.pg_class AS SELECT 1 AS a;
+    SELECT a FROM information_schema.pg_class;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a table or sequence in the schema information_schema is not supported
+}
+
+test create-table-with-a-type-of-a-missing-schema-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a sp_missing.ty);
+}
+@sqlstate 3F000
+expect error {
+    schema "sp_missing" does not exist
+}
+
+test create-table-with-serial-in-pg-toast {
+    CREATE TABLE pg_toast.sp_x (a serial);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.sp_x_a_seq"
+}
+
+test create-table-as-in-pg-catalog-from-a-schema-without-usage {
+    CREATE SCHEMA sp_ctas_source;
+    CREATE TABLE sp_ctas_source.t (a int);
+    CREATE ROLE sp_ctas_reader;
+    SET ROLE sp_ctas_reader;
+    CREATE TABLE pg_catalog.sp_x AS SELECT a FROM sp_ctas_source.t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sp_ctas_source
+}
+
+test create-table-twice-with-the-engine-name-of-a-view-of-information-schema {
+    CREATE TABLE pg_information_schema_tables (a int);
+    CREATE TABLE pg_information_schema_tables (a int);
+}
+@sqlstate 42P07
+expect error {
+    relation "pg_information_schema_tables" already exists
+}
+
+# PREPARE does not look at the new table. EXECUTE does.
+test prepare-select-into-finds-the-schema-when-execute-runs {
+    SET search_path = pg_catalog, public;
+    PREPARE sp_p AS SELECT 1 AS a INTO sp_x;
+    SET search_path = public;
+    EXECUTE sp_p;
+    SELECT a FROM public.sp_x;
+}
+expect {
+    1
+}
+
+test prepare-select-into-of-a-taken-name {
+    CREATE TABLE sp_x (a int);
+    PREPARE sp_p AS SELECT $1::int AS a INTO sp_x;
+    DROP TABLE sp_x;
+    EXECUTE sp_p (5);
+    SELECT a FROM sp_x;
+}
+expect {
+    5
+}
+
+test execute-select-into-in-pg-catalog {
+    PREPARE sp_p AS SELECT 1 AS a INTO pg_catalog.sp_x;
+    EXECUTE sp_p;
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test prepare-select-into-of-an-unknown-column {
+    PREPARE sp_p AS SELECT nocol INTO sp_x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test select-into-with-pg-catalog-listed-first-by-another-role {
+    CREATE ROLE sp_into_creator;
+    SET ROLE sp_into_creator;
+    SET search_path = pg_catalog, public;
+    SELECT 1 AS a INTO sp_x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema pg_catalog
+}
+
 @compat-gap "syntax:catalog-dml"
 test pg-catalog-listed-last-delete-with-an-index-that-has-the-name-of-a-catalog {
     CREATE SCHEMA sp_index;
@@ -1283,3 +1839,129 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+test create-table-that-references-itself-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (id int PRIMARY KEY, parent int REFERENCES pg_catalog.sp_x);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-table-that-references-itself-with-pg-catalog-first-in-the-path {
+    SET search_path = pg_catalog, public;
+    CREATE TABLE sp_x (id int PRIMARY KEY, parent int REFERENCES sp_x);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-table-that-references-a-missing-table-in-pg-catalog {
+    CREATE TABLE pg_catalog.sp_x (a int REFERENCES sp_missing);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-table-if-not-exists-in-pg-toast {
+    CREATE TABLE IF NOT EXISTS pg_toast.sp_x (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.sp_x"
+}
+
+test create-table-if-not-exists-with-pg-toast-first-in-the-path {
+    SET search_path = pg_toast, public;
+    CREATE TABLE IF NOT EXISTS sp_x (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.sp_x"
+}
+
+# The errors of a refused statement come in the order of PostgreSQL.
+test create-table-in-pg-catalog-with-a-foreign-key-that-names-a-schema {
+    CREATE TABLE sp_parent (a int PRIMARY KEY);
+    CREATE TABLE pg_catalog.sp_x (a int REFERENCES public.sp_parent);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_catalog.sp_x"
+}
+
+test create-table-in-pg-catalog-with-a-taken-name-and-a-foreign-key {
+    CREATE TABLE sp_parent (a int PRIMARY KEY);
+    CREATE TABLE pg_catalog.pg_class (a int REFERENCES public.sp_parent);
+}
+@sqlstate 42P07
+expect error {
+    relation "pg_class" already exists
+}
+
+test create-table-in-pg-catalog-with-an-unknown-type-and-a-foreign-key {
+    CREATE TABLE sp_parent (a int PRIMARY KEY);
+    CREATE TABLE pg_catalog.sp_x (a notype REFERENCES public.sp_parent);
+}
+@sqlstate 42704
+expect error {
+    type "notype" does not exist
+}
+
+test create-table-in-pg-toast-with-an-unknown-type {
+    CREATE TABLE pg_toast.sp_x (a notype);
+}
+@sqlstate 42704
+expect error {
+    type "notype" does not exist
+}
+
+test create-table-as-in-pg-toast-from-a-missing-table {
+    SET search_path = pg_toast, public;
+    CREATE TABLE sp_x AS SELECT * FROM nosuch;
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+
+test select-into-pg-toast-with-an-unknown-column {
+    SELECT nocol INTO pg_toast.sp_x;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test create-sequence-in-pg-toast-with-a-wrong-option {
+    CREATE SEQUENCE pg_toast.sp_x INCREMENT 0;
+}
+@sqlstate 22023
+expect error {
+    INCREMENT must not be zero
+}
+
+test create-table-in-pg-toast-with-the-name-of-a-catalog {
+    CREATE TABLE pg_toast.pg_class (a int);
+}
+@sqlstate 42501
+expect error {
+    permission denied to create "pg_toast.pg_class"
+}
+
+# PostgreSQL makes the table.
+@compat-gap "syntax:information-schema"
+test create-table-if-not-exists-in-information-schema-with-the-name-of-a-catalog {
+    CREATE TABLE IF NOT EXISTS information_schema.pg_class (a int);
+    SELECT count(*) FROM pg_class WHERE relname = 'pg_class';
+    DROP TABLE information_schema.pg_class;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a table or sequence in the schema information_schema is not supported
+}

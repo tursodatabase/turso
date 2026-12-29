@@ -623,9 +623,7 @@ pub enum StatementTarget {
 
 /// What the statement creates or alters, when PostgreSQL checks the current
 /// role for it before it resolves the types, tables and functions that the
-/// statement names. None for other statements. None for CREATE TABLE IF NOT
-/// EXISTS, which core checks for
-/// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
+/// statement names. None for other statements, and for CREATE TEMPORARY
 /// TABLE, which the translation refuses.
 pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     use pg_query::protobuf::node::Node;
@@ -654,7 +652,7 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     match &nodes.first()?.0 {
         NodeRef::CreateStmt(create) => {
             let relation = create.relation.as_ref()?;
-            if create.if_not_exists || relation.relpersistence == "t" {
+            if relation.relpersistence == "t" {
                 return None;
             }
             Some(StatementTarget::CreatedIn(schema_of(relation)))
@@ -1432,9 +1430,11 @@ mod tests {
             target("CREATE POLICY p ON app.t USING (true)"),
             table(Some("app"), "t")
         );
-        // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
-        // the other two.
-        assert_eq!(target("CREATE TABLE IF NOT EXISTS t (x int)"), None);
+        assert_eq!(
+            target("CREATE TABLE IF NOT EXISTS t (x int)"),
+            Some(StatementTarget::CreatedIn(None))
+        );
+        // The translation refuses these two.
         assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
         assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
         // PostgreSQL resolves the names of these before it checks the role.
