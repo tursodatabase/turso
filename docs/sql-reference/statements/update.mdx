@@ -107,6 +107,8 @@ The `WHERE` clause restricts which rows are updated. Only rows where the express
 
 The `RETURNING` clause causes the `UPDATE` statement to return the new values of each modified row. The result columns can be expressions referencing the updated column values.
 
+A column reference in `RETURNING` gives the value that the `UPDATE` wrote, as in SQLite. A foreign key action or a trigger can change the row later in the same statement, for example an `ON UPDATE CASCADE` key that refers to its own table. `RETURNING` does not show that change. A subquery in `RETURNING` runs after the foreign key actions, so it sees the changed table.
+
 If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `UPDATE t AS x SET ...`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
 
 In an `UPDATE ... FROM`, the `RETURNING` clause can name only columns of the target table, as in SQLite. PostgreSQL can also return columns of the `FROM` tables. The PostgreSQL frontend cannot, so `UPDATE t SET b = u.c FROM u WHERE t.a = u.a RETURNING u.c` or `RETURNING u.*` fails with SQLSTATE `0A000` (feature not supported). As in PostgreSQL, a name in `RETURNING` can be a column of the target or of a `FROM` table, so `RETURNING a` fails with SQLSTATE `42702` when both `t` and `u` have a column `a`. In the SQLite frontend, `RETURNING a` returns the column of the target table.

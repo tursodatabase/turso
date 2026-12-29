@@ -569,9 +569,11 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         | ast::Typed::NullIf { .. }
         | ast::Typed::ScalarArrayOp { .. }
         | ast::Typed::Aggregate { .. }
-        | ast::Typed::MinMax { .. } => typed
-            .function()
-            .is_some_and(|function| !typer.function_info(function).leakproof),
+        | ast::Typed::MinMax { .. }
+        | ast::Typed::RowCompare { .. } => typed
+            .functions()
+            .iter()
+            .any(|function| !typer.function_info(*function).leakproof),
         // These nodes call no function.
         ast::Typed::Const { .. }
         | ast::Typed::Param { .. }
@@ -582,6 +584,7 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         | ast::Typed::CaseTest { .. }
         | ast::Typed::CoerceToDomainValue { .. }
         | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }
@@ -738,6 +741,10 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::MinMax {
             compare: function, ..
         } => typer.function_info(*function).volatility,
+        ast::Typed::RowCompare { compares, .. } => compares
+            .iter()
+            .map(|function| typer.function_info(*function).volatility)
+            .fold(FunctionVolatility::Immutable, max_volatility),
         // These nodes run no function of their own. PostgreSQL also ignores domain checks here.
         ast::Typed::Const { .. }
         | ast::Typed::CoerceToDomain { .. }
@@ -751,6 +758,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::CaseTest { .. }
         | ast::Typed::Array { .. }
         | ast::Typed::Row { .. }
+        | ast::Typed::WholeRow { .. }
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }

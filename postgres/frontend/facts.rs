@@ -1,7 +1,6 @@
 //! The constant answers of PostgreSQL where the dialects differ.
 
 use crate::namespace::PUBLIC_NAMESPACE;
-use crate::schema_state::RECOVERED_TABLES;
 use turso_core::dialect::{
     CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
     ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
@@ -15,9 +14,10 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: false,
         cte_body_sees_queries_around_its_use: false,
         plain_with_query_sees_itself_and_later_queries: false,
-        // `oid` is not a rowid name either. User tables have no `oid` column since PostgreSQL
-        // 12, so `SELECT oid FROM t` fails with 42703.
-        row_id_names: &[],
+        // `rowid` and `oid` are ordinary names in PostgreSQL. User tables have no `oid` column
+        // since PostgreSQL 12, so `SELECT oid FROM t` fails with 42703.
+        row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
+        parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
     },
     queries: QueryFacts {
@@ -53,8 +53,15 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // PostgreSQL passes when the action of an older key changes the same
         // child row first: PostgreSQL 18.6 updates the child row of
         // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
-        // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
-        // trigger events for each statement would replace this.
+        // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. The same
+        // queue decides `ON DELETE NO ACTION`, and `ON DELETE SET DEFAULT`,
+        // which checks again after it writes the default: PostgreSQL 18.7
+        // checks such a key at its turn, before the actions of newer keys and
+        // before the rows that older keys cascade to, so it fails when only a
+        // later CASCADE deletes the child row. Turso counts the violations and
+        // checks the count at the end of the statement, so it passes; the
+        // differential fuzzer avoids this as `TursopgChecksNoActionAtStatementEnd`.
+        // A queue of trigger events for each statement would replace this.
         checks_restrict_before_actions: true,
         table_removal_runs_actions: false,
         unchanged_child_key_check: UnchangedChildKeyCheck::RowsOfThisTransaction,
@@ -68,6 +75,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         ],
         update_from_set_computes_aggregates: false,
         upsert_rejects_row_written_by_same_statement: true,
+        upsert_target_matches_key_set: true,
         generates_integer_primary_keys: false,
         converts_values_before_not_null: true,
         constraint_errors_show_values: true,
@@ -80,8 +88,8 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         supports_namespaces: true,
+        catalog_namespace_name: Some("pg_catalog"),
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
-        state_tables: RECOVERED_TABLES,
         registers_engine_table_modules: false,
         binds_names_at_create: true,
     },

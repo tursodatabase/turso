@@ -46,12 +46,9 @@ pub enum Refusal<'a> {
         kind: super::SelfReference,
     },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
-    /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
-    ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,
-        row_of_table: Option<&'a str>,
     },
     /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
@@ -60,6 +57,9 @@ pub enum Refusal<'a> {
         table: Option<&'a str>,
         column: &'a str,
     },
+    /// More than one table of one query has the name `table`, which stands for the row of a table.
+    /// Example: `SELECT t FROM t, other.t`.
+    AmbiguousTable { table: &'a str },
     /// No relation has the written name `name`.
     MissingRelation { name: &'a str },
     /// A scalar subquery has `columns` columns instead of one.
@@ -73,9 +73,49 @@ pub enum Refusal<'a> {
     ///   its WHERE is written differently. With the index `(a) WHERE b > 0`, PostgreSQL accepts
     ///   `ON CONFLICT (a) WHERE b > 5`. Turso fails with 0A000.
     NoConflictTarget { partial_index_has_other_where: bool },
+    /// The number of values does not match the number of columns.
+    /// Example: `UPDATE t SET (a, b) = (1, 2, 3)`.
+    SetValueCount { columns: usize, values: usize },
     /// A new object name uses the engine's reserved prefix
     /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
     ReservedObjectName { name: &'a str },
+    /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
+    /// of `reason`. PostgreSQL drops the column, and the constraints and indexes that use
+    /// it. Turso fails with 0A000.
+    /// - `table`: as written.
+    DropOfColumn {
+        table: &'a str,
+        column: &'a str,
+        reason: DropOfColumnReason<'a>,
+    },
+}
+
+/// Why core cannot remove a column from its table ([Refusal::DropOfColumn]).
+#[derive(Debug, Clone, Copy)]
+pub enum DropOfColumnReason<'a> {
+    /// The table has no other column.
+    OnlyColumn,
+    /// Each other column of the table is a generated column.
+    OnlyGeneratedColumnsLeft,
+    /// The column is in the PRIMARY KEY.
+    PrimaryKey,
+    /// The column is in a UNIQUE constraint.
+    Unique,
+    /// The column is a key of `index`.
+    /// - `position`: of the key in the index, from 0.
+    /// - `table_position`: of the column in the table, from 0.
+    IndexKey {
+        index: &'a str,
+        position: usize,
+        table_position: usize,
+    },
+    /// An expression of `index` reads the column, such as `(a + 1)`.
+    IndexExpression { index: &'a str },
+    /// The WHERE clause of `index` reads the column.
+    PartialIndexWhere { index: &'a str },
+    /// A CHECK constraint of the table or of another column reads the column, such as
+    /// `CHECK (a < b)`.
+    Check,
 }
 
 impl Refusal<'_> {
@@ -88,7 +128,9 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
-            Self::AmbiguousColumn { .. } => LimboError::AmbiguousColumn,
+            Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
+                LimboError::AmbiguousColumn
+            }
             Self::AggregateNotAllowed { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
@@ -101,7 +143,13 @@ impl Refusal<'_> {
             | Self::GroupedRecursiveTerm { .. }
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
+            | Self::SetValueCount { .. }
             | Self::ReservedObjectName { .. } => LimboError::ParseError,
+            Self::DropOfColumn {
+                reason: DropOfColumnReason::IndexExpression { .. },
+                ..
+            } => LimboError::UndefinedColumn,
+            Self::DropOfColumn { .. } => LimboError::ParseError,
         };
         variant(match self {
             Self::MissingInsertColumn { table, column } => {
@@ -147,7 +195,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: Some(table),
                 column,
-                ..
             }
             | Self::UnknownQualifier { table, column } => {
                 format!("no such column: {table}.{column}")
@@ -155,7 +202,6 @@ impl Refusal<'_> {
             Self::MissingColumn {
                 table: None,
                 column,
-                ..
             } => format!("no such column: {column}"),
             Self::AmbiguousColumn {
                 table: Some(table),
@@ -165,6 +211,7 @@ impl Refusal<'_> {
                 table: None,
                 column,
             } => format!("ambiguous column name: {column}"),
+            Self::AmbiguousTable { table } => format!("ambiguous table name: {table}"),
             Self::MissingRelation { name } => format!("no such table: {name}"),
             Self::ScalarSubqueryColumnCount {
                 in_result_list: true,
@@ -177,9 +224,46 @@ impl Refusal<'_> {
             Self::NoConflictTarget { .. } => {
                 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_string()
             }
+            Self::SetValueCount { columns, values } => {
+                format!("{columns} columns assigned {values} values")
+            }
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
             }
+            Self::DropOfColumn {
+                table,
+                column,
+                reason,
+            } => match reason {
+                DropOfColumnReason::OnlyColumn => {
+                    format!("cannot drop column \"{column}\": no other columns exist")
+                }
+                DropOfColumnReason::OnlyGeneratedColumnsLeft => format!(
+                    "error in table {table} after drop column: must have at least one non-generated column"
+                ),
+                DropOfColumnReason::PrimaryKey => {
+                    format!("cannot drop column \"{column}\": PRIMARY KEY")
+                }
+                DropOfColumnReason::Unique => {
+                    format!("cannot drop column \"{column}\": UNIQUE")
+                }
+                DropOfColumnReason::IndexKey {
+                    index,
+                    position,
+                    table_position,
+                } => format!(
+                    "cannot drop column \"{column}\": it is referenced in the index {index}; position in index is {position}, position in table is {table_position}"
+                ),
+                DropOfColumnReason::IndexExpression { index } => format!(
+                    "error in index {index} after drop column: no such column: {column}"
+                ),
+                DropOfColumnReason::PartialIndexWhere { .. } => {
+                    format!("cannot drop column \"{column}\": indexed")
+                }
+                DropOfColumnReason::Check => {
+                    format!("error in table {table} after drop column: no such column: {column}")
+                }
+            },
         })
     }
 }

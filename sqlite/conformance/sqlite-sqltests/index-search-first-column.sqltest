@@ -1,0 +1,70 @@
+@database :memory:
+
+# An index search compares only the first columns of the index entry and of the key, if they are
+# different. These tests make many entries with equal and with different first columns. The first
+# columns have all types, and some of the entries have overflow pages.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800)
+    INSERT INTO t SELECT i, CASE i % 8
+        WHEN 0 THEN NULL
+        WHEN 1 THEN i % 40
+        WHEN 2 THEN 'x' || (i % 40)
+        WHEN 3 THEN 'é' || (i % 30)
+        WHEN 4 THEN i % 45 + 0.5
+        WHEN 5 THEN zeroblob(i % 20)
+        WHEN 6 THEN (i % 60 - 30) * 4000000028
+        ELSE printf('%.*c', 3000 + i % 3, 'z')
+    END, i % 3 FROM n;
+    CREATE INDEX t_asc ON t(a);
+    CREATE INDEX t_desc ON t(a DESC);
+    CREATE INDEX t_two ON t(a, b DESC);
+    CREATE TABLE v AS SELECT DISTINCT a FROM t WHERE a IS NOT NULL;
+}
+
+# Each term compares the rows that the index gives with the rows of a scan, for each value.
+@setup rows
+@cross-check-integrity
+test index-search-finds-the-rows-of-a-scan {
+    SELECT count(*),
+        sum((SELECT sum(id) FROM t INDEXED BY t_asc WHERE a = v.a)
+            = (SELECT sum(id) FROM t NOT INDEXED WHERE a = v.a)),
+        sum((SELECT sum(id) FROM t INDEXED BY t_desc WHERE a = v.a)
+            = (SELECT sum(id) FROM t NOT INDEXED WHERE a = v.a)),
+        sum((SELECT total(id) FROM t INDEXED BY t_two WHERE a = v.a AND b = 1)
+            = (SELECT total(id) FROM t NOT INDEXED WHERE a = v.a AND b = 1)),
+        sum((SELECT total(id) FROM t INDEXED BY t_asc WHERE a > v.a)
+            = (SELECT total(id) FROM t NOT INDEXED WHERE a > v.a)),
+        sum((SELECT total(id) FROM t INDEXED BY t_desc WHERE a > v.a)
+            = (SELECT total(id) FROM t NOT INDEXED WHERE a > v.a)),
+        sum((SELECT total(id) FROM t INDEXED BY t_asc WHERE a <= v.a)
+            = (SELECT total(id) FROM t NOT INDEXED WHERE a <= v.a)),
+        sum((SELECT total(id) FROM t INDEXED BY t_desc WHERE a <= v.a)
+            = (SELECT total(id) FROM t NOT INDEXED WHERE a <= v.a)),
+        sum((SELECT id FROM t INDEXED BY t_asc WHERE a < v.a ORDER BY a DESC, id DESC LIMIT 1)
+            IS (SELECT id FROM t NOT INDEXED WHERE a < v.a ORDER BY a DESC, id DESC LIMIT 1)),
+        sum((SELECT id FROM t INDEXED BY t_desc WHERE a >= v.a ORDER BY a, id DESC LIMIT 1)
+            IS (SELECT id FROM t NOT INDEXED WHERE a >= v.a ORDER BY a, id DESC LIMIT 1))
+    FROM v;
+}
+expect {
+    93|93|93|93|93|93|93|93|93|93
+}
+
+# A DELETE and an UPDATE look for the index entry of a row with its rowid.
+@setup rows
+@cross-check-integrity
+test index-search-finds-the-entry-of-a-row {
+    DELETE FROM t WHERE id % 3 = 0;
+    UPDATE t SET a = b WHERE id % 5 = 0;
+    UPDATE t SET a = a || 'w' WHERE id % 7 = 0;
+    SELECT count(*), sum(id) FROM t;
+    SELECT count(*), sum(id) FROM t INDEXED BY t_asc WHERE a < 3;
+    SELECT count(*), sum(id) FROM t INDEXED BY t_desc WHERE a >= 'x';
+}
+expect {
+    534|213867
+    131|51946
+    206|82521
+}

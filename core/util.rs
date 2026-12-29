@@ -1,4 +1,4 @@
-use crate::ast::{self, Expr, Literal, TableInternalId, UnaryOperator};
+use crate::ast::{self, Expr, Literal, SubqueryType, TableInternalId, UnaryOperator};
 use crate::dialect::Dialect;
 use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
@@ -838,16 +838,22 @@ fn exprs_match(
                 subquery_id: id1,
                 lhs: lhs1,
                 not_in: not_in1,
-                ..
+                query_type: type1,
             },
             Expr::SubqueryResult {
                 subquery_id: id2,
                 lhs: lhs2,
                 not_in: not_in2,
-                ..
+                query_type: type2,
             },
         ) => {
+            // `(a, b) = (SELECT x, y ..)` reads x and y with two nodes of one subquery.
+            let column = |query_type: &SubqueryType| match query_type {
+                SubqueryType::RowValue { column, .. } => Some(*column),
+                _ => None,
+            };
             id1 == id2
+                && column(type1) == column(type2)
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {
@@ -1551,29 +1557,6 @@ pub(crate) fn parse_string(expr: &Expr) -> Result<String> {
             "string parameter expected, got {expr:?} instead"
         ))),
     }
-}
-
-#[allow(unused)]
-fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
-    const TRUE_VALUES: &[&str] = &["yes", "true", "on"];
-    const FALSE_VALUES: &[&str] = &["no", "false", "off"];
-    if let Ok(number) = parse_signed_number(expr) {
-        if let Value::Numeric(crate::numeric::Numeric::Integer(x @ (0 | 1))) = number {
-            return Ok(x != 0);
-        }
-    } else if let Expr::Name(name) = expr {
-        let ident = fold_ascii_case(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_ref()) {
-            return Ok(true);
-        }
-        if FALSE_VALUES.contains(&ident.as_ref()) {
-            return Ok(false);
-        }
-    }
-    Err(LimboError::InvalidArgument(
-        "boolean pragma value must be either 0|1 integer or yes|true|on|no|false|off token"
-            .to_string(),
-    ))
 }
 
 /// Extract column name from an expression (e.g., for SELECT clauses).
@@ -4131,23 +4114,6 @@ pub mod tests {
             parse_numeric_literal("-9223372036854775809").unwrap(),
             Value::from_f64(-9.223_372_036_854_776e18)
         );
-    }
-
-    #[test]
-    fn test_parse_pragma_bool() {
-        assert!(parse_pragma_bool(&Expr::Literal(Literal::Numeric("1".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("true".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("on".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("yes".into()))).unwrap(),);
-
-        assert!(!parse_pragma_bool(&Expr::Literal(Literal::Numeric("0".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("false".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("off".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("no".into()))).unwrap(),);
-
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("nono".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("10".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("-1".into()))).is_err());
     }
 
     #[test]

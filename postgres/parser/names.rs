@@ -1,8 +1,9 @@
 //! Reading object names and schema names from libpg_query nodes. A qualified
 //! name such as `public.t` is a list of string nodes, one for each part.
 
+use crate::errcodes::ERRCODE_INVALID_SCHEMA_NAME;
+use crate::pg_query;
 use crate::ParseError;
-use turso_pg_catalog::errcodes::ERRCODE_INVALID_SCHEMA_NAME;
 
 pub(crate) fn extract_key_columns(
     keys: &[pg_query::protobuf::Node],
@@ -13,7 +14,7 @@ pub(crate) fn extract_key_columns(
     for key_node in keys {
         let Some(Node::String(s)) = &key_node.node else {
             return Err(ParseError::sqlstate(
-                turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "expected a name",
             ));
         };

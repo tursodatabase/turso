@@ -1,4 +1,4 @@
-use crate::attributes::{AttrNumber, ColumnNumbers};
+use crate::attributes::{index_column_type, index_expression_type, AttrNumber, ColumnNumbers};
 use crate::catalog_array::text_array_literal;
 use crate::catalog_columns::{relation_columns, typed_schema, ColumnInput};
 use crate::depends::ExpressionUses;
@@ -31,12 +31,12 @@ use turso_core::{
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
+use turso_pg_parser::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
     ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_catalog::{CatalogTable, PgDatabase, PgType};
 use turso_pg_parser::quote_identifier;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -315,14 +315,6 @@ impl Dialect for PostgresDialect {
         Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        crate::schema_state::apply_recovered_rows(schema, rows)
-    }
-
     fn format_index_sql(
         &self,
         index: &turso_core::dialect::CreateIndex<'_>,
@@ -330,10 +322,18 @@ impl Dialect for PostgresDialect {
         idx_name: &ast::Name,
         tbl_name: &ast::Name,
     ) -> Result<String> {
-        // FIXME(pg-catalog): an index with an expression or predicate keeps its statement
-        // text, because the PostgreSQL parser cannot read back core's printed form.
+        // FIXME(pg-catalog): an index with an expression, a COLLATE or a predicate keeps its
+        // statement text, because the PostgreSQL parser cannot read back core's printed form.
         // A stored typed expression tree would replace both text forms.
-        if !index.index.has_expressions() {
+        let ast::Stmt::CreateIndex {
+            columns,
+            where_clause,
+            ..
+        } = index.statement
+        else {
+            unreachable!("the statement of a new index is CREATE INDEX");
+        };
+        if has_only_column_keys(columns, where_clause.as_deref()) {
             return Ok(engine_sql);
         }
         let sql =
@@ -354,16 +354,7 @@ impl Dialect for PostgresDialect {
             {
                 // The SQLite parser read `sql`. It reads a plain column name as PostgreSQL does,
                 // but no other expression, so SQLite text of a user index with one is refused.
-                let has_expressions = where_clause.is_some()
-                    || columns.iter().any(|column| {
-                        !matches!(
-                            *column.expr,
-                            ast::Expr::Id(_)
-                                | ast::Expr::Qualified(..)
-                                | ast::Expr::DoublyQualified(..)
-                        )
-                    });
-                if has_expressions {
+                if !has_only_column_keys(columns, where_clause.as_deref()) {
                     reject_engine_text_of_user_table(tbl_name.as_str(), sql)?;
                 }
             }
@@ -550,6 +541,10 @@ impl Dialect for PostgresDialect {
         relation_dependents(schema, namespace, name)
     }
 
+    fn is_catalog_relation(&self, name: &str) -> bool {
+        is_catalog_relation_name(name)
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -660,7 +655,7 @@ impl Dialect for PostgresDialect {
     }
 
     /// The typer of `schema`'s frontend state, or the built-in typer before that state loads.
-    /// A load builds only the state tables before the state ([`crate::dialect::SchemaFacts::state_tables`]).
+    /// A load builds only the state tables before the state ([`turso_core::Catalog::state_tables`]).
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -672,7 +667,7 @@ impl Dialect for PostgresDialect {
 impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
-    /// ([`crate::dialect::SchemaFacts::state_tables`]) before the state, and they use no other types.
+    /// ([`turso_core::Catalog::state_tables`]) before the state, and they use no other types.
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,
@@ -751,6 +746,15 @@ impl PostgresDialect {
 }
 
 impl DialectChecks for PostgresDialect {
+    // transformColumnRef reads a name that is no column and names a table of the query as the
+    // row of the table (transformWholeRowRef).
+    fn check_whole_row_reference(
+        &self,
+        _missing_column: turso_core::dialect::Refusal<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // PostgreSQL checks this in cookDefault, ComputeIndexAttrs and CheckPredicate. It
     // accepts a CHECK or policy that is not immutable: `CHECK (a < now())` works.
     fn check_schema_expression_is_immutable(
@@ -771,7 +775,7 @@ impl DialectChecks for PostgresDialect {
         };
         if calls_not_immutable()? {
             return Err(sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
                 message,
                 None,
             ));
@@ -794,6 +798,19 @@ impl DialectChecks for PostgresDialect {
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
             "reading a sequence as a relation is not supported".to_string(),
+        ))
+    }
+
+    // FIXME(pg-snapshot): PostgreSQL accepts it. A subquery that reads the table as it was before
+    // the statement would replace this.
+    fn check_set_row_subquery(&self, reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        if !reads_changed_rows()? {
+            return Ok(());
+        }
+        Err(turso_core::LimboError::NotSupported(
+            "SET of several columns to a subquery that reads a table that the statement changes \
+             is not supported"
+                .to_string(),
         ))
     }
 
@@ -1254,6 +1271,18 @@ fn foreign_key_detail_lines(
             )
         })
         .collect()
+}
+
+/// Whether each key of an index is a plain column name and the index has no predicate.
+/// Only the text of such an index reads the same in SQLite and in PostgreSQL.
+fn has_only_column_keys(columns: &[ast::SortedColumn], where_clause: Option<&ast::Expr>) -> bool {
+    where_clause.is_none()
+        && columns.iter().all(|column| {
+            matches!(
+                *column.expr,
+                ast::Expr::Id(_) | ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
+            )
+        })
 }
 
 fn encode_pg_schema_sql(sql: &str) -> String {
@@ -3767,25 +3796,23 @@ fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
-/// finds: a catalog, since pg_catalog is searched first, or else the first
-/// relation of that name in the search path. Names are compared exactly.
+/// finds: the first relation of that name in the search path, where the root
+/// namespace is pg_catalog at its place. Names are compared exactly.
 fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Option<i64> {
     let catalog = crate::classes::class_catalog(schema)?;
-    if let Some(class) = catalog.get_by_relname(NamespaceId::ROOT, name) {
-        return Some(class.oid);
-    }
-    if let Some(oid) = catalog_oid_by_name(name) {
-        return Some(oid);
-    }
-    conn.search_order()
+    conn.search_order_with_catalog()
         .into_iter()
-        .filter(|qualifier| qualifier.target.database_id == MAIN_DB_ID)
-        .map(|qualifier| qualifier.target.id)
-        .filter(|namespace| !namespace.is_root())
+        .filter(|namespace| namespace.database_id == MAIN_DB_ID)
         .find_map(|namespace| {
+            if namespace.id.is_root() {
+                return catalog
+                    .get_by_relname(NamespaceId::ROOT, name)
+                    .map(|class| class.oid)
+                    .or_else(|| catalog_oid_by_name(name));
+            }
             catalog
                 .classes()
-                .find(|class| class.relnamespace == namespace && is_named(class, name))
+                .find(|class| class.relnamespace == namespace.id && is_named(class, name))
                 .map(|class| class.oid)
         })
 }
@@ -3819,6 +3846,7 @@ pub(crate) fn pg_get_indexdef(
     };
     let mode = PrintMode {
         pretty,
+        indent: true,
         relation: crate::ruleutils::NamedRelation::Own,
     };
     Ok(Some(match part {
@@ -3888,11 +3916,12 @@ fn index_definition(
             .columns
             .iter()
             .map(|column| {
-                Ok((
-                    index_key(conn, index, column, mode)?,
-                    column.order,
-                    column.nulls_order,
-                ))
+                let mut key = index_key(conn, index, column, mode)?;
+                if let Some(name) = &column.collation {
+                    key.push_str(" COLLATE ");
+                    key.push_str(&quote_identifier(name.as_str()));
+                }
+                Ok((key, column.order, column.nulls_order))
             })
             .collect::<Result<_>>()?,
         where_clause: index.predicate_text(conn, mode)?,
@@ -4006,18 +4035,17 @@ impl CatalogIndex {
     }
 }
 
-/// Adds the name of the PRIMARY KEY or UNIQUE constraint to `error` when core does
-/// not know it. An unnamed constraint has its index's name from the class row.
-pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> LimboError {
+/// Completes a PRIMARY KEY or UNIQUE `error`: the name of the constraint when core does not know
+/// it, and the keys as PostgreSQL's `BuildIndexValueDescription` prints them.
+/// Example: `Key (lower(s))=(a) already exists.`
+pub(crate) fn describe_violated_key(conn: &Connection, mut error: LimboError) -> LimboError {
     let LimboError::ConstraintViolation(violation) = &mut error else {
         return error;
     };
-    if violation.constraint_name.is_some()
-        || !matches!(
-            violation.kind,
-            turso_core::ConstraintKind::PrimaryKey | turso_core::ConstraintKind::Unique
-        )
-    {
+    if !matches!(
+        violation.kind,
+        turso_core::ConstraintKind::PrimaryKey | turso_core::ConstraintKind::Unique
+    ) {
         return error;
     }
     // Only a violation with a table name can be matched to a constraint.
@@ -4026,20 +4054,55 @@ pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> Lim
     };
     let schema = conn.current_schema();
     let (namespace, table) = schema.demangle_name(table);
-    let classes = crate::classes::class_catalog(&schema)
-        .expect("a PostgreSQL database has the class catalog");
-    let table_class = classes
-        .get_by_name(namespace, table)
-        .expect("a table with a key has a class row");
-    let index = classes
-        .indexes_of(table_class.oid)
-        .find(|index| match &violation.index_name {
-            Some(name) => index.engine_name.as_deref() == Some(name.as_str()),
-            // A rowid table's key has no index in core's schema.
-            None => index.engine_name.is_none(),
-        })
-        .expect("the index of a key has a class row");
-    violation.constraint_name = Some(index.relname.clone());
+    if violation.constraint_name.is_none() {
+        // An unnamed constraint has its index's name from the class row.
+        let classes = crate::classes::class_catalog(&schema)
+            .expect("a PostgreSQL database has the class catalog");
+        let table_class = classes
+            .get_by_name(namespace, table)
+            .expect("a table with a key has a class row");
+        let index = classes
+            .indexes_of(table_class.oid)
+            .find(|index| match &violation.index {
+                Some(violated) => index.engine_name.as_deref() == Some(violated.name.as_str()),
+                // A rowid table's key has no index in core's schema.
+                None => index.engine_name.is_none(),
+            })
+            .expect("the index of a key has a class row");
+        violation.constraint_name = Some(index.relname.clone());
+    }
+    let table = schema
+        .get_table(namespace, table)
+        .expect("a table with a key is in the schema");
+    let mode = PrintMode {
+        pretty: true,
+        indent: true,
+        relation: crate::ruleutils::NamedRelation::Own,
+    };
+    let columns = violation.index.iter().flat_map(|index| &index.columns);
+    let expressions = columns
+        .map(IndexColumn::expression)
+        .chain(std::iter::repeat(None));
+    let keys = violation
+        .column_names
+        .iter()
+        .zip(expressions)
+        .map(|(name, expression)| match expression {
+            Some(expression) => crate::ruleutils::print_index_key(
+                conn,
+                namespace,
+                &table,
+                without_collate(expression),
+                mode,
+            ),
+            None => Ok(quote_identifier(name)),
+        });
+    match keys.collect::<turso_core::Result<Vec<_>>>() {
+        Ok(keys) => violation.column_names = keys,
+        // No DETAIL is better than a wrong one. Example: a failed CREATE UNIQUE INDEX on a user
+        // function, whose name has no schema until the index is stored.
+        Err(_) => violation.values.clear(),
+    }
     error
 }
 
@@ -4115,6 +4178,7 @@ fn catalog_index(
                 name: column.name.clone(),
                 position,
                 expression: None,
+                collation: None,
                 order: SortOrder::Asc,
                 nulls_order: NullsOrder::Last,
             }],
@@ -4150,7 +4214,8 @@ fn catalog_index(
         columns: index
             .columns
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(key, column)| {
                 let expression = column.expression();
                 CatalogIndexColumn {
                     name: if expression.is_some() {
@@ -4159,7 +4224,9 @@ fn catalog_index(
                         btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
-                    expression: expression.cloned().map(Box::new),
+                    expression: expression
+                        .map(|expression| Box::new(without_collate(expression).clone())),
+                    collation: key_collation(schema, btree, index, key),
                     order: column.order,
                     nulls_order: index_columns_nulls_order(column, btree, for_constraint),
                 }
@@ -4169,6 +4236,44 @@ fn catalog_index(
         primary,
         where_clause: index.where_clause.clone(),
     }
+}
+
+/// The COLLATE of key `key` of `index`, when it names another collation than that of the key's
+/// column or expression. As in pg_get_indexdef, which then prints it.
+/// Example: `s COLLATE "C"` on a column with the default collation gives "C".
+fn key_collation(
+    schema: &Schema,
+    btree: &BTreeTable,
+    index: &Index,
+    key: usize,
+) -> Option<ast::Name> {
+    let column = &index.columns[key];
+    let name = column.explicit_collation()?;
+    let (with_collate, without_collate) = match index.bound_key_expr(key) {
+        // The bound key is `x COLLATE name`, typed as PostgreSQL's CollateExpr.
+        Some(bound) => (
+            index_expression_type(schema, btree, bound),
+            index_expression_type(schema, btree, bound.without_typed_collate()),
+        ),
+        None => {
+            let ty = btree.columns()[column.pos_in_table]
+                .value_type()
+                .expect("each column of a table of a user has a type");
+            let key_type = index_column_type(schema, ty, Some(name))
+                .unwrap_or_else(|error| panic!("the index was created with this key: {error}"));
+            (key_type, ty)
+        }
+    };
+    (with_collate.collation != without_collate.collation).then(|| name.clone())
+}
+
+/// `expr` without the COLLATE clauses around it. PostgreSQL keeps the key expression without
+/// them, and the key's collation in pg_index.indcollation.
+fn without_collate(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Collate(inner, _) = expr {
+        expr = inner;
+    }
+    expr
 }
 
 /// An index column with no NULL order in its SQL keeps NULLs in SQLite's default order. A NOT NULL
@@ -4197,8 +4302,11 @@ fn index_columns_nulls_order(
 struct CatalogIndexColumn {
     name: String,
     position: usize,
-    /// The expression of the key, as the engine keeps it. None for a column.
+    /// The expression of the key, as the engine keeps it, without its COLLATE. None for a
+    /// column.
     expression: Option<Box<ast::Expr>>,
+    /// The COLLATE that pg_get_indexdef prints after the key.
+    collation: Option<ast::Name>,
     order: SortOrder,
     nulls_order: NullsOrder,
 }
@@ -4780,7 +4888,7 @@ mod tests {
                     .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
-                    turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR,
+                    turso_pg_parser::errcodes::ERRCODE_SYNTAX_ERROR,
                     "{error}"
                 );
                 assert!(!path.exists());

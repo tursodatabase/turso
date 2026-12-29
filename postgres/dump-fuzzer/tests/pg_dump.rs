@@ -201,6 +201,17 @@ fn dump_writes_sequences_of_other_schemas() {
     assert!(dump.contains("setval('app.counter', 7, true)"));
 }
 
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_the_default_of_a_domain() {
+    let dump = dump_after(&[
+        "CREATE DOMAIN seven AS integer DEFAULT 7",
+        "CREATE TABLE t (id integer PRIMARY KEY, n seven)",
+    ]);
+    assert!(dump.contains("CREATE DOMAIN public.seven AS integer DEFAULT 7;"));
+    assert!(dump.contains("CREATE TABLE public.t "));
+}
+
 fn reference_psql(dsn: &str, database: &str, args: &[&str]) -> String {
     let mut url = url::Url::parse(dsn).unwrap();
     url.set_path(&format!("/{database}"));

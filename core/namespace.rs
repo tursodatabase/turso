@@ -339,6 +339,29 @@ impl Qualifiers {
         }
         order
     }
+
+    /// [`Self::search_order_targets`], and the root namespace of main, which holds the
+    /// dialect's catalog, at the place where `search_path` names `catalog_name`. A path that
+    /// does not name it has the catalog first. Without a search path or a catalog name, the
+    /// list is [`Self::search_order_targets`].
+    pub(crate) fn search_order_with_catalog(
+        &self,
+        search_path: Option<&[String]>,
+        catalog_name: Option<&str>,
+    ) -> SearchOrder {
+        let mut order = self.search_order_targets(search_path);
+        if let (Some(search_path), Some(catalog_name)) = (search_path, catalog_name) {
+            let names_before = search_path
+                .iter()
+                .position(|name| name == catalog_name)
+                .unwrap_or(0);
+            let position = self
+                .search_order_targets(Some(&search_path[..names_before]))
+                .len();
+            order.insert(position, NamespaceRef::root_of(MAIN_DB_ID));
+        }
+        order
+    }
 }
 
 #[cfg(test)]

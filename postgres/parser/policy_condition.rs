@@ -2,6 +2,7 @@
 //! The catalog stores this text as the condition of the policy, and a load
 //! of the schema reads it back.
 
+use crate::pg_query;
 use pg_query::protobuf::{Node, SelectStmt};
 use pg_query::NodeEnum;
 
@@ -160,7 +161,7 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         // pg_query fails to deparse only a node that it does not support.
         .map_err(|e| {
             ParseError::sqlstate(
-                turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 e.to_string(),
             )
         })?;

@@ -5,7 +5,6 @@ use super::{
     UnchangedChildKeyCheck, UpdateClause,
 };
 use crate::namespace::NamespaceId;
-use crate::translate::planner::ROWID_STRS;
 
 /// The constant answers of a dialect: where SQLite and PostgreSQL differ, and which way
 /// this dialect takes. Core reads them through [crate::dialect::Dialect::facts].
@@ -55,9 +54,17 @@ pub struct NameFacts {
     pub plain_with_query_sees_itself_and_later_queries: bool,
 
     /// The names that read the rowid when no column has that name.
-    /// Example: `SELECT rowid FROM t` works in SQLite. PostgreSQL has none, so it fails
-    /// with 42703.
+    /// Example: `SELECT rowid FROM t` works in SQLite. The PostgreSQL frontend has only
+    /// `__turso_rowid`, so there it fails with 42703.
+    ///
+    /// In a parenthesized join, SQLite exposes the rowid of each table as a hidden column. The
+    /// column gets the first of these names that the table does not declare as a column.
     pub row_id_names: &'static [&'static str],
+
+    /// Whether NATURAL JOIN and USING match the hidden rowid columns of parenthesized joins.
+    /// Example: in SQLite, `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` has the join condition
+    /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
+    pub parenthesized_join_names_row_ids: bool,
 
     /// Whether binding names stops at the first error. If not, a later error can replace it.
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
@@ -122,10 +129,13 @@ pub struct ForeignKeyFacts {
     /// the DELETE removes the child row and works.
     pub order: ForeignKeyOrder,
 
-    /// Whether RESTRICT fails a statement before the row changes and before the action of any
-    /// other key runs. If not, RESTRICT is one step in [Self::order], and fails only if a child
-    /// row still references the old key at its turn. In the example of [Self::order], the DELETE
-    /// fails in PostgreSQL.
+    /// Whether RESTRICT looks for a child row that references the old key
+    /// before the row changes and before the action of any other key runs. The
+    /// end of the statement reports the violation, so a unique or NOT NULL
+    /// violation of a later row comes first. If not, RESTRICT is one step in
+    /// [Self::order], and fails only if a child row still references the old
+    /// key at its turn. In the example of [Self::order], the DELETE fails in
+    /// PostgreSQL.
     pub checks_restrict_before_actions: bool,
 
     /// Whether DROP TABLE and TRUNCATE run the foreign key actions on the rows that they remove,
@@ -163,6 +173,15 @@ pub struct WriteFacts {
     /// again.
     pub upsert_rejects_row_written_by_same_statement: bool,
 
+    /// Whether an ON CONFLICT target names a unique index when the targets and
+    /// the index keys are the same set. PostgreSQL compares the sets, as
+    /// `infer_arbiter_indexes` does, so a key that repeats a column counts
+    /// once: `UNIQUE (b, b)` is named by the target `(b)` and not by `(a, b)`.
+    /// SQLite's `sqlite3UpsertAnalyzeTarget` names an index that has as many
+    /// keys as there are targets, each key a target, so `UNIQUE (b, b)` is
+    /// named by `(a, b)` and not by `(b)`.
+    pub upsert_target_matches_key_set: bool,
+
     /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is NULL or not given.
     /// Example: `INSERT INTO t (id) VALUES (NULL)` writes a new id in SQLite. PostgreSQL refuses
     /// the NULL, and gives a key that is not given the column DEFAULT.
@@ -194,16 +213,17 @@ pub struct SchemaFacts {
     /// stores its schemas this way. In SQLite such a name is an ordinary name.
     pub supports_namespaces: bool,
 
+    /// The name that a search path gives the namespace of the dialect's own catalog, whose
+    /// objects are in the root namespace of the main database. A search path that does not
+    /// name it searches it first. None when the dialect has no such namespace.
+    /// Example: in PostgreSQL, with `SET search_path = s, pg_catalog`, the name `pg_class`
+    /// finds `s.pg_class` before `pg_catalog.pg_class`.
+    pub catalog_namespace_name: Option<&'static str>,
+
     /// The namespaces that a new database has. PostgreSQL has the schema `public`. The catalog
     /// stores no row for them. When DROP SCHEMA drops one, the catalog records that, and gives
     /// its id to [crate::schema::Schema::load_namespace_names] when the schema is loaded.
     pub default_namespaces: &'static [(NamespaceId, &'static str)],
-
-    /// The tables that hold the dialect's catalog rows, such as PostgreSQL's `pg_type` and
-    /// `pg_enum` rows for `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and
-    /// gives their rows to [crate::dialect::Dialect::apply_schema_state_rows] before it builds
-    /// the other tables ([crate::schema::SchemaRowsPart]).
-    pub state_tables: &'static [&'static str],
 
     /// Whether core registers its built-in table-valued function modules, such as
     /// `generate_series`. `json_each` is in every dialect's schema. PostgreSQL has its own
@@ -230,7 +250,8 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
-        row_id_names: &ROWID_STRS,
+        row_id_names: &["_ROWID_", "ROWID", "OID"],
+        parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
     },
     queries: QueryFacts {
@@ -259,6 +280,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         ],
         update_from_set_computes_aggregates: true,
         upsert_rejects_row_written_by_same_statement: false,
+        upsert_target_matches_key_set: false,
         generates_integer_primary_keys: true,
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
@@ -266,8 +288,8 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         supports_namespaces: false,
+        catalog_namespace_name: None,
         default_namespaces: &[],
-        state_tables: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
     },

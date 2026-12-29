@@ -510,6 +510,63 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
     }
 }
 
+/// Checks that the last close of a database checkpoints and truncates the
+/// WAL while the caller still keeps the state of its `open_database_async`.
+/// If the kept state held the connection that wrote the catalog, the close
+/// of the last user connection would not be the last close. Without MVCC,
+/// because with MVCC the last close only syncs the WAL.
+#[test]
+fn last_close_checkpoints_the_wal_while_open_state_is_kept() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("kept-state.db");
+    let wal_size = || {
+        std::fs::metadata(dir.path().join("kept-state.db-wal"))
+            .map(|wal| wal.len())
+            .unwrap_or(0)
+    };
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let file = io
+        .open_file(
+            path.to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            true,
+        )
+        .unwrap();
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect)).storage(
+        Arc::new(turso_core::storage::database::DatabaseFile::new(file)),
+    );
+    let mut state = turso_pg::OpenDatabaseState::default();
+    let db = loop {
+        match turso_pg::open_database_async(
+            &mut state,
+            io.clone(),
+            path.to_str().unwrap(),
+            &options,
+            turso_core::ConnectOpts::new(turso_core::SessionRole::Superuser),
+        )
+        .unwrap()
+        {
+            turso_core::IOResult::Done(db) => break db,
+            turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+        }
+    };
+    let conn = db
+        .connect(turso_core::ConnectOpts::new(
+            turso_core::SessionRole::Superuser,
+        ))
+        .unwrap();
+    // The open wrote the catalog tables to the WAL.
+    assert!(wal_size() > 0);
+    conn.close().unwrap();
+    assert_eq!(
+        wal_size(),
+        0,
+        "the last close did not checkpoint the WAL while the open state was kept"
+    );
+    // The state stays alive until here, as for a caller that keeps it.
+    drop(state);
+}
+
 /// Before CREATE INDEX got PostgreSQL's default NULL order, tursopg stored index SQL without one
 /// and built the index with SQLite's default: NULLs first for ASC. Such an index keeps that order
 /// and its definition says so.

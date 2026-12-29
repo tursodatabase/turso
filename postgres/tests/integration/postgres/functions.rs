@@ -1134,3 +1134,67 @@ fn test_pg_key_and_path_operators_with_parameters(db: TempDatabase) {
         );
     }
 }
+
+/// The fraction of a percentile can be a parameter. Core computes it once per group, also for a
+/// group with no rows.
+///
+/// In PostgreSQL:
+///   PREPARE p AS SELECT g, percentile_disc($1) WITHIN GROUP (ORDER BY x)
+///     FROM pt GROUP BY g ORDER BY g;
+///   EXECUTE p(0.5);  -- 1|20, 2|40
+///   EXECUTE p(1);    -- 1|30, 2|40
+///   EXECUTE p(0);    -- 1|10, 2|40
+///   PREPARE q AS SELECT percentile_cont($1) WITHIN GROUP (ORDER BY x)
+///     FROM pt WHERE g = $2;
+///   EXECUTE q(0.5, 1);  -- 20
+///   EXECUTE q(0.5, 3);  -- NULL
+///   EXECUTE q(1.5, 3);  -- ERROR 22003: percentile value 1.5 is not between 0 and 1
+#[turso_macros::test(mvcc)]
+fn test_pg_percentile_fraction_is_a_parameter(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE pt (g int, x int)").unwrap();
+    conn.execute("INSERT INTO pt VALUES (1, 10), (1, 20), (1, 30), (2, 40)")
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT g, percentile_disc($1) WITHIN GROUP (ORDER BY x) FROM pt GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    for (fraction, first) in [(0.5, 20), (1.0, 30), (0.0, 10)] {
+        stmt.bind_at(param(1), Value::from_f64(fraction)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![
+                vec![Value::from_i64(1), Value::from_i64(first)],
+                vec![Value::from_i64(2), Value::from_i64(40)]
+            ],
+            "fraction {fraction}"
+        );
+        stmt.reset().unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT percentile_cont($1) WITHIN GROUP (ORDER BY x) FROM pt WHERE g = $2")
+        .unwrap();
+    stmt.bind_at(param(1), Value::from_f64(0.5)).unwrap();
+    stmt.bind_at(param(2), Value::from_i64(1)).unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_f64(20.0)]]
+    );
+    stmt.reset().unwrap();
+    stmt.bind_at(param(2), Value::from_i64(3)).unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap(), vec![vec![Value::Null]]);
+    stmt.reset().unwrap();
+    stmt.bind_at(param(1), Value::from_f64(1.5)).unwrap();
+    let error = stmt.run_collect_rows().unwrap_err();
+    assert_eq!(error.sqlstate.to_string(), "22003");
+    assert!(
+        error
+            .to_string()
+            .contains("percentile value 1.5 is not between 0 and 1"),
+        "{error}"
+    );
+}

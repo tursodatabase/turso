@@ -1,0 +1,100 @@
+# The aggregate any_value: the first value of its group that is not NULL
+# (its strict transition function any_value_transfn keeps the first value).
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE av (id int PRIMARY KEY, g int, a int, t text, n numeric);
+    INSERT INTO av VALUES
+        (1, 1, NULL, NULL, NULL),
+        (2, 1, 20, 'b', 2.50),
+        (3, 1, 30, 'c', 3),
+        (4, 2, 40, 'd', NULL),
+        (5, 3, NULL, NULL, NULL);
+}
+
+@setup rows
+test any-value-is-the-first-value-that-is-not-null {
+    SELECT any_value(a), any_value(t), any_value(n), pg_typeof(any_value(a)), pg_typeof(any_value(t)), pg_typeof(any_value(n))
+    FROM (SELECT * FROM av ORDER BY id) AS s;
+}
+expect {
+    20|b|2.50|integer|text|numeric
+}
+
+@setup rows
+test any-value-of-each-group {
+    SELECT g, any_value(a), any_value(t) FROM (SELECT * FROM av ORDER BY id) AS s GROUP BY g ORDER BY g;
+}
+expect {
+    1|20|b
+    2|40|d
+    3||
+}
+
+@setup rows
+test any-value-of-no-row-is-null {
+    SELECT any_value(a) IS NULL, any_value(t) IS NULL FROM av WHERE false;
+}
+expect {
+    t|t
+}
+
+@setup rows
+test any-value-with-filter-and-order-by {
+    SELECT any_value(a) FILTER (WHERE a > 30), any_value(a ORDER BY a DESC), any_value(DISTINCT g) FROM av;
+}
+expect {
+    40|40|1
+}
+
+@setup rows
+test any-value-of-a-constant {
+    SELECT any_value(5), any_value('x'::text), any_value(NULL::int) IS NULL FROM av;
+}
+expect {
+    5|x|t
+}
+
+@setup rows
+@compat-gap "syntax:window-function"
+test any-value-with-over {
+    SELECT id, any_value(a) OVER (ORDER BY id), any_value(t) OVER (PARTITION BY g ORDER BY id DESC) FROM av ORDER BY id;
+}
+expect {
+    1||c
+    2|20|c
+    3|20|c
+    4|20|d
+    5|20|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
+}
+
+@setup rows
+test any-value-of-an-unknown-literal {
+    SELECT any_value('x') FROM av;
+}
+@sqlstate 42804
+expect error {
+    could not determine polymorphic type because input has type unknown
+}
+
+@setup rows
+test any-value-takes-one-argument {
+    SELECT any_value(a, g) FROM av;
+}
+@sqlstate 42883
+expect error {
+    function any_value\(integer, integer\) does not exist
+}
+
+test any-value-in-from {
+    SELECT * FROM any_value(3);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in functions in FROM
+}

@@ -53,7 +53,6 @@ expect @tursopg error {
 # When the subquery of IN returns no row, the result is false and
 # PostgreSQL does not compute the left operand (nodeSubplan.c). Here
 # s * s would overflow smallint.
-@compat-gap "syntax:in-subquery"
 test in-subquery-with-no-rows-does-not-compute-the-left-operand {
     CREATE TABLE s2 (s smallint);
     INSERT INTO s2 VALUES (30000);
@@ -62,7 +61,18 @@ test in-subquery-with-no-rows-does-not-compute-the-left-operand {
 expect {
     f
 }
-@sqlstate 22003
-expect @tursopg error {
-    smallint out of range
+
+test in-subquery-with-no-rows-does-not-compute-a-row-on-the-left {
+    CREATE TABLE t (a int, d int);
+    INSERT INTO t VALUES (1, 0);
+    SELECT (a / d, 1) IN (SELECT 1, 1 WHERE false), (a / d, 1) NOT IN (SELECT 1, 1 WHERE false) FROM t;
+    SELECT a / d IN (SELECT 1 WHERE false), a / d NOT IN (SELECT 1 WHERE false) FROM t;
+    SELECT a FROM t WHERE (a / d, 1) NOT IN (SELECT 1, 1 WHERE false);
+    SELECT (a / d, 1) IN (SELECT x.a, 1 FROM t x WHERE x.a > t.a) FROM t;
+}
+expect {
+    f|t
+    f|t
+    1
+    f
 }

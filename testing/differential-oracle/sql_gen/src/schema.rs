@@ -352,6 +352,9 @@ pub struct Trigger {
     pub name: String,
     pub table_name: String,
     pub database: Option<String>,
+    /// The names of the tables that the body inserts into, updates or
+    /// deletes from, as the body writes them.
+    pub written_tables: Vec<String>,
 }
 
 impl Trigger {
@@ -360,11 +363,18 @@ impl Trigger {
             name: name.into(),
             table_name: table_name.into(),
             database: None,
+            written_tables: Vec::new(),
         }
     }
 
     pub fn in_database(mut self, db: impl Into<String>) -> Self {
         self.database = Some(db.into());
+        self
+    }
+
+    /// Record that the body of the trigger writes the table `table`.
+    pub fn with_written_table(mut self, table: impl Into<String>) -> Self {
+        self.written_tables.push(table.into());
         self
     }
 
@@ -571,6 +581,18 @@ impl Schema {
         }
         self.parent_of(fk).map(Table::primary_key_columns)
     }
+}
+
+/// Whether SQLite can use the unique index or key `index`, which lists a
+/// column more than once, for a foreign key to the parent key `key`.
+/// SQLite's `sqlite3FkLocateIndex` checks only that every index column is
+/// in the key, so `(c, c)` matches `(c, c)` and also `(c, d)`.
+pub(crate) fn repeated_index_matches(index: &[String], key: &[String]) -> bool {
+    let repeats_column = index
+        .iter()
+        .enumerate()
+        .any(|(i, c)| index[..i].contains(c));
+    repeats_column && index.len() == key.len() && index.iter().all(|c| key.contains(c))
 }
 
 #[cfg(test)]

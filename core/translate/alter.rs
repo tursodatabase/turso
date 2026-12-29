@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    DropColumn, NewOwner, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames,
-    TableChange, TempTriggerOfRenamedTable,
+    DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, StoredNames, TableChange, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -597,12 +597,6 @@ pub(super) fn translate_alter_table(
         }
         ast::AlterTableBody::DropColumn(column_name) => {
             let column_name = column_name.as_str();
-            row_security::reject_change_of_policy_column(
-                resolver,
-                namespace,
-                table_name,
-                column_name,
-            )?;
 
             // A PostgreSQL table can have no columns at all, so the lookup comes
             // before every check that counts the columns: on such a table it
@@ -611,10 +605,41 @@ pub(super) fn translate_alter_table(
                 LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
-            // PostgreSQL can drop the only column of a table, but it refuses
-            // to drop a column that a foreign key references. That refusal
-            // must come before the PRIMARY KEY, UNIQUE and column count
-            // refusals below.
+            // The objects that depend on the column give the error of PostgreSQL, which names
+            // all of them: a foreign key of another table, a generated column and a policy.
+            // This check must come before the refusals below, which have another error for
+            // the same column.
+            let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
+            let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
+            let owned_sequences = if database_id == crate::MAIN_DB_ID {
+                resolver.catalog.dialect.owned_sequences(
+                    resolver.schema(),
+                    namespace.id,
+                    &table_name_norm,
+                    Some(&col_normalized),
+                )
+            } else {
+                Vec::new()
+            };
+            let dropped = crate::dialect::DroppedRelation::Column {
+                table: &table_name_norm,
+                column: &col_normalized,
+            };
+            connection.dialect().checks().check_drop_of_used_relation(
+                connection,
+                namespace,
+                dropped,
+                &|| {
+                    let sequences = &owned_sequences;
+                    schema::refuse_drop_of_used_sequences(
+                        resolver, connection, namespace, sequences, dropped,
+                    )
+                },
+            )?;
+
+            // PostgreSQL can drop the only column of a table, but the dialect can refuse to
+            // drop a column that a foreign key references. That refusal must come before the
+            // PRIMARY KEY, UNIQUE and column count refusals below.
             resolver.with_schema(database_id, |schema| {
                 connection.dialect().checks().check_column_removal(
                     connection,
@@ -624,6 +649,15 @@ pub(super) fn translate_alter_table(
                     dropped_index,
                 )
             })?;
+
+            // Core's error for a column that it cannot remove from the table.
+            let refuse_drop = |reason: DropOfColumnReason<'_>| {
+                connection.dialect().refusal_error(Refusal::DropOfColumn {
+                    table: table_name,
+                    column: column_name,
+                    reason,
+                })
+            };
 
             // Column cannot be dropped if:
             // - The column is a PRIMARY KEY or part of one.
@@ -638,24 +672,18 @@ pub(super) fn translate_alter_table(
             // - The column appears in a trigger or view.
 
             if column.primary_key() {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": PRIMARY KEY"
-                )));
+                return Err(refuse_drop(DropOfColumnReason::PrimaryKey));
             }
 
             if column.unique() {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": UNIQUE"
-                )));
+                return Err(refuse_drop(DropOfColumnReason::Unique));
             }
 
             // SQLite refuses a column with its own PRIMARY KEY or UNIQUE before it
             // checks that another column would remain, and a column named in a
             // UNIQUE table constraint after.
             if btree.columns().len() == 1 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": no other columns exist"
-                )));
+                return Err(refuse_drop(DropOfColumnReason::OnlyColumn));
             }
 
             if btree.unique_sets.iter().any(|set| {
@@ -663,12 +691,9 @@ pub(super) fn translate_alter_table(
                     c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
                 })
             }) {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": UNIQUE"
-                )));
+                return Err(refuse_drop(DropOfColumnReason::Unique));
             }
 
-            let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             // Whether `expr`, a bound expression of the table, reads the dropped column.
             let reads_dropped_column = |expr: &ast::Expr| {
                 single_table_column_usage(expr)
@@ -682,28 +707,28 @@ pub(super) fn translate_alter_table(
                     .enumerate()
                     .find(|(_, col)| col.pos_in_table == dropped_index);
                 if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
-                    return Err(LimboError::ParseError(format!(
-                        "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name.as_str(), indexed_col.pos_in_table
-                    )));
+                    return Err(refuse_drop(DropOfColumnReason::IndexKey {
+                        index: index.name.as_str(),
+                        position: pos_in_index,
+                        table_position: indexed_col.pos_in_table,
+                    }));
                 }
                 // Referenced in expression index
                 for pos in 0..index.columns.len() {
                     if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
                         if reads_dropped_column(expr) {
-                            return Err(LimboError::UndefinedColumn(format!(
-                                "error in index {} after drop column: no such column: {column_name}",
-                                index.name.as_str()
-                            )));
+                            return Err(refuse_drop(DropOfColumnReason::IndexExpression {
+                                index: index.name.as_str(),
+                            }));
                         }
                     }
                 }
                 // Referenced in partial index
                 if let Some(where_clause) = index.bound_where_clause() {
                     if reads_dropped_column(where_clause) {
-                        return Err(LimboError::ParseError(format!(
-                            "cannot drop column \"{column_name}\": indexed"
-                        )));
+                        return Err(refuse_drop(DropOfColumnReason::PartialIndexWhere {
+                            index: index.name.as_str(),
+                        }));
                     }
                 }
             }
@@ -744,9 +769,7 @@ pub(super) fn translate_alter_table(
                     .filter(|(idx, col)| *idx != dropped_index && !col.is_generated())
                     .count();
                 if remaining_non_generated == 0 {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: must have at least one non-generated column"
-                    )));
+                    return Err(refuse_drop(DropOfColumnReason::OnlyGeneratedColumnsLeft));
                 }
             }
 
@@ -774,9 +797,7 @@ pub(super) fn translate_alter_table(
                     continue;
                 }
                 if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: no such column: {column_name}"
-                    )));
+                    return Err(refuse_drop(DropOfColumnReason::Check));
                 }
             }
             // Remove column-level CHECK constraints for the dropped column
@@ -810,7 +831,6 @@ pub(super) fn translate_alter_table(
                 t.columns_mut().remove(dropped_index);
                 t
             };
-            let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
                     &trigger_entry.trigger,
@@ -874,31 +894,6 @@ pub(super) fn translate_alter_table(
                 None
             };
 
-            let owned_sequences = if database_id == crate::MAIN_DB_ID {
-                resolver.catalog.dialect.owned_sequences(
-                    resolver.schema(),
-                    namespace.id,
-                    &table_name_norm,
-                    Some(&col_normalized),
-                )
-            } else {
-                Vec::new()
-            };
-            let dropped = crate::dialect::DroppedRelation::Column {
-                table: &table_name_norm,
-                column: &col_normalized,
-            };
-            connection.dialect().checks().check_drop_of_used_relation(
-                connection,
-                namespace,
-                dropped,
-                &|| {
-                    let sequences = &owned_sequences;
-                    schema::refuse_drop_of_used_sequences(
-                        resolver, connection, namespace, sequences, dropped,
-                    )
-                },
-            )?;
             // The dialect removes the column from its own stored text.
             let stored_change = TableChange::Alter {
                 statement: input,
@@ -1100,11 +1095,12 @@ pub(super) fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
-                // domain constraints run. `ADD COLUMN c d` fails when d is NOT NULL.
+                // As PostgreSQL: existing rows get the domain's DEFAULT, else NULL, cast to the
+                // column's domain, so the domain constraints run. `ADD COLUMN c d` fails when d
+                // is NOT NULL and has no DEFAULT.
                 let domain_without_default = column.default.is_none()
                     && matches!(
-                        resolver.typing.implicit_null_default(&column, resolver)?,
+                        resolver.typing.type_default(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
@@ -2160,11 +2156,6 @@ fn translate_add_constraint(
     Ok(())
 }
 
-/// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
-/// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
-/// reports it as 0A000.
-pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
-
 /// Creates the automatic index of the UNIQUE constraint `set` that ALTER
 /// TABLE adds to `table`, and fills it from the rows of the table. Two rows
 /// with the same key fail the statement. Returns the index, without its
@@ -2220,7 +2211,10 @@ fn emit_unique_index_of_added_set(
         .iter()
         .any(|other| other.has_same_columns(set, table.name.rules()))
     {
-        crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
+        crate::bail_error!(
+            NotSupported,
+            "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported"
+        );
     }
 
     // SQLite numbers the automatic indexes of a table from 1, in the order
@@ -2613,18 +2607,15 @@ fn reject_change_of_indexed_column_order(
     for index in indexes {
         for index_column in index.columns.iter() {
             let order_changes = if index_column.pos_in_table == column_index {
-                // After a reopen the index column takes the new column's
-                // order, unless the index names its own COLLATE.
-                match index_column.explicit_collation {
-                    Some(_) => false,
-                    None => {
-                        index_column.collation
-                            != new_column.key_collation(
-                                dialect.typer(Some(schema)),
-                                crate::dialect::KeyRequirement::Order,
-                            )?
-                    }
-                }
+                // After a reopen the index column takes the new column's order. A COLLATE that
+                // the index names stays.
+                index_column.collation
+                    != crate::translate::index::column_key_collation(
+                        new_column,
+                        index_column.explicit_collation.as_ref(),
+                        dialect.typer(Some(schema)),
+                        Some(&resolver.catalog),
+                    )?
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
                 // Only a key that sorts by its stored value is accepted, so the order does not
                 // change.

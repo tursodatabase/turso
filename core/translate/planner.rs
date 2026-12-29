@@ -1,6 +1,6 @@
 use super::plan::NamedWindowBound;
 use super::{
-    expr::{walk_expr, walk_expr_mut},
+    expr::{for_each_outer_read, walk_expr, walk_expr_mut},
     plan::{
         Aggregate, Distinctness, EvalAt, JoinInfo, JoinOrderMember, JoinOrigin, Operation,
         ResultSetColumn, TableReferences, WhereTerm, WhereTermOrigin,
@@ -44,6 +44,8 @@ pub(crate) fn add_aggregate(
         let ast::Typed::Aggregate {
             distinct,
             args,
+            order_by,
+            within_group,
             filter,
             ..
         } = &**typed
@@ -57,7 +59,13 @@ pub(crate) fn add_aggregate(
             aggs.push(Aggregate {
                 order_cursor: None,
                 func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
-                args: args.clone(),
+                // Each row passes the WITHIN GROUP keys. The direct arguments are passed once per
+                // group ([Aggregate::direct_arguments]).
+                args: if *within_group {
+                    order_by.iter().map(|term| (*term.expr).clone()).collect()
+                } else {
+                    args.clone()
+                },
                 original_expr: expr.clone(),
                 distinctness: if *distinct {
                     Distinctness::Distinct {
@@ -1007,11 +1015,11 @@ pub(super) fn table_mask_from_expr(
                 };
                 match &subquery.state {
                     SubqueryState::Unevaluated { plan } => {
-                        for_each_outer_read_id(plan.as_ref().unwrap(), &mut |outer_ref_id| {
+                        for_each_outer_read(plan.as_ref().unwrap(), &mut |outer_ref| {
                             if let Some(table_idx) = table_references
                                 .joined_tables()
                                 .iter()
-                                .position(|t| t.internal_id == outer_ref_id)
+                                .position(|t| t.internal_id == outer_ref.internal_id)
                             {
                                 mask.set(table_idx)?;
                             }
@@ -1044,49 +1052,6 @@ pub(super) fn table_mask_from_expr(
     })?;
 
     Ok(mask)
-}
-
-/// Calls `f` with the id of each table of the enclosing queries that `plan`
-/// and the subqueries in it read. A subquery that is bound but whose query is
-/// not planned yet has not planned its own subqueries, so their reads are not
-/// in the outer tables of `plan` yet. The ORDER BY of a query looks at its
-/// subqueries before the query is planned.
-fn for_each_outer_read_id(
-    plan: &crate::translate::plan::Plan,
-    f: &mut dyn FnMut(TableInternalId) -> Result<()>,
-) -> Result<()> {
-    use crate::translate::plan::Plan;
-    for id in plan.used_outer_query_ref_ids() {
-        f(id)?;
-    }
-    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter()
-            .map(|(arm, _)| arm)
-            .chain(std::iter::once(&**right_most))
-            .collect(),
-        Plan::RecursiveCte(cte) => {
-            for_each_outer_read_id(&cte.initial_query, f)?;
-            return for_each_outer_read_id(&cte.recursive_query, f);
-        }
-        Plan::Delete(_) | Plan::Update(_) => vec![],
-    };
-    for arm in arms {
-        for subquery in &arm.non_from_clause_subqueries {
-            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
-                for_each_outer_read_id(plan, f)?;
-            }
-        }
-        for table in arm.table_references.joined_tables() {
-            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
-                for_each_outer_read_id(&subquery.plan, f)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn expr_reads_an_outer_query(
@@ -1336,7 +1301,12 @@ where
 {
     if names_row_id(dialect, column_name) {
         if fn_check() {
-            crate::bail_parse_error!("ROWID is ambiguous");
+            return Err(
+                dialect.refusal_error(crate::dialect::Refusal::AmbiguousColumn {
+                    table: None,
+                    column: column_name,
+                }),
+            );
         }
 
         return Ok(Some(Expr::RowId {
@@ -1354,7 +1324,7 @@ pub(super) fn names_row_id(dialect: &dyn crate::Dialect, name: &str) -> bool {
         .names
         .row_id_names
         .iter()
-        .any(|row_id_name| row_id_name.eq_ignore_ascii_case(name))
+        .any(|row_id_name| crate::schema::ident::same(dialect.ident_rules(), row_id_name, name))
 }
 
 #[allow(clippy::type_complexity)]
@@ -1426,7 +1396,7 @@ pub(super) fn parse_limit(
 /// Binds a copy of a LIMIT or OFFSET with the query's tables and the enclosing tables, also
 /// in its subqueries, and returns which query owns the columns it names. A column of the
 /// query comes before a column of an enclosing query. It returns `error`, the error of the
-/// bind without tables, when the copy names a hidden rowid or no column. Example:
+/// bind without tables, when the copy names no column. Example:
 /// PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
 #[expect(clippy::too_many_arguments)]
 fn row_count_column(
@@ -1457,9 +1427,8 @@ fn row_count_column(
         binder,
         connection,
     )?;
-    let (mut of_query, mut of_enclosing_query, mut rowid) = (false, false, false);
-    let mut read = |table: &TableInternalId, reads_rowid: bool| {
-        rowid |= reads_rowid;
+    let (mut of_query, mut of_enclosing_query) = (false, false);
+    let mut read = |table: &TableInternalId| {
         if joined_tables.iter().any(|t| t.internal_id == *table) {
             of_query = true;
         } else if outer_query_refs.iter().any(|t| t.internal_id == *table) {
@@ -1474,11 +1443,13 @@ fn row_count_column(
                 table,
                 column: _column,
                 is_rowid_alias: _is_rowid_alias,
-            } => read(table, false),
+            } => read(table),
+            // The row of a table reads its row id. A dialect that has a name for a row id does
+            // not ask for the columns.
             Expr::RowId {
                 database: _database,
                 table,
-            } => read(table, true),
+            } => read(table),
             Expr::SubqueryResult {
                 subquery_id,
                 lhs: _lhs,
@@ -1492,8 +1463,8 @@ fn row_count_column(
                 let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
                     unreachable!("a bound subquery keeps its plan until it is emitted");
                 };
-                crate::translate::expr::for_each_outer_read(plan, &mut |outer_ref| {
-                    read(&outer_ref.internal_id, outer_ref.rowid_referenced);
+                for_each_outer_read(plan, &mut |outer_ref| {
+                    read(&outer_ref.internal_id);
                     Ok(())
                 })?;
             }
@@ -1501,11 +1472,6 @@ fn row_count_column(
         }
         Ok(WalkControl::Continue)
     })?;
-    // A hidden rowid is not a declared column. In PostgreSQL, which has no hidden rowid,
-    // `SELECT a FROM t LIMIT a + rowid` fails with 42703 for `rowid`.
-    if rowid {
-        return Err(error.clone());
-    }
     if of_query {
         return Ok(crate::dialect::RowCountColumn::OfQuery);
     }

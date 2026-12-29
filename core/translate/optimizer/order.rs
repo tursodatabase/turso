@@ -780,6 +780,8 @@ fn expr_to_column_order(
     collation: CollationSeq,
     tables: &TableReferences,
 ) -> Option<ColumnOrder> {
+    // `collation` is the order that a typed COLLATE names.
+    let expr = expr.without_typed_collate();
     let column_order = |table_id: TableInternalId, target: ColumnTarget| ColumnOrder {
         table_id,
         target,
@@ -999,7 +1001,9 @@ pub(super) fn btree_access_order_consumed(
                     collation: column.collation.clone(),
                     // A virtual generated column matches only a reference
                     // to the column, as in SQLite.
-                    expr: index.bound_key_expr(pos),
+                    expr: index
+                        .bound_key_expr(pos)
+                        .map(ast::Expr::without_typed_collate),
                 }),
             index.columns.len(),
             index.has_rowid,

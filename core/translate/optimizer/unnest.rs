@@ -635,7 +635,7 @@ fn find_count_comparison_in_where(
         || plan
             .aggregates
             .iter()
-            .any(|aggregate| aggregate.input_exprs().any(&uses_subquery));
+            .any(|aggregate| aggregate.computed_exprs().any(&uses_subquery));
     if used_elsewhere {
         return None;
     }
@@ -989,7 +989,7 @@ fn try_rewrite_single_value_aggregate(
         nulls_order: vec![None; column_count],
         sort_elided: false,
         having: None,
-        columns_read_by_group_subqueries: Vec::new(),
+        exprs_saved_for_output: Vec::new(),
         synthesized: true,
     }));
 
@@ -1188,7 +1188,7 @@ fn rewrite_aggregate_as_join_then_group(
         nulls_order: vec![None],
         sort_elided: false,
         having: Some(vec![having]),
-        columns_read_by_group_subqueries: Vec::new(),
+        exprs_saved_for_output: Vec::new(),
         synthesized: true,
     }));
     plan.non_from_clause_subqueries.remove(subquery_index);

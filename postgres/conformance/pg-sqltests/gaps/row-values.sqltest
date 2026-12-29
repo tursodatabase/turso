@@ -6,15 +6,12 @@
 
 @database :memory:
 
-@compat-gap "syntax:row-in-subquery"
 test row-in-a-subquery {
     SELECT (1, 2) IN (SELECT 1, 2), (1, 2) NOT IN (SELECT 1, 3);
 }
 expect {
     t|t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:row-value"
 test row-as-a-result-column {

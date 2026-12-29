@@ -151,15 +151,6 @@ impl Dialect for DialectThatCannotParse {
         Ok(crate::dialect::StoredRewrite::ByEngine)
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[crate::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the dialect has no state table");
-        Ok(())
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
@@ -214,6 +205,10 @@ impl Dialect for DialectThatCannotParse {
         _name: &str,
     ) -> Vec<Dependent> {
         Vec::new()
+    }
+
+    fn is_catalog_relation(&self, _name: &str) -> bool {
+        false
     }
 
     fn catalog(&self) -> &dyn Catalog {
@@ -422,6 +417,14 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()> {
+        Err(missing_column.sqlite_error())
+    }
+
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
         Ok(())
     }
 

@@ -368,7 +368,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 test enum-parameter {
@@ -1046,7 +1046,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    the selection of a field of a composite value is not supported
+    the row type of the relation "emp" is not supported
 }
 
 # Functions that tursopg defines and inlines where they are called.
@@ -1311,7 +1311,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function mode\(anyelement\) is not supported
+    an aggregate, window or set-returning call in the body of an SQL function is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -3461,7 +3461,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
+    function one is not supported in a DEFAULT
 }
 
 # Arguments that can give a different value each time they are computed

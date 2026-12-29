@@ -1426,7 +1426,7 @@ impl fmt::Display for TemporaryKeyword {
 /// A column definition in CREATE TABLE.
 #[derive(Debug, Clone)]
 pub struct ColumnDefStmt {
-    pub(crate) name: String,
+    pub name: String,
     pub data_type: DataType,
     /// The type name to write in place of the name of `data_type`, such as
     /// DECIMAL(10,2) for a NUMERIC column or ANY for an untyped column of a

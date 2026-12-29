@@ -5,6 +5,7 @@ pub mod summary;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use turso_pg_parser::pg_query;
 
 pub fn dump_ast(dump: &str) -> Result<Vec<Value>> {
     let sql = unwrap_dump(dump)?;

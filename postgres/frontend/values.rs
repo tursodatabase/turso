@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use crate::functions::lsyscache::{
     get_base_type_and_typmod, get_element_type, get_multirange_range, get_range_subtype,
-    get_type_io_param, get_typlen, BYTEAOID, FLOAT8OID, INT2OID, INT4OID, INT8OID, TEXTOID,
-    TYPTYPE_BASE, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_ENUM, TYPTYPE_MULTIRANGE,
-    TYPTYPE_PSEUDO, TYPTYPE_RANGE,
+    get_type_io_param, get_typlen, lookup_rowtype_tupdesc, BYTEAOID, FLOAT8OID, INT2OID, INT4OID,
+    INT8OID, TEXTOID, TYPTYPE_BASE, TYPTYPE_COMPOSITE, TYPTYPE_DOMAIN, TYPTYPE_ENUM,
+    TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE,
 };
 use crate::functions::session::Session;
 use crate::functions::{datum, oid_function_call, Site, INVALID_OID};
@@ -104,23 +104,24 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
             Kind::Enum(labels)
         }
         TYPTYPE_DOMAIN => Kind::Domain(client_type_of(session, row.typbasetype)?),
-        TYPTYPE_RANGE => Kind::Range(client_type_of(
-            session,
-            get_range_subtype(session, oid)?,
-        )?),
+        TYPTYPE_RANGE => Kind::Range(client_type_of(session, get_range_subtype(session, oid)?)?),
         TYPTYPE_MULTIRANGE => Kind::Multirange(client_type_of(
             session,
             get_multirange_range(session, oid)?,
         )?),
         TYPTYPE_PSEUDO => Kind::Pseudo,
-        // FIXME(pg-wire): workaround. A postgres-types composite `Type` needs its fields, and the
-        // session cannot look up row type attributes. A row description that takes the oid
-        // replaces this refusal.
+        // A postgres-types composite `Type` lists the fields: the columns of the type that are
+        // not dropped, as a client reads them from pg_attribute.
         TYPTYPE_COMPOSITE => {
-            return Err(unsupported(format!(
-                "a value of the composite type {} cannot be described to the client; this is not supported",
-                row.typname
-            )))
+            let fields = lookup_rowtype_tupdesc(session, oid, -1)?
+                .iter()
+                .filter(|attribute| !attribute.attisdropped)
+                .map(|attribute| {
+                    let ty = client_type_of(session, attribute.atttypid)?;
+                    Ok(postgres_types::Field::new(attribute.attname.clone(), ty))
+                })
+                .collect::<Result<_>>()?;
+            Kind::Composite(fields)
         }
         TYPTYPE_BASE => match get_element_type(session, oid)? {
             INVALID_OID => Kind::Simple,

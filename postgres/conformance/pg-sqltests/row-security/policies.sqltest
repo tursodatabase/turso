@@ -453,7 +453,7 @@ test rename-of-column-a-policy-uses-is-rejected {
     CREATE POLICY own ON rp_docs_29 USING (owner = current_user);
     ALTER TABLE rp_docs_29 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_29" because policy "own" uses it
 }
@@ -464,7 +464,214 @@ test drop-of-column-a-policy-uses-is-rejected {
     ALTER TABLE rp_docs_30 DROP COLUMN owner;
 }
 @sqlstate 2BP01
-expect error {}
+expect error {
+    cannot drop column owner of table rp_docs_30 because other objects depend on it
+}
+
+# DROP COLUMN finds the policies that use the column in pg_depend. The tests
+# below use the column in the policy in different ways, and change the table
+# or its policies before the drop.
+test drop-of-column-a-with-check-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_89 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_89 FOR INSERT WITH CHECK (owner = current_user);
+    ALTER TABLE rp_docs_89 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_89 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-a-subquery-is-rejected {
+    CREATE TABLE rp_docs_90 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_90 USING ((SELECT owner) = current_user);
+    ALTER TABLE rp_docs_90 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_90 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-a-nested-subquery-is-rejected {
+    CREATE TABLE rp_docs_91 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_91 USING ((SELECT (SELECT owner)) = current_user);
+    ALTER TABLE rp_docs_91 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_91 because other objects depend on it
+}
+
+test drop-of-column-a-policy-reads-in-an-in-subquery-is-rejected {
+    CREATE TABLE rp_docs_92 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_92 USING (current_user IN (SELECT owner));
+    ALTER TABLE rp_docs_92 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_92 because other objects depend on it
+}
+
+test drop-of-column-a-policy-names-with-its-table-is-rejected {
+    CREATE TABLE rp_docs_93 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_93 USING (rp_docs_93.owner = current_user);
+    ALTER TABLE rp_docs_93 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_93 because other objects depend on it
+}
+
+test drop-of-quoted-column-a-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_94 (id INT PRIMARY KEY, "Owner" TEXT);
+    CREATE POLICY own ON rp_docs_94 USING ("Owner" = current_user);
+    ALTER TABLE rp_docs_94 DROP COLUMN "Owner";
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column Owner of table rp_docs_94 because other objects depend on it
+}
+
+test drop-of-column-a-policy-gives-to-a-function-is-rejected {
+    CREATE TABLE rp_docs_95 (id INT PRIMARY KEY, owner TEXT);
+    CREATE FUNCTION rp_owns_95(text) RETURNS boolean LANGUAGE sql AS 'SELECT $1 = current_user';
+    CREATE POLICY own ON rp_docs_95 USING (rp_owns_95(owner));
+    ALTER TABLE rp_docs_95 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_95 because other objects depend on it
+}
+
+# A dropped column does not change the numbers of the columns after it.
+test drop-of-column-a-policy-uses-is-rejected-when-an-earlier-column-is-gone {
+    CREATE TABLE rp_docs_96 (id INT PRIMARY KEY, note TEXT, owner TEXT);
+    ALTER TABLE rp_docs_96 DROP COLUMN note;
+    CREATE POLICY own ON rp_docs_96 USING (owner = current_user);
+    ALTER TABLE rp_docs_96 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_96 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-drop-of-an-earlier-column {
+    CREATE TABLE rp_docs_97 (id INT PRIMARY KEY, note TEXT, owner TEXT);
+    CREATE POLICY own ON rp_docs_97 USING (owner = current_user);
+    ALTER TABLE rp_docs_97 DROP COLUMN note;
+    ALTER TABLE rp_docs_97 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_97 because other objects depend on it
+}
+
+test drop-of-added-column-a-policy-uses-is-rejected {
+    CREATE TABLE rp_docs_98 (id INT PRIMARY KEY);
+    ALTER TABLE rp_docs_98 ADD COLUMN owner TEXT;
+    CREATE POLICY own ON rp_docs_98 USING (owner = current_user);
+    ALTER TABLE rp_docs_98 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_98 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-in-another-schema-is-rejected {
+    CREATE SCHEMA rp_schema_99;
+    CREATE TABLE rp_schema_99.docs (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_schema_99.docs USING (owner = current_user);
+    ALTER TABLE rp_schema_99.docs DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_schema_99.docs because other objects depend on it
+}
+
+test drop-of-column-a-policy-of-the-same-transaction-uses-is-rejected {
+    BEGIN;
+    CREATE TABLE rp_docs_100 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_100 USING (owner = current_user);
+    ALTER TABLE rp_docs_100 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_100 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-rename-of-the-table {
+    CREATE TABLE rp_docs_101 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_101 USING (owner = current_user);
+    ALTER TABLE rp_docs_101 RENAME TO rp_papers_101;
+    ALTER TABLE rp_papers_101 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_papers_101 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-drop-of-another-policy {
+    CREATE TABLE rp_docs_102 (id INT PRIMARY KEY, owner TEXT, title TEXT);
+    CREATE POLICY titled ON rp_docs_102 USING (title = 'a');
+    CREATE POLICY own ON rp_docs_102 USING (owner = current_user);
+    DROP POLICY titled ON rp_docs_102;
+    ALTER TABLE rp_docs_102 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_102 because other objects depend on it
+}
+
+test drop-of-column-a-policy-uses-is-rejected-after-rollback-of-drop-policy {
+    CREATE TABLE rp_docs_103 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_103 USING (owner = current_user);
+    BEGIN;
+    DROP POLICY own ON rp_docs_103;
+    ROLLBACK;
+    ALTER TABLE rp_docs_103 DROP COLUMN owner;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column owner of table rp_docs_103 because other objects depend on it
+}
+
+test drop-of-column-no-policy-uses-is-accepted {
+    CREATE TABLE rp_docs_104 (id INT PRIMARY KEY, owner TEXT, title TEXT);
+    CREATE POLICY own ON rp_docs_104 USING (owner = current_user);
+    ALTER TABLE rp_docs_104 DROP COLUMN title;
+    INSERT INTO rp_docs_104 VALUES (1, 'a');
+    SELECT owner FROM rp_docs_104;
+}
+expect {
+    a
+}
+
+# PostgreSQL drops a foreign key of the table on itself with the column, so the key
+# does not hide the policy.
+test drop-of-column-a-policy-and-a-foreign-key-of-the-table-on-itself-use-is-rejected {
+    CREATE TABLE rp_docs_108 (id INT UNIQUE REFERENCES rp_docs_108 (id), owner TEXT);
+    CREATE POLICY first ON rp_docs_108 USING (id = 1);
+    ALTER TABLE rp_docs_108 DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table rp_docs_108 because other objects depend on it
+}
+
+# PostgreSQL drops the policy with the column.
+@compat-gap "syntax:alter-table"
+test drop-column-cascade-of-column-a-policy-uses {
+    CREATE TABLE rp_docs_105 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY own ON rp_docs_105 USING (owner = current_user);
+    ALTER TABLE rp_docs_105 DROP COLUMN owner CASCADE;
+    SELECT count(*) FROM pg_policy WHERE polrelid = 'rp_docs_105'::regclass;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP COLUMN CASCADE is not supported
+}
 
 test drop-table-drops-its-policies {
     CREATE ROLE rp_alice_31;
@@ -650,9 +857,32 @@ test rename-of-column-a-policy-reads-in-a-subquery-is-rejected {
     CREATE POLICY own ON rp_docs_42 USING ((SELECT owner) = current_user);
     ALTER TABLE rp_docs_42 RENAME COLUMN owner TO author;
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect error {
     cannot change column "owner" of table "rp_docs_42" because policy "own" uses it
+}
+
+# PostgreSQL's planner removes the comparison after `true OR`, but the policy still
+# uses its column.
+test drop-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_62 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_62 USING (true OR level = 1);
+    ALTER TABLE rp_docs_62 DROP COLUMN level;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column level of table rp_docs_62 because other objects depend on it
+}
+
+@skip-if postgres "PostgreSQL renames the column in the policy too"
+test rename-of-column-a-policy-uses-after-a-constant-is-rejected {
+    CREATE TABLE rp_docs_63 (id INT PRIMARY KEY, level INT);
+    CREATE POLICY low ON rp_docs_63 USING (true OR level = 1);
+    ALTER TABLE rp_docs_63 RENAME COLUMN level TO rank;
+}
+@sqlstate 0A000
+expect error {
+    cannot change column "level" of table "rp_docs_63" because policy "low" uses it
 }
 
 @skip-if postgres "PostgreSQL supports ALTER POLICY ... RENAME"

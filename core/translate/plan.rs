@@ -333,10 +333,11 @@ pub struct GroupBy {
     pub(super) sort_elided: bool,
     /// having clause split into a vec at 'AND' boundaries.
     pub(crate) having: Option<Vec<ast::Expr>>,
-    /// Columns of this query's tables that are read by subqueries running once
-    /// per group. The table scan has moved on by then, so each group saves
-    /// these values, like the columns of its result row.
-    pub(super) columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// Columns that are read by subqueries running once per group, and GROUP BY
+    /// expressions in the direct arguments of aggregates. The table scan has
+    /// moved on by then, so each group saves these values, like the columns of
+    /// its result row.
+    pub(super) exprs_saved_for_output: Vec<ast::Expr>,
     /// True when the optimizer added this GROUP BY while unnesting a subquery.
     pub(super) synthesized: bool,
 }
@@ -1449,6 +1450,10 @@ pub(super) enum DmlSafetyReason {
     /// removes rows of a child or parent table. SQLite then collects the rowids first and
     /// writes the rows in rowid order.
     ForeignKeyChange,
+    /// The UPDATE scans an index where SQLite scans the table, and the order of the rows can
+    /// change the result. The rowids are collected first, so that the rows are written in rowid
+    /// order.
+    ScanOrder,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.
@@ -1746,27 +1751,12 @@ pub(super) fn resolve_unqualified_column_except(
     excluded: &[TableInternalId],
     dialect: Option<&dyn crate::Dialect>,
 ) -> Result<Option<ResolvedColumn>> {
-    let lookup = |table: &JoinedTable, include_rowid_names: bool| {
-        if excluded.contains(&table.internal_id) {
-            return ColumnLookup::Missing;
-        }
-        lookup_unqualified_column(&table.table, column_name, include_rowid_names)
-    };
-    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
-        crate::schema::ident::same(
-            crate::translate::plan::rules_of_tables(tables),
-            name,
-            column_name,
-        )
-    }) && tables
-        .iter()
-        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
-    let found = unqualified_column_sources(
+    let found = unqualified_name_sources(
         rules_of_tables(tables),
         tables,
         column_name,
         |table| table.join_info.as_ref(),
-        |table| lookup(table, !has_declared_column),
+        |table| (!excluded.contains(&table.internal_id)).then_some(&table.table),
     );
     if found.ambiguous {
         let refusal = crate::dialect::Refusal::AmbiguousColumn {
@@ -1790,6 +1780,33 @@ pub(super) fn resolve_unqualified_column_except(
                 }),
         )
     }))
+}
+
+/// Like [unqualified_column_sources], but also finds the row id of a table in a parenthesized
+/// join. A declared column shadows it. As in SQLite, it is ambiguous when a table outside the
+/// parentheses has a row id too. `table` gives None for a source to ignore.
+pub(super) fn unqualified_name_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
+    sources: &'a [S],
+    column_name: &str,
+    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
+    table: impl Fn(&'a S) -> Option<&'a Table>,
+) -> UnqualifiedColumnSources {
+    let find = |include_rowid: bool| {
+        unqualified_column_sources(rules, sources, column_name, &join_info, |source| {
+            table(source).map_or(ColumnLookup::Missing, |table| {
+                lookup_unqualified_column(table, column_name, include_rowid)
+            })
+        })
+    };
+    let declared = find(false);
+    if declared.ambiguous || !declared.sources.is_empty() {
+        return declared;
+    }
+    let mut row_ids = find(true);
+    row_ids.ambiguous |=
+        !row_ids.sources.is_empty() && sources.iter().filter_map(&table).any(Table::has_rowid);
+    row_ids
 }
 
 /// The FROM sources that supply an unqualified column.
@@ -2707,6 +2724,18 @@ impl TableReferences {
 /// Records in `permissions` that the statement reads the column at `column`
 /// of `table`, or its rowid when `column` is None.
 fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    // The column can be the hidden rowid column of a table in a parenthesized join.
+    if let (Table::FromClauseSubquery(join), Some(column)) = (table, column) {
+        let is_rowid = table
+            .parenthesized_join_columns()
+            .is_some_and(|columns| columns[column].source.is_rowid());
+        if let (true, Plan::Select(plan)) = (is_rowid, join.plan.as_ref()) {
+            let Expr::RowId { table, .. } = plan.result_columns[column].expr else {
+                unreachable!("a rowid column of a parenthesized join reads a rowid");
+            };
+            plan.table_references.select_rowid(table);
+        }
+    }
     let Some(permissions) = permissions else {
         return;
     };
@@ -3751,6 +3780,41 @@ fn output_column_names_in_query(
         .collect()
 }
 
+/// The name of a result column without a name whose bound expression `expr` is the row of a
+/// table of `tables`: the name of the table in the query, as `t` in `SELECT t FROM t`.
+pub(super) fn whole_row_name(expr: &ast::Expr, tables: &TableReferences) -> Option<String> {
+    let ast::Expr::Typed(node) = expr else {
+        return None;
+    };
+    let ast::Typed::WholeRow { table, .. } = &**node else {
+        return None;
+    };
+    let joined = tables.find_joined_table_by_internal_id(*table);
+    let outer = || tables.find_outer_query_ref_by_internal_id(*table);
+    joined
+        .map(|table| &table.identifier)
+        .or_else(|| outer().map(|table| &table.identifier))
+        .map(|name| name.to_string())
+}
+
+/// The name of a result column that was written as `name`, when `name` is a function in FROM
+/// whose row is the value of its one column: `g` in `SELECT g FROM generate_series(1, 2) g(n)`.
+/// `expr` is the bound expression, the column.
+pub(super) fn function_value_name(
+    expr: &ast::Expr,
+    name: &str,
+    tables: &TableReferences,
+) -> Option<String> {
+    let ast::Expr::Column { table, column, .. } = expr else {
+        return None;
+    };
+    let (_, scan) = tables.find_table_by_internal_id(*table)?;
+    let is_function = matches!(scan, Table::Virtual(table) if matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)));
+    let is_column =
+        crate::schema::ident::same(scan.ident_rules(), &scan.columns()[*column].name, name);
+    (is_function && !is_column).then(|| name.to_string())
+}
+
 /// The name that the dialect gives a result column without a name after a
 /// scalar subquery in `expr`, the bound expression of the column. `subqueries`
 /// holds the subqueries that binding `expr` added, with their plans.
@@ -4736,6 +4800,23 @@ impl Aggregate {
         }
     }
 
+    /// The direct arguments of a typed call with WITHIN GROUP, or None for other calls.
+    /// `args` then holds the sorted arguments.
+    /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, and `args` is `x`.
+    pub(super) fn direct_arguments(&self) -> Option<&[ast::Expr]> {
+        let ast::Expr::Typed(typed) = &self.original_expr else {
+            return None;
+        };
+        match &**typed {
+            ast::Typed::Aggregate {
+                within_group: true,
+                args,
+                ..
+            } => Some(args),
+            _ => None,
+        }
+    }
+
     pub(super) fn distinct_uses_order_key(&self) -> bool {
         self.is_distinct()
             && self.args.len() == 1
@@ -4743,6 +4824,13 @@ impl Aggregate {
             && exprs_are_equivalent(&self.args[0], &self.order_by()[0].expr)
     }
 
+    /// All expressions that the aggregate computes: those of each row, and the direct arguments.
+    pub(super) fn computed_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.input_exprs()
+            .chain(self.direct_arguments().unwrap_or_default())
+    }
+
+    /// The expressions that the aggregate computes for each row.
     pub(super) fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()
@@ -5111,6 +5199,9 @@ pub struct NonFromClauseSubquery {
     /// that aggregate. A subquery that reads an aggregate of its own query
     /// (depth 0) runs after the aggregate is computed.
     pub(super) reads_aggregate: Option<(usize, String)>,
+    /// The subquery calls a volatile function, such as `nextval`, at any depth. Always false in
+    /// SQLite mode, where nothing reads it.
+    pub(super) calls_volatile: bool,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub(super) preferred_eval_after_table: Option<TableInternalId>,
@@ -5134,6 +5225,12 @@ impl NonFromClauseSubquery {
             }
             _ => false,
         }
+    }
+
+    /// Whether the value of the bound subquery depends on a row of the enclosing query.
+    pub(super) fn reads_outer_row(&self) -> bool {
+        matches!(&self.state, SubqueryState::Unevaluated { plan: Some(plan) }
+            if plan_has_outer_scope_dependency(plan))
     }
 
     /// Returns the loop index where the subquery should be evaluated in this join order.

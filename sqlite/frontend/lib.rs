@@ -168,15 +168,6 @@ impl Dialect for SqliteDialect {
         Ok(turso_core::dialect::StoredRewrite::ByEngine)
     }
 
-    fn apply_schema_state_rows(
-        &self,
-        _schema: &mut Schema,
-        rows: &[turso_core::dialect::SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.is_empty(), "the SQLite dialect has no state table");
-        Ok(())
-    }
-
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
     }
@@ -231,6 +222,10 @@ impl Dialect for SqliteDialect {
         _name: &str,
     ) -> Vec<Dependent> {
         Vec::new()
+    }
+
+    fn is_catalog_relation(&self, _name: &str) -> bool {
+        false
     }
 
     fn catalog(&self) -> &dyn Catalog {
@@ -335,8 +330,13 @@ impl Dialect for SqliteDialect {
     }
 }
 
-/// SQLite accepts each of these statements.
+/// SQLite accepts each of these statements, except a name of a table as a value.
 impl DialectChecks for SqliteDialect {
+    // The name of a table is not a value: `SELECT t FROM t` fails with "no such column: t".
+    fn check_whole_row_reference(&self, missing_column: Refusal<'_>) -> Result<()> {
+        Err(missing_column.sqlite_error())
+    }
+
     fn validate_attach(&self) -> Result<()> {
         Ok(())
     }
@@ -440,6 +440,10 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
         Ok(())
     }
 

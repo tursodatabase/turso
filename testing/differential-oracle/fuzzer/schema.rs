@@ -131,30 +131,36 @@ impl SchemaIntrospector {
     ) -> Result<Vec<Trigger>> {
         let prefix = db_name.map_or_else(String::new, |db| format!("{db}."));
         let query = format!(
-            "SELECT name, tbl_name FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
+            "SELECT name, tbl_name, sql FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
         );
-        let mut triggers = Vec::new();
+        let mut rows_read = Vec::new();
         let mut rows = conn
             .query(&query)
             .context("Failed to query trigger info")?
             .context("Expected rows from trigger query")?;
 
         rows.run_with_row_callback(|row| {
-            let (turso_core::Value::Text(name), turso_core::Value::Text(table_name)) =
-                (row.get_value(0), row.get_value(1))
+            let (
+                turso_core::Value::Text(name),
+                turso_core::Value::Text(table_name),
+                turso_core::Value::Text(sql),
+            ) = (row.get_value(0), row.get_value(1), row.get_value(2))
             else {
                 return Ok(());
             };
-            let trigger = Trigger::new(name.as_str(), table_name.as_str());
-            triggers.push(match db_name {
-                Some(db_name) => trigger.in_database(db_name),
-                None => trigger,
-            });
+            rows_read.push((
+                name.as_str().to_string(),
+                table_name.as_str().to_string(),
+                sql.as_str().to_string(),
+            ));
             Ok(())
         })
         .context("Failed to iterate trigger info")?;
 
-        Ok(triggers)
+        rows_read
+            .into_iter()
+            .map(|(name, table_name, sql)| trigger_from_sql(name, table_name, &sql, db_name))
+            .collect()
     }
 
     fn get_triggers_sqlite(
@@ -163,22 +169,26 @@ impl SchemaIntrospector {
     ) -> Result<Vec<Trigger>> {
         let prefix = db_name.map_or_else(String::new, |db| format!("{db}."));
         let query = format!(
-            "SELECT name, tbl_name FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
+            "SELECT name, tbl_name, sql FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
         );
         let mut stmt = conn
             .prepare(&query)
             .context("Failed to prepare trigger query")?;
 
-        stmt.query_map([], |row| {
-            let trigger = Trigger::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-            Ok(match db_name {
-                Some(db_name) => trigger.in_database(db_name),
-                None => trigger,
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
-        })
-        .context("Failed to query triggers")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("Failed to collect trigger info")
+            .context("Failed to query triggers")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to collect trigger info")?;
+        rows.into_iter()
+            .map(|(name, table_name, sql)| trigger_from_sql(name, table_name, &sql, db_name))
+            .collect()
     }
 
     /// Determine if a CREATE TABLE SQL statement declares a STRICT table.
@@ -891,6 +901,44 @@ fn deferred_foreign_keys(create_sql: &str) -> Result<Vec<Vec<String>>> {
     Ok(deferred)
 }
 
+/// The trigger `name` on `table_name`, with the tables that the body of its
+/// stored CREATE TRIGGER statement `sql` writes, parsed with the SQLite
+/// parser. The generator keeps the parent tables of SET NULL keys out of
+/// those writes.
+fn trigger_from_sql(
+    name: String,
+    table_name: String,
+    sql: &str,
+    db_name: Option<&str>,
+) -> Result<Trigger> {
+    use turso_core::ast::{Cmd, Stmt, TriggerCmd};
+    let context = || format!("Failed to parse the CREATE TRIGGER of {name}");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let cmd = parser
+        .next()
+        .context("the statement is empty")
+        .with_context(context)?
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .with_context(context)?;
+    let Cmd::Stmt(Stmt::CreateTrigger { commands, .. }) = cmd else {
+        return Err(anyhow::anyhow!("not a CREATE TRIGGER: {sql}")).with_context(context);
+    };
+    let mut trigger = Trigger::new(name, table_name);
+    if let Some(db_name) = db_name {
+        trigger = trigger.in_database(db_name);
+    }
+    for command in &commands {
+        let written = match command {
+            TriggerCmd::Insert { tbl_name, .. }
+            | TriggerCmd::Update { tbl_name, .. }
+            | TriggerCmd::Delete { tbl_name, .. } => tbl_name,
+            TriggerCmd::Select(_) => continue,
+        };
+        trigger = trigger.with_written_table(written.as_str());
+    }
+    Ok(trigger)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,12 +1099,14 @@ mod tests {
         );
     }
 
-    /// An in-memory Turso connection with foreign keys on. The database
-    /// must outlive the connection.
-    fn turso_connection() -> (Arc<turso_core::Database>, Arc<turso_core::Connection>) {
+    /// An in-memory Turso connection with foreign keys on, to the database
+    /// `path`. Turso shares a database between opens of one path in a
+    /// process, so each test needs its own path. The database must outlive
+    /// the connection.
+    fn turso_connection(path: &str) -> (Arc<turso_core::Database>, Arc<turso_core::Connection>) {
         let db = turso_core::Database::open_file_with_flags(
             Arc::new(crate::memory::MemorySimIO::new(0)),
-            "schema-test.db",
+            path,
             turso_core::OpenFlags::default(),
             turso_core::DatabaseOpts::new(),
             None,
@@ -1084,7 +1134,7 @@ mod tests {
              FOREIGN KEY (x, y) REFERENCES p ON DELETE CASCADE)",
             "CREATE TABLE later (id INTEGER PRIMARY KEY, cid REFERENCES c)",
         ];
-        let (_db, turso) = turso_connection();
+        let (_db, turso) = turso_connection("schema-test.db");
         let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         sqlite.execute("PRAGMA foreign_keys=ON", []).unwrap();
         for sql in statements {
@@ -1118,5 +1168,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn both_engines_report_the_tables_that_trigger_bodies_write() {
+        let statements = [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, x REFERENCES p ON UPDATE SET NULL)",
+            "CREATE TABLE log (v)",
+            "CREATE TRIGGER t AFTER INSERT ON c BEGIN \
+             SELECT 1; INSERT INTO log VALUES (NEW.x); UPDATE p SET id = id WHERE 0; \
+             DELETE FROM log; END",
+        ];
+        let (_db, turso) = turso_connection("trigger-writes-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in statements {
+            turso.execute(sql).unwrap();
+            sqlite.execute(sql, []).unwrap();
+        }
+
+        let turso = SchemaIntrospector::from_turso_with_attached(&turso, Keys::Read).unwrap();
+        let sqlite = SchemaIntrospector::from_sqlite_with_attached(&sqlite, Keys::Read).unwrap();
+        for schema in [&turso, &sqlite] {
+            let [trigger] = schema.triggers.as_slice() else {
+                panic!("expected one trigger: {:?}", schema.triggers);
+            };
+            assert_eq!(trigger.written_tables, ["log", "p", "log"]);
+        }
+    }
+
+    #[test]
+    fn a_trigger_parse_error_names_the_trigger() {
+        let err = trigger_from_sql(
+            "tr".to_string(),
+            "c".to_string(),
+            "CREATE TABLE x (a)",
+            None,
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Failed to parse the CREATE TRIGGER of tr"),
+            "{message}"
+        );
     }
 }

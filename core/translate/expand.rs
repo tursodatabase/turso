@@ -1339,6 +1339,14 @@ fn parse_function_table(
         ));
     }
     let chosen = typing.resolve_call(&mut call, Some(&*table_references))?;
+    if matches!(chosen.kind, crate::dialect::CallKind::Aggregate) {
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::AggregateNotAllowed {
+                function: qualified_name.name.as_str(),
+                clause: Some("functions in FROM"),
+            },
+        ));
+    }
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1348,6 +1356,7 @@ fn parse_function_table(
         qualified_name.name.as_str(),
         alias_name,
         columns.as_deref(),
+        crate::dialect::ExprClauseKind::FromFunction,
         resolver,
         binder,
         table_references,
@@ -1358,6 +1367,7 @@ fn parse_function_table(
 
 /// The scan table for the function call `call`, whose arguments are bound and typed.
 /// - `chosen`: the function that the typer chose.
+/// - `clause`: where the statement has the call, in FROM or in the select list.
 /// - `table_references`: the names that the arguments can read.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
@@ -1366,6 +1376,7 @@ pub(super) fn function_scan_table(
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
+    clause: crate::dialect::ExprClauseKind,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
@@ -1377,7 +1388,7 @@ pub(super) fn function_scan_table(
         // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
         crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
-            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+            unreachable!("FROM refuses an aggregate, and a window function needs OVER")
         }
     };
     let mut call = if returns_set {
@@ -1414,7 +1425,7 @@ pub(super) fn function_scan_table(
         tables,
     )?;
     let (table_name, named_columns) =
-        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
+        typing.function_columns(&call, name, alias_name.as_deref(), columns, clause, tables)?;
     let Expr::Typed(call) = call else {
         unreachable!("finish keeps the node of a call");
     };
@@ -1883,18 +1894,13 @@ fn parenthesized_join_output_columns(
             used_columns.push((source_table.internal_id, column_index));
         }
 
-        let has_rowid = match &source_table.table {
-            Table::BTree(btree) => btree.has_rowid,
-            Table::Virtual(_) => true,
-            Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
-        };
-        // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.has_typer() {
+        if !source_table.table.has_rowid() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
-        if let Some(rowid_name) = ["_ROWID_", "ROWID", "OID"]
-            .into_iter()
+        let row_id_names = resolver.facts().names.row_id_names;
+        if let Some(rowid_name) = row_id_names
+            .iter()
             .find(|name| source_table.table.get_column_by_name(name).is_none())
         {
             result_columns.push(parenthesized_join_result_column(
@@ -1908,6 +1914,7 @@ fn parenthesized_join_output_columns(
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
                     table_name: alias_or_stored_name(source_table).to_string(),
+                    names: row_id_names,
                 },
                 visibility: ParenthesizedJoinColumnVisibility::Visible,
             });
@@ -1929,7 +1936,15 @@ fn parenthesized_join_output_columns(
 
     let mut columns = query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
+    let names_row_ids = resolver.facts().names.parenthesized_join_names_row_ids;
     for column_index in 0..columns.len() {
+        if join_columns[column_index].source.is_rowid() && !names_row_ids {
+            // USING does not match a column with an empty name, and NATURAL JOIN skips a hidden
+            // column.
+            columns[column_index].name = String::new();
+            columns[column_index].set_hidden(true);
+            continue;
+        }
         let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;

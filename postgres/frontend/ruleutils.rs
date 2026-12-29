@@ -46,6 +46,8 @@ pub(crate) fn unprintable_cell() -> turso_core::Value {
 pub(crate) struct PrintMode {
     /// pg_get_expr's `pretty` (PRETTYFLAG_PAREN and PRETTYFLAG_SCHEMA).
     pub(crate) pretty: bool,
+    /// Writes a CASE on several lines (PRETTYFLAG_INDENT).
+    pub(crate) indent: bool,
     pub(crate) relation: NamedRelation,
 }
 
@@ -64,7 +66,14 @@ impl PrintMode {
     /// pg_get_constraintdef and the catalog views print this way.
     pub(crate) const PLAIN: PrintMode = PrintMode {
         pretty: false,
+        indent: true,
         relation: NamedRelation::Own,
+    };
+
+    /// `deparse_expression`, which writes `pg_type.typdefault`.
+    pub(crate) const ONE_LINE: PrintMode = PrintMode {
+        indent: false,
+        ..Self::PLAIN
     };
 }
 
@@ -225,6 +234,7 @@ fn deparse_expressions(
         indent_level: 0,
         varprefix: false,
         pretty: mode.pretty,
+        indent: mode.indent,
     };
     printer.get_rule_expr_list(&analyzed.iter().collect::<Vec<_>>(), false)?;
     let text = printer.buf;
@@ -493,6 +503,8 @@ struct Printer<'a> {
     varprefix: bool,
     /// PRETTYFLAG_PAREN.
     pretty: bool,
+    /// PRETTYFLAG_INDENT.
+    indent: bool,
 }
 
 impl<'a> Printer<'a> {
@@ -727,6 +739,30 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
+            // FIXME(pg-composite): get_variable prints a whole-row Var as the name of its table
+            // with `.*`, or the name alone. The typer refuses the row of the table of a stored
+            // expression, so no text that this printer writes has one.
+            Typed::WholeRow { .. } => Err(unprintable("a reference to a whole row")),
+            Typed::RowCompare {
+                operators,
+                left,
+                right,
+                ..
+            } => {
+                // PostgreSQL always prints the parentheses and ROW: `(ROW(a, b) < ROW(1, 2))`.
+                self.buf.push_str("(ROW(");
+                self.get_rule_expr_list(&left.iter().collect::<Vec<_>>(), true)?;
+                // PostgreSQL prints the first pair's operator for the whole row.
+                let opname = self.typer.generate_operator_name(
+                    operators[0].0,
+                    self.expr_type(&left[0])?.0,
+                    self.expr_type(&right[0])?.0,
+                )?;
+                self.buf.push_str(&format!(") {opname} ROW("));
+                self.get_rule_expr_list(&right.iter().collect::<Vec<_>>(), true)?;
+                self.buf.push_str("))");
+                Ok(())
+            }
             Typed::RowNullTest { arg, is_null } => {
                 self.open_paren();
                 self.get_rule_expr_paren(arg, true, node)?;
@@ -863,9 +899,10 @@ impl<'a> Printer<'a> {
         match typed {
             Typed::InlinableCall { call, body: _ } => self.is_simple_node(call, parent),
             // One word.
-            Typed::Const { .. } | Typed::Param { .. } | Typed::CoerceToDomainValue { .. } => {
-                Ok(true)
-            }
+            Typed::Const { .. }
+            | Typed::Param { .. }
+            | Typed::CoerceToDomainValue { .. }
+            | Typed::WholeRow { .. } => Ok(true),
             // Function-like: `name(..)` or `name[..]`. CASE keywords act as parentheses.
             Typed::SubscriptingRef { .. }
             | Typed::Array { .. }
@@ -899,9 +936,10 @@ impl<'a> Printer<'a> {
             | Typed::RowNullTest { .. }
             | Typed::DistinctFrom { .. } => Ok(self.is_simple_test(parent)),
             // "Those we don't know: in dubio complexo."
-            Typed::ScalarArrayOp { .. } | Typed::Collate { .. } | Typed::CaseTest { .. } => {
-                Ok(false)
-            }
+            Typed::ScalarArrayOp { .. }
+            | Typed::Collate { .. }
+            | Typed::CaseTest { .. }
+            | Typed::RowCompare { .. } => Ok(false),
         }
     }
 
@@ -1431,7 +1469,7 @@ impl<'a> Printer<'a> {
         Ok(true)
     }
 
-    /// The CASE case of get_rule_expr, with PRETTYFLAG_INDENT layout.
+    /// The CASE case of get_rule_expr.
     fn get_case_expr(
         &mut self,
         arg: Option<&Expr>,
@@ -1457,6 +1495,7 @@ impl<'a> Printer<'a> {
                     }
                 }
             }
+            self.space_unless_indented();
             self.append_context_keyword("WHEN ", 0, 0, 0);
             self.get_rule_expr(w, false)?;
             self.buf.push_str(" THEN ");
@@ -1465,13 +1504,21 @@ impl<'a> Printer<'a> {
         let Some(default) = default else {
             unreachable!("parse analysis gives each CASE an ELSE");
         };
+        self.space_unless_indented();
         self.append_context_keyword("ELSE ", 0, 0, 0);
         self.get_rule_expr(default, true)?;
+        self.space_unless_indented();
         self.append_context_keyword("END", -PRETTYINDENT_VAR, 0, 0);
         Ok(())
     }
 
-    /// Port of `appendContextKeyword`, with PRETTYFLAG_INDENT.
+    fn space_unless_indented(&mut self) {
+        if !self.indent {
+            self.buf.push(' ');
+        }
+    }
+
+    /// Port of `appendContextKeyword`.
     fn append_context_keyword(
         &mut self,
         keyword: &str,
@@ -1479,6 +1526,10 @@ impl<'a> Printer<'a> {
         indent_after: i32,
         indent_plus: i32,
     ) {
+        if !self.indent {
+            self.buf.push_str(keyword);
+            return;
+        }
         self.indent_level += indent_before;
         // removeStringInfoSpaces.
         let kept = self.buf.trim_end_matches(' ').len();

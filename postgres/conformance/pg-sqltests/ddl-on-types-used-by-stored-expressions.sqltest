@@ -451,6 +451,23 @@ expect @tursopg error {
     ALTER TYPE \.\.\. RENAME VALUE of a label that the stored expression of index ti can name is not supported
 }
 
+@compat-gap "syntax:alter-type"
+test rename-enum-value-used-by-domain-default {
+    CREATE TYPE e AS ENUM ('a', 'b', 'c');
+    CREATE DOMAIN d AS e DEFAULT 'b';
+    CREATE TABLE t (n int, c d);
+    ALTER TYPE e RENAME VALUE 'b' TO 'bb';
+    INSERT INTO t (n) VALUES (1);
+    SELECT c FROM t;
+}
+expect {
+    bb
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TYPE \.\.\. RENAME VALUE of a label that the stored expression of domain d can name is not supported
+}
+
 @compat-gap "syntax:drop-type"
 test drop-type-cascade-of-enum-used-by-partial-index {
     CREATE TYPE e AS ENUM ('a', 'b', 'c');

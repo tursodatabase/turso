@@ -55,9 +55,6 @@ mod builtin_catalog;
 mod builtin_rows;
 #[cfg(test)]
 mod cell;
-// The generated file has one constant per line, which rustfmt would split.
-#[rustfmt::skip]
-pub mod errcodes;
 mod float_out;
 mod pinned;
 mod stored_row;
@@ -165,19 +162,6 @@ mod tests {
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
-        );
-    }
-
-    #[test]
-    fn the_error_codes_are_what_the_generator_writes() {
-        let expected = turso_pg_catalog_gen::errcodes::generate(
-            include_str!("../upstream/errcodes.txt"),
-            include_str!("../raised-errcodes.txt"),
-        )
-        .unwrap();
-        assert!(
-            expected == include_str!("errcodes.rs"),
-            "src/errcodes.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
     }
 

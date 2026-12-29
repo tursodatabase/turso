@@ -6,7 +6,8 @@ use rand::Rng;
 use rusqlite::types::Value as RValue;
 use std::sync::Arc;
 use turso_core::{
-    ConnectOpts, Connection, Database, IOResult, SessionRole, StepResult, StorageStats, Value,
+    ConnectOpts, Connection, Database, IOResult, LimboError, SessionRole, StepResult, StorageStats,
+    Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -696,5 +697,21 @@ fn test_pragma_vtab_waits_for_io() -> anyhow::Result<()> {
         vec![Value::from_i64(1), Value::from_text("ok")],
         vec![Value::from_i64(2), Value::from_text("ok")],
     ]);
+    Ok(())
+}
+
+/// SQLite refuses a write in query_only mode when the write transaction starts,
+/// and not when it compiles the statement. So a write statement prepares, and
+/// EXPLAIN of a write runs.
+#[turso_macros::test]
+fn query_only_refuses_a_write_when_it_runs(db: TempDatabase) -> anyhow::Result<()> {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("PRAGMA query_only = 1")?;
+    let mut stmt = conn.prepare("INSERT INTO t VALUES (1)")?;
+    let err = stmt.run_ignore_rows().unwrap_err();
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    conn.prepare("EXPLAIN INSERT INTO t VALUES (1)")?
+        .run_ignore_rows()?;
     Ok(())
 }

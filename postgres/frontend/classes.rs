@@ -56,13 +56,13 @@ use turso_core::{
 };
 
 use turso_core::MAIN_DB_ID;
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
+use turso_pg_parser::errcodes::{
     ERRCODE_DUPLICATE_OBJECT, ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE,
 };
-use turso_pg_catalog::{column_position, CatalogTable, PgAttribute, PgClass, PgRewrite, StoredRow};
 
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef, StoredColumns};
@@ -1059,6 +1059,12 @@ pub(crate) fn row_security_policies<'a>(
 #[derive(Debug)]
 pub(crate) struct PostgresCatalog;
 
+// FIXME(pg-stored-text): `build_schema` goes to the catalog of SQLite, because tursopg
+// stores the text of each table and of each index in `sqlite_schema`, and the catalog of
+// SQLite builds them from that text. When the rows of `pg_class`, `pg_attribute` and
+// `pg_index` hold the whole definition, write `build_schema` here and build the tables
+// and the indexes from those rows.
+#[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
     fn emit(
         &self,
@@ -1511,6 +1517,18 @@ impl Catalog for PostgresCatalog {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+
+    fn state_tables(&self) -> &'static [&'static str] {
+        crate::schema_state::RECOVERED_TABLES
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut Schema,
+        rows: &[turso_core::dialect::SchemaStateRow],
+    ) -> turso_core::Result<()> {
+        crate::schema_state::apply_recovered_rows(schema, rows)
+    }
 }
 
 /// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does, and
@@ -1592,7 +1610,10 @@ fn emit_new_index_attributes(
                         .bound_key_expr(key)
                         .expect("the engine bound the expressions of the new index"),
                 ),
-                None => AttributeKey::Column(column.pos_in_table),
+                None => AttributeKey::Column {
+                    position: column.pos_in_table,
+                    collation: column.explicit_collation(),
+                },
             });
     attributes::emit_new_attributes(
         program,
@@ -2013,7 +2034,9 @@ fn index_uses(
 /// What `pg_index` says about the index that the `CREATE INDEX` statement
 /// of `index` creates. The engine has resolved the statement: a key that is
 /// only a column reference, such as `(t.a)`, is that column.
-/// An expression key has the type and the collation of the expression.
+/// Each key has the type and the collation of its term in the statement, as in
+/// PostgreSQL's ComputeIndexAttrs. Example: the key `s COLLATE "C"` has the
+/// collation "C".
 fn new_index_of_statement(
     ctx: &CmdContext<'_>,
     index: &CreateIndex<'_>,
@@ -2024,34 +2047,27 @@ fn new_index_of_statement(
             .get_btree_table(index.namespace, index.table)
             .expect("the engine resolved the table of the index"),
     );
+    let ast::Stmt::CreateIndex { columns: terms, .. } = index.statement else {
+        unreachable!("the statement of a new index is CREATE INDEX");
+    };
     let columns = resolved
         .columns
         .iter()
-        .map(|column| {
-            let (position, key_type) = match column.expression() {
-                None => {
-                    let position = column.pos_in_table;
-                    (
-                        Some(position),
-                        KeyType::of_column(&table.columns()[position]),
-                    )
-                }
-                Some(expr) => {
-                    let analyzed = ctx.analyze_new_expression(
-                        index.namespace,
-                        AnalyzedExpression::IndexKey(&table),
-                        expr,
-                    )?;
-                    // The typer types each key that CREATE INDEX accepts, so this
-                    // refuses only a bound form that has no PostgreSQL type.
-                    let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
-                        .ok_or_else(|| not_supported("an index key of this expression"))?;
-                    (None, KeyType::of_value_type(ty))
-                }
-            };
+        .zip(terms)
+        .map(|(column, term)| {
+            let analyzed = ctx.analyze_new_expression(
+                index.namespace,
+                AnalyzedExpression::IndexKey(&table),
+                &term.expr,
+            )?;
+            // The typer types each key that CREATE INDEX accepts, so this
+            // refuses only a bound form that has no PostgreSQL type.
+            let ty = crate::ruleutils::bound_value_type(&analyzed, Some(&table))
+                .ok_or_else(|| not_supported("an index key of this expression"))?;
+            let position = column.expression().is_none().then_some(column.pos_in_table);
             Ok(new_index_column(
                 position,
-                key_type,
+                KeyType::of_value_type(ty),
                 Some(column.order),
                 column.nulls_order,
             ))
@@ -2618,7 +2634,10 @@ impl<'a> ClassRowWriter<'a> {
             &attributes::index_attributes(
                 self.schema,
                 table,
-                positions.into_iter().map(AttributeKey::Column),
+                positions.into_iter().map(|position| AttributeKey::Column {
+                    position,
+                    collation: None,
+                }),
                 names,
             )?,
         )

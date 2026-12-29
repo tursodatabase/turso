@@ -5,7 +5,9 @@ use crate::ast::{BinOp, Expr, UpsertAction, UpsertClause};
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::error::GenError;
-use crate::generate::foreign_key::{generate_column_value, generate_plain_value};
+use crate::generate::foreign_key::{
+    generate_column_value, generate_plain_value, with_checked_type,
+};
 use crate::generate::stmt::sqlite_may_keep_orphan;
 use crate::generate::typed::stored_literal_table_key;
 use crate::known_gap::KnownGap;
@@ -56,6 +58,7 @@ pub(super) fn generate_upsert<C: Capabilities>(
         return Ok(None);
     }
     let picked = ctx.subsequence(&settable, 1..=config.upsert_max_set_clauses.max(1));
+    // `excluded` holds values that passed the type checks of the columns.
     let mut sets = Vec::with_capacity(picked.len());
     for column in &picked {
         let value = if columns.contains(&column.name)
@@ -64,6 +67,7 @@ pub(super) fn generate_upsert<C: Capabilities>(
             Expr::column_ref(ctx, Some("excluded".to_string()), column.name.clone())
         } else {
             let lit = generate_column_value(generator, ctx, table, column);
+            let lit = with_checked_type(ctx, policy, table, column, lit);
             ctx.remember_stored_literal(
                 &stored_literal_table_key(generator.policy(), table),
                 &column.name,

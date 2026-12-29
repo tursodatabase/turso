@@ -19,12 +19,14 @@
 //! PostgreSQL reads the system catalogs of the database through the caches
 //! of the backend. Here a function that reads pg_type gets a [TypeLookup],
 //! which has the rows of the types that a user created. The session of a
-//! call and the typer are both one. The rows of pg_opclass, pg_amop,
-//! pg_amproc, pg_cast, pg_range and pg_attribute are the built-in rows only:
-//! tursopg refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
+//! call and the typer are both one. A function that reads the columns of a
+//! relation that a user created gets them from the session
+//! ([CatalogLookup::relation_attributes]). The rows of pg_opclass, pg_amop,
+//! pg_amproc, pg_cast and pg_range are the built-in rows only: tursopg
+//! refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::typing::{Builtins, Catalog, TypeRow};
 use turso_core::{LimboError, Result, Value};
@@ -36,9 +38,10 @@ use turso_pg_catalog::{
 use crate::functions::call::{Call, Site, INVALID_OID};
 use crate::functions::error::{
     ereport, Report, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INTERNAL_ERROR, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use crate::functions::quote::quote_identifier;
-use crate::functions::session::Session;
+use crate::functions::session::{Attribute, CatalogLookup, Session};
 use crate::functions::PgFunction;
 
 // The oids of pg_type rows that ports name (`catalog/pg_type_d.h`).
@@ -574,6 +577,64 @@ fn composite_properties(
         properties.extended_hashing &= field.extended_hashing;
     }
     Ok(properties)
+}
+
+/// `lookup_rowtype_tupdesc` of `typcache.c`: the columns of the composite type `type_id`, in the
+/// order of `attnum`.
+/// - `typmod`: the type modifier of the value, which names the row type of a `record`.
+pub(crate) fn lookup_rowtype_tupdesc(
+    session: &dyn CatalogLookup,
+    type_id: Oid,
+    typmod: i32,
+) -> Result<Arc<[Attribute]>> {
+    if type_id == RECORDOID {
+        return session.record_type_attributes(typmod).ok_or_else(|| {
+            ereport(
+                ERRCODE_WRONG_OBJECT_TYPE,
+                "record type has not been registered",
+            )
+        });
+    }
+    // lookup_type_cache with TYPECACHE_TUPDESC, then the check of
+    // lookup_rowtype_tupdesc_internal.
+    let row = existing_type_row(session, type_id)?;
+    if row.typtype != TYPTYPE_COMPOSITE {
+        return Err(ereport(
+            ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "type {} is not composite",
+                format_type_be(session, type_id)?
+            ),
+        ));
+    }
+    Ok(relation_attributes(session, row.typrelid)?.into())
+}
+
+/// The columns of the relation `relid` in the order of `attnum`, as the tuple descriptor of
+/// `relation_open(relid)` has them.
+fn relation_attributes(session: &dyn CatalogLookup, relid: Oid) -> Result<Vec<Attribute>> {
+    if relid >= FIRST_NORMAL_OBJECT_ID {
+        return session.relation_attributes(relid);
+    }
+    Ok(builtin_relation_attributes(relid))
+}
+
+/// The columns of the built-in relation `relid` in the order of `attnum`. Empty for a relation
+/// that is not built in.
+pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
+    let mut columns: Vec<_> = PG_ATTRIBUTE
+        .iter()
+        .filter(|attr| attr.attrelid == relid && attr.attnum > 0)
+        .collect();
+    columns.sort_by_key(|attr| attr.attnum);
+    columns
+        .into_iter()
+        .map(|attr| Attribute {
+            attname: attr.attname.to_string(),
+            atttypid: attr.atttypid,
+            attisdropped: attr.attisdropped,
+        })
+        .collect()
 }
 
 /// `GetDefaultOpClass` of `indexcmds.c`: the default operator class of the

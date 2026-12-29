@@ -463,7 +463,6 @@ test regclass-in-a-view-needs-the-relation {
 @sqlstate 42P01
 expect error {}
 
-@compat-gap "syntax:create-domain"
 test regclass-in-a-domain-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE h1 (a int);
     CREATE DOMAIN d AS regclass DEFAULT 'h1'::regclass;
@@ -474,10 +473,6 @@ test regclass-in-a-domain-keeps-the-relation-when-it-is-renamed {
 }
 expect {
     h2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test regclass-in-a-domain-needs-the-relation {

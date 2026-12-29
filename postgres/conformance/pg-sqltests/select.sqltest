@@ -3117,7 +3117,7 @@ expect {
     3|N
 }
 
-@compat-gap "operator:row-compare"
+@compat-gap "syntax:row-value"
 test row-constructor-comparisons {
     CREATE TABLE row_values (a int, b int);
     INSERT INTO row_values VALUES (1, 2), (3, NULL);
@@ -3162,7 +3162,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "operator:row-compare"
 test row-constructor-between {
     CREATE TABLE row_between (a int, b int);
     INSERT INTO row_between VALUES (1, 2), (1, 5), (2, 0);
@@ -3176,10 +3175,7 @@ expect {
     1
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:in-subquery"
 test row-constructor-with-null-in-subquery {
     CREATE TABLE row_nulls (a int, b int);
     INSERT INTO row_nulls VALUES (NULL, 1), (1, NULL), (1, 2);
@@ -3193,8 +3189,6 @@ expect {
     1
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test row-constructor-as-inserted-value-errors {
     CREATE TABLE row_insert (a int, b int);
@@ -3211,7 +3205,6 @@ expect error {
 
 # A text in a row value compared with a time is read as a time, component by
 # component, in a comparison, an IN list and a row subquery.
-@compat-gap "operator:row-compare"
 test row-constructor-compares-text-with-time {
     CREATE TABLE row_time (id int, tm time);
     INSERT INTO row_time VALUES (1, '09:30'), (2, '10:00');
@@ -3228,8 +3221,6 @@ expect {
     in|1
     subquery|2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test order-by-expression-reads-the-input-column-not-the-output-name {
     CREATE TABLE order_names (a int, b int);

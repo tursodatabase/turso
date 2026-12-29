@@ -855,6 +855,31 @@ fn copy_from_keeps_the_schema_public_of_the_table_name(db: TempDatabase) {
     assert!(query_all(&conn, "SELECT a FROM s.t").is_empty());
 }
 
+/// PostgreSQL copies the catalog here. We cannot, so COPY must not take the user's table.
+#[turso_macros::test(mvcc)]
+fn copy_finds_a_catalog_table_before_a_table_that_comes_later_in_the_search_path(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA s").unwrap();
+    conn.execute("CREATE TABLE s.pg_am (id int)").unwrap();
+    let file = write_temp_file("7\n");
+    let from = format!("COPY pg_am FROM '{}'", file.path().display());
+    for path in ["pg_catalog, s", "s"] {
+        conn.execute(format!("SET search_path = {path}")).unwrap();
+        for sql in [from.as_str(), "COPY pg_am TO STDOUT"] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                ("0A000", "COPY of a catalog table is not supported"),
+                "{path}: {sql}"
+            );
+        }
+        assert!(query_all(&conn, "SELECT id FROM s.pg_am").is_empty());
+    }
+    conn.execute("SET search_path = s, pg_catalog").unwrap();
+    conn.execute(&from).unwrap();
+    assert_int(&query_all(&conn, "SELECT id FROM s.pg_am")[0][0], 7);
+}
+
 #[turso_macros::test(mvcc)]
 fn copy_from_errors_have_the_message_and_sqlstate_of_postgres(db: TempDatabase) {
     let conn = db.connect_postgres();

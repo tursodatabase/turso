@@ -437,7 +437,7 @@ fn collect_non_aggregate_expressions<'a>(
     {
         collect_result_columns(expr, plan, &mut result_columns)?;
     }
-    result_columns.extend(&group_by.columns_read_by_group_subqueries);
+    result_columns.extend(&group_by.exprs_saved_for_output);
 
     let distinct_on_keys: &[ast::Expr] = match &plan.distinctness {
         Distinctness::DistinctOnRowsInOrder { keys, .. } => keys,
@@ -1123,6 +1123,17 @@ pub(super) fn group_by_emit_row_phase<'a>(
         .resolver
         .expr_to_reg_cache
         .reserve_exact(plan.aggregates.len());
+    // Disable constant optimization within the GROUP BY output subroutine.
+    // Constants hoisted to the init section would cause the IfPos jump
+    // (targeting label_agg_final) to land in the init block, which ends
+    // with Goto back to the start of the program, creating an infinite loop.
+    // A constant that is a GROUP BY term is read from the group's saved value,
+    // which does not exist yet in the init section. Example: the direct argument
+    // in `SELECT 0.5, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) ... GROUP BY 1`.
+    let span_idx = program.constants_in_place_start();
+
+    // The direct arguments of an aggregate read the saved GROUP BY values.
+    t_ctx.resolver.enable_expr_to_reg_cache();
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start
@@ -1140,14 +1151,6 @@ pub(super) fn group_by_emit_row_phase<'a>(
             agg_result_reg,
         );
     }
-
-    t_ctx.resolver.enable_expr_to_reg_cache();
-
-    // Disable constant optimization within the GROUP BY output subroutine.
-    // Constants hoisted to the init section would cause the IfPos jump
-    // (targeting label_agg_final) to land in the init block, which ends
-    // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(

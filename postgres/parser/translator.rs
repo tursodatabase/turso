@@ -3,14 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
-use crate::policy_condition::written_condition;
-use crate::ParseError;
-use pg_query::protobuf::JoinType as PgJoinType;
-use pg_query::{NodeRef, ParseResult};
-use turso_ast as ast;
-use turso_ast::GroupBy;
-use turso_pg_catalog::errcodes::{
+use crate::errcodes::{
     ERRCODE_DUPLICATE_ALIAS, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_OBJECT_DEFINITION,
@@ -19,6 +12,14 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
+use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
+use crate::pg_query;
+use crate::policy_condition::written_condition;
+use crate::ParseError;
+use pg_query::protobuf::JoinType as PgJoinType;
+use pg_query::{NodeRef, ParseResult};
+use turso_ast as ast;
+use turso_ast::GroupBy;
 
 mod type_names;
 
@@ -96,11 +97,22 @@ pub struct PostgreSQLTranslator {
     merges_unique_with_primary_key: bool,
     /// The types that PREPARE declares for `$1`, `$2` and so on.
     parameter_types: Vec<ast::Type>,
+    /// Whether a table that is written without a schema is a table of pg_catalog.
+    tables_are_catalogs: bool,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For the body of a built-in SQL function, which names a table of pg_catalog without the
+    /// schema and each other table with it.
+    pub fn for_built_in_function() -> Self {
+        Self {
+            tables_are_catalogs: true,
+            ..Self::default()
+        }
     }
 
     /// Sets the types that PREPARE declares for `$1`, `$2` and so on. Later ones have no type.
@@ -167,7 +179,7 @@ impl PostgreSQLTranslator {
             .filter(|a| !a.aliasname.is_empty())
             .map(|a| exact_name(&a.aliasname));
         let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
+            self.tables_are_catalogs.then_some("main")
         } else {
             Some(schema_qualifier(&range_var.schemaname)?)
         };
@@ -2010,16 +2022,6 @@ impl PostgreSQLTranslator {
                 ));
             };
             reject_index_elem_clauses(elem, "CREATE INDEX")?;
-            // FIXME(pg-collation): PostgreSQL accepts `CREATE INDEX ON t (a COLLATE "C")`
-            // (pg_index.indcollation). Here a key has only its column's collation.
-            if !elem.collation.is_empty()
-                || matches!(
-                    elem.expr.as_deref().and_then(|expr| expr.node.as_ref()),
-                    Some(Node::CollateClause(_))
-                )
-            {
-                return Err(ParseError::not_supported("COLLATE in an index key"));
-            }
             let expr = if !elem.name.is_empty() {
                 ast::Expr::Id(exact_name(&elem.name))
             } else if let Some(ref expr_node) = elem.expr {
@@ -2030,7 +2032,11 @@ impl PostgreSQLTranslator {
                     "CREATE INDEX: index element has no name or expression",
                 ));
             };
-            let expr = Box::new(expr);
+            // `s COLLATE "C"` is the key `s` in the order of "C".
+            let expr = match elem.collation.as_slice() {
+                [] => Box::new(expr),
+                names => Box::new(ast::Expr::Collate(Box::new(expr), collation_name(names)?)),
+            };
 
             let order = match pg_query::protobuf::SortByDir::try_from(elem.ordering) {
                 Ok(pg_query::protobuf::SortByDir::SortbyAsc) => Some(ast::SortOrder::Asc),
@@ -2305,6 +2311,7 @@ impl PostgreSQLTranslator {
             .iter()
             .map(|col_node| match &col_node.node {
                 Some(Node::ResTarget(res_target)) if res_target.indirection.is_empty() => {
+                    reject_row_id_name(&res_target.name)?;
                     Ok(exact_name(&res_target.name))
                 }
                 Some(Node::ResTarget(_)) => Err(ParseError::not_supported(
@@ -3454,7 +3461,11 @@ impl PostgreSQLTranslator {
                             // Regular column reference
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                None
+                                // The row id is not a declared column, so the engine has no name
+                                // for the result column. The alias names it.
+                                last_string(&col_ref.fields)
+                                    .filter(|name| *name == ROW_ID_NAME)
+                                    .map(|name| ast::As::Elided(exact_name(name)))
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -3877,7 +3888,7 @@ impl PostgreSQLTranslator {
         Ok(unresolved(ast::Unresolved::Array(elements)))
     }
 
-    /// Translates subscripts and slices: `a[1]`, `a[1:2]`, `a[1][2]`.
+    /// Translates subscripts, slices and fields: `a[1]`, `a[1:2]`, `a[1][2]`, `(t).a[1]`.
     #[inline(never)]
     fn translate_indirection(
         &self,
@@ -3906,12 +3917,19 @@ impl PostgreSQLTranslator {
                     upper: bound(&item.uidx)?,
                     slice: item.is_slice,
                 }),
-                Some(Node::String(_)) => {
-                    // FIXME(pg-field-select): the AST has no node for `(x).f`.
-                    // `Expr::Qualified(x, f)` reads `x` as a table, not as a column.
-                    return Err(ParseError::not_supported(
-                        "the selection of a field of a composite value",
-                    ));
+                Some(Node::String(field)) => {
+                    // FIXME(pg-field-select): PostgreSQL finds the system columns of a table
+                    // too: `(t).ctid`. The engine has none of them.
+                    if is_system_column(&field.sval) {
+                        return Err(ParseError::not_supported(format!(
+                            "the selection of the field {} of a row",
+                            field.sval
+                        )));
+                    }
+                    expr = unresolved(ast::Unresolved::FieldSelect {
+                        base: subscripted(expr, std::mem::take(&mut indices)),
+                        field: field.sval.clone(),
+                    });
                 }
                 Some(Node::AStar(_)) => {
                     return Err(ParseError::not_supported(
@@ -3925,13 +3943,7 @@ impl PostgreSQLTranslator {
                 }
             }
         }
-        if !indices.is_empty() {
-            expr = unresolved(ast::Unresolved::Subscript {
-                base: expr,
-                indices,
-            });
-        }
-        Ok(expr)
+        Ok(subscripted(expr, indices))
     }
 
     /// Translates a constant. A number keeps the scanner's text, so the typer types it as
@@ -4206,7 +4218,9 @@ impl PostgreSQLTranslator {
                 .map(|window| self.translate_window_def(window).map(Box::new))
                 .transpose()?,
         };
-        if func_call.agg_star {
+        // With WITHIN GROUP, `f(*)` is `f()`: `mode(*) WITHIN GROUP (ORDER BY x)` runs, and
+        // `count(*) WITHIN GROUP (ORDER BY x)` fails with 42809.
+        if func_call.agg_star && !func_call.agg_within_group {
             return Ok(ast::Expr::FunctionCallStar {
                 name,
                 filter_over,
@@ -4956,10 +4970,17 @@ impl PostgreSQLTranslator {
     ) -> Result<(), ParseError> {
         use pg_query::protobuf::node::Node;
 
+        reject_row_id_name(col_name.as_str())?;
         let Some(Node::MultiAssignRef(multi_assign)) = &val.node else {
+            let mut expr = self.translate_expr(val)?;
+            // `SET a = (SELECT ..)` takes one value, as `SET (a) = ROW((SELECT ..))` does.
+            // Without the parentheses, the subquery gives the values of a column list.
+            if matches!(expr, ast::Expr::Subquery(_)) {
+                expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+            }
             sets.push(ast::Set {
                 col_names: vec![col_name],
-                expr: Box::new(self.translate_expr(val)?),
+                expr: Box::new(expr),
             });
             return Ok(());
         };
@@ -4976,7 +4997,12 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("MultiAssignRef missing source"))?;
         let expr = match &source.node {
-            Some(Node::RowExpr(row)) => self.translate_row(row)?,
+            Some(Node::RowExpr(row)) => match row.args.as_slice() {
+                // `SET (a) = ROW(DEFAULT)` sets the default, as `SET a = DEFAULT` does.
+                // `SET (a, b) = ROW(DEFAULT)` fails later, where the values are counted.
+                [value] if matches!(value.node, Some(Node::SetToDefault(_))) => ast::Expr::Default,
+                _ => self.translate_row(row)?,
+            },
             Some(Node::SubLink(_)) => self.translate_expr(source)?,
             _ => return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -4994,7 +5020,10 @@ impl PostgreSQLTranslator {
         let values = row
             .args
             .iter()
-            .map(|arg| self.translate_expr(arg).map(Box::new))
+            .map(|arg| {
+                refuse_star_to_expand(arg, "a row constructor")?;
+                self.translate_expr(arg).map(Box::new)
+            })
             .collect::<Result<_, _>>()?;
         Ok(ast::Expr::Parenthesized(values))
     }
@@ -6870,8 +6899,23 @@ struct ConstraintNames {
     not_null: std::collections::HashSet<String>,
 }
 
+/// The pseudo-column that returns the row id of a table. It is a Turso extension, so the name is
+/// reserved: no column can have it, and it is read-only.
+pub const ROW_ID_NAME: &str = "__turso_rowid";
+
+/// Rejects `name` when it is [ROW_ID_NAME]. `name` is a column to create or to write.
+fn reject_row_id_name(name: &str) -> Result<(), ParseError> {
+    match name == ROW_ID_NAME {
+        true => Err(ParseError::not_supported(format!(
+            "{ROW_ID_NAME} as a column to create or to write"
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// Refuses `name`, the name of a new column, when it is a system column name.
 fn reject_system_column_name(name: &str) -> Result<(), ParseError> {
+    reject_row_id_name(name)?;
     match is_system_column(name) {
         true => Err(ParseError::sqlstate(
             ERRCODE_DUPLICATE_COLUMN,
@@ -9551,6 +9595,14 @@ fn refuse_star_to_expand(node: &pg_query::protobuf::Node, place: &str) -> Result
 /// Wraps `node` in `ast::Expr::Unresolved`, which the typer replaces with a typed node.
 fn unresolved(node: ast::Unresolved) -> ast::Expr {
     ast::Expr::Unresolved(Box::new(node))
+}
+
+/// `base[..][..]`, or `base` when it has no subscripts.
+fn subscripted(base: ast::Expr, indices: Vec<ast::SubscriptIndex>) -> ast::Expr {
+    if indices.is_empty() {
+        return base;
+    }
+    unresolved(ast::Unresolved::Subscript { base, indices })
 }
 
 /// Whether a call has VARIADIC, `*`, DISTINCT, ORDER BY, WITHIN GROUP, FILTER or OVER.
@@ -12458,10 +12510,7 @@ mod tests {
             "an operator class in CREATE INDEX",
         );
         assert_translates("CREATE INDEX i ON t (a DESC NULLS LAST, (lower(b)))");
-        assert_not_supported(
-            "CREATE INDEX i ON t (a COLLATE \"en_US\")",
-            "COLLATE in an index key",
-        );
+        assert_translates("CREATE INDEX i ON t (a COLLATE \"en_US\")");
     }
 
     #[test]
@@ -13248,7 +13297,7 @@ mod tests {
                 "GRANT SELECT ON pg_class, pg_catalog.pg_roles, information_schema.schemata TO r"
             ),
             vec![
-                "main.pg_class",
+                "pg_class",
                 "main.pg_roles",
                 "main.pg_information_schema_schemata"
             ]

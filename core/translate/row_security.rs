@@ -824,7 +824,7 @@ pub(super) fn translate_drop_policy(
 }
 
 /// Policies refer to the columns of their table by name, so a column that a
-/// policy uses cannot be renamed, dropped or redefined.
+/// policy uses cannot be renamed or redefined.
 pub(super) fn reject_change_of_policy_column(
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -852,19 +852,23 @@ pub(super) fn reject_change_of_policy_column(
         {
             let mut expr = expr.clone();
             replace_scalar_selects(&mut expr);
-            bind_self_reference(
+            // The analysis of a definition keeps the policy as written. The bind that a
+            // statement runs can remove a part of it, and the columns in that part.
+            // Example: `true OR owner = current_user` uses `owner`.
+            crate::translate::expr::analyze_stored_expression(
                 &mut expr,
-                &table,
-                TableInternalId::SELF_TABLE,
+                crate::AnalyzedExpression::Policy(&table),
                 namespace,
-                SelfReference::RowSecurityPolicy,
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                bail_parse_error!(
+                // FIXME(pg-policy-expressions): PostgreSQL stores a policy as an expression
+                // tree, in which a column is a number, so it renames the column. Core stores
+                // the text of the policy, in which the column is a name.
+                return Err(LimboError::NotSupported(format!(
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
-                );
+                )));
             }
         }
     }
@@ -944,16 +948,16 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    bail_parse_error!("subqueries in policies are not supported")
+                    bail_error!(NotSupported, "subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Unresolved(node) if matches!(**node, ast::Unresolved::ArraySubLink(_)) => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
                 if !crate::schema::ident::same(
@@ -965,7 +969,7 @@ fn prepare_policy_expr(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::DoublyQualified(schema, qualifier, name) => {
                 if resolver.namespace_named(&normalize_ident(
@@ -982,10 +986,15 @@ fn prepare_policy_expr(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
                 }
-                *expr = policy_column(name, table)?;
+                *expr = policy_column(name, table, name.as_str() == "*")?;
             }
             ast::Expr::Id(name) => {
-                *expr = policy_column(name, table)?;
+                let names_table = crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    &table_name,
+                );
+                *expr = policy_column(name, table, names_table)?;
             }
             ast::Expr::Parameter(_) => {
                 return Err(LimboError::UndefinedParameter(1));
@@ -997,9 +1006,16 @@ fn prepare_policy_expr(
     Ok(())
 }
 
-/// Column `name` of `table` as a policy stores it: unqualified and quoted.
-fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
+/// Column `name` of `table` as a policy stores it: unqualified and quoted. When no column has
+/// the name and `names_row`, it is the row of the table, which a policy cannot store.
+fn policy_column(name: &ast::Name, table: &BTreeTable, names_row: bool) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
+        if names_row {
+            return Err(LimboError::NotSupported(format!(
+                "a reference to the row of table \"{}\" in a stored expression is not supported",
+                table.name.key()
+            )));
+        }
         bail_error!(
             UndefinedColumn,
             "column \"{}\" does not exist",

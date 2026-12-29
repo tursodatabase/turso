@@ -36,7 +36,7 @@ use crate::roles::connection_roles;
 use crate::ruleutils::{NamedRelation, PrintMode};
 use crate::runtime::ConnectionSession;
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use turso_pg_catalog::errcodes::{
+use turso_pg_parser::errcodes::{
     ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 
@@ -296,6 +296,7 @@ fn get_constraintdef(conn: &Connection, args: &[Register]) -> Result<Value> {
         pretty: args
             .get(1)
             .is_some_and(|pretty| datum::get_bool(pretty.get_value())),
+        indent: true,
         relation: NamedRelation::Own,
     };
     Ok(
@@ -467,6 +468,7 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
     }
     let mode = PrintMode {
         pretty,
+        indent: true,
         relation: match relid {
             0 => NamedRelation::None,
             relid => NamedRelation::Oid(relid),
@@ -476,6 +478,9 @@ fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool)
         return Ok(datum::text(&printed?));
     }
     if let Some(printed) = crate::catalog::index_expression_text(conn, stored, mode) {
+        return Ok(datum::text(&printed?));
+    }
+    if let Some(printed) = crate::user_types::domain_default_text(conn, stored, mode) {
         return Ok(datum::text(&printed?));
     }
     let Some(text) = crate::policies::stored_condition_text(conn, stored, mode).transpose()? else {

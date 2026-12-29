@@ -3,10 +3,11 @@
 //! The typer looks up the name and checks its modifiers.
 
 use super::PostgreSQLTranslator;
+use crate::errcodes::ERRCODE_SYNTAX_ERROR;
 use crate::names::extract_key_columns;
+use crate::pg_query;
 use crate::ParseError;
 use turso_ast as ast;
-use turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR;
 
 impl PostgreSQLTranslator {
     /// The type that `type_name` names. `array_dimensions` is 1 for any array type, because

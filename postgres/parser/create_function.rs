@@ -7,7 +7,13 @@
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
+use crate::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
+    ERRCODE_UNDEFINED_OBJECT,
+};
 use crate::names::extract_key_columns;
+use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
@@ -15,11 +21,6 @@ use pg_query::protobuf::{
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
-use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
-    ERRCODE_UNDEFINED_OBJECT,
-};
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
@@ -70,7 +71,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     }
     match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
         Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"))
+            return Err(ParseError::not_supported("a RETURN function body"));
         }
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
@@ -354,16 +355,16 @@ fn check_parameter_name(
 fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
-            return Err(ParseError::not_supported("an OUT parameter"))
+            return Err(ParseError::not_supported("an OUT parameter"));
         }
         FunctionParameterMode::FuncParamInout => {
-            return Err(ParseError::not_supported("an INOUT parameter"))
+            return Err(ParseError::not_supported("an INOUT parameter"));
         }
         FunctionParameterMode::FuncParamVariadic => {
-            return Err(ParseError::not_supported("a VARIADIC parameter"))
+            return Err(ParseError::not_supported("a VARIADIC parameter"));
         }
         FunctionParameterMode::FuncParamTable => {
-            return Err(ParseError::not_supported("RETURNS TABLE"))
+            return Err(ParseError::not_supported("RETURNS TABLE"));
         }
         FunctionParameterMode::FuncParamIn
         | FunctionParameterMode::FuncParamDefault

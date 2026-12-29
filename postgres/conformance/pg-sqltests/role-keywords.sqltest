@@ -238,7 +238,6 @@ expect {
     1
 }
 
-@compat-gap "syntax:create-domain"
 test domain-default-is-the-keyword {
     CREATE DOMAIN rk_who AS name DEFAULT current_user CHECK (VALUE <> session_user || 'x');
     CREATE TABLE owned (id int, who rk_who);
@@ -247,10 +246,6 @@ test domain-default-is-the-keyword {
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE DOMAIN with DEFAULT is not supported
 }
 
 @setup people

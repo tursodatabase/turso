@@ -400,6 +400,8 @@ The `ORDER BY` expression is the value being aggregated. For the percentile func
 
 Text values are compared with the collation of the `ORDER BY` expression. A custom collation registered by the application is not supported there and is an error.
 
+Through the PostgreSQL frontend, these three aggregates run PostgreSQL's functions, with PostgreSQL's types and errors: `percentile_cont(1.5) WITHIN GROUP (ORDER BY x)` fails with SQLSTATE 22003. There the fraction can also be an array, and the result is an array with one value for each fraction: `percentile_disc(ARRAY[0.5, 0.9]) WITHIN GROUP (ORDER BY x)`. These fail with SQLSTATE 0A000: a fraction that reads a column outside `GROUP BY`, a fraction with a subquery that reads a column of an outer query, `rank(...) WITHIN GROUP (...)` and the other hypothetical-set aggregates, and `ORDER BY ... USING`.
+
 ### mode()
 
 ```sql

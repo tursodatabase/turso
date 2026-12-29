@@ -23,6 +23,13 @@ pub struct ForeignKeyColumn {
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
     pub(crate) comparison_affinity: Affinity,
+    /// The affinity applied when the RESTRICT check compares a child key
+    /// value with the OLD parent key value, as SQLite's RESTRICT trigger
+    /// compares `OLD.parent_col = child_col`. OLD has no affinity, except
+    /// INTEGER for a rowid parent key. So SQLite's comparison rule gives
+    /// NUMERIC for a rowid parent key or for a child column with a numeric
+    /// affinity, and the affinity of the child column otherwise.
+    pub(crate) restrict_trigger_affinity: Affinity,
     /// How a child key value and a parent key value compare.
     pub comparison: ForeignKeyComparison,
 }

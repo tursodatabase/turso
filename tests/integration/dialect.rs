@@ -1241,57 +1241,6 @@ fn in_place_vacuum_replays_schema_with_source_dialect() {
     );
 }
 
-#[test]
-fn test_sql_is_create_virtual_table() {
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE x USING y;"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "create virtual table x using y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "  \n\tCREATE  VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "-- comment\nCREATE /* c */ VIRTUAL TABLE x USING y"
-    ));
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE IF NOT EXISTS x USING y(a, b)"
-    ));
-    // Quoted identifiers must not confuse the classifier either way.
-    assert!(sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL TABLE \"create table\" USING y"
-    ));
-    // Regular table whose SQL merely contains the text must not match.
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x TEXT DEFAULT 'create virtual')"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE \"create virtual\"(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUALX TABLE t(x)"
-    ));
-    assert!(!sql_is_create_virtual_table(
-        &SqliteDialect,
-        "CREATE VIRTUAL"
-    ));
-    assert!(!sql_is_create_virtual_table(&SqliteDialect, ""));
-}
-
 /// A dialect that is SQLite's with catalog `C`, and with namespaces when
 /// `namespaces` is set.
 struct DialectWithCatalog<C> {
@@ -1330,16 +1279,8 @@ struct CatalogWithAStep {
     table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for CatalogWithAStep {
-    fn emit(
-        &self,
-        program: &mut turso_core::ProgramBuilder,
-        ctx: &turso_core::CmdContext<'_>,
-        cmd: &turso_core::CatalogCmd<'_>,
-    ) -> Result<()> {
-        turso_core::SqliteCatalog.emit(program, ctx, cmd)
-    }
-
     fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
         vec![Box::new(LooksForTheTable {
             queried: false,
@@ -1399,12 +1340,234 @@ fn steps_of_the_catalog_run_after_the_engine_steps_at_open_and_at_reload() {
     assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false, true]);
 }
 
+/// A catalog that stores what SQLite's stores, and notes each stored row that it adds to
+/// a schema, and each time it builds the views and the indexes.
+struct NotesStoredRows {
+    notes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for NotesStoredRows {
+    fn add_stored_row(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        row: &turso_core::StoredSchemaRow<'_>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: &mut turso_core::schema::UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn Dialect,
+    ) -> Result<()> {
+        self.notes
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", row.kind, row.name));
+        turso_core::SqliteCatalog.add_stored_row(
+            schema,
+            row,
+            syms,
+            unbuilt,
+            resolve_attached_db,
+            dialect,
+        )
+    }
+
+    fn build_views_and_indexes(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        dialect: &Arc<dyn Dialect>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: turso_core::schema::UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<turso_core::schema::StoredBindFailure>,
+    ) -> Result<()> {
+        self.notes.lock().unwrap().push("build".to_string());
+        turso_core::SqliteCatalog.build_views_and_indexes(
+            schema,
+            dialect,
+            syms,
+            unbuilt,
+            mvcc_enabled,
+            bind,
+        )
+    }
+}
+
+/// Each read of stored schema rows gives the rows to the catalog of the dialect: the
+/// statement that stores a row, a reload of the schema, and the open of a database.
+#[test]
+fn each_read_of_stored_schema_rows_goes_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    let take_notes = || std::mem::take(&mut *notes.lock().unwrap());
+
+    {
+        let (_db, conn) = open();
+        // The open of a new database has no row.
+        assert_eq!(take_notes(), ["build"]);
+
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        assert_eq!(take_notes(), ["table t", "build"]);
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        assert_eq!(take_notes(), ["index i", "build"]);
+
+        conn.force_reparse_schema_without_publish().unwrap();
+        assert_eq!(take_notes(), ["table t", "index i", "build"]);
+        conn.close().unwrap();
+    }
+
+    let (_db, conn) = open();
+    assert_eq!(take_notes(), ["table t", "index i", "build"]);
+    let mut stmt = conn.prepare("SELECT count(*) FROM t INDEXED BY i").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// MVCC log recovery gives each row of each schema that it builds to the catalog of the
+/// dialect, and not to the catalog of SQLite.
+#[test]
+fn mvcc_recovery_gives_each_stored_row_to_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-adds-stored-rows-mvcc-recovery.db";
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = || {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesStoredRows {
+                notes: notes.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+    {
+        let (_db, conn) = open();
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    notes.lock().unwrap().clear();
+
+    let (_db, conn) = open();
+    let notes: Vec<String> = std::mem::take(&mut *notes.lock().unwrap())
+        .into_iter()
+        .filter(|note| !note.contains("__turso_internal_"))
+        .collect();
+    // The database file has only internal rows, and the open reads it two times. Recovery
+    // adds the last five notes: the log has a transaction with the table, and then a
+    // transaction with the table and the index.
+    assert_eq!(
+        notes,
+        ["build", "build", "table t", "build", "table t", "index i", "build"]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
+/// A catalog that stores what SQLite's stores, and notes the rows of each schema that
+/// it builds.
+struct NotesSchemaBuilds {
+    /// One entry for each schema: the kind and the name of each of its rows.
+    builds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for NotesSchemaBuilds {
+    fn build_schema(
+        &self,
+        connection: &Arc<Connection>,
+        stored: &turso_core::StoredSchema<'_>,
+    ) -> Result<Arc<turso_core::schema::Schema>> {
+        let rows = stored
+            .rows
+            .iter()
+            .filter(|row| !row.name.starts_with("__turso_internal_"))
+            .map(|row| format!("{} {}", row.kind, row.name))
+            .collect();
+        self.builds.lock().unwrap().push(rows);
+        turso_core::SqliteCatalog.build_schema(connection, stored)
+    }
+}
+
+/// MVCC log recovery does not build a schema itself. For each transaction of the log
+/// that changes the schema, it gives the rows to the catalog of the dialect, and reads
+/// the keys of the index entries with the schema that the catalog builds.
+#[test]
+fn mvcc_recovery_builds_each_schema_with_the_catalog_of_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let path = "catalog-builds-mvcc-recovery.db";
+    let open = |builds: &Arc<std::sync::Mutex<Vec<Vec<String>>>>| {
+        let dialect = Arc::new(DialectWithCatalog {
+            catalog: NotesSchemaBuilds {
+                builds: builds.clone(),
+            },
+            namespaces: false,
+        });
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    };
+
+    let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let (_db, conn) = open(&builds);
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE t (x)").unwrap();
+        conn.execute("CREATE INDEX i ON t (x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+        conn.close().unwrap();
+    }
+    // A statement builds its objects with `ParseSchema`, not with the catalog.
+    assert!(builds.lock().unwrap().is_empty());
+
+    let (_db, conn) = open(&builds);
+    assert_eq!(
+        *builds.lock().unwrap(),
+        [vec!["table t"], vec!["table t", "index i"]]
+    );
+    let mut stmt = conn
+        .prepare("SELECT x FROM t INDEXED BY i ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
 /// A catalog that stores what SQLite's stores and notes the commands about
 /// triggers, virtual tables, types and schemas that it gets.
 struct NotesCommands {
     commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
 impl turso_core::Catalog for NotesCommands {
     fn emit(
         &self,
@@ -1839,6 +2002,9 @@ mod typing {
     const SUM: FunctionId = FunctionId(2108);
     const LIST: FunctionId = FunctionId(9130);
     const NOCODE_AGG: FunctionId = FunctionId(9131);
+    /// An ordered-set aggregate. `joined('-') WITHIN GROUP (ORDER BY t)` returns `-:` and then
+    /// the values of `t` in key order, joined by `-`.
+    const JOINED: FunctionId = FunctionId(9150);
     const RANK: FunctionId = FunctionId(3101);
     /// `series(n)` returns the rows 1 to n in one int column.
     const SERIES: FunctionId = FunctionId(9140);
@@ -2543,7 +2709,8 @@ mod typing {
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeOp::Row { ty } => {
+                NodeOp::Row { ty, ref colnames } => {
+                    assert_eq!(*colnames, None);
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -2637,6 +2804,7 @@ mod typing {
                 COUNT => "count",
                 SUM => "sum",
                 LIST => "list",
+                JOINED => "joined",
                 other => unreachable!("{other:?} is no aggregate with code"),
             }
         }
@@ -2650,6 +2818,8 @@ mod typing {
                 COUNT => (&site_types, INT),
                 SUM => (&[INT], INT),
                 LIST => (&[TEXT], TEXT),
+                // The direct argument, and then the sorted argument.
+                JOINED => (&[TEXT, TEXT], TEXT),
                 other => unreachable!("{other:?} is no aggregate with code"),
             };
             assert_eq!(site_types, args, "{}", self.name());
@@ -2688,8 +2858,11 @@ mod typing {
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.step", aggregate.name()));
             let values: Vec<&Value> = args.iter().map(Register::get_value).collect();
-            assert_eq!(values.len(), context.site.arguments.len());
-            for (value, ty) in values.iter().zip(&context.site.arguments) {
+            // `joined` gets its direct argument in `finish`.
+            let direct = usize::from(aggregate.function == JOINED);
+            let types = &context.site.arguments[direct..];
+            assert_eq!(values.len(), types.len());
+            for (value, ty) in values.iter().zip(types) {
                 assert_stored(value, ty.ty.id);
             }
             match (aggregate.function, values.as_slice()) {
@@ -2698,21 +2871,25 @@ mod typing {
                 (_, [Value::Null]) => {}
                 (COUNT, [_]) => self.count += 1,
                 (SUM, [value]) => self.sum = Some(self.sum.unwrap_or(0) + int(value)),
-                (LIST, [value]) => self.texts.push(text(value).to_string()),
+                (LIST | JOINED, [value]) => self.texts.push(text(value).to_string()),
                 other => unreachable!("{other:?}"),
             }
             Ok(())
         }
 
-        fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
             let aggregate = &self.aggregate;
             aggregate.check_site(context.site);
             count_call(&aggregate.calls, &format!("{}.finish", aggregate.name()));
-            Ok(match aggregate.function {
-                COUNT_STAR | COUNT => integer(self.count),
-                SUM => self.sum.map_or(Value::Null, integer),
-                LIST if self.texts.is_empty() => Value::Null,
-                LIST => text_value(self.texts.join(",")),
+            Ok(match (aggregate.function, direct_args) {
+                (COUNT_STAR | COUNT, []) => integer(self.count),
+                (SUM, []) => self.sum.map_or(Value::Null, integer),
+                (LIST, []) if self.texts.is_empty() => Value::Null,
+                (LIST, []) => text_value(self.texts.join(",")),
+                (JOINED, [separator]) => {
+                    let separator = text(separator.get_value());
+                    text_value(format!("{separator}:{}", self.texts.join(separator)))
+                }
                 other => unreachable!("{other:?}"),
             })
         }
@@ -2918,6 +3095,11 @@ mod typing {
                 "reading a sequence as a relation is not supported".to_string(),
             ))
         }
+
+        // As in PostgreSQL: the name of a table is the row of the table.
+        fn check_whole_row_reference(&self, _missing_column: Refusal<'_>) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -3007,6 +3189,11 @@ mod typing {
                 // The test dialect has no function of a sequence.
                 sequence: None,
             }
+        }
+
+        // The mock has no collations, as in type_of_declaration.
+        fn type_with_collation(&self, ty: ValueType, _collation: &ast::Name) -> Result<ValueType> {
+            Ok(ty)
         }
 
         fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
@@ -3172,7 +3359,7 @@ mod typing {
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::Row { ty, .. } => ty == RECORD,
                         NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
@@ -3214,12 +3401,12 @@ mod typing {
 
         fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
             match request {
-                AggregateRequest::Function(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
-                    Ok(Arc::new(MockAggregate {
-                        function,
-                        calls: self.calls.clone(),
-                    }))
-                }
+                AggregateRequest::Function(
+                    function @ (COUNT_STAR | COUNT | SUM | LIST | JOINED),
+                ) => Ok(Arc::new(MockAggregate {
+                    function,
+                    calls: self.calls.clone(),
+                })),
                 AggregateRequest::Function(other) => Err(LimboError::NotSupported(format!(
                     "the test dialect has no implementation for aggregate {}",
                     other.0
@@ -3305,6 +3492,11 @@ mod typing {
             _domain: TypeId,
         ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
             unreachable!("the test dialect has no domains")
+        }
+
+        fn type_default(&self, _ty: TypeId) -> turso_core::Result<Option<Expr>> {
+            // The types of the test dialect have no DEFAULT.
+            Ok(None)
         }
     }
 
@@ -3712,6 +3904,29 @@ mod typing {
                     };
                     (node, ty)
                 }
+                // `row_lt(a, b, c, d)` is `(a, b) < (c, d)`, and so on.
+                ("row_lt" | "row_le" | "row_ge" | "row_gt", [_, _, _, _]) => {
+                    let mut args = take_arguments(call);
+                    for arg in &mut args {
+                        self.settle(arg, INT, context);
+                    }
+                    let right = args.split_off(2);
+                    let strategy = match name {
+                        "row_lt" => Strategy::Less,
+                        "row_le" => Strategy::LessEqual,
+                        "row_ge" => Strategy::GreaterEqual,
+                        _ => Strategy::Greater,
+                    };
+                    let node = Typed::RowCompare {
+                        strategy,
+                        operators: vec![INT_LT.0; 2],
+                        compares: vec![INT_CMP; 2],
+                        input_collations: vec![CollationId::NONE; 2],
+                        left: args,
+                        right,
+                    };
+                    (node, BOOL)
+                }
                 (
                     "is_true" | "is_not_true" | "is_false" | "is_not_false" | "is_unknown"
                     | "is_not_unknown",
@@ -3841,6 +4056,16 @@ mod typing {
                         left: Some(left),
                         right,
                     } => *node = self.operator(&name.name, left, right, context)?,
+                    // The row of each table has the type record.
+                    ast::Unresolved::WholeRow(row) => {
+                        *node = typed(Typed::WholeRow {
+                            table: row.table,
+                            row_id: row.row_id,
+                            fields: row.fields,
+                            colnames: None,
+                            ty: RECORD,
+                        });
+                    }
                     other => {
                         return Err(LimboError::NotSupported(format!(
                             "the test dialect does not type {other:?}"
@@ -3999,6 +4224,7 @@ mod typing {
                     };
                 }
                 kept @ (Expr::Column { .. }
+                | Expr::RowId { .. }
                 | Expr::IsNull(_)
                 | Expr::NotNull(_)
                 | Expr::SubqueryResult { .. }
@@ -4088,6 +4314,10 @@ mod typing {
                 ("list", [TEXT | UNKNOWN]) => {
                     settle_argument(self, call, TEXT);
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
+                }
+                ("joined", [TEXT | UNKNOWN]) if within_group => {
+                    settle_argument(self, call, TEXT);
+                    return Ok(chosen(JOINED, CallKind::Aggregate, TEXT));
                 }
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
@@ -4199,6 +4429,14 @@ mod typing {
             })
         }
 
+        // The mock looks names up without a search path, so a body looks them up as its caller.
+        fn enter_sql_body(&mut self, _function: FunctionId) {}
+
+        fn leave_sql_body(&mut self) {}
+
+        // The mock has no planner.
+        fn simplify(&self, _expr: &mut Expr) {}
+
         fn coerce_sql_body_to_result(
             &mut self,
             body: &mut Expr,
@@ -4227,10 +4465,13 @@ mod typing {
             let mut strict = true;
             turso_core::walk_expr(body, &mut |node: &Expr| {
                 if let Expr::Typed(typed) = node {
+                    // `(1, NULL) < (2, 0)` is true, so a row comparison is not strict.
+                    strict &= !matches!(**typed, Typed::RowCompare { .. });
                     strict &= typed
-                        .function()
-                        .and_then(find_function)
-                        .is_none_or(|function| function.strict);
+                        .functions()
+                        .iter()
+                        .filter_map(|function| find_function(*function))
+                        .all(|function| function.strict);
                 }
                 Ok(turso_core::WalkControl::Continue)
             })?;
@@ -4332,6 +4573,7 @@ mod typing {
             name: &str,
             alias: Option<&str>,
             columns: Option<&turso_core::ast::TableCallColumns>,
+            _clause: ExprClauseKind,
             context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
             if columns.is_some() {
@@ -4351,6 +4593,7 @@ mod typing {
                     _ => typed.value_type(BOOL),
                 },
                 Expr::Column { table, column, .. } => context.column_type(*table, *column),
+                Expr::RowId { .. } => plain(INT),
                 Expr::SubqueryResult {
                     subquery_id,
                     lhs: None,
@@ -4635,6 +4878,16 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         ],
         None,
     );
+    check(
+        "SELECT rowid FROM t",
+        &[
+            "type_node RowId",
+            "finish Result",
+            "finish_result_list Query 1",
+            "finish_statement",
+        ],
+        None,
+    );
 }
 
 /// No hook is called after a typer error.
@@ -4699,11 +4952,6 @@ fn typer_errors_end_the_statement() {
         "SELECT length(a) FROM t",
         &["type_node Column", "call length(integer)"],
         Some("function length(integer) does not exist"),
-    );
-    check(
-        "SELECT rowid FROM t",
-        &[],
-        Some("the row id of a table has no type in this dialect"),
     );
 }
 
@@ -5059,6 +5307,7 @@ fn typer_converts_the_values_of_update() {
         ],
         None,
     );
+    // Each column of the subquery's row is cast to its own target column.
     check(
         "UPDATE t SET (a, b) = (SELECT a, c FROM u)",
         &[
@@ -5068,8 +5317,26 @@ fn typer_converts_the_values_of_update() {
             "finish Result",
             "finish_result_list Query 2",
             "type_node SubqueryResult",
+            "assign a integer Update",
+            "finish Stored",
+            "assign b text Update",
+            "finish Stored",
+            "finish_statement",
         ],
-        Some("does not type a SET of several columns to one row value yet"),
+        None,
+    );
+    check(
+        "UPDATE t SET (a, b) = (SELECT c, a FROM u)",
+        &[
+            "type_node Column",
+            "type_node Column",
+            "finish Result",
+            "finish Result",
+            "finish_result_list Query 2",
+            "type_node SubqueryResult",
+            "assign a integer Update",
+        ],
+        Some("column \"a\" is of type integer but expression is of type text"),
     );
     check(
         "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.a WHERE t.a < 5",
@@ -5793,6 +6060,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     );
     check("SELECT a FROM t WHERE c_of(a) = 'three'", &["3"]);
     check("SELECT c_of(a + 2) FROM t WHERE a = 1", &["'three'"]);
+    // The body's subquery has its own copy of the argument's subquery.
+    check("SELECT c_of((SELECT 1))", &["'one'"]);
+    check(
+        "SELECT a, c_of((SELECT t.a)) FROM t",
+        &["1|'one'", "2|NULL", "3|'three'"],
+    );
     // The subquery computes the argument for each row it reads, so an argument that must
     // run only once is refused.
     for (sql, message) in [
@@ -5801,12 +6074,12 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
             "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of(count(*)) FROM t",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of((SELECT tick(a))) FROM t",
+            "that reads a volatile argument in a subquery of its body",
         ),
         (
-            "SELECT c_of((SELECT 1))",
-            "that reads an argument with an aggregate call or a subquery in a subquery of its body",
+            "SELECT c_of(count(*)) FROM t",
+            "that reads an argument with an aggregate call in a subquery of its body",
         ),
         (
             "CREATE TABLE d (x INTEGER, y TEXT DEFAULT (c_of(1)))",
@@ -6236,6 +6509,37 @@ fn typer_runs_coalesce_greatest_and_least() {
     );
 }
 
+/// Rows compare pair by pair, and the first pair that is not equal decides.
+/// A NULL in a pair that the comparison reaches returns NULL. Later pairs are not compared.
+#[test]
+fn typer_runs_row_comparisons() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_row_comparisons.db");
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, 2, 1, 3), row_lt(1, 3, 1, 3), row_le(1, 3, 1, 3), \
+             row_ge(1, 3, 1, 3), row_gt(1, 3, 1, 3), row_gt(2, 0, 1, 9), row_le(2, 0, 1, 9)"
+        ),
+        ["1|0|1|1|0|1|0"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 12);
+    dialect.reset_calls();
+    // The first pair decides before the NULL of the second pair.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT row_lt(1, nullif(1, 1), 2, 0), row_lt(1, nullif(1, 1), 1, 0), \
+             row_lt(nullif(1, 1), 0, 1, 0)"
+        ),
+        ["1|NULL|NULL"]
+    );
+    assert_eq!(dialect.calls("int_cmp"), 2);
+    assert_eq!(
+        typed_rows(&conn, "SELECT a FROM t WHERE row_ge(a, 0, 2, 0)"),
+        ["2", "3"]
+    );
+}
+
 /// AND, OR, NOT and boolean tests follow SQL three-valued logic on stored booleans,
 /// and skip the right operand when the left decides.
 #[test]
@@ -6344,6 +6648,66 @@ fn typed_tables_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Ar
     dialect.take_log();
     dialect.reset_calls();
     (dialect, db, conn)
+}
+
+/// The name of a table of the query that no column has is the row of the table, when the dialect
+/// accepts it. The code of the dialect makes the value from the columns. The value is NULL for a
+/// row that an outer join left out, also in a query that groups its rows.
+#[test]
+fn typer_reads_the_row_of_a_table() {
+    let (dialect, _db, conn) = typed_tables_db("typer_reads_the_row_of_a_table.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT CAST(t AS TEXT) FROM t",
+        &["'(1,x)'", "'(2,Y)'", "'(3,)'"],
+    );
+    assert_eq!(dialect.calls("row"), 3);
+    // The name that the query gives the table, and a column before a table.
+    check(
+        "SELECT CAST(x AS TEXT) FROM t AS x WHERE a = 1",
+        &["'(1,x)'"],
+    );
+    check("SELECT CAST(a AS TEXT) FROM t AS a WHERE a = 1", &["'1'"]);
+    // The row of a table of the query around a subquery.
+    check(
+        "SELECT (SELECT CAST(t AS TEXT)) FROM t WHERE a = 2",
+        &["'(2,Y)'"],
+    );
+    // A row that the outer join found is not NULL, and a row that it left out is NULL: the
+    // code of the row does not run for it.
+    dialect.reset_calls();
+    check(
+        "SELECT t.a, CAST(u AS TEXT), row_is_null(u) FROM t LEFT JOIN u ON t.a = u.a",
+        &["1|'(1,one)'|0", "2|NULL|1", "3|'(3,three)'|0"],
+    );
+    assert_eq!(dialect.calls("row"), 4);
+    // A query that groups its rows computes the row from the row that it sorted, which has the
+    // row id of the table.
+    check(
+        "SELECT t.a, count(u), list(CAST(u AS TEXT)) FROM t LEFT JOIN u ON t.a = u.a GROUP BY t.a",
+        &["1|1|'(1,one)'", "2|0|NULL", "3|1|'(3,three)'"],
+    );
+    // A subquery in FROM has a row too. A row that the outer join left out is NULL, and a row of
+    // NULLs that the subquery returned is a row.
+    check(
+        "SELECT CAST(s AS TEXT) FROM (SELECT a, c FROM u WHERE a = 1) AS s",
+        &["'(1,one)'"],
+    );
+    dialect.reset_calls();
+    check(
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT a, c FROM u) AS s ON t.a = s.a",
+        &["'(1,one)'", "NULL", "'(3,three)'"],
+    );
+    assert_eq!(dialect.calls("row"), 2);
+    check(
+        "SELECT CAST(s AS TEXT) FROM t LEFT JOIN (SELECT NULL AS n) AS s ON t.a = 1",
+        &["'()'", "NULL", "NULL"],
+    );
+    // A result column that is the row of a table has the name of the table in the query.
+    for (sql, name) in [("SELECT t FROM t", "t"), ("SELECT x FROM t AS x", "x")] {
+        let statement = conn.prepare(sql).unwrap();
+        assert_eq!(statement.get_column_name(0), name, "{sql}");
+    }
 }
 
 /// A condition keeps a row only when it is true, not when it is false or NULL.
@@ -7506,8 +7870,8 @@ fn plain_with_query_sees_only_the_queries_before_it() {
     );
 }
 
-/// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
-/// has no rowid column, because a rowid has no type.
+/// The engine compiles a parenthesized join as a subquery. Its result has a hidden column for the
+/// row id of each table, which `*` does not expand to.
 #[test]
 fn typer_completes_the_result_list_of_a_parenthesized_join() {
     let (_dialect, _db, conn) =
@@ -7536,12 +7900,10 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
         "SELECT * FROM b JOIN (a JOIN c USING (x)) ON b.y < c.z",
         &["2|'two'|1|3"],
     );
-    // The row id of a table in the join is not a column of the join.
-    let error = typed_error(
-        &conn,
-        "SELECT b.rowid FROM a JOIN (b JOIN c ON b.y < c.z) ON true",
+    check(
+        "SELECT b.rowid, b.y FROM a JOIN (b JOIN c ON c.z < b.y) ON a.x < b.y",
+        &["2|4"],
     );
-    assert!(error.to_string().contains("no such column"), "{error}");
     // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
     for sql in [
         "SELECT * FROM a FULL JOIN c USING (x)",
@@ -7652,6 +8014,47 @@ fn typer_runs_ordered_aggregates() {
         &["'C,b,B'|'b,C,B,a'"],
     );
     check("SELECT list(b ORDER BY b) FROM k WHERE a = 9", &["NULL"]);
+}
+
+/// A WITHIN GROUP call gets the group's rows in key order, and then its direct arguments, also for
+/// a group with no rows.
+#[test]
+fn typer_runs_ordered_set_aggregates() {
+    let (dialect, _db, conn) = typed_keys_db("typer_runs_ordered_set_aggregates.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b), joined('+') WITHIN GROUP (ORDER BY b DESC), \
+         list(b ORDER BY a), count(*) FROM k",
+        &["'-:C-c-b-B-a'|'+:a+b+B+C+c'|'b,C,B,a,c'|6"],
+    );
+    assert_eq!(dialect.calls("joined.start"), 2);
+    assert_eq!(dialect.calls("joined.step"), 2 * 6);
+    // A group with no rows gets its direct argument too.
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FROM k WHERE a = 9",
+        &["'-:'"],
+    );
+    check(
+        "SELECT joined('-') WITHIN GROUP (ORDER BY b) FILTER (WHERE a < 4) FROM k",
+        &["'-:C-b-B'"],
+    );
+    conn.execute("CREATE TABLE g (id INTEGER, b TEXT)").unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 'a'), (2, 'C'), (1, 'B'), (2, NULL), (2, 'd')")
+        .unwrap();
+    check(
+        "SELECT id, joined('/') WITHIN GROUP (ORDER BY b), list(b ORDER BY b DESC) FROM g GROUP BY id",
+        &["1|'/:B/a'|'a,B'", "2|'/:d/C'|'C,d'"],
+    );
+    // A direct argument can read a GROUP BY value, and no other column.
+    check(
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM g WHERE b IS NOT NULL GROUP BY b",
+        &["'d:d'", "'C:C'", "'B:B'", "'a:a'"],
+    );
+    assert_not_supported(
+        &conn,
+        "SELECT joined(b) WITHIN GROUP (ORDER BY b) FROM k",
+        "a direct argument of an ordered-set aggregate that reads a column outside GROUP BY",
+    );
 }
 
 #[test]
@@ -9248,25 +9651,8 @@ impl Dialect for DialectWithAStateTable {
         "state-table-test"
     }
 
-    fn facts(&self) -> &DialectFacts {
-        const FACTS: DialectFacts = DialectFacts {
-            schema: SchemaFacts {
-                state_tables: &["st"],
-                ..SQLITE_FACTS.schema
-            },
-            ..SQLITE_FACTS
-        };
-        &FACTS
-    }
-
-    fn apply_schema_state_rows(
-        &self,
-        schema: &mut turso_core::schema::Schema,
-        rows: &[SchemaStateRow],
-    ) -> Result<()> {
-        assert!(rows.iter().all(|row| row.table == "st"));
-        schema.dialect_schema = Some(Arc::new(rows.len()));
-        Ok(())
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &CatalogWithAStateTable
     }
 
     fn parse_table_sql(
@@ -9281,6 +9667,26 @@ impl Dialect for DialectWithAStateTable {
             ));
         }
         turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page)
+    }
+}
+
+/// The catalog of [`DialectWithAStateTable`]. It stores what SQLite's stores.
+struct CatalogWithAStateTable;
+
+#[turso_macros::delegate(to = turso_core::SqliteCatalog)]
+impl turso_core::Catalog for CatalogWithAStateTable {
+    fn state_tables(&self) -> &'static [&'static str] {
+        &["st"]
+    }
+
+    fn apply_state_rows(
+        &self,
+        schema: &mut turso_core::schema::Schema,
+        rows: &[SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.iter().all(|row| row.table == "st"));
+        schema.dialect_schema = Some(Arc::new(rows.len()));
+        Ok(())
     }
 }
 

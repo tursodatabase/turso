@@ -3768,6 +3768,20 @@ impl<'a> Parser<'a> {
                 )))))
             }
             TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
+                // The parser reads UNION, EXCEPT and INTERSECT as a name when
+                // no SELECT follows. SQLite reserves them in a pragma value too.
+                let offset = self.offset();
+                let token = self.peek_no_eof()?;
+                if [b"union".as_slice(), b"except", b"intersect"]
+                    .iter()
+                    .any(|keyword| token.value.eq_ignore_ascii_case(keyword))
+                {
+                    return Err(unexpected_token_error(
+                        token,
+                        offset,
+                        &[TK_ID, TK_STRING, TK_INTEGER, TK_FLOAT],
+                    ));
+                }
                 Ok(Box::new(Expr::Name(self.parse_nm()?)))
             }
             // SQLite's pragma value grammar does not accept NULL
@@ -3780,16 +3794,21 @@ impl<'a> Parser<'a> {
                     &[TK_ID, TK_STRING, TK_INTEGER, TK_FLOAT],
                 ))
             }
-            tt if tt
-                .as_str()
-                .is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())) =>
-            {
-                // Accept any SQL keyword as a pragma value (e.g. PRAGMA journal_mode=OFF)
-                let keyword = tt.as_str().unwrap().to_owned();
-                self.eat()?; // consume the peeked token
-                Ok(Box::new(Expr::Literal(Literal::Keyword(keyword))))
+            _ => {
+                let value = self.parse_signed()?;
+                // The grammar of SQLite accepts a digit separator in an
+                // expression, but not in a pragma value.
+                let number = match value.as_ref() {
+                    Expr::Unary(_, operand) => operand.as_ref(),
+                    number => number,
+                };
+                match number {
+                    Expr::Literal(Literal::Numeric(text)) if text.contains('_') => {
+                        Err(Error::Custom(format!("near \"{text}\": syntax error")))
+                    }
+                    _ => Ok(value),
+                }
             }
-            _ => self.parse_signed(),
         }
     }
 

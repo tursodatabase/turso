@@ -141,7 +141,9 @@ impl CmpInsFlags {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdxInsertFlags(pub u8);
 impl IdxInsertFlags {
-    const APPEND: u8 = 0x01; // Hint: insert likely at the end
+    /// SeekEnd put the cursor after the last entry of the index, and the key
+    /// is larger than every key of the index, so the insert does not seek.
+    pub(super) const APPEND: u8 = 0x01;
     pub(super) const NCHANGE: u8 = 0x02; // Increment the change counter
     pub(super) const USE_SEEK: u8 = 0x04; // Skip seek if last one was same key
     pub(super) const NO_OP_DUPLICATE: u8 = 0x08; // Do not error on duplicate key
@@ -512,7 +514,7 @@ pub enum ClearBtreeCount {
 pub struct ConstraintInfo {
     pub kind: crate::ConstraintKind,
     pub(crate) constraint_name: Option<String>,
-    pub(crate) index_name: Option<String>,
+    pub(crate) index: Option<Arc<Index>>,
     /// The table of the constraint. A [Name] keeps a name of up to 24 bytes
     /// inline.
     pub(crate) table_name: Name,
@@ -547,7 +549,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: Self::violation_regs(regs),
@@ -569,7 +571,7 @@ impl ConstraintInfo {
     pub(crate) fn unique_index(
         namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
-        index: &Index,
+        index: &Arc<Index>,
         regs: impl IntoIterator<Item = usize>,
     ) -> Self {
         let kind = if table.is_primary_key_index(index) {
@@ -580,7 +582,7 @@ impl ConstraintInfo {
         Self {
             kind,
             constraint_name: index.constraint_name.clone(),
-            index_name: Some(index.name.as_str().to_string()),
+            index: Some(index.clone()),
             table_name: Name::exact_str(&crate::namespace::mangle_name(
                 namespace,
                 &table.name.rules().key(table.name.as_str()),
@@ -600,7 +602,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::NotNull,
             constraint_name: None,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(table),
             column_names: smallvec::smallvec![Name::exact_str(col)],
             violation_regs: smallvec::SmallVec::new(),
@@ -615,7 +617,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(table),
             column_names: smallvec::SmallVec::new(),
             row_values: !violation_regs.is_empty(),
@@ -635,7 +637,7 @@ impl ConstraintInfo {
         Self {
             kind: crate::ConstraintKind::ForeignKey,
             constraint_name: name,
-            index_name: None,
+            index: None,
             table_name: Name::exact_str(child_table),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: Self::violation_regs(regs),
@@ -1354,7 +1356,7 @@ pub enum Insn {
 
     /// cursor_id is a cursor pointing to a B-Tree index that uses integer keys, this op writes the value obtained from MakeRecord into the index.
     /// P3 + P4 are for the original column values that make up that key in unpacked (pre-serialized) form.
-    /// If P5 has the OPFLAG_APPEND bit set, that is a hint to the b-tree layer that this insert is likely to be an append.
+    /// If P5 has the OPFLAG_APPEND bit set, the cursor is after the last entry (see [Insn::SeekEnd]) and the key goes there.
     /// OPFLAG_NCHANGE bit set, then the change counter is incremented by this instruction. If the OPFLAG_NCHANGE bit is clear, then the change counter is unchanged
     IdxInsert {
         cursor_id: CursorID,
@@ -1453,6 +1455,10 @@ pub enum Insn {
         register: usize,
         func: AccumulatorFunc,
         collation: Option<CollationSeq>,
+        /// The first register of the direct arguments of a dialect aggregate with WITHIN GROUP.
+        /// Example: `0.5` in `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
+        /// `DialectAggregate::direct_count` is the number of registers. None when it is 0.
+        direct_args_reg: Option<NonZeroUsize>,
     },
 
     /// Similar to AggFinal, but instead of writing the result back into the
@@ -2262,10 +2268,9 @@ pub enum Insn {
     FkCheck {
         deferred: bool,
     },
-    /// Reports an immediate RESTRICT foreign key violation. It fails at once
-    /// when no counted immediate violation is open. Otherwise it keeps the
-    /// first RESTRICT violation of the statement, and the end of the
-    /// statement reports it unless an earlier violation is still open.
+    /// Keeps the first immediate RESTRICT foreign key violation of the
+    /// statement. The end of the statement reports it unless an earlier
+    /// violation is still open.
     FkRestrict {
         constraint_info: Option<Box<ConstraintInfo>>,
     },

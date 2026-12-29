@@ -22,13 +22,13 @@ use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{walk_expr_mut, Connection, LimboError, WalkControl, MAIN_DB_ID};
-use turso_pg_catalog::errcodes::{
+use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
+use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_FUNCTION,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
     ERRCODE_INVALID_FUNCTION_DEFINITION, ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN,
     ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_PARAMETER,
 };
-use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::translator::{
     parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
     PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
@@ -525,6 +525,27 @@ fn find_built_in_function(
         Some(types) => Some(type_oids(&searching_typer(conn, schema), types)?),
         None => None,
     };
+    // A function of a user with the same arguments in a schema that the search_path names
+    // before pg_catalog hides the built-in function.
+    let earlier_functions: Vec<Arc<SqlFunction>> =
+        match (&target.schema, schema_state::schema_state(schema)) {
+            (None, Some(state)) => {
+                let earlier = search_namespaces(
+                    conn.search_order_with_catalog()
+                        .into_iter()
+                        .take_while(|namespace| *namespace != NamespaceRef::root_of(MAIN_DB_ID)),
+                );
+                state
+                    .functions
+                    .iter()
+                    .filter(|function| {
+                        earlier.contains(&function.namespace) && function.name == target.name
+                    })
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
     let mut built_in = turso_pg_catalog::PG_PROC.iter().filter(|function| {
         // An aggregate or a procedure is not dropped as a function.
         function.pronamespace == PG_CATALOG_NAMESPACE
@@ -533,6 +554,9 @@ fn find_built_in_function(
             && argument_types
                 .as_ref()
                 .is_none_or(|types| types.as_slice() == function.proargtypes)
+            && !earlier_functions
+                .iter()
+                .any(|earlier| earlier.has_argument_types(function.proargtypes))
     });
     let Some(function) = built_in.next() else {
         return Ok(None);
