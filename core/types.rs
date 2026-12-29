@@ -5288,7 +5288,8 @@ mod tests {
         let pairs: Vec<[&Value; 2]> = values
             .iter()
             .flat_map(|second| values.iter().map(move |third| [second, third]))
-            .collect();
+            .try_collect()
+            .unwrap();
         for (sort_order, collation) in [
             (SortOrder::Asc, CollationSeq::BINARY),
             (SortOrder::Desc, CollationSeq::BINARY),
