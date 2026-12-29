@@ -14,8 +14,8 @@
 //!   one table, e.g. FK counter + data table). A single-row write is atomic —
 //!   either all writes happen or none do — so no partial state to roll back.
 //!   Thus the code of such a statement must do everything that can fail before
-//!   its first write: the constraint checks, and also the key expressions and
-//!   the conditions of the indexes.
+//!   its first write: the constraint checks, the key expressions and the
+//!   conditions of the indexes, and the records of the indexes and of the table.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a

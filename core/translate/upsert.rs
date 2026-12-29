@@ -1066,9 +1066,8 @@ pub(super) fn emit_upsert(
         record_reg: usize,
     }
 
+    let mut pending_rebuilds: Vec<PendingIndexRebuild> = Vec::new();
     if let Some(before) = before_start {
-        let mut pending_rebuilds: Vec<PendingIndexRebuild> = Vec::new();
-
         // Pass 1: compute the NEW key for every affected index and probe the
         // unique ones for conflicts, without modifying any index yet.
         for (idx_meta, idx_cid) in &ctx.idx_cursors {
@@ -1225,7 +1224,19 @@ pub(super) fn emit_upsert(
                 record_reg: rec,
             });
         }
+    }
 
+    // Build NEW table payload. An INTEGER PRIMARY KEY is stored only as the
+    // rowid, with NULL in its record slot, as UPDATE writes it. From here on
+    // the new rowid is read from `new_rowid`, not from this register. A row
+    // that is too large gives an error, so this comes before the first write.
+    if let Some(alias_idx) = rowid_alias_idx {
+        program.emit_null(layout.to_register(new_start, alias_idx), None);
+    }
+    let record_reg = program.alloc_register();
+    emit_make_record(program, table.columns().iter(), new_start, record_reg);
+
+    if let Some(before) = before_start {
         // Pass 2: every UNIQUE constraint holds, so the index mutations can
         // no longer be interrupted by a constraint failure.
         for pending in pending_rebuilds {
@@ -1304,15 +1315,6 @@ pub(super) fn emit_upsert(
             }
         }
     }
-
-    // Build NEW table payload. An INTEGER PRIMARY KEY is stored only as the
-    // rowid, with NULL in its record slot, as UPDATE writes it. From here on
-    // the new rowid is read from `new_rowid`, not from this register.
-    if let Some(alias_idx) = rowid_alias_idx {
-        program.emit_null(layout.to_register(new_start, alias_idx), None);
-    }
-    let record_reg = program.alloc_register();
-    emit_make_record(program, table.columns().iter(), new_start, record_reg);
 
     // If rowid changed, delete+insert (uniqueness of the new rowid was
     // already verified before index maintenance above)

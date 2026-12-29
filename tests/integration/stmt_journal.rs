@@ -3,8 +3,10 @@
 ///
 /// These tests mirror SQLite's usesStmtJournal = isMultiWrite && mayAbort (vdbeaux.c:2685).
 use crate::common::TempDatabase;
+use std::num::NonZero;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use turso_core::{LimboError, Value};
 
 /// Returns true if the statement will need a statement subtransaction
 /// if the statement is part of an interactive transaction.
@@ -883,6 +885,47 @@ fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> a
         );
         conn.execute("DROP TABLE t")?;
     }
+    Ok(())
+}
+
+/// A row that is too large gives an error when the statement makes its record. This must be before
+/// the statement writes an index entry for the row, because these statements have no statement
+/// journal.
+#[turso_macros::test(mvcc)]
+fn row_that_is_too_large_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)")?;
+    conn.execute("CREATE INDEX t_a ON t(a)")?;
+    conn.execute("INSERT INTO t VALUES (1, 1, 1)")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (2, 2, 2)")?;
+    // A value can have this size, but a record with this value is larger than the limit.
+    let largest_value = vec![0; 1_000_000_000];
+    for sql in [
+        "INSERT INTO t VALUES (3, 3, ?) RETURNING id",
+        "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = ?",
+        "UPDATE t SET a = 5, b = ? WHERE id = 1",
+        "UPDATE t SET a = 5, b = ? WHERE id = 1 RETURNING id",
+        "UPDATE t SET a = 5, b = ?",
+    ] {
+        assert!(!needs_stmt_journal(&conn, sql), "{sql}");
+        let mut stmt = conn.prepare(sql)?;
+        stmt.bind_at(NonZero::<usize>::MIN, Value::from_slice(&largest_value)?)?;
+        let err = stmt.run_ignore_rows().expect_err(sql);
+        assert!(matches!(err, LimboError::TooBig), "{sql}: {err}");
+        drop(stmt);
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+            vec!["1|1|1", "2|2|2"],
+            "{sql}"
+        );
+        assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    }
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT * FROM t ORDER BY id"),
+        vec!["1|1|1", "2|2|2"]
+    );
     Ok(())
 }
 

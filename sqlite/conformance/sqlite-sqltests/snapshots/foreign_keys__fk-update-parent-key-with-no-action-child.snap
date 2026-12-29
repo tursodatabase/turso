@@ -32,39 +32,39 @@ addr  opcode         p1  p2  p3  p4        p5  comment
   15  IdxRowId        1  11   0             0  r[11]=cursor 1.rowid
   16  Eq              3  11  18  Binary     0  if r[3]==r[11] goto 18
   17  Halt         2067   0   0  parent.k   0  ABORT
-  18  Column          0   1  12             0  r[12]=parent.k
-  19  Copy            5  13   0             0  r[13]=r[5]
-  20  Eq             12  13  31  Binary     0  if r[12]==r[13] goto 31
-  21  Goto            0  22   0             0
-  22  IsNull         12  31   0             0  if (r[12]==NULL) goto 31
-  23  OpenRead        2   4   0  k(2,B,B)   0  =child, root=4, iDb=0
-  24  Rewind          2  31   0             0  Rewind  child
-  25    Column        2   1  14             0  r[14]=child.pk
-  26    IsNull       14  30   0             0  if (r[14]==NULL) goto 30
-  27    Eq           14  12  29  Binary     0  if r[14]==r[12] goto 29
-  28    Goto          0  30   0             0
-  29    FkCounter     1   0   0             0
-  30  Next            2  25   0             0
-  31  FkIfZero       45   0   0             0
-  32  Eq             12  13  45  Binary     0  if r[12]==r[13] goto 45
-  33  Goto            0  34   0             0
-  34  FkIfZero       45   0   0             0
-  35  IsNull         13  45   0             0  if (r[13]==NULL) goto 45
-  36  OpenRead        3   4   0  k(2,B,B)   0  =child, root=4, iDb=0
-  37  Rewind          3  45   0             0  Rewind  child
-  38    Column        3   1  15             0  r[15]=child.pk
-  39    IsNull       15  44   0             0  if (r[15]==NULL) goto 44
-  40    Eq           15  13  42  Binary     0  if r[15]==r[13] goto 42
-  41    Goto          0  44   0             0
-  42    FkIfZero     44   0   0             0
-  43    FkCounter    -1   0   0             0
-  44  Next            3  38   0             0
-  45  Column          0   1  16             0  r[16]=parent.k
-  46  RowId           0  17   0             0  r[17]=parent.rowid
-  47  IdxDelete       1  16   2             1
-  48  IdxInsert       1   1   9             2  key=r[1]
-  49  MakeRecord      4   3  18             0  r[18]=mkrec(r[4..6])
-  50  Insert          0  18   3  parent     0  intkey=r[3] data=r[18]
+  18  MakeRecord      4   3  12             0  r[12]=mkrec(r[4..6])
+  19  Column          0   1  13             0  r[13]=parent.k
+  20  Copy            5  14   0             0  r[14]=r[5]
+  21  Eq             13  14  32  Binary     0  if r[13]==r[14] goto 32
+  22  Goto            0  23   0             0
+  23  IsNull         13  32   0             0  if (r[13]==NULL) goto 32
+  24  OpenRead        2   4   0  k(2,B,B)   0  =child, root=4, iDb=0
+  25  Rewind          2  32   0             0  Rewind  child
+  26    Column        2   1  15             0  r[15]=child.pk
+  27    IsNull       15  31   0             0  if (r[15]==NULL) goto 31
+  28    Eq           15  13  30  Binary     0  if r[15]==r[13] goto 30
+  29    Goto          0  31   0             0
+  30    FkCounter     1   0   0             0
+  31  Next            2  26   0             0
+  32  FkIfZero       46   0   0             0
+  33  Eq             13  14  46  Binary     0  if r[13]==r[14] goto 46
+  34  Goto            0  35   0             0
+  35  FkIfZero       46   0   0             0
+  36  IsNull         14  46   0             0  if (r[14]==NULL) goto 46
+  37  OpenRead        3   4   0  k(2,B,B)   0  =child, root=4, iDb=0
+  38  Rewind          3  46   0             0  Rewind  child
+  39    Column        3   1  16             0  r[16]=child.pk
+  40    IsNull       16  45   0             0  if (r[16]==NULL) goto 45
+  41    Eq           16  14  43  Binary     0  if r[16]==r[14] goto 43
+  42    Goto          0  45   0             0
+  43    FkIfZero     45   0   0             0
+  44    FkCounter    -1   0   0             0
+  45  Next            3  39   0             0
+  46  Column          0   1  17             0  r[17]=parent.k
+  47  RowId           0  18   0             0  r[18]=parent.rowid
+  48  IdxDelete       1  17   2             1
+  49  IdxInsert       1   1   9             2  key=r[1]
+  50  Insert          0  12   3  parent     0  intkey=r[3] data=r[12]
   51  Halt            0   0   0             0
   52  Transaction     0   2   2             0  iDb=0 tx_mode=Write
   53  Integer         1   2   0             0  r[2]=1
