@@ -4654,3 +4654,57 @@ expect {
     5
     1|2|1|2
 }
+
+# As in SQLite's resolveSelectStep, ORDER BY and GROUP BY name no column of a
+# SELECT around them. So after the drop, `a` of the subquery names no column,
+# also when the table of the UPDATE has a column `a`.
+test alter-table-drop-column-refuses-trigger-order-by-name-of-an-outer-table {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y ORDER BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+test alter-table-drop-column-refuses-trigger-group-by-name-of-an-outer-table {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y GROUP BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+test alter-table-drop-column-refuses-trigger-order-by-name-of-an-outer-view {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b);
+    CREATE TABLE y(k, a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT (SELECT k FROM y ORDER BY a LIMIT 1) FROM v; END;
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    no such column: a
+}
+
+# HAVING, unlike GROUP BY, can name a column of a SELECT around it, and an
+# ORDER BY term can name an alias of its SELECT.
+test alter-table-drop-column-keeps-trigger-having-and-order-by-alias-after-the-drop {
+    CREATE TABLE l(k);
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE y(k, a);
+    INSERT INTO t VALUES (1, 0, 0);
+    INSERT INTO y VALUES (7, 0);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN UPDATE t SET b = (SELECT k FROM y GROUP BY k HAVING a > 0 LIMIT 1), c = (SELECT k AS a FROM y ORDER BY a LIMIT 1); END;
+    ALTER TABLE y DROP COLUMN a;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    1|7|7
+}

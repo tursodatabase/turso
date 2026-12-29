@@ -5436,19 +5436,20 @@ impl DropColumnCheck<'_> {
         }
 
         // As in SQLite, an ORDER BY term can name an alias of a result
-        // column. A term of a compound SELECT can match a result column of
-        // each SELECT of the compound, so it can use the names of each one.
-        // SQLite tries the term in each SELECT, and a lookup that fails only
-        // makes the term match no column of that SELECT
-        // (resolveCompoundOrderBy), so a name that two FROM items of a SELECT
-        // have does not stop the term.
+        // column, and no column of a SELECT around it: resolveSelectStep
+        // resolves ORDER BY and GROUP BY without the outer queries. A term
+        // of a compound SELECT can match a result column of each SELECT of
+        // the compound, so it can use the names of each one. SQLite tries the
+        // term in each SELECT, and a lookup that fails only makes the term
+        // match no column of that SELECT (resolveCompoundOrderBy), so a name
+        // that two FROM items of a SELECT have does not stop the term.
         let order_by_visible_columns = match &select.body.select {
             ast::OneSelect::Select { columns, from, .. } if select.body.compounds.is_empty() => {
-                self.clause_scope(outer_visible_columns, &[], from.as_ref())
+                self.clause_scope(&[], &[], from.as_ref())
                     .with_aliases(&self.clause_aliases(columns)?.all_names())
             }
             _ => {
-                let mut visible_columns = outer_visible_columns.to_vec();
+                let mut visible_columns = Vec::new();
                 for one_select in crate::schema::alter_table::one_selects(&select.body) {
                     let ast::OneSelect::Select { columns, from, .. } = one_select else {
                         continue;
@@ -5591,6 +5592,11 @@ impl DropColumnCheck<'_> {
                 let aliases = self.clause_aliases(columns)?;
                 let alias_visible_columns = scope.with_aliases(&aliases.names);
                 let local_visible_columns = scope.names;
+                // As in SQLite's resolveSelectStep, a GROUP BY term names no
+                // column of a SELECT around it.
+                let group_by_visible_columns = self
+                    .clause_scope(&[], &[], from.as_ref())
+                    .with_aliases(&aliases.names);
 
                 if let Some(from_clause) = from {
                     if let Some(bad) = self.joined_tables(
@@ -5632,7 +5638,7 @@ impl DropColumnCheck<'_> {
                 if let Some(group_by) = group_by {
                     for expr in &group_by.exprs {
                         if let Some(bad) =
-                            self.clause_expr(expr, &alias_visible_columns, &aliases)?
+                            self.clause_expr(expr, &group_by_visible_columns, &aliases)?
                         {
                             return Ok(Some(bad));
                         }
