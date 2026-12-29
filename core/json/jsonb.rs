@@ -2719,7 +2719,7 @@ impl Jsonb {
     /// does not need the parser.
     pub(super) fn from_number_text(text: &str) -> PResult<Self> {
         let mut jsonb = Self::empty();
-        append_number_text(&mut jsonb.data, text)?;
+        append_number_text(&mut jsonb.data, text, usize::MAX)?;
         Ok(jsonb)
     }
 
@@ -3758,7 +3758,8 @@ pub(crate) fn lossy_string_literal_element_len(bytes: &[u8]) -> usize {
 
 /// The number of bytes that [super::append_dbtype_as_jsonb] appends for
 /// `val`, when the element is copied or encoded in place without allocating.
-/// `None` means the value needs [super::convert_ref_dbtype_to_jsonb].
+/// REAL values are formatted and sized by the caller, so this also returns
+/// `None` for them.
 pub(super) fn sql_value_element_len(val: ValueRef<'_>, strict: Conv) -> Result<Option<usize>> {
     match val {
         ValueRef::Text(text)
@@ -3774,17 +3775,6 @@ pub(super) fn sql_value_element_len(val: ValueRef<'_>, strict: Conv) -> Result<O
             let payload_size = digits.len() + usize::from(int < 0);
             Ok(Some(
                 JsonbHeader::new(ElementType::INT, payload_size)
-                    .into_bytes()
-                    .as_bytes()
-                    .len()
-                    + payload_size,
-            ))
-        }
-        ValueRef::Numeric(crate::Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
-            let text = super::float_json_text(float.into(), strict);
-            let payload_size = text.len();
-            Ok(Some(
-                JsonbHeader::new(ElementType::FLOAT, payload_size)
                     .into_bytes()
                     .as_bytes()
                     .len()
@@ -3857,11 +3847,15 @@ pub(super) fn append_i64(
 }
 
 /// Appends to `data` the element for `text`, as [Jsonb::from_number_text]
-/// makes it.
+/// makes it, while keeping the buffer within `limit`.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(super) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()> {
+pub(super) fn append_number_text(data: &mut ValueBlob, text: &str, limit: usize) -> PResult<()> {
+    let remaining = limit.checked_sub(data.len()).ok_or(PError::TooBig)?;
     if !is_json_float(text.as_bytes()) {
         let json = Jsonb::from_str(text)?;
+        if json.data.len() > remaining {
+            return Err(PError::TooBig);
+        }
         data.try_reserve(json.data.len())
             .map_err(|_| PError::OutOfMemory)?;
         data.extend_from_slice(&json.data);
@@ -3869,8 +3863,11 @@ pub(super) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()
     }
     let header = JsonbHeader::new(ElementType::FLOAT, text.len()).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + text.len())
-        .map_err(|_| PError::OutOfMemory)?;
+    let size = header.len() + text.len();
+    if size > remaining {
+        return Err(PError::TooBig);
+    }
+    data.try_reserve(size).map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     data.extend_from_slice(text.as_bytes());
     Ok(())

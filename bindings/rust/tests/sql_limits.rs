@@ -427,6 +427,21 @@ async fn json_aggregates_enforce_the_value_limit_while_parsing() -> turso::Resul
         .next()
         .await;
     assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+
+    conn.set_sql_limits(limits(Some(5), None, None))?;
+    let mut rows = conn
+        .query("SELECT octet_length(jsonb_group_array(1.5))", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 5);
+    drop(rows);
+
+    conn.set_sql_limits(limits(Some(4), None, None))?;
+    let result = conn
+        .query("SELECT jsonb_group_array(1.5)", ())
+        .await?
+        .next()
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
     Ok(())
 }
 

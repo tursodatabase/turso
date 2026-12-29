@@ -270,6 +270,12 @@ pub(crate) fn append_dbtype_as_jsonb_bounded(
     strict: Conv,
     limit: usize,
 ) -> crate::Result<()> {
+    if let ValueRef::Numeric(Numeric::Float(float)) = val {
+        if !matches!(strict, Conv::ToString) {
+            return jsonb::append_number_text(data, &float_json_text(float.into(), strict), limit)
+                .map_err(malformed_json_error);
+        }
+    }
     if let Some(element_len) = jsonb::sql_value_element_len(val, strict)? {
         let total = data
             .len()
@@ -309,7 +315,7 @@ pub(crate) fn append_dbtype_as_jsonb(
             jsonb::append_i64(data, int)?;
         }
         ValueRef::Numeric(Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
-            jsonb::append_number_text(data, &float_json_text(float.into(), strict))
+            jsonb::append_number_text(data, &float_json_text(float.into(), strict), usize::MAX)
                 .map_err(malformed_json_error)?;
         }
         _ => {

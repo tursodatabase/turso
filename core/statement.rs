@@ -587,13 +587,10 @@ impl Statement {
         // a reprepare in that step and every instruction of this execution
         // must see one snapshot even when the host changes the connection's
         // limits while the statement waits for I/O.
-        let execution_limits = if self.state.has_sql_limits_snapshot() {
-            self.state.sql_limits
-        } else {
-            let limits = self.connection.get_sql_limits();
-            self.state.snapshot_sql_limits(limits);
-            limits
-        };
+        if !self.state.has_sql_limits_snapshot() {
+            self.state
+                .snapshot_sql_limits(self.connection.get_sql_limits());
+        }
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
@@ -604,17 +601,16 @@ impl Statement {
             || !self.counted_as_active_root
             || self.busy_handler_state.is_some()
         {
-            if let Some(result) = self.prepare_step(waker)? {
-                if !self.state.has_sql_limits_snapshot() {
-                    self.state.snapshot_sql_limits(execution_limits);
-                }
+            let execution_limits = self.state.sql_limits;
+            let result = self.prepare_step(waker)?;
+            // A reprepare resets ProgramState; keep the limits in effect
+            // when this execution started.
+            if !self.state.has_sql_limits_snapshot() {
+                self.state.snapshot_sql_limits(execution_limits);
+            }
+            if let Some(result) = result {
                 return Ok(result);
             }
-        }
-        // A reprepare resets ProgramState; restore the snapshot taken at the
-        // start of this execution instead of reading the connection again.
-        if !self.state.has_sql_limits_snapshot() {
-            self.state.snapshot_sql_limits(execution_limits);
         }
         let res = match self.query_mode {
             QueryMode::Normal => {

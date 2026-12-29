@@ -2011,10 +2011,10 @@ impl Value {
         limit: usize,
     ) -> Result<Self> {
         // Reserve the exact length, including the rendered bytes of numbers.
-        // An overflow saturates above the engine limit and fails the check.
-        let capacity = registers
-            .clone()
-            .fold(0usize, |sum, val| sum.saturating_add(concat_part_len(val)));
+        let capacity = registers.clone().try_fold(0usize, |sum, val| {
+            sum.checked_add(concat_part_len(val))
+                .ok_or(LimboError::TooBig)
+        })?;
         check_length(capacity, limit)?;
         let mut result = String::new();
         result
