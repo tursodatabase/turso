@@ -111,7 +111,7 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
 pub(crate) fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
     let mut json = Jsonb::from_raw_data(data)?;
     let el_type = json.element_type()?;
-    json.finalize_unsafe(el_type)?;
+    json.finalize_unsafe(el_type, raw)?;
     if raw {
         json_string_to_db_type(json, el_type, OutputVariant::Binary)
     } else {
@@ -145,6 +145,7 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
 fn malformed_json_error(error: JsonError) -> LimboError {
     match error {
         JsonError::OutOfMemory => LimboError::OutOfMemory,
+        JsonError::TooBig => LimboError::TooBig,
         JsonError::Message { .. } | JsonError::Malformed { .. } => LimboError::MalformedJson,
     }
 }
@@ -210,6 +211,9 @@ pub(crate) fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> cr
                     sqlite_text_prefix(str)
                 };
                 Jsonb::from_str_with_mode(str, strict)
+            } else if matches!(strict, Conv::SetValue) {
+                // A json_set value is stored as TEXTRAW, as SQLite does.
+                Jsonb::from_string_raw(text.as_str())
             } else {
                 // Handle as a string literal otherwise
                 Jsonb::from_string_literal(text.as_str())
@@ -256,22 +260,50 @@ pub(crate) fn append_dbtype_as_jsonb(
             if matches!(strict, Conv::ToString)
                 || (text.subtype != TextSubtype::Json && !matches!(strict, Conv::Strict)) =>
         {
+            // Constructors always store escaped text; SetValue goes through
+            // convert_ref_dbtype_to_jsonb and writes TEXTRAW.
             jsonb::append_string_literal(data, text.as_str())?;
         }
         ValueRef::Numeric(Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
             jsonb::append_i64(data, int)?;
         }
         ValueRef::Numeric(Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
-            jsonb::append_number_text(data, &float_json_text(float.into(), strict))
-                .map_err(malformed_json_error)?;
+            let text = float_json_text(float.into(), strict);
+            jsonb::append_number_text(data, &text).map_err(malformed_json_error)?;
         }
         _ => {
-            let json = convert_ref_dbtype_to_jsonb(val, strict)?.data();
+            let json = convert_ref_dbtype_to_jsonb(val, strict)?;
+            // SQLite turns a JSONB argument into JSON text and parses it
+            // again when it appends it to a constructed array or object,
+            // so a TEXTRAW or TEXT5 string element takes the type the
+            // parser chooses for its JSON text instead of keeping its
+            // stored bytes. This conversion keeps bytes that are not UTF-8.
+            let json = if matches!(val, ValueRef::Blob(_)) {
+                json.normalize_for_constructor()
+                    .map_err(malformed_json_error)?
+            } else {
+                json
+            };
+            let json = json.data();
+            ensure_constructor_room(data, json.len())?;
             data.try_reserve(json.len())?;
             data.extend_from_slice(&json);
         }
     }
     Ok(())
+}
+
+/// Checks that a constructed container has room for `extra` more bytes.
+fn ensure_constructor_room(data: &ValueBlob, extra: usize) -> crate::Result<()> {
+    checked_constructor_room(data.len(), extra)
+        .map(|_| ())
+        .ok_or(LimboError::TooBig)
+}
+
+fn checked_constructor_room(current: usize, extra: usize) -> Option<usize> {
+    current
+        .checked_add(extra)
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
 }
 
 /// The JSON text of the REAL value `float`.
@@ -359,7 +391,7 @@ where
         ensure_blob_arg_is_jsonb(value)?;
         json.append_sql_value(value, Conv::NotStrict)?;
     }
-    json.finalize_unsafe(ElementType::ARRAY)?;
+    json.finalize_unsafe(ElementType::ARRAY, matches!(output, OutputVariant::Binary))?;
 
     json_string_to_db_type(json, ElementType::ARRAY, output)
 }
@@ -625,7 +657,10 @@ where
             None => result.append_to_array_unsafe(JsonbHeader::make_null().into_bytes().as_bytes()),
         }
     }
-    result.finalize_unsafe(ElementType::ARRAY)?;
+    result.finalize_unsafe(
+        ElementType::ARRAY,
+        matches!(container_output, OutputVariant::Binary),
+    )?;
     // The array has the capacity of the document, so a BLOB result gets a
     // copy of it, as json_ref_to_db_type makes.
     json_ref_to_db_type(&result, ElementType::ARRAY, container_output).map(Some)
@@ -1008,6 +1043,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     }
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Blob(blob) => {
@@ -1028,6 +1064,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Null => Ok(Value::Null),
@@ -1078,7 +1115,7 @@ where
         json.append_sql_value(second.as_value_ref(), Conv::NotStrict)?;
     }
 
-    json.finalize_unsafe(ElementType::OBJECT)?;
+    json.finalize_unsafe(ElementType::OBJECT, matches!(output, OutputVariant::Binary))?;
 
     json_string_to_db_type(json, ElementType::OBJECT, output)
 }
@@ -2295,5 +2332,13 @@ mod tests {
         assert!(is_jsonb_blob(invalid_utf8_key));
         let jsonb = Jsonb::from_raw_data(invalid_utf8_key).unwrap();
         assert_eq!(jsonb.to_string().unwrap(), "{\"aaaaaa\u{FFFD}\":null}");
+    }
+
+    #[test]
+    fn constructor_room_limit_is_checked() {
+        let max = crate::Value::MAX_BLOB_LENGTH as usize;
+        assert_eq!(checked_constructor_room(max - 5, 5), Some(max));
+        assert_eq!(checked_constructor_room(max - 4, 5), None);
+        assert_eq!(checked_constructor_room(usize::MAX, 1), None);
     }
 }
