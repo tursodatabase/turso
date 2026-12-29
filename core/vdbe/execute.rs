@@ -12064,118 +12064,121 @@ pub(super) fn op_delete(
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
 
-    loop {
-        match state.active_op_state.delete().sub_state {
-            OpDeleteSubState::MaybeCaptureRecord => {
-                let route = if program.prepared().has_materialized_views {
-                    change_log_route(program, state, connection, *cursor_id)?
-                } else {
-                    None
-                };
-                let Some(route) = route else {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                    continue;
-                };
-                if route.dependent_views.is_empty() {
+    // Without materialized views, the delete is the only step, so it needs no state.
+    if !program.prepared().has_materialized_views {
+        return_if_io!(state, state.get_cursor(*cursor_id).as_btree_mut().delete());
+        // Increment metrics for row write (DELETE is a write operation)
+        state.record_rows_written(1);
+    } else {
+        loop {
+            match state.active_op_state.delete().sub_state {
+                OpDeleteSubState::MaybeCaptureRecord => {
+                    let Some(route) = change_log_route(program, state, connection, *cursor_id)?
+                    else {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    };
+                    if route.dependent_views.is_empty() {
+                        state.active_op_state.delete().route = Some(route);
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
+                        continue;
+                    }
+
+                    let deleted_record = {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        // Get the current key
+                        let maybe_key = return_if_io!(state, cursor.rowid());
+                        let key = maybe_key.ok_or_else(|| {
+                            LimboError::InternalError("Cannot delete: no current row".to_string())
+                        })?;
+                        // Get the current record before deletion and extract values
+                        let maybe_record = return_if_io!(state, cursor.record());
+                        if let Some(record) = maybe_record {
+                            let values = record.get_values_owned()?;
+                            let values = if route.is_materialized_view {
+                                values
+                            } else {
+                                normalize_table_change_record(&route.table, key, values)?
+                            };
+                            Some((key, values))
+                        } else {
+                            None
+                        }
+                    };
+                    state.active_op_state.delete().deleted_record = deleted_record;
                     state.active_op_state.delete().route = Some(route);
                     state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
                     continue;
                 }
-
-                let deleted_record = {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    // Get the current key
-                    let maybe_key = return_if_io!(state, cursor.rowid());
-                    let key = maybe_key.ok_or_else(|| {
-                        LimboError::InternalError("Cannot delete: no current row".to_string())
-                    })?;
-                    // Get the current record before deletion and extract values
-                    let maybe_record = return_if_io!(state, cursor.record());
-                    if let Some(record) = maybe_record {
-                        let values = record.get_values_owned()?;
-                        let values = if route.is_materialized_view {
-                            values
-                        } else {
-                            normalize_table_change_record(&route.table, key, values)?
-                        };
-                        Some((key, values))
-                    } else {
-                        None
+                OpDeleteSubState::Delete => {
+                    {
+                        let cursor = state.get_cursor(*cursor_id);
+                        let cursor = cursor.as_btree_mut();
+                        return_if_io!(state, cursor.delete());
                     }
-                };
-                state.active_op_state.delete().deleted_record = deleted_record;
-                state.active_op_state.delete().route = Some(route);
-                state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
-                continue;
-            }
-            OpDeleteSubState::Delete => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for row write (DELETE is a write operation)
-                state.record_rows_written(1);
-                let has_change_log_subscribers = state
-                    .active_op_state
-                    .delete()
-                    .route
-                    .as_ref()
-                    .is_some_and(|route| !route.dependent_views.is_empty());
-                if !has_change_log_subscribers {
-                    break;
-                }
-                state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
-                continue;
-            }
-            OpDeleteSubState::ApplyViewChange => {
-                let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
-                else {
-                    // No record existed at the delete position; nothing to publish.
-                    break;
-                };
-                let delete_state = state.active_op_state.delete();
-                let route = delete_state.route.as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "changed btree for {table_name} missing from schema"
-                    ))
-                })?;
-                assert!(!route.dependent_views.is_empty());
-                let spill_started = if route.is_materialized_view {
-                    let (values, weight) =
-                        materialized_view_record_change(&route.table, values, -1)?;
-                    connection.transaction_changes.change(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        weight,
-                        connection.get_temp_store(),
-                    )?
-                } else {
-                    connection.transaction_changes.delete(
-                        &route.table,
-                        &route.dependent_views,
-                        key,
-                        values,
-                        connection.get_temp_store(),
-                    )?
-                };
-                if spill_started {
-                    state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                    // Increment metrics for row write (DELETE is a write operation)
+                    state.record_rows_written(1);
+                    let has_change_log_subscribers = state
+                        .active_op_state
+                        .delete()
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| !route.dependent_views.is_empty());
+                    if !has_change_log_subscribers {
+                        break;
+                    }
+                    state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
                     continue;
                 }
-                break;
-            }
-            OpDeleteSubState::WaitForSpill => {
-                return_if_io!(state, connection.transaction_changes.finish_spill());
-                break;
+                OpDeleteSubState::ApplyViewChange => {
+                    let Some((key, values)) = state.active_op_state.delete().deleted_record.take()
+                    else {
+                        // No record existed at the delete position; nothing to publish.
+                        break;
+                    };
+                    let delete_state = state.active_op_state.delete();
+                    let route = delete_state.route.as_ref().ok_or_else(|| {
+                        LimboError::InternalError(format!(
+                            "changed btree for {table_name} missing from schema"
+                        ))
+                    })?;
+                    assert!(!route.dependent_views.is_empty());
+                    let spill_started = if route.is_materialized_view {
+                        let (values, weight) =
+                            materialized_view_record_change(&route.table, values, -1)?;
+                        connection.transaction_changes.change(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            weight,
+                            connection.get_temp_store(),
+                        )?
+                    } else {
+                        connection.transaction_changes.delete(
+                            &route.table,
+                            &route.dependent_views,
+                            key,
+                            values,
+                            connection.get_temp_store(),
+                        )?
+                    };
+                    if spill_started {
+                        state.active_op_state.delete().sub_state = OpDeleteSubState::WaitForSpill;
+                        continue;
+                    }
+                    break;
+                }
+                OpDeleteSubState::WaitForSpill => {
+                    return_if_io!(state, connection.transaction_changes.finish_spill());
+                    break;
+                }
             }
         }
+        state.active_op_state.clear();
     }
 
-    state.active_op_state.clear();
     // DELETEs do not count towards the total changes if they are part of an UPDATE statement,
     // i.e. the DELETE and subsequent INSERT of a row are the same "change". Rows removed
     // from an ephemeral table, such as a recursive CTE queue or a window frame buffer,
@@ -12187,7 +12190,7 @@ pub(super) fn op_delete(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum OpIdxDeleteState {
     Seeking,
     Deleting,
@@ -12220,71 +12223,67 @@ pub(super) fn op_idx_delete(
         return Ok(InsnFunctionStepResult::Step);
     }
 
-    loop {
-        #[cfg(debug_assertions)]
-        tracing::debug!(
-            "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, state={:?})",
-            cursor_id,
-            start_reg,
-            num_regs,
-            state.get_cursor(*cursor_id).as_btree_mut().root_page(),
-            state.active_op_state.idx_delete()
-        );
-        match state.active_op_state.idx_delete() {
-            OpIdxDeleteState::Seeking => {
-                let found = match seek_internal(
-                    state,
-                    RecordSource::Unpacked {
-                        start_reg: *start_reg,
-                        num_regs: *num_regs,
-                    },
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                ) {
-                    Ok(SeekInternalResult::Found) => true,
-                    Ok(SeekInternalResult::NotFound) => false,
-                    Ok(SeekInternalResult::IO(io)) => return Ok(state.suspend_on_io(io)),
-                    Err(e) => return Err(e.into()),
-                };
+    // Most deletes do not wait for I/O, and then the state is never stored.
+    let is_key_found = !state.active_op_state.is_idle()
+        && *state.active_op_state.idx_delete() == OpIdxDeleteState::Deleting;
+    #[cfg(debug_assertions)]
+    tracing::debug!(
+        "op_idx_delete(cursor_id={}, start_reg={}, num_regs={}, rootpage={}, is_key_found={})",
+        cursor_id,
+        start_reg,
+        num_regs,
+        state.get_cursor(*cursor_id).as_btree_mut().root_page(),
+        is_key_found
+    );
+    if !is_key_found {
+        let found = match seek_internal(
+            state,
+            RecordSource::Unpacked {
+                start_reg: *start_reg,
+                num_regs: *num_regs,
+            },
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => true,
+            SeekInternalResult::NotFound => false,
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
+        };
 
-                if !found {
-                    // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
-                    // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
-                    if connection.mvcc_tx_should_abort() {
-                        return Err(LimboError::CommitDependencyAborted.into());
-                    }
-                    // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
-                    // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
+        if !found {
+            // If we didn't find it because a txn we depended on was aborted, then it means it isn't really corrupt, we simply
+            // might have found some garbage data because other tx trashed all row versions we depended on (basically it sets begin: None, end: None).
+            if connection.mvcc_tx_should_abort() {
+                return Err(LimboError::CommitDependencyAborted.into());
+            }
+            // If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found
+            // Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
 
-                    if *raise_error_if_no_matching_entry {
-                        let reg_values = (*start_reg..*start_reg + *num_regs)
-                            .map(|i| &state.registers[i])
-                            .collect::<Vec<_>>();
-                        return Err(LimboError::Corrupt(format!(
-                            "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
-                        )).into());
-                    }
-                    state.pc += 1;
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                }
-                *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
+            if *raise_error_if_no_matching_entry {
+                let reg_values = (*start_reg..*start_reg + *num_regs)
+                    .map(|i| &state.registers[i])
+                    .collect::<Vec<_>>();
+                return Err(LimboError::Corrupt(format!(
+                    "IdxDelete: no matching index entry found for key {reg_values:?} while seeking"
+                ))
+                .into());
             }
-            OpIdxDeleteState::Deleting => {
-                {
-                    let cursor = state.get_cursor(*cursor_id);
-                    let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.delete());
-                }
-                // Increment metrics for index write (delete is a write operation)
-                state.record_rows_written(1);
-                state.pc += 1;
-                state.active_op_state.clear();
-                return Ok(InsnFunctionStepResult::Step);
-            }
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
         }
     }
+
+    let result = state.get_cursor(*cursor_id).as_btree_mut().delete()?;
+    if let IOResult::IO(io) = result {
+        *state.active_op_state.idx_delete() = OpIdxDeleteState::Deleting;
+        return Ok(state.suspend_on_io(io));
+    }
+    // Increment metrics for index write (delete is a write operation)
+    state.record_rows_written(1);
+    state.pc += 1;
+    state.active_op_state.clear();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -12898,12 +12897,6 @@ pub(super) fn op_soft_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum OpNoConflictState {
-    Start,
-    Seeking(RecordSource),
-}
-
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
 pub(super) fn op_no_conflict(
@@ -12923,74 +12916,57 @@ pub(super) fn op_no_conflict(
         insn
     );
 
-    loop {
-        match *state.active_op_state.no_conflict() {
-            OpNoConflictState::Start => {
-                let record_source = if *num_regs == 0 {
-                    RecordSource::Packed {
-                        record_reg: *record_reg,
-                    }
-                } else {
-                    RecordSource::Unpacked {
-                        start_reg: *record_reg,
-                        num_regs: *num_regs,
-                    }
-                };
+    let record_source = if *num_regs == 0 {
+        RecordSource::Packed {
+            record_reg: *record_reg,
+        }
+    } else {
+        RecordSource::Unpacked {
+            start_reg: *record_reg,
+            num_regs: *num_regs,
+        }
+    };
 
-                // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
-                let contains_nulls = match &record_source {
-                    RecordSource::Packed { record_reg } => {
-                        let Register::Record(record) = &state.registers[*record_reg] else {
-                            return Err(LimboError::InternalError(
-                                "NoConflict: expected a record in the register".into(),
-                            )
-                            .into());
-                        };
-                        record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
-                    }
-                    RecordSource::Unpacked {
-                        start_reg,
-                        num_regs,
-                    } => (0..*num_regs).any(|i| {
-                        matches!(
-                            &state.registers[start_reg + i],
-                            Register::Value(Value::Null)
-                        )
-                    }),
-                };
+    // If there is at least one NULL in the index record, there cannot be a conflict so we can immediately jump.
+    let contains_nulls = match &record_source {
+        RecordSource::Packed { record_reg } => {
+            let Register::Record(record) = &state.registers[*record_reg] else {
+                return Err(LimboError::InternalError(
+                    "NoConflict: expected a record in the register".into(),
+                )
+                .into());
+            };
+            record.iter()?.any(|val| matches!(val, Ok(ValueRef::Null)))
+        }
+        RecordSource::Unpacked {
+            start_reg,
+            num_regs,
+        } => (0..*num_regs).any(|i| {
+            matches!(
+                &state.registers[start_reg + i],
+                Register::Value(Value::Null)
+            )
+        }),
+    };
 
-                if contains_nulls {
-                    state.pc = target_pc.as_offset_int();
-                    state.active_op_state.clear();
-                    return Ok(InsnFunctionStepResult::Step);
-                } else {
-                    *state.active_op_state.no_conflict() =
-                        OpNoConflictState::Seeking(record_source);
-                }
+    if !contains_nulls {
+        match seek_internal(
+            state,
+            record_source,
+            *cursor_id,
+            true,
+            SeekOp::GE { eq_only: true },
+        )? {
+            SeekInternalResult::Found => {
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
             }
-            OpNoConflictState::Seeking(record_source) => {
-                return match seek_internal(
-                    state,
-                    record_source,
-                    *cursor_id,
-                    true,
-                    SeekOp::GE { eq_only: true },
-                )? {
-                    SeekInternalResult::Found => {
-                        state.pc += 1;
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::NotFound => {
-                        state.pc = target_pc.as_offset_int();
-                        state.active_op_state.clear();
-                        Ok(InsnFunctionStepResult::Step)
-                    }
-                    SeekInternalResult::IO(io) => Ok(state.suspend_on_io(io)),
-                };
-            }
+            SeekInternalResult::NotFound => {}
+            SeekInternalResult::IO(io) => return Ok(state.suspend_on_io(io)),
         }
     }
+    state.pc = target_pc.as_offset_int();
+    Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_not_exists(
