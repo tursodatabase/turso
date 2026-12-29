@@ -224,10 +224,14 @@ fn manager_schedule(
                     }
                     actor.connection = result.ok();
                     if index == 1 && credential != Credential::Correct && !peer_created {
-                        assert!(
-                            actor.connection.is_none(),
-                            "invalid credentials connected to an encrypted database"
-                        );
+                        // A missing key gives a locked connection, which reads
+                        // nothing. Other invalid credentials give none.
+                        if let Some(connection) = actor.connection.take() {
+                            assert!(
+                                credential == Credential::Missing && is_locked(&connection),
+                                "invalid credentials connected to an encrypted database"
+                            );
+                        }
                     }
                     actor.done = true;
                 } else {
@@ -382,10 +386,25 @@ fn manager_schedule(
             );
         }
     }
-    assert!(
-        Database::open(io.clone(), path, base).is_err(),
-        "a cached encrypted database opened without credentials"
-    );
+    // An open without a key gets the database, but its connections are
+    // locked.
+    if let Ok(db) = Database::open(io.clone(), path, base) {
+        assert!(
+            db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
+                .is_ok_and(|connection| is_locked(&connection)),
+            "a cached encrypted database opened without credentials"
+        );
+    }
+}
+
+/// A connection without the key of an encrypted database is locked: it
+/// reads nothing and refuses statements with "file is not a database".
+fn is_locked(connection: &Arc<Connection>) -> bool {
+    connection.is_locked()
+        && matches!(
+            connection.execute("SELECT 1"),
+            Err(turso_core::LimboError::NotADB)
+        )
 }
 
 struct OpeningActor {
@@ -526,8 +545,12 @@ fn page_one_schedule(
                         &mut actor.connect_state,
                     ) {
                         Ok(IOResult::Done(connection)) => {
+                            // A missing key gives a locked connection; the
+                            // checks at the end show that it reads nothing.
                             assert!(
-                                allowed,
+                                allowed
+                                    || (credential == Credential::Missing
+                                        && connection.is_locked()),
                                 "an invalid key returned a connection during initialization"
                             );
                             actor.connection = Some(connection);
@@ -681,7 +704,7 @@ fn page_one_schedule(
     }
     assert!(
         db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-            .is_err(),
+            .is_ok_and(|connection| is_locked(&connection)),
         "a keyless connection opened an encrypted database"
     );
     assert!(

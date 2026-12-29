@@ -729,10 +729,15 @@ fn earlier_setup(world: &mut World) {
     .unwrap();
     if !world.spec.plaintext {
         for cred in [Cred::Missing, Cred::OtherKey] {
-            match db.connect(
+            let result = db.connect(
                 ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(world.connect_key(cred)),
-            ) {
+            );
+            if cred == Cred::Missing {
+                check_locked_connection(world, result, "Missing before the first write");
+                continue;
+            }
+            match result {
                 Ok(_) => panic!("{cred:?} connected before the first write"),
                 Err(error) => check_credential_refusal(world, &error, "before the first write"),
             }
@@ -1239,6 +1244,12 @@ fn connect_command(world: &mut World, actor: usize, cred: Cred, open: bool) -> S
         }
     };
     match result {
+        // A missing key gives a locked connection. The actor does not keep
+        // it, as it does not keep a refused one.
+        Ok((_, connection)) if !allowed && cred == Cred::Missing => {
+            check_locked_connection(world, Ok(connection), &format!("{kind} with {cred:?}"));
+            "locked".to_string()
+        }
         Ok((db, connection)) => {
             assert!(
                 allowed,
@@ -1280,6 +1291,16 @@ fn open_database_command(world: &mut World, actor: usize, cred: Cred, api: OpenA
         OpenApi::Async => open_database_async(world, cred),
     };
     match result {
+        // An open without a key gets the database, but its connections are
+        // locked. The actor does not keep it.
+        Ok(database) if !allowed && cred == Cred::Missing => {
+            check_locked_connection(
+                world,
+                database.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
+                &format!("{api:?} Database::open with {cred:?}"),
+            );
+            "locked".to_string()
+        }
         Ok(database) => {
             assert!(
                 allowed,
@@ -1709,13 +1730,41 @@ fn late_setting(world: &World, actor: usize, setting: Setting) -> String {
     let connection = world.actors[actor].connection.as_ref().unwrap();
     let before = connection.get_encryption_cipher_mode();
     let actual = connection.execute(setting_sql(world, setting));
-    check_setting_refused(&actual, setting);
+    let unchanged = setting_matches_binding(world, setting);
+    if unchanged {
+        assert!(
+            actual.is_ok(),
+            "{setting:?} returned {actual:?}, expected Ok with no change"
+        );
+    } else {
+        check_setting_refused(&actual, setting);
+    }
     assert!(
         connection.get_encryption_cipher_mode() == before,
-        "a refused setting changed the connection cipher"
+        "a late setting changed the connection cipher"
     );
 
-    format!("refused: {:?}", Category::SettingsRejected)
+    if unchanged {
+        "unchanged".to_string()
+    } else {
+        format!("refused: {:?}", Category::SettingsRejected)
+    }
+}
+
+/// Returns true when `setting` names the cipher or the key of an encrypted
+/// database. On a connection that has the key, such a setting succeeds and
+/// changes nothing. Every other late setting is refused.
+fn setting_matches_binding(world: &World, setting: Setting) -> bool {
+    let Binding::Bound(cipher, key) = world.binding else {
+        return false;
+    };
+    match setting {
+        Setting::Cipher(choice) => world.cipher_of(choice) == cipher,
+        Setting::Key(byte) => {
+            encryption_options(world.spec.cipher, byte).hexkey
+                == encryption_options(cipher, key).hexkey
+        }
+    }
 }
 
 /// Final checks: invalid handles stay refused, sharing works for valid ones,
@@ -1857,7 +1906,7 @@ fn postconditions(trace: &mut Trace, mut world: World) {
     );
     if let Binding::Bound(cipher, bound_key) = binding {
         let other = if bound_key == 1 { 2 } else { 1 };
-        check_connection_refusal(
+        check_locked_connection(
             &world,
             reopened.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
             "the reopened database accepted a keyless connection",
@@ -1870,9 +1919,10 @@ fn postconditions(trace: &mut Trace, mut world: World) {
             ),
             "the reopened database accepted a different key",
         );
-        check_database_open_refusal(
+        check_locked_connection(
             &world,
-            Database::open(world.io.clone(), &world.path, world.base.clone()),
+            Database::open(world.io.clone(), &world.path, world.base.clone())
+                .and_then(|db| db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))),
             "the reopened database opened without credentials",
         );
     }
@@ -1895,13 +1945,20 @@ fn check_connection_refusal(
     }
 }
 
-fn check_database_open_refusal(
+/// A connection without the key of an encrypted database is locked: it
+/// reads nothing and refuses statements with "file is not a database". An
+/// injected I/O error can still refuse it.
+fn check_locked_connection(
     world: &World,
-    result: turso_core::Result<Arc<Database>>,
+    result: turso_core::Result<Arc<Connection>>,
     context: &str,
 ) {
     match result {
-        Ok(_) => panic!("{context}"),
+        Ok(connection) => {
+            assert!(connection.is_locked(), "{context}");
+            let error = connection.execute("SELECT 1").unwrap_err();
+            assert!(matches!(error, LimboError::NotADB), "{context}: {error}");
+        }
         Err(error) => check_credential_refusal(world, &error, context),
     }
 }

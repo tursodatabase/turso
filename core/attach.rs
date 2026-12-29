@@ -334,7 +334,7 @@ impl Connection {
 
         attached_db_pager.set_initial_page_size(target_page_size)?;
         if let Some(reserved_space) = target_reserved_space {
-            attached_db_pager.set_reserved_space_bytes(reserved_space);
+            attached_db_pager.set_reserved_space_bytes(reserved_space)?;
         }
         Ok(())
     }
@@ -448,6 +448,7 @@ impl Connection {
                             LimboError::InternalError("Connection closed".to_string()).into()
                         );
                     }
+                    self.check_unlocked()?;
 
                     if self.is_attached(alias) {
                         return Err(LimboError::InvalidArgument(format!(
@@ -483,7 +484,7 @@ impl Connection {
                     } else {
                         self.db.io.clone()
                     };
-                    let main_db_flags = self.db.open_flags;
+                    let main_db_flags = self.db.open_flags();
                     let (db, encryption_key) = Self::from_uri_attached(
                         path,
                         db_opts,
@@ -541,7 +542,7 @@ impl Connection {
                         let mv_store = journal_mode::open_mv_store(
                             init.db.io.clone(),
                             &init.db.path,
-                            init.db.open_flags,
+                            init.db.open_flags(),
                             init.db.durable_storage.clone(),
                             enc_ctx,
                             init.db.allocators.mv_store.clone(),

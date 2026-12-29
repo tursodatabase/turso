@@ -286,6 +286,7 @@ impl Connection {
         rowid: i64,
         read_write: bool,
     ) -> Result<Blob> {
+        self.check_unlocked()?;
         if self.mvcc_enabled() {
             return Err(LimboError::InternalError(
                 "incremental blob I/O is not supported in MVCC mode".to_string(),
