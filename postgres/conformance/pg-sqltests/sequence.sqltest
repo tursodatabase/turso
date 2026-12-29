@@ -503,6 +503,25 @@ expect error {
     "zz_owned_no_seq3" does not exist
 }
 
+test alter-sequence-of-a-table-is-rejected {
+    CREATE TABLE zz_alter_not_seq (id int);
+    ALTER SEQUENCE zz_alter_not_seq OWNED BY NONE;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq"
+}
+
+test alter-sequence-of-an-index-is-rejected {
+    CREATE TABLE zz_alter_not_seq_t (id int);
+    CREATE INDEX zz_alter_not_seq_ix ON zz_alter_not_seq_t (id);
+    ALTER SEQUENCE zz_alter_not_seq_ix OWNED BY zz_alter_not_seq_t.id;
+}
+@sqlstate 42809
+expect error {
+    cannot open relation "zz_alter_not_seq_ix"
+}
+
 test alter-sequence-owned-by-an-index-is-rejected {
     CREATE TABLE zz_owned_ix_t (id int);
     CREATE INDEX zz_owned_ix ON zz_owned_ix_t (id);

@@ -1452,12 +1452,21 @@ pub(super) fn translate_alter_sequence_owned_by(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
+    let dialect = &resolver.catalog.dialect;
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
+        // The name can be the name of a relation that is not a sequence.
+        if let Some((_, kind)) =
+            crate::translate::alter::owned_relation(resolver, seq_name, &normalized_name)
+        {
+            return Err(dialect.refusal_error(Refusal::NotASequence {
+                relation: &normalized_name,
+                kind,
+            }));
+        }
         return Err(LimboError::UndefinedSequence {
             name: normalized_name,
         });
     };
-    let dialect = &resolver.catalog.dialect;
     let owner_column = match owner {
         ast::SequenceOwner::Repeated => {
             return Err(dialect.refusal_error(Refusal::SequenceOwnerRepeated))

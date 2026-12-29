@@ -86,6 +86,11 @@ pub enum Refusal<'a> {
         column: &'a str,
         reason: DropOfColumnReason<'a>,
     },
+    /// ALTER SEQUENCE of `relation`, which is not a sequence, such as a table.
+    NotASequence {
+        relation: &'a str,
+        kind: RelationKind,
+    },
     /// ALTER SEQUENCE ... OWNED BY a column of a table in another schema than the sequence,
     /// such as `ALTER SEQUENCE a.s OWNED BY b.t.c`.
     SequenceNotInSchemaOfTable,
@@ -164,6 +169,7 @@ impl Refusal<'_> {
                 ..
             } => LimboError::UndefinedColumn,
             Self::DropOfColumn { .. }
+            | Self::NotASequence { .. }
             | Self::SequenceNotInSchemaOfTable
             | Self::SequenceNotOwnedByOwnerOfTable
             | Self::SequenceOwnedByRelation { .. }
@@ -280,6 +286,9 @@ impl Refusal<'_> {
                     format!("error in table {table} after drop column: no such column: {column}")
                 }
             },
+            Self::NotASequence { relation, .. } => {
+                format!("cannot open relation \"{relation}\"")
+            }
             Self::SequenceNotInSchemaOfTable => {
                 "sequence must be in same schema as table it is linked to".to_string()
             }

@@ -199,6 +199,14 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 None,
             )
         }
+        Refusal::NotASequence { relation, kind } => sqlstate_error(
+            ERRCODE_WRONG_OBJECT_TYPE,
+            format!("cannot open relation \"{relation}\""),
+            Some(format!(
+                "This operation is not supported for {}.",
+                relation_kinds(kind)
+            )),
+        ),
         Refusal::SequenceNotInSchemaOfTable => sqlstate_error(
             ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             "sequence must be in same schema as table it is linked to",
@@ -209,27 +217,24 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "sequence must have same owner as table it is linked to",
             None,
         ),
-        Refusal::SequenceOwnedByRelation { relation, kind } => {
-            let kinds = match kind {
-                RelationKind::Index => "indexes",
-                RelationKind::Sequence => "sequences",
-                RelationKind::MaterializedView => "materialized views",
-                // PostgreSQL lets a view own a sequence. A table that gets here is not a
-                // table that PostgreSQL has.
-                RelationKind::View | RelationKind::Table => {
-                    return sqlstate_error(
-                        ERRCODE_FEATURE_NOT_SUPPORTED,
-                        format!("a sequence that relation \"{relation}\" owns is not supported"),
-                        None,
-                    )
-                }
-            };
-            sqlstate_error(
-                ERRCODE_WRONG_OBJECT_TYPE,
-                format!("sequence cannot be owned by relation \"{relation}\""),
-                Some(format!("This operation is not supported for {kinds}.")),
-            )
-        }
+        // PostgreSQL lets a view own a sequence. A table that gets here is not a table that
+        // PostgreSQL has.
+        Refusal::SequenceOwnedByRelation {
+            relation,
+            kind: RelationKind::View | RelationKind::Table,
+        } => sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("a sequence that relation \"{relation}\" owns is not supported"),
+            None,
+        ),
+        Refusal::SequenceOwnedByRelation { relation, kind } => sqlstate_error(
+            ERRCODE_WRONG_OBJECT_TYPE,
+            format!("sequence cannot be owned by relation \"{relation}\""),
+            Some(format!(
+                "This operation is not supported for {}.",
+                relation_kinds(kind)
+            )),
+        ),
         Refusal::SequenceOwnerIsOneName => sqlstate_error_with_hint(
             ERRCODE_SYNTAX_ERROR,
             "invalid OWNED BY option",
@@ -240,5 +245,16 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "conflicting or redundant options",
             None,
         ),
+    }
+}
+
+/// The relations of `kind`, in the words of PostgreSQL's `errdetail_relkind_not_supported`.
+fn relation_kinds(kind: RelationKind) -> &'static str {
+    match kind {
+        RelationKind::Table => "tables",
+        RelationKind::View => "views",
+        RelationKind::MaterializedView => "materialized views",
+        RelationKind::Sequence => "sequences",
+        RelationKind::Index => "indexes",
     }
 }
