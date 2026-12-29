@@ -113,7 +113,7 @@ pub struct PageCache {
     #[cfg_attr(feature = "aristo-instr", inspect)]
     spill_threshold: usize,
     spill_enabled: bool,
-    /// Conservative estimation of pages that are evictable based on dirty/spilled state.
+    /// Conservative estimation of pages that are evictable based on dirty state.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     evictable_count: usize,
     /// The number of times a spec asked whether to walk all entries. See
@@ -595,7 +595,6 @@ impl PageCache {
     #[inline]
     fn spillable(page: &PageRef) -> bool {
         page.is_dirty()
-            && !page.is_spilled()
             && !page.is_locked()
             && !page.is_pinned()
             && Arc::strong_count(page) == 1
@@ -606,48 +605,45 @@ impl PageCache {
     #[inline]
     /// Check if a page should be counted as evictable for tracking purposes.
     /// This is a conservative check that ignores locked/pinned/strong_count state
-    /// since those are typically short-lived. We track based on dirty/spilled state.
+    /// since those are typically short-lived. We track based on dirty state.
     fn counted_as_evictable(page: &PageRef) -> bool {
         // Page 1 is never evictable
         if page.get().id() == DatabaseHeader::PAGE_ID {
             return false;
         }
-        // A page is evictable if it's clean OR spilled
-        !page.is_dirty() || page.is_spilled()
+        !page.is_dirty()
     }
 
     /// Notify the cache that a page has become dirty.
-    /// This should be called when a page transitions from clean/spilled to dirty.
+    /// This should be called when a page transitions from clean to dirty.
     /// If the page is not in the cache, this does nothing: a new page is made
     /// dirty before it is inserted.
     #[spec(
-        requires: self.entry_page(&key).is_none_or(|p| !p.is_dirty() || p.is_spilled()),
+        requires: self.entry_page(&key).is_none_or(|p| !p.is_dirty()),
     )]
     pub(super) fn notify_page_dirty(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
             let page = &entry.page;
-            // Page was evictable (clean or spilled) before becoming dirty,
-            // now it's dirty && !spilled, so not evictable
+            // The page was clean, so it was counted as evictable. A dirty
+            // page is not evictable.
             if page.get().id() != DatabaseHeader::PAGE_ID {
-                // Only decrement if we were counting it as evictable
-                // (it was clean or spilled before this call)
                 self.evictable_count = self.evictable_count.saturating_sub(1);
             }
         }
     }
 
-    /// Notify the cache that a page has been spilled.
-    /// This should be called when a page transitions from dirty to spilled.
-    /// The page must already be in the cache.
+    /// Notify the cache that a spill wrote a dirty page to the WAL and now
+    /// makes it clean. Call this while the page is still dirty. The page must
+    /// already be in the cache.
     #[spec(
-        requires: self.entry_page(&key).is_some_and(|p| p.is_dirty() && !p.is_spilled()),
+        requires: self.entry_page(&key).is_some_and(|p| p.is_dirty()),
     )]
     pub(super) fn notify_page_spilled(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
             let page = &entry.page;
-            // Page was dirty && !spilled (not evictable), now it's spilled (evictable)
+            // A dirty page is not evictable, and a clean page is.
             if page.get().id() != DatabaseHeader::PAGE_ID {
                 self.evictable_count += 1;
             }
@@ -737,7 +733,7 @@ impl PageCache {
 
     #[inline]
     fn evictable(page: &PageRef) -> bool {
-        (!page.is_dirty() || page.is_spilled())
+        !page.is_dirty()
             && !page.is_locked()
             && !page.is_pinned()
             && page.get().id().ne(&DatabaseHeader::PAGE_ID)
@@ -853,6 +849,16 @@ impl PageCache {
         self.clock_hand = std::ptr::null_mut();
         self.evictable_count = 0;
         Ok(())
+    }
+
+    /// Returns the cached pages with pgno greater than `max_page_num`.
+    pub(super) fn pages_above(&self, max_page_num: usize) -> Vec<PageRef> {
+        self.map
+            .keys_above(max_page_num)
+            .into_iter()
+            .filter_map(|key| self.map.get(&key))
+            .map(|&entry_ptr| unsafe { (*entry_ptr).page.clone() })
+            .collect()
     }
 
     /// Removes all pages from the cache with pgno greater than max_page_num.
@@ -1575,7 +1581,7 @@ mod tests {
         // the excess back under capacity.
         for key in [key1, key2] {
             cache.notify_page_spilled(key);
-            cache.peek(&key, false).unwrap().set_spilled();
+            cache.peek(&key, false).unwrap().clear_dirty();
         }
         let key4 = create_key(4);
         cache.insert(key4, page_with_content(4)).unwrap();
@@ -1607,7 +1613,7 @@ mod tests {
 
         for key in [key2, key3] {
             cache.notify_page_spilled(key);
-            cache.peek(&key, false).unwrap().set_spilled();
+            cache.peek(&key, false).unwrap().clear_dirty();
         }
 
         let key5 = create_key(5);
@@ -2328,9 +2334,9 @@ mod tests {
         cache.peek(&key2, false).unwrap().set_dirty();
         assert_eq!(cache.evictable_count(), 1);
 
-        // Make page 2 spilled - it becomes evictable again
+        // A spill makes page 2 clean - it becomes evictable again
         cache.notify_page_spilled(key2);
-        cache.peek(&key2, false).unwrap().set_spilled();
+        cache.peek(&key2, false).unwrap().clear_dirty();
         assert_eq!(cache.evictable_count(), 2);
 
         // Delete page 3 - evictable count decreases
@@ -2419,14 +2425,14 @@ mod tests {
         // needs_spill should return true because we need 1 evictable page but have 0
         assert!(cache.needs_spill());
 
-        // Mark pages as spilled
+        // A spill makes the pages clean
         for i in 2..=10 {
             let key = create_key(i);
             cache.notify_page_spilled(key);
-            cache.peek(&key, false).unwrap().set_spilled();
+            cache.peek(&key, false).unwrap().clear_dirty();
         }
 
-        // Now evictable_count = 9 and pages are spilled (evictable)
+        // Now evictable_count = 9 and pages are clean (evictable)
         assert_eq!(cache.evictable_count(), 9);
         // Fast path: 9 >= 1, so no spill needed
         assert!(!cache.needs_spill());

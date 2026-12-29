@@ -1089,8 +1089,6 @@ const PAGE_LOCKED: usize = 0b010;
 const PAGE_DIRTY: usize = 0b1000;
 /// Page's contents are loaded in memory.
 const PAGE_LOADED: usize = 0b10000;
-/// Page has been spilled to WAL (can be evicted even though dirty).
-const PAGE_SPILLED: usize = 0b100000;
 
 impl Page {
     pub fn new(id: i64) -> Self {
@@ -1142,8 +1140,6 @@ impl Page {
     pub(super) fn set_dirty(&self) {
         tracing::debug!("set_dirty(page={})", self.get().id());
         self.clear_wal_tag();
-        // Clear spilled flag since page is being modified again
-        self.get().flags.fetch_and(!PAGE_SPILLED, Ordering::Release);
         self.get().flags.fetch_or(PAGE_DIRTY, Ordering::Release);
     }
 
@@ -1161,25 +1157,6 @@ impl Page {
     pub fn clear_dirty_keep_wal_tag(&self) {
         tracing::debug!("clear_dirty_keep_wal_tag(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
-    }
-
-    /// Returns true if the page has been spilled to WAL and is safe to evict even while dirty.
-    #[inline]
-    pub(super) fn is_spilled(&self) -> bool {
-        self.get().flags.load(Ordering::Acquire) & PAGE_SPILLED != 0
-    }
-
-    /// Mark the page as spilled to WAL. Spilled pages remain dirty but may be evicted from cache.
-    #[inline]
-    pub(super) fn set_spilled(&self) {
-        tracing::debug!("set_spilled(page={})", self.get().id());
-        self.get().flags.fetch_or(PAGE_SPILLED, Ordering::Release);
-    }
-
-    /// Clear the spilled flag. This is also done implicitly on set_dirty().
-    #[inline]
-    pub fn clear_spilled(&self) {
-        self.get().flags.fetch_and(!PAGE_SPILLED, Ordering::Release);
     }
 
     #[inline]
@@ -1371,9 +1348,11 @@ enum CommitState {
     PrepareWalSync,
     /// Get DB size (mostly from page cache - but in rare cases we can read it from disk)
     GetDbSize,
-    /// Scan all dirty pages and issue concurrent reads for evicted (spilled) pages.
+    /// Scan all dirty pages and issue concurrent reads for the pages that are
+    /// not in the cache. The cache does not evict a dirty page, and a spill
+    /// makes the pages that it writes clean, so the scan expects no such page.
     ScanAndIssueReads { db_size: u32 },
-    /// Wait for all batched reads of evicted pages to complete.
+    /// Wait for all batched reads to complete.
     WaitBatchedReads { db_size: u32 },
     /// Recompute the checksums that spills made stale when they wrote over
     /// frames of this transaction, because the commit frames continue the
@@ -1504,7 +1483,7 @@ struct PendingSync {
 enum PageSource {
     /// Cache resident page
     Cached(usize),
-    /// A page read from disk because it was spilled/evicted from cache
+    /// A page read from disk because it was not in the cache
     Evicted(PageRef),
 }
 
@@ -1880,8 +1859,14 @@ pub struct Pager {
     has_pending_reads: AtomicBool,
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
-    /// Dirty pages as a bitmap, naturally sorted by page number.
+    /// Dirty pages as a bitmap, naturally sorted by page number. A spill to
+    /// the WAL makes a page clean and takes it out of this set.
     dirty_pages: RwLock<RoaringBitmap>,
+    /// True when a spill of the current write transaction made a page clean.
+    /// The WAL then has frames of the transaction that no dirty page stands
+    /// for, so the commit must write a commit frame even when no page is
+    /// dirty.
+    spilled_pages_need_commit: AtomicBool,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2152,6 +2137,7 @@ impl Pager {
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
             dirty_pages: RwLock::new(RoaringBitmap::new()),
+            spilled_pages_need_commit: AtomicBool::new(false),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
@@ -2732,23 +2718,22 @@ impl Pager {
         // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
         self.cursors.invalidate_all();
 
-        // Discard all dirty pages allocated after the savepoint. These pages
-        // are never subjournaled (see subjournal_page_if_required), so the loop
+        // Discard all pages allocated after the savepoint. These pages are
+        // never subjournaled (see subjournal_page_if_required), so the loop
         // above won't encounter them. We must clean them from dirty_pages before
         // truncating the cache, or phantom dirty entries survive into commit.
+        // A spill makes such a page clean and takes it out of dirty_pages, so
+        // the cache is asked for these pages.
         {
             let mut cache = self.page_cache.write();
+            for page in cache.pages_above(db_size as usize) {
+                page.clear_dirty();
+                page.try_unpin();
+            }
             if let Some(max) = dirty_pages.max().filter(|&max| max > db_size) {
                 // End the range at `max`: with an open end, roaring reads a
                 // bitmap container to its last word.
-                let beyond = (db_size + 1)..=max;
-                for page_id in dirty_pages.range(beyond.clone()) {
-                    if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
-                        page.clear_dirty();
-                        page.try_unpin();
-                    }
-                }
-                dirty_pages.remove_range(beyond);
+                dirty_pages.remove_range((db_size + 1)..=max);
             }
             cache.truncate(db_size as usize)?;
         }
@@ -4152,13 +4137,9 @@ impl Pager {
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
         let mut dirty_pages = self.dirty_pages.write();
         dirty_pages.insert(page.get().id() as u32);
-        // Notify cache before marking dirty (page was evictable, now it won't be)
-        // Only notify if page wasn't already dirty, or if it was spilled
-        // State before set_dirty():
-        // - clean page: evictable -> set_dirty() makes it dirty and unevictable
-        // - dirty + spilled page: evictable -> set_dirty() clears spilled and makes it unevictable
-        // - dirty + not spilled page: already unevictable -> no cache accounting change
-        if !page.is_dirty() || page.is_spilled() {
+        // Notify the cache before marking the page dirty: a clean page is
+        // evictable, and a dirty page is not.
+        if !page.is_dirty() {
             let key = PageCacheKey::new(page.get().id());
             self.page_cache.write().notify_page_dirty(key);
         }
@@ -4460,7 +4441,8 @@ impl Pager {
     /// This is called when the cache reaches its spill threshold.
     ///
     /// For databases with a WAL: write only spillable dirty pages to WAL,
-    /// then mark them as spilled so they can be evicted even while dirty.
+    /// then make them clean, so that the cache can evict them and the commit
+    /// does not write them again.
     /// For ephemeral tables: writes pages directly to the temp database file.
     #[instrument(skip_all, level = Level::DEBUG)]
     fn try_spill_dirty_pages(&self) -> IOResultOr<()> {
@@ -4505,8 +4487,8 @@ impl Pager {
                                 // spillable pages again after that. Another
                                 // statement can run during a yield, and it can
                                 // call `add_dirty` for one of `pages` and change
-                                // the page only after the spill wrote it. The WAL
-                                // must not get such a page without its change.
+                                // the page only after the spill wrote it. Such a
+                                // page must not become clean.
                                 match wal.prepare_wal_start(page_sz)? {
                                     Some(c) => {
                                         *self.spill_state.write() =
@@ -4571,38 +4553,8 @@ impl Pager {
                         }
                     }
                     // All I/O complete, pages are now in WAL.
-                    // Mark spilled pages so they can be evicted while dirty.
-                    // Only do so if page wasn't modified since write started (each page has valid wal_tag).
-                    let mut spilled_count = 0;
-                    {
-                        let mut cache = self.page_cache.write();
-                        for page in &pages {
-                            if page.has_wal_tag() {
-                                let key = PageCacheKey::new(page.get().id());
-                                cache.notify_page_spilled(key);
-                                page.set_spilled();
-                                spilled_count += 1;
-                            } else {
-                                // Page was modified during write, it will need to be re-spilled
-                                tracing::debug!(
-                                "try_spill_dirty_pages: page {} modified during write, not marking as spilled",
-                                page.get().id()
-                            );
-                            }
-                        }
-                    }
-                    if spilled_count == 0 && !pages.is_empty() {
-                        tracing::warn!(
-                        "try_spill_dirty_pages: no pages marked as spilled out of {}, all were modified during write",
-                        pages.len()
-                    );
-                    }
+                    self.finish_wal_spill(&pages);
                     *self.spill_state.write() = None;
-                    trace!(
-                        "try_spill_dirty_pages: successfully spilled {} / {} pages to WAL",
-                        spilled_count,
-                        pages.len(),
-                    );
                     return Ok(IOResult::Done(()));
                 }
                 SpillState::WritingToDisk { pages, completions } => {
@@ -4641,6 +4593,9 @@ impl Pager {
         let wal_pages: Vec<PageRef> = pages
             .iter()
             .map(|p| -> Result<PageRef> {
+                // A savepoint rollback removes the frame of the page, and the
+                // spill makes the page clean, so the rollback must be able to
+                // restore the page from the subjournal.
                 self.subjournal_page_if_required(p)?;
                 Ok(p.to_page())
             })
@@ -4649,16 +4604,7 @@ impl Pager {
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
-            {
-                let mut cache = self.page_cache.write();
-                for page in &pages {
-                    if page.has_wal_tag() {
-                        let key = PageCacheKey::new(page.get().id());
-                        cache.notify_page_spilled(key);
-                        page.set_spilled();
-                    }
-                }
-            }
+            self.finish_wal_spill(&pages);
             *self.spill_state.write() = None;
             return Ok(IOResult::Done(()));
         }
@@ -4667,6 +4613,43 @@ impl Pager {
             completions: vec![c.clone()],
         }));
         io_yield_one!(c);
+    }
+
+    /// Makes the pages of a finished spill write to the WAL clean, as
+    /// `sqlite3PcacheMakeClean` in SQLite's `pagerStress`. The WAL has the
+    /// content of such a page, so the commit does not write it again, and the
+    /// cache can evict it. A page that changed during the write has no WAL
+    /// tag: it stays dirty, and a later spill or the commit writes it again.
+    ///
+    /// After this, only the WAL tag of a clean page tells that the page is a
+    /// page of the write transaction. A rollback drops the page by its tag,
+    /// and a savepoint rollback restores it from the subjournal.
+    fn finish_wal_spill(&self, pages: &[PinGuard]) {
+        let mut dirty_pages = self.dirty_pages.write();
+        let mut cache = self.page_cache.write();
+        let mut spilled_count = 0;
+        for page in pages {
+            if !page.has_wal_tag() {
+                tracing::debug!(
+                    "finish_wal_spill: page {} changed during the write, it stays dirty",
+                    page.get().id()
+                );
+                continue;
+            }
+            cache.notify_page_spilled(PageCacheKey::new(page.get().id()));
+            page.clear_dirty_keep_wal_tag();
+            dirty_pages.remove(page.get().id() as u32);
+            spilled_count += 1;
+        }
+        if spilled_count > 0 {
+            self.spilled_pages_need_commit
+                .store(true, Ordering::Release);
+        }
+        trace!(
+            "finish_wal_spill: spilled {} / {} pages to WAL",
+            spilled_count,
+            pages.len(),
+        );
     }
 
     /// Wait for any in-flight spill writes to finish.
@@ -4848,6 +4831,15 @@ impl Pager {
                     }
                 }
                 CommitState::GetDbSize => {
+                    // Spills can leave no dirty page. The frames that they
+                    // wrote still need a commit frame, which also carries the
+                    // database size, so the commit writes page 1, as
+                    // sqlite3PagerCommitPhaseOne does in SQLite.
+                    if self.spilled_pages_need_commit.load(Ordering::Acquire)
+                        && self.dirty_pages.read().is_empty()
+                    {
+                        return_if_io!(self.with_header_mut(|_| {}));
+                    }
                     let db_size = return_if_io!(self.with_header(|h| h.database_size));
                     self.commit_info.write().state = CommitState::ScanAndIssueReads {
                         db_size: db_size.get(),
@@ -4945,9 +4937,8 @@ impl Pager {
                         };
                         // Defensive check: prepare_frames will read page contents,
                         // which panics if the buffer is not loaded. If we got here
-                        // with an unloaded page (e.g. an evicted dirty page whose
-                        // backing WAL frame was truncated by a savepoint rollback),
-                        // surface an internal error instead of panicking.
+                        // with an unloaded page, surface an internal error
+                        // instead of panicking.
                         if !page.is_loaded() {
                             return Err(LimboError::InternalError(format!(
                                 "dirty page {} has no buffer loaded at commit time",
@@ -5087,6 +5078,8 @@ impl Pager {
                     wal.finalize_committed_pages(&commit_info.prepared_frames);
                     wal.finish_append_frames_commit()?;
                     self.dirty_pages.write().clear();
+                    self.spilled_pages_need_commit
+                        .store(false, Ordering::Release);
                     commit_info.prepared_frames.clear();
 
                     let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
@@ -5270,12 +5263,15 @@ impl Pager {
             let mut cache = self.page_cache.write();
             for page_id in dirty_pages.iter() {
                 let page_key = PageCacheKey::new(page_id as usize);
-                // Page may have been evicted from cache after spilling to WAL
                 if let Some(page) = cache.get(&page_key)? {
                     page.clear_dirty();
                 }
             }
             dirty_pages.clear();
+            // The raw commit frame also commits the frames that spills wrote
+            // before it.
+            self.spilled_pages_need_commit
+                .store(false, Ordering::Release);
         }
         Ok(WalFrameInfo {
             page_no: header.page_number,
@@ -6530,6 +6526,8 @@ impl Pager {
             .write()
             .discard_uncommitted_pages(&dirty_pages, committed_max_frame);
         dirty_pages.clear();
+        self.spilled_pages_need_commit
+            .store(false, Ordering::Release);
     }
 
     fn reset_internal_states(&self) {
@@ -7136,7 +7134,7 @@ mod tests {
     /// A spill that must first initialize the WAL yields before it writes. A
     /// statement that runs during the yield can call `add_dirty` for a page and
     /// change the page only later, so the spill must not write the page from
-    /// before the change.
+    /// before the change and then make the page clean.
     #[cfg(feature = "io_memory_yield")]
     #[test]
     fn spill_does_not_take_a_page_that_a_statement_took_during_wal_initialization() {
