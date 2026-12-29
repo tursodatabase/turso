@@ -107,21 +107,8 @@ fn translate_between_operand<'a>(
         unreachable!("translate_between_operand expects Expr::Between");
     };
 
-    let lhs_len = expr_vector_size(lhs)?;
-    let lhs_reg = if lhs_len == 1 {
-        resolve_expr(program, referenced_tables, lhs, resolver)?
-    } else {
-        let lhs_reg = program.alloc_registers(lhs_len);
-        translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
-        lhs_reg
-    };
-
     let mut between_resolver = resolver.fork_with_expr_cache();
-    between_resolver.enable_expr_to_reg_cache();
-    for idx in 0..lhs_len {
-        let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
-    }
+    translate_shared_operand(program, referenced_tables, lhs, &mut between_resolver)?;
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
         std::mem::take(lhs),

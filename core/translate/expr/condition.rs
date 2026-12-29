@@ -682,10 +682,8 @@ fn translate_conditions_with_operand(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
-    let register = resolve_expr(program, Some(referenced_tables), operand, resolver)?;
     let mut resolver = resolver.fork_with_expr_cache();
-    resolver.enable_expr_to_reg_cache();
-    resolver.cache_expr_reg(std::borrow::Cow::Owned(operand.clone()), register);
+    translate_shared_operand(program, Some(referenced_tables), operand, &mut resolver)?;
     translate_condition_expr(
         program,
         referenced_tables,
@@ -693,6 +691,38 @@ fn translate_conditions_with_operand(
         condition_metadata,
         &resolver,
     )
+}
+
+/// Computes `operand` one time and adds its register to the cache of `resolver`.
+/// Conditions that are translated with this resolver then read the register. A
+/// row value has one register for each of its columns.
+pub(crate) fn translate_shared_operand(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    resolver: &mut Resolver,
+) -> Result<()> {
+    let len = expr_vector_size(operand)?;
+    let start_reg = if len == 1 {
+        resolve_expr(program, referenced_tables, operand, resolver)?
+    } else {
+        let start_reg = program.alloc_registers(len);
+        translate_row_value(
+            program,
+            referenced_tables,
+            operand,
+            len,
+            start_reg,
+            resolver,
+        )?;
+        start_reg
+    };
+    resolver.enable_expr_to_reg_cache();
+    for idx in 0..len {
+        let component = row_value_component_expr(operand, idx)?.into_owned();
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(component), start_reg + idx);
+    }
+    Ok(())
 }
 
 /// The expression that `condition` and `next`, a condition that runs after it
