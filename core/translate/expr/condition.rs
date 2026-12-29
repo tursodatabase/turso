@@ -441,8 +441,9 @@ pub(crate) fn translate_jump_if_not_true(
     not_true: BranchOffset,
     resolver: &Resolver,
 ) -> Result<()> {
-    // Both operands of one comparison run in each case. An AND or OR skips an operand that cannot
-    // change the result, which makes no difference only if this operand cannot give an error.
+    // Both operands of one comparison run in each case. With direct jumps, an AND or OR skips an
+    // operand that cannot change the result. [translate_expr] runs such an operand, so a function
+    // call in it can give an error. Thus only an AND or OR without function calls jumps directly.
     let jumps_directly = only_compares_values(condition)
         || match unwrap_parens(condition)? {
             ast::Expr::Binary(_, op, _) => op.is_comparison(),
@@ -480,7 +481,9 @@ pub(crate) fn translate_jump_if_not_true(
 }
 
 /// Whether `condition` only compares columns, literals and parameters, also with AND, OR and NOT.
-/// Such a condition cannot give an error, so a part of it can run too early or not at all.
+/// Its literals and parameters cannot give an error, so they can run before the condition. Only a
+/// virtual column can give an error. As in SQLite, an AND or OR does not read a column that cannot
+/// change its result.
 pub(super) fn only_compares_values(condition: &ast::Expr) -> bool {
     match condition {
         ast::Expr::Parenthesized(exprs) => exprs.len() == 1 && only_compares_values(&exprs[0]),

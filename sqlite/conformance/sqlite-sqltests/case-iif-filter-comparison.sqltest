@@ -89,6 +89,21 @@ expect {
     first
 }
 
+# As in SQLite, an AND or OR does not read a virtual column that cannot change the result. Here the
+# column g gives an error for the first row.
+test case-when-does-not-read-a-virtual-column-with-an-error {
+    CREATE TABLE v(a, b);
+    INSERT INTO v VALUES (0, -9223372036854775808), (1, -5);
+    ALTER TABLE v ADD COLUMN g AS (abs(b));
+    SELECT CASE WHEN a > 0 AND g = 5 THEN 'yes' ELSE 'no' END, iif(a = 0 OR g > 9, 'yes', 'no') FROM v;
+    SELECT count(*) FILTER (WHERE a > 0 AND g = 5) FROM v;
+}
+expect {
+    no|yes
+    yes|no
+    1
+}
+
 @setup rows
 test case-when-comparison-in-trigger {
     CREATE TABLE log(what, old_a);
