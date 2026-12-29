@@ -995,6 +995,7 @@ pub(super) fn translate_alter_table(
                 typer: resolver.catalog.typer_if_any(),
                 search_order: resolver.catalog.search_order(),
                 usage_role: resolver.catalog.usage_role(),
+                column_types: None,
             };
             let mut column = Column::from_definition(
                 &col_def,
@@ -1510,6 +1511,7 @@ pub(super) fn translate_alter_table(
                             typer: resolver.catalog.typer_if_any(),
                             search_order: resolver.catalog.search_order(),
                             usage_role: resolver.catalog.usage_role(),
+                            column_types: None,
                         };
                         let replacement_column =
                             btree.column_for_alter(column_index, &definition, typing)?;

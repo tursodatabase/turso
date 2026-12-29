@@ -685,6 +685,7 @@ fn validate(
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
                 usage_role: resolver.usage_role(),
+                column_types: None,
             },
         )?;
         // PostgreSQL checks the key columns of the constraints before the
@@ -1409,6 +1410,7 @@ fn emit_ctas_insert(
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
             usage_role: resolver.catalog.usage_role(),
+            column_types: None,
         },
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
@@ -1710,6 +1712,7 @@ pub(super) fn translate_create_table(
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
             usage_role: resolver.catalog.usage_role(),
+            column_types: None,
         },
     )?;
     for column in table.columns_mut().iter_mut() {

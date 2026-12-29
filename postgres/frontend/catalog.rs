@@ -694,6 +694,7 @@ impl PostgresDialect {
                     typer: None,
                     search_order: &[],
                     usage_role: &turso_core::UsageRole::none(),
+                    column_types: None,
                 },
             )?;
             if !table.has_rowid {
@@ -731,6 +732,7 @@ impl PostgresDialect {
                         typer: Some(typer),
                         search_order: &[],
                         usage_role: &turso_core::UsageRole::none(),
+                        column_types: None,
                     },
                 )?;
                 // ALTER TABLE edits this text, not a print of the table.

@@ -5683,6 +5683,7 @@ impl BTreeTable {
                         typer: dialect.typer(None),
                         search_order: &[],
                         usage_role: &crate::UsageRole::none(),
+                        column_types: None,
                     },
                 )
             }
@@ -6884,11 +6885,14 @@ pub fn create_table(
             // Issue: https://github.com/tursodatabase/turso/issues/3665
             let mut primary_key_desc_columns_constraint = false;
 
-            for ast::ColumnDefinition {
-                col_name,
-                col_type,
-                constraints,
-            } in columns
+            for (
+                position,
+                ast::ColumnDefinition {
+                    col_name,
+                    col_type,
+                    constraints,
+                },
+            ) in columns.iter().enumerate()
             {
                 let name = col_name.as_str().to_string();
                 // Regular sqlite tables have an integer rowid that uniquely identifies a row.
@@ -6939,6 +6943,7 @@ pub fn create_table(
                 // Type the column first. The constraint loop skips COLLATE for a typed column.
                 let value_type = declared_value_type(
                     col_name.as_str(),
+                    position,
                     col_type.as_ref(),
                     constraints,
                     is_strict,
@@ -7776,6 +7781,11 @@ pub struct ColumnTyping<'a> {
     pub search_order: &'a [NamespaceRef],
     /// The role that needs USAGE on the schema of a qualified type, such as `app` in `app.mood`.
     pub usage_role: &'a crate::UsageRole,
+    /// The type of each column of the table, in the order of the columns, when the caller
+    /// has the types already. The typer then looks up no type name. None when the types
+    /// come from the declarations.
+    /// Example: PostgreSQL stores the id of the type of a column in `pg_attribute.atttypid`.
+    pub column_types: Option<&'a [ast::ValueType]>,
 }
 
 /// Whether a single-column PRIMARY KEY is the rowid. The typer decides for typed columns.
@@ -7794,8 +7804,10 @@ fn primary_key_is_row_id(
 }
 
 /// Returns the dialect type of a declared column, or None in SQLite.
+/// `position` is the position of the column in its table, for [ColumnTyping::column_types].
 fn declared_value_type(
     column: &str,
+    position: usize,
     col_type: Option<&ast::Type>,
     constraints: &[ast::NamedColumnConstraint],
     in_strict_table: bool,
@@ -7809,6 +7821,9 @@ fn declared_value_type(
         return Err(LimboError::NotSupported(
             "a STRICT table with typed columns".to_string(),
         ));
+    }
+    if let Some(types) = typing.column_types {
+        return Ok(Some(types[position]));
     }
     let Some(col_type) = col_type else {
         bail_parse_error!("column \"{column}\" has no type");
@@ -8020,8 +8035,13 @@ impl Column {
         let mut primary_key_order = SortOrder::Asc;
         let mut collation = None;
         // Type the column first. The constraint loop skips COLLATE for a typed column.
+        turso_assert!(
+            typing.column_types.is_none(),
+            "the types of the columns of a table are not for one column definition"
+        );
         let value_type = declared_value_type(
             name,
+            0,
             value.col_type.as_ref(),
             &value.constraints,
             flags.contains(FromDefinitionFlags::InStrictTable),

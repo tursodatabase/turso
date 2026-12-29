@@ -94,6 +94,7 @@ pub(crate) fn typed_columns(schema: &str) -> Vec<Column> {
                 typer: Some(typer),
                 search_order: &[],
                 usage_role: &usage_role,
+                column_types: None,
             };
             Column::from_definition(definition, FromDefinitionFlags::empty(), typing)
                 .unwrap_or_else(|error| {
