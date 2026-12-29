@@ -9807,6 +9807,8 @@ fn parse_schema_sql_for_alter(
     dialect.parse_internal(sql).map(|(cmd, _)| cmd)
 }
 
+/// Each arm is a tail call, so that this function needs no stack frame. The code of the other
+/// functions needs a large one, which costs more than a call of a short scalar function.
 pub(super) fn op_function(
     _program: &Program,
     state: &mut ProgramState,
@@ -9825,24 +9827,43 @@ pub(super) fn op_function(
     );
     let start_reg = *start_reg as usize;
     let dest = *dest as usize;
-    let arg_count = func.arg_count as usize;
-    // The other calls are in functions that are never inlined. Their code needs a large stack
-    // frame, which costs more than a call of a short scalar function.
-    let scalar_func = match &func.func {
+    match &func.func {
         crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
-            return op_turso_version(state, dest, connection, pager)
+            op_turso_version(state, dest, connection, pager)
         }
         #[cfg(feature = "fs")]
         #[cfg(not(target_family = "wasm"))]
         crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
-            return op_load_extension(state, start_reg, connection)
+            op_load_extension(state, start_reg, connection)
         }
         crate::function::Func::Scalar(ScalarFunc::Attach) => {
-            return op_attach(state, start_reg, arg_count, dest, connection)
+            op_attach(state, start_reg, func.arg_count as usize, dest, connection)
         }
-        crate::function::Func::Scalar(scalar_func) => scalar_func,
-        _ => return op_other_function(state, insn, connection, pager),
-    };
+        crate::function::Func::Scalar(scalar_func) => {
+            op_scalar_function(state, insn, scalar_func, connection, pager)
+        }
+        _ => op_other_function(state, insn, connection, pager),
+    }
+}
+
+#[inline(never)]
+fn op_scalar_function(
+    state: &mut ProgramState,
+    insn: &Insn,
+    scalar_func: &ScalarFunc,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        Function {
+            constant_mask: _,
+            func,
+            start_reg,
+            dest,
+        },
+        insn
+    );
+    let start_reg = *start_reg as usize;
     let clock = StatementClock::new(pager.io.as_ref(), &mut state.current_time);
     let context = ScalarFuncContext {
         connection,
@@ -9852,12 +9873,12 @@ pub(super) fn op_function(
         collation: &func.collation,
         pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
     };
-    let args = &state.registers[start_reg..start_reg + arg_count];
+    let args = &state.registers[start_reg..start_reg + func.arg_count as usize];
     let value = connection
         .dialect_ref()
         .call_scalar(&context, scalar_func, args)?;
     value.check_length_limit()?;
-    state.registers.set_value(dest, value);
+    state.registers.set_value(*dest as usize, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
