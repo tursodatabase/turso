@@ -35,6 +35,9 @@ pub struct OpfsInner {
     completions: RefCell<HashMap<u32, Completion>>,
 }
 
+// Shared by the databases of a web worker: JavaScript completes an operation
+// by its number only, so each number is unique in the worker.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     static OPFS: Arc<Opfs> = Arc::new(Opfs::default());
 }

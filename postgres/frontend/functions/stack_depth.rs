@@ -75,6 +75,9 @@ impl Drop for StackDepthGuard {
     }
 }
 
+// The stack belongs to the thread. The guard clears the address when the
+// outermost call ends.
+// ast-grep-ignore: no-thread-local
 thread_local! {
     /// The address of the stack at the outermost call of [check_stack_depth]
     /// whose [StackDepthGuard] is alive. None when there is no such guard.
