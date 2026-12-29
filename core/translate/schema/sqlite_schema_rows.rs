@@ -3,9 +3,10 @@
 use crate::ast;
 use crate::dialect::catalog::{SchemaExpression, StateRows, StoredSchema, StoredSchemaRow};
 use crate::dialect::{
-    AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
-    CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, Dialect, DropIndex,
-    DropSequence, DropTable, DropTrigger, DropView, SchemaStateRow, TableText,
+    AutomaticIndex, Catalog, CatalogCmd, CmdContext, ConstraintIndexName, CreateIndex,
+    CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView,
+    CreateVirtualTable, Dialect, DropIndex, DropSequence, DropTable, DropTrigger, DropView,
+    SchemaStateRow, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Schema, StoredBindFailure, UnbuiltViewsAndIndexes};
@@ -252,29 +253,41 @@ fn emit_create_table_rows(
     emit_automatic_index_rows(
         program,
         resolver,
+        namespace,
         sqlite_schema_cursor_id,
         &stored_name,
         &resolver.mangle_name(namespace, table.name),
+        table.table.constraint_index_name,
         table.automatic_indexes,
     )
 }
 
 /// Writes the sqlite_schema row of each automatic index in `indexes`. Each row
 /// names the table `stored_name`, with the letter case of its CREATE statement.
-/// The index names in `indexes` contain `normalized_stored_name`, and the rows
-/// have `stored_name` in its place.
+/// `naming` says how the table names these indexes. When their names follow
+/// the table, the index names in `indexes` contain `normalized_stored_name`,
+/// and the rows have `stored_name` in its place. When they have the names of
+/// their constraints, the rows have the names with the id of `namespace`, as
+/// the row of each object of a namespace has.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_automatic_index_rows(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
+    namespace: NamespaceRef,
     sqlite_schema_cursor_id: usize,
     stored_name: &str,
     normalized_stored_name: &str,
+    naming: ConstraintIndexName,
     indexes: &[AutomaticIndex],
 ) -> Result<()> {
     for index in indexes {
-        let index_name =
-            renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
-                .expect("an automatic index name starts with the name of its table");
+        let index_name = match naming {
+            ConstraintIndexName::TableAndNumber => {
+                renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
+                    .expect("an automatic index name starts with the name of its table")
+            }
+            ConstraintIndexName::OfConstraint => resolver.mangle_name(namespace, &index.name),
+        };
         emit_schema_entry(
             program,
             resolver,

@@ -687,6 +687,8 @@ impl PostgresDialect {
                 root_page,
                 true,
                 self.ident_rules(),
+                // The engine made the table for itself, with the names of SQLite.
+                turso_core::dialect::ConstraintIndexName::TableAndNumber,
                 ColumnTyping {
                     typer: None,
                     search_order: &[],
@@ -722,6 +724,7 @@ impl PostgresDialect {
                     root_page,
                     true,
                     self.ident_rules(),
+                    self.facts().schema.constraint_index_name,
                     // The stored definition has no session. It qualifies every type
                     // outside pg_catalog.
                     ColumnTyping {

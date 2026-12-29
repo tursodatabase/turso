@@ -2,8 +2,8 @@
 
 use crate::namespace::PUBLIC_NAMESPACE;
 use turso_core::dialect::{
-    CompoundOrderByTerms, DialectFacts, ForeignKeyColumnCountCheck, ForeignKeyFacts,
-    ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
+    CompoundOrderByTerms, ConstraintIndexName, DialectFacts, ForeignKeyColumnCountCheck,
+    ForeignKeyFacts, ForeignKeyOrder, LimitOffsetEvaluation, NameFacts, QueryFacts, SchemaFacts,
     UnchangedChildKeyCheck, UpdateClause, ValueFacts, WriteFacts,
 };
 
@@ -94,5 +94,10 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[(PUBLIC_NAMESPACE, "public")],
         registers_engine_table_modules: false,
         binds_names_at_create: true,
+        // FIXME(pg-constraint-index): PostgreSQL names the index after its constraint. The
+        // frontend still takes the name of SQLite, and finds the index of a constraint by its
+        // key columns. `ConstraintIndexName::OfConstraint` replaces that when the frontend
+        // names each constraint before the engine sees the statement.
+        constraint_index_name: ConstraintIndexName::TableAndNumber,
     },
 };

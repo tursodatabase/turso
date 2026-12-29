@@ -10387,19 +10387,25 @@ fn op_other_function(
                     // as SQLite does (`tbl_name=%Q COLLATE nocase` in
                     // alter.c). Like SQLite, store the new name as the
                     // statement wrote it.
-                    let renamed_autoindex = if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &tbl_name,
-                        &rename_from,
-                    ) {
-                        crate::util::renamed_automatic_index_name(
-                            &normalize_ident(connection.ident_rules(), &name),
-                            &rename_from,
-                            original_rename_to.as_str(),
-                        )
-                    } else {
-                        None
-                    };
+                    // An index with the name of its constraint keeps its
+                    // name.
+                    let renamed_autoindex =
+                        if connection.dialect().facts().schema.constraint_index_name
+                            == crate::dialect::ConstraintIndexName::TableAndNumber
+                            && crate::schema::ident::same(
+                                connection.ident_rules(),
+                                &tbl_name,
+                                &rename_from,
+                            )
+                        {
+                            crate::util::renamed_automatic_index_name(
+                                &normalize_ident(connection.ident_rules(), &name),
+                                &rename_from,
+                                original_rename_to.as_str(),
+                            )
+                        } else {
+                            None
+                        };
                     let new_name = if let Some(index_name) = renamed_autoindex {
                         index_name
                     } else if crate::schema::ident::same(
@@ -16527,6 +16533,7 @@ pub(super) fn op_rename_table(
     // The new name is as the statement wrote it.
     let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
     let dialect = conn.dialect();
+    let constraint_index_name = dialect.facts().schema.constraint_index_name;
     let stored_change = crate::dialect::TableChange::RenameTable {
         from: &mangled_from,
         to: &mangled_to,
@@ -16546,12 +16553,14 @@ pub(super) fn op_rename_table(
                         &normalized_to,
                     );
                 }
-                if let Some(name) = crate::util::renamed_automatic_index_name(
-                    index.name.as_str(),
-                    &mangled_from,
-                    &mangled_to,
-                ) {
-                    index.name = Ident::with_rules(name, index.name.rules());
+                if constraint_index_name == crate::dialect::ConstraintIndexName::TableAndNumber {
+                    if let Some(name) = crate::util::renamed_automatic_index_name(
+                        index.name.as_str(),
+                        &mangled_from,
+                        &mangled_to,
+                    ) {
+                        index.name = Ident::with_rules(name, index.name.rules());
+                    }
                 }
             });
 

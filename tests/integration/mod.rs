@@ -14,6 +14,7 @@ mod checkpoint_write_failure;
 mod common;
 mod conflict_resolution;
 mod connection;
+mod constraint_index_name;
 mod custom_types_removed;
 mod database;
 mod database_leak;
