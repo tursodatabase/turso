@@ -3,7 +3,6 @@ use crate::alloc::{
     ALLOC_ERR_MSG,
 };
 use crate::ast::SortOrder;
-use crate::connection::DeferredFkViolations;
 use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
@@ -1134,7 +1133,6 @@ enum SavepointKind {
 #[derive(Debug, Default)]
 struct Savepoint {
     kind: SavepointKind,
-    deferred_fk_violations: DeferredFkViolations,
     header: DatabaseHeader,
     header_dirty: bool,
     /// Versions CREATED during this savepoint (insert operations).
@@ -1170,7 +1168,6 @@ impl Savepoint {
     fn named(
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: DeferredFkViolations,
         header: DatabaseHeader,
         header_dirty: bool,
         write_set_len_at_begin: usize,
@@ -1180,7 +1177,6 @@ impl Savepoint {
                 name,
                 starts_transaction,
             },
-            deferred_fk_violations,
             header,
             header_dirty,
             write_set_len_at_begin,
@@ -1201,13 +1197,6 @@ impl Savepoint {
         self.deleted_index_versions
             .append(&mut other.deleted_index_versions);
     }
-}
-
-struct SavepointRollbackResult {
-    /// Savepoints that were rolled back, in the order they were created (oldest to newest).
-    rolledback_savepoints: Vec<Savepoint>,
-    /// Deferred FK counter snapshot captured at the target named savepoint.
-    deferred_fk_violations: DeferredFkViolations,
 }
 
 /// The version chains that a transaction wrote, in the order of its first write
@@ -1389,14 +1378,8 @@ impl<A: RowVersionAllocator> Transaction<A> {
     }
 
     /// Begin a new named savepoint. If `starts_transaction` is true, this savepoint represents the
-    /// beginning of an interactive transaction and will be used to track deferred FK violations
-    /// for that transaction.
-    fn begin_named_savepoint(
-        &self,
-        name: String,
-        starts_transaction: bool,
-        deferred_fk_violations: DeferredFkViolations,
-    ) {
+    /// beginning of an interactive transaction.
+    fn begin_named_savepoint(&self, name: String, starts_transaction: bool) {
         let depth = self.savepoint_stack.read().len();
         tracing::debug!(
             "begin_named_savepoint(tx_id={}, depth={}, name={})",
@@ -1410,7 +1393,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
         self.savepoint_stack.write().push(Savepoint::named(
             name,
             starts_transaction,
-            deferred_fk_violations,
             header,
             header_dirty,
             write_set_len,
@@ -1494,9 +1476,8 @@ impl<A: RowVersionAllocator> Transaction<A> {
     }
 
     /// Find the named savepoint to rollback to and pop all savepoints above it. Returns the rolled
-    /// back savepoints and net change in deferred FK violations for undoing changes to transaction
-    /// state.
-    fn rollback_to_named_savepoint(&self, name: &str) -> Option<SavepointRollbackResult> {
+    /// back savepoints, in the order they were created (oldest to newest).
+    fn rollback_to_named_savepoint(&self, name: &str) -> Option<Vec<Savepoint>> {
         let mut savepoints = self.savepoint_stack.write();
         let target_idx = savepoints.iter().rposition(|savepoint| {
             matches!(
@@ -1519,7 +1500,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 ..
             }
         );
-        let deferred_fk_violations = savepoints[target_idx].deferred_fk_violations;
         let header = savepoints[target_idx].header;
         let header_dirty = savepoints[target_idx].header_dirty;
         // The rollback of the drained savepoints shortens the write set to this
@@ -1530,15 +1510,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
         savepoints.push(Savepoint::named(
             target_name,
             starts_transaction,
-            deferred_fk_violations,
             header,
             header_dirty,
             write_set_len_at_begin,
         ));
-        Some(SavepointRollbackResult {
-            rolledback_savepoints: drained,
-            deferred_fk_violations,
-        })
+        Some(drained)
     }
 
     /// Record a version that was created during the current savepoint.
@@ -7660,13 +7636,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tx_id: TxID,
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: DeferredFkViolations,
     ) {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while beginning named savepoint")
         });
-        tx.value()
-            .begin_named_savepoint(name, starts_transaction, deferred_fk_violations);
+        tx.value().begin_named_savepoint(name, starts_transaction);
     }
 
     /// Release the newest savepoint for the transaction.
@@ -7747,29 +7721,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Rolls back to the newest matching named savepoint while keeping that savepoint active.
     ///
-    /// Returns the deferred FK snapshot stored on the named savepoint, or `None` if no matching
-    /// savepoint exists.
-    pub(crate) fn rollback_to_named_savepoint(
-        &self,
-        tx_id: TxID,
-        name: &str,
-    ) -> Result<Option<DeferredFkViolations>> {
+    /// Returns false if there is no savepoint with this name.
+    pub(crate) fn rollback_to_named_savepoint(&self, tx_id: TxID, name: &str) -> Result<bool> {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while rolling back named savepoint")
         });
-        let Some(SavepointRollbackResult {
-            rolledback_savepoints,
-            deferred_fk_violations,
-        }) = tx.value().rollback_to_named_savepoint(name)
-        else {
-            return Ok(None);
+        let Some(rolledback_savepoints) = tx.value().rollback_to_named_savepoint(name) else {
+            return Ok(false);
         };
 
         for savepoint in rolledback_savepoints.into_iter().rev() {
             self.rollback_savepoint_changes(tx_id, savepoint);
         }
 
-        Ok(Some(deferred_fk_violations))
+        Ok(true)
     }
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
