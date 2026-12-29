@@ -209,6 +209,15 @@ impl TypeCatalog {
         self.by_oid.get(&oid)
     }
 
+    /// The pg_type row `oid`, which must exist.
+    fn user_or_builtin(&self, oid: Oid) -> PgType<&str> {
+        match self.by_oid(oid) {
+            Some(stored) => stored.as_ref(),
+            None => *PgType::by_oid(oid)
+                .unwrap_or_else(|| panic!("pg_type has no row with the oid {oid}")),
+        }
+    }
+
     /// Checks that the row types match `classes`: one per relation that needs one,
     /// and none for other relations. A difference is corruption.
     pub(crate) fn check_row_types(&self, classes: &ClassCatalog) -> turso_core::Result<()> {
@@ -462,14 +471,14 @@ fn new_enum_type(name: &str, namespace: Oid, owner: RoleId) -> StoredType {
     }
 }
 
-/// A domain row without its oids yet, as `DefineDomain` makes it. `typmod` is
-/// the base type's modifier.
+/// A domain row without its oids yet, as `DefineDomain` makes it. `declared` has the
+/// modifier of the base type and the collation of the domain.
 fn new_domain_type(
     name: &str,
     namespace: Oid,
     owner: RoleId,
     base: &PgType<&str>,
-    typmod: i32,
+    declared: ast::ValueType,
 ) -> StoredType {
     StoredType {
         oid: 0,
@@ -498,9 +507,9 @@ fn new_domain_type(
         typstorage: base.typstorage,
         typnotnull: false,
         typbasetype: base.oid,
-        typtypmod: typmod,
+        typtypmod: declared.ty.modifier.0,
         typndims: 0,
-        typcollation: base.typcollation,
+        typcollation: declared.collation.0,
         typdefaultbin: None,
         typdefault: None,
         typacl: None,
@@ -1201,7 +1210,7 @@ fn emit_create_domain(
     let PgTypeStmt::CreateDomain {
         base,
         base_text,
-        collate,
+        collation,
         elements,
         ..
     } = crate::session::create_domain_with_resolved_names(ctx.connection, sql)?
@@ -1219,16 +1228,12 @@ fn emit_create_domain(
         "a domain",
         None,
     )?;
-    let base_type = state
+    let typer = state
         .typer()
         .typer()
-        .searching(crate::typer::session_search_path(ctx.connection))
-        .type_of_declaration(&base, None)?;
-    let (base_oid, base_typmod) = (base_type.ty.id.0, base_type.ty.modifier.0);
-    let base_row = match state.types.by_oid(base_oid) {
-        Some(stored) => stored.as_ref(),
-        None => *PgType::by_oid(base_oid).expect("the typer found the base type in pg_type"),
-    };
+        .searching(crate::typer::session_search_path(ctx.connection));
+    let base_type = typer.type_of_declaration(&base, None)?;
+    let base_row = state.types.user_or_builtin(base_type.ty.id.0);
     match base_row.typtype {
         'b' | 'e' | 'd' | 'c' | 'r' | 'm' => {}
         _ => {
@@ -1255,28 +1260,19 @@ fn emit_create_domain(
             None,
         ));
     }
-    state
-        .typer()
-        .typer()
-        .check_type_is_ported(base_oid, |name| {
-            format!("domain \"{domain_name}\" has unsupported base type {name}")
-        })?;
-    if collate {
-        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS text COLLATE "C"`. This
-        // frontend fails with 0A000, because the domain's typcollation, which the typer reads,
-        // is always the base type's.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "CREATE DOMAIN with COLLATE is not supported",
-            None,
-        ));
-    }
+    typer.check_type_is_ported(base_row.oid, |name| {
+        format!("domain \"{domain_name}\" has unsupported base type {name}")
+    })?;
+    let declared = match &collation {
+        Some(collation) => typer.type_with_collation(base_type, collation)?,
+        None => base_type,
+    };
     let mut domain = new_domain_type(
         domain_name,
         typnamespace,
         ctx.connection.current_role(),
         &base_row,
-        base_typmod,
+        declared,
     );
     // The first loop of DefineDomain.
     let mut default_uses = None;
@@ -1381,7 +1377,7 @@ fn emit_create_domain(
         };
         let check = match check {
             Some(condition) => {
-                let expr = domain_check_expr(condition, &domain)?;
+                let expr = domain_check_expr(condition, &domain, &state.types)?;
                 let analyzed = ctx.analyze_new_expression(
                     namespace,
                     turso_core::AnalyzedExpression::DomainCheck,
@@ -1602,7 +1598,7 @@ pub(crate) fn domain_constraints(
         .iter()
         .filter_map(|constraint| {
             let condition = constraint.check.as_deref()?;
-            Some(domain_check_expr(condition, stored).map(|expr| {
+            Some(domain_check_expr(condition, stored, types).map(|expr| {
                 turso_core::dialect::DomainCheck {
                     name: constraint.name.clone(),
                     expr,
@@ -1665,19 +1661,24 @@ fn builtin_domain_constraints(
     })
 }
 
-/// The unbound CHECK condition, with `VALUE` typed as the domain's base type.
+/// The unbound CHECK condition, with `VALUE` typed as the domain's base type. `types` has the
+/// base type when a user made it.
 pub(crate) fn domain_check_expr(
     condition: &str,
     domain: &StoredType,
+    types: &TypeCatalog,
 ) -> turso_core::Result<turso_core::ast::Expr> {
     use turso_core::ast;
     let mut expr = turso_pg_parser::type_stmt::domain_check(condition).map_err(sql_parse_error)?;
+    // domainAddCheckConstraint: VALUE has the collation of the base type, not the one of the
+    // COLLATE clause of the domain.
+    let base_collation = types.user_or_builtin(domain.typbasetype).typcollation;
     let value = ast::Typed::CoerceToDomainValue {
         ty: ast::DialectType {
             id: ast::TypeId(domain.typbasetype),
             modifier: ast::TypeMod(domain.typtypmod),
         },
-        collation: ast::CollationId(domain.typcollation),
+        collation: ast::CollationId(base_collation),
     };
     turso_core::walk_expr_mut(&mut expr, &mut |node: &mut ast::Expr| {
         if matches!(node, ast::Expr::Id(name) if name.as_str() == "value") {
@@ -2144,7 +2145,7 @@ fn refuse_stored_expressions_with_label(
             let Some(condition) = constraint.check.as_deref() else {
                 continue;
             };
-            let condition = domain_check_expr(condition, domain)?;
+            let condition = domain_check_expr(condition, domain, &state.types)?;
             let owner = format!(
                 "constraint {} of domain {}",
                 constraint.name, domain.typname
