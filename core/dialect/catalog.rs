@@ -165,6 +165,10 @@ pub struct StoredSchemaRow<'a> {
     /// The text that the dialect stored for the object. None if it stored none.
     #[keep_visibility("a catalog outside core reads it to build the object")]
     pub definition: Option<&'a str>,
+    /// The id, on the connection that loads the row, of the database whose schema gets the
+    /// object. Databases can have virtual tables of the same name.
+    #[keep_visibility("a catalog outside core reads it to build the object")]
+    pub database_id: usize,
 }
 
 /// The rows of [`Catalog::state_tables`] that [`Catalog::build_schema`] gets.

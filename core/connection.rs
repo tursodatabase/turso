@@ -563,6 +563,9 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// Virtual tables keyed by their id.
+type VirtualTablesById = HashMap<u64, Arc<VirtualTable>>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -777,7 +780,8 @@ pub struct Connection {
     /// SQLite's `db->nVdbeRead`.
     pub(crate) n_active_read_statements: AtomicI32,
     /// How many of `n_active_read_statements` free a b-tree
-    /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
+    /// (`PreparedProgram::destroys_btree`) or destroy a virtual table
+    /// (`PreparedProgram::destroys_virtual_table`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
@@ -788,10 +792,14 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// Track when each virtual table instance is currently in transaction.
+    /// The virtual tables that are in the current transaction, by table id.
     /// None until the first virtual table transaction, because most
     /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    pub(crate) vtab_txn_states: RwLock<Option<Box<VirtualTablesById>>>,
+    /// The table id of each open cursor of this connection on a table of an
+    /// extension module. SQLite counts the same cursors in `sqlite3_vtab.nRef`,
+    /// which also belongs to one connection.
+    pub(crate) open_vtab_cursors: Mutex<Vec<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -1008,6 +1016,7 @@ impl Connection {
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(None),
+            open_vtab_cursors: Mutex::new(Vec::new()),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
@@ -3187,6 +3196,7 @@ impl Connection {
                         table_name,
                         root_page: *root_page,
                         definition: sql.as_deref(),
+                        database_id: crate::MAIN_DB_ID,
                     },
                     &syms,
                     &mut unbuilt,
@@ -5805,7 +5815,10 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    /// The virtual tables that CREATE VIRTUAL TABLE made on this connection,
+    /// by database id and table name. Tables of the same name in different
+    /// databases are different tables.
+    pub(crate) vtabs: Arc<HashMap<(usize, String), Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5834,7 +5847,7 @@ impl Default for SymbolTable {
                 HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
             ),
             collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
-            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+            vtabs: shared_empty_map!(HashMap<(usize, String), Arc<VirtualTable>>),
             vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
             index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
             table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),

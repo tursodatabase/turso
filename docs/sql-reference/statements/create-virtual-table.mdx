@@ -21,13 +21,17 @@ A virtual table delegates row storage and retrieval to a module. The module dete
 
 An INSERT into a writable virtual table reads its rows from `VALUES`, a `SELECT` or `DEFAULT VALUES`, as for an ordinary table. It cannot have an `ON CONFLICT` (UPSERT) clause. Its `RETURNING` clause is computed from the values that the INSERT passes to the module, before the module writes the row, as in SQLite. So `rowid` is `-1` unless the INSERT gives one, `*` leaves out hidden columns, and a subquery does not see the new row. UPDATE and DELETE on a virtual table cannot have a `RETURNING` clause.
 
+A database file that contains a virtual table cannot be attached with [ATTACH DATABASE](/docs/sql-reference/statements/attach-database). ATTACH fails with `Virtual table module not found`, also when the connection has the module. This includes a file in which `CREATE VIRTUAL TABLE schema-name.table-name` created the table while the file was attached.
+
+The same file opens as the main database only if the application registers the module when it opens the database. A module that is loaded with `load_extension()`, such as `csv`, is not available at that time. The open then fails with the same error, and the other tables in the file cannot be read. To use such a module without this limit, create the virtual table in `temp`: Turso does not write it to the database file.
+
 ### Clauses
 
 | Clause | Description |
 |--------|-------------|
-| `IF NOT EXISTS` | Suppresses the error that would occur if a table with the same name already exists. |
-| `schema-name` | The name of the attached database in which to create the virtual table. Defaults to `main`. |
-| `table-name` | The name for the new virtual table. |
+| `IF NOT EXISTS` | Suppresses the error that would occur if a table or view with the same name already exists. |
+| `schema-name` | The database in which to create the virtual table: `main`, `temp` or the name of an attached database. Defaults to `main`. An unknown name is an error. |
+| `table-name` | The name for the new virtual table. A name that starts with `sqlite_` is reserved and is an error. |
 | `module-name` | The name of the module that provides the virtual table implementation. |
 | `module-arguments` | Comma-separated arguments passed to the module, each as the exact text written in the statement. Empty arguments, as in `(a,,b)`, are skipped. The format and meaning of these arguments are module-specific. |
 

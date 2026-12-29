@@ -43,6 +43,7 @@ DROP TABLE [IF EXISTS] [schema-name.]table-name;
   - `changes()` returns the number of rows of the table that the statement deleted.
   - The foreign keys apply to each row in the same order as `DELETE` (the newest child table and key first, as in SQLite).
 - `DROP TABLE` fails with `database table is locked` while any other statement on the same connection that reads the database is running, even one that reads a different table. Finish or reset that statement first. While `DROP TABLE` waits for I/O, a statement that starts reading the database on the same connection fails with the same error.
+- `DROP TABLE` of a virtual table fails with `database table is locked` only while a statement of the same connection that reads that virtual table is running, as in SQLite. A running statement that reads only other tables, or that belongs to another connection, does not stop it.
 
 The PostgreSQL frontend handles foreign keys as PostgreSQL does, whether its foreign key checks are on or off:
 

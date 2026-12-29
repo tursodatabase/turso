@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use turso_core::alloc::TryClone;
 use turso_core::dialect::{Dialect, ScalarFuncContext};
 use turso_core::function::ExternalFunc;
@@ -1450,6 +1450,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
             Some(&format!(
                 "create virtual table reloaded using argument_module{args}"
             )),
+            turso_core::MAIN_DB_ID,
             &conn.syms.read(),
             &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
             &|_| None,
@@ -1787,6 +1788,355 @@ fn view_and_trigger_of_attached_database_do_not_see_a_virtual_table_of_main() {
 }
 
 #[test]
+fn create_virtual_table_writes_to_the_database_that_its_name_names() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(turso_core::DatabaseOpts::new().with_attach(true))
+            .native_module(
+                "rows",
+                VTabKind::VirtualTable,
+                RowsModule {
+                    queue: queue.clone(),
+                    rows: Arc::new(Mutex::new(vec![(1, 4)])),
+                    events: Arc::new(Mutex::new(Vec::new())),
+                    writable: false,
+                },
+            ),
+    );
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    // Like SQLite, the database is checked before the module.
+    for sql in [
+        "CREATE VIRTUAL TABLE nosuch.w USING rows",
+        "CREATE VIRTUAL TABLE nosuch.w USING nosuchmodule",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string().contains("no such database: nosuch"),
+            "{err}"
+        );
+    }
+    conn.execute("CREATE VIRTUAL TABLE temp.w2 USING rows")
+        .unwrap();
+    assert!(query("SELECT name FROM main.sqlite_schema").is_empty());
+    assert_eq!(
+        query("SELECT name FROM temp.sqlite_schema"),
+        vec![vec![Value::build_text("w2")]]
+    );
+    assert_eq!(
+        query("SELECT value FROM temp.w2"),
+        vec![vec![Value::from_i64(4)]]
+    );
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.w2 USING nosuchmodule")
+        .unwrap();
+    let err = conn
+        .execute("CREATE VIRTUAL TABLE temp.w2 USING rows")
+        .unwrap_err();
+    assert!(err.to_string().contains("table w2 already exists"), "{err}");
+
+    conn.execute("ATTACH ':memory:' AS aux").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE aux.v USING rows")
+        .unwrap();
+    assert!(query("SELECT name FROM main.sqlite_schema").is_empty());
+    assert_eq!(
+        query("SELECT name FROM aux.sqlite_schema"),
+        vec![vec![Value::build_text("v")]]
+    );
+    assert_eq!(
+        query("SELECT value FROM aux.v"),
+        vec![vec![Value::from_i64(4)]]
+    );
+    conn.execute("DROP TABLE aux.v").unwrap();
+    assert!(query("SELECT name FROM aux.sqlite_schema").is_empty());
+}
+
+#[test]
+fn create_virtual_table_if_not_exists_creates_a_new_table() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "row_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(vec![(1, 4)])),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    for db in ["main", "temp"] {
+        // The second statement finds the table of the first one.
+        for _ in 0..2 {
+            conn.execute(format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS {db}.fresh USING row_store(a, b)"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            query(&format!("SELECT value FROM {db}.fresh")),
+            vec![vec![Value::from_i64(4)]]
+        );
+        // Like SQLite, the stored text has no IF NOT EXISTS and no schema name.
+        assert_eq!(
+            query(&format!("SELECT sql FROM {db}.sqlite_schema")),
+            vec![vec![Value::build_text(
+                "CREATE VIRTUAL TABLE fresh USING row_store(a, b)\n \
+                 /*fresh(value INTEGER, lower_bound INTEGER HIDDEN)*/"
+            )]]
+        );
+    }
+}
+
+#[test]
+fn create_virtual_table_checks_its_name_as_create_table_does() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE INDEX i ON t(x)").unwrap();
+    conn.execute("CREATE TEMP VIEW tv AS SELECT 1").unwrap();
+
+    // IF NOT EXISTS is satisfied by a view, as it is for CREATE TABLE.
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.tv USING rows")
+        .unwrap();
+    for (sql, message) in [
+        (
+            "CREATE VIRTUAL TABLE temp.tv USING rows",
+            "view tv already exists",
+        ),
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS i USING rows",
+            "there is already an index named i",
+        ),
+        (
+            "CREATE VIRTUAL TABLE sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+        (
+            "CREATE VIRTUAL TABLE temp.sqlite_v USING rows",
+            "reserved for internal use: sqlite_v",
+        ),
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+    assert_eq!(
+        query("SELECT name FROM main.sqlite_schema ORDER BY name"),
+        vec![vec![Value::build_text("i")], vec![Value::build_text("t")]]
+    );
+    assert_eq!(
+        query("SELECT name FROM temp.sqlite_schema"),
+        vec![vec![Value::build_text("tv")]]
+    );
+}
+
+#[test]
+fn virtual_tables_of_the_same_name_in_main_and_temp_are_different_tables() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let module = |rows: Vec<(i64, i64)>, events: &Arc<Mutex<Vec<&'static str>>>| RowsModule {
+        queue: queue.clone(),
+        rows: Arc::new(Mutex::new(rows)),
+        events: events.clone(),
+        writable: true,
+    };
+    let main_events = Arc::new(Mutex::new(Vec::new()));
+    let temp_events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .native_module(
+                "main_rows",
+                VTabKind::VirtualTable,
+                module(vec![(1, 10)], &main_events),
+            )
+            .native_module(
+                "temp_rows",
+                VTabKind::VirtualTable,
+                module(vec![(1, 20)], &temp_events),
+            ),
+    );
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+    conn.execute("CREATE VIRTUAL TABLE w USING main_rows")
+        .unwrap();
+    conn.execute("CREATE VIRTUAL TABLE temp.w USING temp_rows")
+        .unwrap();
+    assert_eq!(
+        query("SELECT value FROM main.w"),
+        vec![vec![Value::from_i64(10)]]
+    );
+    assert_eq!(
+        query("SELECT value FROM temp.w"),
+        vec![vec![Value::from_i64(20)]]
+    );
+
+    // The transaction callbacks of the table in main find that table.
+    query("INSERT INTO main.w(value) VALUES (11)");
+    assert_eq!(*main_events.lock(), vec!["begin", "write", "commit"]);
+
+    // A reload of the schema of main keeps the table of main.
+    conn.db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+        .execute("CREATE TABLE unrelated(x)")
+        .unwrap();
+    assert_eq!(
+        query("SELECT value FROM main.w"),
+        vec![vec![Value::from_i64(10)], vec![Value::from_i64(11)]]
+    );
+
+    conn.execute("DROP TABLE temp.w").unwrap();
+    assert_eq!(temp_events.lock().last(), Some(&"destroy"));
+    assert_eq!(main_events.lock().last(), Some(&"commit"));
+    conn.execute("DROP TABLE main.w").unwrap();
+    assert_eq!(main_events.lock().last(), Some(&"destroy"));
+}
+
+#[test]
+fn schema_reload_connects_the_virtual_table_that_the_stored_row_describes() {
+    // A transaction replaces `v` of the module `first` with a table of `second`.
+    // `other_connection` is whether another connection than the reloading one does it.
+    let value_after_reload = |other_connection: bool, end: &str| {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let module = |value| RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(vec![(1, value)])),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: false,
+        };
+        let conn = connection(
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .native_module("first", VTabKind::VirtualTable, module(10))
+                .native_module("second", VTabKind::VirtualTable, module(20)),
+        );
+        conn.execute("CREATE VIRTUAL TABLE v USING first").unwrap();
+        let writer = if other_connection {
+            conn.db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap()
+        } else {
+            conn.clone()
+        };
+        for sql in [
+            "BEGIN",
+            "DROP TABLE v",
+            "CREATE VIRTUAL TABLE v USING second",
+            end,
+        ] {
+            writer.execute(sql).unwrap();
+        }
+        conn.force_reparse_schema().unwrap();
+        collect(&mut conn.prepare("SELECT value FROM v").unwrap(), &queue)
+    };
+    assert_eq!(
+        [
+            value_after_reload(true, "COMMIT"),
+            value_after_reload(false, "ROLLBACK"),
+        ],
+        [
+            vec![vec![Value::from_i64(20)]],
+            vec![vec![Value::from_i64(10)]],
+        ]
+    );
+}
+
+/// A reload uses the module table that the connection has, because a new one can
+/// lose data that the module keeps in memory.
+#[test]
+fn schema_reload_keeps_the_module_table_of_an_unchanged_virtual_table() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "argument_module",
+        VTabKind::VirtualTable,
+        ArgumentsModule {
+            expected: vec![Value::from_text("a /* c */ b"), Value::from_text("'x,y'")],
+            addresses: None,
+            calls: calls.clone(),
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE v USING argument_module(  a /* c */ b ,, 'x,y' /* d */)")
+        .unwrap();
+    let created = calls.load(Ordering::SeqCst);
+    conn.force_reparse_schema().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), created);
+}
+
+#[test]
+fn drop_table_finds_a_virtual_table_whose_rename_was_rolled_back() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: false,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    for db in ["main", "temp"] {
+        conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING rows"))
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute(format!("ALTER TABLE {db}.v RENAME TO v9"))
+            .unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        // The rollback restores the old name, so DROP TABLE finds the table by it.
+        conn.execute(format!("DROP TABLE {db}.v")).unwrap();
+        assert_eq!(events.lock().last(), Some(&"destroy"));
+        assert!(query(&format!("SELECT name FROM {db}.sqlite_schema")).is_empty());
+    }
+}
+
+#[test]
+fn renamed_virtual_table_can_be_written_and_dropped() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "rows",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), &queue);
+
+    for db in ["main", "temp"] {
+        conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING rows"))
+            .unwrap();
+        conn.execute(format!("ALTER TABLE {db}.v RENAME TO v9"))
+            .unwrap();
+        events.lock().clear();
+        query(&format!("INSERT INTO {db}.v9(value) VALUES (1)"));
+        conn.execute("BEGIN").unwrap();
+        query(&format!("INSERT INTO {db}.v9(value) VALUES (2)"));
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            *events.lock(),
+            vec!["begin", "write", "commit", "begin", "write", "rollback"]
+        );
+        // DROP TABLE finds the table by its new name.
+        conn.execute(format!("DROP TABLE {db}.v9")).unwrap();
+        assert_eq!(events.lock().last(), Some(&"destroy"));
+        assert!(query(&format!("SELECT name FROM {db}.sqlite_schema")).is_empty());
+    }
+}
+
+#[test]
 fn native_cursors_close_at_done_in_explicit_transactions_and_triggers() {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
@@ -1867,6 +2217,256 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(*rows.lock(), vec![(1, 14)]);
     conn.execute("DROP TABLE store").unwrap();
     assert_eq!(events.lock().last(), Some(&"destroy"));
+}
+
+/// DROP TABLE destroys the table of the module at once. When a rollback brings
+/// the table back, its next use connects it to the module again, as in SQLite.
+#[test]
+fn virtual_table_connects_again_after_its_drop_is_rolled_back() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    assert_connects_again_after_rolled_back_drop(&conn, &queue, "native_store");
+    assert_eq!(*events.lock(), vec!["destroy", "begin", "write", "commit"]);
+}
+
+#[test]
+fn drop_table_after_a_rolled_back_drop_destroys_each_module_table_once() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    assert_drop_after_rolled_back_drop_destroys_once(&conn, &queue, "native_store", || {
+        events
+            .lock()
+            .iter()
+            .filter(|event| **event == "destroy")
+            .count()
+    });
+}
+
+/// The restored schema entry has the columns of the first declaration, so it
+/// cannot use a table with other columns.
+#[test]
+fn virtual_table_does_not_connect_again_with_different_columns() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let changed = Arc::new(AtomicBool::new(false));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "changing",
+        VTabKind::VirtualTable,
+        ChangingModule {
+            rows: RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(Vec::new())),
+                events: Arc::new(Mutex::new(Vec::new())),
+                writable: true,
+            },
+            changed: changed.clone(),
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE v USING changing")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE v").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    changed.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let err = conn
+            .prepare("INSERT INTO v(value) VALUES (1)")
+            .unwrap()
+            .step()
+            .unwrap_err();
+        assert!(err.to_string().contains("different columns"), "{err}");
+    }
+    changed.store(false, Ordering::SeqCst);
+    let mut select = conn.prepare("SELECT value FROM v").unwrap();
+    assert!(collect(&mut select, &queue).is_empty());
+}
+
+/// SQLite does not call commit or rollback on a virtual table after it
+/// calls destroy on it in the same transaction.
+#[test]
+fn transaction_end_does_not_call_a_dropped_virtual_table() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+            "native_store",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: rows.clone(),
+                events: events.clone(),
+                writable: true,
+            },
+        ));
+        conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn.prepare("INSERT INTO store(value) VALUES (1)").unwrap();
+        collect(&mut insert, &queue);
+        conn.execute("DROP TABLE store").unwrap();
+        conn.execute(end).unwrap();
+        assert_eq!(*events.lock(), vec!["begin", "write", "destroy"], "{end}");
+    }
+}
+
+/// SQLite refuses to destroy a virtual table that has an open cursor, but an
+/// open statement on another table does not stop the DROP.
+#[test]
+fn drop_table_of_a_virtual_table_fails_while_a_statement_reads_it() {
+    for db in ["main", "temp"] {
+        for in_transaction in [false, true] {
+            let case = format!("{db} {in_transaction}");
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+                "native_store",
+                VTabKind::VirtualTable,
+                RowsModule {
+                    queue: queue.clone(),
+                    rows: Arc::new(Mutex::new(vec![(1, 13), (2, 27)])),
+                    events: events.clone(),
+                    writable: true,
+                },
+            ));
+            conn.execute(format!("CREATE VIRTUAL TABLE {db}.v0 USING native_store"))
+                .unwrap();
+            conn.execute(format!("ALTER TABLE {db}.v0 RENAME TO v"))
+                .unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+            events.lock().clear();
+            let drop_v = format!("DROP TABLE {db}.v");
+            if in_transaction {
+                conn.execute("BEGIN").unwrap();
+            }
+
+            let mut reader = conn.prepare(format!("SELECT value FROM {db}.v")).unwrap();
+            let first = finish(&queue, || {
+                Ok(match reader.step()? {
+                    StepResult::Row => IOResult::Done(reader.row().unwrap().get_value(0).clone()),
+                    StepResult::IO => IOResult::IO(reader.take_io_completions().unwrap()),
+                    other => panic!("unexpected step result {other:?}"),
+                })
+            });
+            assert_eq!(first, Value::from_i64(13), "{case}");
+            let err = conn.execute(&drop_v).unwrap_err();
+            assert!(matches!(err, LimboError::TableLocked), "{case}: {err}");
+            assert!(events.lock().is_empty(), "{case}");
+            assert_eq!(
+                collect(&mut reader, &queue),
+                vec![vec![Value::from_i64(27)]],
+                "{case}"
+            );
+
+            // The first reader is done but not reset, and the second reads another table.
+            let mut other = conn.prepare("SELECT x FROM t").unwrap();
+            assert!(matches!(other.step().unwrap(), StepResult::Row));
+            conn.execute(&drop_v).unwrap();
+            assert_eq!(*events.lock(), vec!["destroy"], "{case}");
+            assert_eq!(
+                collect(&mut other, &queue),
+                vec![vec![Value::from_i64(2)]],
+                "{case}"
+            );
+            if in_transaction {
+                conn.execute("COMMIT").unwrap();
+            }
+            let names = conn
+                .prepare(format!(
+                    "SELECT name FROM {db}.sqlite_schema WHERE name = 'v'"
+                ))
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert!(names.is_empty(), "{case}");
+        }
+    }
+}
+
+/// SQLite counts only the cursors of the connection that runs the DROP. A
+/// reader of another connection keeps its snapshot and reads its other rows.
+#[test]
+fn drop_table_of_a_virtual_table_ignores_the_readers_of_other_connections() {
+    for end in [None, Some("COMMIT"), Some("ROLLBACK")] {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+            "native_store",
+            VTabKind::VirtualTable,
+            RowsModule {
+                queue: queue.clone(),
+                rows: Arc::new(Mutex::new(vec![(1, 13), (2, 27)])),
+                events: events.clone(),
+                writable: true,
+            },
+        ));
+        writer
+            .execute("CREATE VIRTUAL TABLE v USING native_store")
+            .unwrap();
+        let other = writer
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let start_reader = |conn: &Arc<Connection>| {
+            let mut reader = conn.prepare("SELECT value FROM v").unwrap();
+            let first = finish(&queue, || {
+                Ok(match reader.step()? {
+                    StepResult::Row => IOResult::Done(reader.row().unwrap().get_value(0).clone()),
+                    StepResult::IO => IOResult::IO(reader.take_io_completions().unwrap()),
+                    other => panic!("unexpected step result {other:?}"),
+                })
+            });
+            assert_eq!(first, Value::from_i64(13), "{end:?}");
+            reader
+        };
+        let mut other_reader = start_reader(&other);
+
+        // The connection still refuses the DROP for a reader of its own.
+        let own_reader = start_reader(&writer);
+        let err = writer.execute("DROP TABLE v").unwrap_err();
+        assert!(matches!(err, LimboError::TableLocked), "{end:?}: {err}");
+        drop(own_reader);
+
+        if end.is_some() {
+            writer.execute("BEGIN").unwrap();
+        }
+        writer.execute("DROP TABLE v").unwrap();
+        assert_eq!(*events.lock(), vec!["destroy"], "{end:?}");
+        assert_eq!(
+            collect(&mut other_reader, &queue),
+            vec![vec![Value::from_i64(27)]],
+            "{end:?}"
+        );
+        if let Some(end) = end {
+            writer.execute(end).unwrap();
+        }
+        let names = writer
+            .prepare("SELECT name FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(names.is_empty(), end != Some("ROLLBACK"), "{end:?}");
+    }
 }
 
 /// A write to a virtual table needs a statement journal, also for one row,
@@ -2176,6 +2776,11 @@ fn c_table_inserts_with_native_arguments_block_other_writes_and_transaction_end(
             .unwrap(),
         vec![vec![Value::from_i64(43)], vec![Value::from_i64(92)]]
     );
+    assert_connects_again_after_rolled_back_drop(&conn, &queue, "c_store_module");
+    assert_drop_after_rolled_back_drop_destroys_once(&conn, &queue, "c_store_module", || {
+        C_STORE_DESTROYS.with(|count| count.get())
+    });
+    assert_drop_fails_while_a_statement_reads(&conn);
 }
 
 #[test]
@@ -2320,6 +2925,82 @@ fn c_and_native_tables_share_cursor_dispatch() {
             vec![Value::from_i64(2), Value::from_i64(17), Value::from_i64(17),],
         ]
     );
+}
+
+fn assert_drop_fails_while_a_statement_reads(conn: &Arc<Connection>) {
+    conn.execute("CREATE VIRTUAL TABLE read_by_statement USING c_store_module")
+        .unwrap();
+    conn.execute("INSERT INTO read_by_statement VALUES (4), (17)")
+        .unwrap();
+    let destroyed = C_STORE_DESTROYS.get();
+    let mut reader = conn.prepare("SELECT value FROM read_by_statement").unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    let err = conn.execute("DROP TABLE read_by_statement").unwrap_err();
+    assert!(matches!(err, LimboError::TableLocked), "{err}");
+    assert_eq!(C_STORE_DESTROYS.get(), destroyed);
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    assert!(matches!(reader.step().unwrap(), StepResult::Done));
+    // The reader is done but not reset, so it does not stop the DROP.
+    conn.execute("DROP TABLE read_by_statement").unwrap();
+    assert_eq!(C_STORE_DESTROYS.get(), destroyed + 1);
+}
+
+fn assert_connects_again_after_rolled_back_drop(
+    conn: &Arc<Connection>,
+    queue: &Arc<Mutex<Vec<Completion>>>,
+    module: &str,
+) {
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), queue);
+    conn.execute(format!("CREATE VIRTUAL TABLE again USING {module}"))
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP TABLE again").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert!(query("SELECT value FROM again").is_empty());
+    query("INSERT INTO again(value) VALUES (7)");
+    assert_eq!(
+        query("SELECT value FROM again"),
+        vec![vec![Value::from_i64(7)]]
+    );
+}
+
+/// `destroyed` returns how many tables of `module` were destroyed until now.
+fn assert_drop_after_rolled_back_drop_destroys_once(
+    conn: &Arc<Connection>,
+    queue: &Arc<Mutex<Vec<Completion>>>,
+    module: &str,
+    destroyed: impl Fn() -> usize,
+) {
+    let query = |sql: &str| collect(&mut conn.prepare(sql).unwrap(), queue);
+    for db in ["main", "temp"] {
+        for (begin, rollback, end) in [
+            ("BEGIN", "ROLLBACK", None),
+            ("SAVEPOINT s", "ROLLBACK TO s", Some("RELEASE s")),
+        ] {
+            // A use after the rollback creates a second table of the module.
+            for use_again in [false, true] {
+                let case = format!("{db} {module} {rollback} {use_again}");
+                conn.execute(format!("CREATE VIRTUAL TABLE {db}.v USING {module}"))
+                    .unwrap();
+                // CREATE destroys a C table that it makes to read the columns.
+                let before = destroyed();
+                conn.execute(begin).unwrap();
+                conn.execute(format!("DROP TABLE {db}.v")).unwrap();
+                conn.execute(rollback).unwrap();
+                assert_eq!(destroyed() - before, 1, "{case}");
+                if use_again {
+                    query(&format!("SELECT value FROM {db}.v"));
+                }
+                conn.execute(format!("DROP TABLE {db}.v")).unwrap();
+                if let Some(end) = end {
+                    conn.execute(end).unwrap();
+                }
+                assert_eq!(destroyed() - before, 1 + usize::from(use_again), "{case}");
+                let sql = format!("SELECT name FROM {db}.sqlite_schema WHERE name = 'v'");
+                assert!(query(&sql).is_empty(), "{case}");
+            }
+        }
+    }
 }
 
 fn connection(options: OpenOptions) -> Arc<Connection> {
@@ -2631,6 +3312,28 @@ impl VirtualTableModule for RowsModule {
             writable: self.writable,
             before: None,
         })
+    }
+}
+
+/// [`RowsModule`] that declares one more column when `changed` is true.
+#[derive(Debug)]
+struct ChangingModule {
+    rows: RowsModule,
+    changed: Arc<AtomicBool>,
+}
+
+impl VirtualTableModule for ChangingModule {
+    type Table = RowsTable;
+
+    fn schema(&self, args: &[Value]) -> Result<String> {
+        if self.changed.load(Ordering::SeqCst) {
+            return Ok("CREATE TABLE x(value INTEGER, lower_bound INTEGER HIDDEN, more)".into());
+        }
+        self.rows.schema(args)
+    }
+
+    fn create(&self, args: &[Value]) -> Result<Self::Table> {
+        self.rows.create(args)
     }
 }
 
@@ -2967,6 +3670,11 @@ impl VTabModule for CStoreModule {
     }
 }
 
+thread_local! {
+    /// How many times this thread destroyed a [`CStoreTable`].
+    static C_STORE_DESTROYS: Cell<usize> = const { Cell::new(0) };
+}
+
 struct CStoreTable {
     rows: Vec<i64>,
     before: Option<Vec<i64>>,
@@ -3008,6 +3716,11 @@ impl VTable for CStoreTable {
         }
         self.rows.push(args[0].to_integer().unwrap());
         Ok(self.rows.len() as i64)
+    }
+
+    fn destroy(&mut self) -> std::result::Result<(), String> {
+        C_STORE_DESTROYS.with(|count| count.set(count.get() + 1));
+        Ok(())
     }
 }
 

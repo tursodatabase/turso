@@ -2124,6 +2124,8 @@ fn check_key_columns(
     Ok(())
 }
 
+/// The text of the new table for `sqlite_schema`. As in SQLite, it has no
+/// IF NOT EXISTS and no schema name.
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {
     let args = vtab
         .args
@@ -2131,11 +2133,6 @@ fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImp
         .map(|arg| arg.to_string())
         .collect::<Vec<String>>()
         .join(", ");
-    let if_not_exists = if vtab.if_not_exists {
-        "IF NOT EXISTS "
-    } else {
-        ""
-    };
     let module_args = vtab
         .args
         .iter()
@@ -2152,9 +2149,8 @@ fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImp
         "()"
     };
     format!(
-        "CREATE VIRTUAL TABLE {} {} USING {}{}\n /*{}{}*/",
+        "CREATE VIRTUAL TABLE {} USING {}{}\n /*{}{}*/",
         vtab.tbl_name.name.as_ident(),
-        if_not_exists,
         vtab.module_name.as_ident(),
         if args.is_empty() {
             String::new()
@@ -2183,6 +2179,20 @@ pub(super) fn translate_create_virtual_table(
     } = &vtab;
 
     let table_name = tbl_name.name.as_str().to_string();
+    // Like SQLite, the name is checked before the module.
+    let namespace = resolver.resolve_namespace_for_create(tbl_name)?;
+    let database_id = namespace.database_id;
+    let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &table_name);
+    if table_name_is_taken(
+        tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        *if_not_exists,
+        resolver,
+        connection,
+    )? {
+        return Ok(());
+    }
     let module_name_str = module_name.as_str().to_string();
     let args_vec = args.clone();
     let Some(vtab_module) = resolver
@@ -2196,21 +2206,8 @@ pub(super) fn translate_create_virtual_table(
     if !vtab_module.module_kind.eq(&VTabKind::VirtualTable) {
         bail_parse_error!("module {} is not a virtual table", module_name_str);
     };
-    if resolver
-        .schema()
-        .get_table(NamespaceId::ROOT, &table_name)
-        .is_some()
-    {
-        if *if_not_exists {
-            return Ok(());
-        }
-        bail_error!(
-            DuplicateTable,
-            "table {} already exists",
-            crate::util::identifier_token_for_error(&tbl_name.name)
-        );
-    }
 
+    program.begin_write_on_database(database_id, resolver)?;
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
     let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
@@ -2241,9 +2238,10 @@ pub(super) fn translate_create_virtual_table(
         module_name: module_name_reg,
         table_name: table_name_reg,
         args_reg,
+        db: database_id,
     });
     let sql = create_vtable_body_to_str(&vtab, vtab_module.clone());
-    let cmd_context = CmdContext::new(connection, resolver, crate::MAIN_DB_ID);
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
@@ -2254,9 +2252,9 @@ pub(super) fn translate_create_virtual_table(
     )?;
 
     program.emit_insn(Insn::SetCookie {
-        db: crate::MAIN_DB_ID,
+        db: database_id,
         cookie: Cookie::SchemaVersion,
-        value: resolver.schema().schema_version as i32 + 1,
+        value: resolver.with_schema(database_id, |schema| schema.schema_version) as i32 + 1,
         p5: 0,
     });
     // The row of the table has the name as the statement wrote it.
@@ -2264,7 +2262,7 @@ pub(super) fn translate_create_virtual_table(
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
     program.emit_insn(Insn::ParseSchema {
-        db: crate::MAIN_DB_ID,
+        db: database_id,
         where_clause: Some(parse_schema_where_clause),
         trigger_target_database_id: None,
     });

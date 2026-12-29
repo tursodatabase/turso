@@ -1508,13 +1508,7 @@ pub(super) fn op_vopen(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VOpen { cursor_id }, insn);
-    let (_, cursor_type) = program
-        .cursor_ref
-        .get(*cursor_id)
-        .expect("cursor_id should exist in cursor_ref");
-    let CursorType::VirtualTable(virtual_table) = cursor_type else {
-        panic!("VOpen on non-virtual table cursor");
-    };
+    let virtual_table = cursor_virtual_table(program, *cursor_id);
     let slot = state
         .cursors
         .get(*cursor_id)
@@ -1549,6 +1543,7 @@ pub(super) fn op_vcreate(
             module_name,
             table_name,
             args_reg,
+            db,
         },
         insn
     );
@@ -1577,7 +1572,7 @@ pub(super) fn op_vcreate(
         &conn.syms.read(),
     )?;
     {
-        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
+        Arc::make_mut(&mut conn.syms.write().vtabs).insert((*db, table_name), table);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1677,13 +1672,7 @@ pub(super) fn op_vupdate(
         },
         insn
     );
-    let (_, cursor_type) = program
-        .cursor_ref
-        .get(*cursor_id)
-        .expect("cursor_id should exist in cursor_ref");
-    let CursorType::VirtualTable(virtual_table) = cursor_type else {
-        panic!("VUpdate on non-virtual table cursor");
-    };
+    let virtual_table = cursor_virtual_table(program, *cursor_id);
     let allow_dbpage_write = {
         #[cfg(feature = "cli_only")]
         {
@@ -1794,55 +1783,51 @@ pub(super) fn op_vdestroy(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(VDestroy { db: _, table_name }, insn);
-    let conn = connection.clone();
-    {
-        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
-            mark_unlikely();
-            return Err(crate::LimboError::InternalError(
-                "Could not find Virtual Table to Destroy".to_string(),
-            )
-            .into());
-        };
-        vtab.destroy()?;
+    load_insn!(VDestroy { db, table_name }, insn);
+    let Some(vtab) = virtual_table_to_destroy(connection, *db, table_name) else {
+        mark_unlikely();
+        return Err(crate::LimboError::InternalError(
+            "Could not find Virtual Table to Destroy".to_string(),
+        )
+        .into());
+    };
+    Arc::make_mut(&mut connection.syms.write().vtabs).retain(|_, table| table.id() != vtab.id());
+    // The transaction must not call commit or rollback on a destroyed table.
+    // SQLite clears the table in sqlite3VtabCallDestroy for the same reason.
+    if let Some(states) = connection.vtab_txn_states.write().as_deref_mut() {
+        states.remove(&vtab.id());
     }
+    vtab.destroy()?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_vbegin(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VBegin { cursor_id }, insn);
-    let cursor = state.get_cursor(*cursor_id);
-    let cursor = cursor.as_virtual_mut();
-    let vtab_id = cursor
-        .vtab_id()
-        .expect("VBegin on non ext-virtual table cursor");
+    let vtab = cursor_virtual_table(program, *cursor_id);
     let mut states = connection.vtab_txn_states.write();
-    if states.get_or_insert_with(Box::default).insert(vtab_id) {
-        // Only begin a new transaction if one is not already active for this virtual table module
-        let vtabs = &connection.syms.read().vtabs;
-        let vtab = vtabs
-            .iter()
-            .find(|p| p.1.id().eq(&vtab_id))
-            .expect("Could not find virtual table for VBegin");
-        vtab.1.begin()?;
+    let states = states.get_or_insert_with(Box::default);
+    // Only begin a new transaction if one is not already active for this virtual table
+    if let std::collections::hash_map::Entry::Vacant(entry) = states.entry(vtab.id()) {
+        vtab.begin()?;
+        entry.insert(vtab.clone());
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
 pub(super) fn op_vrename(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    connection: &Arc<Connection>,
+    _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -1853,20 +1838,24 @@ pub(super) fn op_vrename(
         insn
     );
     let name = state.registers[*new_name_reg].get_value().to_string();
-    let cursor = state.get_cursor(*cursor_id);
-    let cursor = cursor.as_virtual_mut();
-    let vtabs = &connection.syms.read().vtabs;
-    let vtab = vtabs
-        .iter()
-        .find(|p| {
-            p.1.id().eq(&cursor
-                .vtab_id()
-                .expect("non ext-virtual table used in VRollback"))
-        })
-        .expect("Could not find virtual table for VRollback");
-    vtab.1.rename(&name)?;
+    cursor_virtual_table(program, *cursor_id).rename(&name)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The virtual table that the program opens with the cursor `cursor_id`.
+fn cursor_virtual_table(
+    program: &Program,
+    cursor_id: super::CursorID,
+) -> &Arc<crate::VirtualTable> {
+    let (_, cursor_type) = program
+        .cursor_ref
+        .get(cursor_id)
+        .expect("cursor_id should exist in cursor_ref");
+    let CursorType::VirtualTable(virtual_table) = cursor_type else {
+        panic!("cursor {cursor_id} is not a virtual table cursor");
+    };
+    virtual_table
 }
 
 pub(super) fn op_open_pseudo(
@@ -3384,13 +3373,8 @@ pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
     let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
     };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.commit()?;
+    for (_, vtab) in set.drain() {
+        vtab.commit()?;
     }
     Ok(())
 }
@@ -3661,13 +3645,8 @@ pub(super) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
     let Some(set) = set.as_deref_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
     };
-    let reg = &conn.syms.read().vtabs;
-    for id in set.drain() {
-        let vtab = reg
-            .iter()
-            .find(|(_, vtab)| vtab.id() == id)
-            .expect("vtab must exist");
-        vtab.1.rollback()?;
+    for (_, vtab) in set.drain() {
+        vtab.rollback()?;
     }
     Ok(())
 }
@@ -4168,6 +4147,15 @@ fn op_transaction_inner(
                 // part of its parent's DROP, which already passed these checks.
                 // The counts are released if this instruction fails or returns
                 // busy, so a DROP waiting on a lock does not block readers.
+                //
+                // A virtual table has no b-tree, so only a cursor on the table
+                // itself refuses its DROP, as in SQLite's sqlite3VtabCallDestroy.
+                // A cursor of another connection does not count there either.
+                // This also applies to a nested statement, because a module can
+                // run a DROP of the table that calls it.
+                if program.destroys_virtual_table && destroys_open_virtual_table(program, &conn) {
+                    return Err(LimboError::TableLocked.into());
+                }
                 if !conn.is_nested_stmt() && !state.is_active_read {
                     let other_readers = conn.n_active_read_statements.load(Ordering::SeqCst);
                     let other_destroyers = conn.n_active_destroy_statements.load(Ordering::SeqCst);
@@ -4176,7 +4164,7 @@ fn op_transaction_inner(
                     }
                     conn.n_active_read_statements.fetch_add(1, Ordering::SeqCst);
                     state.is_active_read = true;
-                    if program.destroys_btree {
+                    if program.destroys_btree || program.destroys_virtual_table {
                         conn.n_active_destroy_statements
                             .fetch_add(1, Ordering::SeqCst);
                         state.is_active_destroy = true;
@@ -4721,6 +4709,28 @@ fn op_transaction_inner(
             }
         }
     }
+}
+
+/// Whether a statement of `connection` has a cursor open on a virtual table
+/// that `program` destroys.
+fn destroys_open_virtual_table(program: &Program, connection: &Connection) -> bool {
+    program.insns.iter().any(|insn| match insn {
+        Insn::VDestroy { db, table_name } => virtual_table_to_destroy(connection, *db, table_name)
+            .is_some_and(|vtab| connection.open_vtab_cursors.lock().contains(&vtab.id())),
+        _ => false,
+    })
+}
+
+/// As in SQLite, the table is found by its name in the schema of its
+/// database, because the name can differ from the name that created it.
+fn virtual_table_to_destroy(
+    connection: &Connection,
+    db: usize,
+    table_name: &str,
+) -> Option<Arc<crate::VirtualTable>> {
+    let table =
+        connection.with_schema(db, |schema| schema.get_table(NamespaceId::ROOT, table_name))?;
+    table.virtual_table()
 }
 
 /// The MvStore of database `db` for this statement, like
@@ -14774,6 +14784,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                                 table_name: &row.tbl_name,
                                 root_page: row.root_page,
                                 definition: row.sql.as_deref(),
+                                database_id: db,
                             },
                             &syms,
                             &mut unbuilt,
