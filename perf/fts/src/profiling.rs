@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 
-pub fn start(enabled: bool) -> Result<Option<pprof::ProfilerGuard<'static>>> {
+pub(crate) fn start(enabled: bool) -> Result<Option<pprof::ProfilerGuard<'static>>> {
     if !enabled {
         return Ok(None);
     }
@@ -20,7 +20,10 @@ pub fn start(enabled: bool) -> Result<Option<pprof::ProfilerGuard<'static>>> {
     Ok(Some(builder.build()?))
 }
 
-pub fn finish(profiler: Option<pprof::ProfilerGuard<'static>>, path: Option<&Path>) -> Result<()> {
+pub(crate) fn finish(
+    profiler: Option<pprof::ProfilerGuard<'static>>,
+    path: Option<&Path>,
+) -> Result<()> {
     let Some(profiler) = profiler else {
         assert!(path.is_none());
         return Ok(());

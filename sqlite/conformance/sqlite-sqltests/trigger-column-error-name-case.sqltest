@@ -1,0 +1,47 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# A trigger that reads a column that its table does not have fails with an
+# error that names the column as the trigger writes it, as SQLite does.
+#
+# The runner matches an error pattern without case. Each pattern starts with
+# (?-i), which makes the match exact.
+
+test trigger-body-new-column-error-keeps-name-case {
+    CREATE TABLE t(a);
+    CREATE TABLE u(b);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (NEW.Foo); END;
+    INSERT INTO t VALUES (1);
+}
+expect error {
+    (?-i)no such column: NEW\.Foo
+}
+
+test trigger-body-old-column-error-keeps-name-case {
+    CREATE TABLE t(a);
+    CREATE TABLE u(b);
+    INSERT INTO t VALUES (1);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN UPDATE u SET b = Old.Bar; END;
+    DELETE FROM t;
+}
+expect error {
+    (?-i)no such column: Old\.Bar
+}
+
+test trigger-when-new-column-error-keeps-name-case {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN New.Bar > 0 BEGIN SELECT 1; END;
+    INSERT INTO t VALUES (1);
+}
+expect error {
+    (?-i)no such column: New\.Bar
+}
+
+test trigger-when-unqualified-column-error-keeps-name-case {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN A > 0 BEGIN SELECT 1; END;
+    INSERT INTO t VALUES (1);
+}
+expect error {
+    (?-i)no such column: A
+}

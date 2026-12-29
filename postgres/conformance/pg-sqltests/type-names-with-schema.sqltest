@@ -1,0 +1,117 @@
+# A type name with a schema names the type of that schema only
+# (LookupTypeName calls LookupExplicitNamespace). The search path is not
+# used for it.
+
+@database :memory:
+
+test type-name-in-pg-catalog {
+    SELECT '1'::pg_catalog.int4, '{1}'::pg_catalog.int4[];
+}
+expect {
+    1|{1}
+}
+
+test type-name-in-a-schema-that-does-not-exist-fails {
+    SELECT '1'::nos.int4;
+}
+expect error {
+    schema "nos" does not exist
+}
+
+test type-name-of-a-built-in-type-in-public-fails {
+    SELECT '1'::public.int4;
+}
+expect error {
+    type "public.int4" does not exist
+}
+
+test array-type-name-of-a-built-in-type-in-public-fails {
+    SELECT '1'::public.int4[];
+}
+expect error {
+    type "public.int4\[\]" does not exist
+}
+
+test column-type-in-a-schema-that-does-not-exist-fails {
+    CREATE TABLE t (a nos.int4);
+}
+expect error {
+    schema "nos" does not exist
+}
+
+setup moods_in_a_schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy');
+}
+
+@setup moods_in_a_schema
+test type-name-in-a-schema-that-is-not-on-the-path {
+    SELECT 'ok'::s.mood, 'happy'::s.mood > 'sad';
+}
+expect {
+    ok|t
+}
+
+@setup moods_in_a_schema
+test type-name-without-the-schema-that-is-not-on-the-path-fails {
+    SELECT 'ok'::mood;
+}
+expect error {
+    type "mood" does not exist
+}
+
+# The stored text of a table names a type of a user with its schema, so a
+# rename of the type or of its schema is refused while tursopg has no
+# pg_depend.
+setup a_table_of_moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (m mood);
+}
+
+@compat-gap "syntax:alter-type"
+@setup a_table_of_moods
+test rename-of-a-type-that-a-table-uses {
+    ALTER TYPE mood RENAME TO feeling;
+    SELECT m FROM t;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+@setup a_table_of_moods
+test move-of-a-type-that-a-table-uses-to-another-schema {
+    CREATE SCHEMA s;
+    ALTER TYPE mood SET SCHEMA s;
+    SELECT m FROM t;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-schema"
+@setup a_table_of_moods
+test rename-of-the-schema-of-a-type-that-a-table-uses {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red');
+    CREATE TABLE u (c s.color);
+    ALTER SCHEMA s RENAME TO s2;
+    SELECT c FROM u;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test drop-schema-cascade-drops-the-types-of-the-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('a');
+    CREATE TABLE s.t (c s.color);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('color', '_color');
+}
+expect {
+    0
+}

@@ -25,13 +25,13 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Engine {
+enum Engine {
     Sqlite,
     Turso,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum TxnMode {
+enum TxnMode {
     /// WAL journal, one writer at a time, started with `BEGIN IMMEDIATE`.
     Immediate,
     /// MVCC journal with `BEGIN CONCURRENT` and passive checkpointing.
@@ -48,7 +48,7 @@ impl TxnMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Arrivals {
+enum Arrivals {
     /// Exponential gaps between arrivals, a Poisson process at the rate. No
     /// period of its own, so it cannot line up with anything periodic in the
     /// engine, such as SQLite's millisecond busy-handler sleeps.
@@ -58,7 +58,7 @@ pub enum Arrivals {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CheckpointMode {
+enum CheckpointMode {
     /// Checkpoint without blocking other connections. Row versions already
     /// written to the B-tree stay in memory until a later GC pass.
     Passive,
@@ -219,46 +219,46 @@ const DEFAULT_IO: &str = "io_uring";
 const DEFAULT_IO: &str = "syscall";
 
 /// One transaction's latency, split into the phases a writer goes through.
-pub struct Sample {
+struct Sample {
     /// When the transaction was due, from the start of the run.
-    pub scheduled_ns: u64,
+    scheduled_ns: u64,
     /// True during warmup. Kept so the start of a run can be looked at; left
     /// out of every summary and plot.
-    pub warmup: bool,
+    warmup: bool,
     /// How many times the transaction had to start over on a stale snapshot.
-    pub restarts: u32,
+    restarts: u32,
     /// From the scheduled arrival to the moment a connection picked it up. This
     /// is the backlog: transactions queued behind a database that is busy.
-    pub queue_ns: u64,
+    queue_ns: u64,
     /// How long `BEGIN` took. For a blocking writer this is the wait for the
     /// write lock.
-    pub begin_ns: u64,
-    pub work_ns: u64,
-    pub commit_ns: u64,
+    begin_ns: u64,
+    work_ns: u64,
+    commit_ns: u64,
     /// Scheduled arrival to successful `COMMIT`, which is what a caller waits.
-    pub total_ns: u64,
+    total_ns: u64,
 }
 
-pub struct Config {
-    pub db_path: String,
-    pub connections: usize,
-    pub batch_size: usize,
-    pub warmup: Duration,
-    pub duration: Duration,
-    pub timeout: Duration,
-    pub mode: TxnMode,
+struct Config {
+    db_path: String,
+    connections: usize,
+    batch_size: usize,
+    warmup: Duration,
+    duration: Duration,
+    timeout: Duration,
+    mode: TxnMode,
     /// Turso IO backend name, as accepted by `turso::Builder::with_io`.
-    pub io: String,
-    pub checkpoint_mode: CheckpointMode,
-    pub mvcc_checkpoint_threshold: Option<i64>,
+    io: String,
+    checkpoint_mode: CheckpointMode,
+    mvcc_checkpoint_threshold: Option<i64>,
     /// Interval of the separate checkpointer connection, or `None` to let
     /// the writer auto-checkpoint on its commit path.
-    pub checkpointer: Option<Duration>,
-    pub group_commit: bool,
-    pub rate: f64,
-    pub arrivals: Arrivals,
-    pub seed: u64,
-    pub max_overrun: f64,
+    checkpointer: Option<Duration>,
+    group_commit: bool,
+    rate: f64,
+    arrivals: Arrivals,
+    seed: u64,
+    max_overrun: f64,
 }
 
 impl Config {
@@ -268,20 +268,20 @@ impl Config {
 }
 
 /// What one engine's run produced.
-pub struct Run {
-    pub per_thread: Vec<Vec<Sample>>,
+struct Run {
+    per_thread: Vec<Vec<Sample>>,
     /// True if the run was cut short because the database fell too far behind.
-    pub overran: bool,
+    overran: bool,
     /// Wall time from the first scheduled arrival to the last commit.
-    pub elapsed: Duration,
+    elapsed: Duration,
     /// Every run of the separate checkpointer. Empty without `--checkpointer`.
-    pub checkpoints: Vec<Checkpoint>,
+    checkpoints: Vec<Checkpoint>,
 }
 
-pub struct Checkpoint {
+struct Checkpoint {
     /// When it started, from the start of the run.
-    pub at: Duration,
-    pub took: Duration,
+    at: Duration,
+    took: Duration,
 }
 
 /// Hands out transaction slots from a schedule shared by every connection.
@@ -289,7 +289,7 @@ pub struct Checkpoint {
 /// The schedule is fixed before the run starts: slot `k` is due at
 /// `start + due[k]` whether or not anyone is free to run it, and a connection
 /// that takes its slot late carries that lateness into the sample.
-pub struct Pacer {
+struct Pacer {
     start: OnceLock<Instant>,
     due: Vec<Duration>,
     warmup: Duration,
@@ -298,17 +298,17 @@ pub struct Pacer {
     overran: AtomicBool,
 }
 
-pub struct Arrival {
+struct Arrival {
     /// When this transaction was supposed to start.
-    pub scheduled: Instant,
+    scheduled: Instant,
     /// The same, from the start of the run.
-    pub offset: Duration,
+    offset: Duration,
     /// True during warmup.
-    pub warmup: bool,
+    warmup: bool,
 }
 
 impl Pacer {
-    pub fn new(config: &Config) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
             start: OnceLock::new(),
             due: schedule(config),
@@ -322,16 +322,16 @@ impl Pacer {
     /// The clock starts when the first connection asks for work, which is
     /// after every connection is open and prepared, so setup does not eat into
     /// the first slots.
-    pub fn started_at(&self) -> Instant {
+    fn started_at(&self) -> Instant {
         *self.start.get_or_init(Instant::now)
     }
 
-    pub fn elapsed(&self) -> Duration {
+    fn elapsed(&self) -> Duration {
         self.start.get().map(Instant::elapsed).unwrap_or_default()
     }
 
     /// The next transaction to run, or `None` once the run is over.
-    pub fn next(&self) -> Option<Arrival> {
+    fn next(&self) -> Option<Arrival> {
         let start = self.started_at();
         if start.elapsed() >= self.wall_deadline {
             self.overran.store(true, Ordering::Relaxed);
@@ -346,7 +346,7 @@ impl Pacer {
         })
     }
 
-    pub fn overran(&self) -> bool {
+    fn overran(&self) -> bool {
         self.overran.load(Ordering::Relaxed)
     }
 }
@@ -391,7 +391,7 @@ impl SplitMix64 {
 /// Waits until `deadline`, spinning over the last stretch. Thread sleeps land
 /// within a millisecond or so of where they were aimed, which is wider than a
 /// fast commit and would show up as latency the database never caused.
-pub fn wait_until(deadline: Instant) {
+fn wait_until(deadline: Instant) {
     const SPIN: Duration = Duration::from_micros(300);
     let now = Instant::now();
     if deadline <= now {
@@ -404,7 +404,7 @@ pub fn wait_until(deadline: Instant) {
     spin_until(deadline);
 }
 
-pub fn spin_until(deadline: Instant) {
+fn spin_until(deadline: Instant) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }

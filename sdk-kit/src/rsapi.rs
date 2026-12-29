@@ -743,11 +743,11 @@ impl From<Box<LimboError>> for TursoError {
 impl From<LimboError> for TursoError {
     fn from(value: LimboError) -> Self {
         match value {
-            // A Raise is a constraint error that carries its own conflict
-            // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
             LimboError::ForeignKeyConstraint(e) | LimboError::Constraint(e) => {
                 TursoError::Constraint(e)
             }
+            // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
+            // reports it as SQLITE_CONSTRAINT.
             LimboError::Raise(_, e) => TursoError::Constraint(e.to_string()),
             LimboError::ConstraintViolation(violation) => TursoError::Constraint(violation.message),
             e if e.is_constraint_failure() => TursoError::Constraint(e.to_string()),
@@ -1160,16 +1160,25 @@ struct CachedStatement {
 #[derive(Clone)]
 pub struct TursoConnection {
     async_io: bool,
-    concurrent_guard: Arc<ConcurrentGuard>,
     connection: Arc<Connection>,
     sync_busy: Option<Arc<SyncBusyGate>>,
-    cached_statements: Arc<Mutex<HashMap<String, Arc<CachedStatement>>>>,
+    shared: Arc<ConnectionShared>,
+}
+
+/// The state that a [TursoConnection] shares with its clones and its
+/// statements. One `Arc` holds all of it, so that a new connection makes one
+/// allocation for it and a statement keeps one reference to it.
+struct ConnectionShared {
+    /// Guards against concurrent use of the connection. All statements of the
+    /// connection use it, because they all change the state of one `Connection`.
+    concurrent_guard: ConcurrentGuard,
+    cached_statements: Mutex<HashMap<String, Arc<CachedStatement>>>,
     /// Weak refs to every statement handle created by this connection, keyed
     /// by a monotonic ID. Statements remove themselves on drop, so this map
     /// only ever contains live entries. `close()` upgrades each remaining
     /// handle and sets it to `None` to release `Arc<Connection>` → `Arc<Database>`.
-    stmts: StmtRegistry,
-    next_stmt_id: Arc<AtomicUsize>,
+    stmts: Mutex<HashMap<usize, Weak<Mutex<Option<Statement>>>>>,
+    next_stmt_id: AtomicUsize,
 }
 
 impl TursoConnection {
@@ -1186,10 +1195,12 @@ impl TursoConnection {
             async_io: config.async_io,
             connection,
             sync_busy,
-            concurrent_guard: Arc::new(ConcurrentGuard::new()),
-            cached_statements: Arc::new(Mutex::new(HashMap::new())),
-            stmts: Arc::new(Mutex::new(HashMap::new())),
-            next_stmt_id: Arc::new(AtomicUsize::new(0)),
+            shared: Arc::new(ConnectionShared {
+                concurrent_guard: ConcurrentGuard::new(),
+                cached_statements: Mutex::new(HashMap::new()),
+                stmts: Mutex::new(HashMap::new()),
+                next_stmt_id: AtomicUsize::new(0),
+            }),
         })
     }
 
@@ -1376,7 +1387,7 @@ impl TursoConnection {
         let sql_str = sql.as_ref();
 
         // Check if we have a cached version
-        if let Some(cached) = self.cached_statements.lock().unwrap().get(sql_str) {
+        if let Some(cached) = self.shared.cached_statements.lock().unwrap().get(sql_str) {
             if cached.program.is_compatible_with(&self.connection) {
                 let program = turso_core::Program::from_prepared(cached.program.clone());
                 let statement = Statement::new(
@@ -1401,7 +1412,8 @@ impl TursoConnection {
             program: statement.get_program().prepared().clone(),
             query_mode: statement.get_query_mode(),
         });
-        self.cached_statements
+        self.shared
+            .cached_statements
             .lock()
             .unwrap()
             .insert(sql_str.to_string(), cached);
@@ -1435,7 +1447,7 @@ impl TursoConnection {
         // Statement → Program → Arc<Connection> → Arc<Database>.
         // Without this, un-finalized statements keep the Database alive in
         // DATABASE_MANAGER, causing stale databases after file renames.
-        let mut stmts = self.stmts.lock().unwrap();
+        let mut stmts = self.shared.stmts.lock().unwrap();
         for (_id, weak) in stmts.drain() {
             if let Some(handle) = weak.upgrade() {
                 // Setting to None drops the turso_core::Statement,
@@ -1489,22 +1501,21 @@ impl TursoConnection {
 
     /// Wrap a prepared statement of this connection and register its handle.
     /// The statement removes itself from the registry on drop via its
-    /// `stmt_id` + `stmts` ref. All statements of the connection share its
-    /// `concurrent_guard`, because they all change the state of one `Connection`.
+    /// `stmt_id` and its reference to the shared state of the connection.
     fn new_statement(&self, statement: Statement) -> Box<TursoStatement> {
         let handle: StatementHandle = Arc::new(Mutex::new(Some(statement)));
-        let stmt_id = self.next_stmt_id.fetch_add(1, Ordering::Relaxed);
-        self.stmts
+        let stmt_id = self.shared.next_stmt_id.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .stmts
             .lock()
             .unwrap()
             .insert(stmt_id, Arc::downgrade(&handle));
         Box::new(TursoStatement {
             async_io: self.async_io,
-            concurrent_guard: self.concurrent_guard.clone(),
             sync_busy: self.sync_busy.clone(),
             handle,
             stmt_id,
-            stmts: self.stmts.clone(),
+            shared: self.shared.clone(),
         })
     }
 }
@@ -1512,8 +1523,7 @@ impl TursoConnection {
 /// Shared ownership of a `turso_core::Statement` that can be explicitly finalized.
 /// When the inner `Option` is set to `None`, the statement is considered finalized
 /// and all operations on it will return errors / defaults.
-pub(crate) type StatementHandle = Arc<Mutex<Option<Statement>>>;
-type StmtRegistry = Arc<Mutex<HashMap<usize, Weak<Mutex<Option<Statement>>>>>>;
+type StatementHandle = Arc<Mutex<Option<Statement>>>;
 
 const FINALIZED_ERR: &str = "statement has been finalized";
 
@@ -1554,19 +1564,18 @@ fn step_inner(
 
 pub struct TursoStatement {
     async_io: bool,
-    concurrent_guard: Arc<ConcurrentGuard>,
     sync_busy: Option<Arc<SyncBusyGate>>,
     pub(crate) handle: StatementHandle,
     stmt_id: usize,
-    stmts: StmtRegistry,
+    shared: Arc<ConnectionShared>,
 }
 
 impl Drop for TursoStatement {
     fn drop(&mut self) {
-        self.stmts.lock().unwrap().remove(&self.stmt_id);
+        self.shared.stmts.lock().unwrap().remove(&self.stmt_id);
         let statement = self.handle.lock().unwrap().take();
         if let Some(statement) = statement {
-            self.concurrent_guard.drop_statement(statement);
+            self.shared.concurrent_guard.drop_statement(statement);
         }
     }
 }
@@ -1661,8 +1670,8 @@ impl TursoStatement {
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress
     #[inline]
     pub fn step(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
+        let shared = self.shared.clone();
+        let _guard = shared.concurrent_guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()
@@ -1677,8 +1686,8 @@ impl TursoStatement {
     /// method returns [TursoStatusCode::Done] if execution completed
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress
     pub fn execute(&mut self, waker: Option<&Waker>) -> Result<TursoExecutionResult, TursoError> {
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
+        let shared = self.shared.clone();
+        let _guard = shared.concurrent_guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()
@@ -1777,28 +1786,11 @@ impl TursoStatement {
         stmt.get_column_decltype(index)
     }
 
-    /// Returns rich type information for the column at `index`.
-    ///
-    /// Wraps [`turso_core::Statement::get_column_type_info`]. Returns `None`
-    /// when the statement has been finalized, when the index is out of
-    /// bounds, when the connection does not have the experimental custom-
-    /// types feature enabled (the underlying call errors and we surface that
-    /// as "no info"; the C ABI has no error channel), when the statement is
-    /// in EXPLAIN mode, or when the expression behind the column has no
-    /// determined affinity.
-    pub fn column_type_info(&self, index: usize) -> Option<turso_core::ColumnTypeInfo> {
-        let handle = self.handle.lock().unwrap();
-        let stmt = handle.as_ref()?;
-        if index >= stmt.num_columns() {
-            return None;
-        }
-        stmt.get_column_type_info(index).ok().flatten()
-    }
     /// finalize statement execution
     /// this method must be called in the end of statement execution (either successfull or not)
     pub fn finalize(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
+        let shared = self.shared.clone();
+        let _guard = shared.concurrent_guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
         if let Some(stmt) = handle.as_mut() {
             // Finish a statement only after it has returned a row, so that an
@@ -1819,8 +1811,8 @@ impl TursoStatement {
     /// reset internal statement state and bindings
     pub fn reset(&mut self) -> Result<(), TursoError> {
         // Resetting a running statement can roll back the transaction of the connection.
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
+        let shared = self.shared.clone();
+        let _guard = shared.concurrent_guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()
@@ -2317,7 +2309,7 @@ mod tests {
         ];
         for mut stmt in statements {
             // Another thread that uses the connection holds the guard during its call.
-            let token = conn.concurrent_guard.try_use().unwrap();
+            let token = conn.shared.concurrent_guard.try_use().unwrap();
             assert!(matches!(stmt.step(None), Err(TursoError::Misuse(_))));
             assert!(matches!(stmt.execute(None), Err(TursoError::Misuse(_))));
             assert!(matches!(stmt.reset(), Err(TursoError::Misuse(_))));
@@ -2355,7 +2347,7 @@ mod tests {
 
         // Another thread that uses the connection holds the guard during its call. It can
         // wait for the dropping thread, for example for the Python GIL, so drop must not wait.
-        let token = conn.concurrent_guard.try_use().unwrap();
+        let token = conn.shared.concurrent_guard.try_use().unwrap();
         let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             drop(stmt);

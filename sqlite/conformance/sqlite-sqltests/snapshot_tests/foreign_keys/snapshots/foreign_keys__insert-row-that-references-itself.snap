@@ -1,0 +1,55 @@
+---
+source: foreign_keys.sqltest
+expression: INSERT INTO tree VALUES (1, 'a', 'a');
+info:
+  statement_type: INSERT
+  tables:
+  - tree
+  setup_blocks:
+  - schema
+  database: ':memory:'
+---
+QUERY PLAN
+
+
+BYTECODE
+addr  opcode         p1  p2  p3  p4                             p5  comment
+   0  Init            0  37   0                                  0  Start at 37
+   1  OpenWrite       1  16   0                                  0  root=16; iDb=0
+   2  OpenWrite       0  17   0                                  0  root=17; iDb=0
+   3  Integer         1   2   0                                  0  r[2]=1
+   4  SoftNull        3   0   0                                  0
+   5  String8         0   4   0  a                               0  r[4]='a'
+   6  String8         0   5   0  a                               0  r[5]='a'
+   7  NotNull         2   9   0                                  0  r[2]!=NULL -> goto 9
+   8  Goto            0  11   0                                  0
+   9  MustBeInt       2   0   0                                  0
+  10  Goto            0  12   0                                  0
+  11  NewRowid        1   2   0                                  0  r[2]=rowid
+  12  Affinity        3   3   0                                  0  r[3..6] = D, B, B
+  13  NotExists       1  15   2                                  0
+  14  Halt         1555   0   0  tree.id                         0  ABORT
+  15  Copy            4   7   0                                  0  r[7]=r[4]
+  16  Copy            2   8   0                                  0  r[8]=r[2]
+  17  NoConflict      0  19   7  1                               0  key=r[7..7]
+  18  Halt         2067   0   0  tree.k                          0  ABORT
+  19  MakeRecord      3   3   6                                  0  r[6]=mkrec(r[3..5])
+  20  IsNull          5  31   0                                  0  if (r[5]==NULL) goto 31
+  21  Ne              5   4  23  Binary                          0  if r[5]!=r[4] goto 23
+  22  Goto            0  31   0                                  0
+  23  OpenRead        2  17   0  k(2,B)                          0  =sqlite_autoindex_tree_1, root=17, iDb=0
+  24  Copy            5   9   0                                  0  r[9]=r[5]
+  25  Affinity        9   1   0                                  0  r[9..10] = B
+  26  Found           2  29   9                                  0  if found goto 29
+  27  Halt          787   0   0  FOREIGN KEY constraint failed   0  ABORT
+  28  Goto            0  29   0                                  0
+  29  Close           2   0   0                                  0
+  30  Goto            0  31   0                                  0
+  31  MakeRecord      7   2  10                                  0  r[10]=mkrec(r[7..8]); for sqlite_autoindex_tree_1
+  32  IdxInsert       0  10   7                                  6  key=r[10]
+  33  Insert          1   6   2  tree                            8  intkey=r[2] data=r[6]
+  34  Goto            0  35   0                                  0
+  35  Goto            0  36   0                                  0
+  36  Halt            0   0   0                                  0
+  37  Transaction     0   2  12                                  0  iDb=0 tx_mode=Write
+  38  Goto            0   1   0                                  0

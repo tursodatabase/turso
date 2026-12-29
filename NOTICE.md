@@ -17,6 +17,16 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on smallvec, distributed by the Servo Project Developers:
+
+* License: licenses/bindings/rust/smallvec-mit-license.md (MIT License)
+* Homepage: https://github.com/servo/rust-smallvec
+
+This project depends on compact_str, distributed by Parker Timmerman:
+
+* License: licenses/ast/compact_str-mit-license.md (MIT License)
+* Homepage: https://github.com/ParkMyCar/compact_str
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
@@ -54,6 +64,11 @@ This project depends on libm, distributed by the rust-lang project:
 * License: licenses/extensions/libm-apache-license.md (Apache License v2.0)
 * License: licenses/extensions/libm-mit-license.md (MIT License)
 * Homepage: https://github.com/rust-lang/libm
+
+This project depends on memchr, distributed by Andrew Gallant:
+
+* License: licenses/core/memchr-mit-license.md (MIT License)
+* Homepage: https://github.com/BurntSushi/memchr
 
 This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`), distributed by the Crossbeam project developers:
 
@@ -142,6 +157,13 @@ generated from those two files:
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/
 
+postgres/tz/upstream/tzdata.zi is copied from the src/timezone/data directory
+of the PostgreSQL source tree. It is the time zone database of the IANA, which
+is in the public domain. postgres/tz/zones.bin is built from it:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
 The numeric type in core/numeric/decimal.rs and core/numeric/decimal/ is a
 port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
 
@@ -150,10 +172,27 @@ port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
 
 The PostgreSQL frontend vendors the default bool, integer, float, and bytea
 text-formatting routines from pgwire 0.36.3 in
-postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
+postgres/frontend/text/pgwire_text.rs, with local buffer and API adaptations:
 
 * License: licenses/pgwire-mit-license.md (MIT License)
 * Homepage: https://github.com/sunng87/pgwire
+
+postgres/parser/pg_query is a copy of pg_query, distributed by pganalyze, from our
+fork tursodatabase/pg_query.rs. It contains libpg_query, distributed by pganalyze,
+which contains parts of the source code of PostgreSQL 18.7. libpg_query contains
+upb with utf8_range, distributed by Google, and xxHash, distributed by Yann
+Collet. postgres/parser/pg_query/VENDORED.md lists the changes to these files:
+
+* License: licenses/pg_query-mit-license.md (MIT License)
+* License: licenses/libpg_query-bsd-license.md (BSD 3-Clause License)
+* License: licenses/postgres-license.md (PostgreSQL License)
+* License: licenses/upb-bsd-license.md (BSD 3-Clause License)
+* License: licenses/utf8_range-mit-license.md (MIT License)
+* License: licenses/xxhash-bsd-license.md (BSD 2-Clause License)
+* Homepage: https://github.com/pganalyze/pg_query.rs
+* Homepage: https://github.com/pganalyze/libpg_query
+* Homepage: https://github.com/protocolbuffers/protobuf
+* Homepage: https://github.com/Cyan4973/xxHash
 
 The PostgreSQL frontend depends on hex, distributed by its authors:
 
@@ -164,3 +203,8 @@ The PostgreSQL frontend depends on Ryū, distributed by its authors:
 
 * License: licenses/ryu-boost-license.md (Boost Software License 1.0)
 * Homepage: https://github.com/dtolnay/ryu
+
+The PostgreSQL frontend depends on postgres-types, distributed by the rust-postgres project:
+
+* License: licenses/postgres-types-mit-license.md (MIT License)
+* Homepage: https://github.com/sfackler/rust-postgres

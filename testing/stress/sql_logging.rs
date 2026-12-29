@@ -10,7 +10,7 @@ use turso_stress::ThreadId;
 type SqlLog = Arc<StdMutex<RefCell<BufWriter<File>>>>;
 
 #[derive(Clone)]
-pub struct SqlLogger {
+pub(crate) struct SqlLogger {
     log: SqlLog,
 }
 
@@ -21,7 +21,7 @@ impl SqlLogger {
         Ok(Self { log })
     }
 
-    pub fn log(&self, thread: &ThreadId, sql: &str, result: &str) {
+    pub(crate) fn log(&self, thread: &ThreadId, sql: &str, result: &str) {
         let sql = sql.trim().trim_end_matches(';');
         let w = self.log.lock().unwrap();
         let mut w = w.borrow_mut();
@@ -31,7 +31,12 @@ impl SqlLogger {
         }
     }
 
-    pub fn log_result<T>(&self, thread: &ThreadId, sql: &str, result: &Result<T, turso::Error>) {
+    pub(crate) fn log_result<T>(
+        &self,
+        thread: &ThreadId,
+        sql: &str,
+        result: &Result<T, turso::Error>,
+    ) {
         match result {
             Ok(_) => {
                 self.log(thread, sql, "OK");

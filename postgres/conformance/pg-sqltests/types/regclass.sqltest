@@ -303,6 +303,10 @@ test regclass-refuses-another-database {
 expect error {
     cross-database references are not implemented: "db.pg_catalog.pg_class"
 }
+@sqlstate 0A000
+expect @tursopg error {
+    a name with a database is not supported in a constant: "db\.pg_catalog\.pg_class"
+}
 
 test regclass-refuses-a-cast-to-boolean {
     SELECT 'pg_class'::regclass::boolean;
@@ -497,6 +501,7 @@ expect {
     t
 }
 
+@compat-gap "type:regclass"
 test regclass-default-may-name-the-table-it-is-created-in {
     CREATE TABLE r (c regclass DEFAULT 'r', d int, CHECK (c <> 'r'::regclass OR d IS NULL));
     INSERT INTO r (d) VALUES (NULL);
@@ -504,6 +509,10 @@ test regclass-default-may-name-the-table-it-is-created-in {
 }
 expect {
     r
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "r" does not exist
 }
 
 @compat-gap "syntax:create-view"

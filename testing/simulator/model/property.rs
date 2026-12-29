@@ -259,13 +259,13 @@ pub enum Property {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractiveQueryInfo {
-    pub start_with_immediate: bool,
-    pub end_with_commit: bool,
+    pub(crate) start_with_immediate: bool,
+    pub(crate) end_with_commit: bool,
 }
 
 impl Property {
     /// Property Does some sort of fault injection
-    pub fn check_tables(&self) -> bool {
+    pub(super) fn check_tables(&self) -> bool {
         matches!(
             self,
             Property::FsyncNoWait { .. } | Property::FaultyQuery { .. }
@@ -308,11 +308,11 @@ impl Property {
 }
 
 impl PropertyDiscriminants {
-    pub fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         self.into()
     }
 
-    pub fn check_tables(&self) -> bool {
+    pub(crate) fn check_tables(&self) -> bool {
         matches!(
             self,
             Self::AllTableHaveExpectedContent | Self::TableHasExpectedContent

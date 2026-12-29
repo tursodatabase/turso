@@ -24,12 +24,12 @@ use crate::{
 )]
 pub struct CommandParser {
     #[command(subcommand)]
-    pub command: Command,
+    pub(crate) command: Command,
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
 #[command(disable_help_flag(false), disable_version_flag(true))]
-pub enum Command {
+pub(crate) enum Command {
     /// Exit this program with return-code CODE
     #[command(display_name = ".exit", alias = "ex", alias = "exi")]
     Exit(ExitArgs),

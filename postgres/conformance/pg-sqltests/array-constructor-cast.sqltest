@@ -1,0 +1,42 @@
+# An ARRAY[] that is cast to an array type takes the element type of the cast
+# (transformTypeCast gives transformArrayExpr the target type). So an empty
+# ARRAY[] has a type, and a nested ARRAY[NULL] takes the element type too.
+
+@database :memory:
+
+test empty-array-cast-to-an-array-type {
+    SELECT ARRAY[]::int4[], pg_typeof(ARRAY[]::int4[]), ARRAY[]::text[], (ARRAY[])::int4[];
+}
+expect {
+    {}|integer[]|{}|{}
+}
+
+test empty-array-in-a-function-call {
+    SELECT CAST(ARRAY[] AS int4[]), array_length(ARRAY[]::int4[], 1), cardinality(ARRAY[]::bool[]);
+}
+expect {
+    {}||0
+}
+
+test nested-array-takes-the-element-type-of-the-cast {
+    SELECT ARRAY[ARRAY[1], ARRAY[NULL]]::int8[], pg_typeof(ARRAY[ARRAY[1], ARRAY[NULL]]::int8[]),
+           ARRAY[[1,2],[3,4]]::float8[];
+}
+expect {
+    {{repeat:1:{}}{1},{NULL}}|bigint[]|{{repeat:1:{}}{1,2},{3,4}}
+}
+
+test array-elements-are-cast-to-the-element-type {
+    SELECT ARRAY['1', '2']::int4[], ARRAY[1.5, 2]::int4[], ARRAY['abc']::varchar(2)[];
+}
+expect {
+    {1,2}|{2,2}|{ab}
+}
+
+test empty-array-cast-to-a-scalar-type-has-no-type {
+    SELECT ARRAY[]::int4;
+}
+@sqlstate 42P18
+expect error {
+    cannot determine type of empty array
+}

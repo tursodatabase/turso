@@ -1,0 +1,46 @@
+name: "Shared Rust cache"
+description: "Restores a Rust build cache that several jobs share"
+
+# Blacksmith deletes old cache entries when a repository has more than 25 GB.
+# If each job had its own entry, the entries would not fit, and many jobs would
+# build all dependencies again. Thus jobs that build the same dependencies use
+# one entry. One job on main saves it, and that job builds what all the other
+# jobs need. If this takes several builds, build-<name>.sh has them, and a
+# change to that script gives a new entry.
+
+inputs:
+  name:
+    description: "Name of the shared entry"
+    required: true
+  save:
+    description: "Whether this job saves the entry. Only one job on main can do this."
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: "true if the entry for this Cargo.lock was found"
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: "v2-rust"
+        # The hash is empty when no script fills the entry.
+        shared-key: ${{ inputs.name }}-${{ hashFiles(format('.github/shared/shared-rust-cache/build-{0}.sh', inputs.name)) }}
+        # If a script fails, the entry misses dependencies, and later runs would
+        # find it and not run the script again.
+        cache-on-failure: ${{ hashFiles(format('.github/shared/shared-rust-cache/build-{0}.sh', inputs.name)) == '' }}
+        save-if: ${{ inputs.save }}
+      # The key contains each variable whose name starts with CARGO, CC, CXX or
+      # RUST. These do not change the dependencies, but workflows set them to
+      # different values. Fixed values here give all workflows the same key.
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_NET_RETRY: "10"
+        CARGO_TERM_COLOR: always
+        CC_x86_64_pc_windows_msvc: cl.exe
+        RUST_BACKTRACE: "1"

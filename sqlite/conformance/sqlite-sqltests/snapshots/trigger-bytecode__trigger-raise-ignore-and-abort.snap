@@ -37,7 +37,7 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    2  Integer       100   4   0                       0  r[4]=100
    3  Le              3   4   7  Binary               0  if r[3]<=r[4] goto 7
    4  Once            6   0   0                       0  goto 6
-   5  Halt         1811   2   0  too large            0
+   5  Halt         1811   0   0  too large            0  RAISE(ABORT)
    6  ResultRow       1   1   0                       0  output=r[1]
    7  Halt            0   0   0  trigger              0
    0  Init            0   1   0                       0  Start at 1
@@ -45,6 +45,6 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    2  Integer         0   4   0                       0  r[4]=0
    3  Ge              3   4   7  Binary               0  if r[3]>=r[4] goto 7
    4  Once            6   0   0                       0  goto 6
-   5  Halt            0   4   0                       0
+   5  Halt            0   0   0                       0  RAISE(IGNORE)
    6  ResultRow       1   1   0                       0  output=r[1]
    7  Halt            0   0   0  trigger              0

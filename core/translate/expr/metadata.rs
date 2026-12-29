@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+    pub(crate) jump_if_condition_is_true: bool,
+    pub(crate) jump_target_when_true: BranchOffset,
+    pub(crate) jump_target_when_false: BranchOffset,
+    pub(crate) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {
@@ -92,7 +92,7 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
@@ -196,26 +196,6 @@ macro_rules! expect_arguments_max {
         };
 
         args
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated fixed-argument instruction.
-/// Evaluates each arg into its own register, then emits the instruction using a
-/// caller-provided expression that can reference the allocated registers by index.
-///
-/// `$reg_names` is a comma-separated list of identifiers bound to allocated
-/// registers for the corresponding arg indices.
-///
-/// Used by: ArrayElement, ArraySetElement, UnionTag, UnionExtract, UnionValue.
-macro_rules! translate_fixed_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     [$($reg_name:ident <- $idx:expr),+], $insn_expr:expr) => {{
-        $(
-            let $reg_name = $program.alloc_register();
-            translate_expr($program, $referenced_tables, &$args[$idx], $reg_name, $resolver)?;
-        )+
-        $program.emit_insn($insn_expr);
-        Ok($dest)
     }};
 }
 

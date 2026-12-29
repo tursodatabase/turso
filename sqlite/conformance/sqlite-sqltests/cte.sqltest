@@ -881,6 +881,22 @@ expect {
 #     table t has 2 columns but 3 column names were provided
 # }
 
+# Without RECURSIVE too, a CTE can read a later CTE and cannot read a table with its own name.
+test cte-that-names-a-later-cte {
+    WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a;
+}
+expect {
+    1
+}
+
+test cte-that-names-itself-and-not-the-table {
+    CREATE TABLE t (a);
+    WITH t AS (SELECT a FROM t) SELECT * FROM t;
+}
+expect error {
+    circular reference: t
+}
+
 # =============================================================================
 # CTE column count mismatch - unreferenced CTEs (deferred validation)
 # =============================================================================

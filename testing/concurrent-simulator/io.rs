@@ -3,23 +3,95 @@ use rand::{Rng, RngCore};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File as StdFile, OpenOptions};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, warn};
 use turso_core::{
-    Clock, Completion, File, IO, MonotonicInstant, OpenFlags, Result, WallClockInstant,
+    Clock, Completion, CompletionError, File, IO, LimboError, MonotonicInstant, OpenFlags, Result,
+    WallClockInstant,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IOFaultConfig {
     /// Probability of a cosmic ray bit flip on write (0.0-1.0)
     pub cosmic_ray_probability: f64,
+    /// Injected read and write errors.
+    pub(crate) io_errors: IOErrorConfig,
 }
 
-impl Default for IOFaultConfig {
+/// Probabilities of injected read and write errors.
+#[derive(Debug, Clone)]
+pub struct IOErrorConfig {
+    /// Probability that a `pread` fails (0.0-1.0).
+    pub read_error_probability: f64,
+    /// Probability that a `pwrite` or `pwritev` fails (0.0-1.0). A failed write changes no bytes.
+    pub write_error_probability: f64,
+    /// Probability that a failed call returns `Err` when it is issued (0.0-1.0). Otherwise the
+    /// call returns `Ok` and the error comes in the completion. The engine handles the two
+    /// cases in different code.
+    pub error_on_issue_probability: f64,
+}
+
+impl Default for IOErrorConfig {
     fn default() -> Self {
         Self {
-            cosmic_ray_probability: 0.0,
+            read_error_probability: 0.0,
+            write_error_probability: 0.0,
+            error_on_issue_probability: 0.5,
+        }
+    }
+}
+
+/// The `op` of an injected `CompletionError::IOError`. Whopper uses it to tell an injected
+/// error from a real one.
+const INJECTED_READ_ERROR: &str = "injected pread";
+pub(crate) const INJECTED_WRITE_ERROR: &str = "injected pwrite";
+
+/// True if `err` is an I/O error that `SimulatorIO` injected.
+pub(crate) fn is_injected_io_error(err: &LimboError) -> bool {
+    const INJECTED: [&str; 2] = [INJECTED_READ_ERROR, INJECTED_WRITE_ERROR];
+    match err {
+        LimboError::CompletionError(CompletionError::IOError(_, op)) => INJECTED.contains(op),
+        // A checkpoint keeps only the text of the I/O error that stopped it.
+        LimboError::CheckpointFailed(message) => INJECTED.iter().any(|op| message.contains(op)),
+        _ => false,
+    }
+}
+
+/// Decides which file calls fail. All files of one `SimulatorIO` share it, so one seed gives the
+/// same faults.
+struct IOErrorInjector {
+    config: IOErrorConfig,
+    rng: Mutex<ChaCha8Rng>,
+    /// Whopper turns injection off while it creates the schema and while it reopens the database.
+    enabled: AtomicBool,
+    injected: AtomicU64,
+}
+
+/// How an injected error reaches the engine.
+enum InjectedError {
+    OnIssue(LimboError),
+    InCompletion(CompletionError),
+}
+
+impl IOErrorInjector {
+    /// Return the error to inject into a call, or `None` to let the call succeed.
+    fn roll(&self, probability: f64, op: &'static str) -> Option<InjectedError> {
+        if probability <= 0.0 || !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut rng = self.rng.lock().unwrap();
+        if !rng.random_bool(probability) {
+            return None;
+        }
+        self.injected.fetch_add(1, Ordering::Relaxed);
+        let error = CompletionError::IOError(std::io::ErrorKind::Other, op);
+        if rng.random_bool(self.config.error_on_issue_probability) {
+            debug!("inject {op} error on issue");
+            Some(InjectedError::OnIssue(error.into()))
+        } else {
+            debug!("inject {op} error in completion");
+            Some(InjectedError::InCompletion(error))
         }
     }
 }
@@ -36,6 +108,7 @@ pub struct SimulatorIO {
     keep_files: bool,
     rng: Mutex<ChaCha8Rng>,
     fault_config: IOFaultConfig,
+    errors: Arc<IOErrorInjector>,
     /// Simulated time in microseconds, incremented on each step
     time: AtomicU64,
     pending: PendingQueue,
@@ -44,24 +117,44 @@ pub struct SimulatorIO {
 impl SimulatorIO {
     pub fn new(keep_files: bool, rng: ChaCha8Rng, fault_config: IOFaultConfig) -> Self {
         debug!("SimulatorIO fault config: {:?}", fault_config);
+        // A separate stream keeps the other uses of `rng` the same when injection is on.
+        let mut error_rng = rng.clone();
+        error_rng.set_stream(1);
+        let errors = Arc::new(IOErrorInjector {
+            config: fault_config.io_errors.clone(),
+            rng: Mutex::new(error_rng),
+            enabled: AtomicBool::new(false),
+            injected: AtomicU64::new(0),
+        });
         Self {
             files: Mutex::new(Vec::new()),
             file_sizes: Arc::new(Mutex::new(HashMap::new())),
             keep_files,
             rng: Mutex::new(rng),
             fault_config,
+            errors,
             time: AtomicU64::new(0),
             pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    pub fn file_sizes(&self) -> Arc<Mutex<HashMap<String, u64>>> {
+    /// Turn I/O error injection on or off. It is off when `SimulatorIO` is created.
+    pub(crate) fn set_io_errors_enabled(&self, enabled: bool) {
+        self.errors.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The number of I/O errors injected so far.
+    pub(crate) fn injected_io_errors(&self) -> u64 {
+        self.errors.injected.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn file_sizes(&self) -> Arc<Mutex<HashMap<String, u64>>> {
         self.file_sizes.clone()
     }
 
     /// Copy the bytes in each database file (`.db`, `-wal`, `-log`).
     /// Return `(suffix, bytes)` pairs sorted by suffix.
-    pub fn db_file_bytes(&self) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn db_file_bytes(&self) -> Vec<(String, Vec<u8>)> {
         let files = self.files.lock().unwrap();
         let mut file_bytes: Vec<(String, Vec<u8>)> = files
             .iter()
@@ -80,7 +173,7 @@ impl SimulatorIO {
 
     /// Copy all database files to the output directory.
     /// Copy only the file bytes, not the unused space in the memory mapping.
-    pub fn dump_files(&self, out_dir: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) fn dump_files(&self, out_dir: &std::path::Path) -> anyhow::Result<()> {
         let files = self.files.lock().unwrap();
 
         for (path, file) in files.iter() {
@@ -160,6 +253,7 @@ impl IO for SimulatorIO {
             path,
             self.file_sizes.clone(),
             self.pending.clone(),
+            self.errors.clone(),
         ));
         let insert_key = canonical_key(path);
 
@@ -188,7 +282,10 @@ impl IO for SimulatorIO {
         // Complete any pending IO operations
         let mut pending = self.pending.lock().unwrap();
         for pc in pending.drain(..) {
-            pc.completion.complete(pc.result);
+            match pc.result {
+                Ok(result) => pc.completion.complete(result),
+                Err(error) => pc.completion.error(error),
+            }
         }
         drop(pending);
 
@@ -246,7 +343,7 @@ impl IO for SimulatorIO {
 
 struct PendingCompletion {
     completion: Completion,
-    result: i32,
+    result: std::result::Result<i32, CompletionError>,
 }
 type PendingQueue = Arc<Mutex<Vec<PendingCompletion>>>;
 
@@ -294,6 +391,7 @@ struct SimulatorFile {
     path: String,
     _file: StdFile,
     pending: PendingQueue,
+    errors: Arc<IOErrorInjector>,
 }
 
 impl SimulatorFile {
@@ -301,6 +399,7 @@ impl SimulatorFile {
         file_path: &str,
         file_sizes: Arc<Mutex<HashMap<String, u64>>>,
         pending: PendingQueue,
+        errors: Arc<IOErrorInjector>,
     ) -> Self {
         let file = OpenOptions::new()
             .read(true)
@@ -335,6 +434,7 @@ impl SimulatorFile {
             path: file_path.to_string(),
             _file: file,
             pending,
+            errors,
         }
     }
 }
@@ -346,8 +446,44 @@ impl Drop for SimulatorFile {
 unsafe impl Send for SimulatorFile {}
 unsafe impl Sync for SimulatorFile {}
 
+impl SimulatorFile {
+    /// Queue the completion of a call. Return `Err` for an error that the call returns when it
+    /// is issued.
+    fn finish_call(
+        &self,
+        c: Completion,
+        injected: Option<InjectedError>,
+        result: i32,
+    ) -> Result<Completion> {
+        let result = match injected {
+            None => Ok(result),
+            Some(InjectedError::OnIssue(error)) => return Err(error),
+            Some(InjectedError::InCompletion(error)) => Err(error),
+        };
+        self.pending.lock().unwrap().push(PendingCompletion {
+            completion: c.clone(),
+            result,
+        });
+        Ok(c)
+    }
+
+    fn roll_write_error(&self) -> Option<InjectedError> {
+        self.errors.roll(
+            self.errors.config.write_error_probability,
+            INJECTED_WRITE_ERROR,
+        )
+    }
+}
+
 impl File for SimulatorFile {
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+        let injected = self.errors.roll(
+            self.errors.config.read_error_probability,
+            INJECTED_READ_ERROR,
+        );
+        if injected.is_some() {
+            return self.finish_call(c, injected, 0);
+        }
         let pos = pos as usize;
         let read_completion = c.as_read();
         let buffer = read_completion.buf_arc();
@@ -360,11 +496,7 @@ impl File for SimulatorFile {
         } else {
             0
         };
-        self.pending.lock().unwrap().push(PendingCompletion {
-            completion: c.clone(),
-            result,
-        });
-        Ok(c)
+        self.finish_call(c, None, result)
     }
 
     fn pwrite(
@@ -373,6 +505,10 @@ impl File for SimulatorFile {
         buffer: Arc<turso_core::Buffer>,
         c: Completion,
     ) -> Result<Completion> {
+        let injected = self.roll_write_error();
+        if injected.is_some() {
+            return self.finish_call(c, injected, 0);
+        }
         let pos = pos as usize;
         let len = buffer.len();
 
@@ -391,11 +527,7 @@ impl File for SimulatorFile {
         } else {
             0
         };
-        self.pending.lock().unwrap().push(PendingCompletion {
-            completion: c.clone(),
-            result,
-        });
-        Ok(c)
+        self.finish_call(c, None, result)
     }
 
     fn pwritev(
@@ -404,6 +536,10 @@ impl File for SimulatorFile {
         buffers: Vec<Arc<turso_core::Buffer>>,
         c: Completion,
     ) -> Result<Completion> {
+        let injected = self.roll_write_error();
+        if injected.is_some() {
+            return self.finish_call(c, injected, 0);
+        }
         let mut offset = pos as usize;
         let mut total_written = 0;
 
@@ -434,20 +570,13 @@ impl File for SimulatorFile {
             }
         }
 
-        self.pending.lock().unwrap().push(PendingCompletion {
-            completion: c.clone(),
-            result: total_written as i32,
-        });
-        Ok(c)
+        self.finish_call(c, None, total_written as i32)
     }
 
     fn sync(&self, c: Completion, _sync_type: turso_core::io::FileSyncType) -> Result<Completion> {
-        // No-op for memory files
-        self.pending.lock().unwrap().push(PendingCompletion {
-            completion: c.clone(),
-            result: 0,
-        });
-        Ok(c)
+        // No-op for memory files. Whopper does not inject sync errors: a failed fsync
+        // stops the process on purpose (`assert_sync_error_may_retry`).
+        self.finish_call(c, None, 0)
     }
 
     fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
@@ -455,11 +584,7 @@ impl File for SimulatorFile {
         *size = len as usize;
         let mut sizes = self.file_sizes.lock().unwrap();
         sizes.insert(self.path.clone(), len);
-        self.pending.lock().unwrap().push(PendingCompletion {
-            completion: c.clone(),
-            result: 0,
-        });
-        Ok(c)
+        self.finish_call(c, None, 0)
     }
 
     fn lock_file(&self, _exclusive: bool) -> Result<()> {

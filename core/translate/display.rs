@@ -30,10 +30,7 @@ fn fmt_order_by_item(
 
 /// Build SQLite-style constraint annotation string for an index seek.
 /// e.g. "(label=? AND fromId>?)"
-pub(crate) fn seek_constraint_annotation(
-    index: Option<&crate::schema::Index>,
-    seek_def: &SeekDef,
-) -> String {
+fn seek_constraint_annotation(index: Option<&crate::schema::Index>, seek_def: &SeekDef) -> String {
     let parts = super::eqp::seek_constraint_parts(index, seek_def);
     if parts.is_empty() {
         String::new()
@@ -503,14 +500,13 @@ pub struct PlanContext<'a>(pub &'a [&'a TableReferences]);
 
 // Definitely not perfect yet
 impl ToSqlContext for PlanContext<'_> {
-    fn get_column_name(&self, table_id: TableInternalId, col_idx: usize) -> Option<Option<&str>> {
+    fn get_column_name(&self, table_id: TableInternalId, col_idx: usize) -> Option<&str> {
         let (_, table) = self
             .0
             .iter()
             .find_map(|table_ref| table_ref.find_table_by_internal_id(table_id))?;
         let cols = table.columns();
-        cols.get(col_idx)
-            .map(|col| col.name.as_ref().map(|name| name.as_ref()))
+        cols.get(col_idx).map(|col| col.name.as_str())
     }
 
     fn get_table_name(&self, id: TableInternalId) -> Option<&str> {

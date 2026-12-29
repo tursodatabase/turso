@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Translate ATTACH statement
-pub fn translate_attach(
+pub(crate) fn translate_attach(
     expr: &Expr,
     resolver: &Resolver,
     db_name: &Expr,
@@ -129,7 +129,7 @@ pub fn translate_attach(
 }
 
 /// Translate DETACH statement
-pub fn translate_detach(
+pub(crate) fn translate_detach(
     expr: &Expr,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -472,7 +472,6 @@ impl Connection {
 
                     let db_opts = DatabaseOpts::new()
                         .with_views(self.db.experimental_views_enabled())
-                        .with_custom_types(self.db.experimental_custom_types_enabled())
                         .with_index_method(self.db.experimental_index_method_enabled())
                         .with_vacuum(self.db.experimental_vacuum_enabled())
                         .with_without_rowid(self.db.experimental_without_rowid_enabled());
@@ -513,11 +512,11 @@ impl Connection {
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
-                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                    let mut pager = crate::return_if_io!(init.db._init_nonblock(
                         &mut init.init_st,
                         init.encryption_key.as_ref(),
                         None,
-                    )));
+                    ));
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;
@@ -654,9 +653,9 @@ impl Connection {
         // and get_pager_from_database_index read `attached_databases`, so we
         // must not hold the write lock during the rollback.
         let Some(database_id) = self.qualifiers.database_id(alias) else {
-            return Err(LimboError::InvalidArgument(format!(
-                "no such database: {alias}"
-            )));
+            return Err(LimboError::UndefinedDatabase {
+                name: alias.to_string(),
+            });
         };
         if database_id == MAIN_DB_ID || database_id == TEMP_DB_ID {
             return Err(LimboError::InvalidArgument(format!(

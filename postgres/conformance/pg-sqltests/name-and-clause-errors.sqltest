@@ -1,0 +1,204 @@
+# Errors of names, positions, aggregates and column counts that PostgreSQL
+# and SQLite both give, with PostgreSQL's message and SQLSTATE. The
+# expected answers come from PostgreSQL 18.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int);
+    CREATE TABLE u (a int, c int);
+}
+
+test set-operation-arms-with-other-column-counts-error {
+    SELECT 1 INTERSECT SELECT 1, 2;
+}
+@sqlstate 42601
+expect error {
+    each INTERSECT query must have the same number of columns
+}
+
+test union-all-arms-with-other-column-counts-error {
+    SELECT 1 UNION ALL SELECT 1, 2;
+}
+@sqlstate 42601
+expect error {
+    each UNION query must have the same number of columns
+}
+
+test recursive-cte-arms-with-other-column-counts-error {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n, n FROM r) SELECT * FROM r;
+}
+@sqlstate 42601
+expect error {
+    each UNION query must have the same number of columns
+}
+
+@setup tables
+test order-by-position-out-of-range-errors {
+    SELECT a FROM t ORDER BY 3;
+}
+@sqlstate 42P10
+expect error {
+    ORDER BY position 3 is not in select list
+}
+
+@setup tables
+test order-by-negative-position-errors {
+    SELECT a FROM t ORDER BY -1;
+}
+@sqlstate 42P10
+expect error {
+    ORDER BY position -1 is not in select list
+}
+
+@setup tables
+test group-by-position-out-of-range-errors {
+    SELECT a FROM t GROUP BY 3;
+}
+@sqlstate 42P10
+expect error {
+    GROUP BY position 3 is not in select list
+}
+
+@setup tables
+test order-by-position-of-a-set-operation-out-of-range-errors {
+    SELECT a FROM t UNION SELECT a FROM t ORDER BY 1, 5;
+}
+@sqlstate 42P10
+expect error {
+    ORDER BY position 5 is not in select list
+}
+
+@setup tables
+test aggregate-in-where-errors {
+    SELECT a FROM t WHERE count(*) > 0;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in WHERE
+}
+
+@setup tables
+test aggregate-in-group-by-errors {
+    SELECT a FROM t GROUP BY count(*);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in GROUP BY
+}
+
+@setup tables
+test aggregate-in-limit-errors {
+    SELECT a FROM t LIMIT count(*);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in LIMIT
+}
+
+@setup tables
+test aggregate-in-update-errors {
+    UPDATE t SET a = count(*);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in UPDATE
+}
+
+@setup tables
+test aggregate-in-delete-where-errors {
+    DELETE FROM t WHERE count(*) > 0;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in WHERE
+}
+
+@setup tables
+test nested-aggregate-errors {
+    SELECT sum(count(*)) FROM t;
+}
+@sqlstate 42803
+expect error {
+    aggregate function calls cannot be nested
+}
+
+@setup tables
+test missing-column-errors {
+    SELECT x FROM t;
+}
+@sqlstate 42703
+expect error {
+    column "x" does not exist
+}
+
+@setup tables
+test missing-qualified-column-errors {
+    SELECT t.x FROM t;
+}
+@sqlstate 42703
+expect error {
+    column t.x does not exist
+}
+
+@setup tables
+test missing-column-in-order-by-errors {
+    SELECT a, b AS k FROM t ORDER BY k + 1;
+}
+@sqlstate 42703
+expect error {
+    column "k" does not exist
+}
+
+@setup tables
+test missing-table-of-a-qualified-name-errors {
+    SELECT u.a FROM t;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "u"
+}
+
+@setup tables
+test ambiguous-column-errors {
+    SELECT a FROM t, u;
+}
+@sqlstate 42702
+expect error {
+    column reference "a" is ambiguous
+}
+
+@setup tables
+test scalar-subquery-with-two-columns-in-the-result-list-errors {
+    SELECT (SELECT a, b FROM t);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+@setup tables
+test scalar-subquery-with-two-columns-in-where-errors {
+    SELECT a FROM t WHERE a = (SELECT a, b FROM t);
+}
+@sqlstate 42601
+expect error {
+    subquery must return only one column
+}
+
+
+test missing-relation-errors {
+    SELECT * FROM nope;
+}
+@sqlstate 42P01
+expect error {
+    relation "nope" does not exist
+}
+
+test missing-relation-of-an-insert-errors {
+    INSERT INTO public.nope VALUES (1);
+}
+@sqlstate 42P01
+expect error {
+    relation "public.nope" does not exist
+}

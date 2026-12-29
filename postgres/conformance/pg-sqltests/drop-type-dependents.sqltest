@@ -1,0 +1,157 @@
+# DROP TYPE and DROP DOMAIN fail while a stored expression converts a value to
+# the type. PostgreSQL finds these uses in pg_depend. The expected answers come
+# from PostgreSQL 18.7.
+
+@database :memory:
+
+test drop-domain-of-an-index-expression {
+    CREATE DOMAIN d AS int CHECK (VALUE > 0);
+    CREATE TABLE t (x int);
+    CREATE INDEX ti ON t ((x::d));
+    DROP DOMAIN d;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d because other objects depend on it
+}
+
+test drop-domain-of-an-index-predicate {
+    CREATE DOMAIN d AS int CHECK (VALUE > 0);
+    CREATE TABLE t (x int, y int);
+    CREATE INDEX ti ON t (y) WHERE x::d > 0;
+    DROP DOMAIN d;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d because other objects depend on it
+}
+
+test drop-enum-of-an-index-expression {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x int);
+    CREATE INDEX ti ON t ((x > 0 AND 'a'::e < 'b'::e));
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+test drop-enum-of-an-index-predicate {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x int);
+    CREATE INDEX ti ON t (x) WHERE 'a'::e < 'b'::e;
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+# PostgreSQL drops the index with the domain.
+@compat-gap "syntax:drop-type"
+test drop-domain-cascade-of-an-index-expression {
+    CREATE DOMAIN d AS int CHECK (VALUE > 0);
+    CREATE TABLE t (x int);
+    CREATE INDEX ti ON t ((x::d));
+    DROP DOMAIN d CASCADE;
+    SELECT count(*) FROM pg_class WHERE relname = 'ti';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TYPE d of a type that other objects may depend on is not supported
+}
+
+# PostgreSQL drops the domain and the index of a table of another schema.
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-of-a-domain-of-an-index-expression {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.d AS int CHECK (VALUE > 0);
+    CREATE TABLE t (x int);
+    CREATE INDEX ti ON t ((x::s.d));
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_class WHERE relname = 'ti';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA "s" CASCADE is not supported when an object of another schema depends on an object of the schema
+}
+
+test drop-enum-of-a-column-default {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x text DEFAULT ('a'::e)::text);
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+test drop-enum-of-a-generated-column {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x int, y bool GENERATED ALWAYS AS ('a'::e < 'b'::e) STORED);
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+test drop-enum-of-a-table-check {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x int CHECK ('a'::e < 'b'::e));
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+test drop-enum-of-a-policy {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x int);
+    CREATE POLICY p ON t USING ('a'::e < 'b'::e);
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+test drop-enum-of-a-domain-check {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS int CHECK ('a'::e < 'b'::e);
+    DROP TYPE e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e because other objects depend on it
+}
+
+# A string that has the name of the type does not use the type.
+test drop-enum-whose-name-is-in-a-string-of-a-default {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE t (x text DEFAULT 'e');
+    DROP TYPE e;
+    SELECT count(*) FROM pg_type WHERE typname = 'e';
+}
+expect {
+    0
+}
+
+# PostgreSQL does not look into the text of a function body.
+test drop-enum-of-a-function-body {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE FUNCTION f() RETURNS bool LANGUAGE sql AS $$SELECT 'a'::e < 'b'::e$$;
+    DROP TYPE e;
+    SELECT count(*) FROM pg_type WHERE typname = 'e';
+}
+expect {
+    0
+}

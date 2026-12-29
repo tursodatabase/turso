@@ -428,7 +428,7 @@ impl Statement {
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
-                let mut values = Vec::with_capacity(columns);
+                let mut values = smallvec::SmallVec::with_capacity(columns);
                 for i in 0..columns {
                     let value = stmt.row_value(i)?;
                     values.push(value);

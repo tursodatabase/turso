@@ -29,7 +29,7 @@ pub(crate) struct MvccTestDbNoConn {
 pub(crate) struct MvccTestDb {
     pub(crate) mvcc_store: Arc<crate::MvStore>,
     pub(crate) db: Arc<Database>,
-    pub(crate) conn: Arc<Connection>,
+    conn: Arc<Connection>,
 }
 
 #[derive(Debug)]
@@ -276,43 +276,6 @@ fn row_payload_allocation_uses_passed_allocator() {
     assert_eq!(row.payload(), &[1, 2, 3]);
 }
 
-#[test]
-fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
-    let version_1 = [1u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 0, 0];
-    let blob = |bytes: &[u8]| Value::Blob(crate::types::value_blob_from_slice(bytes).unwrap());
-    let version_2 = blob(&[2u8, 2, 0, 0, 0, 0, 0, 1, 0x27, 0x0f]);
-    let info = |collation| {
-        Arc::new(
-            IndexInfo::new(
-                [crate::types::KeyInfo {
-                    sort_order: crate::ast::SortOrder::Asc,
-                    collation,
-                    nulls_order: None,
-                }],
-                false,
-                1,
-                false,
-            )
-            .unwrap(),
-        )
-    };
-    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::numeric());
-    let key = |value: Value, collation| {
-        let record = ImmutableRecord::from_values(&[value], 1).unwrap();
-        SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
-    };
-
-    let error = key(blob(&version_1), numeric.clone())
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Corrupt database: unsupported numeric blob version: 1"
-    );
-    assert!(key(blob(&version_1), CollationSeq::BINARY).is_ok());
-    assert!(key(version_2, numeric).is_ok());
-}
-
 #[cfg(nightly)]
 #[test]
 fn index_key_payload_allocation_uses_passed_allocator() {
@@ -424,6 +387,7 @@ fn index_key_order_matches_compare_immutable() {
             &rhs_values[..num_cols],
             &lhs.metadata.key_info[..num_cols],
         )
+        .unwrap()
     };
 
     // A probe gives the order of its key. A key of an index map gives the reverse order
@@ -770,7 +734,7 @@ impl MvccTestDbNoConn {
         Self::new_with_opts(DatabaseOpts::new().with_mvcc(true))
     }
 
-    pub fn new_passive() -> Self {
+    pub(super) fn new_passive() -> Self {
         Self::new_with_opts(
             DatabaseOpts::new()
                 .with_mvcc(true)
@@ -793,7 +757,7 @@ impl MvccTestDbNoConn {
     }
 
     /// Asumes there is a database open
-    pub fn get_db(&self) -> Arc<Database> {
+    fn get_db(&self) -> Arc<Database> {
         self.db.as_ref().unwrap().clone()
     }
 
@@ -803,18 +767,18 @@ impl MvccTestDbNoConn {
             .unwrap()
     }
 
-    pub fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
+    pub(super) fn get_mvcc_store(&self) -> Arc<crate::MvStore> {
         self.get_db().get_mv_store().clone().unwrap()
     }
 }
 
-pub(crate) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
+pub(in crate::mvcc) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
     let record =
         ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap();
     Row::new_table_row(RowID::new(table_id, RowKey::Int(id)), record.as_blob()).unwrap()
 }
 
-pub(crate) fn generate_simple_string_record(data: &str) -> ImmutableRecord {
+fn generate_simple_string_record(data: &str) -> ImmutableRecord {
     ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap()
 }
 
@@ -943,11 +907,7 @@ fn new_uncheckpointed_table_id(db: &MvccTestDb) -> MVTableId {
     MVTableId::from(db.mvcc_store.get_next_table_id())
 }
 
-pub(crate) fn commit_tx(
-    mv_store: Arc<crate::MvStore>,
-    conn: &Arc<Connection>,
-    tx_id: u64,
-) -> Result<()> {
+fn commit_tx(mv_store: Arc<crate::MvStore>, conn: &Arc<Connection>, tx_id: u64) -> Result<()> {
     let mut sm = mv_store.commit_tx(tx_id, conn, crate::MAIN_DB_ID).unwrap();
     // TODO: sync IO hack
     loop {

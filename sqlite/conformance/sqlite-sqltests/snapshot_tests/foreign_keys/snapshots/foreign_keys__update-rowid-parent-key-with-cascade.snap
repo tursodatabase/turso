@@ -1,0 +1,135 @@
+---
+source: foreign_keys.sqltest
+expression: UPDATE p_rowid SET id = 2 WHERE id = 1;
+info:
+  statement_type: UPDATE
+  tables:
+  - p_rowid
+  setup_blocks:
+  - schema
+  database: ':memory:'
+---
+QUERY PLAN
+`--SEARCH p_rowid USING INTEGER PRIMARY KEY (rowid=?)
+
+BYTECODE
+addr  opcode               p1  p2  p3  p4                 p5  comment
+   0  Init                  0  76   0                      0  Start at 76
+   1  OpenEphemeral         0   1   0                      0  cursor=0 is_table=true
+   2  OpenRead              1   2   0  k(2,B,B)            0  table=p_rowid, root=2, iDb=0
+   3  SeekRowid             1   2   7                      0  if (r[2]!=cursor 1 for table p_rowid.rowid) goto 7
+   4    RowId               1   1   0                      0  r[1]=p_rowid.rowid
+   5    MakeRecord          1   1   3                      0  r[3]=mkrec(r[1..1]); for ephemeral_scratch
+   6    Insert              0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
+   7    OpenWrite           1   2   0                      0  root=2; iDb=0
+   8    Rewind              0  75   0                      0  Rewind table ephemeral(ephemeral_scratch)
+   9      RowId             0   4   0                      0  r[4]=ephemeral(ephemeral_scratch).rowid
+  10      NotExists         1  74   4                      0
+  11      MustBeInt         7   0   0                      0
+  12      Null              0   5   0                      0  r[5]=NULL
+  13        Column          1   1   6                      0  r[6]=p_rowid.v
+  14        Affinity        5   2   0                      0  r[5..7] = D, B
+  15        RowId           1   8   0                      0  r[8]=p_rowid.rowid
+  16        Column          1   1   9                      0  r[9]=p_rowid.v
+  17        Eq              7   4  20  Binary              0  if r[7]==r[4] goto 20
+  18        NotExists       1  20   7                      0
+  19        Halt         1555   0   0  p_rowid.id          0  ABORT
+  20        NotExists       1  74   4                      0
+  21        Eq              4   7  41  Binary              0  if r[4]==r[7] goto 41
+  22        Goto            0  23   0                      0
+  23        IsNull          4  32   0                      0  if (r[4]==NULL) goto 32
+  24        OpenRead        2   4   0  k(2,B)              0  =c_deferred, root=4, iDb=0
+  25        Rewind          2  32   0                      0  Rewind  c_deferred
+  26          Column        2   0  10                      0  r[10]=c_deferred.pid
+  27          IsNull       10  31   0                      0  if (r[10]==NULL) goto 31
+  28          Eq           10   4  30  Binary              0  if r[10]==r[4] goto 30
+  29          Goto          0  31   0                      0
+  30          FkCounter     1   1   0                      0
+  31        Next            2  26   0                      0
+  32        IsNull          4  41   0                      0  if (r[4]==NULL) goto 41
+  33        OpenRead        3   3   0  k(2,B,B)            0  =c_rowid, root=3, iDb=0
+  34        Rewind          3  41   0                      0  Rewind  c_rowid
+  35          Column        3   1  11                      0  r[11]=c_rowid.pid
+  36          IsNull       11  40   0                      0  if (r[11]==NULL) goto 40
+  37          Eq           11   4  39  Binary              0  if r[11]==r[4] goto 39
+  38          Goto          0  40   0                      0
+  39          FkCounter     1   0   0                      0
+  40        Next            3  35   0                      0
+  41        Eq              4   7  65  Binary              0  if r[4]==r[7] goto 65
+  42        Goto            0  43   0                      0
+  43        FkIfZero       54   1   0                      0
+  44        IsNull          7  54   0                      0  if (r[7]==NULL) goto 54
+  45        OpenRead        4   4   0  k(2,B)              0  =c_deferred, root=4, iDb=0
+  46        Rewind          4  54   0                      0  Rewind  c_deferred
+  47          Column        4   0  12                      0  r[12]=c_deferred.pid
+  48          IsNull       12  53   0                      0  if (r[12]==NULL) goto 53
+  49          Eq           12   7  51  Binary              0  if r[12]==r[7] goto 51
+  50          Goto          0  53   0                      0
+  51          FkIfZero     53   1   0                      0
+  52          FkCounter    -1   1   0                      0
+  53        Next            4  47   0                      0
+  54        FkIfZero       65   0   0                      0
+  55        IsNull          7  65   0                      0  if (r[7]==NULL) goto 65
+  56        OpenRead        5   3   0  k(2,B,B)            0  =c_rowid, root=3, iDb=0
+  57        Rewind          5  65   0                      0  Rewind  c_rowid
+  58          Column        5   1  13                      0  r[13]=c_rowid.pid
+  59          IsNull       13  64   0                      0  if (r[13]==NULL) goto 64
+  60          Eq           13   7  62  Binary              0  if r[13]==r[7] goto 62
+  61          Goto          0  64   0                      0
+  62          FkIfZero     64   0   0                      0
+  63          FkCounter    -1   0   0                      0
+  64        Next            5  58   0                      0
+  65        MakeRecord      5   2  14                      0  r[14]=mkrec(r[5..6])
+  66        NotExists       1  74   4                      0
+  67        Delete          1   0   0  p_rowid             0
+  68        Insert          1  14   7  p_rowid             3  intkey=r[7] data=r[14]
+  69        Copy            4  15   0                      0  r[15]=r[4]
+  70        Copy            7  16   0                      0  r[16]=r[7]
+  71        Eq             15  16  74  Binary              0  if r[15]==r[16] goto 74
+  72        Goto            0  73   0                      0
+  73        Program        15  74   2  fk cascade update   0  subprogram=fk cascade update
+  74      Next              0   9   0                      1
+  75      Halt              0   0   0                      0
+  76      Transaction       0   2  12                      0  iDb=0 tx_mode=Write
+  77      Integer           1   2   0                      0  r[2]=1
+  78      Integer           2   7   0                      0  r[7]=2
+  79      Goto              0   1   0                      0
+   0      Init              0   1   0                      0  Start at 1
+   1      OpenEphemeral     0   1   0                      0  cursor=0 is_table=true
+   2      OpenRead          1   3   0  k(2,B,B)            0  table=c_rowid, root=3, iDb=0
+   3      Rewind            1  11   0                      0  Rewind table c_rowid
+   4      Param             1   3   0                      0  r[3]=caller_parameter(1)
+   5      Column            1   1   4                      0  r[4]=c_rowid.pid
+   6      Ne                3   4  10  Binary              0  if r[3]!=r[4] goto 10
+   7      RowId             1   1   0                      0  r[1]=c_rowid.rowid
+   8      MakeRecord        1   1   5                      0  r[5]=mkrec(r[1..1]); for ephemeral_scratch
+   9      Insert            0   5   1  ephemeral_scratch   6  intkey=r[1] data=r[5]
+  10    Next                1   4   0                      1
+  11    OpenWrite           1   3   0                      0  root=3; iDb=0
+  12    Rewind              0  38   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  13    RowId               0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
+  14    NotExists           1  37   6                      0
+  15    Null                0   7   0                      0  r[7]=NULL
+  16    Param               2   8   0                      0  r[8]=caller_parameter(2)
+  17    Affinity            7   2   0                      0  r[7..9] = D, D
+  18    FkIfZero           28   0   0                      0
+  19    Column              1   1   9                      0  r[9]=c_rowid.pid
+  20    IsNull              9  28   0                      0  if (r[9]==NULL) goto 28
+  21    OpenRead            2   2   0  k(2,B,B)            0  =p_rowid, root=2, iDb=0
+  22    Copy                9  10   0                      0  r[10]=r[9]
+  23    MustBeInt          10  26   0                      0
+  24    NotExists           2  26  10                      0
+  25    Goto                0  28   0                      0
+  26    FkIfZero           28   0   0                      0
+  27    FkCounter          -1   0   0                      0
+  28    IsNull              8  35   0                      0  if (r[8]==NULL) goto 35
+  29    OpenRead            3   2   0  k(2,B,B)            0  =p_rowid, root=2, iDb=0
+  30    Copy                8  11   0                      0  r[11]=r[8]
+  31    MustBeInt          11  34   0                      0
+  32    NotExists           3  34  11                      0
+  33    Goto                0  35   0                      0
+  34    FkCounter           1   0   0                      0
+  35    MakeRecord          7   2  12                      0  r[12]=mkrec(r[7..8])
+  36    Insert              1  12   6  c_rowid             0  intkey=r[6] data=r[12]
+  37  Next                  0  13   0                      1
+  38  Halt                  0   0   0  fk action           0

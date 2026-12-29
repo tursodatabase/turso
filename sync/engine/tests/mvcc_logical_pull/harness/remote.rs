@@ -20,21 +20,21 @@ pub struct Remote {
 }
 
 impl Remote {
-    pub fn new(setup: &[&str]) -> Result<Arc<Self>> {
+    pub(crate) fn new(setup: &[&str]) -> Result<Arc<Self>> {
         Self::create(setup, true, false, true)
     }
 
-    pub fn new_encrypted(setup: &[&str]) -> Result<Arc<Self>> {
+    pub(crate) fn new_encrypted(setup: &[&str]) -> Result<Arc<Self>> {
         Self::create(setup, true, true, true)
     }
 
     /// A remote whose commits write plain frames with no portable changes.
-    pub fn without_portable_changes(setup: &[&str]) -> Result<Arc<Self>> {
+    pub(crate) fn without_portable_changes(setup: &[&str]) -> Result<Arc<Self>> {
         Self::create(setup, true, false, false)
     }
 
     /// A remote in plain WAL mode, without MVCC.
-    pub fn new_wal(setup: &[&str]) -> Result<Arc<Self>> {
+    pub(crate) fn new_wal(setup: &[&str]) -> Result<Arc<Self>> {
         Self::create(setup, false, false, false)
     }
 
@@ -81,11 +81,11 @@ impl Remote {
         }))
     }
 
-    pub fn bootstrap_replica(self: &Arc<Self>) -> Result<Replica> {
+    pub(crate) fn bootstrap_replica(self: &Arc<Self>) -> Result<Replica> {
         Replica::bootstrap(self.clone())
     }
 
-    pub fn execute_transaction(&self, statements: &[&str]) -> Result<()> {
+    pub(crate) fn execute_transaction(&self, statements: &[&str]) -> Result<()> {
         self.conn.execute("BEGIN")?;
         for sql in statements {
             self.conn.execute(sql)?;
@@ -94,7 +94,7 @@ impl Remote {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         Snapshot::capture(&self.conn)
     }
 

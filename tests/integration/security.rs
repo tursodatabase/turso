@@ -174,7 +174,7 @@ fn dialect_without_roles_refuses_role_owner_privilege_and_row_security_statement
         })
     };
     let privileges_on_table = || ast::GrantObjects::Relations {
-        privileges: vec![ast::Privilege::Select],
+        privileges: vec![ast::Privilege::Select.into()],
         on_sequences: false,
         relations: vec![table()],
     };

@@ -22,7 +22,7 @@ impl SimulatorClock {
         }
     }
 
-    pub fn now(&self) -> DateTime<Utc> {
+    pub(super) fn now(&self) -> DateTime<Utc> {
         let mut time = self.curr_time.borrow_mut();
         let nanos = self
             .rng

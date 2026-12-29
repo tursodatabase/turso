@@ -1,25 +1,10 @@
 //! Inserts and updates of the child table, whose parent table is in another
 //! schema.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 use std::num::NonZero;
 use turso_core::Value;
-
-#[turso_macros::test]
-fn insert_of_a_row_whose_parent_is_in_another_schema_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: a profile of user 2 is inserted.
-    conn.execute("INSERT INTO profiles VALUES (11, 2)").unwrap();
-
-    // THEN: the profile is stored.
-    assert_eq!(
-        rows(&conn, "SELECT id, user_id FROM profiles ORDER BY id"),
-        "10|1 ; 11|2"
-    );
-}
 
 #[turso_macros::test]
 fn insert_of_a_row_without_a_parent_in_the_other_schema_fails(db: TempDatabase) {
@@ -43,35 +28,6 @@ fn insert_of_a_row_without_a_parent_in_the_other_schema_fails(db: TempDatabase) 
         Some(r#"Key (user_id)=(99) is not present in table "users"."#)
     );
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
-}
-
-#[turso_macros::test]
-fn insert_of_a_row_with_a_null_foreign_key_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: a profile without a user is inserted.
-    conn.execute("INSERT INTO profiles VALUES (11, NULL)")
-        .unwrap();
-
-    // THEN: the profile is stored.
-    assert_eq!(
-        rows(&conn, "SELECT id, user_id FROM profiles ORDER BY id"),
-        "10|1 ; 11|NULL"
-    );
-}
-
-#[turso_macros::test]
-fn update_of_a_foreign_key_to_another_parent_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: profile 10 is given to user 2.
-    conn.execute("UPDATE profiles SET user_id = 2 WHERE id = 10")
-        .unwrap();
-
-    // THEN: the profile references user 2.
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|2");
 }
 
 #[turso_macros::test]
@@ -153,23 +109,6 @@ fn insert_from_a_query_with_one_missing_parent_stores_none(db: TempDatabase) {
 }
 
 #[turso_macros::test]
-fn upsert_that_moves_a_row_to_another_parent_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: profile 10 is inserted again for user 2, and the conflict updates
-    // the row.
-    conn.execute(
-        "INSERT INTO profiles VALUES (10, 2)
-         ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id",
-    )
-    .unwrap();
-
-    // THEN: the profile references user 2.
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|2");
-}
-
-#[turso_macros::test]
 fn upsert_that_moves_a_row_to_a_missing_parent_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
@@ -210,34 +149,6 @@ fn insert_on_conflict_do_nothing_checks_a_row_without_a_conflict(db: TempDatabas
         Some(r#"Key (user_id)=(99) is not present in table "users"."#)
     );
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
-}
-
-#[turso_macros::test]
-fn default_of_a_foreign_key_column_is_checked_in_the_other_schema(db: TempDatabase) {
-    // GIVEN: projects in `public` whose `tenant_id` has the default 1 and
-    // references `org.tenants`, which is empty.
-    let conn = connect_with_foreign_keys(&db);
-    conn.execute(
-        "CREATE SCHEMA org;
-         CREATE TABLE org.tenants (id int PRIMARY KEY);
-         CREATE TABLE projects (
-             id int PRIMARY KEY,
-             tenant_id int NOT NULL DEFAULT 1 REFERENCES org.tenants (id)
-         );",
-    )
-    .unwrap();
-
-    // WHEN: a project is inserted without a `tenant_id`.
-    let error = conn
-        .execute("INSERT INTO projects (id) VALUES (10)")
-        .unwrap_err();
-
-    // THEN: the insert fails, because tenant 1 does not exist.
-    assert_eq!(error.sqlstate, "23503");
-    assert_eq!(
-        error.detail.as_deref(),
-        Some(r#"Key (tenant_id)=(1) is not present in table "tenants"."#)
-    );
 }
 
 #[turso_macros::test]

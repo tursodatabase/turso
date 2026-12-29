@@ -21,8 +21,36 @@ else
     TARGET_DIR := debug
 endif
 
-TURSODB := $(ROOT_DIR)/target/$(TARGET_DIR)/tursodb
-TEST_RUNNER := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest $(CARGO_PROFILE)
+# A debug build of the runner is enough when the runner does not run Turso
+# itself, as with the JavaScript backend. SQLTEST_RUNNER_DEBUG=1 selects
+# it.
+ifdef SQLTEST_RUNNER_DEBUG
+    RUNNER_PROFILE :=
+    RUNNER_TARGET_DIR := debug
+else
+    RUNNER_PROFILE := $(CARGO_PROFILE)
+    RUNNER_TARGET_DIR := $(TARGET_DIR)
+endif
+
+# Ask Cargo for its target directory, because CARGO_TARGET_DIR,
+# CARGO_BUILD_TARGET_DIR and the configuration files of Cargo can all set it.
+# $(shell) does not get variables from the make command line, so pass them.
+TARGET_ROOT := $(shell cd $(ROOT_DIR) && $(foreach v,CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR,$(if $($(v)),$(v)="$($(v))")) scripts/cargo-target-dir)
+ifeq ($(TARGET_ROOT),)
+    $(error scripts/cargo-target-dir printed no directory)
+endif
+# Cargo reads a relative directory from the current directory, which is not the
+# same in all recipes. Give all of them the absolute path.
+override CARGO_TARGET_DIR := $(TARGET_ROOT)
+export CARGO_TARGET_DIR
+TURSODB := $(TARGET_ROOT)/$(TARGET_DIR)/tursodb
+# `cargo run` finds the runner that it built, also when a setting such as
+# CARGO_BUILD_TARGET changes the path. See PREBUILT below.
+ifdef PREBUILT
+    TEST_RUNNER := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest
+else
+    TEST_RUNNER := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest $(RUNNER_PROFILE)
+endif
 
 # Test corpora (relative to this directory)
 SQLITE_TESTS := sqlite-sqltests
@@ -37,13 +65,24 @@ all: build
 # Build both tursodb and test runner
 build: build-tursodb build-runner
 
+# CI builds in a separate step and sets PREBUILT=1. Then the run targets use
+# the binaries as they are and do not call cargo again.
+ifdef PREBUILT
+build-tursodb build-runner build-js-bindings:
+else
 # Build tursodb CLI
 build-tursodb:
 	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package turso_cli --features test_helper
 
 # Build the test runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-sqlite
+
+# Build JavaScript bindings (requires Node.js and yarn)
+JS_DIR := $(ROOT_DIR)/bindings/javascript
+build-js-bindings:
+	cd $(JS_DIR) && yarn install && yarn workspace @tursodatabase/database-common build && yarn workspace @tursodatabase/database build:test-helper
+endif
 
 # Check syntax of all test files
 check: build-runner
@@ -82,11 +121,6 @@ run-cli: build
 run-rust: build-runner
 	$(TEST_RUNNER) run $(SQLITE_TESTS) --backend rust $(MVCC_FLAG) $(ARGS)
 	$(TEST_RUNNER) run $(TURSO_TESTS) $(SHARED_TESTS) --backend rust $(MVCC_FLAG) $(ARGS)
-
-# Build JavaScript bindings (requires Node.js and yarn)
-JS_DIR := $(ROOT_DIR)/bindings/javascript
-build-js-bindings:
-	cd $(JS_DIR) && yarn install && yarn workspace @tursodatabase/database-common build && yarn workspace @tursodatabase/database build:test-helper
 
 # Run tests with JavaScript backend (Node.js + @tursodatabase/database)
 run-js: build-runner build-js-bindings

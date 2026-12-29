@@ -23,7 +23,7 @@ impl StressCounter {
         }
     }
 
-    pub fn register_iterations(&mut self, thread_idx: usize, iterations: usize) {
+    pub(crate) fn register_iterations(&mut self, thread_idx: usize, iterations: usize) {
         let mut inner = self.inner.lock().unwrap();
 
         inner.iteration_counts[thread_idx] += iterations;
@@ -32,25 +32,25 @@ impl StressCounter {
         }
     }
 
-    pub fn iteration_idx(&self, thread_idx: usize) -> usize {
+    pub(crate) fn iteration_idx(&self, thread_idx: usize) -> usize {
         let inner = self.inner.lock().unwrap();
 
         inner.iteration_counts[thread_idx]
     }
 
-    pub fn all_done(&self) -> bool {
+    pub(crate) fn all_done(&self) -> bool {
         let inner = self.inner.lock().unwrap();
 
         inner.completed_count == inner.iteration_counts.len()
     }
 
-    pub fn done(&self, thread_idx: usize) -> bool {
+    pub(crate) fn done(&self, thread_idx: usize) -> bool {
         let inner = self.inner.lock().unwrap();
 
         inner.iteration_counts[thread_idx] >= inner.iteration_limit
     }
 
-    pub fn incomplete_threads(&self) -> usize {
+    pub(crate) fn incomplete_threads(&self) -> usize {
         let inner = self.inner.lock().unwrap();
 
         inner.iteration_counts.len() - inner.completed_count

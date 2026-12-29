@@ -23,7 +23,7 @@ enum TestOrSnapshot {
 
 /// A check that a caller of [`parse_with_lint`] runs on each test of a parsed
 /// file. It returns the message of a broken rule.
-pub type TestLint<'a> = &'a (dyn Fn(&TestFile, &TestCase) -> Result<(), String> + Sync);
+pub(crate) type TestLint<'a> = &'a (dyn Fn(&TestFile, &TestCase) -> Result<(), String> + Sync);
 
 /// Parse a `.sqltest` file from source. A test with `@compat-gap` is an error:
 /// gap tests need the gap lints, which [`parse_with_lint`] runs.
@@ -33,7 +33,7 @@ pub fn parse(input: &str) -> Result<TestFile, ParseError> {
 
 /// Parse a `.sqltest` file from source and run `lint` on each test. A lint
 /// error points at the name of the test.
-pub fn parse_with_lint(input: &str, lint: TestLint<'_>) -> Result<TestFile, ParseError> {
+pub(crate) fn parse_with_lint(input: &str, lint: TestLint<'_>) -> Result<TestFile, ParseError> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(tokens);
     let file = parser.parse()?;
@@ -53,7 +53,7 @@ pub fn parse_with_lint(input: &str, lint: TestLint<'_>) -> Result<TestFile, Pars
 }
 
 /// The lint of [`parse`]: a `@compat-gap` test is an error.
-pub fn reject_compat_gap(_file: &TestFile, test: &TestCase) -> Result<(), String> {
+pub(crate) fn reject_compat_gap(_file: &TestFile, test: &TestCase) -> Result<(), String> {
     match test.gap {
         Some(_) => Err(
             "a @compat-gap test needs the gap lints: run sqltest with --compat-gaps".to_string(),

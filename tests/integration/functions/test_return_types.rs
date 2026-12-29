@@ -86,8 +86,5 @@ fn expected_typeof(declared: Option<ReturnType>) -> Option<&'static str> {
         ReturnType::Real => Some("real"),
         ReturnType::Text => Some("text"),
         ReturnType::Blob => Some("blob"),
-        // A custom type is stored as its base type and an array as text or
-        // a blob, so typeof() can't tell whether the declaration is right.
-        ReturnType::Custom(_) | ReturnType::Array => None,
     }
 }

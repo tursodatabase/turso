@@ -33,14 +33,14 @@ pub(super) fn inserts(tc: TestCase, table: Table) -> Vec<Statement> {
 }
 
 #[hegel::composite]
-pub(super) fn row(tc: TestCase, columns: Vec<Column>, index: usize) -> Row {
+fn row(tc: TestCase, columns: Vec<Column>, index: usize) -> Row {
     Row(columns
         .iter()
         .map(|column| tc.draw(value(column, index)))
         .collect())
 }
 
-pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, Value> {
+fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, Value> {
     if column.is_serial() {
         if column.is_primary_key() {
             return gs::just(Value::Default).boxed();

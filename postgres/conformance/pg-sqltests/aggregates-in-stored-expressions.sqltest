@@ -1,0 +1,48 @@
+# PostgreSQL refuses an aggregate or a window call in an expression that a
+# table or an index stores, with an error that names the place of the
+# expression (check_agglevels_and_constraints and transformWindowFuncCall in
+# parse_agg.c).
+
+@database :memory:
+
+test aggregate-in-a-check-constraint-is-refused {
+    CREATE TABLE c (v int CHECK (count(*) > 0));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in check constraints
+}
+
+test aggregate-in-an-index-expression-is-refused {
+    CREATE TABLE d (v int);
+    CREATE INDEX ON d ((sum(v)));
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in index expressions
+}
+
+test aggregate-in-an-index-predicate-is-refused {
+    CREATE TABLE d (v int);
+    CREATE INDEX ON d (v) WHERE max(v) > 0;
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in index predicates
+}
+
+test aggregate-in-a-generated-column-is-refused {
+    CREATE TABLE g (v int, w int GENERATED ALWAYS AS (sum(v)) STORED);
+}
+@sqlstate 42803
+expect error {
+    aggregate functions are not allowed in column generation expressions
+}
+
+test aggregate-as-a-window-call-in-a-check-constraint-is-refused {
+    CREATE TABLE c (v int CHECK (sum(v) OVER () > 0));
+}
+@sqlstate 42P20
+expect error {
+    window functions are not allowed in check constraints
+}

@@ -13,10 +13,10 @@ use crate::{
 /// Under the hood, it's marked as 'treat_as_btree' which recognized by the tursodb core as a special index method
 /// which should be translated to ordinary btree but also do not explicitly managed by the core
 #[derive(Debug)]
-pub struct BackingBtreeIndexMethod;
+pub(crate) struct BackingBtreeIndexMethod;
 
 #[derive(Debug)]
-pub struct BackingBTreeIndexMethodAttachment {
+struct BackingBTreeIndexMethodAttachment {
     table_name: String,
     index_name: String,
 }

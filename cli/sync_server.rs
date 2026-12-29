@@ -40,12 +40,12 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const QUEUED_CONNECTIONS_PER_WORKER: usize = 4;
 
-pub struct OpenConfig {
-    pub vfs: Option<String>,
-    pub flags: OpenFlags,
-    pub db_opts: DatabaseOpts,
-    pub max_open: usize,
-    pub encryption: Option<SyncEncryption>,
+pub(crate) struct OpenConfig {
+    pub(crate) vfs: Option<String>,
+    pub(crate) flags: OpenFlags,
+    pub(crate) db_opts: DatabaseOpts,
+    pub(crate) max_open: usize,
+    pub(crate) encryption: Option<SyncEncryption>,
 }
 
 struct DbHandle {
@@ -122,7 +122,7 @@ impl TursoSyncServer {
         })
     }
 
-    pub fn new_dir(
+    pub(crate) fn new_dir(
         address: String,
         base: PathBuf,
         interrupt_count: Arc<AtomicUsize>,
@@ -209,7 +209,7 @@ impl TursoSyncServer {
         }
     }
 
-    pub fn run(self) -> Result<()> {
+    pub(crate) fn run(self) -> Result<()> {
         let listener = self.bind()?;
         Arc::new(self).serve(listener)
     }

@@ -1,0 +1,913 @@
+# CREATE DOMAIN and DROP DOMAIN, and the constraints of a domain where a
+# value is converted to it. The expected values come from PostgreSQL 18.7.
+
+@database :memory:
+
+setup bounded {
+    CREATE DOMAIN zd AS int NOT NULL CONSTRAINT zd_check CHECK (VALUE > 0) CONSTRAINT aaa CHECK (VALUE < 10);
+}
+
+@setup bounded
+test domain-keeps-a-value-that-meets-its-constraints {
+    CREATE TABLE dt (a zd);
+    INSERT INTO dt VALUES (5);
+    SELECT a FROM dt;
+}
+expect {
+    5
+}
+
+# The checks run in the order of their names: aaa before zd_check.
+@setup bounded
+test domain-checks-run-in-the-order-of-their-names {
+    SELECT 50::zd;
+}
+@sqlstate 23514
+expect error {
+    value for domain zd violates check constraint "aaa"
+}
+
+@setup bounded
+test domain-check-failure-names-the-constraint {
+    SELECT (-50)::zd;
+}
+@sqlstate 23514
+expect error {
+    value for domain zd violates check constraint "zd_check"
+}
+
+# NOT NULL is tested before the checks.
+@setup bounded
+test domain-not-null-refuses-null-before-the-checks {
+    SELECT NULL::zd;
+}
+@sqlstate 23502
+expect error {
+    domain zd does not allow null values
+}
+
+@setup bounded
+test domain-not-null-refuses-a-column-left-out-of-insert {
+    CREATE TABLE dt (a zd, b int);
+    INSERT INTO dt (b) VALUES (1);
+}
+@sqlstate 23502
+expect error {
+    domain zd does not allow null values
+}
+
+@setup bounded
+test domain-checks-run-on-update {
+    CREATE TABLE dt (a zd);
+    INSERT INTO dt VALUES (1);
+    UPDATE dt SET a = a - 1;
+}
+@sqlstate 23514
+expect error {
+    value for domain zd violates check constraint "zd_check"
+}
+
+@setup bounded
+test domain-checks-run-for-each-row {
+    SELECT x::zd FROM (VALUES (1), (2)) v(x);
+    SELECT x::zd FROM (VALUES (1), (-2)) v(x);
+}
+@sqlstate 23514
+expect error {
+    value for domain zd violates check constraint "zd_check"
+}
+
+# A NULL goes through the CHECK expressions too.
+test domain-check-sees-a-null {
+    CREATE DOMAIN cd AS int CHECK (VALUE > 0);
+    CREATE DOMAIN nd AS int CHECK (VALUE IS NOT NULL);
+    SELECT NULL::cd IS NULL;
+    SELECT NULL::nd;
+}
+@sqlstate 23514
+expect error {
+    value for domain nd violates check constraint "nd_check"
+}
+
+# The value gets the modifier of the base type before the checks: an
+# explicit cast cuts the text to varchar(3), and the check sees 'abc'.
+test domain-check-sees-the-value-with-the-modifier-of-the-base-type {
+    CREATE DOMAIN vd AS varchar(3) CHECK (VALUE <> 'abc');
+    SELECT 'abcdef'::vd;
+}
+@sqlstate 23514
+expect error {
+    value for domain vd violates check constraint "vd_check"
+}
+
+test domain-column-refuses-a-value-too-long-for-the-base-type {
+    CREATE DOMAIN vd AS varchar(3);
+    CREATE TABLE vt (a vd);
+    INSERT INTO vt VALUES ('abcdef');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test domain-over-an-enum-checks-the-label {
+    CREATE TYPE en AS ENUM ('a', 'b');
+    CREATE DOMAIN de AS en CHECK (VALUE <> 'b');
+    SELECT 'a'::de;
+    SELECT 'b'::de;
+}
+@sqlstate 23514
+expect error {
+    value for domain de violates check constraint "de_check"
+}
+
+# A check that converts VALUE to a second domain: the check of pd reads its
+# own value, and the check of qd reads the value of qd after it.
+setup two_domains {
+    CREATE DOMAIN pd AS int CHECK (VALUE > 0);
+    CREATE DOMAIN qd AS int CHECK (VALUE::pd < 100);
+}
+
+@setup two_domains
+test domain-check-that-casts-to-another-domain-runs-its-checks {
+    SELECT 5::qd;
+    SELECT (-5)::qd;
+}
+@sqlstate 23514
+expect error {
+    value for domain pd violates check constraint "pd_check"
+}
+
+@setup two_domains
+test domain-check-after-a-cast-to-another-domain-reads-its-own-value {
+    SELECT 500::qd;
+}
+@sqlstate 23514
+expect error {
+    value for domain qd violates check constraint "qd_check"
+}
+
+# Each statement reads the check again from the catalog, so it calls the
+# function as it is now.
+@skip-if postgres "PostgreSQL keeps the check with the inlined SQL function in the type cache of the session, so the second INSERT succeeds there; a new session sees the new function"
+test domain-check-calls-a-function-as-it-is-now {
+    CREATE FUNCTION public.lim(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0';
+    CREATE DOMAIN fd AS int CHECK (public.lim(VALUE));
+    CREATE TABLE ft (a fd);
+    INSERT INTO ft VALUES (1);
+    CREATE OR REPLACE FUNCTION public.lim(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 5';
+    INSERT INTO ft VALUES (1);
+}
+@sqlstate 23514
+expect error {
+    value for domain fd violates check constraint "fd_check"
+}
+
+# PostgreSQL 18.7 calls the check and the function until the stack is full,
+# and gives 54001 "stack depth limit exceeded".
+@compat-gap "syntax:create-domain"
+test domain-check-that-converts-to-the-same-domain {
+    CREATE FUNCTION public.g(int) RETURNS bool LANGUAGE sql AS 'SELECT true';
+    CREATE DOMAIN rd AS int CHECK (public.g(VALUE));
+    CREATE OR REPLACE FUNCTION public.g(int) RETURNS bool LANGUAGE sql AS 'SELECT $1::rd > 0';
+    SELECT 1::rd;
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a check of a domain that converts a value to the same domain is not supported
+}
+
+# PostgreSQL stores the check with the oid of the function, so the search
+# path does not change which function it calls. tursopg stores text.
+@compat-gap "syntax:create-domain"
+test domain-check-that-calls-a-function-without-its-schema {
+    CREATE FUNCTION lim(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0';
+    CREATE DOMAIN fd AS int CHECK (lim(VALUE));
+    SELECT 1::fd;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function lim is not supported in a CHECK constraint
+}
+
+test add-column-of-a-not-null-domain-to-a-table-with-rows {
+    CREATE DOMAIN zd AS int NOT NULL;
+    CREATE TABLE dt (a int);
+    INSERT INTO dt VALUES (1);
+    ALTER TABLE dt ADD COLUMN b zd;
+}
+@sqlstate 23502
+expect error {
+    domain zd does not allow null values
+}
+
+test add-column-of-a-not-null-domain-to-an-empty-table {
+    CREATE DOMAIN zd AS int NOT NULL;
+    CREATE TABLE dt (a int);
+    ALTER TABLE dt ADD COLUMN b zd;
+    SELECT count(*) FROM dt;
+}
+expect {
+    0
+}
+
+# A column with no DEFAULT of its own takes the DEFAULT of its domain.
+test domain-default-fills-an-omitted-column {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE t (a int, b d);
+    INSERT INTO t (a) VALUES (1);
+    SELECT b FROM t;
+}
+expect {
+    7
+}
+
+# The DEFAULT of the column wins over the DEFAULT of its domain, for an
+# omitted column, DEFAULT in VALUES, DEFAULT VALUES and UPDATE SET DEFAULT.
+test column-default-wins-over-domain-default {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE t (a int, b d, c d DEFAULT 9);
+    INSERT INTO t (a) VALUES (1);
+    INSERT INTO t VALUES (2, DEFAULT, DEFAULT);
+    INSERT INTO t DEFAULT VALUES;
+    UPDATE t SET b = 100, c = 100 WHERE a = 2;
+    UPDATE t SET b = DEFAULT, c = DEFAULT WHERE a = 2;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    1|7|9
+    2|7|9
+    |7|9
+}
+
+test column-default-null-wins-over-domain-default {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE t (a int, b d DEFAULT NULL);
+    INSERT INTO t (a) VALUES (1);
+    SELECT b IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test domain-default-runs-the-domain-checks {
+    CREATE DOMAIN d AS int DEFAULT 0 CHECK (VALUE > 0);
+    CREATE TABLE t (a int, b d);
+    INSERT INTO t (a) VALUES (1);
+}
+@sqlstate 23514
+expect error {
+    value for domain d violates check constraint "d_check"
+}
+
+test add-column-of-a-domain-with-a-default-fills-the-rows {
+    CREATE DOMAIN d AS int NOT NULL DEFAULT 7;
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN b d;
+    SELECT a, b FROM t;
+}
+expect {
+    1|7
+}
+
+test domain-over-an-enum-with-a-default {
+    CREATE SCHEMA app;
+    CREATE TYPE app.mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN d AS app.mood DEFAULT 'ok';
+    CREATE TABLE t (a int, b d);
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b FROM t;
+    SELECT typdefault FROM pg_type WHERE typname = 'd';
+}
+expect {
+    1|ok
+    'ok'::app.mood
+}
+
+test domain-default-is-the-value-of-on-delete-set-default {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE p (k int PRIMARY KEY);
+    CREATE TABLE c (a int, k d REFERENCES p ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES (1), (7);
+    INSERT INTO c VALUES (1, 1);
+    DELETE FROM p WHERE k = 1;
+    SELECT a, k FROM c;
+}
+expect {
+    1|7
+}
+
+# The domain keeps the DEFAULT in pg_type. The column gets no pg_attrdef row.
+test domain-default-is-in-pg-type-and-not-in-pg-attrdef {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE t (a int, b d);
+    SELECT typdefault, typdefaultbin IS NOT NULL FROM pg_type WHERE typname = 'd';
+    SELECT count(*) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    SELECT column_name, column_default IS NULL FROM information_schema.columns
+    WHERE table_name = 't' ORDER BY ordinal_position;
+}
+expect {
+    7|t
+    0
+    a|t
+    b|t
+}
+
+test domain-default-text-is-printed-as-postgresql-prints-it {
+    CREATE TABLE h1 (a int);
+    CREATE DOMAIN d1 AS name DEFAULT current_user;
+    CREATE DOMAIN d2 AS int2 DEFAULT 1+2;
+    CREATE DOMAIN d3 AS text DEFAULT 'x';
+    CREATE DOMAIN d4 AS numeric(5,2) DEFAULT 1.234;
+    CREATE DOMAIN d5 AS regclass DEFAULT 'h1';
+    CREATE DOMAIN d6 AS int DEFAULT NULL::int8;
+    SELECT typname, typdefault FROM pg_type WHERE typname IN ('d1', 'd2', 'd3', 'd4', 'd5', 'd6') ORDER BY 1;
+}
+expect {
+    d1|CURRENT_USER
+    d2|(1 + 2)
+    d3|'x'::text
+    d4|1.234
+    d5|'h1'::regclass
+    d6|NULL::bigint
+}
+
+# DefineDomain stores no DEFAULT when the DEFAULT is a NULL constant.
+test domain-default-null-is-not-stored {
+    CREATE DOMAIN d AS int DEFAULT NULL;
+    SELECT typdefault IS NULL, typdefaultbin IS NULL FROM pg_type WHERE typname = 'd';
+}
+expect {
+    t|t
+}
+
+test domain-default-of-two-forms-of-null {
+    CREATE DOMAIN d1 AS int DEFAULT (NULL);
+    CREATE DOMAIN d2 AS int DEFAULT NULL::text::int;
+    SELECT typname, coalesce(typdefault, '-') FROM pg_type WHERE typname IN ('d1', 'd2') ORDER BY 1;
+}
+expect {
+    d1|-
+    d2|(NULL::text)::integer
+}
+
+test domain-default-cannot-read-a-column {
+    CREATE DOMAIN d AS int DEFAULT value;
+}
+@sqlstate 0A000
+expect error {
+    cannot use column reference in DEFAULT expression
+}
+
+test domain-default-cannot-have-a-subquery {
+    CREATE DOMAIN d AS int DEFAULT (SELECT 1);
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+
+test domain-default-is-converted-to-the-base-type-at-create {
+    CREATE DOMAIN d AS int DEFAULT 'x';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+
+test domain-with-two-defaults {
+    CREATE DOMAIN d AS int DEFAULT 1 DEFAULT 2;
+}
+@sqlstate 42601
+expect error {
+    multiple default expressions
+}
+
+test domain-default-keeps-the-function-that-it-calls {
+    CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE DOMAIN d AS int DEFAULT public.one();
+    DROP FUNCTION one();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function one\(\) because other objects depend on it
+}
+
+test domain-default-keeps-the-relation-that-it-names {
+    CREATE TABLE h1 (a int);
+    CREATE DOMAIN d AS regclass DEFAULT 'h1';
+    DROP TABLE h1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table h1 because other objects depend on it
+}
+
+test domain-default-takes-the-next-value-of-a-sequence {
+    CREATE SEQUENCE s;
+    CREATE DOMAIN d AS bigint DEFAULT nextval('s');
+    CREATE TABLE t (a int, b d);
+    INSERT INTO t (a) VALUES (1), (2);
+    SELECT typdefault FROM pg_type WHERE typname = 'd';
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    nextval('s'::regclass)
+    1|1
+    2|2
+}
+
+test domain-default-casts-to-a-type-of-another-schema {
+    CREATE SCHEMA app;
+    CREATE TYPE app.mood AS ENUM ('a', 'b');
+    SET search_path = app, public;
+    CREATE DOMAIN public.md AS text DEFAULT ('a'::mood)::text;
+    SET search_path = public;
+    CREATE TABLE t (k int, m md);
+    INSERT INTO t (k) VALUES (1);
+    SELECT m FROM t;
+    SELECT typdefault FROM pg_type WHERE typname = 'md';
+}
+expect {
+    a
+    ('a'::mood)::text
+}
+
+# The base type, the CHECK and the DEFAULT keep the types that CREATE DOMAIN found.
+test domain-keeps-its-types-after-search-path-changes {
+    CREATE SCHEMA app;
+    CREATE TYPE app.mood AS ENUM ('a', 'b');
+    CREATE TYPE public.mood AS ENUM ('c');
+    SET search_path = app, public;
+    CREATE DOMAIN public.md AS mood DEFAULT 'b'::mood CHECK (VALUE <> 'a'::mood);
+    SET search_path = public;
+    CREATE TABLE t (k int, m md);
+    INSERT INTO t (k) VALUES (1);
+    SELECT m FROM t;
+    SELECT typbasetype::regtype, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'md';
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'md_check';
+}
+expect {
+    b
+    app.mood|'b'::app.mood
+    CHECK ((VALUE <> 'a'::app.mood))
+}
+
+test domain-check-keeps-its-type-after-search-path-changes {
+    CREATE SCHEMA app;
+    CREATE TYPE app.mood AS ENUM ('a', 'b');
+    SET search_path = app, public;
+    CREATE DOMAIN public.md AS mood CHECK (VALUE <> 'a'::mood);
+    SET search_path = public;
+    SELECT 'a'::md;
+}
+@sqlstate 23514
+expect error {
+    value for domain md violates check constraint "md_check"
+}
+
+# The DEFAULT of the built-in domain information_schema.time_stamp is CURRENT_TIMESTAMP(2).
+test built-in-domain-default-fills-an-omitted-column {
+    CREATE TABLE t (a int, b information_schema.time_stamp);
+    INSERT INTO t (a) VALUES (1);
+    SELECT b IS NOT NULL FROM t;
+}
+expect {
+    t
+}
+
+# PostgreSQL reads the DEFAULT of the domain at each INSERT, so ALTER DOMAIN
+# changes the value for a table that exists.
+@compat-gap "syntax:alter-domain"
+test alter-domain-set-default-changes-later-inserts {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    CREATE TABLE t (a int, b d);
+    ALTER DOMAIN d SET DEFAULT 8;
+    INSERT INTO t (a) VALUES (1);
+    SELECT b FROM t;
+}
+expect {
+    8
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER DOMAIN is not supported
+}
+
+test pg-get-expr-of-a-domain-default {
+    CREATE DOMAIN d AS int DEFAULT 7;
+    SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd';
+}
+expect {
+    7
+}
+
+test pg-get-expr-of-domain-defaults-of-several-types {
+    CREATE TABLE h1 (a int);
+    CREATE SCHEMA app;
+    CREATE TYPE app.mood AS ENUM ('ok');
+    CREATE FUNCTION app.one() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE DOMAIN d1 AS varchar(3) DEFAULT 'abc';
+    CREATE DOMAIN d2 AS numeric(5,2) DEFAULT 1.234;
+    CREATE DOMAIN d3 AS app.mood DEFAULT 'ok';
+    CREATE DOMAIN d4 AS int DEFAULT app.one();
+    CREATE DOMAIN d5 AS regclass DEFAULT 'h1';
+    ALTER TABLE h1 RENAME TO h2;
+    SELECT typname, pg_get_expr(typdefaultbin, 'pg_type'::regclass) FROM pg_type WHERE typname IN ('d1', 'd2', 'd3', 'd4', 'd5') ORDER BY 1;
+}
+expect {
+    d1|'abc'::character varying
+    d2|1.234
+    d3|'ok'::app.mood
+    d4|app.one()
+    d5|'h2'::regclass
+}
+
+test domain-check-keeps-the-relation-that-it-names {
+    CREATE TABLE h1 (a int);
+    CREATE DOMAIN rc AS regclass CHECK (VALUE <> 'h1'::regclass);
+    CREATE TABLE t (b rc);
+    ALTER TABLE h1 RENAME TO h2;
+    INSERT INTO t VALUES ('pg_class');
+    SELECT b FROM t;
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'rc_check';
+}
+expect {
+    pg_class
+    CHECK (((VALUE)::oid <> ('h2'::regclass)::oid))
+}
+
+test domain-check-refuses-the-relation-that-it-names-after-a-rename {
+    CREATE TABLE h1 (a int);
+    CREATE DOMAIN rc AS regclass CHECK (VALUE <> 'h1'::regclass);
+    ALTER TABLE h1 RENAME TO h2;
+    SELECT 'h2'::regclass::rc;
+}
+@sqlstate 23514
+expect error {
+    value for domain rc violates check constraint "rc_check"
+}
+
+test domain-rows-of-pg-type {
+    CREATE DOMAIN vd AS varchar(3) NOT NULL CHECK (VALUE <> 'x') CONSTRAINT named CHECK (length(VALUE) > 0);
+    SELECT t.typname, t.typtype, t.typbasetype::regtype, t.typtypmod, t.typnotnull, t.typinput, t.typoutput, t.typcategory
+    FROM pg_type t WHERE t.typname IN ('vd', '_vd') ORDER BY 1;
+}
+expect {
+    _vd|b|-|-1|f|array_in|array_out|A
+    vd|d|character varying|7|t|domain_in|varcharout|S
+}
+
+test domain-rows-of-pg-constraint {
+    CREATE DOMAIN vd AS varchar(3) NOT NULL CHECK (VALUE <> 'x') CONSTRAINT named CHECK (length(VALUE) > 0);
+    SELECT c.conname, c.contype, t.typname, c.conrelid, c.convalidated
+    FROM pg_constraint c JOIN pg_type t ON t.oid = c.contypid
+    WHERE t.typname = 'vd' ORDER BY c.oid;
+}
+expect {
+    vd_not_null|n|vd|0|t
+    vd_check|c|vd|0|t
+    named|c|vd|0|t
+}
+
+test drop-type-drops-the-constraints-of-a-domain {
+    CREATE DOMAIN dd AS int CHECK (VALUE > 0);
+    DROP TYPE dd;
+    SELECT count(*) FROM pg_constraint WHERE conname = 'dd_check';
+}
+expect {
+    0
+}
+
+test drop-domain-if-exists-of-a-dropped-domain {
+    CREATE DOMAIN dd AS int;
+    DROP DOMAIN dd;
+    DROP DOMAIN IF EXISTS dd;
+}
+expect {
+}
+
+test drop-domain-of-a-missing-type {
+    DROP DOMAIN nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test drop-domain-of-an-enum {
+    CREATE TYPE en AS ENUM ('a');
+    DROP DOMAIN en;
+}
+@sqlstate 42809
+expect error {
+    "en" is not a domain
+}
+
+test drop-domain-of-a-built-in-type {
+    DROP DOMAIN int4;
+}
+@sqlstate 42809
+expect error {
+    "int4" is not a domain
+}
+
+test drop-domain-used-by-a-column {
+    CREATE DOMAIN dd AS int CHECK (VALUE > 0);
+    CREATE TABLE du (a dd);
+    DROP DOMAIN dd;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type dd because other objects depend on it
+}
+
+test create-domain-with-two-constraints-of-one-name {
+    CREATE DOMAIN dd AS int CONSTRAINT c CHECK (VALUE > 0) CONSTRAINT c CHECK (VALUE < 9);
+}
+@sqlstate 42710
+expect error {
+    constraint "c" for domain "dd" already exists
+}
+
+test create-domain-with-a-name-that-a-type-has {
+    CREATE DOMAIN dd AS int;
+    CREATE DOMAIN dd AS text;
+}
+@sqlstate 42710
+expect error {
+    type "dd" already exists
+}
+
+test create-domain-check-with-a-column {
+    CREATE DOMAIN dd AS int CHECK (x > 0);
+}
+@sqlstate 42703
+expect error {
+    column "x" does not exist
+}
+
+test create-domain-check-with-a-subquery {
+    CREATE DOMAIN dd AS int CHECK (VALUE > (SELECT 1));
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in check constraint
+}
+
+test create-domain-check-that-is-not-boolean {
+    CREATE DOMAIN dd AS int CHECK (VALUE + 1);
+}
+@sqlstate 42804
+expect error {
+    argument of CHECK must be type boolean, not type integer
+}
+
+test create-domain-with-unique {
+    CREATE DOMAIN dd AS int UNIQUE;
+}
+@sqlstate 42601
+expect error {
+    unique constraints not possible for domains
+}
+
+test create-domain-with-null-and-not-null {
+    CREATE DOMAIN dd AS int NULL NOT NULL;
+}
+@sqlstate 42601
+expect error {
+    conflicting NULL/NOT NULL constraints
+}
+
+test create-domain-over-a-pseudo-type {
+    CREATE DOMAIN dd AS anyelement;
+}
+@sqlstate 42804
+expect error {
+    "anyelement" is not a valid base type for a domain
+}
+
+test create-domain-check-with-no-inherit {
+    CREATE DOMAIN dd AS int CHECK (VALUE > 0) NO INHERIT;
+}
+@sqlstate 42P17
+expect error {
+    check constraints for domains cannot be marked NO INHERIT
+}
+
+# An array of a domain. The ARRAY constructor checks each element as it
+# converts it to the domain. The text of an array reads each element with
+# domain_in, which checks the NOT NULL of the domain first. select.sqltest
+# has the gap tests of a CHECK constraint in the text of an array.
+
+test domain-array-column-keeps-an-array-constructor {
+    CREATE DOMAIN pz AS int CHECK (VALUE > 0);
+    CREATE TABLE td (a pz[]);
+    INSERT INTO td VALUES (ARRAY[1, 2]::pz[]);
+    SELECT a, pg_typeof(a) FROM td;
+}
+expect {
+    {1,2}|pz[]
+}
+
+test domain-array-text-of-a-not-null-domain {
+    CREATE DOMAIN nn AS int NOT NULL;
+    SELECT '{1,2}'::nn[];
+}
+expect {
+    {1,2}
+}
+
+test domain-array-text-refuses-a-null-element-of-a-not-null-domain {
+    CREATE DOMAIN nn AS int NOT NULL;
+    SELECT '{1,NULL}'::nn[];
+}
+@sqlstate 23502
+expect error {
+    domain nn does not allow null values
+}
+
+# The parts of CREATE DOMAIN that tursopg does not have yet.
+
+@compat-gap "syntax:create-domain"
+test create-domain-over-an-array {
+    CREATE DOMAIN ad AS int[];
+    SELECT '{1,2}'::ad;
+}
+expect {
+    {1,2}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over an array type is not supported
+}
+
+@compat-gap "syntax:create-domain"
+test create-domain-with-collate {
+    CREATE DOMAIN cd AS text COLLATE "C";
+    SELECT 'a'::cd;
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE DOMAIN with COLLATE is not supported
+}
+
+test pg-get-constraintdef-of-a-domain-check {
+    CREATE DOMAIN dd AS int CHECK (VALUE > 0);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'dd'::regtype;
+}
+expect {
+    CHECK ((VALUE > 0))
+}
+
+# CREATE DOMAIN stores a pg_constraint row for each constraint of the domain.
+test domain-constraint-rows-have-the-columns-of-postgresql {
+    CREATE DOMAIN positive AS int NOT NULL CHECK (VALUE > 0);
+    CREATE DOMAIN short AS text CONSTRAINT short_length CHECK (length(VALUE) < 5);
+    SELECT conname, connamespace = 'public'::regnamespace, contype, condeferrable, condeferred, conenforced, convalidated, conrelid, contypid::regtype, conindid, conparentid, confrelid, confupdtype, confdeltype, confmatchtype, conislocal, coninhcount, connoinherit, conperiod, conkey, confkey, conpfeqop, conppeqop, conffeqop, confdelsetcols, conexclop, conbin IS NOT NULL, pg_get_constraintdef(oid), pg_get_expr(conbin, 0)
+    FROM pg_constraint WHERE contypid <> 0 AND connamespace = 'public'::regnamespace ORDER BY oid;
+}
+expect {
+    positive_not_null|t|n|f|f|t|t|0|positive|0|0|0| | | |t|0|f|f||||||||f|NOT NULL|
+    positive_check|t|c|f|f|t|t|0|positive|0|0|0| | | |t|0|f|f||||||||t|CHECK ((VALUE > 0))|(VALUE > 0)
+    short_length|t|c|f|f|t|t|0|short|0|0|0| | | |t|0|f|f||||||||t|CHECK ((length(VALUE) < 5))|(length(VALUE) < 5)
+}
+
+# Each constraint of a domain depends on the domain, and DROP DOMAIN deletes these rows.
+test domain-constraints-depend-on-the-domain {
+    CREATE DOMAIN positive AS int NOT NULL CHECK (VALUE > 0);
+    SELECT c.conname, d.refclassid::regclass, d.refobjid::regtype, d.deptype FROM pg_depend d
+    JOIN pg_constraint c ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
+    WHERE c.contypid <> 0 AND c.connamespace = 'public'::regnamespace ORDER BY 1;
+    DROP DOMAIN positive;
+    SELECT count(*) FROM pg_depend WHERE classid = 'pg_constraint'::regclass AND objid NOT IN (SELECT oid FROM pg_constraint);
+}
+expect {
+    positive_check|pg_type|positive|a
+    positive_not_null|pg_type|positive|a
+    0
+}
+
+# PostgreSQL reads a DEFAULT or a CHECK only when the parts before it have no error.
+test create-domain-reports-a-used-name-before-a-missing-relation {
+    CREATE DOMAIN d AS int;
+    CREATE DOMAIN d AS regclass CHECK (VALUE <> 'nope'::regclass);
+}
+@sqlstate 42710
+expect error {
+    type "d" already exists
+}
+
+test create-domain-reports-a-used-name-before-a-wrong-default {
+    CREATE DOMAIN d AS int;
+    CREATE DOMAIN d AS int DEFAULT 'x';
+}
+@sqlstate 42710
+expect error {
+    type "d" already exists
+}
+
+test create-domain-reports-a-used-name-before-a-missing-base-type {
+    CREATE DOMAIN d AS int;
+    CREATE DOMAIN d AS nosuch;
+}
+@sqlstate 42710
+expect error {
+    type "d" already exists
+}
+
+test create-domain-reports-a-missing-base-type-before-a-missing-relation {
+    CREATE DOMAIN d AS nosuch CHECK (VALUE <> 'nope'::regclass);
+}
+@sqlstate 42704
+expect error {
+    type "nosuch" does not exist
+}
+
+test create-domain-reports-conflicting-nulls-before-a-missing-relation-of-a-check {
+    CREATE DOMAIN d AS regclass CHECK (VALUE <> 'nope'::regclass) NULL NOT NULL;
+}
+@sqlstate 42601
+expect error {
+    conflicting NULL/NOT NULL constraints
+}
+
+test create-domain-reports-a-missing-relation-of-a-default-before-conflicting-nulls {
+    CREATE DOMAIN d AS regclass DEFAULT 'nope'::regclass NULL NOT NULL;
+}
+@sqlstate 42P01
+expect error {
+    relation "nope" does not exist
+}
+
+test create-domain-reports-the-first-wrong-check {
+    CREATE DOMAIN d AS regclass CHECK (nocol > 1) CHECK (VALUE <> 'nope'::regclass);
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+
+test create-domain-check-with-a-missing-relation {
+    CREATE DOMAIN d AS regclass CHECK (VALUE <> 'nope'::regclass);
+}
+@sqlstate 42P01
+expect error {
+    relation "nope" does not exist
+}
+
+test create-domain-check-with-a-missing-type-in-a-regtype-constant {
+    CREATE DOMAIN d AS regtype CHECK (VALUE <> 'nope'::regtype);
+}
+@sqlstate 42704
+expect error {
+    type "nope" does not exist
+}
+
+test create-domain-default-with-a-missing-sequence {
+    CREATE DOMAIN d AS bigint DEFAULT nextval('nope');
+}
+@sqlstate 42P01
+expect error {
+    relation "nope" does not exist
+}
+
+# pg_type.typdefault is one line. pg_get_expr writes a CASE on several lines.
+test domain-default-with-a-case-is-one-line-in-typdefault {
+    CREATE DOMAIN d AS int DEFAULT CASE WHEN true THEN 1 ELSE 2 END;
+    CREATE DOMAIN d2 AS int DEFAULT CASE 1 WHEN 1 THEN 1 WHEN 2 THEN 5 END + 1;
+    SELECT typdefault FROM pg_type WHERE typname IN ('d', 'd2') ORDER BY typname;
+    SELECT replace(pg_get_expr(typdefaultbin, 0), chr(10), '/') FROM pg_type WHERE typname = 'd';
+}
+expect {
+    CASE WHEN true THEN 1 ELSE 2 END
+    (CASE 1 WHEN 1 THEN 1 WHEN 2 THEN 5 ELSE NULL::integer END + 1)
+    /CASE/    WHEN true THEN 1/    ELSE 2/END
+}
+
+test create-domain-check-with-text-after-the-type-of-a-regtype-constant {
+    CREATE DOMAIN d AS regtype CHECK (VALUE <> 'int4 garbage'::regtype);
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "garbage"
+}
+
+test create-table-default-with-text-after-the-type-of-a-regtype-constant {
+    CREATE TABLE t (a regtype DEFAULT 'int4 garbage'::regtype);
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "garbage"
+}
