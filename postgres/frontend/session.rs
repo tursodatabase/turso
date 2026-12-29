@@ -205,6 +205,14 @@ impl PgConnection {
         &self.inner.conn
     }
 
+    /// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. The server sends it to
+    /// the client in the BackendKeyData message. In tursopg it is a session number.
+    pub fn backend_pid(&self) -> i32 {
+        session_state(&self.inner.conn)
+            .expect("connect_with gives the connection its session state")
+            .backend_pid()
+    }
+
     /// Record an error the caller raised on this session's behalf before
     /// reaching prepare — the wire server failing to parse a query string,
     /// for example. In PostgreSQL any error inside a transaction block

@@ -317,8 +317,8 @@ impl CatalogLookup for CatalogSession {
         Ok(self.relname_get_relid(&relname) == relid)
     }
 
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>> {
-        Ok(crate::user_types::domain_check_constraints(
+    fn domain_has_check(&self, domain: Oid) -> Result<bool> {
+        Ok(crate::user_types::domain_has_check(
             self.catalog.user_types(),
             domain,
         ))

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::typing::{AggregateRow, Builtins, Catalog, ProcRow, TypeRow};
-use turso_core::{LimboError, Result};
+use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 use turso_pg_tz::FoundZone;
 
@@ -45,6 +45,11 @@ pub(crate) trait SessionState {
 
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
+
+    /// The part of `domain_check_input` of `domains.c` that evaluates the CHECK constraints: fails
+    /// with 23514 when `value` violates a constraint of `domain` or of a domain that it is based
+    /// on. A session with no connection fails with 0A000, because it cannot evaluate an expression.
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()>;
 }
 
 /// The lookups in the catalog that a port makes: by oid, or by a name that
@@ -163,11 +168,10 @@ pub(crate) trait CatalogLookup: TypeLookup {
     /// role `roleid`, or None when no role has the oid.
     fn get_user_name_from_id(&self, roleid: Oid) -> Result<Option<String>>;
 
-    /// The names of the CHECK constraints of the domain `domain` alone, not
-    /// of its base domains, in the order of their names: the rows of
-    /// pg_constraint with `contypid` = `domain` and `contype` = `c`, as
+    /// Whether the domain `domain` itself, not a domain that it is based on, has a CHECK
+    /// constraint: a row of pg_constraint with `contypid` = `domain` and `contype` = `c`, as
     /// `load_domaintype_info` of `typcache.c` reads them. The domain exists.
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>>;
+    fn domain_has_check(&self, domain: Oid) -> Result<bool>;
 
     /// The enum with the pg_type oid `type_oid` and its rows of pg_enum, as
     /// `lookup_type_cache` with `TYPECACHE_ENUM` reads them. None when no
@@ -445,6 +449,18 @@ impl SessionState for FixedSession {
     fn clock_timestamp(&self) -> i64 {
         self.now
     }
+
+    // FIXME(pg-stored-text): PostgreSQL folds `DEFAULT '{1}'::pos[]` to an array constant at CREATE
+    // TABLE and stores the expression tree. tursopg stores the SQL text and type-checks it again at
+    // each schema load, where no connection can evaluate the CHECK of `pos`. So it rejects such a
+    // constant in a stored definition. A stored expression tree with the folded constant would
+    // remove this restriction.
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        Err(ereport(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a value of a domain with a CHECK constraint is not supported in a constant of a stored definition",
+        ))
+    }
 }
 
 impl CatalogLookup for FixedSession {
@@ -462,7 +478,7 @@ impl CatalogLookup for FixedSession {
             .cloned()
     }
 
-    fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {
+    fn domain_has_check(&self, _domain: Oid) -> Result<bool> {
         Err(no_catalog())
     }
 

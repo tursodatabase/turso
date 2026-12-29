@@ -1336,7 +1336,7 @@ impl Connection {
     }
 
     #[turso_macros::trace_stack]
-    fn compile_cmd(
+    pub(crate) fn compile_cmd(
         self: &Arc<Connection>,
         cmd: Cmd,
         input: &str,

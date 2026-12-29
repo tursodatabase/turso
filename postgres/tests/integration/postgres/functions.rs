@@ -678,13 +678,6 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     }
 }
 
-/// tursopg has no pg_backend_pid. PostgreSQL 18.7 gives the backend's process id.
-#[turso_macros::test(mvcc)]
-fn test_pg_backend_pid_is_refused(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    assert_eq!(sqlstate_of(&conn, "SELECT pg_backend_pid()"), "0A000");
-}
-
 /// `pg_get_expr` of `indexprs` names the columns of the given relation. PostgreSQL 18.7
 /// gives `lower(name)`, XX000 for a one-column table, and 42883 for the text form.
 #[turso_macros::test(mvcc)]

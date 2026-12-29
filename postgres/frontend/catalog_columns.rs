@@ -391,7 +391,7 @@ impl ColumnInput {
         input_function_call(
             &ConnectionSession::of(conn)?,
             self.input,
-            &text,
+            Some(&text),
             self.ioparam,
             -1,
         )

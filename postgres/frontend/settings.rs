@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
@@ -35,7 +36,24 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The stack of domains whose CHECK constraints are being evaluated by input functions. It
+    /// detects recursion.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    backend_pid: BackendPid,
     record_types: Mutex<RecordTypes>,
+}
+
+/// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. tursopg runs all sessions
+/// in one process, so here it is a session number instead.
+struct BackendPid(i32);
+
+impl Default for BackendPid {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let earlier_sessions = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        // Counts from 1 to i32::MAX, then wraps around to 1.
+        Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
+    }
 }
 
 /// The anonymous row types of a session: the record cache of `typcache.c`. The type modifier of
@@ -47,6 +65,29 @@ struct RecordTypes {
 }
 
 impl PgSessionState {
+    /// See [`crate::PgConnection::backend_pid`].
+    pub(crate) fn backend_pid(&self) -> i32 {
+        self.backend_pid.0
+    }
+
+    /// Runs `check` with `domain` on the stack of domains being checked. None when it is already on
+    /// the stack: the CHECK is recursive.
+    pub(crate) fn check_domain<T>(
+        &self,
+        domain: turso_pg_catalog::Oid,
+        check: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
+        }
+        checked.push(domain);
+        drop(checked);
+        let result = check();
+        self.checked_domains.lock().unwrap().pop();
+        Some(result)
+    }
+
     /// Keeps what the CREATE FUNCTION statement with the text `sql`
     /// defines, for [`Self::take_created_function`].
     pub(crate) fn keep_created_function(

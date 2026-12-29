@@ -37,8 +37,8 @@ use turso_pg_catalog::{
 
 use crate::functions::call::{Call, Site, INVALID_OID};
 use crate::functions::error::{
-    ereport, Report, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INTERNAL_ERROR, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_WRONG_OBJECT_TYPE,
+    ereport, Report, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INTERNAL_ERROR, ERRCODE_UNDEFINED_FUNCTION,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use crate::functions::quote::quote_identifier;
 use crate::functions::session::{Attribute, CatalogLookup, Session};
@@ -842,7 +842,6 @@ fn get_opcode(opno: Oid) -> Oid {
 pub(super) enum IOFuncSelector {
     Input,
     Output,
-    Receive,
     Send,
 }
 
@@ -879,7 +878,6 @@ pub(super) fn get_type_io_data(
         func: match which_func {
             IOFuncSelector::Input => row.typinput,
             IOFuncSelector::Output => row.typoutput,
-            IOFuncSelector::Receive => row.typreceive,
             IOFuncSelector::Send => row.typsend,
         },
     })
@@ -897,6 +895,25 @@ pub(crate) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Res
         "the type {type_id} has no input function"
     );
     Ok((row.typinput, get_type_io_param(&row)))
+}
+
+/// `getTypeBinaryInputInfo`: the receive function of the type `type_id` and the second argument of
+/// that function.
+pub(super) fn get_type_binary_input_info(
+    session: &dyn TypeLookup,
+    type_id: Oid,
+) -> Result<(Oid, Oid)> {
+    let row = existing_type_row(session, type_id)?;
+    if row.typreceive == INVALID_OID {
+        return Err(ereport(
+            ERRCODE_UNDEFINED_FUNCTION,
+            format!(
+                "no binary input function available for type {}",
+                format_type_be(session, type_id)?
+            ),
+        ));
+    }
+    Ok((row.typreceive, get_type_io_param(&row)))
 }
 
 /// `getTypeIOParam`: an array type gets its element type as the parameter,

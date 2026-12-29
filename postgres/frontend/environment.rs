@@ -16,6 +16,7 @@ use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_catalog::PgProc;
 
 use crate::namespace::acl::UsageCheck;
+use crate::runtime::DomainChecks;
 use crate::type_catalog::PgCatalog;
 
 /// [Environment] over the ports of `crate::functions`.
@@ -87,22 +88,46 @@ impl Environment for PgEnvironment {
                 session: &self.session,
                 clock_shift,
                 read: std::cell::Cell::new(false),
+                checks_domain: std::cell::Cell::new(false),
             };
-            let value = input_function_call(&session, input_function, text, ioparam, typmod);
-            (value, session.read.get())
+            let value = input_function_call(&session, input_function, Some(text), ioparam, typmod);
+            (value, session.read.get(), session.checks_domain.get())
         };
-        let (value, read_clock) = call(0);
-        if !read_clock {
+        let (value, read_clock, checks_domain) = call(0);
+        let depends_on_clock = read_clock && {
+            let (other, _, _) = call(CLOCK_SHIFT);
+            match (&value, &other) {
+                (Ok(value), Ok(other)) => value != other,
+                (Err(_), Err(_)) => false,
+                _ => true,
+            }
+        };
+        if !depends_on_clock && !checks_domain {
             return value.map(datum_of_value);
         }
-        let (other, _) = call(CLOCK_SHIFT);
-        let same = match (&value, &other) {
-            (Ok(value), Ok(other)) => value == other,
-            (Err(_), Err(_)) => true,
-            _ => false,
-        };
-        if same {
-            return value.map(datum_of_value);
+        if checks_domain {
+            // The calls above skipped the CHECK constraints. PostgreSQL evaluates them during parse
+            // analysis, so `SELECT '{-1}'::posint[] WHERE false` fails.
+            let Some((connection, times)) = self.clock.connection() else {
+                return input_function_call(
+                    &self.session,
+                    input_function,
+                    Some(text),
+                    ioparam,
+                    typmod,
+                )
+                .map(datum_of_value);
+            };
+            if depends_on_clock {
+                self.clock.times();
+            }
+            let session = TransactionClock {
+                session: &self.session,
+                transaction: crate::runtime::timestamptz_of(times.transaction),
+                domain_checks: Some(DomainChecks::new(&connection, times)),
+            };
+            return input_function_call(&session, input_function, Some(text), ioparam, typmod)
+                .map(datum_of_value);
         }
         // PostgreSQL reads `'now'::timestamptz` and `'today'::date` as the start of the
         // transaction (GetCurrentTransactionStartTimestamp in DecodeDateTime), when it analyzes
@@ -111,8 +136,9 @@ impl Environment for PgEnvironment {
             let session = TransactionClock {
                 session: &self.session,
                 transaction: crate::runtime::timestamptz_of(times.transaction),
+                domain_checks: None,
             };
-            return input_function_call(&session, input_function, text, ioparam, typmod)
+            return input_function_call(&session, input_function, Some(text), ioparam, typmod)
                 .map(datum_of_value);
         }
         // FIXME(pg-stored-text): PostgreSQL computes `DEFAULT 'today'` once at CREATE and stores
@@ -163,11 +189,13 @@ impl Environment for PgEnvironment {
 const CLOCK_SHIFT: i64 = ((200 * 24 + 7) * 3600 + 13 * 60) * 1_000_000 + 1;
 
 /// The typer's session with `clock_shift` added to each clock read. Sets `read` when an input
-/// function reads the clock.
+/// function reads the clock. Does not evaluate the CHECK constraints of domains, and sets
+/// `checks_domain` when an input function asks for it.
 struct ShiftedClock<'a> {
     session: &'a dyn Session,
     clock_shift: i64,
     read: std::cell::Cell<bool>,
+    checks_domain: std::cell::Cell<bool>,
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -189,6 +217,11 @@ impl SessionState for ShiftedClock<'_> {
         self.read.set(true);
         self.session.clock_timestamp() + self.clock_shift
     }
+
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        self.checks_domain.set(true);
+        Ok(())
+    }
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -199,6 +232,8 @@ struct TransactionClock<'a> {
     session: &'a dyn Session,
     /// The start of the transaction, as a `timestamptz`.
     transaction: i64,
+    /// None when the input function evaluates no CHECK constraint of a domain.
+    domain_checks: Option<DomainChecks<'a>>,
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -217,6 +252,13 @@ impl SessionState for TransactionClock<'_> {
     fn clock_timestamp(&self) -> i64 {
         panic!("an input function reads only the start of the transaction (GetCurrentDateTime)")
     }
+
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
+        self.domain_checks
+            .as_ref()
+            .expect("the first call of the input function found the constraint")
+            .check(domain, value)
+    }
 }
 
 #[turso_macros::delegate(to = *self.session)]
@@ -228,17 +270,22 @@ pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
     crate::runtime::code_of(catalog, function).is_ok()
 }
 
-/// Calls `input_function` on `text`.
+/// `InputFunctionCall`: calls `input_function` on `text`, or on NULL for None. A strict function is
+/// not called for a NULL, and the result is NULL. `domain_in` is not strict.
 pub(crate) fn input_function_call(
     session: &dyn Session,
     input_function: Oid,
-    text: &str,
+    text: Option<&str>,
     ioparam: Oid,
     typmod: i32,
 ) -> turso_core::Result<Value> {
     let row = PgProc::by_oid(input_function)
         .unwrap_or_else(|| panic!("pg_type names the input function {input_function}"));
-    let text = datum::cstring(text);
+    let text = match text {
+        Some(text) => datum::cstring(text),
+        None if row.proisstrict => return Ok(Value::Null),
+        None => Value::Null,
+    };
     // Arguments: the text, the element type (an enum: itself), the typmod. A function reads
     // only the first ones.
     match row.pronargs {
@@ -322,8 +369,8 @@ mod tests {
         let catalog = PgCatalog::default();
         // int4pl has a port.
         assert!(has_implementation(&catalog, 177));
-        // pg_backend_pid reads the server process, and has none.
-        assert!(!has_implementation(&catalog, 2026));
+        // pg_postmaster_start_time has none.
+        assert!(!has_implementation(&catalog, 2560));
         // No pg_proc row.
         assert!(!has_implementation(&catalog, 1));
     }

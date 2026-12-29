@@ -2695,7 +2695,7 @@ pub struct PreparedProgram {
     readonly: bool,
     /// Whether the program reads or writes a database file, like SQLite's
     /// `Vdbe.bIsReader`.
-    reads_database_file: bool,
+    pub(crate) reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
