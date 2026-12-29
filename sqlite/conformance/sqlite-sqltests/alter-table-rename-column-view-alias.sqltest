@@ -2658,6 +2658,45 @@ expect error {
     cannot join using column c - column not present in both tables
 }
 
+# The rename does not change the names of a USING clause, as in SQLite. A
+# USING clause of a join of other tables keeps its name, also in a view whose
+# other names change through a view.
+test rename-column-keeps-a-using-clause-of-a-join-of-other-tables-in-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE m1(b);
+    CREATE TABLE m2(b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE VIEW z AS SELECT 3 AS b FROM v WHERE b AND EXISTS (SELECT 1 FROM m1 JOIN m2 USING (b));
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO m1 VALUES (5);
+    INSERT INTO m2 VALUES (5);
+    ALTER TABLE t RENAME COLUMN b TO d;
+    SELECT * FROM z;
+}
+expect {
+    3
+}
+
+@skip-if sqlite "sqlite does not rewrite a trigger that reads the column through a view"
+test rename-column-keeps-a-using-clause-of-a-join-of-other-tables-in-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE m1(b);
+    CREATE TABLE m2(b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TABLE l(k);
+    CREATE TABLE log(x);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT b FROM v WHERE EXISTS (SELECT 1 FROM m1 JOIN m2 USING (b)); END;
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO m1 VALUES (5);
+    INSERT INTO m2 VALUES (5);
+    ALTER TABLE t RENAME COLUMN b TO d;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
 # The rename changes `NEW.a` and `OLD.a` in the subqueries of a WHEN clause,
 # and the names of the FROM items of these subqueries, as in SQLite.
 test rename-column-renames-names-in-subqueries-of-a-when-clause {

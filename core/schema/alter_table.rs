@@ -2170,15 +2170,22 @@ pub(crate) fn note_join_changes(
 /// The items of `scope` after the rename of `old_column` to `new_column`,
 /// both normalized: an item that gives the column the new name has it with
 /// that name, and a NATURAL join merges the columns that its item then
-/// shares with the items on its left. [check_using_columns] refuses a USING
-/// clause that names the renamed column of an item that gives it the new
-/// name, so a USING clause names the column with the new name here.
+/// shares with the items on its left. As in SQLite, the rename does not
+/// change the names of a USING clause, so they stay here. Only when the
+/// joined item gives the column of its USING clause the new name, which
+/// [check_using_columns] refuses, does the clause name the column with the
+/// new name here, so that no other check refuses the rename first with
+/// another error.
 fn renamed_items(
     rules: &dyn IdentRules,
     scope: &[RenameFromItem],
     old_column: &str,
     new_column: &str,
 ) -> Vec<RenameFromItem> {
+    let loses_column: Vec<bool> = scope
+        .iter()
+        .map(|item| item.loses_column(old_column))
+        .collect();
     let mut items: Vec<RenameFromItem> = scope.to_vec();
     for item in &mut items {
         if item.renames_column && item.has_column(old_column) {
@@ -2189,7 +2196,7 @@ fn renamed_items(
         }
         item.nested = renamed_items(rules, &item.nested, old_column, new_column);
     }
-    for index in 0..items.len() {
+    for (index, item_loses_column) in loses_column.into_iter().enumerate() {
         let (left, right) = items.split_at_mut(index);
         let RenameFromItem {
             columns,
@@ -2207,7 +2214,7 @@ fn renamed_items(
                 .filter(|column| left.iter().any(|left| left.has_column(column)))
                 .map(|column| ast::Name::exact(normalize_ident(rules, column)))
                 .collect();
-        } else {
+        } else if item_loses_column {
             for name in &mut join.using {
                 if name.as_str() == old_column {
                     *name = ast::Name::exact(new_column.to_string());
