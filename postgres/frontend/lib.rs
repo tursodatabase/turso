@@ -26,6 +26,9 @@ mod functions;
 mod identifiers;
 mod indexes;
 mod namespace;
+// The pull request that stores expressions in the catalog is the first user.
+#[cfg_attr(not(test), expect(dead_code))]
+mod node_text;
 mod node_tree;
 mod oids;
 mod open;
