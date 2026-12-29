@@ -1551,20 +1551,14 @@ impl BTreeCursor {
         root_page: i64,
         index_info: Option<Arc<IndexInfo>>,
     ) -> Box<Self> {
-        let mut allocation = pager
+        let allocation = pager
             .cursors()
             .take_cursor_allocation()
             .unwrap_or_else(Box::new_uninit);
-        // `Box::write` moves the cursor three times, and the compiler does not always remove these
-        // copies.
-        // SAFETY: the allocation has the layout of a cursor, and the write initializes the cursor.
-        unsafe {
-            std::ptr::write(
-                allocation.as_mut_ptr(),
-                Self::new_with_index_info(pager, root_page, index_info),
-            );
-            allocation.assume_init()
-        }
+        Box::write(
+            allocation,
+            Self::new_with_index_info(pager, root_page, index_info),
+        )
     }
 
     /// Resets the cached count state so the next `count()` call re-traverses the
