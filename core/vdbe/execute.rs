@@ -4131,11 +4131,7 @@ fn op_transaction_inner(
                 if write && (conn.is_readonly(*db) || refused_by_query_only) {
                     return Err(LimboError::ReadOnly.into());
                 }
-                let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
-                turso_assert!(
-                    active_writers <= 1,
-                    "n_active_writes must be 0 or 1, got {active_writers}"
-                );
+                let connection_is_writing = conn.is_writing();
                 // One connection may have many active readers, but only one
                 // top-level writer. A second writer on the same connection is
                 // rejected before it opens transaction or savepoint state.
@@ -4148,7 +4144,7 @@ fn op_transaction_inner(
                 if statement_writes_db
                     && !conn.is_nested_stmt()
                     && !state.is_active_write
-                    && active_writers > 0
+                    && connection_is_writing
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
@@ -4835,9 +4831,7 @@ pub(super) fn op_auto_commit(
     );
 
     if valid_transition {
-        if matches!(tx_op, TxOp::Commit | TxOp::Rollback)
-            && conn.n_active_writes.load(Ordering::SeqCst) > 0
-        {
+        if matches!(tx_op, TxOp::Commit | TxOp::Rollback) && conn.is_writing() {
             return Err(LimboError::StatementsInProgress(match tx_op {
                 TxOp::Commit => "cannot commit transaction",
                 TxOp::Rollback => "cannot rollback transaction",
@@ -4983,7 +4977,7 @@ pub(super) fn op_savepoint(
     // resume on top of pages restored by ROLLBACK TO would interleave two
     // inconsistent page states. Rejecting all three keeps the rule simple:
     // finish or reset the active writer first.
-    if !conn.is_nested_stmt() && conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+    if !conn.is_nested_stmt() && conn.is_writing() {
         return Err(LimboError::StatementsInProgress(match *op {
             SavepointOp::Begin => "cannot open savepoint",
             SavepointOp::Release => "cannot release savepoint",

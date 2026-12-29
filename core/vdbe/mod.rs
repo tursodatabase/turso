@@ -1901,14 +1901,10 @@ impl ProgramState {
         if is_already_committing {
             return true;
         }
-        let active_writers = connection.n_active_writes.load(Ordering::SeqCst);
-        turso_assert!(
-            active_writers <= 1,
-            "n_active_writes must be 0 or 1, got {active_writers}"
-        );
+        let connection_is_writing = connection.is_writing();
         if self.is_active_write {
             turso_assert!(
-                active_writers == 1,
+                connection_is_writing,
                 "active writer state without an active writer count"
             );
         }
@@ -1926,7 +1922,7 @@ impl ProgramState {
             return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
-                && (self.is_active_write || active_writers == 0);
+                && (self.is_active_write || !connection_is_writing);
         }
         if self.auto_txn_cleanup == TxnCleanup::RollbackTxn && self.is_active_write {
             // Pager/WAL writers can finish while sibling readers remain
@@ -1951,14 +1947,14 @@ impl ProgramState {
             // active statement, like SQLite's btreeEndTransaction keeps the
             // transaction open while db->nVdbeRead > 1.
             return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-                && active_writers == 0
+                && !connection_is_writing
                 && !attached_txn_open();
         }
         // This is the last active statement: finish its own transaction, or
         // an attached transaction a deferring sibling left behind — SQLite's
         // vdbeCommit visits every database on halt, so leftovers are closed
         // even by a statement that never started a transaction itself.
-        if active_writers != 0 {
+        if connection_is_writing {
             return false;
         }
         self.auto_txn_cleanup == TxnCleanup::RollbackTxn

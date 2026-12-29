@@ -5156,6 +5156,17 @@ impl Connection {
         }
     }
 
+    /// Returns true while a top-level statement of this connection writes a
+    /// database.
+    pub(crate) fn is_writing(&self) -> bool {
+        let active_writers = self.n_active_writes.load(Ordering::SeqCst);
+        turso_assert!(
+            active_writers <= 1,
+            "n_active_writes must be 0 or 1, got {active_writers}"
+        );
+        active_writers == 1
+    }
+
     pub(crate) fn start_root_statement(&self) -> Result<()> {
         let activity = self.statement_activity.lock();
         if activity.explicit_checkpoint_active {
