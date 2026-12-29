@@ -4196,6 +4196,46 @@ expect {
     2
 }
 
+# An ON term can also name each FROM item of its list, also an item after its
+# join, and also from a group in parentheses that starts the list.
+test alter-table-drop-column-keeps-trigger-whose-on-term-names-a-later-item {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    CREATE TABLE z(m, n);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT x.e FROM w x JOIN w y ON a = y.e, t; END;
+    ALTER TABLE z DROP COLUMN n;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    m
+}
+
+test alter-table-drop-column-keeps-trigger-whose-on-term-in-a-group-that-starts-the-list-names-a-later-item {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    CREATE TABLE z(m, n);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT y.e FROM (w x JOIN w y ON a = y.e), t; END;
+    ALTER TABLE z DROP COLUMN n;
+    SELECT name FROM pragma_table_info('z');
+}
+expect {
+    m
+}
+
+test alter-table-drop-column-refuses-trigger-whose-on-term-names-the-column-of-a-later-item {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE f(z);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT 1 FROM u JOIN w ON b = w.e, t; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: b
+}
+
 # As in SQLite, only the result columns and ORDER BY can name the alias of a
 # window function. So when a name of the dropped column then names such an
 # alias in another clause, also in a subquery there, the drop fails.

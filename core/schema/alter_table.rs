@@ -605,7 +605,8 @@ mod rename_column_view {
         /// Rewrites `from_clause`, and returns its FROM items. Its ON terms and
         /// the arguments of its table-valued functions can name the result
         /// aliases `aliases` of its SELECT, as in SQLite, which reads an ON
-        /// term as a part of the WHERE clause.
+        /// term as a part of the WHERE clause. So an ON term can also name
+        /// each item of the list, also an item after its join.
         fn rewrite_from_clause(
             &mut self,
             from_clause: &mut ast::FromClause,
@@ -627,6 +628,8 @@ mod rename_column_view {
             for join in &mut from_clause.joins {
                 self.rewrite_join(join, &mut sources, ctes, outer_scopes, aliases, changed)?;
             }
+            let on_scopes = with_alias_scope(aliases, outer_scopes);
+            self.rewrite_on_terms(from_clause, &sources, &on_scopes, ctes, changed)?;
             note_join_changes(
                 self.rules(),
                 &sources,
@@ -637,9 +640,36 @@ mod rename_column_view {
             Ok(sources)
         }
 
+        /// Rewrites the ON terms of `from_clause`, a FROM list whose items put
+        /// `sources` in scope, with the scopes `on_scopes` around them. The
+        /// ON terms of a group in parentheses that is a part of the list
+        /// ([FromGroup::PartOfList]) are terms of the list.
+        fn rewrite_on_terms(
+            &mut self,
+            from_clause: &mut ast::FromClause,
+            sources: &[RenameFromItem],
+            on_scopes: &[&[RenameFromItem]],
+            ctes: &ViewCtes,
+            changed: &mut bool,
+        ) -> Result<()> {
+            if from_group(&from_clause.select, true) == Some(FromGroup::PartOfList) {
+                let ast::SelectTable::Sub(group, _) = from_clause.select.as_mut() else {
+                    unreachable!("only a group in parentheses is a part of the list");
+                };
+                self.rewrite_on_terms(group, sources, on_scopes, ctes, changed)?;
+            }
+            for join in &mut from_clause.joins {
+                if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
+                    self.rewrite_expr(expr, sources, on_scopes, ctes, changed)?;
+                }
+            }
+            Ok(())
+        }
+
         /// Rewrites `join`, a join of a FROM list whose items before it put
         /// `sources` in scope, and adds the sources of its item. Its ON term
-        /// can name the result aliases `aliases`.
+        /// is rewritten with the other ON terms of the list
+        /// ([Self::rewrite_on_terms]).
         fn rewrite_join(
             &mut self,
             join: &mut ast::JoinedSelectTable,
@@ -662,15 +692,8 @@ mod rename_column_view {
                 .split_last_mut()
                 .expect("the item of the join is in sources");
             right.set_join(self.rules(), join, left);
-            match &mut join.constraint {
-                Some(ast::JoinConstraint::On(expr)) => {
-                    let on_scopes = with_alias_scope(aliases, outer_scopes);
-                    self.rewrite_expr(expr, sources, &on_scopes, ctes, changed)?;
-                }
-                Some(ast::JoinConstraint::Using(cols)) => {
-                    check_using_columns(self.rules(), cols, sources, &self.old_column_norm)?;
-                }
-                None => {}
+            if let Some(ast::JoinConstraint::Using(cols)) = &join.constraint {
+                check_using_columns(self.rules(), cols, sources, &self.old_column_norm)?;
             }
             Ok(())
         }

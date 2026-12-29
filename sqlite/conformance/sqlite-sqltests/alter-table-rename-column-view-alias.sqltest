@@ -703,6 +703,113 @@ expect {
     2
 }
 
+# As in SQLite, which reads an ON term as a part of the WHERE clause, an ON
+# term can name each FROM item of its list, also an item after its join, and
+# also from a group in parentheses that starts the list. So the rename
+# changes such a name when it names the renamed column, and keeps it when it
+# names a column of another item of the list. A group of more items with an
+# alias is a SELECT of its own, whose ON terms do not see the list around it.
+test rename-column-keeps-on-term-of-a-trigger-that-names-a-later-item {
+    CREATE TABLE t(a, k);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE x(a);
+    CREATE TABLE f(z);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    INSERT INTO u VALUES (1);
+    INSERT INTO w VALUES (9);
+    INSERT INTO x VALUES (9);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN DELETE FROM t WHERE EXISTS (SELECT 1 FROM u JOIN w ON a = w.e JOIN x ON 1); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO f VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test rename-column-keeps-on-term-of-a-trigger-in-a-group-that-starts-the-list {
+    CREATE TABLE t(a, k);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE x(a);
+    CREATE TABLE f(z);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    INSERT INTO u VALUES (1);
+    INSERT INTO w VALUES (9);
+    INSERT INTO x VALUES (9);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN DELETE FROM t WHERE EXISTS (SELECT 1 FROM (u JOIN w ON a = w.e), x); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO f VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test rename-column-changes-on-term-of-a-trigger-that-names-a-later-item {
+    CREATE TABLE t(a, k);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE f(z);
+    CREATE TABLE log(v);
+    INSERT INTO t VALUES (9, 1);
+    INSERT INTO u VALUES (1);
+    INSERT INTO w VALUES (9), (8);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT w.e FROM u JOIN w ON a = w.e, t; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    9
+}
+
+test rename-column-changes-on-term-of-a-trigger-in-a-group-with-an-alias {
+    CREATE TABLE t(a, k);
+    CREATE TABLE u(c);
+    CREATE TABLE w(e);
+    CREATE TABLE x(a);
+    CREATE TABLE f(z);
+    INSERT INTO t VALUES (9, 1), (2, 2);
+    INSERT INTO u VALUES (1);
+    INSERT INTO w VALUES (9);
+    INSERT INTO x VALUES (5);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN DELETE FROM t WHERE EXISTS (SELECT 1 FROM x, (u JOIN w ON a = w.e) AS gg); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    2|2
+}
+
+test rename-column-changes-on-term-of-a-view-that-names-a-later-item {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    INSERT INTO t VALUES (5);
+    INSERT INTO w VALUES (5);
+    CREATE VIEW v AS SELECT x.e FROM w x JOIN w y ON a = y.e, t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+}
+expect {
+    5
+}
+
+test rename-column-changes-on-term-of-a-view-in-a-group-that-starts-the-list {
+    CREATE TABLE t(a);
+    CREATE TABLE w(e);
+    INSERT INTO t VALUES (5);
+    INSERT INTO w VALUES (5);
+    CREATE VIEW v AS SELECT y.e FROM (w JOIN w y ON a = y.e), t;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT * FROM v;
+}
+expect {
+    5
+}
+
 # The names of an ON term resolve with the FROM items from before the
 # rename, as the result columns do. So `k.a` takes the new name with the
 # column of the subquery k, also when k is the first FROM item, in a group in

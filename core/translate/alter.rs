@@ -4391,18 +4391,41 @@ impl TriggerColumnRename<'_> {
     /// Its ON terms and the arguments of its table-valued functions read
     /// `alias_target_qualifiers`, which can also have the result aliases of
     /// the SELECT, as in SQLite, which reads an ON term as a part of the
-    /// WHERE clause.
+    /// WHERE clause. So an ON term can also name each item of the list, also
+    /// an item after its join.
     fn joined_tables(
         &self,
         from_clause: &mut ast::FromClause,
         visible_target_qualifiers: &TargetQualifiers,
         alias_target_qualifiers: &TargetQualifiers,
     ) -> Result<()> {
-        // The names of each ON term, and of each LATERAL subquery or
-        // table-valued function, resolve with the FROM items from before the
-        // rename below changes the subqueries in them, as the result columns
-        // of the SELECT do. So in `FROM (SELECT a FROM t) AS k JOIN u ON
-        // k.a < u.c`, `k.a` takes the new name with the column of `k`.
+        // The names of each ON term resolve with the FROM items from before
+        // the rename below changes the subqueries in them, as the result
+        // columns of the SELECT do. So in `FROM (SELECT a FROM t) AS k JOIN u
+        // ON k.a < u.c`, `k.a` takes the new name with the column of `k`.
+        let on_target_qualifiers =
+            alias_target_qualifiers.with_from_clause(from_clause, from_clause.joins.len(), self)?;
+        self.list_items(
+            from_clause,
+            visible_target_qualifiers,
+            alias_target_qualifiers,
+            &on_target_qualifiers,
+        )
+    }
+
+    /// [Self::joined_tables] for `from_clause`, a FROM list, or a group in
+    /// parentheses that is a part of one ([FromGroup::PartOfList]). The ON
+    /// terms read `on_target_qualifiers`, the qualifiers of that list.
+    fn list_items(
+        &self,
+        from_clause: &mut ast::FromClause,
+        visible_target_qualifiers: &TargetQualifiers,
+        alias_target_qualifiers: &TargetQualifiers,
+        on_target_qualifiers: &TargetQualifiers,
+    ) -> Result<()> {
+        // The names of each LATERAL subquery or table-valued function resolve
+        // with the FROM items on its left from before the rename, as the ON
+        // terms do.
         let mut join_target_qualifiers = Vec::with_capacity(from_clause.joins.len());
         for (join_index, join) in from_clause.joins.iter().enumerate() {
             self.check_using_columns(from_clause, join_index, visible_target_qualifiers)?;
@@ -4415,20 +4438,26 @@ impl TriggerColumnRename<'_> {
                 }
                 _ => None,
             };
-            let on_target_qualifiers = match join.constraint {
-                Some(ast::JoinConstraint::On(_)) => Some(
-                    alias_target_qualifiers.with_from_clause(from_clause, join_index + 1, self)?,
-                ),
-                _ => None,
-            };
-            join_target_qualifiers.push((table_target_qualifiers, on_target_qualifiers));
+            join_target_qualifiers.push(table_target_qualifiers);
         }
-        let first_target_qualifiers = match from_clause.select.as_ref() {
-            ast::SelectTable::TableCall(..) => alias_target_qualifiers,
-            _ => visible_target_qualifiers,
-        };
-        self.select_table(&mut from_clause.select, first_target_qualifiers)?;
-        for (join, (table_target_qualifiers, on_target_qualifiers)) in
+        match (
+            super::expand::from_group(&from_clause.select, true),
+            from_clause.select.as_mut(),
+        ) {
+            (Some(super::expand::FromGroup::PartOfList), ast::SelectTable::Sub(group, _)) => {
+                self.list_items(
+                    group,
+                    visible_target_qualifiers,
+                    alias_target_qualifiers,
+                    on_target_qualifiers,
+                )?;
+            }
+            (_, first @ ast::SelectTable::TableCall(..)) => {
+                self.select_table(first, alias_target_qualifiers)?;
+            }
+            (_, first) => self.select_table(first, visible_target_qualifiers)?,
+        }
+        for (join, table_target_qualifiers) in
             from_clause.joins.iter_mut().zip(join_target_qualifiers)
         {
             self.select_table(
@@ -4437,9 +4466,7 @@ impl TriggerColumnRename<'_> {
                     .as_ref()
                     .unwrap_or(visible_target_qualifiers),
             )?;
-            if let (Some(ast::JoinConstraint::On(expr)), Some(on_target_qualifiers)) =
-                (&mut join.constraint, &on_target_qualifiers)
-            {
+            if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
                 self.expr(expr, None, on_target_qualifiers)?;
             }
         }
@@ -5679,13 +5706,14 @@ impl DropColumnCheck<'_> {
 
     /// Checks the FROM items of `from_clause`. Its subqueries and ON clauses
     /// see `outer_visible_columns`, the columns of the query around the
-    /// SELECT of the clause. The ON clauses also see the items before them
-    /// and, as SQLite reads an ON term as a part of the WHERE clause, the
-    /// result aliases `aliases` of the SELECT, if any. The arguments of its
-    /// table-valued functions see `table_call_visible_columns`. The ON
-    /// clauses and the USING clauses also read `left_of_first`, the columns
-    /// of the items before the clause, as the table of an UPDATE, which its
-    /// subqueries do not see.
+    /// SELECT of the clause. As SQLite reads an ON term as a part of the
+    /// WHERE clause, the ON clauses also see the columns of each item of the
+    /// list, also of an item after their join, and the result aliases
+    /// `aliases` of the SELECT, if any. The arguments of its table-valued
+    /// functions see `table_call_visible_columns`. The ON clauses and the
+    /// USING clauses also read `left_of_first`, the columns of the items
+    /// before the clause, as the table of an UPDATE, which its subqueries do
+    /// not see.
     fn joined_tables(
         &self,
         from_clause: &ast::FromClause,
@@ -5694,17 +5722,54 @@ impl DropColumnCheck<'_> {
         table_call_visible_columns: &[String],
         left_of_first: &[String],
     ) -> Result<Option<String>> {
-        let mut visible_columns = merge_column_lists(outer_visible_columns, left_of_first);
-
-        if let Some(bad) = self.select_table(
-            &from_clause.select,
+        let on_visible_columns = merge_column_lists(
+            &merge_column_lists(outer_visible_columns, left_of_first),
+            &self.columns_visible_in_from(from_clause),
+        );
+        self.list_items(
+            from_clause,
             outer_visible_columns,
+            aliases,
             table_call_visible_columns,
-        )? {
+            left_of_first,
+            &on_visible_columns,
+        )
+    }
+
+    /// [Self::joined_tables] for `from_clause`, a FROM list, or a group in
+    /// parentheses that is a part of one ([FromGroup::PartOfList]). The ON
+    /// clauses see `on_visible_columns`, the columns that they see in that
+    /// list.
+    fn list_items(
+        &self,
+        from_clause: &ast::FromClause,
+        outer_visible_columns: &[String],
+        aliases: Option<&ClauseAliases>,
+        table_call_visible_columns: &[String],
+        left_of_first: &[String],
+        on_visible_columns: &[String],
+    ) -> Result<Option<String>> {
+        let bad = match (
+            super::expand::from_group(&from_clause.select, true),
+            from_clause.select.as_ref(),
+        ) {
+            (Some(super::expand::FromGroup::PartOfList), ast::SelectTable::Sub(group, _)) => self
+                .list_items(
+                group,
+                outer_visible_columns,
+                aliases,
+                table_call_visible_columns,
+                left_of_first,
+                on_visible_columns,
+            )?,
+            (_, first) => {
+                self.select_table(first, outer_visible_columns, table_call_visible_columns)?
+            }
+        };
+        if let Some(bad) = bad {
             return Ok(Some(bad));
         }
         let first_columns = self.select_table_visible_columns(&from_clause.select);
-        visible_columns = merge_column_lists(&visible_columns, &first_columns);
         // The columns of the items on the left of each join, for its USING
         // clause. None when the check does not know the columns of one of
         // them: an item has at least one column.
@@ -5729,21 +5794,19 @@ impl DropColumnCheck<'_> {
                     return Ok(Some(bad));
                 }
             }
-            let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
             if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
                 let bad = match aliases {
                     Some(aliases) => self.clause_expr(
                         expr,
-                        &merge_column_lists(&on_visible_columns, &aliases.names),
+                        &merge_column_lists(on_visible_columns, &aliases.names),
                         aliases,
                     )?,
-                    None => self.expr(expr, &on_visible_columns)?,
+                    None => self.expr(expr, on_visible_columns)?,
                 };
                 if let Some(bad) = bad {
                     return Ok(Some(bad));
                 }
             }
-            visible_columns = on_visible_columns;
             left_columns = left_columns
                 .filter(|_| !join_visible_columns.is_empty())
                 .map(|left| merge_column_lists(&left, &join_visible_columns));
