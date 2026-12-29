@@ -23,11 +23,30 @@
 //!   bytes of a string (UTF8), the stored form of the `numeric` of a number
 //!   (see `numeric.rs`), or a container.
 //!
-//! PostgreSQL adds padding before a number and before a container, so that
-//! each starts at a multiple of 4 bytes, and a number has a varlena header.
-//! Here they have no padding and no header: no code reads the bytes as a C
-//! struct. So the limit of 268435455 bytes for the children of one
-//! container is reached a little later here.
+//! # Why this is not exactly PostgreSQL's `jsonb`
+//!
+//! PostgreSQL has two more things, and all the other bytes are the same:
+//! - a varlena header of 4 bytes before the `numeric` of a number,
+//! - alignment padding: zero bytes before a number and before a container, so
+//!   that each starts at a multiple of 4 bytes. The length in the `JEntry`
+//!   includes them.
+//!
+//! PostgreSQL needs them because C code reads the bytes in place as a
+//! `NumericData` and a `JsonbContainer`. The code here reads bytes at any
+//! offset, and the `JEntry` has the length of the number.
+//!
+//! The bytes of a `jsonb`, without its varlena header:
+//!
+//! | Value | Here | PostgreSQL |
+//! |-------|------|------------|
+//! | `{"a": 1, "b": [1, 2, 3]}` | 54 | 72 |
+//! | an array of 100 integers from 1 to 99 | 804 | 1204 |
+//! | an array of 768 numbers with 8 decimals | 7684 | 12290 |
+//! | an object with only texts | the same | the same |
+//!
+//! The cost: the limit of 268435455 bytes for the children of one container
+//! is reached a little later here, so a very large value that PostgreSQL
+//! refuses can be accepted.
 //!
 //! The module `jsonb_util` (the port of `jsonb_util.c`) reads and writes
 //! the form.
@@ -1433,6 +1452,46 @@ mod tests {
         assert_eq!(
             error_of("jsonb_in", &[t("1e1000000")]),
             ("22003", "value overflows numeric format".to_string())
+        );
+    }
+
+    /// The bytes that the module documentation specifies.
+    #[test]
+    fn a_stored_value_has_the_documented_bytes() {
+        let stored = |text: &str| datum::get_bytea(&run("jsonb_in", &[t(text)])).to_vec();
+        let number = |digit: u8| [0x00, 0x80, digit, 0x00];
+        let array = [
+            // JB_FARRAY and 3 elements.
+            &[3, 0, 0, 0x40][..],
+            // The first JEntry of a container has an offset, and the others have a length.
+            &[4, 0, 0, 0x90],
+            &[4, 0, 0, 0x10],
+            &[4, 0, 0, 0x10],
+            &number(1),
+            &number(2),
+            &number(3),
+        ]
+        .concat();
+        let object = [
+            // JB_FOBJECT and 2 pairs.
+            &[2, 0, 0, 0x20][..],
+            // The keys.
+            &[1, 0, 0, 0x80],
+            &[1, 0, 0, 0],
+            // The number, and the array of 28 bytes.
+            &[4, 0, 0, 0x10],
+            &[28, 0, 0, 0x50],
+            b"ab",
+            &number(1),
+            &array,
+        ]
+        .concat();
+        assert_eq!(stored(r#"{"a": 1, "b": [1, 2, 3]}"#), object);
+        assert_eq!(object.len(), 54);
+        // The sizes in the module documentation.
+        assert_eq!(
+            stored(&format!("[{}]", vec!["7"; 100].join(","))).len(),
+            804
         );
     }
 
