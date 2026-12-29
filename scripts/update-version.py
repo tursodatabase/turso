@@ -153,11 +153,12 @@ def update_member_cargo_toml(current_version, new_version):
             if version != new_version
         ]
         if remaining:
+            # Return to main, which prints how to discard the changed files.
             print(
                 f"Error: could not update path dependencies in {cargo_path}: {remaining}",
                 file=sys.stderr,
             )
-            sys.exit(1)
+            return False
         cargo_path.write_text(content)
     return True
 
@@ -338,6 +339,9 @@ def run_cargo_update():
 
 def create_git_commit_and_tag(version):
     """Create a git commit with all changes and add a version tag."""
+    tag_name = f"v{version}"
+    commit_message = f"Turso {version}"
+    head_before = git("rev-parse", "HEAD")
     try:
         # Add files that exist and have changes
         files_to_add = [str(path) for path in iter_cargo_toml_files()]
@@ -369,17 +373,45 @@ def create_git_commit_and_tag(version):
             subprocess.run(["git", "add", file], check=True)
 
         # Create commit
-        commit_message = f"Turso {version}"
         subprocess.run(["git", "commit", "-m", commit_message], check=True)
 
         # Create tag
-        tag_name = f"v{version}"
         subprocess.run(["git", "tag", "-a", tag_name, "-m", f"Version {version}"], check=True)
 
         return True
-    except Exception as e:
-        print(f"Error in git operations: {e}")
+    except (KeyboardInterrupt, Exception) as e:
+        # Ctrl-C while git waits, for example for a signature, must print
+        # the same advice as any other failure of this step.
+        error = e if isinstance(e, Exception) else "interrupted"
+        print(f"Error in git operations: {error}", file=sys.stderr)
+        print_git_failure_advice(head_before, commit_message, tag_name)
         return False
+
+
+def print_git_failure_advice(head_before, commit_message, tag_name):
+    """Say how to undo what is actually there: the tag step can fail after
+    the commit is made, and the commit step can fail with files staged."""
+    # Compare commit ids, not subjects: a hook can rewrite the subject, and
+    # log.showSignature adds lines to the output of git log.
+    if git("rev-parse", "HEAD") != head_before:
+        undo = "git reset --hard HEAD~1"
+        what = "the commit"
+        if git("tag", "--list", tag_name):
+            undo = f"git tag -d {tag_name} && {undo}"
+            what = "the commit and the tag"
+        print(
+            f'Nothing was pushed. HEAD is the "{commit_message}" commit.\n'
+            f"To undo {what}:\n\n"
+            f"    {undo}\n",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "Nothing was committed or tagged. The version changes are in\n"
+            "the working tree, some staged. To discard them:\n\n"
+            "    git reset --hard HEAD\n",
+            file=sys.stderr,
+        )
 
 
 def main():
@@ -393,20 +425,41 @@ def main():
 
     print(f"Info: update Turso {current_version} -> {new_version} on branch {branch}")
 
-    if not update_cargo_toml(new_version):
-        sys.exit("Error updating Cargo.toml")
-    if not update_member_cargo_toml(current_version, new_version):
-        sys.exit("Error updating member Cargo.toml files")
-    if not update_all_packages(new_version):
-        sys.exit("Error updating npm packages")
-    if not update_gradle_properties(new_version):
-        sys.exit("Error updating Java version")
-    if not update_dotnet_props(new_version):
-        sys.exit("Error updating .NET version")
-    if not run_cargo_update():
-        sys.exit("Error updating Cargo.lock")
+    steps = [
+        ("update Cargo.toml", lambda: update_cargo_toml(new_version)),
+        (
+            "update the member Cargo.toml files",
+            lambda: update_member_cargo_toml(current_version, new_version),
+        ),
+        ("update the npm packages", lambda: update_all_packages(new_version)),
+        ("update the Java version", lambda: update_gradle_properties(new_version)),
+        ("update the .NET version", lambda: update_dotnet_props(new_version)),
+        ("update Cargo.lock", run_cargo_update),
+    ]
+    for description, step in steps:
+        # A step can also raise, for example on invalid TOML or Ctrl-C.
+        # The advice below must appear for that failure too.
+        try:
+            ok = step()
+        except KeyboardInterrupt:
+            print("Error: interrupted", file=sys.stderr)
+            ok = False
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            ok = False
+        if not ok:
+            print(
+                "Nothing was committed or tagged. The working tree holds the\n"
+                "changes the script made so far. To discard them:\n\n"
+                "    git restore .\n",
+                file=sys.stderr,
+            )
+            fail(f"could not {description}")
+
+    # The git step reports its own recovery advice: it can fail after the
+    # commit is made, when discarding the working tree would not undo it.
     if not create_git_commit_and_tag(new_version):
-        sys.exit("Error creating version commit and tag")
+        fail("could not create the version commit and tag")
 
 
 def read_root_manifest():
