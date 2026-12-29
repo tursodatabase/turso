@@ -1973,7 +1973,7 @@ fn emit_rename_enum_value(
     if labels.iter().any(|existing| existing.label == new) {
         return Err(label_exists(new));
     }
-    refuse_stored_expressions_with_label(ctx.schema, state, old)?;
+    refuse_stored_expressions_with_label(ctx.schema, state, old, (stored.oid, renamed.oid))?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     let row = emit_seek(program, &enums, renamed.oid);
     enums.update(program, &row, &[ENUMLABEL_COLUMN], |program| {
@@ -2083,19 +2083,40 @@ fn new_label_sort_order(
     Ok(midpoint)
 }
 
-/// Fails when a stored expression has a string constant that contains `label`.
+/// Fails when a stored expression has a string constant that contains `label`, or the
+/// constant of the label itself. `(enum_oid, label_oid)` are the oid of the enum and the
+/// oid of the label.
 // FIXME(pg-catalog): PostgreSQL stores enum constants by oid, so a renamed label
 // still works. Stored text keeps the old label. Every string constant is checked,
 // because the text does not say which are enums.
+// FIXME(pg-stored-text): a table that the rows of the catalog made has the typed tree of
+// each expression, which has the oid of a label, as in PostgreSQL. The table still has
+// its text, which ALTER TABLE reads again, so the label must keep its name. When no
+// text is stored, a typed tree does not need this check.
 fn refuse_stored_expressions_with_label(
     schema: &Schema,
     state: &SchemaState,
     label: &str,
+    (enum_oid, label_oid): (Oid, Oid),
 ) -> turso_core::Result<()> {
     let mut owner_with_label = None;
     let mut visit = |owner: &dyn std::fmt::Display, expr: &ast::Expr| {
-        let names_label = matches!(expr, ast::Expr::Literal(ast::Literal::String(text))
-            if text.contains(label));
+        let names_label = match expr {
+            ast::Expr::Literal(ast::Literal::String(text)) => text.contains(label),
+            ast::Expr::Typed(typed) => match &**typed {
+                ast::Typed::Const {
+                    value: ast::Datum::Integer(value),
+                    ty,
+                    ..
+                } => ty.id.0 == enum_oid && *value == i64::from(label_oid),
+                ast::Typed::Const {
+                    value: ast::Datum::Text(text),
+                    ..
+                } => text.contains(label),
+                _ => false,
+            },
+            _ => false,
+        };
         if owner_with_label.is_none() && names_label {
             owner_with_label = Some(owner.to_string());
         }

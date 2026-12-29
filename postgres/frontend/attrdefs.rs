@@ -221,12 +221,22 @@ impl ColumnDefaults {
     }
 }
 
+/// The columns of `pg_attrdef` that the schema state reads, in the order in
+/// which [`ColumnDefaults::from_rows`] gets them.
+pub(crate) const LOADED_COLUMNS: [&str; 4] = ["oid", "adrelid", "adnum", "adbin"];
+
 /// The query that reads the rows of the stored table of `pg_attrdef`, or
 /// None when the database has no such table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(NamespaceId::ROOT, PgAttrdef::NAME)
-        .then(|| format!("SELECT oid, adrelid, adnum, adbin FROM {}", PgAttrdef::NAME))
+        .then(|| {
+            format!(
+                "SELECT {} FROM {}",
+                LOADED_COLUMNS.join(", "),
+                PgAttrdef::NAME
+            )
+        })
 }
 
 /// The defaults of the schema state of `schema`, None when it is not
