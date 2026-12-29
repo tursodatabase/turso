@@ -791,7 +791,8 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub(crate) fn clear_bindings(&mut self) {
+    #[turso_macros::keep_visibility("programs that embed turso use this")]
+    pub fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 
