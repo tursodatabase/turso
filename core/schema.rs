@@ -4731,7 +4731,7 @@ impl TryClone for Index {
             prefilter: self.prefilter.clone(),
             index_method: self.index_method.clone(),
             on_conflict: self.on_conflict,
-            constraint_name: self.constraint_name.clone(),
+            constraint: self.constraint.clone(),
             bound: self.bound.clone(),
         })
     }
@@ -5621,12 +5621,9 @@ impl BTreeTable {
 
     /// Whether `index` is the automatic index that enforces this table's
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
-    pub(crate) fn is_primary_key_index(&self, index: &Index) -> bool {
+    pub fn is_primary_key_index(&self, index: &Index) -> bool {
         self.get_rowid_alias_column().is_none()
-            && index
-                .name
-                .as_str()
-                .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+            && index.enforces_constraint()
             && index.columns.len() == self.primary_key_columns.len()
             && index.columns.iter().zip(&self.primary_key_columns).all(
                 |(index_col, (pk_col, _))| {
@@ -8539,6 +8536,15 @@ fn sqlite_schema_table() -> Result<BTreeTable> {
     })
 }
 
+/// The PRIMARY KEY or UNIQUE constraint that an index enforces
+/// ([Index::constraint]).
+#[derive(Debug, Clone)]
+pub struct IndexConstraint {
+    /// The name from `CONSTRAINT name UNIQUE` or `CONSTRAINT name PRIMARY
+    /// KEY`, if the constraint has one.
+    pub name: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -8567,8 +8573,10 @@ pub struct Index {
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
     pub(crate) on_conflict: Option<ResolveType>,
-    /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if any.
-    pub constraint_name: Option<String>,
+    /// The PRIMARY KEY or UNIQUE constraint of the table that the index
+    /// enforces. The engine makes such an index with the constraint. None
+    /// for an index of CREATE INDEX.
+    pub(crate) constraint: Option<IndexConstraint>,
     /// The expressions of the index. None for an index that has no expression.
     pub(crate) bound: Bound<BoundIndexExpressions>,
 }
@@ -8766,7 +8774,7 @@ impl Index {
                         prefilter: None,
                         index_method: Some(descriptor),
                         on_conflict: None,
-                        constraint_name: None,
+                        constraint: None,
                         bound: None,
                     })
                 } else {
@@ -8785,7 +8793,7 @@ impl Index {
                         prefilter: None,
                         index_method: None,
                         on_conflict: None,
-                        constraint_name: None,
+                        constraint: None,
                         bound: None,
                     })
                 }
@@ -8909,7 +8917,9 @@ impl Index {
             prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
-            constraint_name,
+            constraint: Some(IndexConstraint {
+                name: constraint_name,
+            }),
             bound: None,
         })
     }
@@ -8973,9 +8983,23 @@ impl Index {
             prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
-            constraint_name,
+            constraint: Some(IndexConstraint {
+                name: constraint_name,
+            }),
             bound: None,
         })
+    }
+
+    /// Whether the index enforces a PRIMARY KEY or UNIQUE constraint of its
+    /// table. DROP INDEX refuses such an index.
+    pub fn enforces_constraint(&self) -> bool {
+        self.constraint.is_some()
+    }
+
+    /// The name of the constraint that the index enforces, if the constraint
+    /// has one.
+    pub fn constraint_name(&self) -> Option<&str> {
+        self.constraint.as_ref()?.name.as_deref()
     }
 
     /// Given a column position in the table, return the position in the index.

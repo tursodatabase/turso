@@ -822,7 +822,7 @@ fn allocate_window_minmax(
             prefilter: None,
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         });
         let cursor = program.alloc_cursor_id(CursorType::BTreeIndex(index));

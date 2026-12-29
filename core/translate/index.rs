@@ -33,7 +33,7 @@ use crate::{
         BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
     },
     storage::pager::CreateBTreeFlags,
-    util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::normalize_ident,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
@@ -348,7 +348,7 @@ pub(super) fn translate_create_index(
         prefilter: None,
         index_method: index_method.clone(),
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: Some(bound),
     });
 
@@ -1453,11 +1453,7 @@ pub(super) fn translate_drop_index(
     // Return an error if the index is an auto-generated constraint-backing index.
     // User-created UNIQUE indexes (via CREATE UNIQUE INDEX) are allowed to be dropped.
     if let Some(ref idx) = maybe_index {
-        if idx
-            .name
-            .as_str()
-            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        {
+        if idx.enforces_constraint() {
             return Err(crate::error::LimboError::InvalidArgument(
                 "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
                     .to_string(),

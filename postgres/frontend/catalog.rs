@@ -53,9 +53,6 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 /// It is listed in pg_roles but is not a role of the engine.
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 
-/// The name prefix of a table's automatic indexes.
-const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
-
 /// The PostgreSQL dialect: core's `Dialect` and `DialectChecks` for the PostgreSQL frontend.
 /// A bound value must already be in the stored form of the parameter's type.
 /// [crate::Statement::bind_at] converts client values.
@@ -4222,20 +4219,7 @@ fn catalog_index(
         .get_indices(namespace, btree.name.as_str())
         .find(|index| index.name.is(engine_name))
         .expect("every index class row has an index in the schema");
-    let for_constraint = index
-        .name
-        .as_str()
-        .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
-    let primary = btree.get_rowid_alias_column().is_none()
-        && for_constraint
-        && index
-            .columns
-            .iter()
-            .map(|column| column.pos_in_table)
-            .eq(btree
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| btree.get_column(name).expect("primary key columns exist").0));
+    let primary = btree.is_primary_key_index(index);
     // `indexprs` has the expression of each key that is not a column, in the
     // order of the keys.
     let mut expressions = class.index_expressions.keys.iter();
@@ -4267,7 +4251,11 @@ fn catalog_index(
                     }),
                     collation: key_collation(schema, btree, index, key),
                     order: column.order,
-                    nulls_order: index_columns_nulls_order(column, btree, for_constraint),
+                    nulls_order: index_columns_nulls_order(
+                        column,
+                        btree,
+                        index.enforces_constraint(),
+                    ),
                 }
             })
             .collect(),

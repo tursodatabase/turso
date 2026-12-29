@@ -2330,12 +2330,7 @@ fn emit_unique_index_of_added_set(
     let mangled_table_name = resolver.mangle_name(namespace, &table.name.key());
     let mut number = table_indexes
         .iter()
-        .filter(|index| {
-            index
-                .name
-                .as_str()
-                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        })
+        .filter(|index| index.enforces_constraint())
         .count()
         + 1;
     let row_name = |number: usize| {
