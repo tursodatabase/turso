@@ -2221,7 +2221,7 @@ impl ProgramState {
     /// savepoint management and FK violation counter restoration are independent
     /// concerns: pager savepoints may be skipped (e.g. autocommit optimization)
     /// while FK bookkeeping still needs cleanup.
-    fn end_statement(
+    pub(crate) fn end_statement(
         &mut self,
         connection: &Connection,
         pager: &Arc<Pager>,
@@ -2603,7 +2603,7 @@ impl PendingCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Action to take at the end of a statement subtransaction.
-enum EndStatement {
+pub(crate) enum EndStatement {
     /// Release (commit) the savepoint -- effectively removing the savepoint as it is no longer needed for undo purposes.
     ReleaseSavepoint,
     /// Rollback (abort) to the newest savepoint: read pages from the subjournal and restore them to the page cache.

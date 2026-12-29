@@ -29,7 +29,7 @@ use crate::{
             EXPLAIN_COLUMNS_TYPE, EXPLAIN_QUERY_PLAN_COLUMNS_TYPE,
             EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE,
         },
-        ProgramStep,
+        EndStatement, ProgramStep,
     },
     Connection, EqpFormat, LimboError, MvStore, Pager, QueryMode, Result, TransactionState, Value,
     EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
@@ -866,12 +866,20 @@ impl Statement {
             let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
             if had_pending_tx {
                 self.state.end_sequence_inner_tx(&self.connection);
+                // The rollback of the MVCC transaction does not undo writes to
+                // other databases, for example to a temp table.
+                if let Err(err) = self.state.end_statement(
+                    &self.connection,
+                    &self.pager,
+                    EndStatement::RollbackSavepoint,
+                ) {
+                    res = Err(err.into());
+                }
             }
             self.rollback_pending_fresh_tx_if_needed();
             if had_pending_tx {
                 // The retry starts as a new reader and writer at
                 // Insn::Transaction.
-                self.state.end_write(&self.connection);
                 self.state.end_read(&self.connection);
                 self.state.reset(&self.connection, None, None);
             }

@@ -12097,6 +12097,48 @@ fn test_nextval_retry_does_not_restart_the_statement() {
     assert_eq!(rows, vec![1, 2, 3]);
 }
 
+/// The first statement of a transaction returns Busy after it wrote a temp row
+/// that violates a foreign key. The row and the violation are both undone, and
+/// the statement can run again.
+#[test]
+fn test_busy_first_statement_undoes_its_temp_rows() {
+    let db = MvccTestDbNoConn::new();
+    let conn = db.connect();
+    let blocker = db.connect();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    conn.execute("CREATE TEMP TABLE p(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TEMP TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED)")
+        .unwrap();
+
+    for run_again in [false, true] {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        blocker.execute("BEGIN IMMEDIATE").unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO c VALUES (7), (nextval('s') + 10)")
+            .unwrap();
+        let err = insert.run_ignore_rows().unwrap_err();
+        assert!(matches!(err, LimboError::Busy), "{err}");
+        blocker.execute("COMMIT").unwrap();
+        if run_again {
+            insert.run_ignore_rows().unwrap();
+            conn.execute("INSERT INTO p VALUES (7), (11)").unwrap();
+        }
+        drop(insert);
+        conn.execute("COMMIT").unwrap();
+
+        let expected = if run_again { vec![7, 11] } else { vec![] };
+        assert_eq!(
+            get_rows(&conn, "SELECT x FROM c"),
+            expected
+                .into_iter()
+                .map(|x| vec![Value::from_i64(x)])
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
 #[test]
 fn test_sequence_write_conflict_rolls_back_outer_tx_and_rejects_commit() {
     let db = MvccTestDbNoConn::new();
