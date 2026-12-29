@@ -1488,7 +1488,12 @@ impl Value {
 
         // 4. Fast Path: '%a%b%...' (contains). The segments are valid UTF-8
         // and cannot match inside a character, as in `find_ascii_case_insensitive`.
-        if !has_escape && no_noncharacter() {
+        // A segment with `_` needs the general matcher, and in a short text the search
+        // for the other segments saves less than it costs.
+        if !has_escape
+            && (text.len() >= SHORT_TEXT_BYTES || !pattern.contains('_'))
+            && no_noncharacter()
+        {
             if let Some(matched) =
                 contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
             {
@@ -1600,7 +1605,7 @@ impl Value {
         }
 
         // 4. Fast Path: '*a*b*...' (contains), as in exec_like.
-        if no_noncharacter() {
+        if (text.len() >= SHORT_TEXT_BYTES || !pattern.contains(['?', '['])) && no_noncharacter() {
             if let Some(matched) =
                 contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
             {
