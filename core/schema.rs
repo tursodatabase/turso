@@ -3843,7 +3843,7 @@ impl Schema {
     }
 
     /// Adds the table of a `sqlite_schema` row.
-    fn add_stored_table(
+    pub fn add_stored_table(
         &mut self,
         mut table: BTreeTable,
         name: &str,
