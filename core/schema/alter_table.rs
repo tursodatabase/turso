@@ -468,6 +468,7 @@ mod rename_column_view {
                     select,
                     alias,
                     lateral,
+                    ..
                 } => {
                     let before_cols = self.output_column_names(select, &[], false)?;
                     let lateral_scopes: Vec<&[ViewSourceInfo]> = if *lateral {

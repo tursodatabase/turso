@@ -105,6 +105,35 @@ expect {
     1
 }
 
+# PostgreSQL rewrites the table for a volatile default of ADD COLUMN, and
+# computes the default again for each row that exists.
+test added-column-volatile-default-is-computed-for-each-row {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1), (2), (3);
+    ALTER TABLE d ADD COLUMN r double precision DEFAULT random();
+    ALTER TABLE d ADD COLUMN u uuid DEFAULT gen_random_uuid();
+    SELECT count(DISTINCT r), count(DISTINCT u) FROM d;
+}
+expect {
+    3|3
+}
+
+# PostgreSQL computes a default of ADD COLUMN that is not volatile one time
+# (pg_attribute.attmissingval). now() is the time of the transaction, so each
+# row that exists has the now() of the statement.
+test added-column-stable-default-is-computed-one-time {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1), (2), (3);
+    BEGIN;
+    ALTER TABLE d ADD COLUMN t timestamptz DEFAULT now();
+    INSERT INTO d (id) VALUES (4);
+    SELECT count(*), count(DISTINCT t), bool_and(t = now()) FROM d;
+    COMMIT;
+}
+expect {
+    4|1|t
+}
+
 test column-default-negates-a-negative-number {
     CREATE TABLE d (n int DEFAULT OPERATOR(pg_catalog.-) (-1));
     INSERT INTO d DEFAULT VALUES;
@@ -138,4 +167,18 @@ test default-in-each-row-of-a-values-list-that-is-the-source {
 expect {
     5|8
     7|1
+}
+
+# pg_get_expr writes VARIADIC before the array that holds the last arguments
+# of a function with a variadic parameter of an array type. A variadic "any"
+# keeps its arguments as they are.
+test default-of-a-variadic-call-prints-variadic {
+    CREATE TABLE dv (j jsonb DEFAULT jsonb_extract_path('{}', 'a', 'b'),
+                     t text DEFAULT concat_ws(',', 'a', 'b'));
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 'dv'::regclass ORDER BY adnum;
+}
+expect {
+    jsonb_extract_path('{}'::jsonb, VARIADIC ARRAY['a'::text, 'b'::text])
+    concat_ws(','::text, 'a', 'b')
 }

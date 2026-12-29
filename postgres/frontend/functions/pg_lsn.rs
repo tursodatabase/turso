@@ -26,7 +26,7 @@ use crate::functions::error::{
 use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::pqformat::pq_copymsgbytes;
 use crate::functions::pseudotypes::same_call;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     pg_lsn_in,
@@ -48,8 +48,6 @@ pub(super) const PORTS: &[Port] = ports![
     pg_lsn_pli,
     pg_lsn_mii,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `DatumGetLSN`.
 fn get_lsn(value: &Value) -> u64 {

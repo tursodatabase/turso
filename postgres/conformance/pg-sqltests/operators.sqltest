@@ -1050,7 +1050,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    cannot compare type oid with type int4
+    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 @compat-gap "operator:oid = int4"
@@ -1063,7 +1063,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    cannot compare type oid with type int4
+    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 @setup oid_paths

@@ -199,26 +199,6 @@ macro_rules! expect_arguments_max {
     }};
 }
 
-/// Translate a function that is desugared into a dedicated fixed-argument instruction.
-/// Evaluates each arg into its own register, then emits the instruction using a
-/// caller-provided expression that can reference the allocated registers by index.
-///
-/// `$reg_names` is a comma-separated list of identifiers bound to allocated
-/// registers for the corresponding arg indices.
-///
-/// Used by: ArrayElement, ArraySetElement, UnionTag, UnionExtract, UnionValue.
-macro_rules! translate_fixed_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     [$($reg_name:ident <- $idx:expr),+], $insn_expr:expr) => {{
-        $(
-            let $reg_name = $program.alloc_register();
-            translate_expr($program, $referenced_tables, &$args[$idx], $reg_name, $resolver)?;
-        )+
-        $program.emit_insn($insn_expr);
-        Ok($dest)
-    }};
-}
-
 #[inline]
 /// For expression indexes, try to emit code that directly reads the value from the index
 /// under the following conditions:

@@ -640,7 +640,6 @@ pub(crate) fn aggregate_result_depends_on_input_order(name: &str) -> bool {
     [
         "GROUP_CONCAT",
         "STRING_AGG",
-        "ARRAY_AGG",
         "JSON_GROUP_ARRAY",
         "JSONB_GROUP_ARRAY",
         "JSON_GROUP_OBJECT",
@@ -814,7 +813,6 @@ mod tests {
         for name in [
             "GROUP_CONCAT",
             "STRING_AGG",
-            "ARRAY_AGG",
             "JSON_GROUP_ARRAY",
             "JSONB_GROUP_ARRAY",
             "JSON_GROUP_OBJECT",

@@ -18,9 +18,8 @@ pub(crate) struct TableInit {
 
 /// Every table of the frontend, in the order in which they are created.
 /// The stored tables of the catalog tables come after them.
-static TABLE_INITS: [TableInit; 6] = [
+static TABLE_INITS: [TableInit; 5] = [
     oids::TABLE_INIT,
-    classes::TABLE_INIT,
     roles::TABLE_INIT,
     auth_members::TABLE_INIT,
     function_catalog::TABLE_INIT,
@@ -56,8 +55,9 @@ pub(crate) fn initialize_statements(
 }
 
 /// Whether `name` in the root namespace is the stored table of a catalog
-/// table of [`catalog_table`]. Such a table has no class row: every role
-/// reads it, through its overlay, and no user statement writes it.
+/// table of [`catalog_table`]. Such a table has no class row of its own:
+/// every role reads it, through its overlay, and no user statement writes
+/// it.
 pub(crate) fn is_stored_catalog_table(namespace: NamespaceId, name: &str) -> bool {
     namespace.is_root() && catalog_table::is_catalog_table(name)
 }

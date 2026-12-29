@@ -321,7 +321,7 @@ pub fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>> {
 }
 
 /// Parses an `ErrorResponse` or `NoticeResponse` message body.
-fn parse_error_fields(body: &[u8]) -> Result<ErrorFields> {
+pub fn parse_error_fields(body: &[u8]) -> Result<ErrorFields> {
     let mut r = Reader::new(body);
     let mut fields = HashMap::new();
     loop {

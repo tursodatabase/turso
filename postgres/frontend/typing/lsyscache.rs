@@ -140,7 +140,7 @@ impl TyperState {
 
     /// `format_type_with_typemod`: the SQL name of a type with its modifier.
     /// Example: `character varying(10)` for varchar with typmod 14.
-    pub(super) fn format_type_with_typemod(&self, type_oid: Oid, typemod: i32) -> Result<String> {
+    pub(crate) fn format_type_with_typemod(&self, type_oid: Oid, typemod: i32) -> Result<String> {
         let name = format_type_extended(
             self,
             type_oid,

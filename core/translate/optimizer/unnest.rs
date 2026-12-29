@@ -137,9 +137,9 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        as_binary_components, as_comparison, expr_is_nondeterministic,
-        expr_references_any_subquery, expr_references_subquery_id, expr_type::TypeEnv,
-        expression_can_fail_on_input, get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
+        as_binary_components, as_comparison, as_typed_operator, expr_is_nondeterministic,
+        expr_references_any_subquery, expr_references_subquery_id, expression_can_fail_on_input,
+        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
@@ -173,11 +173,6 @@ pub(crate) fn rewrite_correlated_subqueries(
     resolver: &Resolver<'_>,
     mode: UnnestMode<'_>,
 ) -> Result<bool> {
-    if resolver.typing.has_typer() {
-        // FIXME(pg-opfamily): the rewrite reads only SQLite comparisons. A typed column equality
-        // needs an operator family lookup, and no hook returns one yet.
-        return Ok(false);
-    }
     if plan.table_references.has_right_or_full_join() {
         // SQLite keeps correlated subqueries inside the shared join body. A
         // later semi-join cannot take part in the unmatched-right scan.
@@ -548,11 +543,11 @@ fn try_rewrite_in(
     if inner_plan.result_columns.len() != 1
         || expression_can_fail_on_input(
             &left,
-            &TypeEnv::new(Some(&plan.table_references), resolver),
+            &super::ExprContext::new(Some(&plan.table_references), resolver),
         )
         || expression_can_fail_on_input(
             &right,
-            &TypeEnv::new(Some(&inner_plan.table_references), resolver),
+            &super::ExprContext::new(Some(&inner_plan.table_references), resolver),
         )
     {
         return Ok(false);
@@ -640,7 +635,7 @@ fn find_count_comparison_in_where(
         || plan
             .aggregates
             .iter()
-            .any(|aggregate| aggregate.input_exprs().any(&uses_subquery));
+            .any(|aggregate| aggregate.computed_exprs().any(&uses_subquery));
     if used_elsewhere {
         return None;
     }
@@ -983,7 +978,6 @@ fn try_rewrite_single_value_aggregate(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
             value_type: None,
             name_source: NameSource::Expression,
         });
@@ -995,7 +989,7 @@ fn try_rewrite_single_value_aggregate(
         nulls_order: vec![None; column_count],
         sort_elided: false,
         having: None,
-        columns_read_by_group_subqueries: Vec::new(),
+        exprs_saved_for_output: Vec::new(),
         synthesized: true,
     }));
 
@@ -1194,7 +1188,7 @@ fn rewrite_aggregate_as_join_then_group(
         nulls_order: vec![None],
         sort_elided: false,
         having: Some(vec![having]),
-        columns_read_by_group_subqueries: Vec::new(),
+        exprs_saved_for_output: Vec::new(),
         synthesized: true,
     }));
     plan.non_from_clause_subqueries.remove(subquery_index);
@@ -1390,7 +1384,7 @@ fn aggregate_can_run_for_unused_rows(plan: &SelectPlan, resolver: &Resolver<'_>)
         .iter()
         .flat_map(|aggregate| aggregate.input_exprs());
     let filter_expressions = plan.where_clause.iter().map(|term| &term.expr);
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let env = super::ExprContext::new(Some(&plan.table_references), resolver);
     !aggregate_expressions
         .chain(filter_expressions)
         .any(|expr| expression_can_fail_on_input(expr, &env))
@@ -1720,7 +1714,12 @@ fn can_rewrite_as_semi_join(
         return Ok(false);
     }
 
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let env = super::ExprContext::new(Some(&plan.table_references), resolver);
+    // A semi-join stops at the first match, so it could skip a row whose term fails.
+    // FIXME(pg-sublink-pullup): this keeps a term that can fail as a subquery, such as
+    // `b.n = a.n` on numeric, whose `numeric_eq` is not leakproof. PostgreSQL pulls the EXISTS
+    // up into a join anyway (convert_EXISTS_sublink_to_join refuses only a volatile WHERE).
+    // A dialect fact that says whether a failing term blocks the rewrite would replace this.
     for term in &plan.where_clause {
         if expression_can_fail_on_input(&term.expr, &env)
             || expr_is_nondeterministic(&term.expr, resolver)?
@@ -1814,15 +1813,23 @@ fn find_in_term(where_clause: &[WhereTerm], subquery_id: TableInternalId) -> Opt
         if term.origin.is_outer_join() {
             return None;
         }
+        // FIXME(pg-hash-join): the join term of the rewrite is SQLite's `=`, so a typed IN, which
+        // compares with the typer's operator, stays a subquery. Build the join term from the
+        // operator and the function in `tests`, and also rewrite an IN whose subquery reads no
+        // outer column. Then `float8_col IN (SELECT float4_col ..)` can use a hash join.
+        // See https://github.com/tursodatabase/turso/issues/14119
         let Expr::SubqueryResult {
             subquery_id: id,
             lhs: Some(left),
             not_in: false,
-            query_type: ast::SubqueryType::In { .. },
+            query_type: ast::SubqueryType::In { tests, .. },
         } = &term.expr
         else {
             return None;
         };
+        if !tests.is_empty() {
+            return None;
+        }
         (*id == subquery_id).then(|| (index, left.as_ref().clone()))
     })
 }
@@ -1857,7 +1864,11 @@ fn is_inner_outer_comparison(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> bool {
-    let Some((left, _operator, right)) = as_comparison(expr) else {
+    let operands = match as_comparison(expr) {
+        Some((left, _operator, right)) => Some((left, right)),
+        None => as_typed_operator(expr).map(|(_, left, right, _)| (left, right)),
+    };
+    let Some((left, right)) = operands else {
         return false;
     };
 

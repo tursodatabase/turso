@@ -145,6 +145,11 @@ impl Connection {
     /// Drive the schema-rebuild phases held in `state` (must be `Building`).
     /// Yields IO; on completion installs the finished schema (including any
     /// ANALYZE statistics loaded from `sqlite_stat1`) and resets `state`.
+    #[turso_macros::spec(
+        requires: matches!(state, ReparseSchemaState::Building(_)),
+        ensures: |out| !matches!(out, Ok(crate::types::IOResult::Done(_)))
+            || matches!(state, ReparseSchemaState::Start),
+    )]
     fn drive_reparse_building(
         self: &Arc<Connection>,
         state: &mut ReparseSchemaState,
@@ -249,12 +254,10 @@ mod tests {
             schema.dialect_schema = Some(Arc::new(()));
         })
         .unwrap();
-        let fresh = crate::schema::builtin::schema_builder(
-            crate::schema::ident::SqliteIdentRules::get(),
-            false,
-        )
-        .unwrap()
-        .build();
+        let fresh =
+            crate::schema::builtin::schema_builder(crate::schema::ident::SqliteIdentRules::get())
+                .unwrap()
+                .build();
         assert!(fresh.dialect_schema.is_none());
 
         conn.install_schema_keeping_dialect_schema(&fresh).unwrap();

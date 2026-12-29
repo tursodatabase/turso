@@ -62,8 +62,14 @@ uv-sync-test:
 test: test-without-sqltest test-sqltest test-sqltest-js test-sqltest-cli
 .PHONY: test
 
-test-without-sqltest: build uv-sync-test test-compat test-sqlite3 test-shell test-memory test-write test-update test-constraint test-collate test-extensions
+test-without-sqltest: test-cli-tcl test-cli-python
 .PHONY: test-without-sqltest
+
+test-cli-tcl: build uv-sync-test test-compat test-sqlite3
+.PHONY: test-cli-tcl
+
+test-cli-python: build uv-sync-test test-shell test-memory test-write test-update test-constraint test-collate test-extensions
+.PHONY: test-cli-python
 
 test-sqltest:
 	@make -C sqlite/conformance run

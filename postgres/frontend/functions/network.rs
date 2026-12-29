@@ -41,7 +41,7 @@ use crate::functions::error::{
     ereport, Report, ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 use crate::functions::hashfn::{hash_any, hash_any_extended};
 use crate::functions::pqformat::Message;
@@ -96,8 +96,6 @@ pub(super) const PORTS: &[Port] = ports![
     inetmi_int8,
     inetmi,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// The family of an IPv4 address in the stored form: `AF_INET + 0`.
 const PGSQL_AF_INET: u8 = 2;

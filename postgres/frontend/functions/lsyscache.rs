@@ -19,12 +19,14 @@
 //! PostgreSQL reads the system catalogs of the database through the caches
 //! of the backend. Here a function that reads pg_type gets a [TypeLookup],
 //! which has the rows of the types that a user created. The session of a
-//! call and the typer are both one. The rows of pg_opclass, pg_amop,
-//! pg_amproc, pg_cast, pg_range and pg_attribute are the built-in rows only:
-//! tursopg refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
+//! call and the typer are both one. A function that reads the columns of a
+//! relation that a user created gets them from the session
+//! ([CatalogLookup::relation_attributes]). The rows of pg_opclass, pg_amop,
+//! pg_amproc, pg_cast and pg_range are the built-in rows only: tursopg
+//! refuses CREATE OPERATOR CLASS, CREATE CAST and range types.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::typing::{Builtins, Catalog, TypeRow};
 use turso_core::{LimboError, Result, Value};
@@ -36,25 +38,26 @@ use turso_pg_catalog::{
 use crate::functions::call::{Call, Site, INVALID_OID};
 use crate::functions::error::{
     ereport, Report, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INTERNAL_ERROR, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use crate::functions::quote::quote_identifier;
-use crate::functions::session::Session;
+use crate::functions::session::{Attribute, CatalogLookup, Session};
 use crate::functions::PgFunction;
 
 // The oids of pg_type rows that ports name (`catalog/pg_type_d.h`).
 pub(crate) const BOOLOID: Oid = 16;
-const BYTEAOID: Oid = 17;
+pub(crate) const BYTEAOID: Oid = 17;
 pub(crate) const NAMEOID: Oid = 19;
 pub(crate) const INT8OID: Oid = 20;
-pub(super) const INT2OID: Oid = 21;
+pub(crate) const INT2OID: Oid = 21;
 pub(crate) const INT2VECTOROID: Oid = 22;
 pub(crate) const INT4OID: Oid = 23;
 pub(crate) const TEXTOID: Oid = 25;
-pub(super) const OIDOID: Oid = 26;
+pub(crate) const OIDOID: Oid = 26;
 pub(crate) const OIDVECTOROID: Oid = 30;
 pub(super) const JSONOID: Oid = 114;
 pub(super) const FLOAT4OID: Oid = 700;
-pub(super) const FLOAT8OID: Oid = 701;
+pub(crate) const FLOAT8OID: Oid = 701;
 pub(crate) const UNKNOWNOID: Oid = 705;
 pub(crate) const TEXTARRAYOID: Oid = 1009;
 const BPCHAROID: Oid = 1042;
@@ -68,6 +71,10 @@ pub(crate) const TIMETZOID: Oid = 1266;
 pub(crate) const BITOID: Oid = 1560;
 const VARBITOID: Oid = 1562;
 pub(crate) const NUMERICOID: Oid = 1700;
+pub(crate) const REGCLASSOID: Oid = 2205;
+pub(crate) const REGTYPEOID: Oid = 2206;
+pub(crate) const REGPROCOID: Oid = 24;
+pub(crate) const REGPROCEDUREOID: Oid = 2202;
 pub(crate) const RECORDOID: Oid = 2249;
 pub(crate) const CSTRINGOID: Oid = 2275;
 pub(crate) const ANYOID: Oid = 2276;
@@ -572,6 +579,64 @@ fn composite_properties(
     Ok(properties)
 }
 
+/// `lookup_rowtype_tupdesc` of `typcache.c`: the columns of the composite type `type_id`, in the
+/// order of `attnum`.
+/// - `typmod`: the type modifier of the value, which names the row type of a `record`.
+pub(crate) fn lookup_rowtype_tupdesc(
+    session: &dyn CatalogLookup,
+    type_id: Oid,
+    typmod: i32,
+) -> Result<Arc<[Attribute]>> {
+    if type_id == RECORDOID {
+        return session.record_type_attributes(typmod).ok_or_else(|| {
+            ereport(
+                ERRCODE_WRONG_OBJECT_TYPE,
+                "record type has not been registered",
+            )
+        });
+    }
+    // lookup_type_cache with TYPECACHE_TUPDESC, then the check of
+    // lookup_rowtype_tupdesc_internal.
+    let row = existing_type_row(session, type_id)?;
+    if row.typtype != TYPTYPE_COMPOSITE {
+        return Err(ereport(
+            ERRCODE_WRONG_OBJECT_TYPE,
+            format!(
+                "type {} is not composite",
+                format_type_be(session, type_id)?
+            ),
+        ));
+    }
+    Ok(relation_attributes(session, row.typrelid)?.into())
+}
+
+/// The columns of the relation `relid` in the order of `attnum`, as the tuple descriptor of
+/// `relation_open(relid)` has them.
+fn relation_attributes(session: &dyn CatalogLookup, relid: Oid) -> Result<Vec<Attribute>> {
+    if relid >= FIRST_NORMAL_OBJECT_ID {
+        return session.relation_attributes(relid);
+    }
+    Ok(builtin_relation_attributes(relid))
+}
+
+/// The columns of the built-in relation `relid` in the order of `attnum`. Empty for a relation
+/// that is not built in.
+pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
+    let mut columns: Vec<_> = PG_ATTRIBUTE
+        .iter()
+        .filter(|attr| attr.attrelid == relid && attr.attnum > 0)
+        .collect();
+    columns.sort_by_key(|attr| attr.attnum);
+    columns
+        .into_iter()
+        .map(|attr| Attribute {
+            attname: attr.attname.to_string(),
+            atttypid: attr.atttypid,
+            attisdropped: attr.attisdropped,
+        })
+        .collect()
+}
+
 /// `GetDefaultOpClass` of `indexcmds.c`: the default operator class of the
 /// access method `am_id` for the type `type_id`, or `InvalidOid`.
 ///
@@ -642,7 +707,11 @@ pub(crate) fn is_preferred_type(
 
 /// `IsBinaryCoercible` of `parse_coerce.c`: whether a value of the type
 /// `srctype` is a value of the type `targettype` with no conversion.
-fn is_binary_coercible(session: &dyn TypeLookup, srctype: Oid, targettype: Oid) -> Result<bool> {
+pub(crate) fn is_binary_coercible(
+    session: &dyn TypeLookup,
+    srctype: Oid,
+    targettype: Oid,
+) -> Result<bool> {
     if srctype == targettype {
         return Ok(true);
     }
@@ -818,7 +887,7 @@ pub(super) fn get_type_io_data(
 
 /// `getTypeInputInfo`: the input function of the type `type_id` and the
 /// second argument of that function.
-pub(super) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Result<(Oid, Oid)> {
+pub(crate) fn get_type_input_info(session: &dyn TypeLookup, type_id: Oid) -> Result<(Oid, Oid)> {
     let row = existing_type_row(session, type_id)?;
     // Every type is defined and has an input function: tursopg has no
     // shell types (CREATE TYPE with a name only).
@@ -841,7 +910,7 @@ pub(crate) fn get_type_io_param(row: &TypeRow) -> Oid {
 }
 
 /// `get_typlen`: `pg_type.typlen`, or 0 for a type that does not exist.
-fn get_typlen(session: &dyn TypeLookup, typid: Oid) -> Result<i16> {
+pub(crate) fn get_typlen(session: &dyn TypeLookup, typid: Oid) -> Result<i16> {
     Ok(type_row(session, typid)?.map_or(0, |row| row.typlen))
 }
 

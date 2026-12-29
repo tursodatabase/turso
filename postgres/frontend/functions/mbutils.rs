@@ -32,7 +32,7 @@ use crate::functions::error::{
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_UNDEFINED_FUNCTION,
 };
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) use encnames::*;
 use wchar::pg_wchar_table;
@@ -48,8 +48,6 @@ pub(super) const PORTS: &[Port] = ports![
     PG_char_to_encoding,
     PG_encoding_to_char,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `convert_to(text, name)`: the bytes of a text of the database in the
 /// encoding with the name of the second argument.

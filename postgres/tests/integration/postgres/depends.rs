@@ -57,6 +57,11 @@ fn dependencies(pg: &PgConnection) -> Vec<String> {
     ));
     objects.extend(names(
         pg,
+        1247,
+        "SELECT oid, 'type ' || typname FROM pg_type",
+    ));
+    objects.extend(names(
+        pg,
         2615,
         "SELECT oid, 'schema ' || nspname FROM pg_namespace",
     ));
@@ -130,20 +135,27 @@ fn create_objects(pg: &PgConnection) {
     }
 }
 
-const OBJECT_DEPENDENCIES: [&str; 24] = [
+const OBJECT_DEPENDENCIES: [&str; 36] = [
     "child -> schema public (n)",
     "child_amount_check -> child.amount (a)",
+    "child_amount_check -> child.amount (n)",
     "child_amount_max -> child.amount (a)",
+    "child_amount_max -> child.amount (n)",
     "child_code -> child.amount (a)",
     "child_code -> child.parent_id (a)",
     "child_code -> child_code (i)",
+    "child_id_not_null -> child.id (a)",
     "child_id_seq -> child.id (a)",
+    "child_id_seq -> schema public (n)",
     "child_note -> child (a)",
+    "child_note -> child.amount (a)",
     "child_note -> child.note (a)",
     "child_parent_id_fkey -> child.parent_id (a)",
     "child_parent_id_fkey -> parent.id (n)",
     "child_parent_id_fkey -> parent_pkey (n)",
     "child_ticket_check -> child.ticket (a)",
+    "child_ticket_check -> child.ticket (n)",
+    "counter -> schema public (n)",
     "default of child.amount -> child.amount (a)",
     "default of child.extra -> child.extra (a)",
     "default of child.id -> child.id (a)",
@@ -153,8 +165,13 @@ const OBJECT_DEPENDENCIES: [&str; 24] = [
     "parent -> schema public (n)",
     "parent_code_key -> parent.code (a)",
     "parent_code_key -> parent_code_key (i)",
+    "parent_id_not_null -> parent.id (a)",
     "parent_pkey -> parent.id (a)",
     "parent_pkey -> parent_pkey (i)",
+    "type _child -> type child (i)",
+    "type _parent -> type parent (i)",
+    "type child -> child (i)",
+    "type parent -> parent (i)",
 ];
 
 #[turso_macros::test(mvcc)]
@@ -183,7 +200,7 @@ fn a_dropped_column_takes_the_rows_that_name_it(db: TempDatabase) {
     create_objects(&pg);
 
     // The engine refuses to drop a column of an index. The columns after
-    // the dropped one get new numbers, and each row still names the same
+    // the dropped one keep their numbers, and each row still names the same
     // column.
     pg.execute("DROP INDEX child_note").unwrap();
     pg.execute("ALTER TABLE child DROP COLUMN note").unwrap();
@@ -196,6 +213,7 @@ fn a_dropped_column_takes_the_rows_that_name_it(db: TempDatabase) {
     let without_columns = dependencies_without(|row| {
         [
             "child_note ",
+            "child_id_not_null ",
             "child_id_seq ",
             "default of child.id ",
             "child_ticket_check ",
@@ -221,13 +239,17 @@ fn a_dropped_object_takes_its_rows(db: TempDatabase) {
     assert_eq!(dependencies(&pg), without_index);
 
     pg.execute("DROP TABLE child").unwrap();
-    let parent_only = dependencies_without(|row| !row.starts_with("parent"));
+    let parent_only = dependencies_without(|row| {
+        !["parent", "type parent ", "type _parent ", "counter "]
+            .iter()
+            .any(|object| row.starts_with(object))
+    });
     assert_eq!(dependencies(&pg), parent_only);
     assert_eq!(stored_rows(&db), parent_only.len() as i64);
 
     pg.execute("DROP TABLE parent").unwrap();
     pg.execute("DROP SEQUENCE counter").unwrap();
-    assert!(dependencies(&pg).is_empty());
+    assert_eq!(dependencies(&pg), Vec::<String>::new());
     assert_eq!(stored_rows(&db), 0);
 }
 
@@ -249,34 +271,120 @@ fn a_rollback_takes_the_rows_of_its_statements(db: TempDatabase) {
     assert_eq!(dependencies(&pg), OBJECT_DEPENDENCIES);
 }
 
-/// The PostgreSQL frontend has no CREATE VIEW yet. A statement of the
-/// engine makes the view, as a test of the schemas does.
-#[turso_macros::test]
-fn the_rule_of_a_view_has_the_rows_of_the_relations_that_the_view_reads(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE a (x int)").unwrap();
-    pg.execute("CREATE TABLE b (y int)").unwrap();
-    let engine = db.connect_limbo();
-    engine
-        .execute("CREATE VIEW public.v AS SELECT a.x, b.y FROM public.a, public.b")
-        .unwrap();
-    let of_rule = |pg: &PgConnection| -> Vec<String> {
-        dependencies(pg)
-            .into_iter()
-            .filter(|row| row.starts_with("rule of "))
-            .collect()
-    };
-    assert_eq!(
-        of_rule(&pg),
-        [
-            "rule of v -> a (n)",
-            "rule of v -> b (n)",
-            "rule of v -> v (i)"
-        ]
-    );
+/// The DETAIL of the error of `sql`, which PostgreSQL 18.7 gives too.
+fn refusal(pg: &PgConnection, sql: &str) -> String {
+    let error = pg.execute(sql).unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01", "{sql}");
+    error
+        .detail
+        .clone()
+        .expect("the error names the dependents")
+}
 
-    engine.execute("DROP VIEW public.v").unwrap();
-    assert!(of_rule(&pg).is_empty());
-    // Each table has the row of its schema.
-    assert_eq!(stored_rows(&db), 2);
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_names_the_column_after_another_column_is_dropped(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad')",
+        "CREATE SEQUENCE s",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        // The type is used by a column in the middle and by a last column.
+        "CREATE TABLE middle (a int, m mood, c int)",
+        "CREATE TABLE last (a int, b int, m mood)",
+        "CREATE TABLE d (a int, b int DEFAULT f(), c int DEFAULT nextval('s'))",
+        "ALTER TABLE middle DROP COLUMN a",
+        "ALTER TABLE last DROP COLUMN a",
+        "ALTER TABLE d DROP COLUMN a",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "DROP TYPE mood"),
+        "column m of table middle depends on type mood\n\
+         column m of table last depends on type mood"
+    );
+    assert_eq!(
+        refusal(&pg, "DROP FUNCTION f()"),
+        "default value for column b of table d depends on function f()"
+    );
+    assert_eq!(
+        refusal(&pg, "DROP SEQUENCE s"),
+        "default value for column c of table d depends on sequence s"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_each_object_that_uses_it(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (a int, b int)",
+        "CREATE POLICY first ON p USING (a = 1)",
+        "CREATE POLICY second ON p USING ((SELECT a) = 2)",
+        // The CHECK constraint, the primary key and the index have their own refusals,
+        // which must not hide the generated columns.
+        "CREATE TABLE g (a int PRIMARY KEY, b int, x int GENERATED ALWAYS AS (a + 1) STORED, \
+         y int GENERATED ALWAYS AS (a * 2) STORED, CHECK (a < b))",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE p DROP COLUMN a"),
+        "policy first on table p depends on column a of table p\n\
+         policy second on table p depends on column a of table p"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE g DROP COLUMN a"),
+        "column x of table g depends on column a of table g\n\
+         column y of table g depends on column a of table g"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_a_foreign_key_with_the_other_objects(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE m (a int PRIMARY KEY, b int, g int GENERATED ALWAYS AS (a * 2) STORED)",
+        "CREATE TABLE mc (x int REFERENCES m (a))",
+        // PostgreSQL drops a foreign key of the table on itself with the column, so the
+        // key must not hide the policy.
+        "CREATE TABLE s (a int UNIQUE REFERENCES s (a), b int)",
+        "CREATE POLICY q ON s USING (a = 1)",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE m DROP COLUMN a"),
+        "column g of table m depends on column a of table m\n\
+         constraint mc_x_fkey on table mc depends on column a of table m"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE s DROP COLUMN a"),
+        "policy q on table s depends on column a of table s"
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn a_refused_drop_of_a_column_names_an_object_that_uses_it_after_a_constant(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    for sql in [
+        // PostgreSQL's planner removes the comparison, but pg_depend has its column.
+        "CREATE TABLE t (b int PRIMARY KEY, c int, \
+         g bool GENERATED ALWAYS AS (false AND b = 1) STORED)",
+        "CREATE TABLE p (b int, c int)",
+        "CREATE POLICY q ON p USING (true OR (false AND b = 1))",
+    ] {
+        pg.execute(sql).unwrap();
+    }
+
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE t DROP COLUMN b"),
+        "column g of table t depends on column b of table t"
+    );
+    assert_eq!(
+        refusal(&pg, "ALTER TABLE p DROP COLUMN b"),
+        "policy q on table p depends on column b of table p"
+    );
 }

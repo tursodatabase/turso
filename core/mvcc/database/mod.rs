@@ -4,9 +4,11 @@ use crate::alloc::{
 };
 use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
+use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
+use crate::mvcc::index_layouts::IndexLayouts;
+use crate::mvcc::sqlite_schema_row::{state_table_root_pages, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -25,7 +27,7 @@ use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
-use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
+use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -34,6 +36,7 @@ use crate::sync::{Mutex, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
+use crate::types::first_integer;
 use crate::types::try_cmp_in_column;
 use crate::types::validate_utf8;
 use crate::types::IOCompletions;
@@ -58,7 +61,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap as StdHashMap};
+use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -223,14 +226,13 @@ impl SortableIndexKey {
             metadata,
         };
         key.reject_fallible_comparator()?;
-        key.check_stored()?;
         Ok(key)
     }
 
     fn reject_fallible_comparator(&self) -> Result<()> {
         for info in self.metadata.key_info.iter() {
             match &info.collation {
-                CollationSeq::Text(_) | CollationSeq::Type(_) => {}
+                CollationSeq::Text(_) => {}
                 // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
                 // fail. So it takes only typed keys with a total comparison. Other keys need a
                 // list whose comparison can fail.
@@ -239,20 +241,6 @@ impl SortableIndexKey {
                     return Err(crate::translate::collate::no_native_comparison_error());
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn check_stored(&self) -> Result<()> {
-        let key_info = &self.metadata.key_info;
-        if !key_info
-            .iter()
-            .any(|info| matches!(info.collation, CollationSeq::Type(_)))
-        {
-            return Ok(());
-        }
-        for (info, value) in key_info.iter().zip(self.key.iter()?) {
-            info.collation.check_stored(value?)?;
         }
         Ok(())
     }
@@ -282,7 +270,7 @@ impl SortableIndexKey {
     fn first_integer_and_order(&self) -> Option<(i64, SortOrder)> {
         // The value comes before the metadata: for a key whose first value is not an
         // integer, as in an index on a TEXT column, this returns after a few instructions.
-        let value = Self::first_integer(self.key.get_payload())?;
+        let value = first_integer(self.key.get_payload())?;
         let key_info = self.metadata.key_info.first()?;
         if self.metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
             return None;
@@ -297,7 +285,7 @@ impl SortableIndexKey {
         (lhs, sort_order): (i64, SortOrder),
         other: &Self,
     ) -> Option<std::cmp::Ordering> {
-        let rhs = Self::first_integer(other.key.get_payload())?;
+        let rhs = first_integer(other.key.get_payload())?;
         if other.metadata.num_cols == 0 {
             return None;
         }
@@ -308,26 +296,6 @@ impl SortableIndexKey {
                 SortOrder::Desc => ordering.reverse(),
             }),
         }
-    }
-
-    /// The first value of a record if it is an integer, and the header size
-    /// and the first serial type take one byte each, as in most index keys.
-    /// Else None, also for a record that is not valid: the general
-    /// comparison then gives the order or the error. This function makes no
-    /// error value, because an error value adds code to each inlined copy
-    /// of [Self::compare].
-    #[inline(always)]
-    fn first_integer(payload: &[u8]) -> Option<i64> {
-        let &[header_size, serial_type, ..] = payload else {
-            return None;
-        };
-        // A header size of 0x80 or more takes more than one byte, and a
-        // header of fewer than two bytes has no serial type.
-        if !(2..0x80).contains(&header_size) {
-            return None;
-        }
-        let data = payload.get(usize::from(header_size)..)?;
-        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     #[inline(never)]
@@ -1479,6 +1447,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Release a named savepoint. If this savepoint starts a transaction, returns
     /// [SavepointResult::Commit] to indicate the transaction should be committed.
+    #[spec(
+        captures: self.savepoint_stack.read().len() as old_len,
+        ensures: |out| matches!(out, SavepointResult::Release)
+            || self.savepoint_stack.read().len() == old_len,
+    )]
     fn release_named_savepoint(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.savepoint_stack.write();
         let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
@@ -2094,8 +2067,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // Use the connection's tx-level schema_did_change flag as the
         // single source of truth.  This flag is set by SetCookie(SchemaVersion)
         // which every DDL emits, so it covers all schema-changing operations
-        // including ones that don't write to sqlite_schema (e.g. AddType
-        // writing to __turso_internal_types for custom types).
+        // including ones that don't write to sqlite_schema (e.g. a statement
+        // that changes only the dialect's own tables).
         let schema_did_change_from_tx = matches!(
             connection.get_tx_state(),
             crate::connection::TransactionState::Write {
@@ -4612,17 +4585,6 @@ pub enum RecoverLogicalLogState {
         stmt: Option<Box<crate::Statement>>,
         schema_rows: HashMap<i64, ImmutableRecord>,
     },
-    /// Reading the CREATE TYPE statements already in the types table, so that
-    /// schemas rebuilt during replay give indexes their columns' type orders.
-    QueryTypes {
-        reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
-        persistent_tx_ts_max: u64,
-        cookie: u32,
-        schema_rows: HashMap<i64, ImmutableRecord>,
-        stmt: Option<Box<crate::Statement>>,
-        type_sqls: BTreeMap<i64, String>,
-    },
     Replay {
         ctx: Box<RecoverCtx>,
     },
@@ -4640,8 +4602,9 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// CREATE TYPE statements in the types table, by rowid.
-    type_sqls: BTreeMap<i64, String>,
+    /// The table ids of [`crate::dialect::Catalog::state_tables`]. None before the first
+    /// frame reads them.
+    state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
     current_schema: Arc<Schema>,
     index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
@@ -5001,29 +4964,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .collect()
     }
 
-    fn rehydrate_table_valued_functions(
-        schema: &mut Schema,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
-    ) {
-        for vtab in table_valued_functions {
-            let normalized_name = crate::util::normalize_ident(schema.ident_rules(), &vtab.name);
-            if !schema.has_table(NamespaceId::ROOT, &normalized_name) {
-                schema.insert_table(
-                    NamespaceId::ROOT,
-                    normalized_name,
-                    Arc::new(Table::Virtual(vtab.clone())),
-                );
-            }
-        }
-    }
-
     fn rehydrate_connection_table_valued_functions(
         &self,
         connection: &Arc<Connection>,
         table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<()> {
         connection.with_schema_mut(|schema| {
-            Self::rehydrate_table_valued_functions(schema, table_valued_functions);
+            schema.add_table_valued_functions(table_valued_functions);
         })?;
         *connection.db.schema.lock() = connection.schema.read().clone();
         Ok(())
@@ -5168,6 +5115,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
     /// recovery's `table_id = -root_page` assignment can never collide with an existing id.
+    #[spec(ensures: {
+        let next = self.next_table_id.load(Ordering::SeqCst);
+        next < i64::from(table_id) && root_page.is_none_or(|root_page| next < -(root_page as i64))
+    })]
     fn bump_next_table_id_below(&self, table_id: MVTableId, root_page: Option<u64>) {
         let minimum: i64 = if let Some(root_page) = root_page {
             let root_page_as_table_id = MVTableId::from(-(root_page as i64));
@@ -5795,6 +5746,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// MVCC table ids are always negative. Their corresponding rootpage entry in sqlite_schema
     /// is the same negative value if the table has not been checkpointed yet. Otherwise, the root page
     /// will be positive and corresponds to the actual physical page.
+    #[spec(ensures: |out| *out < -1)]
     pub fn get_next_table_id(&self) -> i64 {
         self.next_table_id.fetch_sub(1, Ordering::SeqCst)
     }
@@ -7234,6 +7186,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Use this anywhere the commit state machine would otherwise call
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
+    #[spec(requires: self.txs.get(&tx_id).is_none_or(|entry| {
+        let tx = entry.value();
+        matches!(tx.state.load(), TransactionState::Committed(_))
+            && tx.commit_dep_counter.load(Ordering::Acquire) == 0
+    }))]
     fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
@@ -9891,58 +9848,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is QuerySchema");
                     };
-                    // Types created after the last checkpoint have their rows
-                    // only in the log; replay reads them from there.
-                    let types_table_in_btree = connection.experimental_custom_types_enabled()
-                        && connection
-                            .schema
-                            .read()
-                            .get_btree_table(
-                                NamespaceId::ROOT,
-                                crate::schema::TURSO_TYPES_TABLE_NAME,
-                            )
-                            .is_some_and(|table| table.root_page > 0);
-                    let stmt = if types_table_in_btree {
-                        Some(Box::new(connection.prepare_engine_metadata_read(
-                            &format!(
-                                "SELECT rowid, sql FROM {}",
-                                crate::schema::TURSO_TYPES_TABLE_NAME
-                            ),
-                        )?))
-                    } else {
-                        None
-                    };
-                    *st = RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        stmt,
-                        type_sqls: BTreeMap::new(),
-                    };
-                }
-                RecoverLogicalLogState::QueryTypes {
-                    stmt, type_sqls, ..
-                } => {
-                    if let Some(stmt) = stmt {
-                        return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                            type_sqls.insert(row.get::<i64>(0)?, row.get::<&str>(1)?.to_string());
-                            Ok(())
-                        }));
-                    }
-                    let RecoverLogicalLogState::QueryTypes {
-                        reader,
-                        preserved_tvfs,
-                        persistent_tx_ts_max,
-                        cookie,
-                        schema_rows,
-                        type_sqls,
-                        ..
-                    } = std::mem::take(st)
-                    else {
-                        unreachable!("state is QueryTypes");
-                    };
                     let current_schema = connection.schema.read().clone();
                     *st = RecoverLogicalLogState::Replay {
                         ctx: Box::new(RecoverCtx {
@@ -9953,7 +9858,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
                             schema_rows,
-                            type_sqls,
+                            state_table_ids: None,
                             dropped_root_pages: HashSet::default(),
                             current_schema,
                             index_infos: HashMap::default(),
@@ -10067,7 +9972,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
         let cookie = ctx.cookie;
         let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
-        let mut type_sqls = std::mem::take(&mut ctx.type_sqls);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
         let mut current_schema = ctx.current_schema.clone();
         let mut index_infos = std::mem::take(&mut ctx.index_infos);
@@ -10081,21 +9985,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.current_root_page(&index_id)
                 .map(|value| value as i64)
                 .unwrap_or_else(|| i64::from(index_id))
-        };
-
-        let find_index_info =
-            |schema: &Schema, root_page: i64| -> Result<Option<Arc<IndexInfo>>, TryReserveError> {
-                schema
-                    .all_indexes()
-                    .find(|idx| idx.root_page == root_page)
-                    .map(|idx| {
-                        IndexInfo::new_from_index_in(idx.as_ref(), self.alloc.clone()).map(Arc::new)
-                    })
-                    .transpose()
-            };
-
-        let schema_has_index_root = |schema: &Schema, root_page: i64| -> bool {
-            schema.all_indexes().any(|idx| idx.root_page == root_page)
         };
 
         let parsed_op_commit_ts = |op: &ParsedOp| match op {
@@ -10168,62 +10057,74 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     _ => {}
                 }
             }
-            // CREATE TYPE and DROP TYPE write the types table. The rebuilt
-            // schema needs those types to give indexes their columns' type
-            // orders, so stage the types table the same way.
-            let types_table_id = if connection.experimental_custom_types_enabled() {
-                let schema_rows = schema_rows_after.as_ref().unwrap_or(&schema_rows);
-                types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                    .map(|root_page| self.get_table_id_from_root_page(root_page))
-            } else {
-                None
-            };
-            let mut type_sqls_after: Option<BTreeMap<i64, String>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
-                    ParsedOp::UpsertTable {
-                        rowid,
-                        record_bytes,
-                        ..
-                    } if Some(rowid.table_id) == types_table_id => {
-                        let sql = Schema::type_sql_from_record(
-                            &ImmutableRecordRef::from_bin_record(record_bytes),
-                        )?;
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .insert(rowid.row_id.to_int_or_panic(), sql);
-                    }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if Some(rowid.table_id) == types_table_id =>
-                    {
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
+            // A frame can write a `CREATE TYPE` and a table with a column of that type, so
+            // the frame's schema gets the state rows that the frame writes.
+            let state_tables = connection.dialect().catalog().state_tables();
+            let mut state_rows = Vec::new();
+            if !state_tables.is_empty() {
+                if ctx.state_table_ids.is_none() || schema_rows_after.is_some() {
+                    let records = schema_rows_after
+                        .as_ref()
+                        .unwrap_or(&schema_rows)
+                        .values()
+                        .map(|record| record.get_payload());
+                    let ids = state_table_root_pages(state_tables, records)?
+                        .into_iter()
+                        .map(|(table, root_page)| {
+                            (self.get_table_id_from_root_page(root_page), table)
+                        })
+                        .collect();
+                    ctx.state_table_ids = Some(ids);
                 }
-            }
-            if type_sqls_after.is_some() && schema_rows_after.is_none() {
-                schema_rows_after = Some(schema_rows.clone());
+                let ids = ctx
+                    .state_table_ids
+                    .as_deref()
+                    .expect("the ids of the state tables are set before this");
+                for parsed_op in &frame {
+                    let (rowid, record) = match parsed_op {
+                        ParsedOp::UpsertTable {
+                            rowid,
+                            record_bytes,
+                            ..
+                        } => (rowid, Some(record_bytes)),
+                        ParsedOp::DeleteTable { rowid, .. } => (rowid, None),
+                        _ => continue,
+                    };
+                    let Some((_, table)) = ids.iter().find(|(id, _)| *id == rowid.table_id) else {
+                        continue;
+                    };
+                    state_rows.push(crate::dialect::SchemaStateRow {
+                        table,
+                        rowid: rowid.row_id.to_int_or_panic(),
+                        values: record
+                            .map(|record| {
+                                ImmutableRecordRef::from_bin_record(record).get_values_owned()
+                            })
+                            .transpose()?
+                            // The dialect API takes a std Vec and the record gives a Vec of
+                            // core's allocator. On stable they are the same type.
+                            .map(|values| values.into_iter().collect()),
+                    });
+                }
+                if !state_rows.is_empty() && schema_rows_after.is_none() {
+                    schema_rows_after = Some(schema_rows.clone());
+                }
             }
             // schema_rows_after is Some if the frame changes the schema
             let schema_rows_after = schema_rows_after;
 
             let schema_after = match schema_rows_after.as_ref() {
-                Some(schema_rows_after) => {
-                    let type_sqls_after = type_sqls_after.as_ref().unwrap_or(&type_sqls);
-                    Some(
-                        self.build_schema_from_rows(
-                            connection,
-                            schema_rows_after
-                                .iter()
-                                .map(|(rowid, record)| (*rowid, record.get_payload())),
-                            &type_sqls_after.values().cloned().collect::<Vec<_>>(),
-                            self.global_schema_cookie().unwrap_or(cookie),
-                            &ctx.preserved_table_valued_functions,
-                        )?,
-                    )
-                }
+                Some(schema_rows_after) => Some(
+                    self.build_schema_from_rows(
+                        connection,
+                        schema_rows_after
+                            .iter()
+                            .map(|(rowid, record)| (*rowid, record.get_payload())),
+                        StateRows::Changes(&state_rows),
+                        self.global_schema_cookie().unwrap_or(cookie),
+                        &ctx.preserved_table_valued_functions,
+                    )?,
+                ),
                 None => None,
             };
 
@@ -10242,12 +10143,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
                     match parsed_op {
                         ParsedOp::UpsertIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(schema_after, root_page)
+                            !schema_after.has_index(root_page_for_index(*table_id))
                         }
                         ParsedOp::DeleteIndex { table_id, .. } => {
-                            let root_page = root_page_for_index(*table_id);
-                            !schema_has_index_root(&current_schema, root_page)
+                            !current_schema.has_index(root_page_for_index(*table_id))
                         }
                         _ => false,
                     }
@@ -10261,10 +10160,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
 
                     let root_page = root_page_for_index(index_id);
-                    let before = find_index_info(&current_schema, root_page)?;
+                    let before =
+                        current_schema.index_key_layout_in(root_page, self.alloc.clone())?;
                     let after = schema_after
                         .as_ref()
-                        .map(|schema| find_index_info(schema, root_page))
+                        .map(|schema| schema.index_key_layout_in(root_page, self.alloc.clone()))
                         .transpose()?
                         .flatten();
 
@@ -10299,6 +10199,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             "Index with root page {root_page} not found in {expected_schema} schema while recovering logical log",
                         ))
                     })?;
+                    let index_info = Arc::new(index_info);
                     index_infos.insert((index_id, op_kind), index_info.clone());
                     Ok(index_info)
                 };
@@ -10349,25 +10250,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 let SqliteSchemaRow {
                                     row_type,
                                     root_page,
-                                    sql,
                                     ..
                                 } = SqliteSchemaRow::from_record_bytes(row.payload())?;
-                                let has_btree = match row_type {
-                                    "index" => root_page != 0,
-                                    "table" => !sql.is_some_and(|sql| {
-                                        crate::dialect::sql_is_create_virtual_table(
-                                            connection.dialect().as_ref(),
-                                            sql,
-                                        )
-                                    }),
-                                    _ => false,
-                                };
+                                // A table or an index that has a B-tree has a root page
+                                // that is not 0. A virtual table has the root page 0, and so
+                                // has an index of an index method that keeps no B-tree. The
+                                // schema of this frame is built before this point, and that
+                                // build checks the text of the row against its root page.
+                                let has_btree =
+                                    matches!(row_type, "table" | "index") && root_page != 0;
                                 if has_btree {
-                                    if root_page == 0 {
-                                        return Err(LimboError::Corrupt(format!(
-                                            "sqlite_schema root_page=0 for btree {row_type}"
-                                        )));
-                                    }
                                     if root_page < 0 {
                                         let table_id = self.get_table_id_from_root_page(root_page);
                                         if let Some(entry) =
@@ -10634,9 +10526,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let schema_after = schema_after
                     .expect("schema_after must exist when frame_changes_schema is true");
                 schema_rows = schema_rows_after;
-                if let Some(type_sqls_after) = type_sqls_after {
-                    type_sqls = type_sqls_after;
-                }
                 install_schema(schema_after.clone());
                 current_schema = schema_after;
                 // The frame may have decoded DROP INDEX entries using the
@@ -10648,7 +10537,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
         ctx.schema_rows = schema_rows;
-        ctx.type_sqls = type_sqls;
         ctx.dropped_root_pages = dropped_root_pages;
         ctx.current_schema = current_schema;
         ctx.index_infos = index_infos;
@@ -10663,61 +10551,46 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map(|header| header.schema_cookie.get())
     }
 
-    /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record),
-    /// and the CREATE TYPE statements `type_sqls`.
+    /// Builds a `Schema` from `sqlite_schema` records, given as (rowid, record), and from
+    /// `state_rows`. The catalog of the connection's dialect builds it.
     fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
-        type_sqls: &[String],
+        state_rows: StateRows<'_>,
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
-        let mut fresh = connection.db.new_schema()?;
-        fresh.schema_version = schema_cookie;
-        Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
-        let syms = connection.syms.read();
-        let mv_store = connection.db.get_mv_store().clone();
-
         let mut schema_rows: Vec<(i64, &[u8])> = schema_rows.into_iter().collect();
         schema_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
-        for (_, record) in schema_rows {
-            let row = SqliteSchemaRow::from_record_bytes(record)?;
-            // A negative root is a not-yet-materialized placeholder. If a (passive) checkpoint
-            // has since materialized this object, resolve to its real positive root so the
-            // rebuilt schema reflects the btree page — otherwise integrity_check skips the
-            // negative root and reports its materialized page as orphaned ("never used").
-            let root_page = self.resolve_root_page(row.root_page);
-            let attached_resolver = |alias: &str| -> Option<usize> {
-                connection
-                    .current_qualifiers()
-                    .database_id(&crate::util::normalize_ident(
-                        connection.ident_rules(),
-                        alias,
-                    ))
-            };
-            fresh.handle_schema_row(
-                row.row_type,
-                row.name,
-                row.table_name,
-                root_page,
-                row.sql,
-                &syms,
-                &mut unbuilt,
-                &attached_resolver,
-                connection.dialect().as_ref(),
-            )?;
-        }
-        fresh.populate_types_views_then_indices(
-            &connection.dialect(),
-            &syms,
-            type_sqls,
-            unbuilt,
-            mv_store.is_some(),
-        )?;
-
-        Ok(Arc::new(fresh))
+        let rows = schema_rows
+            .into_iter()
+            .map(|(_, record)| {
+                let row = SqliteSchemaRow::from_record_bytes(record)?;
+                Ok(StoredSchemaRow {
+                    kind: row.row_type,
+                    name: row.name,
+                    table_name: row.table_name,
+                    // A negative root is a not-yet-materialized placeholder. If a (passive)
+                    // checkpoint has since materialized this object, resolve to its real
+                    // positive root so the rebuilt schema reflects the btree page — otherwise
+                    // integrity_check skips the negative root and reports its materialized
+                    // page as orphaned ("never used").
+                    root_page: self.resolve_root_page(row.root_page),
+                    definition: row.sql,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dialect = connection.dialect();
+        dialect.catalog().build_schema(
+            connection,
+            &StoredSchema {
+                rows: &rows,
+                state_rows,
+                schema_cookie,
+                table_valued_functions: preserved_table_valued_functions,
+            },
+        )
     }
 
     pub fn set_checkpoint_threshold(&self, threshold: i64) {
@@ -11097,6 +10970,13 @@ impl RowidAllocator {
     /// Lock-free rowid allocation via atomic CAS.
     /// Returns None only when at i64::MAX (triggers random fallback).
     /// Returns Some((new_rowid, prev_rowid)) where prev_rowid is None if table was empty.
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: |out| self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && out.is_none_or(|(next, prev)| {
+                self.has_rowid.load(Ordering::SeqCst) && prev.is_none_or(|prev| next > prev)
+            }),
+    )]
     pub(super) fn get_next_rowid(&self) -> Option<(i64, Option<i64>)> {
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
@@ -11121,6 +11001,8 @@ impl RowidAllocator {
 
     /// Bump the counter to at least `rowid`. Used for user-specified rowids
     /// (e.g. INSERT INTO t(rowid,...) VALUES(1000,...)).
+    #[spec(ensures: self.has_rowid.load(Ordering::SeqCst)
+        && self.max_rowid.load(Ordering::SeqCst) >= rowid)]
     fn insert_row_id_maybe_update(&self, rowid: i64) {
         self.has_rowid.store(true, Ordering::SeqCst);
         loop {
@@ -11143,6 +11025,15 @@ impl RowidAllocator {
     }
 
     /// Initialize from btree max. Called once per table, under lock.
+    #[spec(
+        captures: self.max_rowid.load(Ordering::SeqCst) as old_max,
+        ensures: self.initialized.load(Ordering::SeqCst)
+            && self.max_rowid.load(Ordering::SeqCst) >= old_max
+            && rowid.is_none_or(|rowid| {
+                self.has_rowid.load(Ordering::SeqCst)
+                    && self.max_rowid.load(Ordering::SeqCst) >= rowid
+            }),
+    )]
     pub(super) fn initialize(&self, rowid: Option<i64>) {
         tracing::trace!("initialize({rowid:?})");
         if rowid.is_some() {
@@ -11327,6 +11218,8 @@ impl RowVersion {
     /// the dirty set, so a reset stamp is never set again and GC never drops
     /// the version.
     #[inline]
+    #[spec(ensures: ![self.begin(), self.end()]
+        .contains(&Some(TxTimestampOrID::TxID(tx_id))))]
     fn rewrite_txid_to_timestamp(&mut self, tx_id: TxID, end_ts: u64) {
         if let Some(TxTimestampOrID::TxID(rv_id)) = self.begin() {
             if rv_id == tx_id {

@@ -1,0 +1,800 @@
+# The name of a table of the query, where no column has the name, is the row
+# of the table: one value of the row type of the table (pg_class.reltype),
+# as PostgreSQL makes it in makeWholeRowVar. `t.*` as one argument or
+# operand is the same value. The row of a table that an outer join left out
+# is NULL.
+#
+# row-of-a-query.sqltest has the row of a subquery and of a function. The
+# tests with `@compat-gap` record the parts that tursopg refuses: the row of
+# a view of information_schema, a comparison of rows, a row in a stored
+# expression and a column of a row type. tursopg does not check the
+# ungrouped columns of a query that groups its rows (`syntax:group-by`).
+
+@database :memory:
+
+setup t_and_u {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c numeric);
+    INSERT INTO t VALUES (1, 'x', 1.5), (2, NULL, NULL), (3, 'a "q" b', 0);
+    CREATE TABLE u (a int, d bool);
+    INSERT INTO u VALUES (1, true), (1, false), (4, NULL);
+}
+
+@setup t_and_u
+test row-of-a-table-as-a-result-column {
+    SELECT t FROM t ORDER BY a;
+}
+expect {
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+}
+
+@setup t_and_u
+test row-of-a-table-has-the-name-that-the-query-gives-the-table {
+    SELECT x FROM t AS x ORDER BY a;
+}
+expect {
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+}
+
+@setup t_and_u
+test row-of-a-table-is-not-found-by-the-name-that-an-alias-hides {
+    SELECT row_to_json(t) FROM t AS x;
+}
+@sqlstate 42703
+expect error {
+    column "t" does not exist
+}
+
+@setup t_and_u
+test row-of-a-table-cast-to-text {
+    SELECT t::text, (t.*)::text, t.*::text, CAST(t AS text), length(t::text) FROM t ORDER BY a;
+}
+expect {
+    (1,x,1.5)|(1,x,1.5)|(1,x,1.5)|(1,x,1.5)|9
+    (2,,)|(2,,)|(2,,)|(2,,)|5
+    (3,"a ""q"" b",0)|(3,"a ""q"" b",0)|(3,"a ""q"" b",0)|(3,"a ""q"" b",0)|17
+}
+
+@setup t_and_u
+test row-of-a-table-cast-to-record {
+    SELECT t::record, row_to_json(t::record) FROM t WHERE a = 1;
+}
+expect {
+    (1,x,1.5)|{"a":1,"b":"x","c":1.5}
+}
+
+@setup t_and_u
+test row-of-a-table-has-no-cast-to-json-or-to-a-number {
+    SELECT t::json FROM t;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type t to json
+}
+
+@setup t_and_u
+test row-of-a-table-has-no-cast-to-integer {
+    SELECT t::int FROM t;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type t to integer
+}
+
+@setup t_and_u
+test type-of-the-row-of-a-table-is-the-row-type-of-the-table {
+    SELECT pg_typeof(t)::text, pg_typeof(ARRAY[t])::text, pg_typeof(x)::text FROM t, u AS x LIMIT 1;
+}
+expect {
+    t|t[]|u
+}
+
+test row-is-null-when-each-field-is-null {
+    CREATE TABLE n (a int, b int);
+    INSERT INTO n VALUES (NULL, NULL), (1, NULL), (2, 3);
+    SELECT n IS NULL, n IS NOT NULL, n.* IS NULL, n IS DISTINCT FROM NULL, n::text FROM n ORDER BY a;
+}
+expect {
+    f|f|f|t|(1,)
+    f|t|f|t|(2,3)
+    t|f|t|t|(,)
+}
+
+@setup t_and_u
+test row-that-an-outer-join-left-out-is-null {
+    SELECT t.a, u IS NULL, u IS NOT NULL, t IS NULL, t IS NOT NULL, u, row_to_json(u)
+    FROM t LEFT JOIN u ON u.a = t.a ORDER BY 1, u::text;
+}
+expect {
+    1|f|t|f|t|(1,f)|{"a":1,"d":false}
+    1|f|t|f|t|(1,t)|{"a":1,"d":true}
+    2|t|f|f|f||
+    3|t|f|f|t||
+}
+
+@setup t_and_u
+test row-that-a-full-join-left-out-on-each-side-is-null {
+    SELECT t.a, row_to_json(u), t IS NULL FROM t FULL JOIN u ON u.a = t.a ORDER BY 1, 2::text;
+}
+expect {
+    1|{"a":1,"d":true}|f
+    1|{"a":1,"d":false}|f
+    2||f
+    3||f
+    |{"a":4,"d":null}|t
+}
+
+# JOIN USING makes one column a of t.a and u.a. The row of each table keeps
+# its own column a.
+@setup t_and_u
+test row-of-each-table-of-a-join-using {
+    SELECT t, row_to_json(u), u IS NULL FROM t FULL JOIN u USING (a) ORDER BY t.a, u.a, u.d;
+    SELECT t::text, u.* IS NULL FROM t RIGHT JOIN u USING (a) ORDER BY u.a, u.d;
+    SELECT count(t), count(u) FROM t NATURAL FULL JOIN u;
+    SELECT (SELECT t::text), (SELECT u::text) FROM t FULL JOIN u USING (a) ORDER BY t.a, u.a, u.d;
+}
+expect {
+    (1,x,1.5)|{"a":1,"d":false}|f
+    (1,x,1.5)|{"a":1,"d":true}|f
+    (2,,)||t
+    (3,"a ""q"" b",0)||t
+    |{"a":4,"d":null}|f
+    (1,x,1.5)|f
+    (1,x,1.5)|f
+    |f
+    4|3
+    (1,x,1.5)|(1,f)
+    (1,x,1.5)|(1,t)
+    (2,,)|
+    (3,"a ""q"" b",0)|
+    |(4,)
+}
+
+@setup t_and_u
+test row-of-a-table-in-a-condition {
+    SELECT t.a FROM t LEFT JOIN u ON u.a = t.a WHERE u IS NULL ORDER BY 1;
+    SELECT t.a FROM t LEFT JOIN u ON u.a = t.a WHERE u IS NOT NULL ORDER BY 1;
+    SELECT a FROM t WHERE t IS NOT NULL AND t::text LIKE '(1%';
+}
+expect {
+    2
+    3
+    1
+    1
+    1
+}
+
+@setup t_and_u
+test row-of-a-table-as-the-argument-of-an-aggregate {
+    SELECT count(t), array_agg(t ORDER BY a), string_agg(t::text, ';' ORDER BY a) FROM t;
+    SELECT jsonb_agg(t ORDER BY a) FROM t;
+    SELECT count(t.*), count(u.*) FROM t LEFT JOIN u ON u.a = t.a;
+    SELECT count(*) FILTER (WHERE u IS NULL), count(*) FILTER (WHERE t IS NULL) FROM t FULL JOIN u ON u.a = t.a;
+}
+expect {
+    3|{"(1,x,1.5)","(2,,)","(3,\"a \"\"q\"\" b\",0)"}|(1,x,1.5);(2,,);(3,"a ""q"" b",0)
+    [{"a": 1, "b": "x", "c": 1.5}, {"a": 2, "b": null, "c": null}, {"a": 3, "b": "a \"q\" b", "c": 0}]
+    4|2
+    2|1
+}
+
+# A query that groups its rows reads the row of a table from the row that it
+# grouped. The row of a table that the outer join left out stays NULL there.
+@setup t_and_u
+test row-that-an-outer-join-left-out-is-null-in-a-query-that-groups {
+    SELECT t.a, count(u), array_agg(u ORDER BY u.d), sum(CASE WHEN u IS NULL THEN 1 ELSE 0 END)
+    FROM t LEFT JOIN u ON u.a = t.a GROUP BY t.a ORDER BY 1;
+    SELECT t.b, count(u) FROM t LEFT JOIN u ON u.a = t.a GROUP BY t.b ORDER BY 1;
+    SELECT u.d, count(t), jsonb_agg(t ORDER BY t.a) FROM u LEFT JOIN t ON u.a = t.a GROUP BY u.d ORDER BY 1;
+    SELECT row_to_json(u)::text, count(*) FROM t LEFT JOIN u ON u.a = t.a GROUP BY 1 ORDER BY 1;
+    SELECT t.a, array_agg(u ORDER BY u.d) FROM t LEFT JOIN u ON u.a = t.a GROUP BY t.a HAVING count(u) > 0;
+}
+expect {
+    1|2|{"(1,f)","(1,t)"}|0
+    2|0|{NULL}|1
+    3|0|{NULL}|1
+    a "q" b|0
+    x|2
+    |0
+    f|1|[{"a": 1, "b": "x", "c": 1.5}]
+    t|1|[{"a": 1, "b": "x", "c": 1.5}]
+    |0|[null]
+    {"a":1,"d":false}|1
+    {"a":1,"d":true}|1
+    |2
+    1|{"(1,f)","(1,t)"}
+}
+
+# The row of a table is not grouped when each column of the table is.
+@setup t_and_u
+@compat-gap "syntax:group-by"
+test row-of-a-table-is-an-ungrouped-column {
+    SELECT row_to_json(u), count(*) FROM u GROUP BY a, d;
+}
+@sqlstate 42803
+expect error {
+    column "u\.\*" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    {"a":1,"d":false}|1
+    {"a":1,"d":true}|1
+    {"a":4,"d":null}|1
+}
+
+@setup t_and_u
+@compat-gap "syntax:group-by"
+test row-of-a-table-without-group-by-next-to-an-aggregate {
+    SELECT t, count(*) FROM t;
+}
+@sqlstate 42803
+expect error {
+    column "t\.\*" must appear in the GROUP BY clause or be used in an aggregate function
+}
+expect @tursopg {
+    (1,x,1.5)|3
+}
+
+@setup t_and_u
+@compat-gap "syntax:group-by"
+test row-of-a-table-of-the-outer-query-is-an-ungrouped-column {
+    SELECT (SELECT row_to_json(u)), count(*) FROM u GROUP BY a, d;
+}
+@sqlstate 42803
+expect error {
+    subquery uses ungrouped column "u\.\*" from outer query
+}
+expect @tursopg {
+    {"a":1,"d":false}|1
+    {"a":1,"d":true}|1
+    {"a":4,"d":null}|1
+}
+
+@setup t_and_u
+test row-of-a-table-of-the-outer-query {
+    SELECT a, (SELECT row_to_json(t) FROM u WHERE u.a = t.a LIMIT 1) FROM t ORDER BY a;
+    SELECT s.j FROM t, LATERAL (SELECT t::text AS j) s ORDER BY a;
+    SELECT t.a, (SELECT count(*) FROM (SELECT 1) z WHERE u IS NULL) FROM t LEFT JOIN u ON u.a = t.a ORDER BY 1, 2;
+}
+expect {
+    1|{"a":1,"b":"x","c":1.5}
+    2|
+    3|
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+    1|0
+    1|0
+    2|1
+    3|1
+}
+
+@setup t_and_u
+test row-of-a-table-as-a-column-of-a-subquery {
+    SELECT a, r, r IS NULL FROM (SELECT t.a, u AS r FROM t LEFT JOIN u ON u.a = t.a) s ORDER BY 1, r::text;
+}
+expect {
+    1|(1,f)|f
+    1|(1,t)|f
+    2||t
+    3||t
+}
+
+@setup t_and_u
+test row-of-each-table-of-a-join {
+    SELECT row_to_json(x), y FROM t x JOIN t y ON x.a = y.a + 1 ORDER BY x.a;
+}
+expect {
+    {"a":2,"b":null,"c":null}|(1,x,1.5)
+    {"a":3,"b":"a \"q\" b","c":0}|(2,,)
+}
+
+@setup t_and_u
+test row-of-the-table-of-insert-update-and-delete-in-returning {
+    INSERT INTO u VALUES (5, false) RETURNING u;
+    UPDATE t SET b = 'q' WHERE a = 1 RETURNING row_to_json(t);
+    UPDATE t SET b = t::text WHERE a = 1 RETURNING b;
+    UPDATE t SET b = row_to_json(u)::text FROM u WHERE u.a = t.a AND u.d RETURNING t.b;
+    DELETE FROM t WHERE a = 2 RETURNING t;
+}
+expect {
+    (5,f)
+    {"a":1,"b":"q","c":1.5}
+    (1,q,1.5)
+    {"a":1,"d":true}
+    (2,,)
+}
+
+@setup t_and_u
+test row-of-the-table-and-of-excluded-in-on-conflict {
+    INSERT INTO t VALUES (1, 'new', 2) ON CONFLICT (a) DO UPDATE SET b = row_to_json(excluded)::text RETURNING b;
+    INSERT INTO t VALUES (3, 'new', 2) ON CONFLICT (a) DO UPDATE SET b = t::text RETURNING b;
+}
+expect {
+    {"a":1,"b":"new","c":2}
+    (3,"a ""q"" b",0)
+}
+
+@setup t_and_u
+test row-of-a-table-written-to-a-text-column {
+    CREATE TABLE x (r text);
+    INSERT INTO x SELECT t FROM t;
+    SELECT * FROM x ORDER BY 1;
+}
+expect {
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+}
+
+@setup t_and_u
+test row-of-a-table-written-to-a-json-column {
+    CREATE TABLE x (r json);
+    INSERT INTO x SELECT t FROM t;
+}
+@sqlstate 42804
+expect error {
+    column "r" is of type json but expression is of type t
+}
+
+# A name that is a column and a table is the column.
+@setup t_and_u
+test name-of-a-column-and-of-a-table-is-the-column {
+    CREATE TABLE c1 (u int);
+    INSERT INTO c1 VALUES (9);
+    SELECT u, pg_typeof(u)::text FROM c1, u LIMIT 1;
+}
+expect {
+    9|integer
+}
+
+@setup t_and_u
+test row-of-a-table-in-functions-that-take-any-type {
+    SELECT concat(t), format('%s', t), t || 'x', 'x' || t, quote_literal(t), coalesce(t, t) FROM t WHERE a = 1;
+    SELECT json_build_object('r', t), jsonb_build_object('r', t), to_json(ARRAY[t]), json_build_array(t, 1)
+    FROM t WHERE a = 2;
+    SELECT CASE WHEN a = 1 THEN t END, ARRAY[t] FROM t ORDER BY a;
+    SELECT (array_agg(t ORDER BY a))[2] FROM t;
+}
+expect {
+    (1,x,1.5)|(1,x,1.5)|(1,x,1.5)x|x(1,x,1.5)|'(1,x,1.5)'|(1,x,1.5)
+    {"r" : {"a":2,"b":null,"c":null}}|{"r": {"a": 2, "b": null, "c": null}}|[{"a":2,"b":null,"c":null}]|[{"a":2,"b":null,"c":null}, 1]
+    (1,x,1.5)|{"(1,x,1.5)"}
+    |{"(2,,)"}
+    |{"(3,\"a \"\"q\"\" b\",0)"}
+    (2,,)
+}
+
+# The row has the columns that the table has when the statement runs.
+@setup t_and_u
+test row-of-a-table-after-alter-table {
+    ALTER TABLE t ADD COLUMN e int DEFAULT 7;
+    SELECT row_to_json(t) FROM t WHERE a = 1;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT row_to_json(t), t FROM t WHERE a = 1;
+    ALTER TABLE t DROP COLUMN bb;
+    SELECT row_to_json(t), t FROM t WHERE a = 1;
+}
+expect {
+    {"a":1,"b":"x","c":1.5,"e":7}
+    {"a":1,"bb":"x","c":1.5,"e":7}|(1,x,1.5,7)
+    {"a":1,"c":1.5,"e":7}|(1,1.5,7)
+}
+
+test row-of-a-table-with-a-domain-a-varchar-and-a-char-column {
+    CREATE DOMAIN pos AS int CHECK (value > 0);
+    CREATE TABLE dm (p pos, v varchar(3), ch char(3));
+    INSERT INTO dm VALUES (1, 'ab', 'c');
+    SELECT row_to_json(dm), dm::text FROM dm;
+}
+expect {
+    {"p":1,"v":"ab","ch":"c  "}|(1,ab,"c  ")
+}
+
+test row-of-a-table-with-quoted-names {
+    CREATE TABLE "Odd Name" ("A b" int, "c""d" text);
+    INSERT INTO "Odd Name" VALUES (1, 'x');
+    SELECT row_to_json("Odd Name"), "Odd Name" FROM "Odd Name";
+}
+expect {
+    {"A b":1,"c\"d":"x"}|(1,x)
+}
+
+@setup t_and_u
+test row-of-a-table-in-a-prepared-statement {
+    PREPARE p (int) AS SELECT row_to_json(t), t FROM t WHERE a = $1;
+    EXECUTE p (3);
+}
+expect {
+    {"a":3,"b":"a \"q\" b","c":0}|(3,"a ""q"" b",0)
+}
+
+@setup t_and_u
+test row-of-a-name-that-is-no-table-and-no-column {
+    SELECT row_to_json(nope) FROM t;
+}
+@sqlstate 42703
+expect error {
+    column "nope" does not exist
+}
+
+@setup t_and_u
+test star-of-a-name-that-is-no-table {
+    SELECT row_to_json(nope.*) FROM t;
+}
+@sqlstate 42P01
+expect error {
+    missing FROM-clause entry for table "nope"
+}
+
+@setup t_and_u
+test column-of-a-table-with-the-name-of-the-table {
+    SELECT t.t FROM t;
+}
+@sqlstate 42703
+expect error {
+    column t\.t does not exist
+}
+
+@setup t_and_u
+test row-of-a-subquery-a-cte-and-values {
+    SELECT row_to_json(s) FROM (SELECT a, b FROM t WHERE a = 1) s;
+    WITH s AS (SELECT a, b FROM t WHERE a = 1) SELECT row_to_json(s) FROM s;
+    SELECT row_to_json(v) FROM (VALUES (1, 'a')) v;
+}
+expect {
+    {"a":1,"b":"x"}
+    {"a":1,"b":"x"}
+    {"column1":1,"column2":"a"}
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-a-table-in-a-join-in-parentheses {
+    SELECT u FROM t LEFT JOIN (u JOIN t AS t2 ON u.a = t2.a) ON t.a = u.a WHERE t.a = 1 ORDER BY u.d;
+}
+expect {
+    (1,f)
+    (1,t)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row of a join in parentheses, or of a table in it, is not supported
+}
+
+@setup t_and_u
+test row-of-a-name-that-two-tables-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    SELECT t FROM t, whole_row_other.t;
+}
+@sqlstate 42P09
+expect error {
+    table reference "t" is ambiguous
+}
+
+@setup t_and_u
+test row-of-a-name-that-two-tables-of-the-enclosing-query-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    SELECT (SELECT t) FROM t, whole_row_other.t;
+}
+@sqlstate 42P09
+expect error {
+    table reference "t" is ambiguous
+}
+
+# The nearest query that has the name gives the row.
+@setup t_and_u
+test row-of-a-name-that-tables-of-two-enclosing-queries-have {
+    CREATE SCHEMA whole_row_other;
+    CREATE TABLE whole_row_other.t (a int);
+    INSERT INTO whole_row_other.t VALUES (7);
+    SELECT a, (SELECT (SELECT t) FROM whole_row_other.t) FROM t ORDER BY a;
+}
+expect {
+    1|(7)
+    2|(7)
+    3|(7)
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-the-enclosing-query-in-limit {
+    SELECT a, (SELECT d FROM u WHERE d LIMIT length(t::text)) FROM t ORDER BY a;
+}
+expect {
+    1|t
+    2|t
+    3|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column of an enclosing query in LIMIT is not supported
+}
+
+@setup t_and_u
+test row-of-the-query-in-its-own-limit {
+    SELECT a FROM t LIMIT length(t::text);
+}
+@sqlstate 42P10
+expect error {
+    argument of LIMIT must not contain variables
+}
+
+test row-of-a-catalog {
+    SELECT row_to_json(c) IS NOT NULL FROM pg_class c WHERE relname = 'pg_class';
+}
+expect {
+    t
+}
+
+test row-of-a-catalog-as-json-and-as-text {
+    SELECT row_to_json(n) FROM pg_namespace n WHERE oid = 11;
+    SELECT a, a IS NULL, pg_typeof(a) FROM pg_am a WHERE oid = 403;
+    SELECT row_to_json(c)->>'relname' FROM pg_class c WHERE c.oid = 1259;
+}
+expect {
+    {"oid":"11","nspname":"pg_catalog","nspowner":"10","nspacl":["postgres=UC/postgres","=U/postgres"]}
+    (403,btree,bthandler,i)|f|pg_am
+    pg_class
+}
+
+test row-of-a-catalog-that-an-outer-join-left-out {
+    SELECT x.k, a, a IS NULL FROM (VALUES (403::oid), (1::oid)) x(k) LEFT JOIN pg_am a ON a.oid = x.k ORDER BY 1;
+}
+expect {
+    1||t
+    403|(403,btree,bthandler,i)|f
+}
+
+test row-of-a-catalog-has-the-new-row-of-a-table {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(c)->>'relkind' FROM pg_class c WHERE relname = 'whole_row_new';
+}
+expect {
+    r
+}
+
+test row-of-a-system-view {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(x) FROM pg_tables x WHERE tablename = 'whole_row_new';
+}
+expect {
+    {"schemaname":"public","tablename":"whole_row_new","tableowner":"postgres","tablespace":null,"hasindexes":false,"hasrules":false,"hastriggers":false,"rowsecurity":false}
+}
+
+@compat-gap "syntax:whole-row"
+test row-of-a-view-of-information-schema {
+    CREATE TABLE whole_row_new (a int);
+    SELECT row_to_json(x)->>'table_type' FROM information_schema.tables x WHERE table_name = 'whole_row_new';
+}
+expect {
+    BASE TABLE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of the catalog .* is not supported
+}
+
+# A table can store no row of a query, also not in an array.
+test create-table-as-with-an-array-of-rows-of-a-subquery-errors {
+    CREATE TABLE x AS SELECT array_agg(s) AS a FROM (SELECT 1 AS n) s;
+}
+@sqlstate 42P16
+expect error {
+    column "a" has pseudo-type record\[\]
+}
+
+test insert-of-an-array-of-rows-of-a-subquery-as-jsonb {
+    CREATE TABLE x (j jsonb);
+    INSERT INTO x (j) SELECT to_jsonb(array_agg(s)) FROM (SELECT 1 AS n) s;
+    SELECT j FROM x;
+}
+expect {
+    [{"n": 1}]
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-the-table-in-a-check-constraint {
+    ALTER TABLE u ADD CONSTRAINT ck CHECK (row_to_json(u) IS NOT NULL);
+    INSERT INTO u VALUES (7, true) RETURNING a;
+}
+expect {
+    7
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "u" in a stored expression is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-the-table-in-a-policy {
+    CREATE POLICY p ON t USING (t IS NOT NULL);
+    CREATE POLICY q ON t USING (t.* IS NOT NULL);
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "t" in a stored expression is not supported
+}
+
+# `r` alone is the column of the table, and `r.*` is still the row.
+@compat-gap "syntax:whole-row"
+test row-in-a-policy-of-a-table-with-a-column-of-its-own-name {
+    CREATE TABLE r (r int, b int);
+    CREATE POLICY p ON r USING (r > 0);
+    CREATE POLICY q ON r USING (r.* IS NOT NULL);
+    SELECT polname FROM pg_policy ORDER BY polname;
+}
+expect {
+    p
+    q
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "r" in a stored expression is not supported
+}
+
+@compat-gap "syntax:whole-row"
+test row-of-a-table-with-the-name-of-its-schema {
+    CREATE TABLE r (a int, b text);
+    INSERT INTO r VALUES (1, 'x');
+    SELECT to_json(public.r.*) FROM r;
+}
+expect {
+    {"a":1,"b":"x"}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    schema.table.* in an expression is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:whole-row"
+test row-of-the-table-in-the-condition-of-a-partial-index {
+    CREATE INDEX ti ON t (a) WHERE t IS NOT NULL;
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a reference to the row of table "t" in a stored expression is not supported
+}
+
+@setup t_and_u
+test field-of-the-row-of-a-table {
+    SELECT (t).a, (t).b FROM t ORDER BY a;
+}
+expect {
+    1|x
+    2|
+    3|a "q" b
+}
+
+@setup t_and_u
+@compat-gap "syntax:row-field"
+test column-of-the-row-of-a-table-as-a-function-call {
+    SELECT a(t) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the selection of a column with the call a\(t\) is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:row-star"
+test star-of-the-row-of-a-table {
+    SELECT (t).* FROM t ORDER BY a;
+}
+expect {
+    1|x|1.5
+    2||
+    3|a "q" b|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the expansion of a composite value with \.\* is not supported
+}
+
+@setup t_and_u
+@compat-gap "operator:row-compare"
+test rows-of-a-table-are-equal {
+    SELECT t = t, t IS DISTINCT FROM t, t IN (SELECT t FROM t) FROM t;
+}
+expect {
+    t|f|t
+    t|f|t
+    t|f|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function record_eq\(record, record\) is not supported
+}
+
+@setup t_and_u
+@compat-gap "operator:row-compare"
+test rows-of-a-table-in-order-by-distinct-and-group-by {
+    SELECT t FROM t ORDER BY t;
+    SELECT count(*) FROM (SELECT DISTINCT t FROM t) s;
+    SELECT count(*) FROM (SELECT t FROM t GROUP BY t) s;
+    SELECT max(t) FROM t;
+}
+expect {
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+    3
+    3
+    (3,"a ""q"" b",0)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    comparison of values of composite type
+}
+
+@setup t_and_u
+@compat-gap "syntax:row-value"
+test row-constructor-with-the-row-of-a-table {
+    SELECT ROW(t) FROM t WHERE a = 1;
+}
+expect {
+    ("(1,x,1.5)")
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a row value as a value is not supported
+}
+
+@setup t_and_u
+@compat-gap "type:row-type-of-table"
+test row-of-a-table-cast-to-the-row-type-of-the-table {
+    SELECT t::text::t FROM t WHERE a = 1;
+}
+expect {
+    (1,x,1.5)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row type of the relation "t" is not supported
+}
+
+@setup t_and_u
+@compat-gap "syntax:create-table-as"
+test create-table-as-with-the-row-of-a-table {
+    CREATE TABLE x AS SELECT t AS r, a FROM t;
+    SELECT r FROM x ORDER BY a;
+}
+expect {
+    (1,x,1.5)
+    (2,,)
+    (3,"a ""q"" b",0)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column "r" has unsupported type public.t
+}
+
+@setup t_and_u
+test row-of-a-table-whose-primary-key-is-grouped {
+    SELECT row_to_json(t), count(*) FROM t GROUP BY a ORDER BY a;
+}
+expect {
+    {"a":1,"b":"x","c":1.5}|1
+    {"a":2,"b":null,"c":null}|1
+    {"a":3,"b":"a \"q\" b","c":0}|1
+}

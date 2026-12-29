@@ -36,7 +36,7 @@ use crate::functions::numutils::isspace;
 use crate::functions::numutils::uint32in;
 use crate::functions::pqformat::pq_copymsgbytes;
 use crate::functions::pseudotypes::same_call;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     xidin,
@@ -71,8 +71,6 @@ pub(super) const PORTS: &[Port] = ports![
     hashcid,
     hashcidextended,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `DatumGetFullTransactionId`, as the number of `U64FromFullTransactionId`.
 fn get_xid8(value: &Value) -> u64 {
@@ -126,10 +124,9 @@ fn xidneq(call: &Call<'_>) -> Result<Value> {
 /// `xidneq`, and PostgreSQL reads the same 32 bits of the Datum, so that
 /// -1 is 4294967295.
 fn transaction_id(call: &Call<'_>, n: usize) -> u32 {
-    datum::get_oid(&datum::relabel_int32(
-        call.datum(n),
-        datum::Int32Form::Unsigned,
-    ))
+    /// `xid`.
+    const XIDOID: Oid = 28;
+    datum::get_oid(&datum::relabel(call.datum(n), XIDOID))
 }
 
 fn hashxid(call: &Call<'_>) -> Result<Value> {

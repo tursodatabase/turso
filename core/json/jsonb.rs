@@ -171,6 +171,12 @@ fn push_text_with_escapes(
 /// checks of `limit` cost the parser about 4% with Rust 1.88, so its copy of
 /// this function has no limit.
 #[inline(always)]
+#[turso_macros::spec(
+    requires: limit <= rest.len()
+        && (BOUNDED || limit == rest.len())
+        && table_marks_escaped_bytes::<QUOTE_AND_BACKSLASH>(table, quote),
+    ensures: |out| *out == rest[..limit].iter().position(|&c| table[c as usize]).unwrap_or(limit),
+)]
 fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
     rest: &[u8],
     limit: usize,
@@ -245,6 +251,18 @@ fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
             .iter()
             .position(|&c| table[c as usize])
             .unwrap_or(tail.len())
+}
+
+/// Whether `table` marks exactly the bytes that the vector loops of
+/// `first_marked_byte` test for.
+#[cfg(anodized_panic)]
+fn table_marks_escaped_bytes<const QUOTE_AND_BACKSLASH: bool>(
+    table: &[bool; 256],
+    quote: u8,
+) -> bool {
+    (0..=u8::MAX).all(|b| {
+        table[b as usize] == (b <= 0x1F || (QUOTE_AND_BACKSLASH && (b == quote || b == b'\\')))
+    })
 }
 
 /// The NEON loop of `first_marked_byte`: the offset of the first marked

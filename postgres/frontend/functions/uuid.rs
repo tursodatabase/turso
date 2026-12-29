@@ -25,7 +25,7 @@ use crate::functions::error::{
 use crate::functions::hashfn::{hash_any, hash_any_extended};
 use crate::functions::pg_strong_random::pg_strong_random;
 use crate::functions::pqformat::Message;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     uuid_in,
@@ -48,8 +48,6 @@ pub(super) const PORTS: &[Port] = ports![
     uuid_extract_version,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// The count of bytes of a `uuid`.
 const UUID_LEN: usize = 16;
 
@@ -65,7 +63,7 @@ fn get_uuid(value: &Value) -> &[u8; UUID_LEN] {
 }
 
 /// `UUIDPGetDatum`.
-fn uuid(data: [u8; UUID_LEN]) -> Value {
+pub(crate) fn uuid(data: [u8; UUID_LEN]) -> Value {
     datum::blob(data.to_vec())
 }
 

@@ -123,7 +123,7 @@ impl Engine for TursoEngine {
 /// simple query protocol does. The first error stops the run.
 fn run_turso_statements(conn: &PgConnection, sql: &str) -> turso_pg::Result<Outcome> {
     let mut outcome = Outcome::Command;
-    for stmt in conn.query_runner(sql.as_bytes()) {
+    for stmt in conn.query_runner(sql) {
         let Some(mut stmt) = stmt? else {
             continue;
         };
@@ -134,19 +134,18 @@ fn run_turso_statements(conn: &PgConnection, sql: &str) -> turso_pg::Result<Outc
                     .collect();
                 let connection = stmt.connection().clone();
                 let rows = stmt.run_collect_rows()?;
-                Outcome::Rows(
-                    rows.iter()
-                        .map(|row| {
-                            row.iter()
-                                .zip(&text_types)
-                                .map(|(value, text_type)| {
-                                    turso_pg::value_text(value, text_type, &connection)
-                                        .map(|text| text.into_owned())
-                                })
-                                .collect()
-                        })
-                        .collect(),
-                )
+                let rows: turso_core::Result<Vec<Row>> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&text_types)
+                            .map(|(value, text_type)| {
+                                turso_pg::value_text(value, text_type, &connection)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Outcome::Rows(rows?)
             }
             // The generator does not write COPY, so its rows do not matter.
             StatementResultKind::Command | StatementResultKind::CopyOut => {
@@ -176,6 +175,7 @@ impl PostgresEngine {
             ConnParams::parse(dsn).with_context(|| format!("invalid PostgreSQL DSN {dsn}"))?;
         let mut admin = PgConn::connect(&params, &[])
             .with_context(|| format!("cannot connect to PostgreSQL at {dsn}"))?;
+        check_server_version(&mut admin, dsn)?;
         admin_command(
             &mut admin,
             &format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"),
@@ -221,6 +221,76 @@ fn admin_command(admin: &mut PgConn, sql: &str) -> Result<()> {
     let result = postgres_run(admin, sql)?;
     if let Outcome::Error { sqlstate, message } = result.outcome {
         bail!("PostgreSQL rejected `{sql}` with {sqlstate}: {message}");
+    }
+    Ok(())
+}
+
+/// The PostgreSQL version that tursopg copies, such as `18.7`, from the file
+/// `postgres/version`. The POSTGRES_VERSION environment variable of
+/// `with-postgres.sh` does not change it.
+const EXPECTED_POSTGRES_VERSION: &str = include_str!("../../../../postgres/version");
+
+/// Refuse a server whose major version is not the one in `postgres/version`.
+/// The oracle compares the SQLSTATEs, messages and rows of the server with
+/// those of tursopg, which copies that version. Other major versions differ
+/// in these: PostgreSQL 17 reports a RESTRICT violation as 23503 where 18
+/// reports 23001. A later major version can change them too, so a newer
+/// server is refused as well.
+fn check_server_version(admin: &mut PgConn, dsn: &str) -> Result<()> {
+    let sql = "SHOW server_version_num";
+    let version_num = server_version_num(postgres_run(admin, sql)?.outcome, sql, dsn)?;
+    check_major_version(&version_num, EXPECTED_POSTGRES_VERSION).with_context(|| {
+        let version = EXPECTED_POSTGRES_VERSION.trim();
+        format!(
+            "the PostgreSQL server at {dsn} cannot be the reference of tursopg. Pass \
+             --pg-dsn with the URL of a PostgreSQL {version} server, or drop --pg-dsn, unset \
+             PG_DSN and POSTGRES_VERSION, and run the fuzzer under \
+             postgres/conformance/with-postgres.sh, which then starts PostgreSQL {version} in \
+             Docker. with-postgres.sh uses the server in PG_DSN when PG_DSN is set, and \
+             --pg-dsn overrides PG_DSN"
+        )
+    })
+}
+
+/// The value that `sql`, a `SHOW server_version_num`, returned. An error of
+/// the server keeps its SQLSTATE and message, because they tell why the server
+/// refused the query.
+fn server_version_num(outcome: Outcome, sql: &str, dsn: &str) -> Result<String> {
+    let value = match outcome {
+        Outcome::Rows(rows) => rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next()),
+        Outcome::Command => None,
+        Outcome::Error { sqlstate, message } => {
+            bail!("PostgreSQL at {dsn} rejected `{sql}` with {sqlstate}: {message}")
+        }
+    };
+    value
+        .flatten()
+        .with_context(|| format!("PostgreSQL at {dsn} returned no value for `{sql}`"))
+}
+
+/// Fail unless `server_version_num`, such as `180007`, has the major version
+/// of `expected`, such as `18.7`.
+fn check_major_version(server_version_num: &str, expected: &str) -> Result<()> {
+    let expected = expected.trim();
+    let expected_major: u32 = expected
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .with_context(|| format!("postgres/version holds no major version: {expected:?}"))?;
+    let number: u32 = server_version_num
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid server_version_num {server_version_num:?}"))?;
+    // Since PostgreSQL 10, server_version_num is major * 10000 + minor.
+    let major = number / 10000;
+    if major != expected_major {
+        bail!(
+            "the server runs PostgreSQL {major} (server_version_num {number}), but the fuzzer \
+             needs PostgreSQL {expected_major}, the version in postgres/version"
+        );
     }
     Ok(())
 }
@@ -275,4 +345,38 @@ fn postgres_run(conn: &mut PgConn, sql: &str) -> Result<StepResult> {
     }
     let tx = tx.context("PostgreSQL did not send ReadyForQuery")?;
     Ok(StepResult { outcome, tx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_of_the_expected_major_version_is_accepted() {
+        check_major_version("180007", "18.7\n").unwrap();
+        check_major_version("180012", "18.7").unwrap();
+    }
+
+    #[test]
+    fn a_server_of_another_major_version_is_refused() {
+        let older = check_major_version("170012", "18.7").unwrap_err();
+        assert!(
+            format!("{older:#}").contains("runs PostgreSQL 17"),
+            "{older:#}"
+        );
+        check_major_version("190000", "18.7").unwrap_err();
+        check_major_version("not a number", "18.7").unwrap_err();
+    }
+
+    #[test]
+    fn a_refused_version_query_reports_the_server_error() {
+        let refused = Outcome::Error {
+            sqlstate: "42501".to_string(),
+            message: "permission denied".to_string(),
+        };
+        let err = server_version_num(refused, "SHOW server_version_num", "postgres://x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("42501: permission denied"), "{err}");
+    }
 }

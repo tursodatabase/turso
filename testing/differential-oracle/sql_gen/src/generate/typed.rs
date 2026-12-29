@@ -83,12 +83,7 @@ pub fn pg_type_name(data_type: DataType) -> Option<&'static str> {
         DataType::Real => Some("double precision"),
         DataType::Text => Some("text"),
         DataType::Boolean => Some("boolean"),
-        DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => None,
+        DataType::Blob | DataType::Null | DataType::Any => None,
     }
 }
 
@@ -100,14 +95,7 @@ pub(super) fn pg_limited_type_names(data_type: DataType) -> &'static [&'static s
         DataType::Integer => &["smallint", "integer"],
         DataType::Text => &["varchar(8)", "varchar(32)", "varchar(255)"],
         DataType::Numeric => &["numeric(12,2)", "numeric(18,4)", "numeric(10,0)"],
-        DataType::Real
-        | DataType::Boolean
-        | DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => &[],
+        DataType::Real | DataType::Boolean | DataType::Blob | DataType::Null | DataType::Any => &[],
     }
 }
 
@@ -322,8 +310,6 @@ fn kind_produces<C: Capabilities>(
         }
         ExprKind::Subquery => subqueries && tables_with_column_of(schema, want).next().is_some(),
         ExprKind::Parenthesized
-        | ExprKind::ArrayLiteral
-        | ExprKind::ArraySubscript
         | ExprKind::WindowFunction
         | ExprKind::Collate
         | ExprKind::Raise => false,
@@ -372,8 +358,6 @@ fn dispatch_typed<C: Capabilities>(
             Ok(Expr::exists(ctx, select, negated))
         }
         ExprKind::Parenthesized
-        | ExprKind::ArrayLiteral
-        | ExprKind::ArraySubscript
         | ExprKind::WindowFunction
         | ExprKind::Collate
         | ExprKind::Raise => unreachable!("kind_produces rejects {kind}"),
@@ -463,8 +447,6 @@ fn operand(expr: Expr, in_binary_op: bool) -> Expr {
         | Expr::Case(_)
         | Expr::Cast(_)
         | Expr::Parenthesized(_)
-        | Expr::ArrayLiteral(_)
-        | Expr::ArraySubscript(_)
         | Expr::WindowFunction(_)
         | Expr::Collate(_)
         | Expr::Raise(_) => true,
@@ -613,12 +595,7 @@ fn typed_binary_op<C: Capabilities>(
             }
         }
         DataType::Text => (DataType::Text, BinOp::Concat, DataType::Text),
-        DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => {
+        DataType::Blob | DataType::Null | DataType::Any => {
             return Err(GenError::exhausted(
                 "typed_binary_op",
                 "not a PostgreSQL type",
@@ -700,13 +677,7 @@ fn typed_unary_op<C: Capabilities>(
             ],
         )?,
         DataType::Numeric | DataType::Real => UnaryOp::Neg,
-        DataType::Text
-        | DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => {
+        DataType::Text | DataType::Blob | DataType::Null | DataType::Any => {
             return Err(GenError::exhausted("typed_unary_op", "no unary operator"));
         }
     };
@@ -819,13 +790,7 @@ fn typed_cast<C: Capabilities>(
             ],
             &["text"],
         ),
-        DataType::Boolean
-        | DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => {
+        DataType::Boolean | DataType::Blob | DataType::Null | DataType::Any => {
             return Err(GenError::exhausted("typed_cast", "no cast to the type"));
         }
     };

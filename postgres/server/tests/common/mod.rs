@@ -123,7 +123,7 @@ impl Turso {
 
     pub fn run(&mut self, sql: &str) -> Answer {
         let mut rows = Vec::new();
-        let statements: Vec<_> = self.conn.query_runner(sql.as_bytes()).collect();
+        let statements: Vec<_> = self.conn.query_runner(sql).collect();
         for statement in statements {
             let result = statement.and_then(|statement| match statement {
                 Some(mut statement) => statement.run_collect_rows(),

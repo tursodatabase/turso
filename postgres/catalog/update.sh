@@ -2,7 +2,7 @@
 # Replaces upstream/postgres.bki, upstream/system_functions.sql,
 # upstream/errcodes.txt, upstream/pin_oids.h and upstream/initdb.bki with
 # those of a PostgreSQL release and generates src/generated.rs and
-# src/errcodes.rs from them again. src/errcodes.rs also reads
+# ../parser/errcodes.rs from them again. ../parser/errcodes.rs also reads
 # raised-errcodes.txt, the conditions that Turso raises.
 #
 #   ./update.sh REL_18_4
@@ -103,4 +103,4 @@ image: $image_digest
 VERSION
 
 cargo run --quiet --manifest-path "$catalog_dir/generator/Cargo.toml"
-echo "the files of upstream/, src/generated.rs and src/errcodes.rs are now those of $tag ($commit)"
+echo "the files of upstream/, src/generated.rs and ../parser/errcodes.rs are now those of $tag ($commit)"

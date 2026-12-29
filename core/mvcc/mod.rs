@@ -34,6 +34,7 @@
 pub mod clock;
 pub mod cursor;
 pub mod database;
+mod index_layouts;
 pub mod persistent_storage;
 #[cfg(feature = "conn_raw_api")]
 pub(crate) mod portable_logical;

@@ -1,0 +1,338 @@
+# The special date and time strings 'now', 'today', 'tomorrow' and
+# 'yesterday'. The input function of a date and time type reads them with the
+# start of the transaction, the instant that now() gives. A constant such as
+# 'now'::timestamptz gets its value when the statement is analyzed. The tests
+# compare with now(), current_date, localtime, current_time and
+# localtimestamp, and print no time. The expected rows are PostgreSQL 18's,
+# with the session time zone at UTC.
+
+@database :memory:
+
+test special-strings-are-the-start-of-the-transaction-in-autocommit {
+    SELECT 'now'::timestamptz = now(), 'today'::date = current_date,
+           'now'::time = localtime, 'now'::timetz = current_time,
+           'now'::timestamp = localtimestamp;
+}
+expect {
+    t|t|t|t|t
+}
+
+test tomorrow-and-yesterday-are-days-from-today {
+    SELECT 'tomorrow'::date = current_date + 1, 'yesterday'::date = current_date - 1,
+           'today'::timestamptz = date_trunc('day', now()),
+           'tomorrow'::timestamp = date_trunc('day', localtimestamp) + interval '1 day',
+           'yesterday'::timestamptz = date_trunc('day', now()) - interval '1 day';
+}
+expect {
+    t|t|t|t|t
+}
+
+test special-strings-in-any-case-and-with-a-time {
+    SELECT 'NOW'::timestamptz = now(), ' Today '::date = current_date,
+           'now'::date = current_date,
+           'today 10:00'::timestamp = current_date + time '10:00';
+}
+expect {
+    t|t|t|t
+}
+
+test special-strings-that-read-no-clock {
+    SELECT 'epoch'::date::text, 'epoch'::timestamptz::text, 'allballs'::time::text,
+           'infinity'::date::text, '-infinity'::timestamp::text;
+}
+expect {
+    1970-01-01|1970-01-01 00:00:00+00|00:00:00|infinity|-infinity
+}
+
+test today-is-not-a-time {
+    SELECT 'today'::time;
+}
+@sqlstate 22007
+expect error {}
+
+test special-strings-are-the-start-of-the-transaction-block {
+    BEGIN;
+    SELECT 1;
+    SELECT 'now'::timestamptz = now(), 'today'::date = current_date,
+           'now'::time = localtime, 'now'::timetz = current_time,
+           'now'::timestamp = localtimestamp;
+    COMMIT;
+}
+expect {
+    1
+    t|t|t|t|t
+}
+
+test a-stored-now-is-now-in-the-same-transaction-block {
+    CREATE TABLE t (a timestamptz, d date);
+    BEGIN;
+    INSERT INTO t VALUES ('now', 'today');
+    SELECT a = now(), d = current_date FROM t;
+    COMMIT;
+}
+expect {
+    t|t
+}
+
+test an-unknown-now-converts-to-the-type-of-the-column {
+    CREATE TABLE t (id int, created_at timestamptz);
+    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2099-01-01Z');
+    SELECT id FROM t WHERE created_at < 'now';
+}
+expect {
+    1
+}
+
+test create-table-as-select-now {
+    CREATE TABLE t AS SELECT 'now'::timestamptz = now() AS n, 'today'::date AS d;
+    SELECT n, d = current_date FROM t;
+}
+expect {
+    t|t
+}
+
+test insert-update-and-delete-with-special-strings {
+    CREATE TABLE t (id int PRIMARY KEY, d date);
+    INSERT INTO t VALUES (1, 'yesterday');
+    INSERT INTO t VALUES (1, 'today') ON CONFLICT (id) DO UPDATE SET d = 'tomorrow' WHERE t.d < 'today';
+    SELECT d = current_date + 1 FROM t;
+    UPDATE t SET d = 'now' WHERE d = 'tomorrow' RETURNING d = current_date;
+    INSERT INTO t SELECT 2, 'yesterday';
+    DELETE FROM t WHERE d < 'today' RETURNING id;
+}
+expect {
+    t
+    t
+    2
+}
+
+test now-as-text-stays-text {
+    SELECT 'now'::text, pg_typeof('now');
+}
+expect {
+    now|unknown
+}
+
+test where-greater-than-now-string {
+    CREATE TABLE t (id int, created_at timestamptz);
+    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
+    SELECT id FROM t WHERE created_at > 'now' ORDER BY id;
+}
+expect {
+    6
+}
+
+test where-greater-than-today {
+    CREATE TABLE t (id int, created_at timestamptz);
+    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
+    SELECT id FROM t WHERE created_at > 'today' ORDER BY id;
+}
+expect {
+    6
+}
+
+test where-greater-than-tomorrow {
+    CREATE TABLE t (id int, created_at timestamptz);
+    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
+    SELECT id FROM t WHERE created_at > 'tomorrow' ORDER BY id;
+}
+expect {
+    6
+}
+
+test where-greater-than-yesterday {
+    CREATE TABLE t (id int, created_at timestamptz);
+    INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
+    SELECT id FROM t WHERE created_at > 'yesterday' ORDER BY id;
+}
+expect {
+    6
+}
+
+# PostgreSQL stores the constant that CREATE got. tursopg stores the text of
+# a definition and binds it again later, so it refuses the constant when the
+# definition is created.
+@compat-gap "type:clock-constant"
+test create-table-with-check-tomorrow {
+    CREATE TABLE t (id int, a timestamptz CHECK (a < 'tomorrow'));
+    INSERT INTO t VALUES (1, now());
+    SELECT id FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'tomorrow', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test create-index-on-a-comparison-with-now {
+    CREATE TABLE t (id int, a timestamptz);
+    CREATE INDEX ti ON t ((a > 'now'::timestamptz));
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'now', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test create-partial-index-where-greater-than-yesterday {
+    CREATE TABLE t (id int, a timestamptz);
+    CREATE INDEX tp ON t (id) WHERE a > 'yesterday';
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'yesterday', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test create-table-with-generated-column-now {
+    CREATE TABLE t (id int, g timestamptz GENERATED ALWAYS AS ('now'::timestamptz) STORED);
+    INSERT INTO t (id) VALUES (1);
+    SELECT g <= now() FROM t;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'now', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test create-policy-using-less-than-tomorrow {
+    CREATE TABLE t (id int, a timestamptz);
+    CREATE POLICY p ON t USING (a < 'tomorrow');
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'tomorrow', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test add-column-with-default-today {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN d date DEFAULT 'today';
+    SELECT d = current_date FROM t;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'today', whose value depends on the time of the transaction, is not supported
+}
+
+@compat-gap "type:clock-constant"
+test create-domain-with-check-tomorrow {
+    CREATE DOMAIN soon AS timestamptz CHECK (VALUE < 'tomorrow');
+    SELECT now()::soon = now();
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'tomorrow', whose value depends on the time of the transaction, is not supported
+}
+
+# PostgreSQL analyzes the body of an SQL function at each call, also for a
+# DEFAULT that calls it. tursopg binds the body inside the stored DEFAULT,
+# with no clock.
+@compat-gap "type:clock-constant"
+test create-table-with-default-function-that-reads-today {
+    CREATE FUNCTION f() RETURNS date LANGUAGE sql AS $$ SELECT 'today'::date $$;
+    CREATE TABLE t (id int, d date DEFAULT f());
+    INSERT INTO t (id) VALUES (1);
+    SELECT d = current_date FROM t;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'today', whose value depends on the time of the transaction, is not supported
+}
+
+# As in the test above, but the policy reads 'today' only after the function changes.
+@compat-gap "type:clock-constant"
+test select-with-a-policy-whose-function-starts-to-read-today {
+    CREATE FUNCTION f() RETURNS date LANGUAGE sql AS $$ SELECT current_date $$;
+    CREATE ROLE special_string_reader;
+    CREATE TABLE t (d date);
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t USING (d <= f());
+    GRANT ALL ON t TO special_string_reader;
+    INSERT INTO t VALUES ('today');
+    CREATE OR REPLACE FUNCTION f() RETURNS date LANGUAGE sql AS $$ SELECT 'today'::date $$;
+    SET ROLE special_string_reader;
+    SELECT d = current_date FROM t;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the constant 'today', whose value depends on the time of the transaction, is not supported
+}
+
+# PostgreSQL analyzes the query of PREPARE once, so the constant keeps the
+# start of the transaction of PREPARE, and EXECUTE in a later transaction gets
+# the old value. tursopg keeps the text of PREPARE and prepares it again at
+# EXECUTE, so it refuses the constant in a later transaction.
+@compat-gap "syntax:execute"
+test prepare-now-and-execute-in-a-later-transaction {
+    PREPARE p AS SELECT 'now'::timestamptz = now(), 'now'::timestamptz < now();
+    EXECUTE p;
+}
+expect {
+    f|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a prepared statement whose constant depends on the time of the transaction, such as 'now', is not supported in a later transaction
+}
+
+test an-execute-in-the-transaction-of-prepare-gets-its-start {
+    BEGIN;
+    PREPARE p AS SELECT 'now'::timestamptz = now();
+    EXECUTE p;
+    COMMIT;
+}
+expect {
+    t
+}
+
+test execute-reads-now-in-its-own-transaction {
+    CREATE TABLE t (a timestamptz);
+    PREPARE p AS SELECT now() > a, now() = statement_timestamp(), current_date = now()::date FROM t;
+    INSERT INTO t VALUES (now());
+    EXECUTE p;
+}
+expect {
+    t|t|t
+}
+
+# PostgreSQL analyzes a string body of an SQL function at each call, so the
+# constant is the start of the transaction of the call.
+test a-function-with-a-string-body-reads-now-at-the-call {
+    CREATE FUNCTION f() RETURNS timestamptz LANGUAGE sql AS $$ SELECT 'now'::timestamptz $$;
+    SELECT f() = now();
+    BEGIN;
+    SELECT 1;
+    SELECT f() = now();
+    COMMIT;
+}
+expect {
+    t
+    1
+    t
+}

@@ -16,7 +16,7 @@ pub use crate::translate::optimizer::constraints::BinaryExprSide;
 use crate::{ast, Result};
 
 pub use ast::typed::{
-    AssignKind, AssignTarget, CallKind, CallResolution, CallSyntax, CallTarget, ExprClauseKind,
+    AssignKind, AssignTarget, CallKind, CallResolution, CallTarget, ExprClauseKind,
     FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
     ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
@@ -30,10 +30,15 @@ pub trait DialectTyper {
     ///   Example: it decides which `lower` the call `lower('A')` means.
     /// - `usage_role`: the role that must have USAGE on the schema in `myschema.f()`. It can
     ///   change while the statement compiles, so read it at each lookup.
+    /// - `clock`: the start times of the statement and its transaction. Example:
+    ///   `'now'::timestamptz` is the start of the transaction. It has times only while core
+    ///   binds the text of a query that runs at once, and none for a definition that the schema
+    ///   stores, such as `DEFAULT 'today'`. So read it at each use.
     fn statement_typer(
         &self,
         search_order: &[NamespaceRef],
         usage_role: &UsageRole,
+        clock: &super::StatementClock,
     ) -> Box<dyn StatementTyper>;
 
     /// Resolves a column type written in DDL to a type and a collation.
@@ -68,6 +73,15 @@ pub trait DialectTyper {
     /// The default sort order and equality of a type.
     /// Example: `ORDER BY price` on a numeric column sorts with numeric's `<`, not as text.
     fn key_order(&self, ty: ast::ValueType, need: KeyRequirement) -> Result<KeyOrder>;
+
+    /// The type `ty` with the collation of the clause `COLLATE collation`.
+    /// Example: `CREATE INDEX ON t (s COLLATE "C")` sorts its keys in the order of "C",
+    /// whatever the collation of the column `s` is.
+    fn type_with_collation(
+        &self,
+        ty: ast::ValueType,
+        collation: &ast::Name,
+    ) -> Result<ast::ValueType>;
 
     /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
     /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
@@ -156,6 +170,10 @@ pub trait DialectTyper {
     /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
     /// Example: `(-1)::posint` fails for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints>;
+
+    /// The DEFAULT of a type, as parsed, or None. Core binds and types it for a column of the
+    /// type that has no DEFAULT of its own. Example: `CREATE DOMAIN d AS int DEFAULT 7`.
+    fn type_default(&self, ty: ast::TypeId) -> Result<Option<ast::Expr>>;
 }
 
 /// The result of [DialectTyper::key_search].
@@ -177,10 +195,10 @@ pub struct HashKeys {
 /// The result of [DialectTyper::domain_constraints].
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
-    /// Checked before `checks`.
-    pub(crate) not_null: bool,
-    /// In the order in which they run.
-    pub(crate) checks: Vec<DomainCheck>,
+    /// Checked before the CHECK constraints.
+    pub not_null: bool,
+    /// The CHECK constraints, in run order.
+    pub checks: Vec<DomainCheck>,
 }
 
 /// One CHECK constraint of a domain.
@@ -229,7 +247,6 @@ pub trait StatementTyper {
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
-        shape: CallSyntax,
         context: &dyn ast::ColumnTypes,
     ) -> Result<CallResolution>;
 
@@ -251,6 +268,25 @@ pub trait StatementTyper {
         target: &AssignTarget<'_>,
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
+
+    /// Starts the binding of the body of SQL function `function`, which core puts in place of
+    /// a call. The names in the body are looked up as the function's definition says.
+    /// Example: PostgreSQL looks up the names in the body of a built-in function in pg_catalog,
+    /// whatever the session's search_path is.
+    fn enter_sql_body(&mut self, function: ast::FunctionId);
+
+    /// Ends the binding that the last [StatementTyper::enter_sql_body] started.
+    fn leave_sql_body(&mut self);
+
+    /// Simplifies a typed expression before core runs it, as the planner of the dialect does.
+    /// A catalog or a printer reads the expression as written, before this step.
+    /// Example: PostgreSQL's planner removes `1 / 0 = 1` from `true OR 1 / 0 = 1`, so the
+    /// expression is true. pg_depend still says that `true OR b = 1` uses `b`.
+    ///
+    /// Core calls this one time for each part of an expression, before it inlines the SQL
+    /// function calls of that part. So the step must not change an aggregate call or the body
+    /// of an [ast::Typed::InlinableCall]: core ran the step on those when it bound them.
+    fn simplify(&self, expr: &mut ast::Expr);
 
     /// Casts the inlined body of an SQL function to the function's return type.
     /// Example: the body `SELECT 1` of a function with `RETURNS numeric` gets a cast to numeric.
@@ -292,13 +328,16 @@ pub trait StatementTyper {
 
     /// The table name and the columns of a function call in FROM.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
-    /// `call` is the typed call, after [Self::finish_expr].
+    /// - `call`: the typed call, after [Self::finish_expr].
+    /// - `clause`: [ExprClauseKind::FromFunction] for a call in FROM, or
+    ///   [ExprClauseKind::Result] for a call that returns a set in a select list.
     fn function_columns(
         &self,
         call: &ast::Expr,
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
+        clause: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
 

@@ -22,14 +22,15 @@ use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::expr_type::column_custom_type_names;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
+use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
+use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::Insn;
+use crate::vdbe::CursorID;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
 use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
@@ -50,9 +51,6 @@ pub struct TriggerBodyBuilder<'a> {
     trigger: &'a Trigger,
     /// The table of the trigger.
     table: &'a Arc<BTreeTable>,
-    /// The custom type of each column of the table. NEW and OLD parameters
-    /// hold decoded values, so they say which custom type they hold.
-    column_types: Vec<Option<Box<ast::Type>>>,
     inputs: BodyInputs,
     /// The columns of NEW that the body assigns.
     assigned_new_columns: ColumnMask,
@@ -64,6 +62,9 @@ pub struct TriggerBodyBuilder<'a> {
     /// the flag of the program before its code, and adds the flag after its
     /// code to this one.
     may_abort: bool,
+    /// The cursors from here on can still be open: the next statement closes
+    /// them.
+    first_open_cursor: CursorID,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -142,11 +143,6 @@ impl<'a> TriggerBodyBuilder<'a> {
             connection: &settings.connection,
             trigger,
             table,
-            column_types: column_custom_type_names(
-                table.columns(),
-                table.is_strict,
-                resolver.schema(),
-            ),
             inputs: BodyInputs::new(
                 table,
                 TriggerRow::New.exists_for(&trigger.event),
@@ -156,6 +152,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             conflict_override: key.conflict_override,
             database,
             may_abort: false,
+            first_open_cursor: 0,
         }))
     }
 
@@ -167,6 +164,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// INSERT, UPDATE, DELETE and SELECT.
     pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
         let changes_rows = self.prepare_statement(&mut statement)?;
+        self.close_cursors();
         // The translation of an INSERT, UPDATE or DELETE sets the flag from
         // its own analysis, or keeps this conservative value. A SELECT does
         // not set it: it may abort only through the function calls and
@@ -186,6 +184,26 @@ impl<'a> TriggerBodyBuilder<'a> {
             self.program.emit_insn(Insn::ResetCount);
         }
         Ok(())
+    }
+
+    /// Closes the b-tree cursors that the body opened before. The next
+    /// statement does not use them, and each write to a table saves the
+    /// position of the other cursors that are open on this table. The cursors
+    /// of the last statement need no instruction, because the program closes
+    /// all its cursors when it ends.
+    #[inline(never)]
+    fn close_cursors(&mut self) {
+        let end = self.program.cursor_ref.len();
+        for cursor_id in self.first_open_cursor..end {
+            let (_, cursor_type) = &self.program.cursor_ref[cursor_id];
+            if matches!(
+                cursor_type,
+                CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+            ) {
+                self.program.emit_insn(Insn::Close { cursor_id });
+            }
+        }
+        self.first_open_cursor = end;
     }
 
     /// Refuses a statement that a trigger body cannot run, and rewrites NEW
@@ -253,7 +271,11 @@ impl<'a> TriggerBodyBuilder<'a> {
             body: ast::SelectBody {
                 select: ast::OneSelect::Select {
                     distinctness: None,
-                    columns: vec![ast::ResultColumn::Expr(Box::new(value), None)],
+                    // A typed statement's result column needs a name. Nothing reads it.
+                    columns: vec![ast::ResultColumn::Expr(
+                        Box::new(value),
+                        Some(ast::As::ImplicitColumnName(column.clone())),
+                    )],
                     from: None,
                     where_clause: None,
                     group_by: None,
@@ -264,36 +286,38 @@ impl<'a> TriggerBodyBuilder<'a> {
             order_by: vec![],
             limit: None,
         };
-        // The value is computed as a SELECT computes a scalar subquery, so it
-        // can have subqueries. The statement converts the row that NEW reads
-        // to the column types before the triggers run. PostgreSQL converts an
-        // assigned value at the assignment, so NEW keeps values of the column
-        // types. As for a SELECT, the program builder records the function
-        // calls and RAISE(ABORT) expressions of the value that may abort.
+        // The value is computed as a scalar subquery, so it can have
+        // subqueries. As for a SELECT, the program builder records the
+        // function calls and RAISE(ABORT) expressions that may abort.
         self.program.set_may_abort(false);
         let resolver = &self.resolver;
         let connection = self.connection;
-        let value_reg = emit_converted_value(
-            &mut self.program,
-            resolver,
-            self.table,
-            index,
-            |program, reg| {
-                translate_select(
-                    select,
-                    resolver,
-                    program,
-                    QueryDestination::RowValueSubqueryResult {
-                        result_reg_start: reg,
-                        num_regs: 1,
-                        row_count_reg: None,
-                    },
-                    connection,
-                    &BindScope::default(),
-                )
-                .map(|_| ())
-            },
-        )?;
+        let value_reg = match table_column.value_type() {
+            Some(_) => emit_typed_value(
+                &mut self.program,
+                resolver,
+                connection,
+                select,
+                table_column,
+            )?,
+            None => emit_converted_value(
+                &mut self.program,
+                resolver,
+                self.table,
+                index,
+                |program, reg| {
+                    translate_select(
+                        select,
+                        resolver,
+                        program,
+                        scalar_destination(reg),
+                        connection,
+                        &BindScope::default(),
+                    )
+                    .map(|_| ())
+                },
+            )?,
+        };
         // A read of NEW is a parameter, and the compiler takes a parameter as
         // a constant. A later read sees the new value only because this
         // program does not give the register of a constant to an equal
@@ -326,8 +350,8 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// (plpgsql_pre_column_ref and plpgsql_post_column_ref in pl_comp.c). A
     /// method of the binder that each dialect implements will decide this.
     fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
-        let (inputs, table, column_types) = (&mut self.inputs, self.table, &self.column_types);
-        move |expr| inputs.rewrite_row_reference(expr, table, column_types)
+        let (inputs, table) = (&mut self.inputs, self.table);
+        move |expr| inputs.rewrite_row_reference(expr, table)
     }
 
     /// The conflict resolution that the statements of the body take in place
@@ -364,6 +388,44 @@ impl<'a> TriggerBodyBuilder<'a> {
             reads: RowReads(inputs.reads),
             assigned_new_columns,
         })
+    }
+}
+
+/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
+/// into a new register. The typer casts the value to the column's type as it casts an
+/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+fn emit_typed_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    select: ast::Select,
+    column: &Column,
+) -> Result<usize> {
+    let reg = program.alloc_register();
+    let mut query = bind_query(
+        select,
+        resolver,
+        &mut program.binding(),
+        scalar_destination(reg),
+        connection,
+        &BindScope::default(),
+        true,
+    )?;
+    resolver
+        .typing
+        .assign_insert_source(&mut query.plan, &|position| {
+            (position == 0).then_some(column)
+        })?;
+    compile_query(query, resolver, program, connection)?;
+    Ok(reg)
+}
+
+/// The destination of a SELECT that computes one value into `reg`.
+fn scalar_destination(reg: usize) -> QueryDestination {
+    QueryDestination::RowValueSubqueryResult {
+        result_reg_start: reg,
+        num_regs: 1,
+        row_count_reg: None,
     }
 }
 
@@ -459,12 +521,7 @@ impl BodyInputs {
 
     /// Rewrites `e` into a parameter if it reads a column of NEW or OLD. The
     /// walk over the statement visits the expressions in `e`.
-    fn rewrite_row_reference(
-        &mut self,
-        e: &mut ast::Expr,
-        table: &BTreeTable,
-        column_types: &[Option<Box<ast::Type>>],
-    ) -> Result<()> {
+    fn rewrite_row_reference(&mut self, e: &mut ast::Expr, table: &BTreeTable) -> Result<()> {
         let (Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col)) = e else {
             return Ok(());
         };
@@ -475,41 +532,45 @@ impl BodyInputs {
             return Ok(());
         };
         *e = match column {
-            // A rowid alias column reads the rowid parameter.
-            Some((idx, col_def)) => parameter_from_index(
-                self.param(row, (!col_def.is_rowid_alias()).then_some(idx)),
-                Some((col_def, column_types[idx].as_deref())),
-            ),
+            Some((idx, col_def)) => {
+                // A rowid alias column reads the rowid parameter.
+                let index = self.param(row, (!col_def.is_rowid_alias()).then_some(idx));
+                match col_def.value_type() {
+                    Some(value_type) => typed_parameter(index, value_type),
+                    None => parameter_from_index(index, Some(col_def)),
+                }
+            }
             None => parameter_from_index(self.param(row, None), None),
         };
         Ok(())
     }
 }
 
-/// The parameter that stands for NEW.x or OLD.x. It carries the custom type
-/// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
-/// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn parameter_from_index(
-    index: NonZero<usize>,
-    column: Option<(&Column, Option<&ast::Type>)>,
-) -> Expr {
+/// The parameter that stands for NEW.x or OLD.x of the typed column x, with the column's type.
+fn typed_parameter(index: NonZero<usize>, value_type: ast::ValueType) -> Expr {
+    let parameter_index = std::num::NonZeroU32::try_from(index)
+        .expect("trigger parameter index must fit into NonZeroU32");
+    Expr::Parameter(ast::Parameter::for_typed_column(
+        parameter_index,
+        ast::DialectType::plain(value_type.ty.id),
+    ))
+}
+
+/// The parameter that stands for NEW.x or OLD.x. It carries the collation of
+/// column x, and marks the rowid and its INTEGER PRIMARY KEY alias, which have
+/// INTEGER affinity as in SQLite. None for the rowid.
+fn parameter_from_index(index: NonZero<usize>, column: Option<&Column>) -> Expr {
     let parameter_index = std::num::NonZeroU32::try_from(index)
         .expect("trigger parameter index must fit into NonZeroU32");
     match column {
-        Some((column, custom_type)) => {
+        Some(column) => {
             let collation = column_collation(column).map(|collation| collation.name());
             Expr::Parameter(ast::Parameter::for_column(
                 parameter_index,
-                custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
             ))
         }
-        None => Expr::Parameter(ast::Parameter::for_column(
-            parameter_index,
-            None,
-            None,
-            true,
-        )),
+        None => Expr::Parameter(ast::Parameter::for_column(parameter_index, None, true)),
     }
 }

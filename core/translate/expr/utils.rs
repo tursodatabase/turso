@@ -60,9 +60,7 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        other => {
-            Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
-        }
+        _ => Ok(None),
     }
 }
 
@@ -75,28 +73,11 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
         ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
             Some((lhs.as_ref(), *operator, rhs.as_ref()))
         }
-        _ => typed_comparison(expr),
+        _ => None,
     }
 }
 
-/// The arguments and the comparison of a typed call that records one.
-fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
-    let ast::Expr::TypedCall {
-        function: _function,
-        args,
-        result: _result,
-        comparison: Some(operator),
-    } = expr
-    else {
-        return None;
-    };
-    let [lhs, rhs] = args.as_slice() else {
-        unreachable!("a typed call with a comparison has two arguments");
-    };
-    Some((lhs.as_ref(), *operator, rhs.as_ref()))
-}
-
-/// The operator, the operands and the operator function's collation, when `expr` is a typed binary
+/// The operator, operands and collation of `expr`, when it is a typed dialect's binary
 /// operator call.
 pub(crate) fn as_typed_operator(
     expr: &ast::Expr,
@@ -192,6 +173,19 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
         },
         _ => Ok(expr),
     }
+}
+
+/// Returns the fields of the left side of `lhs IN (subquery)`, or `lhs` alone.
+/// Example: `a` and `b` for `(a, b)`, or for the typed row node of `ROW(a, b)`.
+pub(crate) fn in_operand_columns(lhs: &ast::Expr) -> Result<Vec<&ast::Expr>> {
+    Ok(match unwrap_parens(lhs)? {
+        ast::Expr::Parenthesized(exprs) => exprs.iter().map(|e| e.as_ref()).collect(),
+        ast::Expr::Typed(node) => match node.as_ref() {
+            ast::Typed::Row { args, .. } => args.iter().collect(),
+            _ => vec![lhs],
+        },
+        expr => vec![expr],
+    })
 }
 
 /// The name, as written, of `expr` if it is a column reference: `X` in

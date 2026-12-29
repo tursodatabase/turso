@@ -3,13 +3,9 @@
 //!
 //! [TyperState] reads the catalog only through [Catalog], and the rest of Turso only through
 //! [Environment].
-#![allow(
-    dead_code,
-    reason = "nothing calls the typer port until #13887 switches the frontend to it"
-)]
 
 mod builtins;
-mod catalog;
+pub(crate) mod catalog;
 mod coerce;
 mod collate;
 mod env;
@@ -30,12 +26,8 @@ mod tablecmds;
 mod typcache;
 mod typer;
 
-#[allow(
-    unused_imports,
-    reason = "nothing outside the typer port imports all of these until #13887"
-)]
 pub(crate) use self::{
-    builtins::Builtins,
+    builtins::{type_row, Builtins},
     catalog::{AggregateRow, Catalog, Oid, ProcRow, TypeRow},
     coerce::CoercionContext,
     env::Environment,

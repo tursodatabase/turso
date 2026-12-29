@@ -295,7 +295,6 @@ impl AccessMethodSearch<'_, '_> {
             available_indexes,
             analyze_stats,
             params,
-            resolver,
             ..
         } = *planning_context;
         let keeps_right_rows = rhs_table
@@ -310,6 +309,8 @@ impl AccessMethodSearch<'_, '_> {
         // The candidates are compared by their cost plus their IN filter
         // cost. A candidate keeps only its cost: the caller adds the work of
         // all the WHERE terms that it leaves as filters, the IN terms too.
+        // Most tables have no IN term, and then no candidate has a filter cost.
+        let has_in_terms = has_in_seek_constraint(rhs_constraints);
         let (scan_cost, mut best_cost) = if has_rowid_candidate {
             let scan_cost = estimate_cost_for_scan_or_seek(
                 None,
@@ -321,13 +322,17 @@ impl AccessMethodSearch<'_, '_> {
                 params,
                 None,
             );
-            let filter_cost = in_filter_cost(
-                &rhs_constraints.constraints,
-                &[],
-                lhs_mask,
-                input_cardinality * *table_rows.rows,
-                params,
-            );
+            let filter_cost = if has_in_terms {
+                in_filter_cost(
+                    &rhs_constraints.constraints,
+                    &[],
+                    lhs_mask,
+                    input_cardinality * *table_rows.rows,
+                    params,
+                )
+            } else {
+                Cost(0.0)
+            };
             (scan_cost, scan_cost + filter_cost)
         } else {
             (Cost(f64::MAX), Cost(f64::MAX))
@@ -367,6 +372,9 @@ impl AccessMethodSearch<'_, '_> {
         });
         let mut full_key_is_ordered = false;
         for (candidate, cut) in candidates {
+            if cut.is_some() && !has_in_terms {
+                continue;
+            }
             usable_constraint_refs.clear();
             fill_usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
@@ -453,7 +461,6 @@ impl AccessMethodSearch<'_, '_> {
                             &rhs_constraints.constraints,
                             order_target,
                             0,
-                            resolver,
                         )
                     };
                     let forwards = consumption(IterationDirection::Forwards);
@@ -558,24 +565,29 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
-            let rows_read = match index_info {
-                Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
-                    index_info,
-                    &rhs_constraints.constraints,
-                    &usable_constraint_refs,
-                    candidate_base_row_count,
-                    Some(&analyze_ctx),
-                ),
-                _ => *candidate_base_row_count,
-            };
-            let ranked_cost = cost
-                + in_filter_cost(
+            let ranked_cost = if has_in_terms {
+                let rows_read = match index_info {
+                    Some(index_info) if !usable_constraint_refs.is_empty() => {
+                        estimate_rows_per_seek(
+                            index_info,
+                            &rhs_constraints.constraints,
+                            &usable_constraint_refs,
+                            candidate_base_row_count,
+                            Some(&analyze_ctx),
+                        )
+                    }
+                    _ => *candidate_base_row_count,
+                };
+                cost + in_filter_cost(
                     &rhs_constraints.constraints,
                     &usable_constraint_refs,
                     lhs_mask,
                     input_cardinality * rows_read,
                     params,
-                );
+                )
+            } else {
+                cost
+            };
 
             // Only apply the order bonus when this candidate satisfies order but
             // the current best does not. When both satisfy order, switching saves
@@ -758,7 +770,7 @@ impl AccessMethodSearch<'_, '_> {
                         continue;
                     }
                     let constrained_column = &rhs_table.table.columns()[col_pos];
-                    let idx_aff = constrained_column.comparison_affinity();
+                    let idx_aff = constrained_column.affinity();
                     if !constraint.satisfies_index_affinity(idx_aff) {
                         continue;
                     }
@@ -785,7 +797,7 @@ impl AccessMethodSearch<'_, '_> {
                 }
 
                 let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
-                    btree.columns()[col_pos].comparison_affinity()
+                    btree.columns()[col_pos].affinity()
                 } else {
                     Affinity::Integer
                 };
@@ -2175,23 +2187,24 @@ impl AccessMethodSearch<'_, '_> {
         // subquery could probe. Because the index is ephemeral, we can order its
         // key columns to fit the chosen seek shape: equality columns first, then
         // range-only columns, then the remaining payload columns.
-        let usable: Vec<(usize, &Constraint)> = rhs_constraints
-            .constraints
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                matches!(
-                    c.operator.as_ast_operator(),
-                    Some(
-                        ast::Operator::Equals
-                            | ast::Operator::Greater
-                            | ast::Operator::GreaterEquals
-                            | ast::Operator::Less
-                            | ast::Operator::LessEquals
-                    )
-                ) && c.can_drive_index_seek(&subquery.columns)
-            })
-            .collect();
+        let mut usable: Vec<(usize, &Constraint)> = Vec::new();
+        for (i, c) in rhs_constraints.constraints.iter().enumerate() {
+            if matches!(
+                c.operator.as_ast_operator(),
+                Some(
+                    ast::Operator::Equals
+                        | ast::Operator::Greater
+                        | ast::Operator::GreaterEquals
+                        | ast::Operator::Less
+                        | ast::Operator::LessEquals
+                )
+            ) && c.can_drive_index_seek(
+                &subquery.columns,
+                planning_context.resolver.catalog.typer_if_any(),
+            )? {
+                usable.push((i, c));
+            }
+        }
 
         // For extremum (MIN/MAX) targets we can reuse the subquery's intrinsic
         // order as a plain scan when every usable constraint is on the extremum
@@ -2303,8 +2316,12 @@ impl AccessMethodSearch<'_, '_> {
             }));
         }
 
-        let ephemeral_index =
-            materialized_subquery_ephemeral_index(rhs_table, subquery, &key_col_positions)?;
+        let ephemeral_index = materialized_subquery_ephemeral_index(
+            rhs_table,
+            subquery,
+            &key_col_positions,
+            planning_context.resolver.catalog.typer_if_any(),
+        )?;
         let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
             materialized_subquery_order_properties(
                 rhs_table,
@@ -2312,7 +2329,6 @@ impl AccessMethodSearch<'_, '_> {
                 &usable_constraint_refs,
                 &rhs_constraints.constraints,
                 maybe_order_target,
-                planning_context.resolver,
                 base_row_count,
                 params,
             );
@@ -2431,6 +2447,7 @@ fn materialized_subquery_ephemeral_index(
     rhs_table: &JoinedTable,
     subquery: &FromClauseSubquery,
     key_col_positions: &[usize],
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Arc<Index>> {
     let mut index_columns: crate::alloc::Vec<IndexColumn> =
         crate::alloc::Vec::try_with_capacity_ext(subquery.columns.len())?;
@@ -2450,7 +2467,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, true, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2468,7 +2485,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: column.collation(),
+                collation: super::constraints::temporary_index_collation(column, false, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2500,14 +2517,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
-#[expect(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
     constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
-    resolver: &Resolver,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> (IterationDirection, bool, Cost) {
@@ -2525,7 +2540,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();
@@ -2537,7 +2551,6 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        resolver,
     )
     .consumed
         == order_target.columns.len();

@@ -41,8 +41,9 @@ use crate::functions::error::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_PARAMETER_VALUE,
     ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_PROTOCOL_VIOLATION,
 };
+use crate::functions::float::percent_g;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 mod arith;
 mod at_zone;
@@ -190,9 +191,7 @@ pub(super) const PORTS: &[Port] = ports![
     timestamptz_izone,
     timestamp_at_local,
     timestamptz_at_local,
-];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![
+    ; set:
     // Functions of `datetime.c`. `lib.rs` has no list for that module.
     pg_timezone_abbrevs_zone,
     pg_timezone_abbrevs_abbrevs,
@@ -246,7 +245,7 @@ const fn interval_range(typmod: i32) -> i32 {
 
 /// A value of the type `interval`: PostgreSQL's `Interval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Interval {
+pub(crate) struct Interval {
     /// The microseconds, which are not days.
     pub(super) time: i64,
     /// The days, which are not months.
@@ -386,7 +385,7 @@ fn timestamp_scale(call: &Call<'_>) -> Result<Value> {
 
 /// `AdjustTimestampForTypmod`: rounds a `timestamp` or a `timestamptz` to
 /// the precision of the type modifier `typmod`.
-pub(super) fn adjust_timestamp_for_typmod(time: &mut i64, typmod: i32) -> Result<()> {
+pub(crate) fn adjust_timestamp_for_typmod(time: &mut i64, typmod: i32) -> Result<()> {
     const TIMESTAMP_SCALES: [i64; MAX_TIMESTAMP_PRECISION as usize + 1] =
         [1_000_000, 100_000, 10_000, 1000, 100, 10, 1];
     const TIMESTAMP_OFFSETS: [i64; MAX_TIMESTAMP_PRECISION as usize + 1] =
@@ -475,7 +474,7 @@ fn float8_timestamptz(call: &Call<'_>) -> Result<Value> {
         let out_of_range = || {
             ereport(
                 ERRCODE_DATETIME_VALUE_OUT_OF_RANGE,
-                format!("timestamp out of range: \"{}\"", fmt_g(call.float8(0))),
+                format!("timestamp out of range: \"{}\"", percent_g(call.float8(0))),
             )
         };
         if seconds < f64::from(SECS_PER_DAY) * f64::from(DATETIME_MIN_JULIAN - UNIX_EPOCH_JDATE)
@@ -1031,7 +1030,7 @@ fn lookup_timezone(zone: &str, session: &dyn Session) -> Result<PgTz> {
 
 /// `timestamptz2timestamp`: the local time of the instant `timestamp` in
 /// the zone `session_timezone`, which is the zone of the session.
-fn timestamptz2timestamp(timestamp: i64, session_timezone: &Zone) -> Result<i64> {
+pub(crate) fn timestamptz2timestamp(timestamp: i64, session_timezone: &Zone) -> Result<i64> {
     if timestamp_not_finite(timestamp) {
         return Ok(timestamp);
     }
@@ -1556,61 +1555,14 @@ fn float8_fits_in_int64(num: f64) -> bool {
     num >= i64::MIN as f64 && num < -(i64::MIN as f64)
 }
 
-/// `%02g` of `printf`: [fmt_g] in at least two characters, with zeros
+/// `%02g` of `printf`: [percent_g] in at least two characters, with zeros
 /// after the sign.
 pub(super) fn fmt_02g(value: f64) -> String {
-    let text = fmt_g(value);
+    let text = percent_g(value);
     if text.len() >= 2 || !value.is_finite() {
         return text;
     }
     format!("0{text}")
-}
-
-/// `%g` of `printf`: a `double` with at most 6 significant digits, in the
-/// shorter of the fixed and the scientific notation, without zeros at the
-/// end.
-fn fmt_g(value: f64) -> String {
-    const PRECISION: i32 = 6;
-    // The words of PostgreSQL's own `snprintf`, not those of the C library.
-    // Its NaN has no sign.
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
-    }
-    if value == 0.0 {
-        return if value.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-
-    // The exponent of the value after it is rounded to the digits.
-    let scientific = format!("{:.*e}", (PRECISION - 1) as usize, value);
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("the scientific notation has an exponent");
-    let exponent: i32 = exponent.parse().expect("the exponent is a number");
-
-    let strip = |digits: &str| -> String {
-        if digits.contains('.') {
-            digits
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        } else {
-            digits.to_string()
-        }
-    };
-
-    if !(-4..PRECISION).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", strip(mantissa), exponent.abs())
-    } else {
-        strip(&format!(
-            "{:.*}",
-            (PRECISION - 1 - exponent) as usize,
-            value
-        ))
-    }
 }
 
 #[cfg(test)]

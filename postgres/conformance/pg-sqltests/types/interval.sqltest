@@ -807,6 +807,7 @@ expect {
 }
 
 @setup iv
+@compat-gap "syntax:window-function"
 test window-and-lag {
     SELECT id, lag(i) OVER (ORDER BY id)::text FROM t ORDER BY id;
 }
@@ -814,6 +815,10 @@ expect {
     1|
     2|1 day 02:03:04
     3|-3 mons
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function lag\(anyelement\) is not supported
 }
 
 @setup iv

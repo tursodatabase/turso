@@ -2,7 +2,13 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A monotonic instant in time, backed by `std::time::Instant`.
+///
+/// A `u128` has an alignment of 16 bytes, which a struct that keeps an
+/// instant gets too: each prepared statement keeps an optional deadline, and
+/// its state had 14 bytes of padding. Packed to 8 bytes, the instant keeps
+/// the same value and the same order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(Rust, packed(8))]
 pub struct MonotonicInstant(u128);
 
 impl MonotonicInstant {

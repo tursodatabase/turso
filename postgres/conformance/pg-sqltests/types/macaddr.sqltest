@@ -306,55 +306,34 @@ expect error {
     operator does not exist: macaddr = text
 }
 
-@compat-gap "cast:macaddr -> macaddr8"
 test cast-macaddr-to-macaddr8 {
     SELECT '08:00:2b:01:02:03'::macaddr::macaddr8;
 }
 expect {
     08:00:2b:ff:fe:01:02:03
 }
-@sqlstate 42846
-expect @tursopg error {
-    cannot cast type macaddr to macaddr8
-}
 
-@compat-gap "cast:macaddr8 -> macaddr"
 test cast-macaddr8-to-macaddr {
     SELECT '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr;
 }
 expect {
     08:00:2b:01:02:03
 }
-@sqlstate 42846
-expect @tursopg error {
-    cannot cast type macaddr8 to macaddr
-}
 
-@compat-gap "operator:~ macaddr"
 test macaddr-bitwise-not {
     SELECT ~ '08:00:2b:01:02:03'::macaddr;
 }
 expect {
     f7:ff:d4:fe:fd:fc
 }
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: ~ macaddr
-}
 
-@compat-gap "operator:macaddr & macaddr"
 test macaddr-bitwise-and {
     SELECT '08:00:2b:01:02:03'::macaddr & '0f:0f:0f:0f:0f:0f'::macaddr;
 }
 expect {
     08:00:0b:01:02:03
 }
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: macaddr & macaddr
-}
 
-@compat-gap "operator:macaddr = macaddr8"
 test macaddr-equals-macaddr8-is-not-unique {
     SELECT '08:00:2b:01:02:03'::macaddr = '08:00:2b:ff:fe:01:02:03'::macaddr8;
 }
@@ -362,20 +341,12 @@ test macaddr-equals-macaddr8-is-not-unique {
 expect error {
     operator is not unique: macaddr = macaddr8
 }
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: macaddr = macaddr8
-}
 
-@compat-gap "function:trunc"
 test macaddr-trunc {
     SELECT coalesce(trunc('08:00:2b:01:02:03'::macaddr)::text, 'NULL');
 }
 expect {
     08:00:2b:00:00:00
-}
-expect @tursopg {
-    NULL
 }
 
 test macaddr-min-is-not-defined {

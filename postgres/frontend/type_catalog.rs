@@ -1,426 +1,227 @@
-//! Stored pg_type rows. The schema caches the same rows that SQL sees
-//! through the catalog overlay. The built-in rows live in the executable.
+//! The catalog rows that the typer reads: the built-in PostgreSQL 18 rows, plus the
+//! schemas, functions and types that users created. Users cannot create operators,
+//! casts or opclasses, so those are always built-in.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use turso_core::schema::{type_key::TypeKey, Schema};
-use turso_core::{
-    CatalogApply, CmdContext, DomainDefinition, Insn, LimboError, NamespaceId, ProgramBuilder,
-    Result, Value,
-};
-use turso_pg_catalog::{CatalogTable, Oid, PgType};
+use crate::typing::{Builtins, Catalog, Oid, ProcRow, TypeRow};
+use turso_pg_catalog::PG_PUBLIC_NAMESPACE;
+use turso_pg_parser::translator::FunctionVolatility;
 
-use crate::catalog::{pg_type_oid, role_oid};
-use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::classes::ClassCatalog;
+use crate::function_catalog::FunctionCatalog;
+use crate::namespace::acl::{role_has_privilege_in, NamespaceAcls, UsageCheck};
+use crate::namespace::{namespace_of_oid, namespace_oid};
+use crate::roles::RoleCatalog;
+use crate::sql_functions::SqlFunction;
+use crate::user_types::TypeCatalog;
 
+pub(crate) const SQL_LANGUAGE_OID: Oid = 14;
+
+/// The catalog rows of one schema version.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TypeCatalog {
-    rows: HashMap<Oid, PgType<String>>,
-    names: HashMap<TypeKey, Oid>,
+pub(crate) struct PgCatalog {
+    /// None when there is no database. Then only the built-in schemas exist.
+    namespaces: Option<Arc<[(Oid, String)]>>,
+    functions: Arc<FunctionCatalog>,
+    types: Arc<TypeCatalog>,
+    classes: Arc<ClassCatalog>,
+    roles: Arc<RoleCatalog>,
+    /// Schema privileges, for USAGE checks. None when there is no database.
+    namespace_acls: Option<Arc<NamespaceAcls>>,
 }
 
-pub(crate) fn by_oid(schema: &Schema, oid: i64) -> Option<PgType<&str>> {
-    let oid = Oid::try_from(oid).ok()?;
-    if let Some(row) = PgType::by_oid(oid) {
-        return Some(*row);
-    }
-    Some(schema_state(schema)?.types.rows.get(&oid)?.as_ref())
-}
-
-pub(crate) fn by_key<'a>(schema: &'a Schema, key: &TypeKey) -> Option<PgType<&'a str>> {
-    let types = &schema_state(schema)?.types;
-    Some(types.rows.get(types.names.get(key)?)?.as_ref())
-}
-
-pub(crate) fn declared<'a>(schema: &'a Schema, name: &str) -> Option<PgType<&'a str>> {
-    let key = TypeKey::parse(name);
-    if key.namespace().is_some() {
-        by_key(schema, &key)
-    } else {
-        by_oid(schema, pg_type_oid(key.name())?)
-    }
-}
-
-pub(crate) fn key(row: &PgType<&str>) -> TypeKey {
-    TypeKey::new(NamespaceId::new(row.typnamespace), row.typname)
-}
-
-pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
-    schema
-        .has_table(NamespaceId::ROOT, PgType::NAME)
-        .then(|| "SELECT * FROM pg_type".to_owned())
-}
-
-impl TypeCatalog {
-    pub(crate) fn new(rows: &[Vec<Value>]) -> Result<Self> {
-        let mut types = Self::default();
-        for row in rows {
-            types.insert(row)?;
+impl PgCatalog {
+    pub(crate) fn new(
+        namespaces: Arc<[(Oid, String)]>,
+        functions: Arc<FunctionCatalog>,
+        types: Arc<TypeCatalog>,
+        classes: Arc<ClassCatalog>,
+        roles: Arc<RoleCatalog>,
+        namespace_acls: Arc<NamespaceAcls>,
+    ) -> Self {
+        Self {
+            namespaces: Some(namespaces),
+            functions,
+            types,
+            classes,
+            roles,
+            namespace_acls: Some(namespace_acls),
         }
-        for row in types.rows.values() {
-            let valid = match row.typtype {
-                'd' | 'e' => types.rows.get(&row.typarray).is_some_and(|a| {
-                    a.typelem == row.oid && a.typnamespace == row.typnamespace && a.typtype == 'b'
-                }),
-                'b' => types
-                    .rows
-                    .get(&row.typelem)
-                    .is_some_and(|t| t.typarray == row.oid && t.typtype != 'b'),
-                _ => false,
-            };
-            if !valid {
-                return Err(LimboError::Corrupt(format!(
-                    "pg_type has a broken array link for {}",
-                    row.oid
-                )));
-            }
-        }
-        Ok(types)
     }
 
-    fn insert(&mut self, values: &[Value]) -> Result<()> {
-        let row = decode(values)?;
-        if i64::from(row.oid) < crate::classes::FIRST_NORMAL_OBJECT_ID
-            || self.names.insert(key(&row.as_ref()), row.oid).is_some()
-            || self.rows.insert(row.oid, row).is_some()
-        {
-            return Err(LimboError::Corrupt(
-                "invalid or duplicate pg_type key".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Both the schema loader and the DDL instruction read the columns in
-/// PostgreSQL catalog order. The oid is the rowid of the stored table.
-fn decode(values: &[Value]) -> Result<PgType<String>> {
-    let invalid = || LimboError::Corrupt(format!("invalid pg_type row: {values:?}"));
-    if values.len() != PgType::COLUMN_TYPES.len() || !matches!(values[31], Value::Null) {
-        return Err(invalid());
-    }
-    let int = |i: usize| values[i].as_int().ok_or_else(invalid);
-    let oid = |i| Oid::try_from(int(i)?).map_err(|_| invalid());
-    let flag = |i| match int(i)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(invalid()),
-    };
-    let byte = |i| u8::try_from(int(i)?).map(char::from).map_err(|_| invalid());
-    let text = |i: usize| match &values[i] {
-        Value::Null => Ok(None),
-        Value::Text(s) => Ok(Some(s.as_str().to_owned())),
-        _ => Err(invalid()),
-    };
-    Ok(PgType {
-        oid: oid(0)?,
-        typname: text(1)?.ok_or_else(invalid)?,
-        typnamespace: oid(2)?,
-        typowner: oid(3)?,
-        typlen: int(4)?.try_into().map_err(|_| invalid())?,
-        typbyval: flag(5)?,
-        typtype: byte(6)?,
-        typcategory: byte(7)?,
-        typispreferred: flag(8)?,
-        typisdefined: flag(9)?,
-        typdelim: byte(10)?,
-        typrelid: oid(11)?,
-        typsubscript: oid(12)?,
-        typelem: oid(13)?,
-        typarray: oid(14)?,
-        typinput: oid(15)?,
-        typoutput: oid(16)?,
-        typreceive: oid(17)?,
-        typsend: oid(18)?,
-        typmodin: oid(19)?,
-        typmodout: oid(20)?,
-        typanalyze: oid(21)?,
-        typalign: byte(22)?,
-        typstorage: byte(23)?,
-        typnotnull: flag(24)?,
-        typbasetype: oid(25)?,
-        typtypmod: int(26)?.try_into().map_err(|_| invalid())?,
-        typndims: int(27)?.try_into().map_err(|_| invalid())?,
-        typcollation: oid(28)?,
-        typdefaultbin: text(29)?,
-        typdefault: text(30)?,
-        typacl: None,
-    })
-}
-
-/// Allocate the array and its element together. pg_enum needs the element
-/// oid before it can write the labels of a new enum.
-pub(crate) fn emit_create(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    name: &str,
-    domain: Option<DomainDefinition<'_>>,
-) -> Result<usize> {
-    let key = TypeKey::parse(name);
-    let namespace = key.namespace().expect("a user type has a namespace");
-    let owner = role_oid(ctx.connection.current_role()) as Oid;
-    let writer = open_writer(program, ctx.schema)?;
-    // A user can take the name of an automatically generated array.
-    // Move that array first so existing references keep the same OID.
-    let moved = if let Some(existing) = by_key(ctx.schema, &key) {
-        assert_ne!(
-            existing.typelem, 0,
-            "DDL already checked for duplicate types"
-        );
-        let new_name = array_name(ctx.schema, &key, None);
-        let oid = program.alloc_register();
-        program.emit_int(i64::from(existing.oid), oid);
-        let row = writer.seek_row(
-            program,
-            oid,
-            format!("missing pg_type oid {}", existing.oid),
-        );
-        writer.update(program, &row, &[1], Duplicates::Refuse, |program| {
-            program.emit_insn(Insn::String8 {
-                value: new_name.clone(),
-                dest: row.column(1),
-            });
-        });
-        emit_catalog_apply(program, Change::Drop(existing.oid), vec![]);
-        cache_row(program, &row);
-        Some(new_name)
-    } else {
-        None
-    };
-    let array_name = array_name(ctx.schema, &key, moved.as_deref());
-    let default = domain.and_then(|d| d.default).map(ToString::to_string);
-    let mut element = PgType {
-        oid: 0,
-        typname: key.name(),
-        typnamespace: namespace.as_u32(),
-        typowner: owner,
-        typlen: 4,
-        typbyval: true,
-        typtype: 'e',
-        typcategory: 'E',
-        typispreferred: false,
-        typisdefined: true,
-        typdelim: ',',
-        typrelid: 0,
-        typsubscript: 0,
-        typelem: 0,
-        typarray: 0,
-        typinput: type_procedure("enum_in"),
-        typoutput: type_procedure("enum_out"),
-        typreceive: type_procedure("enum_recv"),
-        typsend: type_procedure("enum_send"),
-        typmodin: 0,
-        typmodout: 0,
-        typanalyze: 0,
-        typalign: 'i',
-        typstorage: 'p',
-        typnotnull: false,
-        typbasetype: 0,
-        typtypmod: -1,
-        typndims: 0,
-        typcollation: 0,
-        typdefaultbin: None,
-        typdefault: None,
-        typacl: None,
-    };
-    if let Some(domain) = domain {
-        let base = declared(ctx.schema, domain.base).ok_or_else(|| missing(domain.base))?;
-        element = PgType {
-            typlen: base.typlen,
-            typbyval: base.typbyval,
-            typtype: 'd',
-            typcategory: base.typcategory,
-            typdelim: base.typdelim,
-            typinput: type_procedure("domain_in"),
-            typoutput: base.typoutput,
-            typreceive: type_procedure("domain_recv"),
-            typsend: base.typsend,
-            typalign: base.typalign,
-            typstorage: base.typstorage,
-            typnotnull: domain.not_null,
-            typbasetype: base.oid,
-            typcollation: base.typcollation,
-            typdefault: default.as_deref().or(base.typdefault),
-            ..element
+    /// Whether `usage` has USAGE on `namespace`.
+    pub(crate) fn has_namespace_usage(&self, usage: &UsageCheck, namespace: Oid) -> bool {
+        let Some(role) = usage.role() else {
+            return true;
         };
+        role_has_privilege_in(
+            &self.roles,
+            self.namespace_acls.as_deref(),
+            namespace_of_oid(namespace),
+            role,
+            turso_core::ast::Privilege::Usage,
+        )
     }
-    // All arrays have the same access and I/O functions. Use the
-    // catalog's int4[] row for those fields.
-    let array = PgType {
-        oid: 0,
-        typname: array_name.as_str(),
-        typnamespace: element.typnamespace,
-        typowner: owner,
-        typelem: 0,
-        typalign: if element.typalign == 'd' { 'd' } else { 'i' },
-        typcollation: element.typcollation,
-        ..*PgType::by_oid(1007).expect("int4[] has a built-in row")
-    };
-    let array_regs = writer.alloc_row_with_oid(program, ctx)?;
-    let element_regs = writer.alloc_row_with_oid(program, ctx)?;
-    emit_row(
-        program,
-        &writer,
-        element_regs,
-        element,
-        14,
-        array_regs.rowid,
-    );
-    emit_row(program, &writer, array_regs, array, 13, element_regs.rowid);
-    Ok(element_regs.rowid)
-}
 
-/// The enum and domain I/O procedures each have one signature in pg_catalog.
-fn type_procedure(name: &str) -> Oid {
-    let mut rows = turso_pg_catalog::PG_PROC.iter().filter(|row| {
-        row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE && row.proname == name
-    });
-    let row = rows.next().expect("pg_proc has the type I/O procedure");
-    assert!(rows.next().is_none(), "ambiguous type I/O procedure {name}");
-    row.oid
-}
-
-/// The name of a new array must also avoid the name assigned to another
-/// array in this statement, which the schema snapshot cannot see yet.
-fn array_name(schema: &Schema, key: &TypeKey, reserved: Option<&str>) -> String {
-    let namespace = key.namespace().expect("a user type has a namespace");
-    let initial = format!("_{}", key.name());
-    let mut array_name =
-        turso_pg_parser::translator::clip_to_identifier_length(&initial).to_owned();
-    let mut suffix = 0;
-    while by_key(schema, &TypeKey::new(namespace, &array_name)).is_some()
-        || array_name == key.name()
-        || reserved == Some(array_name.as_str())
-    {
-        suffix += 1;
-        array_name = turso_pg_parser::translator::make_object_name(
-            "",
-            Some(key.name()),
-            &suffix.to_string(),
-        );
+    pub(crate) fn user_types(&self) -> &TypeCatalog {
+        &self.types
     }
-    array_name
+
+    pub(crate) fn classes(&self) -> &ClassCatalog {
+        &self.classes
+    }
+
+    pub(crate) fn roles(&self) -> &RoleCatalog {
+        &self.roles
+    }
+
+    pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
+        self.functions.by_oid(oid)
+    }
 }
 
-fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open(program, schema, catalog::<PgType>())?
-        .ok_or_else(|| LimboError::Corrupt("the database has no pg_type".into()))
+pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
+    Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
-fn emit_row(
-    program: &mut ProgramBuilder,
-    writer: &CatalogWriter,
-    row: RowRegs,
-    ty: PgType<&str>,
-    link: usize,
-    other: usize,
-) {
-    program.emit_insn(Insn::String8 {
-        value: ty.typname.to_string(),
-        dest: row.column(1),
-    });
-    let fields = [
-        ty.typnamespace as i64,
-        ty.typowner as i64,
-        ty.typlen as i64,
-        ty.typbyval as i64,
-        ty.typtype as i64,
-        ty.typcategory as i64,
-        ty.typispreferred as i64,
-        ty.typisdefined as i64,
-        ty.typdelim as i64,
-        ty.typrelid as i64,
-        ty.typsubscript as i64,
-        ty.typelem as i64,
-        ty.typarray as i64,
-        ty.typinput as i64,
-        ty.typoutput as i64,
-        ty.typreceive as i64,
-        ty.typsend as i64,
-        ty.typmodin as i64,
-        ty.typmodout as i64,
-        ty.typanalyze as i64,
-        ty.typalign as i64,
-        ty.typstorage as i64,
-        ty.typnotnull as i64,
-        ty.typbasetype as i64,
-        ty.typtypmod as i64,
-        ty.typndims as i64,
-        ty.typcollation as i64,
-    ];
-    for (i, value) in fields.into_iter().enumerate() {
-        let dest = row.column(2 + i);
-        if i + 2 == link {
-            program.emit_insn(Insn::Copy {
-                src_reg: other,
-                dst_reg: dest,
-                extra_amount: 0,
-            });
-        } else {
-            program.emit_int(value, dest);
+/// The `pg_proc` row of a function that CREATE FUNCTION made, in the form that the
+/// typer reads. `pg_proc` shows the same values.
+pub(crate) fn user_proc_row(function: &SqlFunction) -> ProcRow {
+    let definition = &function.definition;
+    let parameters = &definition.parameters;
+    // PostgreSQL stores no names when no parameter has one, and an empty name for a
+    // parameter without one when another parameter has a name.
+    let proargnames = parameters
+        .iter()
+        .any(|parameter| parameter.name.is_some())
+        .then(|| {
+            parameters
+                .iter()
+                .map(|parameter| Cow::Owned(parameter.name.clone().unwrap_or_default()))
+                .collect()
+        });
+    ProcRow {
+        oid: Oid::try_from(function.oid).expect("the oid of a function is an oid"),
+        proname: Cow::Owned(function.name.clone()),
+        pronamespace: pg_namespace_oid(function.namespace),
+        provariadic: 0,
+        prokind: 'f',
+        proleakproof: definition.hints.leakproof,
+        proisstrict: definition.hints.strict,
+        proretset: false,
+        provolatile: match definition.volatility {
+            FunctionVolatility::Immutable => 'i',
+            FunctionVolatility::Stable => 's',
+            FunctionVolatility::Volatile => 'v',
+        },
+        pronargdefaults: 0,
+        prorettype: definition.return_type,
+        proargtypes: Cow::Owned(definition.argument_types.clone()),
+        proallargtypes: None,
+        // FIXME(pg-sql-functions): user functions have no OUT parameters yet.
+        proargmodes: None,
+        proargnames,
+        proargdefaults: None,
+    }
+}
+
+#[turso_macros::delegate(to = Builtins)]
+impl Catalog for PgCatalog {
+    fn reltype_of_stored_table(&self, table: &turso_core::ast::StoredTable) -> Option<Oid> {
+        // The catalogs of the frontend are those of the main database.
+        if table.database != turso_core::MAIN_DB_ID {
+            return None;
+        }
+        let namespace = turso_core::NamespaceId::new(table.namespace);
+        let class = self.classes.get_by_name(namespace, &table.name)?;
+        let relation = Oid::try_from(class.oid).expect("the oid of a relation is an oid");
+        Some(self.types.row_type_of(relation)?.oid)
+    }
+
+    fn namespace_by_name(&self, name: &str) -> Option<Oid> {
+        let Some(namespaces) = &self.namespaces else {
+            return Builtins.namespace_by_name(name);
+        };
+        if let Some((oid, _)) = namespaces.iter().find(|(_, stored)| stored == name) {
+            return Some(*oid);
+        }
+        // DROP SCHEMA can remove the built-in `public`. The database stores it while it exists.
+        Builtins
+            .namespace_by_name(name)
+            .filter(|oid| *oid != PG_PUBLIC_NAMESPACE)
+    }
+
+    fn namespace_name(&self, oid: Oid) -> Option<Cow<'static, str>> {
+        let Some(namespaces) = &self.namespaces else {
+            return Builtins.namespace_name(oid);
+        };
+        if let Some((_, name)) = namespaces.iter().find(|(stored, _)| *stored == oid) {
+            return Some(Cow::Owned(name.clone()));
+        }
+        if oid == PG_PUBLIC_NAMESPACE {
+            return None;
+        }
+        Builtins.namespace_name(oid)
+    }
+
+    fn type_by_oid(&self, oid: Oid) -> Option<TypeRow> {
+        match self.types.by_oid(oid) {
+            Some(stored) => Some(crate::typing::type_row(stored)),
+            None => Builtins.type_by_oid(oid),
         }
     }
-    if let Some(default) = ty.typdefault {
-        program.emit_insn(Insn::String8 {
-            value: default.to_string(),
-            dest: row.column(30),
-        });
+
+    fn type_by_name(&self, name: &str, namespace: Oid) -> Option<Oid> {
+        match self.types.by_name(namespace, name) {
+            Some(stored) => Some(stored.oid),
+            None => Builtins.type_by_name(name, namespace),
+        }
     }
-    writer.insert(program, &row);
-    cache_row(program, &row);
-}
 
-fn cache_row(program: &mut ProgramBuilder, row: &RowRegs) {
-    let regs = std::iter::once(row.rowid)
-        .chain(row.column(1)..row.column(PgType::COLUMN_TYPES.len()))
-        .collect();
-    emit_catalog_apply(program, Change::Create, regs);
-}
-
-pub(crate) fn missing(name: &str) -> LimboError {
-    LimboError::Corrupt(format!("no pg_type row for {name}"))
-}
-
-pub(crate) fn emit_drop(program: &mut ProgramBuilder, schema: &Schema, name: &str) -> Result<()> {
-    let ty = by_key(schema, &TypeKey::parse(name)).ok_or_else(|| missing(name))?;
-    if ty.typtype == 'e' {
-        crate::enum_labels::emit_delete_enum_labels(program, schema, i64::from(ty.oid))?;
+    fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {
+        match self.functions.by_oid(oid) {
+            Some(function) => Some(user_proc_row(function)),
+            None => Builtins.proc_by_oid(oid),
+        }
     }
-    let writer = open_writer(program, schema)?;
-    for oid in [ty.typarray, ty.oid] {
-        let reg = program.alloc_register();
-        program.emit_int(i64::from(oid), reg);
-        let row = writer.seek_row(program, reg, format!("missing pg_type oid {oid}"));
-        writer.delete(program, &row);
-        emit_catalog_apply(program, Change::Drop(oid), vec![]);
+
+    fn procs_by_name(&self, name: &str) -> Vec<ProcRow> {
+        let mut rows = Builtins.procs_by_name(name);
+        rows.extend(
+            self.functions
+                .iter()
+                .filter(|function| function.name == name)
+                .map(|function| user_proc_row(function)),
+        );
+        rows
     }
-    Ok(())
 }
 
-#[derive(Debug)]
-enum Change {
-    Create,
-    Drop(Oid),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl CatalogApply for Change {
-    fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()> {
-        change_schema_state(schema, |state| {
-            let types = Arc::make_mut(&mut state.types);
-            match *self {
-                Self::Create => types.insert(values),
-                Self::Drop(oid) => {
-                    let row = types
-                        .rows
-                        .remove(&oid)
-                        .ok_or_else(|| missing(&oid.to_string()))?;
-                    types.names.remove(&key(&row.as_ref()));
-                    Ok(())
-                }
-            }
-        })
+    #[test]
+    fn the_catalog_of_no_database_has_the_built_in_schemas() {
+        let catalog = PgCatalog::default();
+        assert_eq!(catalog.namespace_by_name("public"), Some(2200));
+        assert_eq!(catalog.namespace_by_name("pg_catalog"), Some(11));
+        assert_eq!(catalog.namespace_name(11).as_deref(), Some("pg_catalog"));
+        assert_eq!(catalog.namespace_by_name("no_such_schema"), None);
+    }
+
+    #[test]
+    fn the_other_searches_give_the_built_in_rows() {
+        let catalog = PgCatalog::default();
+        let int4 = catalog.type_by_oid(23).expect("int4 is a built-in type");
+        assert_eq!(int4.typname, "int4");
+        assert_eq!(
+            catalog.operators_by_name("+").len(),
+            Builtins.operators_by_name("+").len()
+        );
+        assert!(catalog.cast(23, 20).is_some());
+        assert_eq!(catalog.proc_by_oid(1242).expect("boolin").proname, "boolin");
     }
 }

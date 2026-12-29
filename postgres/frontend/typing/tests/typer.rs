@@ -8,7 +8,7 @@ use super::common;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
-use turso_pg_catalog::errcodes;
+use turso_pg_parser::errcodes;
 
 #[test]
 fn arithmetic_operators() {
@@ -228,18 +228,10 @@ fn boolean_expressions() {
     t.expr("b OR t", or(col("b"), col("t")));
     t.expr("b AND 't'", and(col("b"), s("t")));
     t.expr("b AND NULL", and(col("b"), null()));
-    // PostgreSQL keeps both arms here and its planner drops the right arm. Core computes both
-    // arms, so the typer drops it: `SELECT true OR 1 / 0 = 1` then returns true.
-    t.expr_differs(
-        "true OR b",
-        or(tru(), col("b")),
-        "(const 16 -1 0 \"t\") :: 16 -1 0",
-    );
-    t.expr_differs(
-        "false AND b",
-        and(fals(), col("b")),
-        "(const 16 -1 0 \"f\") :: 16 -1 0",
-    );
+    // The typer keeps both arms, as PostgreSQL's parse analysis does. Its planner step drops
+    // the right arm (simplify_bool_arms).
+    t.expr("true OR b", or(tru(), col("b")));
+    t.expr("false AND b", and(fals(), col("b")));
     t.expr("b OR true", or(col("b"), tru()));
     t.expr("b AND 'x'", and(col("b"), s("x")));
     t.expr("b IS TRUE", bool_test(col("b"), BooleanTest::IsTrue));
@@ -621,6 +613,70 @@ fn arrays_and_rows() {
             "=",
             row(vec![col("i4"), col("t")]),
             row(vec![col("t"), col("i4")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, t) < ROW(1, 'x')",
+        op(
+            "<",
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), s("x")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, i8) >= ROW(i8, 2)",
+        op(
+            ">=",
+            row(vec![col("i4"), col("i8")]),
+            row(vec![col("i8"), num("2")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, tc) <= ROW(1, t)",
+        op(
+            "<=",
+            row(vec![col("i4"), col("tc")]),
+            row(vec![num("1"), col("t")]),
+        ),
+    );
+    t.expr(
+        "ROW(t, tc) > ROW(tc, tp)",
+        op(
+            ">",
+            row(vec![col("t"), col("tc")]),
+            row(vec![col("tc"), col("tp")]),
+        ),
+    );
+    t.expr(
+        "ROW(ia, i4) < ROW(ia, 1)",
+        op(
+            "<",
+            row(vec![col("ia"), col("i4")]),
+            row(vec![col("ia"), num("1")]),
+        ),
+    );
+    t.expr(
+        "ROW(i4, t) < ROW(1, 2)",
+        op(
+            "<",
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), num("2")]),
+        ),
+    );
+    t.expr(
+        "ROW(ia, ia) @> ROW(ia, ia)",
+        op(
+            "@>",
+            row(vec![col("ia"), col("ia")]),
+            row(vec![col("ia"), col("ia")]),
+        ),
+    );
+    t.cond(
+        "ROW(i4, t) BETWEEN ROW(1, 'a') AND ROW(2, 'b')",
+        between(
+            row(vec![col("i4"), col("t")]),
+            row(vec![num("1"), s("a")]),
+            row(vec![num("2"), s("b")]),
         ),
     );
     t.expr(
@@ -2063,27 +2119,8 @@ fn refusals() {
         error.message.clone()
     };
     assert_eq!(
-        refused(op(
-            "<",
-            row(vec![col("i4"), col("t")]),
-            row(vec![num("1"), s("x")])
-        )),
-        "row comparisons with <, <=, > and >= are not supported"
-    );
-    assert_eq!(
         refused(call("md5", vec![col("t")])),
         "function md5(text) is not supported"
-    );
-    let error = t
-        .typer_only_sublink(row(vec![col("i4"), col("t")]), &["i8", "vc"])
-        .expect_err("the typer refuses a row on the left of IN (subquery)");
-    let error = dialect_error(&error);
-    assert_eq!(
-        (error.code, error.message.as_str()),
-        (
-            errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "IN of a row with a subquery is not supported"
-        )
     );
     t.done();
 }
@@ -2092,6 +2129,21 @@ fn refusals() {
 fn subquery_comparisons() {
     let t = T::new("subquery_comparisons");
     t.sublink("i4 IN (SELECT i4 FROM t)", col("i4"), &["i4"]);
+    t.sublink(
+        "(i4, t) IN (SELECT i8, vc FROM t)",
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.sublink(
+        "(i2, tc) IN (SELECT n, t FROM t)",
+        row(vec![col("i2"), col("tc")]),
+        &["n", "t"],
+    );
+    t.sublink(
+        "(i4, t) IN (SELECT i4, i4 FROM t)",
+        row(vec![col("i4"), col("t")]),
+        &["i4", "i4"],
+    );
     t.sublink("i4 IN (SELECT i8 FROM t)", col("i4"), &["i8"]);
     t.sublink("i4 IN (SELECT n FROM t)", col("i4"), &["n"]);
     t.sublink("'1' IN (SELECT i4 FROM t)", s("1"), &["i4"]);

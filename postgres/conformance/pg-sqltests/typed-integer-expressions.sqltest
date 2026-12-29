@@ -56,9 +56,8 @@ expect error {
     operator does not exist: integer\[\] \+ integer
 }
 
-# tursopg makes CREATE TABLE AS tables non-STRICT, so their int4 columns accept
-# any value and are not typed.
-@compat-gap "type:int4"
+# A column of a CREATE TABLE AS table has the type of its expression, so an
+# int4 column refuses text and its operators are the integer operators.
 test create-table-as-column-refuses-text {
     CREATE TABLE t AS SELECT 1::int4 AS x;
     INSERT INTO t VALUES ('abc');
@@ -68,12 +67,7 @@ test create-table-as-column-refuses-text {
 expect error {
     invalid input syntax for type integer: "abc"
 }
-expect @tursopg {
-    2
-    1
-}
 
-@compat-gap "type:int4"
 test create-table-as-column-raises-an-error-of-an-integer-operator {
     CREATE TABLE t (n int4);
     INSERT INTO t VALUES (2147483647);
@@ -83,9 +77,6 @@ test create-table-as-column-raises-an-error-of-an-integer-operator {
 @sqlstate 22003
 expect error {
     integer out of range
-}
-expect @tursopg {
-    2147483648
 }
 
 # The query lists an aggregate with a copy of its call, so the operators in
@@ -99,6 +90,7 @@ expect {
     33|40
 }
 
+@compat-gap "syntax:window-function"
 test window-function-of-a-typed-integer-expression {
     CREATE TABLE t (a int4, c int4);
     INSERT INTO t VALUES (1, 10), (2, 20);
@@ -107,6 +99,10 @@ test window-function-of-a-typed-integer-expression {
 expect {
     1|11
     2|33
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
 }
 
 test separators-in-a-bigint-preserve-integer-division {

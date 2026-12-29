@@ -2022,3 +2022,31 @@ test upsert-target-where-subquery-cte {
 expect {
     1|4
 }
+
+# SQLite takes the newest unique index that has as many keys as there are
+# targets, each key a target, so the target (a, b) names the index on (b, b)
+# and the target (b) names no index. PostgreSQL compares sets of columns.
+@cross-check-integrity
+test upsert-target-names-index-with-repeated-key {
+    CREATE TABLE q(a INT PRIMARY KEY, b REAL, UNIQUE (a, b));
+    CREATE UNIQUE INDEX q_bb ON q(b, b);
+    INSERT INTO q VALUES (7, 7.0);
+    INSERT INTO q VALUES (649522, 7.0) ON CONFLICT(a, b) DO UPDATE SET a = 8;
+    SELECT a, b FROM q;
+}
+expect {
+    8|7.0
+}
+expect @js {
+    8|7
+}
+
+@cross-check-integrity
+test upsert-target-with-fewer-columns-than-repeated-key {
+    CREATE TABLE q(a INT PRIMARY KEY, b REAL);
+    CREATE UNIQUE INDEX q_bb ON q(b, b);
+    INSERT INTO q VALUES (1, 7.0) ON CONFLICT(b) DO UPDATE SET a = 9;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}

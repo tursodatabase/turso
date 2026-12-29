@@ -26,17 +26,17 @@
 
 use turso_core::{DialectError, LimboError};
 
-pub(crate) use turso_pg_catalog::errcodes::*;
+pub(crate) use turso_pg_parser::errcodes::*;
 
 /// The result of a function that can report an error softly: PostgreSQL's
 /// `ErrorSaveContext`. A function that returns `Result<SoftResult<T>>`
 /// gives a soft error as the inner `Err`, and an error that PostgreSQL
 /// always raises as the outer `Err`. `pg_input_is_valid` and the `to_reg*`
 /// functions read the inner error and do not raise it.
-pub(super) type SoftResult<T> = std::result::Result<T, LimboError>;
+pub(crate) type SoftResult<T> = std::result::Result<T, LimboError>;
 
 /// An error with the SQLSTATE `code` and the primary message `message`.
-pub(super) fn ereport(code: &'static str, message: impl Into<String>) -> LimboError {
+pub(crate) fn ereport(code: &'static str, message: impl Into<String>) -> LimboError {
     Report::new(code, message).into()
 }
 

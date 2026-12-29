@@ -5,7 +5,9 @@ use crate::ast::{BinOp, Expr, UpsertAction, UpsertClause};
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::error::GenError;
-use crate::generate::foreign_key::{generate_column_value, generate_plain_value};
+use crate::generate::foreign_key::{
+    generate_column_value, generate_plain_value, with_checked_type,
+};
 use crate::generate::stmt::sqlite_may_keep_orphan;
 use crate::generate::typed::stored_literal_table_key;
 use crate::known_gap::KnownGap;
@@ -13,17 +15,21 @@ use crate::schema::{ColumnDef, Table};
 use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
 
-/// Generate an `ON CONFLICT` clause for an INSERT into `table` that sets
-/// `columns`. The conflict target is one of the table's keys. Returns `None`
-/// when the table has no key. While the policy avoids
+/// Generate an `ON CONFLICT` clause for an INSERT of `rows` rows into
+/// `table` that sets `columns`. The conflict target is one of the table's
+/// keys. Returns `None` when the table has no key. While the policy avoids
 /// [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`], the action is DO
 /// NOTHING on a table where SQLite may keep an orphan that DO UPDATE writes.
+/// While the policy avoids
+/// [`KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`], it returns
+/// `None` instead of a DO UPDATE for two or more rows in a transaction.
 #[trace_gen(Origin::Upsert)]
 pub(super) fn generate_upsert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     table: &Table,
     columns: &[String],
+    rows: usize,
 ) -> Result<Option<UpsertClause>, GenError> {
     let policy = generator.policy();
     let config = &policy.insert_config;
@@ -31,12 +37,7 @@ pub(super) fn generate_upsert<C: Capabilities>(
     let Some(target) = ctx.choose(&keys).cloned() else {
         return Ok(None);
     };
-    let settable: Vec<ColumnDef> = table
-        .columns
-        .iter()
-        .filter(|c| !c.data_type.is_array())
-        .cloned()
-        .collect();
+    let settable: Vec<ColumnDef> = table.columns.clone();
     if settable.is_empty() || ctx.gen_bool_with_prob(config.upsert_do_nothing_probability) {
         return Ok(Some(UpsertClause {
             target,
@@ -51,7 +52,13 @@ pub(super) fn generate_upsert<C: Capabilities>(
             action: UpsertAction::Nothing,
         }));
     }
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    if policy.avoids(gap) && rows > 1 && ctx.transaction().is_open() {
+        ctx.record_avoided_gap(gap);
+        return Ok(None);
+    }
     let picked = ctx.subsequence(&settable, 1..=config.upsert_max_set_clauses.max(1));
+    // `excluded` holds values that passed the type checks of the columns.
     let mut sets = Vec::with_capacity(picked.len());
     for column in &picked {
         let value = if columns.contains(&column.name)
@@ -60,6 +67,7 @@ pub(super) fn generate_upsert<C: Capabilities>(
             Expr::column_ref(ctx, Some("excluded".to_string()), column.name.clone())
         } else {
             let lit = generate_column_value(generator, ctx, table, column);
+            let lit = with_checked_type(ctx, policy, table, column, lit);
             ctx.remember_stored_literal(
                 &stored_literal_table_key(generator.policy(), table),
                 &column.name,

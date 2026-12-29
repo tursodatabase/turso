@@ -7,6 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use turso_pg_parser::pg_query;
 
 #[derive(Default, Serialize)]
 pub struct Summary {
