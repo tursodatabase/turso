@@ -866,7 +866,8 @@ fn composite_to_jsonb<'a>(
 fn jsonb_object(call: &Call<'_>) -> Result<Value> {
     let in_array = getarg_arraytype(call, 0);
     check_pairs_array(in_array)?;
-    let pairs = (0..in_array.nitems() / 2).map(|i| (in_array.get(i * 2), in_array.get(i * 2 + 1)));
+    let mut elements = in_array.iter();
+    let pairs = std::iter::from_fn(|| Some((elements.next()?, elements.next()?)));
     jsonb_object_of_pairs(pairs)
 }
 

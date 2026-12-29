@@ -11,13 +11,13 @@
 //! byte 0        the form of the elements:
 //!                 0            no element is stored: the array is empty,
 //!                              or all its elements are NULL
-//!                 1, 2, 4, 8   integers of that many bytes
+//!                 1, 3, 5, 7   integers of 1, 2, 4 or 8 bytes, with a sign
+//!                 2, 4, 6      integers of 1, 2 or 4 bytes, without a sign
+//!                 8            floats of 4 bytes
 //!                 9            floats of 8 bytes
 //!                 10           texts
 //!                 11           blobs
-//!                 12           mixed: each element starts with a byte that
-//!                              says what it is (1 integer of 8 bytes,
-//!                              2 float, 3 text, 4 blob)
+//!                 12           blobs that all have the same length
 //! byte 1        the number of dimensions, 0 to 6, and the bit 0x80 when
 //!               the array has a null bitmap
 //! bytes 2..6    the pg_type oid of the elements
@@ -26,28 +26,67 @@
 //! then          the null bitmap, if any: one bit for each element, in
 //!               bytes of 8 elements, lowest bit first. A set bit means
 //!               that the element is not NULL.
-//! then          the elements, in the order of storage (the last subscript
-//!               varies fastest):
-//!                 forms 1 to 9     one slot of the width of the form for
-//!                                  each element. A NULL has a slot of
-//!                                  zeros.
-//!                 forms 10 to 12   for each element the offset of its end
+//! then          the elements that are not NULL, in the order of storage
+//!               (the last subscript varies fastest). A NULL has only its
+//!               bit in the null bitmap.
+//!                 forms 1 to 9     each element in the width of the form
+//!                 forms 10 and 11  for each element the offset of its end
 //!                                  (4 bytes), then the bytes of all the
 //!                                  elements. Offsets count from the first
-//!                                  byte after the offsets. A NULL has no
-//!                                  bytes.
+//!                                  byte after the offsets.
+//!                 form 12          the length of each element (4 bytes),
+//!                                  then the elements
 //! ```
 //!
 //! An element is the value of its type in the stored form of that type: an
 //! integer, a float, a text or a blob. The blob of an array says which, so
-//! that code can read an array without the catalog. The integers of one
-//! array all have the smallest width that holds each of them. The mixed
-//! form is for a type whose values do not all have the same form.
+//! that code can read an array without the catalog. The values of one array
+//! decide its form:
+//! - Integers have the first form from 1 to 7 that holds all of them.
+//! - Floats have the form 8 when that changes no bit of an element, which is
+//!   so for each `float4`.
+//! - Blobs have the form 12 when they all have the same length.
 //!
-//! Reading the element at a position takes the same time for each position
-//! and each form. [ArrayType] reads an array in place, and gives each
-//! element as an [ArrayElement], which borrows the bytes of a text or a
-//! blob.
+//! [ArrayType] reads an array in place, and gives each element as an
+//! [ArrayElement], which borrows the bytes of a text or a blob. In an array
+//! with no null bitmap it finds each element in one step. With a null bitmap
+//! it counts the bits before the element, 64 in one step, so code that reads
+//! many elements uses [ArrayType::iter].
+//!
+//! # Why this is not PostgreSQL's `ArrayType`
+//!
+//! PostgreSQL stores `ndim`, `dataoffset` and `elemtype` (4 bytes each), the
+//! dimensions, the null bitmap and then the elements. Each element has the
+//! `typlen` and the `typalign` of its type: an integer has its full width, a
+//! text has a varlena header of 4 bytes and alignment padding, and a NULL has
+//! no bytes.
+//!
+//! The bytes of an array of 1000 elements, without the varlena header:
+//!
+//! | Array | Here | PostgreSQL |
+//! |-------|------|------------|
+//! | `int4[]`, each element 0 to 99 | 1014 | 4020 |
+//! | `int8[]`, each element 0 to 99 | 1014 | 8020 |
+//! | `text[]`, 5 bytes in each element | 9014 | 12020 |
+//! | `float8[]`, values that a `float4` does not hold | 8014 | 8020 |
+//! | `uuid[]` | 16018 | 16020 |
+//! | `float4[]` | 4014 | 4020 |
+//! | `int4[]`, large integers, 900 of the elements are NULL | 539 | 548 |
+//! | `text[]`, 5 bytes in each element, 900 of the elements are NULL | 1039 | 1348 |
+//!
+//! The advantages:
+//! - An array of small integers is up to 8 times smaller.
+//! - `a[500]` of a `text[]`, or of an array with a NULL, does not read the
+//!   elements before it. PostgreSQL walks over the 499 elements.
+//! - Code reads an array without the pg_type row of its element type.
+//!
+//! The costs:
+//! - The size of an element depends on the other elements: one large integer
+//!   makes each integer of the array wide.
+//! - A `name` of more than 60 bytes takes up to 3 bytes more in a `name[]`.
+//!   PostgreSQL has 64 bytes for each `name`.
+//!
+//! # NULLs and limits
 //!
 //! The null bitmap is PostgreSQL's: an array can have one and no NULL
 //! element. Each function here gives its result a bitmap exactly when the C
@@ -1363,11 +1402,15 @@ fn array_unnest(call: &Call<'_>) -> Result<Rows> {
     // The rows live longer than the call, so they own the bytes.
     let bytes = getarg_arraytype(call, 0).as_bytes().to_vec();
     let numelems = ArrayType::from_bytes(&bytes).nitems();
-    Ok(Box::new((0..numelems).map(
-        move |nextelem| -> Result<Vec<Value>> {
-            Ok(vec![ArrayType::from_bytes(&bytes).get(nextelem).to_value()])
-        },
-    )))
+    // It takes time to find a place in an array with NULLs, so this reads
+    // many elements from each place.
+    const CHUNK: usize = 1000;
+    let elements = (0..numelems).step_by(CHUNK).flat_map(move |start| {
+        let elements = ArrayType::from_bytes(&bytes).iter().skip(start);
+        let chunk: Vec<Value> = elements.take(CHUNK).map(ArrayElement::to_value).collect();
+        chunk
+    });
+    Ok(Box::new(elements.map(|element| Ok(vec![element]))))
 }
 
 /// `array_remove`: the array without the elements that are equal to the
@@ -1614,6 +1657,9 @@ pub(crate) fn array_get_slice(
     let span = &span[..ndim];
     let nitems = array_get_n_items(span)? as usize;
 
+    // The elements of the slice have rising positions in the array.
+    let mut elements = array.iter();
+    let mut next = 0;
     // The result has a null bitmap when the array has one, also when the
     // slice has no NULL element.
     form::encode(
@@ -1621,13 +1667,16 @@ pub(crate) fn array_get_slice(
         span,
         &[1; MAXDIM][..ndim],
         array.hasnull(),
-        (0..nitems).map(|i| {
+        (0..nitems).map(move |i| {
             // The subscripts of the element in the array.
             let mut indx = subscripts_of(i, span);
             for d in 0..ndim {
                 indx[d] += lower[d];
             }
-            array.get(array_get_offset(dim, lb, &indx[..ndim]) as usize)
+            let position = array_get_offset(dim, lb, &indx[..ndim]) as usize;
+            let element = elements.nth(position - next);
+            next = position + 1;
+            element.expect("a position in the array")
         }),
     )
 }
@@ -1735,18 +1784,22 @@ pub(super) fn array_set_element(
     } else {
         (array_get_offset(dim, lb, indx) as usize, 0)
     };
+    let mut old = array.iter();
     form::encode(
         elemtype,
         dim,
         lb,
         newhasnulls,
-        (0..newnitems).map(|i| {
-            if i == offset {
-                value
-            } else if i >= oldstart && i - oldstart < oldnitems {
-                array.get(i - oldstart)
+        (0..newnitems).map(move |i| {
+            let element = if i >= oldstart && i - oldstart < oldnitems {
+                old.next().expect("the array has this element")
             } else {
                 ArrayElement::Null
+            };
+            if i == offset {
+                value
+            } else {
+                element
             }
         }),
     )
