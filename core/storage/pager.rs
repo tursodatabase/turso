@@ -225,19 +225,19 @@ mod page_inner {
             unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
         }
 
-        /// The position where page content starts. It's 100 for page 1 
+        /// The position where page content starts. It's 100 for page 1
         /// (database file header is 100 bytes), 0 for all other pages.
-        /// Ruled out Ideas: Derived from `id` rather than stored cause keeping a separate 
-        /// field requires an `id`/`header_offset` pair that is updated atomically 
-        /// together, which is a correctness hazard under concurrent readers (a reader 
-        /// can observe `id = new` with `header_offset = old`). More often than not the 
-        /// page won't be page 1 and so the branch predictor won't have trouble predicting 
+        /// Ruled out Ideas: Derived from `id` rather than stored cause keeping a separate
+        /// field requires an `id`/`header_offset` pair that is updated atomically
+        /// together, which is a correctness hazard under concurrent readers (a reader
+        /// can observe `id = new` with `header_offset = old`). More often than not the
+        /// page won't be page 1 and so the branch predictor won't have trouble predicting
         /// that outcome and so a "header_offset" field as a cached value isn't necessary
         /// and risk staleness for no reason, plus the compiler usually elides such branches with
-        /// branchless instructions. 
+        /// branchless instructions.
         #[inline(always)]
         pub fn offset(&self) -> usize {
-            Self::header_offset_of(self.id()) 
+            Self::header_offset_of(self.id())
         }
 
         #[inline]
@@ -253,7 +253,7 @@ mod page_inner {
         #[inline]
         const fn header_offset_of(id: usize) -> usize {
             if id == 1 {
-                DatabaseHeader::SIZE 
+                DatabaseHeader::SIZE
             } else {
                 0
             }
@@ -3349,7 +3349,6 @@ impl Pager {
 
         (page_size.get() as usize) - (reserved_space as usize)
     }
-
 
     pub(crate) fn db_initialized(&self) -> bool {
         self.shared.initialized()
@@ -6795,36 +6794,36 @@ impl CreateBTreeFlags {
 }
 
 /*
-** The pointer map is a lookup table that identifies the parent page for
-** each child page in the database file.  The parent page is the page that
-** contains a pointer to the child.  Every page in the database contains
-** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
-** and a 4 byte parent page number.
-**
-** The PTRMAP_XXX identifiers below are the valid types.
-**
-** The purpose of the pointer map is to facilitate moving pages from one
-** position in the file to another as part of autovacuum.  When a page
-** is moved, the pointer in its parent must be updated to point to the
-** new location.  The pointer map is used to locate the parent page quickly.
-**
-** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
-**                  used in this case.
-**
-** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
-**                  is not used in this case.
-**
-** PTRMAP_OVERFLOW1: The database page is the first page in a list of
-**                   overflow pages. The page number identifies the page that
-**                   contains the cell with a pointer to this overflow page.
-**
-** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
-**                   overflow pages. The page-number identifies the previous
-**                   page in the overflow page list.
-**
-** PTRMAP_BTREE: The database page is a non-root btree page. The page number
-**               identifies the parent page in the btree.
-*/
+ ** The pointer map is a lookup table that identifies the parent page for
+ ** each child page in the database file.  The parent page is the page that
+ ** contains a pointer to the child.  Every page in the database contains
+ ** 0 or 1 parent pages. Each pointer map entry consists of a single byte 'type'
+ ** and a 4 byte parent page number.
+ **
+ ** The PTRMAP_XXX identifiers below are the valid types.
+ **
+ ** The purpose of the pointer map is to facilitate moving pages from one
+ ** position in the file to another as part of autovacuum.  When a page
+ ** is moved, the pointer in its parent must be updated to point to the
+ ** new location.  The pointer map is used to locate the parent page quickly.
+ **
+ ** PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not
+ **                  used in this case.
+ **
+ ** PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number
+ **                  is not used in this case.
+ **
+ ** PTRMAP_OVERFLOW1: The database page is the first page in a list of
+ **                   overflow pages. The page number identifies the page that
+ **                   contains the cell with a pointer to this overflow page.
+ **
+ ** PTRMAP_OVERFLOW2: The database page is the second or later page in a list of
+ **                   overflow pages. The page-number identifies the previous
+ **                   page in the overflow page list.
+ **
+ ** PTRMAP_BTREE: The database page is a non-root btree page. The page number
+ **               identifies the parent page in the btree.
+ */
 #[cfg(feature = "autovacuum")]
 pub(crate) mod ptrmap {
     #[allow(unused_imports)]
