@@ -29,6 +29,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         frame_offset_evaluation: FrameOffsetEvaluation::ByDialect,
         window_argument_evaluation: WindowArgumentEvaluation::WhenRead,
         rejects_scalar_subquery_with_several_rows: true,
+        and_with_false_operand_is_zero: false,
     },
     values: ValueFacts {
         nan_is_a_value: true,

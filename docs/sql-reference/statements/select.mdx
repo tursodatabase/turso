@@ -381,7 +381,7 @@ SELECT name, salary FROM employees ORDER BY 2 DESC;
 SELECT name, salary * 12 AS annual FROM employees ORDER BY annual DESC;
 ```
 
-As in SQLite, a column position is an integer literal that fits in 32 bits, such as `2` or `0x2`. Unary signs and parentheses around it do not change that: `ORDER BY +(2)` sorts by the second column, and `ORDER BY -(2)` is an error. Another constant, such as `2.0`, is not a position. It has the same value in each row, so it does not change the order. GROUP BY reads a position in the same way. The PostgreSQL frontend refuses a position with a sign.
+As in SQLite, a column position is an integer literal that fits in 32 bits, such as `2` or `0x2`. Unary signs and parentheses around it do not change that: `ORDER BY +(2)` sorts by the second column, and `ORDER BY -(2)` is an error. Another constant, such as `2.0`, is not a position. It has the same value in each row, so it does not change the order. As SQLite's parser builds it, an AND is the integer 0 when an operand is the integer 0, the `false` of `x IN ()` or such an AND, and no operand calls a function. So `ORDER BY a AND 0` is the position 0, which is an error, and `ORDER BY abs(a) AND 0` is a constant. As in SQLite's parser, a call under COLLATE, in the bounds of BETWEEN, or after the first value of a row value does not count, so `ORDER BY 0 AND (abs(a) COLLATE nocase)` is the position 0 too. GROUP BY reads a position in the same way. The PostgreSQL frontend refuses a position with a sign.
 
 ### NULLS FIRST / NULLS LAST
 

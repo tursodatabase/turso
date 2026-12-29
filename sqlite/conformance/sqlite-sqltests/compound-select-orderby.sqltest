@@ -1972,3 +1972,105 @@ test compound-order-by-out-of-range-position-names-the-first-term {
 expect error {
     1st ORDER BY term out of range - should be between 1 and 2
 }
+
+# As SQLite's parser builds an AND (sqlite3ExprAnd), an AND with an operand
+# that is the integer 0 or the FALSE of `x IN ()`, and no function call, is
+# the integer 0. So such a term is the column position 0, also under a sign.
+test compound-order-by-and-with-a-false-operand-is-position-zero {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2);
+    SELECT a AND false, a FROM t UNION ALL SELECT 9, 0 ORDER BY a AND (b IN ());
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 2
+}
+
+test compound-order-by-and-with-a-zero-operand-under-a-sign-is-position-zero {
+    CREATE TABLE t(a, b);
+    SELECT a, b FROM t UNION ALL SELECT 9, 0 ORDER BY 2, -(a AND 0);
+}
+expect error {
+    2nd ORDER BY term out of range - should be between 1 and 2
+}
+
+# Inside a larger term, such an AND is the integer 0 too, so `a+(b AND 0)`
+# is the result column `a+0`. An AND whose operand calls a function, or is
+# `false` as written, stays an AND.
+test compound-order-by-and-with-a-zero-operand-inside-a-term {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2);
+    SELECT a+0, b FROM t UNION ALL SELECT 2, 0 ORDER BY a+(b AND 0);
+}
+expect {
+    1|2
+    2|0
+    3|1
+}
+
+test compound-order-by-and-that-calls-a-function-or-reads-false-is-no-position {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2);
+    SELECT abs(a) AND 0, a FROM t UNION ALL SELECT 9, 0 ORDER BY abs(a) AND 0, 2;
+    SELECT a AND false, a FROM t UNION ALL SELECT 9, 0 ORDER BY a AND false, 2;
+}
+expect {
+    0|1
+    0|3
+    9|0
+    0|1
+    0|3
+    9|0
+}
+
+
+# The parser builds such an AND before the IN rule of parse.y reads the
+# list, so `b IN (a AND 0)` has one constant value and is `b = +0`, in the
+# result column and in the term. So the term matches the column. With a
+# second value, both stay IN lists and match too.
+test compound-order-by-in-list-with-an-and-that-is-zero {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 0), (2, 5);
+    SELECT a, b IN (a AND 0) FROM t UNION ALL SELECT 3, 4 ORDER BY b IN (a AND 0);
+    SELECT a, b IN (a AND 0, 1) FROM t UNION ALL SELECT 3, 4 ORDER BY b IN (a AND 0, 1);
+}
+expect {
+    2|0
+    1|1
+    3|4
+    2|0
+    1|1
+    3|4
+}
+
+test compound-order-by-in-list-with-an-and-that-is-zero-in-a-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 0), (2, 5);
+    CREATE VIEW v AS SELECT a, b IN (a AND 0) FROM t UNION ALL SELECT 3, 4 ORDER BY b IN (a AND 0);
+    SELECT * FROM v;
+}
+expect {
+    2|0
+    1|1
+    3|4
+}
+
+# The parser builds such an AND as the integer 0 before the IN rule reads the
+# lists after it. So `a IN (5)` is no IN list of the result column, and the
+# rule of `b IN ("q")` stays that of a name, as in the term.
+@backend cli
+@setup dqs_dml_on
+test compound-order-by-in-list-after-an-and-that-is-zero {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (5, 'q'), (1, 'x');
+    SELECT a, (a IN (5) AND 0) + (b IN ("q")) FROM t UNION ALL SELECT 3, 4 ORDER BY (a IN (5) AND 0) + (b IN ("q"));
+    CREATE VIEW v AS SELECT a, (a IN (5) AND 0) + (b IN ("q")) AS k FROM t UNION ALL SELECT 3, 4 ORDER BY (a IN (5) AND 0) + (b IN ("q"));
+    SELECT * FROM v;
+}
+expect {
+    1|0
+    5|1
+    3|4
+    1|0
+    5|1
+    3|4
+}

@@ -1023,3 +1023,87 @@ expect {
     1|-10
     3|-5
 }
+
+# As SQLite's parser builds an AND (sqlite3ExprAnd), an AND with an operand
+# that is the integer 0, the FALSE of `x IN ()` or such an AND, and no
+# function call, is the integer 0, so the term is the position 0.
+test orderby_and_with_a_zero_operand_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t ORDER BY (a AND 0);
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test groupby_and_with_a_false_operand_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t GROUP BY a AND (b AND (b IN ()));
+}
+expect error {
+    1st GROUP BY term out of range - should be between 1 and 1
+}
+
+# An operand that calls a function, a word `false`, a sign or a digit
+# separator keeps the AND, which is the same constant in each row.
+test orderby_and_without_a_false_operand_for_the_parser_is_no_position {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2);
+    SELECT a FROM t ORDER BY abs(a) AND 0, a;
+    SELECT a FROM t ORDER BY a AND false, a;
+    SELECT a FROM t ORDER BY a AND -0, a;
+    SELECT a FROM t ORDER BY a AND 0_0, a;
+}
+expect {
+    1
+    3
+    1
+    3
+    1
+    3
+    1
+    3
+}
+
+
+# SQLite's parser gives a node the flag of a function call (EP_HasFunc) of
+# its operands, but a COLLATE takes none from its operand, BETWEEN only that
+# of its left operand, and a row value only that of its first value. So such
+# an AND with a call only in those places is the integer 0.
+test orderby_and_with_a_call_under_collate_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t ORDER BY 0 AND (abs(a) COLLATE nocase);
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test orderby_and_with_a_call_in_the_bounds_of_between_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t ORDER BY 0 AND (a BETWEEN abs(b) AND 5);
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test orderby_and_with_a_call_after_the_first_value_of_a_row_value_is_position_zero {
+    CREATE TABLE t(a, b);
+    SELECT a FROM t ORDER BY 0 AND ((a, abs(b)) = (1, 2));
+}
+expect error {
+    1st ORDER BY term out of range - should be between 1 and 1
+}
+
+test orderby_and_with_a_call_in_the_left_operand_of_between_or_the_first_value_is_no_position {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (3, 1), (1, 2), (2, 3);
+    SELECT a FROM t ORDER BY 0 AND (abs(a) BETWEEN 1 AND 5), a;
+    SELECT a FROM t ORDER BY 0 AND ((abs(a), b) = (1, 2)), a;
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+    3
+}

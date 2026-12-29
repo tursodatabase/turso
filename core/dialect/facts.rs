@@ -108,6 +108,13 @@ pub struct QueryFacts {
     /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
     /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
     pub rejects_scalar_subquery_with_several_rows: bool,
+
+    /// Whether the parser builds an AND with an operand that is false for it, such as
+    /// `a AND 0`, as the integer 0, which a term of ORDER BY or GROUP BY then reads as the
+    /// column position 0. Example: `SELECT a FROM t ORDER BY a AND 0` fails in SQLite: "1st
+    /// ORDER BY term out of range - should be between 1 and 1". PostgreSQL fails with 42804,
+    /// because an operand of AND is an integer.
+    pub and_with_false_operand_is_zero: bool,
 }
 
 /// What values exist, and when they are computed.
@@ -296,6 +303,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
         window_argument_evaluation: WindowArgumentEvaluation::EachRow,
         rejects_scalar_subquery_with_several_rows: false,
+        and_with_false_operand_is_zero: true,
     },
     values: ValueFacts {
         nan_is_a_value: false,
