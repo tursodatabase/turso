@@ -40,7 +40,7 @@ pub enum IoKind {
 }
 
 impl IoKind {
-    pub fn create(self) -> Result<Arc<dyn IO>> {
+    pub(crate) fn create(self) -> Result<Arc<dyn IO>> {
         Ok(match self {
             IoKind::Yield => Arc::new(turso_core::MemoryYieldIO::new()),
             IoKind::Platform => {
@@ -51,16 +51,16 @@ impl IoKind {
 }
 
 /// What a task produced: rows (the columns of a row joined by `|`), or an error message.
-pub type Output = std::result::Result<Vec<String>, String>;
+pub(crate) type Output = std::result::Result<Vec<String>, String>;
 
-pub enum Poll {
+pub(crate) enum Poll {
     Pending,
     Ready(Output),
 }
 
 /// The IO of one client: the sync engine queue (HTTP and whole-file reads and writes) and
 /// the database IO.
-pub struct ClientIo {
+struct ClientIo {
     sync: Arc<Sync>,
     core_io: Arc<dyn IO>,
     port: u16,
@@ -138,10 +138,10 @@ fn local_path(path: &str) -> String {
 }
 
 /// A sync client: a local database that syncs with the server.
-pub struct Client {
-    pub path: String,
+pub(crate) struct Client {
+    pub(crate) path: String,
     /// The connections do not check the sync busy gate of the SDK.
-    pub ungated: bool,
+    pub(crate) ungated: bool,
     io: Arc<ClientIo>,
 }
 
@@ -149,7 +149,7 @@ impl Client {
     /// Creates the local database (or opens it, if its files exist) and bootstraps it from
     /// the server. `core_io` holds the database files: give the same IO to open the client
     /// again.
-    pub fn open(
+    pub(crate) fn open(
         path: &str,
         name: &str,
         port: u16,
@@ -200,7 +200,7 @@ impl Client {
     }
 
     /// Opens a new connection to the local database.
-    pub fn connect(&self) -> Result<Arc<TursoConnection>> {
+    pub(crate) fn connect(&self) -> Result<Arc<TursoConnection>> {
         let op = if self.ungated {
             self.io.sync.connect_ungated()
         } else {
@@ -212,7 +212,7 @@ impl Client {
         }
     }
 
-    pub fn operation(&self, steps: &[SyncStep]) -> Task {
+    pub(crate) fn operation(&self, steps: &[SyncStep]) -> Task {
         Task::Sync(SyncTask {
             io: self.io.clone(),
             plan: steps.iter().copied().collect(),
@@ -243,20 +243,20 @@ fn sdk_error(error: TursoError) -> anyhow::Error {
 
 /// One sync engine call of a client operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncStep {
+pub(crate) enum SyncStep {
     Push,
     /// `wait_changes`, then `apply_changes` if the server has changes.
     Pull,
     Checkpoint,
 }
 
-pub enum Task {
+pub(crate) enum Task {
     Sync(SyncTask),
     Statements(StatementTask),
 }
 
 impl Task {
-    pub fn statements(connection: Arc<TursoConnection>, sql: &str) -> Task {
+    pub(crate) fn statements(connection: Arc<TursoConnection>, sql: &str) -> Task {
         Task::Statements(StatementTask {
             connection,
             sql: sql.to_string(),
@@ -267,7 +267,7 @@ impl Task {
         })
     }
 
-    pub fn poll(&mut self) -> Poll {
+    pub(crate) fn poll(&mut self) -> Poll {
         let result = match self {
             Task::Sync(task) => task.poll(),
             Task::Statements(task) => task.poll(),
@@ -285,7 +285,7 @@ impl Task {
     }
 }
 
-pub struct SyncTask {
+pub(crate) struct SyncTask {
     io: Arc<ClientIo>,
     plan: VecDeque<SyncStep>,
     current: Option<(SyncStep, Box<TursoDatabaseAsyncOperation>)>,
@@ -340,7 +340,7 @@ impl SyncTask {
     }
 }
 
-pub struct StatementTask {
+pub(crate) struct StatementTask {
     connection: Arc<TursoConnection>,
     sql: String,
     /// Start of the SQL that is not prepared yet.

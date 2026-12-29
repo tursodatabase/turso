@@ -33,6 +33,7 @@ unsafe impl Send for ArenaBuffer {}
 crate::assert::assert_send_sync!(ArenaBuffer);
 
 impl ArenaBuffer {
+    #[turso_macros::spec(requires: len <= arena.slot_size)]
     fn new(arena: Arc<Arena>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
         ArenaBuffer {
             arena,
@@ -56,7 +57,7 @@ impl ArenaBuffer {
 
     /// The requested size of the allocation, the actual size of the underlying buffer is rounded up to
     /// the arena's slot_size (and in practice is always `<= slot_size` for pooled buffers).
-    pub const fn logical_len(&self) -> usize {
+    pub(crate) const fn logical_len(&self) -> usize {
         self.len
     }
     pub fn as_slice(&self) -> &[u8] {
@@ -127,7 +128,7 @@ impl BufferPool {
     /// 3MB Default size for each `Arena`. Any higher and
     /// it will fail to register the second arena with io_uring due
     /// to `RL_MEMLOCK` limit for un-privileged processes being 8MB total.
-    pub const DEFAULT_ARENA_SIZE: usize = 3 * 1024 * 1024;
+    pub(crate) const DEFAULT_ARENA_SIZE: usize = 3 * 1024 * 1024;
     /// 1MB size For testing/CI
     pub const TEST_ARENA_SIZE: usize = 1024 * 1024;
     /// 4KB default page_size
@@ -169,7 +170,7 @@ impl BufferPool {
     /// Request a `Buffer` the size of the `db_page_size`, as
     /// [`BufferPool::get_page`] does, with all its bytes set to zero.
     #[inline]
-    pub fn get_zeroed_page(&self) -> Buffer {
+    pub(super) fn get_zeroed_page(&self) -> Buffer {
         let inner = self.inner_mut();
         inner.get_zeroed_db_page_buffer()
     }
@@ -185,7 +186,7 @@ impl BufferPool {
     /// Request a `Buffer` for a WAL frame, as [`BufferPool::get_wal_frame`]
     /// does, that holds `header` and then `page`.
     #[inline]
-    pub fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
+    pub(super) fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
         let inner = self.inner_mut();
         inner.get_wal_frame_buffer_from(header, page)
     }
@@ -247,7 +248,7 @@ impl BufferPool {
 
 impl PoolInner {
     #[inline]
-    pub fn get_db_page_size(&self) -> usize {
+    fn get_db_page_size(&self) -> usize {
         *(self
             .db_page_size
             .get()
@@ -464,7 +465,7 @@ impl Arena {
     }
 
     /// Allocate a `Buffer` large enough for logical length `size`.
-    pub fn try_alloc(arena: &Arc<Arena>, size: usize) -> Option<Buffer> {
+    fn try_alloc(arena: &Arc<Arena>, size: usize) -> Option<Buffer> {
         if size > arena.slot_size {
             // The buffer pool only supports single-slot allocations. Larger requests fall back to
             // temporary heap buffers via the caller.
@@ -493,7 +494,7 @@ impl Arena {
     }
 
     /// Mark all relevant slots that include `size` starting at `slot_idx` as free.
-    pub fn free(&self, slot_idx: u32, size: usize) {
+    fn free(&self, slot_idx: u32, size: usize) {
         turso_assert!(
             size <= self.slot_size,
             "pooled buffers must not exceed one slot"
@@ -548,7 +549,7 @@ mod arena {
     }
 
     #[cfg(target_os = "linux")]
-    pub unsafe fn advise_huge_pages(ptr: *mut c_void, len: usize) {
+    pub(super) unsafe fn advise_huge_pages(ptr: *mut c_void, len: usize) {
         libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
     }
 

@@ -15,22 +15,22 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Convert a Tcl test file content to the .sqltest format
-pub fn convert(content: &str, source_file: &str) -> ConversionResult {
+pub(crate) fn convert(content: &str, source_file: &str) -> ConversionResult {
     let parser = TclParser::new(content, source_file);
     parser.parse()
 }
 
 /// A single output file with its content and test count
-pub struct OutputFile {
-    pub content: String,
-    pub test_count: usize,
+pub(crate) struct OutputFile {
+    pub(crate) content: String,
+    pub(crate) test_count: usize,
 }
 
 /// Output from generating sqltest files - may produce multiple files
 pub struct GeneratedOutput {
     /// Map of filename suffix to output content
     /// e.g., "memory" -> content, "small" -> content, "" -> content (default)
-    pub files: HashMap<String, OutputFile>,
+    pub(crate) files: HashMap<String, OutputFile>,
     /// Total test count
     pub total_tests: usize,
 }
@@ -78,7 +78,7 @@ fn get_db_declaration(db_key: &str, has_ddl: bool) -> String {
 
 /// Generate the .sqltest output from parsed tests
 /// Returns separate outputs for each database type
-pub fn generate_sqltest(result: &ConversionResult) -> GeneratedOutput {
+pub(crate) fn generate_sqltest(result: &ConversionResult) -> GeneratedOutput {
     // Group tests by database
     let mut groups: HashMap<String, Vec<&TclTest>> = HashMap::new();
 

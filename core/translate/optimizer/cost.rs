@@ -16,7 +16,7 @@ use super::cost_params::CostModelParams;
 pub struct Cost(pub f64);
 
 /// Count the operations needed to check one `WHERE` expression.
-pub fn where_expr_steps(expr: &ast::Expr) -> usize {
+pub(super) fn where_expr_steps(expr: &ast::Expr) -> usize {
     let mut steps = 0;
     walk_expr(expr, &mut |expr| {
         steps += where_node_steps(expr);
@@ -26,7 +26,7 @@ pub fn where_expr_steps(expr: &ast::Expr) -> usize {
     steps.max(1)
 }
 
-pub fn where_node_steps(expr: &ast::Expr) -> usize {
+fn where_node_steps(expr: &ast::Expr) -> usize {
     match expr {
         ast::Expr::Between {
             lhs: _lhs,
@@ -78,20 +78,20 @@ impl std::ops::Deref for Cost {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexInfo {
-    pub unique: bool,
-    pub column_count: usize,
+    pub(super) unique: bool,
+    pub(super) column_count: usize,
     /// Whether the index satisfies the query without table lookups.
     /// True for genuinely covering indexes and for multi-index branches
     /// that only harvest rowids into a RowSet.
-    pub covering: bool,
+    pub(super) covering: bool,
     /// Estimated rows per index leaf page, derived from the column count
     /// ratio between the index and its parent table.
-    pub rows_per_leaf_page: f64,
+    pub(super) rows_per_leaf_page: f64,
 }
 
 /// Estimate rows per index leaf page based on the index/table width ratio.
 /// Narrower indexes have smaller entries, fitting more rows per page.
-pub fn index_leaf_rows_per_page(
+fn index_leaf_rows_per_page(
     index_column_count: usize,
     table_column_count: usize,
     has_rowid_alias: bool,
@@ -105,7 +105,7 @@ pub fn index_leaf_rows_per_page(
 }
 
 /// Compute `rows_per_leaf_page` for an index on the given table.
-pub fn rows_per_leaf_page_for_index(
+pub(super) fn rows_per_leaf_page_for_index(
     index_column_count: usize,
     rhs_table: &JoinedTable,
     rows_per_table_page: f64,
@@ -187,7 +187,7 @@ pub(super) fn estimate_btree_depth(row_count: f64, rows_per_page: f64) -> f64 {
 /// * `input_cardinality` - Number of searches, usually one per outer row
 /// * `rows_per_seek` - Expected rows returned per seek (1 for point lookup, more for range)
 /// * `params` - Cost model parameters
-pub fn estimate_index_cost(
+pub(super) fn estimate_index_cost(
     base_row_count: f64,
     tree_depth: f64,
     index_info: IndexInfo,
@@ -260,7 +260,7 @@ pub fn estimate_index_cost(
     Cost((io_cost + cpu_cost - params.index_bonus).max(0.001))
 }
 
-pub(crate) fn is_unique_point_lookup(
+fn is_unique_point_lookup(
     index_info: IndexInfo,
     usable_constraint_refs: &[RangeConstraintRef],
 ) -> bool {
@@ -284,7 +284,7 @@ pub(crate) fn is_unique_point_lookup(
 /// A rowid search is unique when `index` is `None` and a plain `=` constrains the rowid.
 /// A secondary-index search is unique only when `=` constrains every column of a unique index.
 /// `IS` does not qualify because a unique index can contain many `NULL` values.
-pub(crate) fn index_access_is_unique_point_lookup(
+pub(super) fn index_access_is_unique_point_lookup(
     index: Option<&Index>,
     usable_constraint_refs: &[RangeConstraintRef],
 ) -> bool {
@@ -306,14 +306,14 @@ pub(crate) fn index_access_is_unique_point_lookup(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RowCountEstimate {
+pub(crate) enum RowCountEstimate {
     HardcodedFallback(f64),
     AnalyzeStats(f64),
 }
 
 impl RowCountEstimate {
     /// Create a hardcoded fallback using the given params.
-    pub fn hardcoded_fallback(params: &CostModelParams) -> Self {
+    pub(super) fn hardcoded_fallback(params: &CostModelParams) -> Self {
         RowCountEstimate::HardcodedFallback(params.rows_per_table_fallback)
     }
 }
@@ -333,12 +333,12 @@ impl std::ops::Deref for RowCountEstimate {
 /// Uses sqlite_stat1 histogram data for row estimates when available,
 /// otherwise falls through to heuristic selectivity multipliers.
 pub struct AnalyzeCtx<'a> {
-    pub rhs_table: &'a JoinedTable,
+    pub(super) rhs_table: &'a JoinedTable,
     pub index: Option<&'a Arc<Index>>,
-    pub stats: &'a AnalyzeStats,
+    pub(super) stats: &'a AnalyzeStats,
 }
 
-pub(crate) fn estimate_rows_per_seek(
+pub(super) fn estimate_rows_per_seek(
     index_info: IndexInfo,
     constraints: &[Constraint],
     usable_constraint_refs: &[RangeConstraintRef],
@@ -576,9 +576,9 @@ fn estimate_rows_from_analyze_stats(
 pub struct TableRows {
     pub rows: RowCountEstimate,
     /// [estimate_btree_depth] of `rows` and `rows_per_table_page`.
-    pub btree_depth: f64,
+    pub(super) btree_depth: f64,
     /// [estimate_sort_cpu_cost] of `rows`.
-    pub sort_cpu_cost: Cost,
+    pub(super) sort_cpu_cost: Cost,
 }
 
 impl TableRows {
@@ -593,7 +593,7 @@ impl TableRows {
 
 /// Estimate the cost of a scan or seek operation.
 #[expect(clippy::too_many_arguments)]
-pub fn estimate_cost_for_scan_or_seek(
+pub(super) fn estimate_cost_for_scan_or_seek(
     index_info: Option<IndexInfo>,
     constraints: &[Constraint],
     usable_constraint_refs: &[RangeConstraintRef],

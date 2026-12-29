@@ -10,7 +10,8 @@
 /// overflow, and Turso evaluates some uncorrelated subqueries that SQLite never
 /// evaluates: in a select-list column of a query that returns no rows, in a
 /// CASE branch that is not taken, and in the FILTER clause of an aggregate over
-/// no rows. Turso then fails with "integer overflow" where SQLite succeeds.
+/// no rows. Turso then fails with "integer overflow" where SQLite succeeds
+/// ([`crate::KnownGap::SubqueryRunsWhereSqliteSkipsIt`]).
 pub const INTEGERS: &[i64] = &[0, 1, -1, i32::MAX as i64 + 1, i32::MIN as i64 - 1];
 
 /// Zero of both signs, the extremes of the f64 range, the smallest normal and

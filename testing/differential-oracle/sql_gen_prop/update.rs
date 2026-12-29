@@ -20,9 +20,9 @@ use crate::select::optional_where_clause;
 #[derive(Debug, Clone)]
 pub struct UpdateProfile {
     /// Maximum depth for expressions in SET values.
-    pub expression_max_depth: u32,
+    expression_max_depth: u32,
     /// Whether to allow aggregate functions (usually false for UPDATE).
-    pub allow_aggregates: bool,
+    allow_aggregates: bool,
     /// Expression profile for SET expressions.
     pub expression_profile: ExpressionProfile,
 }
@@ -60,10 +60,10 @@ impl UpdateProfile {
 /// An UPDATE statement.
 #[derive(Debug, Clone)]
 pub struct UpdateStatement {
-    pub table: String,
+    table: String,
     /// Column assignments as (column_name, expression) pairs.
-    pub assignments: Vec<(String, Expression)>,
-    pub where_clause: Option<Expression>,
+    assignments: Vec<(String, Expression)>,
+    where_clause: Option<Expression>,
 }
 
 impl fmt::Display for UpdateStatement {

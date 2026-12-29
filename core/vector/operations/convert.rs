@@ -5,7 +5,7 @@ use crate::{
 };
 
 #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::Convert)]
-pub fn vector_convert(v: Vector, target_type: VectorType) -> Result<Vector> {
+pub(in crate::vector) fn vector_convert(v: Vector, target_type: VectorType) -> Result<Vector> {
     if v.vector_type == target_type {
         return Ok(v);
     }
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_vector_convert() {
+    fn test_vector_convert() {
         let vf32 = Vector {
             vector_type: VectorType::Float32Dense,
             dims: 3,
@@ -267,7 +267,7 @@ mod tests {
 
     /// Test that all 5x5 type conversions succeed and produce correct type/dims.
     #[test]
-    pub fn test_vector_convert_all_types() {
+    fn test_vector_convert_all_types() {
         let source = Vector::from_f32(crate::alloc::vec![1.0, 0.5, 2.0]);
 
         let all_types = [
@@ -298,7 +298,7 @@ mod tests {
 
     /// Lossless conversions roundtrip exactly.
     #[test]
-    pub fn test_vector_convert_lossless_roundtrip() {
+    fn test_vector_convert_lossless_roundtrip() {
         let vf32 = Vector::from_f32(crate::alloc::vec![1.0, 0.0, 2.0]);
 
         // f32 -> f64 -> f32 is exact

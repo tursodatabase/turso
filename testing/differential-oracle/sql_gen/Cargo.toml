@@ -23,7 +23,7 @@ serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 proptest = "1.9"
-pg_query = { workspace = true }
+turso_pg_parser = { workspace = true }
 turso_pg_client = { workspace = true }
 
 [lints]

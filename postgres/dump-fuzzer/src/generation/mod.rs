@@ -18,7 +18,7 @@ pub fn workload(profile: Profile, disabled: Vec<Feature>) -> impl Generator<Stri
 }
 
 #[hegel::composite]
-pub fn cases(tc: TestCase, profile: Profile, disabled: Vec<Feature>) -> Workload {
+fn cases(tc: TestCase, profile: Profile, disabled: Vec<Feature>) -> Workload {
     let config = Config {
         profile,
         disabled: disabled.clone(),

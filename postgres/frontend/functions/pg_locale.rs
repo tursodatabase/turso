@@ -79,12 +79,12 @@ pub(super) enum Provider {
 
 /// PostgreSQL's `pg_locale_t`: what a collation means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PgLocale {
+pub(crate) struct PgLocale {
     pub(super) provider: Provider,
     /// Whether two texts are equal only when their bytes are equal.
     pub(super) deterministic: bool,
     /// Whether the order of the collation is the order of the bytes.
-    pub(super) collate_is_c: bool,
+    pub(crate) collate_is_c: bool,
     /// Whether the character classes and the case mappings are those of
     /// the C locale: ASCII only.
     pub(super) ctype_is_c: bool,
@@ -100,7 +100,7 @@ pub(super) struct PgLocale {
 ///
 /// `collid` is not `InvalidOid`: a caller tests for that first and raises
 /// its own error, as in PostgreSQL.
-pub(super) fn pg_newlocale_from_collation(collid: Oid) -> Result<PgLocale> {
+pub(crate) fn pg_newlocale_from_collation(collid: Oid) -> Result<PgLocale> {
     if collid == DEFAULT_COLLATION_OID {
         return Ok(default_locale());
     }

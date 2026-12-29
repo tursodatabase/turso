@@ -7,14 +7,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use turso_pg_parser::pg_query;
 
 #[derive(Default, Serialize)]
 pub struct Summary {
-    pub attempts: u64,
+    pub(crate) attempts: u64,
     pub generated: Generated,
-    pub unparsed_workloads: u64,
+    pub(crate) unparsed_workloads: u64,
     pub engines: BTreeMap<String, Engine>,
-    pub passed: u64,
+    pub(crate) passed: u64,
     pub failed: u64,
 }
 
@@ -93,7 +94,7 @@ impl Summary {
 pub struct Generated {
     pub workloads: u64,
     pub tables: u64,
-    pub empty_schemas: u64,
+    pub(crate) empty_schemas: u64,
     pub empty_tables: u64,
     pub populated_tables: u64,
     pub values_rows: u64,

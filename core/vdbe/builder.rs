@@ -1,4 +1,5 @@
 use crate::{alloc, turso_assert, turso_assert_eq, types::AsValueRef, Result, Value, ValueRef};
+use compact_str::CompactString;
 
 use crate::ast::{self, ResolveType, SortOrder, TableInternalId};
 use rustc_hash::FxHashMap as HashMap;
@@ -12,7 +13,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
+        plan::{NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -130,42 +131,18 @@ enum DmlColumnRegisters {
         layout: ColumnLayout,
     },
     Indexed {
-        column_regs: Vec<usize>,
+        /// The register of each column. The registers of a table of up to 8
+        /// columns are inline, so that the context of most writes makes no
+        /// allocation.
+        column_regs: smallvec::SmallVec<[usize; 8]>,
         rowid_reg: Option<usize>,
     },
-}
-
-/// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user wrote or the value ENCODE produced.
-#[derive(Clone, Debug)]
-pub enum DmlRowForm {
-    /// Every column holds the user's value, as before ENCODE in INSERT.
-    UserFacing,
-    /// Every column holds the stored value, as after ENCODE or when read from
-    /// the table.
-    Stored,
-    /// UPDATE before ENCODE: the SET columns hold the user's values and the
-    /// other columns hold the stored values read from the table.
-    StoredExceptUpdated(ColumnMask),
-}
-
-impl DmlRowForm {
-    /// Whether column `col_idx` holds the value ENCODE stored rather than the
-    /// user's value.
-    fn holds_stored_value(&self, col_idx: usize) -> bool {
-        match self {
-            DmlRowForm::UserFacing => false,
-            DmlRowForm::Stored => true,
-            DmlRowForm::StoredExceptUpdated(updated) => !updated.get(col_idx),
-        }
-    }
 }
 
 #[derive(Clone)]
 pub struct DmlColumnContext {
     registers: DmlColumnRegisters,
     rowid_alias_col: Option<usize>,
-    form: DmlRowForm,
 }
 
 impl DmlColumnContext {
@@ -174,7 +151,6 @@ impl DmlColumnContext {
         base_reg: usize,
         rowid_reg: usize,
         layout: ColumnLayout,
-        form: DmlRowForm,
     ) -> Self {
         let rowid_alias_col = columns.iter().position(|c| c.is_rowid_alias());
 
@@ -185,17 +161,15 @@ impl DmlColumnContext {
                 layout,
             },
             rowid_alias_col,
-            form,
         }
     }
 
     pub(crate) fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
         rowid_reg: Option<usize>,
-        form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
-        let mut column_regs = Vec::new();
+        let mut column_regs = smallvec::SmallVec::new();
         for (idx, (col, reg)) in pairs.enumerate() {
             column_regs.push(reg);
             if col.is_rowid_alias() {
@@ -208,24 +182,7 @@ impl DmlColumnContext {
                 rowid_reg,
             },
             rowid_alias_col,
-            form,
         }
-    }
-
-    /// The same registers after a step such as ENCODE changed their form.
-    pub(crate) fn with_form(&self, form: DmlRowForm) -> Self {
-        Self {
-            form,
-            ..self.clone()
-        }
-    }
-
-    /// Whether the register of column `col_idx` holds the value ENCODE
-    /// stored rather than the user's value. A virtual generated column
-    /// follows the row's form like any other column: in a row of stored
-    /// values, its expression's value is ENCODEd too.
-    pub(crate) fn holds_stored_value(&self, col_idx: usize) -> bool {
-        self.rowid_alias_col != Some(col_idx) && self.form.holds_stored_value(col_idx)
     }
 
     pub(crate) fn to_column_reg(&self, col_idx: usize) -> usize {
@@ -332,20 +289,22 @@ pub struct ProgramBuilder {
     explain: ExplainInfo,
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    /// What `Statement::get_column_type_info` reports for each result column. Only
-    /// filled in when custom types are enabled.
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
-    /// The result columns of each SELECT of a compound query, which give the type of each column
-    /// together. Empty for a query that is not compound.
-    pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
-    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
-    /// column is an array.
-    pub(crate) result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when the statement has no typer.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// Bytecode instructions emitted so far.
     pub(crate) insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
+    /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
+    /// Used when nested subqueries need to reference columns from outer query subqueries.
+    subquery_result_regs: HashMap<TableInternalId, usize>,
+    /// See [Self::alloc_subquery_row_register].
+    subquery_row_regs: HashMap<TableInternalId, usize>,
+    /// The maps that only some programs fill. None until the first insert:
+    /// see [BuilderMaps].
+    maps: Option<Box<BuilderMaps>>,
     /// If this ProgramBuilder is building trigger subprogram, a ref to the trigger is stored here.
     pub(crate) trigger: Option<Arc<Trigger>>,
     pub(crate) table_reference_counter: TableRefIdCounter,
@@ -360,30 +319,13 @@ pub struct ProgramBuilder {
     write_databases: BitSet,
     /// Set of attached database IDs that need read transactions.
     read_databases: BitSet,
-    /// Schema cookies for attached databases at prepare time. The main
-    /// database is not in it: its cookie comes from the schema.
-    write_database_cookies: HashMap<usize, u32>,
-    /// Schema cookies for attached databases opened for reading. The main
-    /// database is not in it: its cookie comes from the schema.
-    read_database_cookies: HashMap<usize, u32>,
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode expressions.
-    /// When set, `Expr::Id("value")` resolves to the register holding the input value,
-    /// and type parameter names resolve to registers holding their concrete values.
-    pub(crate) id_register_overrides: HashMap<String, usize>,
-    /// Hash join build signatures keyed by hash table id.
-    hash_build_signatures: HashMap<usize, HashBuildSignature>,
-    /// Hash tables to keep open across subplans (e.g. materialization).
-    hash_tables_to_keep_open: BitSet,
-    /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
-    /// Used when nested subqueries need to reference columns from outer query subqueries.
-    subquery_result_regs: HashMap<TableInternalId, usize>,
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
+    /// True once any `Insn::Function` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
     /// True once code that may raise an ABORT was emitted. See
@@ -407,18 +349,11 @@ pub struct ProgramBuilder {
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
     pub(crate) next_cte_id: usize,
+    /// When the statement and its transaction started, read while this program was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
-    /// Write-context for union-typed columns: tells `union_value('tag', val)`
-    /// which union TypeDef to resolve the tag against.
-    ///
-    /// Unlike read-path functions (`union_tag(col)`, `union_extract(col, 'tag')`)
-    /// which resolve the union type from the column expression they operate on,
-    /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
-    /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
-    ///
-    /// Only [Self::with_target_union_type] changes it.
-    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -432,6 +367,30 @@ pub struct ProgramBuilder {
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
     subprogram_depth: usize,
+    /// The register that a [ast::Typed::CaseTest] node reads: the operand of
+    /// the CASE, or the element of the array cast, that is compiled now.
+    pub(crate) case_test_register: Option<usize>,
+    /// The domains whose CHECK constraints are compiled now, innermost last, each with the
+    /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
+    pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
+}
+
+/// The maps of a builder that only some programs fill: the hash joins and
+/// the attached databases use them. Each
+/// prepare makes a builder, and most programs fill none of these maps, so a
+/// builder makes them at the first insert.
+#[derive(Default)]
+struct BuilderMaps {
+    /// Hash join build signatures keyed by hash table id.
+    hash_build_signatures: HashMap<usize, HashBuildSignature>,
+    /// Hash tables to keep open across subplans (e.g. materialization).
+    hash_tables_to_keep_open: BitSet,
+    /// Schema cookies for attached databases at prepare time. The main
+    /// database is not in it: its cookie comes from the schema.
+    write_database_cookies: HashMap<usize, u32>,
+    /// Schema cookies for attached databases opened for reading. The main
+    /// database is not in it: its cookie comes from the schema.
+    read_database_cookies: HashMap<usize, u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -444,9 +403,7 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
-    const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
-    const READS_STORED_VALUES: u16 = 1 << 9;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
@@ -575,18 +532,6 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, an array result stays a record blob instead of becoming
-    /// display text. Engine-internal statements (e.g. VACUUM's table copy)
-    /// write these values back to storage as they are.
-    pub(crate) const fn reads_stored_values(self) -> bool {
-        self.get(Self::READS_STORED_VALUES)
-    }
-    #[inline]
-    pub(crate) const fn set_reads_stored_values(&mut self, v: bool) {
-        self.set(Self::READS_STORED_VALUES, v)
-    }
-
-    #[inline]
     /// When set, the errors of the statement's constraints do not show the
     /// values of the row that broke them. Set for a statement that writes a
     /// table for a role that may not read it.
@@ -612,28 +557,15 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, the values INSERT and UPDATE write to custom-type columns
-    /// are already stored values, so they are written without ENCODE. Set
-    /// for statements that copy rows, such as VACUUM's table copy and an
-    /// ON UPDATE CASCADE action.
+    /// When set, the values that INSERT and UPDATE write are values that a
+    /// table already stored. Set for statements that copy rows, such as
+    /// VACUUM's table copy and an ON UPDATE CASCADE action.
     pub(crate) const fn writes_stored_values(self) -> bool {
         self.get(Self::WRITES_STORED_VALUES)
     }
     #[inline]
     pub(crate) const fn set_writes_stored_values(&mut self, v: bool) {
         self.set(Self::WRITES_STORED_VALUES, v)
-    }
-
-    #[inline]
-    /// When true, the next `emit_column` call will not bake the default value
-    /// into the Column instruction. Used for custom type columns where the default
-    /// needs to be encoded before use.
-    const fn suppress_column_default(self) -> bool {
-        self.get(Self::SUPPRESS_COLUMN_DEFAULT)
-    }
-    #[inline]
-    pub(crate) const fn set_suppress_column_default(&mut self, v: bool) {
-        self.set(Self::SUPPRESS_COLUMN_DEFAULT, v)
     }
 
     /// Whether expression translation must ignore selected expression indexes.
@@ -668,7 +600,7 @@ pub(crate) struct HashBuildSignature {
     /// Build-table columns stored as payload.
     pub(crate) payload_refs: Vec<MaterializedColumnRef>,
     /// Affinity string applied to join keys.
-    pub(crate) key_affinities: String,
+    pub(crate) key_affinities: CompactString,
     /// Whether a bloom filter is enabled for this build.
     pub(crate) use_bloom_filter: bool,
     /// Rowid input cursor when the build side is materialized.
@@ -938,20 +870,24 @@ impl ProgramBuilder {
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
             next_hash_table_id: HASH_TABLE_ID_BASE,
-            insns: Vec::with_capacity(opts.approx_num_insns),
+            insns: take_spare(
+                SPARE_INSNS.with(std::cell::Cell::take),
+                opts.approx_num_insns,
+            ),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
             constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
-            label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
+            label_to_resolved_offset: take_spare(
+                SPARE_LABELS.with(std::cell::Cell::take),
+                opts.approx_num_labels,
+            ),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
-            result_column_types: Vec::new(),
-            result_array_decode: Vec::new(),
-            result_column_branches: Vec::new(),
+            result_column_types: None,
             table_references: TableReferences::new(vec![], vec![]),
             nested_level: 0,
             // These labels will be filled when `prologue()` is called
@@ -963,8 +899,6 @@ impl ProgramBuilder {
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
-            write_database_cookies: HashMap::default(),
-            read_database_cookies: HashMap::default(),
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
@@ -973,17 +907,18 @@ impl ProgramBuilder {
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
-            id_register_overrides: HashMap::default(),
-            hash_build_signatures: HashMap::default(),
-            hash_tables_to_keep_open: BitSet::default(),
-            subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
+            statement_times_at_compile: None,
             materialized_ctes: HashMap::default(),
+            subquery_result_regs: HashMap::default(),
+            subquery_row_regs: HashMap::default(),
+            maps: None,
             next_subquery_eqp_id: 1,
-            target_union_type: None,
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
+            case_test_register: None,
+            open_domains: Vec::new(),
         }
     }
 
@@ -1022,32 +957,6 @@ impl ProgramBuilder {
         self.materialized_ctes.insert(cte_id, info);
     }
 
-    /// The union type that `union_value()` resolves its tags against.
-    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
-        self.target_union_type.as_ref()
-    }
-
-    /// Runs `f` while `union_value()` resolves its tags against the type named
-    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
-    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
-    /// again, because a nested `union_value()` is in an expression that can
-    /// still use the outer type.
-    pub(crate) fn with_target_union_type<T>(
-        &mut self,
-        schema: &Schema,
-        type_name: &str,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let union_type = schema
-            .get_type_def_unchecked(type_name)
-            .filter(|td| td.is_union())
-            .cloned();
-        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
-        let result = f(self);
-        self.target_union_type = earlier;
-        result
-    }
-
     /// Set the trigger conflict override. When set, all triggers fired from this program
     /// should use this conflict resolution instead of their own OR clauses.
     pub(crate) const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {
@@ -1056,17 +965,21 @@ impl ProgramBuilder {
 
     /// Returns true if the given hash table id should be kept open across subplans.
     pub(crate) fn should_keep_hash_table_open(&self, hash_table_id: usize) -> bool {
-        self.hash_tables_to_keep_open.get(hash_table_id)
+        self.maps
+            .as_deref()
+            .is_some_and(|maps| maps.hash_tables_to_keep_open.get(hash_table_id))
     }
 
     /// Set the set of hash tables to keep open across subplans.
     pub(crate) fn set_hash_tables_to_keep_open(&mut self, tables: &BitSet) {
-        self.hash_tables_to_keep_open.clone_from(tables);
+        self.maps_mut().hash_tables_to_keep_open.clone_from(tables);
     }
 
     /// Reset the set of hash tables to keep open.
     pub(crate) fn clear_hash_tables_to_keep_open(&mut self) {
-        self.hash_tables_to_keep_open = BitSet::default();
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.hash_tables_to_keep_open = BitSet::default();
+        }
     }
 
     /// Returns true if the given hash build signature matches the recorded one for the given hash table id.
@@ -1075,14 +988,17 @@ impl ProgramBuilder {
         hash_table_id: usize,
         signature: &HashBuildSignature,
     ) -> bool {
-        self.hash_build_signatures
-            .get(&hash_table_id)
+        self.maps
+            .as_deref()
+            .and_then(|maps| maps.hash_build_signatures.get(&hash_table_id))
             .is_some_and(|existing| existing == signature)
     }
 
     /// Returns true if there is a recorded hash build signature for the given hash table id.
     pub(crate) fn has_hash_build_signature(&self, hash_table_id: usize) -> bool {
-        self.hash_build_signatures.contains_key(&hash_table_id)
+        self.maps
+            .as_deref()
+            .is_some_and(|maps| maps.hash_build_signatures.contains_key(&hash_table_id))
     }
 
     /// Insert or update the hash build signature for the given hash table id.
@@ -1091,12 +1007,16 @@ impl ProgramBuilder {
         hash_table_id: usize,
         signature: HashBuildSignature,
     ) {
-        self.hash_build_signatures.insert(hash_table_id, signature);
+        self.maps_mut()
+            .hash_build_signatures
+            .insert(hash_table_id, signature);
     }
 
     /// Clear the hash build signature for the given hash table id.
     pub(crate) fn clear_hash_build_signature(&mut self, hash_table_id: usize) {
-        self.hash_build_signatures.remove(&hash_table_id);
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.hash_build_signatures.remove(&hash_table_id);
+        }
     }
 
     /// Store the result_columns_start_reg for a FROM clause subquery by its internal_id.
@@ -1113,6 +1033,26 @@ impl ProgramBuilder {
     /// Returns None if the subquery hasn't been emitted yet.
     pub(crate) fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
+    }
+
+    /// Allocates the register that is not NULL while a FROM clause subquery is on one of its
+    /// rows, and NULL when an outer join left the row out. It stands in for the rowid, which a
+    /// subquery does not have. The columns cannot show the difference: a subquery can return a
+    /// row of NULLs.
+    pub(crate) fn alloc_subquery_row_register(&mut self, internal_id: TableInternalId) {
+        let register = self.alloc_register();
+        self.subquery_row_regs.insert(internal_id, register);
+    }
+
+    /// The register of [Self::alloc_subquery_row_register]. None when no expression reads the
+    /// row, and when expressions read the subquery through an index cursor only.
+    pub(crate) fn subquery_row_register(&self, internal_id: TableInternalId) -> Option<usize> {
+        self.subquery_row_regs.get(&internal_id).copied()
+    }
+
+    /// The rare maps, made if the builder has none, for an insert.
+    fn maps_mut(&mut self) -> &mut BuilderMaps {
+        self.maps.get_or_insert_with(Box::default)
     }
 
     /// Mark that this statement may modify/insert multiple rows (mirrors SQLite's sqlite3MultiWrite).
@@ -1155,7 +1095,7 @@ impl ProgramBuilder {
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
-    pub const fn subprogram_depth(&self) -> usize {
+    pub(crate) const fn subprogram_depth(&self) -> usize {
         self.subprogram_depth
     }
 
@@ -1286,12 +1226,6 @@ impl ProgramBuilder {
         let result = compile(self);
         self.expr_depth -= 1;
         result
-    }
-
-    /// How many expressions hold the expression that is compiled now, in
-    /// the expression that it is a part of. The top of an expression has 0.
-    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
-        self.expr_depth.saturating_sub(1)
     }
 
     /// Check if there is a constant span that is currently open.
@@ -1546,11 +1480,11 @@ impl ProgramBuilder {
         let expr = ast::Expr::Id(ast::Name::empty());
         self.result_columns.push(ResultSetColumn {
             expr,
-            alias: Some(col_name),
+            alias: Some(col_name.into()),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -1563,9 +1497,8 @@ impl ProgramBuilder {
             .set_readonly(self.flags.readonly() & insn.is_readonly());
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
-        // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
+        // Any function can raise at runtime; see Self::may_abort.
+        if matches!(insn, Insn::Function { .. }) {
             self.emitted_function_call = true;
         }
 
@@ -1774,16 +1707,16 @@ impl ProgramBuilder {
             constraint_info: None,
             err_code: 0,
             description: if rollback {
-                "rollback".to_string()
+                CompactString::const_new("rollback")
             } else {
-                String::new()
+                CompactString::default()
             },
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
     }
 
-    pub fn emit_halt_err(&mut self, err_code: usize, description: String) {
+    pub fn emit_halt_err(&mut self, err_code: usize, description: CompactString) {
         self.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code,
@@ -1796,8 +1729,7 @@ impl ProgramBuilder {
     pub(crate) fn add_comment(&mut self, insn_index: BranchOffset, comment: &'static str) {
         if let BuilderQueryMode::Explain | BuilderQueryMode::ExplainQueryPlan { .. } = self.mode {
             self.explain
-                .comments
-                .push((insn_index.as_offset_int(), comment));
+                .add_comment(insn_index.as_offset_int(), comment);
         }
     }
 
@@ -1849,13 +1781,11 @@ impl ProgramBuilder {
                 .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
-                self.explain
-                    .cte_materializations
-                    .push(EqpCteMaterialization {
-                        cte_id,
-                        name: name.to_string(),
-                        node_ids,
-                    });
+                self.explain.add_cte_materialization(EqpCteMaterialization {
+                    cte_id,
+                    name: name.to_string(),
+                    node_ids,
+                });
             }
         }
         Ok(emitted)
@@ -1918,8 +1848,11 @@ impl ProgramBuilder {
         let num_non_constant = (0..len)
             .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
             .count();
-        let mut constant = Vec::with_capacity(len - num_non_constant);
-        let mut old_to_new = vec![0usize; len];
+        // Most programs have a few constant instructions and less than 64
+        // instructions, so the two lists stay on the stack.
+        let mut constant: smallvec::SmallVec<[Insn; 4]> =
+            smallvec::SmallVec::with_capacity(len - num_non_constant);
+        let mut old_to_new: smallvec::SmallVec<[usize; 64]> = smallvec::smallvec![0usize; len];
         let mut span_idx = 0;
         let mut old_idx = 0;
         let mut non_const_pos = 0;
@@ -2178,9 +2111,6 @@ impl ProgramBuilder {
                 Insn::IfNullRow { target_pc, .. } => {
                     resolve(target_pc, "IfNullRow")?;
                 }
-                Insn::ColumnHasField { target_pc, .. } => {
-                    resolve(target_pc, "ColumnHasField")?;
-                }
                 Insn::IfPos { target_pc, .. } => {
                     resolve(target_pc, "IfPos")?;
                 }
@@ -2296,6 +2226,10 @@ impl ProgramBuilder {
                 Insn::Program {
                     ignore_jump_target, ..
                 } => resolve(ignore_jump_target, "Program")?,
+                Insn::DialectArrayNext {
+                    target_pc_when_done,
+                    ..
+                } => resolve(target_pc_when_done, "DialectArrayNext")?,
                 _ => {}
             }
         }
@@ -2506,7 +2440,8 @@ impl ProgramBuilder {
         self.write_databases.set(database_id)?;
         // The epilogue reads the cookie of the main database from its schema.
         if database_id != crate::MAIN_DB_ID {
-            self.write_database_cookies
+            self.maps_mut()
+                .write_database_cookies
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
@@ -2536,7 +2471,8 @@ impl ProgramBuilder {
         self.read_databases.set(database_id)?;
         // The epilogue reads the cookie of the main database from its schema.
         if database_id != crate::MAIN_DB_ID {
-            self.read_database_cookies
+            self.maps_mut()
+                .read_database_cookies
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
@@ -2574,7 +2510,7 @@ impl ProgramBuilder {
             self.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: description.to_string(),
+                description: description.into(),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
@@ -2591,8 +2527,9 @@ impl ProgramBuilder {
                     let schema_cookie = if db_id == crate::MAIN_DB_ID {
                         schema.schema_version
                     } else {
-                        self.write_database_cookies
-                            .get(&db_id)
+                        self.maps
+                            .as_deref()
+                            .and_then(|maps| maps.write_database_cookies.get(&db_id))
                             .copied()
                             .unwrap_or(0)
                     };
@@ -2610,7 +2547,11 @@ impl ProgramBuilder {
                         let schema_cookie = if db_id == crate::MAIN_DB_ID {
                             schema.schema_version
                         } else {
-                            self.read_database_cookies.get(&db_id).copied().unwrap_or(0)
+                            self.maps
+                                .as_deref()
+                                .and_then(|maps| maps.read_database_cookies.get(&db_id))
+                                .copied()
+                                .unwrap_or(0)
                         };
                         self.emit_insn(Insn::Transaction {
                             db: db_id,
@@ -2707,9 +2648,6 @@ impl ProgramBuilder {
                 .get(column)
                 .expect("column index out of bounds");
             if column_def.is_rowid_alias() {
-                // Consume the suppress_column_default flag so it doesn't
-                // leak to the next column (emit_column normally consumes it).
-                self.flags.set_suppress_column_default(false);
                 self.emit_insn(Insn::RowId {
                     cursor_id,
                     dest: out,
@@ -2722,29 +2660,6 @@ impl ProgramBuilder {
         }
     }
 
-    /// Emit a ColumnHasField instruction that jumps to `target_pc` if the
-    /// cursor's record has a field at the given logical column index.
-    /// Also jumps on a NULL row (the unmatched side of a LEFT JOIN), so the
-    /// column stays NULL. Falls through if the record is short (ALTER TABLE
-    /// ADD COLUMN).
-    pub(crate) fn emit_column_has_field(
-        &mut self,
-        cursor_id: CursorID,
-        column: usize,
-        target_pc: BranchOffset,
-    ) {
-        let (_, cursor_type) = self.cursor_ref.get(cursor_id).expect("cursor_id is valid");
-        let physical_column = match cursor_type {
-            CursorType::BTreeTable(btree) => btree.logical_to_physical_column(column),
-            _ => column,
-        };
-        self.emit_insn(Insn::ColumnHasField {
-            cursor_id,
-            column: physical_column,
-            target_pc,
-        });
-    }
-
     /// Emit an Affinity instruction for a single register with the given column affinity.
     pub(crate) fn emit_column_affinity(&mut self, register: usize, affinity: Affinity) {
         if matches!(affinity, Affinity::Blob | Affinity::None) {
@@ -2753,7 +2668,7 @@ impl ProgramBuilder {
         self.emit_insn(Insn::Affinity {
             start_reg: register,
             count: NonZeroUsize::MIN,
-            affinities: affinity.aff_mask().to_string(),
+            affinities: std::iter::once(affinity.aff_mask()).collect(),
         });
     }
 
@@ -2831,13 +2746,6 @@ impl ProgramBuilder {
             Some(value)
         };
 
-        let default = if self.flags.suppress_column_default() {
-            self.flags.set_suppress_column_default(false);
-            None
-        } else {
-            default
-        };
-
         self.emit_insn(Insn::Column {
             cursor_id,
             column: physical_column,
@@ -2854,6 +2762,13 @@ impl ProgramBuilder {
         sql: &str,
     ) -> crate::Result<PreparedProgram> {
         self.resolve_labels()?;
+        // The labels are resolved, so the next builder of this thread can use
+        // the emptied label list.
+        keep_spare(
+            std::mem::take(&mut self.label_to_resolved_offset),
+            MAX_SPARE_LABELS,
+            |list| SPARE_LABELS.with(|spare| spare.set(list)),
+        );
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
         for insn in self.insns.iter_mut() {
@@ -2875,25 +2790,32 @@ impl ProgramBuilder {
             }
         }
 
-        self.parameters.list.dedup();
-
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
-        // cache for a long time, so free the room that it does not use. A
-        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
-        // keeps the block when the list uses at least half of it, and else
-        // copies the list into a smaller block. Thus a list of more than 128
-        // instructions (8 KiB) that uses less than half of its block does not
-        // shrink: the copy of such a list made the prepare of large queries
-        // 5% slower.
+        // cache for a long time, so it keeps no room that it does not use. A
+        // program of up to 128 instructions (8 KiB) gets a list of its exact
+        // size, and the list of the builder, emptied, is the spare list of
+        // the next builder of this thread. Thus a prepare allocates the list
+        // of its program one time, and not the list of the builder too. A
+        // larger list shrinks with a `realloc` if it uses at least half of
+        // its block. glibc shrinks the block in place. mimalloc keeps the
+        // block when the list uses at least half of it, and else copies the
+        // list into a smaller block: the copy of such a list made the
+        // prepare of large queries 5% slower.
         let insns_len = self.insns.len();
-        if self.insns.capacity() > insns_len
-            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
-        {
+        if insns_len <= 128 {
+            let mut insns = Vec::with_capacity(insns_len);
+            insns.append(&mut self.insns);
+            keep_spare(
+                std::mem::replace(&mut self.insns, insns),
+                MAX_SPARE_INSNS,
+                |list| SPARE_INSNS.with(|spare| spare.set(list)),
+            );
+        } else if self.insns.capacity() <= 2 * insns_len {
             self.insns.shrink_to_fit();
         }
 
-        self.explain.build_ephemeral_cursors(&self.insns);
+        self.explain.build_ephemeral_cursors(&self.insns)?;
         let destroys_btree = self
             .insns
             .iter()
@@ -2927,7 +2849,6 @@ impl ProgramBuilder {
             },
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
-            result_array_decode: self.result_array_decode,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
                 .trim_start()
@@ -2948,6 +2869,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            statement_times_at_compile: self.statement_times_at_compile,
         };
         Ok(prepared)
     }
@@ -2967,6 +2889,70 @@ impl ProgramBuilder {
             sql,
         )?;
         Ok(Program::from_prepared(Arc::new(prepared)))
+    }
+}
+
+/// The largest spare instruction list that a thread keeps: 256 instructions
+/// (16 KiB).
+const MAX_SPARE_INSNS: usize = 256;
+
+/// The largest spare label list that a thread keeps: 256 labels (2 KiB).
+const MAX_SPARE_LABELS: usize = 256;
+
+crate::thread::thread_local! {
+    /// The instruction list of the last program of up to 128 instructions
+    /// that a builder of this thread built, emptied, for the next builder.
+    /// See [ProgramBuilder::build_prepared_program].
+    static SPARE_INSNS: std::cell::Cell<Vec<Insn>> = const { std::cell::Cell::new(Vec::new()) };
+    /// The label list of the last builder of this thread that built its
+    /// program, emptied, for the next builder.
+    static SPARE_LABELS: std::cell::Cell<Vec<Option<InsnReference>>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// An empty list with room for at least `capacity` items. It is `spare`, a
+/// spare list of this thread, if that list has room enough.
+fn take_spare<T>(spare: Vec<T>, capacity: usize) -> Vec<T> {
+    if spare.capacity() >= capacity {
+        spare
+    } else {
+        Vec::with_capacity(capacity)
+    }
+}
+
+/// Gives `spare`, which is empty, to `keep`, which keeps it as a spare list
+/// or map of this thread, unless it has room for more than `max` items.
+pub(crate) fn keep_spare<S: Spare>(spare: S, max: usize, keep: impl FnOnce(S)) {
+    turso_assert!(spare.is_empty(), "a spare list or map is empty");
+    if spare.room() <= max {
+        keep(spare);
+    }
+}
+
+/// A list or a map that a thread keeps, emptied, for its next user.
+pub(crate) trait Spare {
+    /// The number of items that it has room for.
+    fn room(&self) -> usize;
+    fn is_empty(&self) -> bool;
+}
+
+impl<T> Spare for Vec<T> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+impl<K, V, S> Spare for std::collections::HashMap<K, V, S> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        std::collections::HashMap::is_empty(self)
     }
 }
 

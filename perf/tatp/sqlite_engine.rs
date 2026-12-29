@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn populate(config: &PopulateConfig) -> TableCounts {
+pub(crate) fn populate(config: &PopulateConfig) -> TableCounts {
     let conn = open(&config.db_path, config.timeout);
     // Nothing needs to survive a crash while populating: bench.sh syncs the
     // finished database before any run.
@@ -42,7 +42,7 @@ pub fn populate(config: &PopulateConfig) -> TableCounts {
     count_tables(&config.db_path, config.timeout)
 }
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     let subscribers = count_tables(&config.db_path, config.timeout).subscriber;
     assert_eq!(
         subscribers, config.subscribers,

@@ -27,7 +27,7 @@ impl fmt::Display for TransactionType {
 #[derive(Debug, Clone)]
 pub struct BeginStatement {
     /// Transaction type (DEFERRED, IMMEDIATE, EXCLUSIVE).
-    pub transaction_type: Option<TransactionType>,
+    transaction_type: Option<TransactionType>,
 }
 
 impl fmt::Display for BeginStatement {
@@ -54,7 +54,7 @@ impl fmt::Display for CommitStatement {
 #[derive(Debug, Clone)]
 pub struct RollbackStatement {
     /// Optional savepoint name to rollback to.
-    pub savepoint_name: Option<String>,
+    savepoint_name: Option<String>,
 }
 
 impl fmt::Display for RollbackStatement {
@@ -71,7 +71,7 @@ impl fmt::Display for RollbackStatement {
 #[derive(Debug, Clone)]
 pub struct SavepointStatement {
     /// Savepoint name.
-    pub name: String,
+    name: String,
 }
 
 impl fmt::Display for SavepointStatement {
@@ -84,7 +84,7 @@ impl fmt::Display for SavepointStatement {
 #[derive(Debug, Clone)]
 pub struct ReleaseStatement {
     /// Savepoint name to release.
-    pub name: String,
+    pub(crate) name: String,
 }
 
 impl fmt::Display for ReleaseStatement {

@@ -8,7 +8,7 @@ use turso_parser::complete::{CompletionScanner, CompletionState};
 /// - String literals with various quoting styles (', ", `, [])
 /// - Comments (-- and /* */)
 /// - EXPLAIN CREATE TRIGGER combinations
-pub fn count_sql_statements(sql: &str) -> usize {
+pub(super) fn count_sql_statements(sql: &str) -> usize {
     let mut scanner = CompletionScanner::default();
     scanner.feed(sql.as_bytes());
     let count = scanner.statements();

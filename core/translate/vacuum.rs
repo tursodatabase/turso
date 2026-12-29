@@ -25,7 +25,7 @@ use crate::{sync::Arc, LimboError};
 ///
 /// # Returns
 /// The modified program builder on success
-pub fn translate_vacuum(
+pub(super) fn translate_vacuum(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     schema_name: Option<&Name>,

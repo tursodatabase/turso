@@ -54,13 +54,13 @@ pub enum LogicalSchemaKind {
 pub struct LogicalOp {
     /// Encoded [`LogicalOpType`].
     #[prost(enumeration = "LogicalOpType", tag = "1")]
-    pub op_type: i32,
+    pub(crate) op_type: i32,
     /// User table affected by row operations.
     #[prost(string, tag = "2")]
-    pub table_name: String,
+    pub(crate) table_name: String,
     /// Rowid affected by row operations.
     #[prost(sint64, tag = "3")]
-    pub rowid: i64,
+    pub(crate) rowid: i64,
     /// SQLite record bytes for upsert operations.
     #[prost(bytes, tag = "4")]
     pub record: Bytes,
@@ -69,26 +69,26 @@ pub struct LogicalOp {
     pub sql: String,
     /// New `PRAGMA user_version`, when the operation updates it.
     #[prost(optional, uint32, tag = "6")]
-    pub user_version: Option<u32>,
+    pub(crate) user_version: Option<u32>,
     /// New `PRAGMA application_id`, when the operation updates it.
     #[prost(optional, uint32, tag = "7")]
-    pub application_id: Option<u32>,
+    pub(crate) application_id: Option<u32>,
     /// Encoded [`LogicalSchemaAction`] for schema operations.
     #[prost(optional, enumeration = "LogicalSchemaAction", tag = "8")]
-    pub schema_action: Option<i32>,
+    pub(crate) schema_action: Option<i32>,
     /// Encoded [`LogicalSchemaKind`] for schema operations.
     #[prost(optional, enumeration = "LogicalSchemaKind", tag = "9")]
-    pub schema_kind: Option<i32>,
+    pub(crate) schema_kind: Option<i32>,
     /// Schema object name for schema operations.
     #[prost(string, tag = "10")]
-    pub schema_name: String,
+    pub(crate) schema_name: String,
     /// Stable table/object identifier carried by portable MVCC logical changes.
     ///
     /// Row operations may omit `table_name` when this is set. The sync engine
     /// maintains the stable-id-to-name map from schema operations, and still
     /// accepts named row operations for compatibility with older logical paths.
     #[prost(uint64, tag = "11")]
-    pub stable_table_id: u64,
+    pub(crate) stable_table_id: u64,
 }
 
 #[derive(prost::Message, Clone, PartialEq, Eq)]
@@ -96,19 +96,19 @@ pub struct LogicalOp {
 pub struct LogicalTxnData {
     /// Logical-log byte offset immediately after this transaction.
     #[prost(uint64, tag = "1")]
-    pub end_offset: u64,
+    pub(crate) end_offset: u64,
     /// MVCC commit timestamp used as the replay change time.
     ///
     /// TODO: confirm the long-term replay-time semantics before relying on
     /// this as user-visible change time.
     #[prost(uint64, tag = "2")]
-    pub commit_ts: u64,
+    pub(crate) commit_ts: u64,
     /// Logical operations in commit order.
     #[prost(message, repeated, tag = "3")]
-    pub ops: Vec<LogicalOp>,
+    pub(crate) ops: Vec<LogicalOp>,
     /// Client that originated this transaction, when known.
     #[prost(string, tag = "4")]
-    pub origin_client_id: String,
+    pub(crate) origin_client_id: String,
 }
 
 #[cfg(test)]

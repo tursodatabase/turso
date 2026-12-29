@@ -55,8 +55,7 @@ expect {
 }
 
 # PostgreSQL refuses to subscript a value that is not an array: `(a[2])[1]` of a
-# column of integer arrays subscripts an integer. tursopg gives NULL.
-@compat-gap "syntax:subscript of a value that is not an array"
+# column of integer arrays subscripts an integer.
 test subscript-of-a-subscript-of-an-array-of-one-dimension {
     CREATE TABLE src (a int[]);
     INSERT INTO src VALUES ('{{repeat:1:{}}1,2,3}');
@@ -64,11 +63,7 @@ test subscript-of-a-subscript-of-an-array-of-one-dimension {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
 
-}
-
-@compat-gap "syntax:subscript of a value that is not an array"
 test subscript-of-a-subscript-of-an-array-of-two-dimensions {
     CREATE TABLE src (a int[]);
     INSERT INTO src VALUES ('{{repeat:1:{}}{{repeat:1:{}}1,2},{{repeat:1:{}}3,4}}');
@@ -76,19 +71,12 @@ test subscript-of-a-subscript-of-an-array-of-two-dimensions {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
 
-}
-
-@compat-gap "syntax:subscript of a value that is not an array"
 test subscript-of-an-integer {
     SELECT (1)[1];
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-
-}
 
 # An array of more than one dimension is an array of arrays in a record.
 test ragged-array-is-refused {
@@ -128,16 +116,11 @@ expect {
     t
 }
 
-@compat-gap "function:array_dims"
 test array-dims {
     SELECT array_dims(ARRAY[1,2]), array_dims(ARRAY[ARRAY[1,2],ARRAY[3,4]]);
 }
 expect {
     [1:2]|[1:2][1:2]
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: array_dims
 }
 
 test enum-comparison-uses-the-order-of-the-labels {
@@ -148,7 +131,6 @@ expect {
     t|t
 }
 
-@compat-gap "type:_mood"
 test enum-array-sorts-by-the-order-of-the-labels {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy';
@@ -161,25 +143,15 @@ expect {
     3
     1
 }
-expect @tursopg {
-    2
-    1
-    3
-}
 
 # PostgreSQL has int2vector[]. tursopg refuses an array of a type that has
 # its own order, because the elements of the array would not compare in it,
 # and it gives the SQLSTATE of a syntax error.
-@compat-gap "type:_int2vector"
 test array-of-int2vector {
     SELECT '{"1 2"}'::int2vector[];
 }
 expect {
     {"1 2"}
-}
-@sqlstate 42601
-expect @tursopg error {
-    arrays of type int2vector are not supported, because their elements would not compare in the order of int2vector
 }
 
 # The array operators take two arrays of any element types in tursopg.
@@ -201,9 +173,9 @@ expect error {
 }
 
 # PostgreSQL ignores the number of `[]` of a type name, so a type can have any
-# number of them. tursopg keeps the number of dimensions of a column in three
-# bits, and refuses a type with more than 7.
-@compat-gap "type:array with more than 7 declared dimensions"
+# number of them, and a column keeps the number as attndims. tursopg keeps
+# attndims in three bits, and refuses a column type with more than 7.
+@compat-gap "type:array-dims"
 test an-array-column-declared-with-eight-dimensions {
     CREATE TABLE t (a int[][][][][][][][]);
     INSERT INTO t VALUES ('{{repeat:1:{}}1}');
@@ -213,38 +185,99 @@ expect {
     {{repeat:1:{}}1}
 }
 @sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "type:array-dims"
+test an-array-of-a-domain-column-declared-with-eight-dimensions {
+    CREATE DOMAIN posint AS INT;
+    CREATE TABLE t (c posint[][][][][][][][]);
+    SELECT attndims FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'c';
+}
+expect {
+    8
+}
+@sqlstate 0A000
 expect @tursopg error {
+    a column type with more than 7 array bounds is not supported
 }
 
-@compat-gap "type:array with more than 7 declared dimensions"
+@compat-gap "type:array-dims"
+test an-added-array-column-declared-with-eight-dimensions {
+    CREATE TABLE t (a int[][][][][][][]);
+    ALTER TABLE t ADD COLUMN c int[][][][][][][][];
+    SELECT attname, attndims FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    a|7
+    c|8
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a column type with more than 7 array bounds is not supported
+}
+
+test an-array-type-name-with-brackets-after-an-array-type-does-not-exist {
+    CREATE TABLE t (c _int4[][][][][][][]);
+}
+@sqlstate 42704
+expect error {
+    type "_int4\[\]" does not exist
+}
+
+test a-cast-to-an-array-of-a-domain-declared-with-eight-dimensions {
+    CREATE DOMAIN posint AS INT;
+    SELECT CAST('{}' AS posint[][][][][][][][]);
+}
+expect {
+    {}
+}
+
+test a-column-definition-list-with-eight-dimensions {
+    SELECT * FROM json_to_recordset('[]') AS x(a int[][][][][][][][]);
+}
+expect {
+}
+
 test a-cast-to-an-array-declared-with-eight-dimensions {
     SELECT ARRAY[1]::int[][][][][][][][];
 }
 expect {
     {{repeat:1:{}}1}
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "type:array of the elements of a FROM-clause unnest"
 test array-of-the-elements-of-a-from-clause-unnest-as-text {
     SELECT (ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x))::text;
 }
 expect {
     {1.5,1e+20}
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "type:array of the elements of a FROM-clause unnest"
 test array-of-the-elements-of-a-from-clause-unnest-as-a-result {
     SELECT ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x);
 }
 expect {
     {1.5,1e+20}
 }
-expect @tursopg {
-    {1.5,100000000000000000000.0}
+
+# The typer refuses a subscript of jsonb (jsonb_subscript_handler).
+@compat-gap "syntax:subscript of jsonb"
+test a-subscript-of-jsonb-reads-a-member {
+    SELECT ('{"a": 1}'::jsonb)['a'], ('[1, 2]'::jsonb)[0];
 }
+expect {
+    1|1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The engine refuses a subscript of point, lseg, box and line
+# (raw_array_subscript_handler of a type that is not name).
+@compat-gap "syntax:subscript of point"
+test a-subscript-of-a-point-reads-a-coordinate {
+    SELECT (point '(1,2)')[0], (point '(1,2)')[1];
+}
+expect {
+    1|2
+}
+@sqlstate 0A000
+expect @tursopg error {}

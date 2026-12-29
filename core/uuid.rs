@@ -4,7 +4,7 @@ use crate::ext::register_scalar_function;
 use crate::function::ReturnType;
 use turso_ext::{scalar, ExtensionApi, ResultCode, ScalarFunction, Value, ValueType};
 
-pub fn register_extension(ext_api: &mut ExtensionApi) {
+pub(crate) fn register_extension(ext_api: &mut ExtensionApi) {
     // FIXME: Add macro magic to register functions automatically.
     use ReturnType::{Blob, Integer, Text};
     let functions: [(&CStr, ScalarFunction, ReturnType); 8] = [

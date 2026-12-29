@@ -333,7 +333,6 @@ impl BackingStore {
         let cursor = BTreeCursor::new_boxed_with_index_info(
             pager,
             btree_root_page(&connection, self.database_id, self.root_page),
-            self.index_info.num_cols,
             Some(Arc::clone(&self.index_info)),
         );
         let Some(binding) = &self.mvcc else {

@@ -23,9 +23,10 @@ use crate::functions::datum;
 use crate::functions::error::{
     ereport, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_TEXT_REPRESENTATION,
 };
+use crate::functions::numeric::F_NUMERIC_IN;
 use crate::functions::pqformat::pq_copymsgbytes;
 use crate::functions::pseudotypes::same_call;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     pg_lsn_in,
@@ -48,8 +49,6 @@ pub(super) const PORTS: &[Port] = ports![
     pg_lsn_mii,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
-
 /// `DatumGetLSN`.
 fn get_lsn(value: &Value) -> u64 {
     datum::get_int64(value) as u64
@@ -63,7 +62,6 @@ fn lsn(value: u64) -> Value {
 // The pg_proc rows of the functions of other files that the C code calls.
 const F_HASHINT8EXTENDED: Oid = 442;
 const F_HASHINT8: Oid = 949;
-const F_NUMERIC_IN: Oid = 1701;
 const F_NUMERIC_OUT: Oid = 1702;
 const F_NUMERIC_ADD: Oid = 1724;
 const F_NUMERIC_SUB: Oid = 1725;

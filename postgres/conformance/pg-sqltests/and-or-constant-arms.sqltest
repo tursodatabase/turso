@@ -1,0 +1,166 @@
+# PostgreSQL drops the arms of OR after a constant TRUE and the arms of AND
+# after a constant FALSE, from left to right, so it never computes them
+# (simplify_or_arguments and simplify_and_arguments in clauses.c). The
+# expected answers come from PostgreSQL 18.
+
+@database :memory:
+
+test true-or-drops-a-failing-arm {
+    SELECT true OR 1 / 0 = 1;
+}
+expect {
+    t
+}
+
+test false-and-drops-a-failing-arm {
+    SELECT false AND 1 / 0 = 1, true AND false;
+}
+expect {
+    f|f
+}
+
+test nested-true-or-drops-each-failing-arm {
+    SELECT (true OR 1 / 0 = 1) OR 1 / 0 = 1;
+}
+expect {
+    t
+}
+
+test failing-arm-before-true-or-fails {
+    SELECT 9223372036854775808::int8 = 1 OR true;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test failing-arm-before-false-and-fails {
+    SELECT 1 / 0 = 1 AND false;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test null-or-keeps-a-failing-arm {
+    SELECT NULL OR 1 / 0 = 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# The planner drops the arm in each place that it simplifies, also in the copy of an
+# aggregate call that the query keeps and in the body of an SQL function that it inlines.
+test aggregate-filter-drops-a-failing-arm {
+    CREATE TABLE aoc_rows_1 (a int, b int);
+    INSERT INTO aoc_rows_1 VALUES (1, 0), (2, 0);
+    SELECT count(*) FILTER (WHERE true OR 1 / b = 1), bool_and(true OR 1 / b = 1) FROM aoc_rows_1;
+}
+expect {
+    2|t
+}
+
+# The dropped arm does not make the body more volatile than the function.
+test immutable-sql-function-body-drops-a-volatile-arm {
+    CREATE FUNCTION aoc_always_3() RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true OR random() > 0.5';
+    SELECT aoc_always_3();
+}
+expect {
+    t
+}
+
+# PostgreSQL computes a constant argument before it inlines the body of an SQL function,
+# so the argument fails also when the planner drops the arm that reads it.
+test sql-function-call-computes-a-failing-argument-of-a-dropped-arm {
+    CREATE FUNCTION aoc_always_4(b bool) RETURNS bool LANGUAGE sql AS 'SELECT true OR b';
+    SELECT aoc_always_4(1 / 0 = 1);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# The planner drops an arm only in the expression as written. An arm that has an argument
+# in the place of a `$n` stays, also in an aggregate call and in the body of another
+# SQL function.
+test aggregate-of-sql-function-call-keeps-the-arm-with-the-argument {
+    CREATE TABLE aoc_rows_11 (b bool);
+    INSERT INTO aoc_rows_11 VALUES (false);
+    CREATE FUNCTION aoc_always_11(bool) RETURNS bool LANGUAGE sql AS 'SELECT true OR $1';
+    SELECT bool_and(aoc_always_11(b)), count(*) FILTER (WHERE aoc_always_11(b)) FROM aoc_rows_11;
+}
+expect {
+    t|1
+}
+
+test sql-function-body-computes-a-failing-argument-of-a-call-in-it {
+    CREATE FUNCTION aoc_always_12(bool) RETURNS bool LANGUAGE sql AS 'SELECT true OR $1';
+    CREATE FUNCTION aoc_outer_12() RETURNS bool LANGUAGE sql AS 'SELECT aoc_always_12(1 / 0 = 1)';
+    SELECT aoc_outer_12();
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+# PostgreSQL simplifies an argument before it asks whether the argument is volatile, so a
+# volatile call in a dropped arm does not count.
+test sql-function-reads-twice-an-argument-with-a-volatile-call-in-a-dropped-arm {
+    CREATE FUNCTION aoc_same_9(bool) RETURNS bool LANGUAGE sql AS 'SELECT $1 = $1';
+    SELECT aoc_same_9(true OR random() > 0.5);
+}
+expect {
+    t
+}
+
+test sql-function-reads-in-a-subquery-an-argument-with-a-volatile-call-in-a-dropped-arm {
+    CREATE TABLE aoc_rows_10 (a int, b int);
+    COMMENT ON COLUMN aoc_rows_10.a IS 'first';
+    SELECT col_description('aoc_rows_10'::regclass, CASE WHEN true OR random() > 0.5 THEN 1 ELSE 2 END);
+}
+expect {
+    first
+}
+
+# The check of ORDER BY with DISTINCT reads the expressions as written.
+test distinct-order-by-reads-the-arm-after-a-constant {
+    CREATE TABLE aoc_rows_5 (a int, b int);
+    CREATE FUNCTION aoc_either_5(bool, int) RETURNS bool LANGUAGE sql AS 'SELECT $1 OR $2 = 1';
+    SELECT DISTINCT aoc_either_5(true, a) FROM aoc_rows_5 ORDER BY aoc_either_5(true, b);
+}
+@sqlstate 42P10
+expect error {
+    for SELECT DISTINCT, ORDER BY expressions must appear in select list
+}
+
+# The planner drops the arm, but the stored expression still uses what the arm names:
+# pg_depend has it, and the catalog functions print the arm.
+test drop-of-sequence-a-default-uses-after-a-constant-is-rejected {
+    CREATE SEQUENCE aoc_seq_6;
+    CREATE TABLE aoc_rows_6 (b int, c bool DEFAULT (true OR nextval('aoc_seq_6') = 1));
+    DROP SEQUENCE aoc_seq_6;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop sequence aoc_seq_6 because other objects depend on it
+}
+
+test drop-of-type-a-check-uses-after-a-constant-is-rejected {
+    CREATE TYPE aoc_mood_7 AS ENUM ('a', 'b');
+    CREATE TABLE aoc_rows_7 (b text, CONSTRAINT aoc_check_7 CHECK (true OR b::aoc_mood_7 = 'a'));
+    DROP TYPE aoc_mood_7;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type aoc_mood_7 because other objects depend on it
+}
+
+test index-definition-keeps-the-arm-after-a-constant {
+    CREATE TABLE aoc_rows_8 (b int);
+    CREATE INDEX aoc_index_8 ON aoc_rows_8 ((false AND b = 1));
+    SELECT pg_get_indexdef('aoc_index_8'::regclass);
+}
+expect {
+    CREATE INDEX aoc_index_8 ON public.aoc_rows_8 USING btree (((false AND (b = 1))))
+}

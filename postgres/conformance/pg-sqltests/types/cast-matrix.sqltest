@@ -1339,34 +1339,25 @@ expect error {}
 
 # Built-in types that tursopg cannot cast.
 
-@compat-gap "type:point"
 test cast-text-literal-to-point {
     SELECT '(1,2)'::point;
 }
 expect {
     (1,2)
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:xid"
 test cast-text-literal-to-xid {
     SELECT '1'::xid;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "cast:int4 -> point"
 test cast-int4-to-point {
     SELECT 5::point;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A value written to a column, between each pair of the types of pg_cast.
 
@@ -2602,6 +2593,7 @@ test assign-bigint-to-domain-over-date-column {
 @sqlstate 42804
 expect error {}
 
+@compat-gap "syntax:create-domain"
 test assign-timestamp-to-domain-with-check-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
@@ -2611,7 +2603,12 @@ test assign-timestamp-to-domain-with-check-over-domain-over-date {
 }
 @sqlstate 23514
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
+}
 
+@compat-gap "syntax:create-domain"
 test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
@@ -2621,6 +2618,10 @@ test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
 }
 expect {
     2024-01-01
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
 }
 
 test bool-default-of-domain-over-int4-column {
@@ -2652,12 +2653,17 @@ test int-default-of-domain-over-date {
 @sqlstate 42804
 expect error {column "dd" is of type date but default expression is of type integer}
 
+@compat-gap "syntax:create-domain"
 test int-default-of-domain-over-domain-over-date {
     CREATE DOMAIN dd AS date;
     CREATE DOMAIN dd2 AS dd DEFAULT 5;
 }
 @sqlstate 42804
 expect error {column "dd2" is of type dd but default expression is of type integer}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain over another domain is not supported
+}
 
 test timestamp-default-of-domain-over-date {
     CREATE DOMAIN dd AS date DEFAULT '2024-01-01 12:00'::timestamp;

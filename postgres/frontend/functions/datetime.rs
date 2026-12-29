@@ -296,7 +296,7 @@ pub(super) type Fsec = i32;
 /// 1 BC. The name of the time zone (`tm_zone`) is not here: the functions
 /// that find it return it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct PgTm {
+pub(crate) struct PgTm {
     pub(super) tm_sec: i32,
     pub(super) tm_min: i32,
     pub(super) tm_hour: i32,

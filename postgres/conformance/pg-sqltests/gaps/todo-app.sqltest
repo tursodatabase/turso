@@ -65,7 +65,6 @@ expect {
     39.25
 }
 
-@compat-gap "function:left"
 @setup todo_schema
 test todos-title-prefix {
     SELECT id, length(title), upper(left(title, 3)) FROM todos ORDER BY id;
@@ -77,8 +76,6 @@ expect {
     4|8|FIX
     5|9|PLA
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @setup todo_schema
 test todos-update-from {

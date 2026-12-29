@@ -3,9 +3,9 @@ use turso_stress::ThreadId;
 
 use crate::{conn::StressConn, sql_logging::SqlLogger, ThreadRng};
 
-pub const TOKENS: &[&str] = &["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+pub(crate) const TOKENS: &[&str] = &["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 
-pub fn schema(tables: usize) -> Vec<String> {
+pub(crate) fn schema(tables: usize) -> Vec<String> {
     assert!(tables > 0, "FTS workload requires at least one table");
     (0..tables)
         .flat_map(|table| {
@@ -67,7 +67,7 @@ fn body(rng: &mut ThreadRng) -> String {
         .join(" ")
 }
 
-pub async fn check(
+pub(crate) async fn check(
     conn: &StressConn,
     table: usize,
     token: &str,

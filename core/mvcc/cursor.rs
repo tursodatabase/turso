@@ -162,7 +162,7 @@ fn current_pos_is_only_row_of_seek_key(
                     target_values.iter(),
                     current_values.iter(),
                     &index_info.key_info[..target.column_count()],
-                )
+                )?
                 .is_eq()
             }
         }
@@ -321,10 +321,10 @@ pub enum MvccCursorType {
     Index(Arc<IndexInfo>),
 }
 
-pub(crate) type MvccEntry<'l, T, A = TursoAllocator> =
+pub(super) type MvccEntry<'l, T, A = TursoAllocator> =
     Entry<'l, T, RowVersions<A>, BasicComparator, A>;
 
-pub(crate) type MvccIterator<'l, T, A = TursoAllocator> =
+pub(super) type MvccIterator<'l, T, A = TursoAllocator> =
     Box<dyn Iterator<Item = MvccEntry<'l, T, A>> + Send + Sync>;
 
 /// Extends the lifetime of a SkipMap iterator to `'static`.
@@ -376,7 +376,7 @@ pub(crate) use static_iterator_hack;
 /// and one examined entry for each entry that it returns. All MvStore iterators of
 /// cursors go through this function, so the counts do not depend on each call site.
 /// In release builds it returns `iter` unchanged.
-pub(crate) fn counted_mvcc_iterator<T: 'static, A: ConcurrentAllocator>(
+pub(super) fn counted_mvcc_iterator<T: 'static, A: ConcurrentAllocator>(
     iter: MvccIterator<'static, T, A>,
     work: CursorWorkRef<'_>,
 ) -> MvccIterator<'static, T, A> {
@@ -422,7 +422,7 @@ impl<I: Iterator> Iterator for CountedMvccIterator<I> {
 ///
 /// Owns the [`MvStore::index_rows_epoch`] snapshot used to detect keys created
 /// mid-scan (#7578). A mismatch reseeds from the current B-tree key.
-pub(crate) struct IndexShadowScan<A: ConcurrentAllocator = TursoAllocator> {
+pub(super) struct IndexShadowScan<A: ConcurrentAllocator = TursoAllocator> {
     state: IndexShadowScanState<A>,
     epoch: u64,
 }
@@ -479,7 +479,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
     /// Whether the B-tree row `key` is visible (not shadowed by an MVCC version),
     /// served from this co-positioned scan. Forward equivalent of
     /// [`MvStore::query_btree_version_is_valid`] for index keys.
-    pub(crate) fn btree_row_is_valid<Clock: LogicalClock>(
+    pub(super) fn btree_row_is_valid<Clock: LogicalClock>(
         &mut self,
         db: &MvStore<Clock, A>,
         table_id: MVTableId,
@@ -613,7 +613,7 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     work: CursorWorkHandle,
 }
 
-pub enum NextRowidResult {
+pub(crate) enum NextRowidResult {
     /// We need to go to the last rowid and intialize allocator
     Uninitialized,
     /// It was initialized, so we get a new rowid
@@ -782,7 +782,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// Returns the current row as an immutable record.
-    pub fn current_row(&mut self) -> IOResultOr<Option<&crate::types::ImmutableRecord>> {
+    fn current_row(&mut self) -> IOResultOr<Option<&crate::types::ImmutableRecord>> {
         if self.tx_should_abort() {
             return Err(LimboError::CommitDependencyAborted.into());
         }
@@ -895,7 +895,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             _ => true,
         },
     )]
-    pub fn start_new_rowid(&mut self) -> IOResultOr<NextRowidResult> {
+    pub(crate) fn start_new_rowid(&mut self) -> IOResultOr<NextRowidResult> {
         tracing::trace!("start_new_rowid");
 
         let allocator = self.db.get_rowid_allocator(&self.table_id);
@@ -919,7 +919,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         Ok(IOResult::Done(res))
     }
 
-    pub fn initialize_max_rowid(&mut self, max_rowid: Option<i64>) -> Result<()> {
+    pub(crate) fn initialize_max_rowid(&mut self, max_rowid: Option<i64>) -> Result<()> {
         let allocator = self.db.get_rowid_allocator(&self.table_id);
         turso_assert!(
             self.creating_new_rowid,
@@ -935,7 +935,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// `OPFLAG_SEEKEQ` in SQLite). So the cursor does not position a source past the key.
     /// Other equality seeks, such as the seek of IdxDelete, do not keep the bound, because a
     /// later step can continue past the key.
-    pub fn keep_eq_bound(&mut self) {
+    pub(crate) fn keep_eq_bound(&mut self) {
         if let Some(bound) = &mut self.eq_bound {
             bound.kept = true;
         }
@@ -949,12 +949,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             None => true,
         },
     )]
-    pub fn allocate_next_rowid(&self) -> Option<(i64, Option<i64>)> {
+    pub(crate) fn allocate_next_rowid(&self) -> Option<(i64, Option<i64>)> {
         let allocator = self.db.get_rowid_allocator(&self.table_id);
         allocator.get_next_rowid()
     }
 
-    pub fn end_new_rowid(&mut self) {
+    pub(crate) fn end_new_rowid(&mut self) {
         tracing::trace!(
             "end_new_rowid creating_new_rowid={}",
             self.creating_new_rowid
@@ -1100,6 +1100,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
     /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
     /// past the row.
+    #[spec(requires: self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);
@@ -1286,6 +1287,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     ///
     /// Returns the copy of the row when the entry where it stops is visible and comes
     /// first. The walk then lands on the MvStore head.
+    #[spec(ensures: |out| !matches!(out, Ok(Some(_)))
+        || matches!(self.dual_peek.mvcc_peek, CursorPeek::Raw { .. }))]
     fn skip_hidden_mvcc_entries(&mut self, dir: IterationDirection) -> Result<Option<Option<Row>>> {
         let take_payload = self.take_eq_payload();
         let Self {
@@ -2035,14 +2038,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         panic!("RowKey::Record requires Index cursor type");
                     };
                     if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
-                                crate::bail_parse_error!("Failed to parse rowid from index record")
-                            }
-                        }
+                        Some(crate::types::index_rowid(sortable_key.key.get_payload())?)
                     } else {
                         crate::bail_parse_error!("Indexes without rowid are not supported in MVCC");
                     }
@@ -2213,7 +2209,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         let row_id = match key {
             BTreeKey::TableRowId((rowid, _)) => RowID::new(self.table_id, RowKey::Int(*rowid)),
-            BTreeKey::IndexKey(record) => {
+            BTreeKey::IndexKey(record) | BTreeKey::NewIndexKey(record) => {
                 let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
                     panic!("BTreeKey::IndexKey requires Index cursor type");
                 };
@@ -2242,7 +2238,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 )
             }
             MvccCursorType::Index(_) => {
-                let BTreeKey::IndexKey(_) = key else {
+                let (BTreeKey::IndexKey(_) | BTreeKey::NewIndexKey(_)) = key else {
                     return Err(LimboError::InternalError(
                         "Index cursor requires an IndexKey".to_string(),
                     )

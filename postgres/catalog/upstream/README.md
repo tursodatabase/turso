@@ -38,11 +38,14 @@ has one line per row with every reference as an oid.
 verbatim. `genbki.pl` does not read it, and `initdb` runs it after it loads
 `postgres.bki`. It gives the argument defaults of the built-in functions,
 which `postgres.bki` leaves out, and the generator sets `pronargdefaults` and
-`proargdefaults` in `pg_proc` from it.
+`proargdefaults` in `pg_proc` from it. It also has the body of each function
+of `pg_catalog` that is written in SQL, as text. `pg_proc.prosqlbody` has the
+same body as a query tree, which only PostgreSQL can read. The generator
+writes the text to `PG_PROC_SQL_BODIES` in `../src/generated.rs`.
 
 `errcodes.txt` is `src/backend/utils/errcodes.txt` of the PostgreSQL source
 tree, copied verbatim. PostgreSQL's build makes `errcodes.h` from it. The
-generator writes `../src/errcodes.rs` from it: one constant for each error
+generator writes `../../parser/errcodes.rs` from it: one constant for each error
 code that `../raised-errcodes.txt` lists, with the name of the C macro and
 the SQLSTATE as its value. That list has the conditions that Turso raises.
 No code reads the table as data, so a constant for a condition that Turso
@@ -102,7 +105,7 @@ postgres/catalog/update.sh REL_18_4
 
 This replaces `postgres.bki`, `system_functions.sql`, `errcodes.txt`,
 `pin_oids.h`, `initdb.bki` and `VERSION`, and generates `src/generated.rs`
-and `src/errcodes.rs` again. It needs Docker for
+and `postgres/parser/errcodes.rs` again. It needs Docker for
 `initdb.bki`. The generator stops with an error when a new file has a column
 type or a quoting form that it does not know.
 

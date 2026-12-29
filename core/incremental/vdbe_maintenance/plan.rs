@@ -279,7 +279,7 @@ fn build_select_plan_dag(
         let input = match &joined.table {
             crate::schema::Table::BTree(table) => builder.push(dag::OpNode::Scan {
                 table: table.clone(),
-                identifier: joined.identifier.clone(),
+                identifier: joined.identifier.to_string(),
                 logical_id: joined.internal_id,
             })?,
             crate::schema::Table::FromClauseSubquery(subquery) => {
@@ -291,7 +291,7 @@ fn build_select_plan_dag(
                 builder.push(dag::OpNode::Alias {
                     input,
                     table,
-                    identifier: joined.identifier.clone(),
+                    identifier: joined.identifier.to_string(),
                     logical_id: joined.internal_id,
                 })?
             }
@@ -681,6 +681,9 @@ fn supported_key_collation(collation: CollationSeq) -> Result<CollationSeq> {
     if collation.is_custom() {
         return unsupported("custom collations on grouping or dedup keys");
     }
+    if matches!(collation, CollationSeq::Dialect(_)) {
+        return unsupported("grouping or dedup keys that only the dialect can compare");
+    }
     Ok(collation)
 }
 
@@ -745,7 +748,7 @@ struct AuxiliaryTableDef {
 pub(super) struct OperatorStateDef {
     pub(super) node_id: dag::NodeId,
     pub(super) output: NodeOutputContract,
-    pub(super) state_table: Option<HiddenTableDef>,
+    state_table: Option<HiddenTableDef>,
     auxiliary_tables: Vec<AuxiliaryTableDef>,
     pub(super) arrangement_table: Option<HiddenTableDef>,
 }
@@ -878,7 +881,7 @@ impl MaintenancePlan {
     /// that pass the value on unchanged. A value computed from a chosen
     /// value is not reported.
     #[cfg(feature = "test_helper")]
-    pub(crate) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
+    pub(super) fn chosen_value_collations(&self) -> Vec<Option<CollationSeq>> {
         let dag = &self.dag;
         let mut chosen: Vec<Vec<Option<CollationSeq>>> = Vec::with_capacity(dag.nodes.len());
         // The collation of input column `expr` when it passes on a chosen
@@ -1011,7 +1014,6 @@ pub(crate) fn plan_view(
         QueryDestination::ResultRows,
         connection,
     )?;
-    refuse_custom_types(&relational_plan, resolver.schema())?;
     unnest_correlated_subqueries(&mut relational_plan, resolver)?;
     // Lower the same optimized plan regular execution runs. Maintenance does
     // not depend on its access paths: no operator state depends on the order
@@ -1032,73 +1034,6 @@ pub(crate) fn plan_view(
         output_arity,
         version_marker,
     })
-}
-
-/// Fails when the view reads a column whose type was made by CREATE TYPE or
-/// CREATE DOMAIN, or casts to such a type. The maintenance of a view works on
-/// the values that a query reads, and those are not the values that a column
-/// of such a type stores or compares by.
-fn refuse_custom_types(plan: &Plan, schema: &crate::schema::Schema) -> Result<()> {
-    match plan {
-        Plan::Select(select) => refuse_custom_types_in_select(select, schema),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            for (branch, _) in left {
-                refuse_custom_types_in_select(branch, schema)?;
-            }
-            refuse_custom_types_in_select(right_most, schema)
-        }
-        Plan::Delete(_) | Plan::Update(_) | Plan::RecursiveCte(_) => Ok(()),
-    }
-}
-
-fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Schema) -> Result<()> {
-    let is_custom = |type_name: &str, is_strict: bool| {
-        schema
-            .get_type_def(type_name, is_strict)
-            .is_some_and(|type_def| !type_def.is_builtin)
-    };
-    for table in plan.table_references.joined_tables() {
-        match &table.table {
-            crate::schema::Table::BTree(btree) => {
-                if let Some(column) = btree
-                    .columns()
-                    .iter()
-                    .find(|column| is_custom(&column.ty_str, btree.is_strict))
-                {
-                    return Err(LimboError::ParseError(format!(
-                        "materialized views over custom types are not supported: column {} of {} has type {}",
-                        column.name.as_str(),
-                        btree.name.as_str(),
-                        column.ty_str
-                    )));
-                }
-            }
-            crate::schema::Table::FromClauseSubquery(subquery) => {
-                refuse_custom_types(&subquery.plan, schema)?;
-            }
-            _ => {}
-        }
-    }
-    for column in &plan.result_columns {
-        walk_expr_with_subqueries(&column.expr, &mut |expr| {
-            if let ast::Expr::Cast {
-                type_name: Some(type_name),
-                ..
-            } = expr
-            {
-                if is_custom(&type_name.name, true) {
-                    return Err(LimboError::ParseError(format!(
-                        "materialized views over custom types are not supported: a cast to {}",
-                        type_name.name
-                    )));
-                }
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    Ok(())
 }
 
 /// Turn every correlated subquery that view maintenance can rewrite into a

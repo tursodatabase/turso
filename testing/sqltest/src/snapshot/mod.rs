@@ -66,7 +66,7 @@ pub enum SnapshotUpdateMode {
 
 impl SnapshotUpdateMode {
     /// Resolve the effective mode, taking CI detection into account.
-    pub fn resolve(self) -> SnapshotUpdateMode {
+    fn resolve(self) -> SnapshotUpdateMode {
         match self {
             SnapshotUpdateMode::Auto => {
                 if is_ci() {
@@ -115,45 +115,45 @@ pub fn is_ci() -> bool {
 
 /// Snapshot file metadata (YAML frontmatter)
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SnapshotMetadata {
+struct SnapshotMetadata {
     /// Source test file name
-    pub source: String,
+    source: String,
     /// The SQL expression being snapshotted
-    pub expression: String,
+    expression: String,
     /// Structured info section
-    pub info: SnapshotInfo,
+    info: SnapshotInfo,
 }
 
 /// Structured info section in snapshot metadata
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SnapshotInfo {
     /// Type of SQL statement (SELECT, INSERT, etc.)
-    pub statement_type: String,
+    statement_type: String,
     /// Tables referenced in the query
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tables: Vec<String>,
+    tables: Vec<String>,
     /// Setup blocks that were used
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_blocks: Vec<String>,
+    setup_blocks: Vec<String>,
     /// Database location
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    database: Option<String>,
     /// Line number in test file
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<u32>,
+    line: Option<u32>,
 }
 
 impl SnapshotInfo {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn with_setups(mut self, setups: Vec<String>) -> Self {
+    pub(crate) fn with_setups(mut self, setups: Vec<String>) -> Self {
         self.setup_blocks = setups;
         self
     }
 
-    pub fn with_database(mut self, database: String) -> Self {
+    pub(crate) fn with_database(mut self, database: String) -> Self {
         self.database = Some(database);
         self
     }
@@ -176,16 +176,16 @@ impl SnapshotInfo {
 
 /// A complete parsed snapshot with metadata and content
 #[derive(Debug, Clone)]
-pub struct Snapshot {
+struct Snapshot {
     /// The YAML metadata
-    pub metadata: SnapshotMetadata,
+    metadata: SnapshotMetadata,
     /// The actual snapshot content (EXPLAIN output)
-    pub content: String,
+    content: String,
 }
 
 impl Snapshot {
     /// Parse a snapshot file from its contents
-    pub fn parse(file_contents: &str) -> Result<Self, SnapshotParseError> {
+    fn parse(file_contents: &str) -> Result<Self, SnapshotParseError> {
         let (yaml_str, content) = split_frontmatter(file_contents)?;
         let metadata: SnapshotMetadata =
             serde_yaml::from_str(&yaml_str).map_err(SnapshotParseError::Yaml)?;
@@ -197,7 +197,7 @@ impl Snapshot {
     }
 
     /// Serialize to the snapshot file format
-    pub fn to_string(&self) -> Result<String, SnapshotParseError> {
+    fn to_string(&self) -> Result<String, SnapshotParseError> {
         let yaml = serde_yaml::to_string(&self.metadata).map_err(SnapshotParseError::Yaml)?;
         Ok(format!("---\n{}---\n{}\n", yaml, self.content))
     }
@@ -205,7 +205,7 @@ impl Snapshot {
 
 /// Error type for snapshot parsing
 #[derive(Debug)]
-pub enum SnapshotParseError {
+enum SnapshotParseError {
     /// Invalid frontmatter format
     InvalidFormat(String),
     /// YAML parsing error
@@ -278,7 +278,7 @@ impl SnapshotManager {
     /// Create a new snapshot manager for a test file.
     ///
     /// The `mode` is automatically resolved: `Auto` becomes `No` in CI, `New` otherwise.
-    pub fn new(test_file_path: &Path, mode: SnapshotUpdateMode) -> Self {
+    pub(crate) fn new(test_file_path: &Path, mode: SnapshotUpdateMode) -> Self {
         Self {
             test_file_path: test_file_path.to_path_buf(),
             update_mode: mode.resolve(),
@@ -294,7 +294,7 @@ impl SnapshotManager {
     }
 
     /// Get the snapshot file path for a given snapshot name
-    pub fn snapshot_path(&self, name: &str) -> PathBuf {
+    fn snapshot_path(&self, name: &str) -> PathBuf {
         let file_stem = self
             .test_file_path
             .file_stem()
@@ -306,7 +306,7 @@ impl SnapshotManager {
     }
 
     /// Get the pending snapshot file path (for new/changed snapshots)
-    pub fn pending_path(&self, name: &str) -> PathBuf {
+    fn pending_path(&self, name: &str) -> PathBuf {
         let file_stem = self
             .test_file_path
             .file_stem()
@@ -318,7 +318,7 @@ impl SnapshotManager {
     }
 
     /// Read and parse a snapshot file with full metadata
-    pub async fn read_snapshot(&self, name: &str) -> anyhow::Result<Option<Snapshot>> {
+    async fn read_snapshot(&self, name: &str) -> anyhow::Result<Option<Snapshot>> {
         let path = self.snapshot_path(name);
         match fs::read_to_string(&path).await {
             Ok(contents) => Ok(Some(Snapshot::parse(&contents)?)),
@@ -328,7 +328,7 @@ impl SnapshotManager {
     }
 
     /// Write a snapshot file
-    pub async fn write_snapshot(
+    async fn write_snapshot(
         &self,
         name: &str,
         sql: &str,
@@ -350,7 +350,7 @@ impl SnapshotManager {
     }
 
     /// Write a pending snapshot file (.snap.new)
-    pub async fn write_pending(
+    async fn write_pending(
         &self,
         name: &str,
         sql: &str,
@@ -373,7 +373,7 @@ impl SnapshotManager {
 
     /// Remove a pending snapshot file (.snap.new) if it exists.
     /// Called when a snapshot is accepted (written to .snap).
-    pub async fn remove_pending(&self, name: &str) -> anyhow::Result<()> {
+    async fn remove_pending(&self, name: &str) -> anyhow::Result<()> {
         let path = self.pending_path(name);
         if path.exists() {
             fs::remove_file(&path).await?;
@@ -387,7 +387,7 @@ impl SnapshotManager {
     /// - `Always`: Write directly to `.snap` files
     /// - `New`: Write to `.snap.new` files for review
     /// - `No`: Don't write any files, just report results
-    pub async fn compare(
+    pub(crate) async fn compare(
         &self,
         name: &str,
         sql: &str,
@@ -787,7 +787,7 @@ const AZ_YIELD: &[&str] = &["Yield", "SeekLT", "SeekGT", "RowSetRead", "Rewind"]
 ///    4    ResultRow         1   1   0                  0  output=r[1]
 ///    5  Next                0   3   0                  0
 /// ```
-pub fn format_explain_output(rows: &[Vec<String>]) -> String {
+pub(crate) fn format_explain_output(rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
     }
@@ -957,7 +957,7 @@ fn calculate_row_indents(rows: &[Vec<String>]) -> Vec<usize> {
 /// ```text
 /// `--SEARCH users USING INDEX idx_users_name (name=?)
 /// ```
-pub fn format_explain_query_plan_output(rows: &[Vec<String>]) -> String {
+pub(crate) fn format_explain_query_plan_output(rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
     }

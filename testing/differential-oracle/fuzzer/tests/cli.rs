@@ -11,7 +11,7 @@ fn a_known_gap_that_cannot_show_in_the_run_is_refused() {
         // A gap of the PostgreSQL frontend, in a SQLite run.
         &[
             "--no-avoid-known-gap",
-            "TursopgConfusesSameNameTablesInJoin",
+            "TursopgRefusesDropOfLastKeyOrderIndex",
         ],
         // A gap that shows only in MVCC mode, without --mvcc.
         &["--no-avoid-known-gap", "MvccAssignsOtherRowids"],

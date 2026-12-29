@@ -14,10 +14,14 @@ use crate::ast::{
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::fk_shape::FkShape;
-use crate::generate::foreign_key::generate_column_value;
-use crate::generate::stmt::{
-    Write, with_rowid_value, without_conflict_gap, without_replace_in_trigger_body,
+use crate::generate::foreign_key::{
+    copy_passes_type_check, generate_column_value, with_checked_type,
 };
+use crate::generate::stmt::{
+    Write, trigger_write_hides_set_null_check, with_rowid_value, without_conflict_gap,
+    without_replace_in_trigger_body,
+};
+use crate::known_gap::KnownGap;
 use crate::policy::Dialect;
 use crate::schema::{ColumnDef, Schema, Table};
 
@@ -48,6 +52,17 @@ impl KeyTrigger {
         KeyTrigger::UpdateParentKeyOfChild,
         KeyTrigger::RaiseOnParentKeyUpdate,
     ];
+
+    /// The table of `link` that the body of the trigger writes.
+    fn written_table<'a>(self, link: &KeyLink<'a>) -> Option<&'a Table> {
+        match self {
+            KeyTrigger::DeleteChildrenOfDeletedParent => Some(link.child),
+            KeyTrigger::InsertParentOfNewChild | KeyTrigger::UpdateParentKeyOfChild => {
+                Some(link.parent)
+            }
+            KeyTrigger::RaiseOnParentKeyUpdate => None,
+        }
+    }
 }
 
 /// A foreign key whose child and parent tables and columns all exist.
@@ -57,6 +72,19 @@ struct KeyLink<'a> {
     parent: &'a Table,
     /// The parent columns, in the order of `child_columns`.
     parent_columns: Vec<&'a ColumnDef>,
+    /// Whether the key is `DEFERRABLE INITIALLY DEFERRED`.
+    deferred: bool,
+}
+
+impl KeyLink<'_> {
+    /// Whether a copy of a child value to its parent column can fail the
+    /// type check of that column (see `copy_passes_type_check`).
+    fn copy_can_fail(&self) -> bool {
+        self.child_columns
+            .iter()
+            .zip(&self.parent_columns)
+            .any(|(child, parent)| !copy_passes_type_check(self.parent, parent, self.child, child))
+    }
 }
 
 /// A trigger on the parent or the child of a foreign key (`KeyTrigger`), in
@@ -86,8 +114,38 @@ pub(super) fn generate_key_table_trigger<C: Capabilities>(
         return None;
     }
     let link = ctx.choose(&links)?;
-    let kind = *ctx.choose(&KeyTrigger::ALL)?;
-    Some(build_trigger(generator, ctx, link, kind))
+    // While the policy avoids [`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`],
+    // a body does not write a table for which
+    // `trigger_write_hides_set_null_check` holds. RAISE writes nothing, so
+    // a kind stays.
+    let gap = KnownGap::ReplaceOrUpsertSkipsCheckInSqlite;
+    let mut kinds = KeyTrigger::ALL.to_vec();
+    if policy.avoids(gap) {
+        kinds.retain(|kind| {
+            !kind
+                .written_table(link)
+                .is_some_and(|table| trigger_write_hides_set_null_check(schema, table))
+        });
+        if kinds.len() < KeyTrigger::ALL.len() {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    // While the policy avoids
+    // [`KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite`], a body does
+    // not copy a child value to a parent column with a checked type when the
+    // value can fail the check: the body runs after the statement wrote the
+    // child row. The check of an immediate key counts as one that ends the
+    // statement with ABORT, so only a deferred key needs this.
+    let types_gap = KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite;
+    if policy.avoids(types_gap) && link.deferred && link.copy_can_fail() {
+        let candidates = kinds.len();
+        kinds.retain(|kind| !matches!(kind, KeyTrigger::InsertParentOfNewChild));
+        if kinds.len() < candidates {
+            ctx.record_avoided_gap(types_gap);
+        }
+    }
+    let kind = *ctx.choose(&kinds)?;
+    Some(ctx.in_trigger_body(|ctx| build_trigger(generator, ctx, link, kind)))
 }
 
 /// The foreign keys that a trigger can serve: their tables are in the main
@@ -117,6 +175,7 @@ fn trigger_links(schema: &Schema) -> Vec<KeyLink<'_>> {
                     child_columns: &fk.columns,
                     parent,
                     parent_columns,
+                    deferred: fk.deferred,
                 });
             }
         }
@@ -225,6 +284,7 @@ fn insert_parent<C: Capabilities>(
         if required && !columns.contains(&column.name) {
             let lit = generate_column_value(generator, ctx, link.parent, column);
             let lit = with_rowid_value(ctx, generator.policy(), link.parent, column, lit);
+            let lit = with_checked_type(ctx, generator.policy(), link.parent, column, lit);
             columns.push(column.name.clone());
             row.push(Expr::literal(ctx, lit));
         }
@@ -258,6 +318,7 @@ fn update_parent_key<C: Capabilities>(
 ) -> UpdateStmt {
     let column = link.parent_columns[ctx.gen_range(link.parent_columns.len())];
     let lit = generate_column_value(generator, ctx, link.parent, column);
+    let lit = with_checked_type(ctx, generator.policy(), link.parent, column, lit);
     let value = Expr::literal(ctx, lit);
     UpdateStmt {
         with_clause: None,

@@ -99,14 +99,26 @@ deletes its comments. `obj_description(oid, 'pg_class')`,
 type or a constraint, on a column of a view, and on a catalog
 relation such as `pg_class`, fails with SQLSTATE 0A000. So does `COMMENT ON
 INDEX` for the index of a `PRIMARY KEY` or `UNIQUE` constraint, such as
-`t_pkey`. A call of `obj_description` or `col_description` fails with SQLSTATE
-0A000 in a column `DEFAULT`, in a `CHECK` constraint, in an index, and with an
-aggregate or window function in an argument, such as `obj_description(max(oid),
-'pg_class')`; an aggregate inside a subquery in the argument works. Only the owner of a relation or a function, or a superuser, comments on it,
+`t_pkey`. A call of `obj_description`, `col_description` or `shobj_description`
+fails with SQLSTATE 0A000 in a column `DEFAULT`, in a `CHECK` constraint, in an
+index, and with an argument that has an
+aggregate function of the query, or a volatile function, also in a subquery. Examples:
+`obj_description(max(oid), 'pg_class')` and
+`obj_description((SELECT nextval('s')::oid), 'pg_class')`.
+An argument such as `'t'::regclass`, a column or
+`(SELECT oid FROM pg_class WHERE relname = 't')` works. Only the owner of a relation or a function, or a superuser, comments on it,
 and only a superuser comments on a schema. A new database has the built-in
 `standard public schema` comment of `public`, so `pg_dump` does not emit an
 empty `COMMENT ON SCHEMA` statement for it. Every role reads `pg_description`,
 and no statement of a user writes it other than `COMMENT ON`.
+
+A database file holds one database. `pg_catalog.pg_database` has a row for it
+with oid 5, the oid of the database `postgres` in PostgreSQL, and the other
+values of that row in PostgreSQL 18. Its name is the name of the file without
+the extension, or `:memory:`, which is also what `current_database()`,
+`current_catalog` and `information_schema` give. The other rows are
+`template0` and `template1`. When the file has the name of one of them, such
+as `template1.db`, that row is not listed, so that one row has the name.
 
 The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 `USAGE` for that role and `USAGE` for `PUBLIC`, matching PostgreSQL's defaults.
@@ -191,6 +203,14 @@ returns the validated value without changing the next statement's settings.
 function in SQL gets the errors of its body also when the setting is off, where
 PostgreSQL accepts the function. `search_path` and dotted custom parameter names
 retain their existing transaction behavior.
+
+`search_path` can name `pg_catalog` at any place. As in PostgreSQL, tables, types,
+functions and casts are then looked up in `pg_catalog` at that place, and before the
+other schemas when the path does not name it. With `SET search_path = s, pg_catalog`,
+a table `s.pg_class` or a type `s.xml` is found before the one of `pg_catalog`.
+The body of a built-in SQL function looks up names only in
+`pg_catalog`, whatever `search_path` is.
+
 `current_setting(name, true)` returns NULL for unknown parameters.
 
 Other supported parameters describe fixed engine modes. Their effective value

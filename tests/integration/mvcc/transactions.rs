@@ -11,7 +11,7 @@ use turso_core::Connection;
 use turso_core::Result;
 use turso_core::{ConnectOpts, LimboError};
 
-pub(crate) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
+pub(super) fn generate_simple_string_row(table_id: MVTableId, id: i64, data: &str) -> Row {
     let record =
         ImmutableRecord::from_values(&[Value::Text(Text::new(data.to_string()))], 1).unwrap();
     Row::new_table_row(RowID::new(table_id, RowKey::Int(id)), record.as_blob()).unwrap()
@@ -700,7 +700,7 @@ use turso_core::Value;
 
 use turso_core::ValueRef;
 
-pub(crate) fn commit_tx(
+pub(super) fn commit_tx(
     mv_store: Arc<
         turso_core::mvcc::MvStore<turso_core::mvcc::MvccClock, turso_core::alloc::DynAllocator>,
     >,

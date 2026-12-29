@@ -12,9 +12,9 @@ pub struct MemorySimFile {
     /// File path used as identifier.
     pub path: String,
     /// In-memory file buffer.
-    pub buffer: RefCell<Vec<u8>>,
+    pub(super) buffer: RefCell<Vec<u8>>,
     /// Whether the file has been closed.
-    pub closed: Cell<bool>,
+    pub(super) closed: Cell<bool>,
 }
 
 unsafe impl Send for MemorySimFile {}
@@ -22,7 +22,7 @@ unsafe impl Sync for MemorySimFile {}
 
 impl MemorySimFile {
     /// Create a new in-memory file.
-    pub fn new(path: String) -> Self {
+    pub(super) fn new(path: String) -> Self {
         Self {
             path,
             buffer: RefCell::new(Vec::new()),
@@ -31,7 +31,7 @@ impl MemorySimFile {
     }
 
     /// Write a buffer to the file at the given offset.
-    pub fn write_buf(&self, buf: &[u8], offset: usize) -> usize {
+    fn write_buf(&self, buf: &[u8], offset: usize) -> usize {
         let mut file_buf = self.buffer.borrow_mut();
 
         // Extend file if needed

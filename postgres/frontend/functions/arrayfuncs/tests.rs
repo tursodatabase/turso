@@ -1831,8 +1831,7 @@ fn an_upper_bound_that_is_the_largest_integer() {
     // because the step from the largest integer wraps.
     let rows = run_set("generate_subscripts", &[a.clone(), i(1), datum::bool(true)]);
     assert_eq!(rows, [[i(2147483647)], [i(2147483646)]]);
-    let port =
-        crate::functions::set_implementation(row_of("generate_subscripts_nodir").oid).unwrap();
+    let port = crate::functions::tests::set_port(row_of("generate_subscripts_nodir").oid);
     let session = FixedSession::default();
     let args = [a, i(1)];
     let rows = port(&Call::new(&Site::DIRECT, &session, &args)).unwrap();

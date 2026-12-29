@@ -19,7 +19,7 @@ pub(crate) trait CatalogRow: Sync + 'static {
 
 /// Gives the object that a row belongs to: the oid of the catalog of the
 /// object, and the oid of the object.
-pub(crate) type ObjectOf<R> = fn(&R) -> (Oid, Oid);
+type ObjectOf<R> = fn(&R) -> (Oid, Oid);
 
 /// The built-in rows of a catalog, over its table.
 pub(crate) struct CatalogRows<R: 'static> {
@@ -190,6 +190,15 @@ impl ToValue for char {
 impl ToValue for &'static str {
     fn write(self, out: &mut dyn RowSink) {
         out.text(self);
+    }
+}
+
+/// A text that a stored row owns.
+pub(crate) struct Owned<'a>(pub(crate) &'a str);
+
+impl ToValue for Owned<'_> {
+    fn write(self, out: &mut dyn RowSink) {
+        out.text_owned(self.0.to_string());
     }
 }
 

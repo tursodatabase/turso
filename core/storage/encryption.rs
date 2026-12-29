@@ -67,8 +67,8 @@ use turso_macros::{match_ignore_ascii_case, AtomicEnum};
 /// ```
 ///
 /// constants used for the Turso page header in the encrypted dbs.
-pub const TURSO_HEADER_PREFIX: &[u8] = b"Turso";
-pub const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+pub(crate) const TURSO_HEADER_PREFIX: &[u8] = b"Turso";
+pub(crate) const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const TURSO_VERSION: u8 = 0x00;
 const VERSION_OFFSET: usize = 5;
 const CIPHER_OFFSET: usize = 6;
@@ -125,14 +125,14 @@ impl EncryptionKey {
         }
     }
 
-    pub fn as_128(&self) -> Option<&[u8; 16]> {
+    fn as_128(&self) -> Option<&[u8; 16]> {
         match self {
             Self::Key128(key) => Some(key),
             _ => None,
         }
     }
 
-    pub fn as_256(&self) -> Option<&[u8; 32]> {
+    fn as_256(&self) -> Option<&[u8; 32]> {
         match self {
             Self::Key256(key) => Some(key),
             _ => None,
@@ -477,7 +477,7 @@ impl CipherMode {
     }
 
     /// Returns an error if the key does not have the size that this cipher needs.
-    pub fn check_key_size(&self, key: &EncryptionKey) -> Result<()> {
+    pub(crate) fn check_key_size(&self, key: &EncryptionKey) -> Result<()> {
         let required_size = self.required_key_size();
         if key.len() != required_size {
             return Err(crate::LimboError::InvalidArgument(format!(
@@ -539,7 +539,7 @@ impl CipherMode {
     }
 
     /// Creates a CipherMode from cipher identifier byte. This is used when read from Turso header.
-    pub fn from_cipher_id(id: u8) -> Result<Self> {
+    fn from_cipher_id(id: u8) -> Result<Self> {
         match id {
             1 => Ok(CipherMode::Aes128Gcm),
             2 => Ok(CipherMode::Aes256Gcm),
@@ -557,7 +557,7 @@ impl CipherMode {
 }
 
 #[derive(Clone)]
-pub enum Cipher {
+enum Cipher {
     Aes128Gcm(Box<Aes128GcmCipher>),
     Aes256Gcm(Box<Aes256GcmCipher>),
     Aegis256(Box<Aegis256Cipher>),
@@ -616,7 +616,7 @@ impl EncryptionContext {
         })
     }
 
-    pub fn cipher_mode(&self) -> CipherMode {
+    pub(crate) fn cipher_mode(&self) -> CipherMode {
         self.cipher_mode
     }
 
@@ -640,7 +640,7 @@ impl EncryptionContext {
         self.encrypt_raw_with_ad(plaintext, aad)
     }
 
-    pub fn encrypt_chunk_in_place(
+    pub(crate) fn encrypt_chunk_in_place(
         &self,
         plaintext_ciphertext: &mut [u8],
         aad: &[u8],
@@ -654,7 +654,7 @@ impl EncryptionContext {
         self.decrypt_raw_with_ad(ciphertext, nonce, aad)
     }
 
-    pub fn decrypt_chunk_into(
+    pub(crate) fn decrypt_chunk_into(
         &self,
         ciphertext: &[u8],
         nonce: &[u8],

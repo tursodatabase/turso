@@ -18,20 +18,20 @@ use super::engine::{Outcome, Row, StepResult};
 #[derive(Debug, PartialEq, Eq)]
 pub struct SqlstateGap {
     /// The SQLSTATE that PostgreSQL reports.
-    pub postgres: &'static str,
+    pub(super) postgres: &'static str,
     /// The SQLSTATE that tursopg reports instead.
-    pub turso: &'static str,
+    pub(super) turso: &'static str,
     /// The statements that can show the gap. The pair is a mismatch for any
     /// other statement.
-    pub statements: GapStatements,
+    statements: GapStatements,
     /// The gap that causes the difference. The pair is accepted only when
     /// the run avoids it.
-    pub gap: KnownGap,
+    pub(super) gap: KnownGap,
 }
 
 /// The kinds of statement that a [`SqlstateGap`] covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GapStatements {
+enum GapStatements {
     /// DROP INDEX.
     DropIndex,
 }

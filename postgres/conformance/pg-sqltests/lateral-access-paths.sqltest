@@ -1,0 +1,64 @@
+@database :memory:
+
+# Window functions over or inside a LATERAL subquery, through the PostgreSQL
+# frontend (tursopg). The expected rows are PostgreSQL 18.7's. tursopg refuses
+# window function calls with 0A000 (FIXME(pg-window)), so each test is a gap
+# test. The same SQL runs through the SQLite frontend in
+# sqlite/conformance/turso-sqltests/lateral-access-paths.sqltest.
+
+setup large {
+    CREATE TABLE o(id INTEGER PRIMARY KEY, a INT, b INT);
+    CREATE TABLE p(id INTEGER PRIMARY KEY, x INT, y INT);
+    CREATE TABLE q(id INTEGER PRIMARY KEY, x INT, z INT);
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300)
+    INSERT INTO p SELECT n, n % 10, (n * 7) % 31 FROM c;
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300)
+    INSERT INTO q SELECT n, (n * 3) % 10, (n * 11) % 31 FROM c;
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40)
+    INSERT INTO o SELECT n, n % 12, (n * 5) % 17 FROM c;
+}
+
+setup large-indexes {
+    CREATE INDEX p_x ON p(x);
+    CREATE INDEX p_y ON p(y);
+    CREATE INDEX q_x ON q(x);
+    CREATE INDEX q_z ON q(z);
+    CREATE INDEX o_a ON o(a);
+}
+
+@setup large
+@compat-gap "syntax:window-function"
+test large-window-inside-reads-outer {
+    SELECT o.id, s.id, s.r FROM o, LATERAL (SELECT q.id, row_number() OVER (ORDER BY q.z, q.id) AS r FROM q WHERE q.x = o.a % 10) AS s WHERE o.id <= 3 AND s.r <= 2 ORDER BY 1, 3;
+}
+expect {
+    1|217|1
+    1|17|2
+    2|124|1
+    2|234|2
+    3|31|1
+    3|141|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
+}
+
+@setup large
+@setup large-indexes
+@compat-gap "syntax:window-function"
+test large-window-inside-reads-outer-with-indexes {
+    SELECT o.id, s.id, s.r FROM o, LATERAL (SELECT q.id, row_number() OVER (ORDER BY q.z, q.id) AS r FROM q WHERE q.x = o.a % 10) AS s WHERE o.id <= 3 AND s.r <= 2 ORDER BY 1, 3;
+}
+expect {
+    1|217|1
+    1|17|2
+    2|124|1
+    2|234|2
+    3|31|1
+    3|141|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function row_number\(\) is not supported
+}

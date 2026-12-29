@@ -1,22 +1,22 @@
-pub mod cte;
-pub mod expression_index;
+mod cte;
+mod expression_index;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-pub mod fts;
+mod fts;
 pub mod grammar_generator;
-pub mod helpers;
+mod helpers;
 pub mod join;
-pub mod journal_mode;
-pub mod mvcc_rowid_allocator;
-pub mod orderby_collation;
-pub mod raise;
-pub mod reindex;
-pub mod rowid_alias;
-pub mod savepoint;
-pub mod sqlite_file_format;
-pub mod subjournal;
-pub mod subquery;
-pub mod temp_tables;
-pub mod test_join_optimizer;
+mod journal_mode;
+mod mvcc_rowid_allocator;
+mod orderby_collation;
+mod raise;
+mod reindex;
+mod rowid_alias;
+mod savepoint;
+mod sqlite_file_format;
+mod subjournal;
+mod subquery;
+mod temp_tables;
+mod test_join_optimizer;
 
 #[cfg(test)]
 mod fuzz_tests {
@@ -39,7 +39,7 @@ mod fuzz_tests {
     use super::grammar_generator::SymbolHandle;
 
     #[turso_macros::test(mvcc)]
-    pub fn builder_from_db_keeps_journal_mode(db: TempDatabase) {
+    fn builder_from_db_keeps_journal_mode(db: TempDatabase) {
         let expected = limbo_exec_rows(&db.connect_limbo(), "PRAGMA journal_mode");
         let copy = helpers::builder_from_db(&db).build();
         assert_eq!(
@@ -49,7 +49,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn arithmetic_expression_fuzz_ex1(db: TempDatabase) {
+    fn arithmetic_expression_fuzz_ex1(db: TempDatabase) {
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
 
@@ -70,7 +70,7 @@ mod fuzz_tests {
 
     // INTEGER PRIMARY KEY is a rowid alias, so an index is not created
     #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (x INTEGER PRIMARY KEY)")]
-    pub fn rowid_seek_fuzz(db: TempDatabase) {
+    fn rowid_seek_fuzz(db: TempDatabase) {
         let _ = tracing_subscriber::fmt::try_init();
         let sqlite_path = db.path.parent().unwrap().join("sqlite.db");
         let sqlite_conn = rusqlite::Connection::open(&sqlite_path).unwrap();
@@ -188,7 +188,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (x PRIMARY KEY)")]
-    pub fn index_scan_fuzz(db: TempDatabase) {
+    fn index_scan_fuzz(db: TempDatabase) {
         maybe_setup_tracing();
         let sqlite_path = db.path.parent().unwrap().join("sqlite.db");
         let sqlite_conn = rusqlite::Connection::open(&sqlite_path).unwrap();
@@ -245,7 +245,7 @@ mod fuzz_tests {
     #[turso_macros::test(mvcc)]
     /// A test for verifying that index seek+scan works correctly for compound keys
     /// on indexes with various column orderings.
-    pub fn index_scan_compound_key_fuzz(db: TempDatabase) {
+    fn index_scan_compound_key_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("index_scan_compound_key_fuzz");
 
         let is_mvcc = db.enable_mvcc;
@@ -604,7 +604,7 @@ mod fuzz_tests {
 
     // TODO: Mvcc indexes
     #[turso_macros::test(mvcc)]
-    pub fn collation_fuzz(db: TempDatabase) {
+    fn collation_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("collation_fuzz");
 
         let builder = helpers::builder_from_db(&db);
@@ -772,7 +772,7 @@ mod fuzz_tests {
     // TODO: mvcc indexes
     #[turso_macros::test(mvcc)]
     #[allow(unused_assignments)]
-    pub fn fk_deferred_constraints_and_triggers_fuzz(db: TempDatabase) {
+    fn fk_deferred_constraints_and_triggers_fuzz(db: TempDatabase) {
         let _ = tracing_subscriber::fmt::try_init();
         let (mut rng, seed) = helpers::init_fuzz_test("fk_deferred_constraints_and_triggers_fuzz");
 
@@ -1256,7 +1256,7 @@ mod fuzz_tests {
     #[turso_macros::test(mvcc)]
     /// Create a table with a random number of columns and indexes, and then randomly update or delete rows from the table.
     /// Verify that the results are the same for SQLite and Turso.
-    pub fn table_index_mutation_fuzz(db: TempDatabase) {
+    fn table_index_mutation_fuzz(db: TempDatabase) {
         let is_mvcc = db.enable_mvcc;
         /// Format a nice diff between two result sets for better error messages
         #[expect(clippy::too_many_arguments)]
@@ -1804,12 +1804,12 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn partial_index_mutation_and_upsert_fuzz(db: TempDatabase) {
+    fn partial_index_mutation_and_upsert_fuzz(db: TempDatabase) {
         index_mutation_upsert_fuzz(db, 1.0, 4);
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn simple_index_mutation_and_upsert_fuzz(db: TempDatabase) {
+    fn simple_index_mutation_and_upsert_fuzz(db: TempDatabase) {
         index_mutation_upsert_fuzz(db, 0.0, 4);
     }
 
@@ -2200,7 +2200,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn compound_select_fuzz(db: TempDatabase) {
+    fn compound_select_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("compound_select_fuzz");
 
         // Constants for fuzzing parameters
@@ -2318,7 +2318,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn distinct_fuzz(db: TempDatabase) {
+    fn distinct_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("distinct_fuzz");
 
         const NUM_ROWS: usize = 200;
@@ -2404,7 +2404,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn ddl_compatibility_fuzz(db: TempDatabase) {
+    fn ddl_compatibility_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("ddl_compatibility_fuzz");
         let iterations = helpers::fuzz_iterations(1000);
 
@@ -2584,7 +2584,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn arithmetic_expression_fuzz(db: TempDatabase) {
+    fn arithmetic_expression_fuzz(db: TempDatabase) {
         let (mut rng, _seed) = helpers::init_fuzz_test("arithmetic_expression_fuzz");
         let g = GrammarGenerator::new();
         let (expr, expr_builder) = g.create_handle();
@@ -2637,7 +2637,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn fuzz_ex(db: TempDatabase) {
+    fn fuzz_ex(db: TempDatabase) {
         let _ = env_logger::try_init();
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -2664,7 +2664,7 @@ mod fuzz_tests {
     /// special-casing bases 2 and 10. mod() with a huge dividend amplifies any
     /// 1-ulp difference in the modulus far beyond fuzzer tolerance.
     #[turso_macros::test(mvcc)]
-    pub fn math_ex(db: TempDatabase) {
+    fn math_ex(db: TempDatabase) {
         let _ = env_logger::try_init();
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -2684,7 +2684,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn round_ex(db: TempDatabase) {
+    fn round_ex(db: TempDatabase) {
         let _ = env_logger::try_init();
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -2702,7 +2702,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn math_expression_fuzz_run(db: TempDatabase) {
+    fn math_expression_fuzz_run(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("math_expression_fuzz_run");
         let g = GrammarGenerator::new();
         let (expr, expr_builder) = g.create_handle();
@@ -2804,7 +2804,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn string_expression_fuzz_run(db: TempDatabase) {
+    fn string_expression_fuzz_run(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("string_expression_fuzz_run");
         let g = GrammarGenerator::new();
         let (expr, expr_builder) = g.create_handle();
@@ -2951,25 +2951,25 @@ mod fuzz_tests {
 
     struct TestTable {
         pub name: &'static str,
-        pub columns: Vec<&'static str>,
+        columns: Vec<&'static str>,
     }
 
     /// Expressions that can be used in both SELECT and WHERE positions.
     struct CommonBuilders {
-        pub bin_op: SymbolHandle,
-        pub unary_infix_op: SymbolHandle,
-        pub scalar: SymbolHandle,
-        pub paren: SymbolHandle,
-        pub coalesce_expr: SymbolHandle,
-        pub cast_expr: SymbolHandle,
-        pub case_expr: SymbolHandle,
-        pub cmp_op: SymbolHandle,
-        pub number: SymbolHandle,
+        bin_op: SymbolHandle,
+        unary_infix_op: SymbolHandle,
+        scalar: SymbolHandle,
+        paren: SymbolHandle,
+        coalesce_expr: SymbolHandle,
+        cast_expr: SymbolHandle,
+        case_expr: SymbolHandle,
+        cmp_op: SymbolHandle,
+        number: SymbolHandle,
     }
 
     /// Expressions that can be used only in WHERE position due to Limbo limitations.
     struct PredicateBuilders {
-        pub in_op: SymbolHandle,
+        in_op: SymbolHandle,
     }
 
     fn common_builders(g: &GrammarGenerator, tables: Option<&[TestTable]>) -> CommonBuilders {
@@ -3292,7 +3292,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn logical_expression_fuzz_run(db: TempDatabase) {
+    fn logical_expression_fuzz_run(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("logical_expression_fuzz_run");
         let g = GrammarGenerator::new();
         let builders = common_builders(&g, None);
@@ -3321,7 +3321,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn table_logical_expression_fuzz_ex1(db: TempDatabase) {
+    fn table_logical_expression_fuzz_ex1(db: TempDatabase) {
         let _ = env_logger::try_init();
 
         let builder = helpers::builder_from_db(&db);
@@ -3353,7 +3353,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn min_max_agg_fuzz(db: TempDatabase) {
+    fn min_max_agg_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("min_max_agg_fuzz");
 
         let datatypes = ["INTEGER", "TEXT", "REAL", "BLOB"];
@@ -3407,7 +3407,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn affinity_fuzz(db: TempDatabase) {
+    fn affinity_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("affinity_fuzz");
         let builder = helpers::builder_from_db(&db);
 
@@ -3513,7 +3513,7 @@ mod fuzz_tests {
 
     #[turso_macros::test(mvcc)]
     // Simple fuzz test for SUM with floats
-    pub fn sum_agg_fuzz_floats(db: TempDatabase) {
+    fn sum_agg_fuzz_floats(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("sum_agg_fuzz_floats");
         let builder = helpers::builder_from_db(&db);
 
@@ -3559,7 +3559,7 @@ mod fuzz_tests {
 
     #[turso_macros::test(mvcc)]
     // Simple fuzz test for SUM with mixed numeric/non-numeric values (issue #2133)
-    pub fn sum_agg_fuzz(db: TempDatabase) {
+    fn sum_agg_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("sum_agg_fuzz");
 
         let builder = helpers::builder_from_db(&db);
@@ -3654,7 +3654,7 @@ mod fuzz_tests {
 
     #[turso_macros::test(mvcc)]
     // Simple fuzz test for TOTAL with mixed numeric/non-numeric values
-    pub fn total_agg_fuzz(db: TempDatabase) {
+    fn total_agg_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("total_agg_fuzz");
         let builder = helpers::builder_from_db(&db);
         for _ in 0..helpers::fuzz_iterations(100) {
@@ -3703,7 +3703,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn table_logical_expression_fuzz_run(db: TempDatabase) {
+    fn table_logical_expression_fuzz_run(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("table_logical_expression_fuzz_run");
         let g = GrammarGenerator::new();
         let tables = vec![TestTable {
@@ -3828,7 +3828,7 @@ mod fuzz_tests {
     }
 
     #[turso_macros::test(mvcc)]
-    pub fn fuzz_distinct(db: TempDatabase) {
+    fn fuzz_distinct(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("fuzz_distinct");
         let limbo_conn = db.connect_limbo();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -4108,7 +4108,7 @@ mod fuzz_tests {
 
     #[turso_macros::test(mvcc)]
     /// Tests for correlated and uncorrelated subqueries in SELECT statements (WHERE, SELECT-list, GROUP BY/HAVING).
-    pub fn table_subquery_fuzz(db: TempDatabase) {
+    fn table_subquery_fuzz(db: TempDatabase) {
         let verbose = std::env::var("VERBOSE").is_ok();
         let (mut rng, _seed) = helpers::init_fuzz_test("table_subquery_fuzz");
 
@@ -5136,7 +5136,7 @@ mod fuzz_tests {
     /// This test generates random DELETE and UPDATE statements using IN/NOT IN subqueries
     /// and compares results between Limbo and SQLite to ensure correctness.
     #[turso_macros::test(mvcc)]
-    pub fn dml_subquery_fuzz(db: TempDatabase) {
+    fn dml_subquery_fuzz(db: TempDatabase) {
         let (mut rng, _seed) = helpers::init_fuzz_test("dml_subquery_fuzz");
 
         let num_fuzz_iterations = helpers::fuzz_iterations(500);
@@ -5378,7 +5378,7 @@ mod fuzz_tests {
     /// This test generates random UPDATE statements with conflict resolution
     /// clauses and compares results between Limbo and SQLite to ensure correctness.
     #[turso_macros::test(mvcc)]
-    pub fn update_or_conflict_fuzz(db: TempDatabase) {
+    fn update_or_conflict_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("update_or_conflict_fuzz");
 
         let num_fuzz_iterations = helpers::fuzz_iterations(200);
@@ -5578,7 +5578,7 @@ mod fuzz_tests {
     /// - IPK REPLACE is not deferred past index constraint checks
     /// - Commit phase skips non-REPLACE indexes in mixed-mode tables
     #[turso_macros::test(mvcc)]
-    pub fn mixed_constraint_mode_fuzz(db: TempDatabase) {
+    fn mixed_constraint_mode_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("mixed_constraint_mode_fuzz");
 
         let num_fuzz_iterations = helpers::fuzz_iterations(100);
@@ -6256,7 +6256,7 @@ mod fuzz_tests {
     }
 
     #[test]
-    pub fn test_data_layout_compatibility() {
+    fn test_data_layout_compatibility() {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("test_data_layout_compatibility");
         const OUTER: usize = 100;
         const INNER: usize = 10;

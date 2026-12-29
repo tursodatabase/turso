@@ -176,6 +176,22 @@ expect error {
     type modifier is not allowed for type "text"
 }
 
+test alter-column-to-a-type-that-does-not-exist {
+    create table t (a int); alter table t alter column a type no_such_type
+}
+@sqlstate 42704
+expect error {
+    type "no_such_type" does not exist
+}
+
+test alter-column-to-a-varchar-of-length-zero {
+    create table t (a int); alter table t alter column a type varchar(0)
+}
+@sqlstate 22023
+expect error {
+    length for type varchar must be at least 1
+}
+
 test a-cast-to-a-varchar-of-length-zero-is-refused {
     SELECT 'a'::varchar(0);
 }
@@ -263,7 +279,25 @@ test a-cast-with-three-modifiers-for-numeric-is-refused {
     SELECT 1::numeric(1, 2, 3);
 }
 @sqlstate 22023
-expect error {}
+expect error {
+    invalid NUMERIC type modifier
+}
+
+test a-column-with-three-modifiers-for-numeric-is-refused {
+    CREATE TABLE three_numeric_modifiers (a numeric(1, 2, 3));
+}
+@sqlstate 22023
+expect error {
+    invalid NUMERIC type modifier
+}
+
+test a-cast-with-three-modifiers-for-int4-is-refused {
+    SELECT 1::int4(1, 2, 3);
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4"
+}
 
 test a-function-parameter-with-a-numeric-precision-above-the-limit-is-refused {
     CREATE FUNCTION refused_numeric_parameter(a numeric(1001)) RETURNS int LANGUAGE sql AS 'SELECT 1';

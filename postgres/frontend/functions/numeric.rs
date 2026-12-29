@@ -50,6 +50,7 @@ mod var;
 use std::cmp::{max, min};
 
 use turso_core::{LimboError, Result, Value};
+use turso_pg_catalog::Oid;
 
 use crate::functions::arrayfuncs::getarg_arraytype;
 use crate::functions::arrayutils::array_get_integer_typmods;
@@ -63,7 +64,7 @@ use crate::functions::error::{
     ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 use crate::functions::numutils::isspace;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 use crate::functions::float::snprintf::pg_strfromd;
 use crate::functions::float::{float4in_internal, float8in_internal};
@@ -183,12 +184,15 @@ pub(super) const PORTS: &[Port] = ports![
     int4_avg_accum_inv,
     int8_avg,
     int2int4_sum,
+    ; set:
+    generate_series_numeric,
+    generate_series_step_numeric,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_series_numeric, generate_series_step_numeric];
-
 /// The limits of the precision and of the scale of a typmod of `numeric`.
+/// The pg_proc row of `numeric_in`.
+pub(crate) const F_NUMERIC_IN: Oid = 1701;
+
 const NUMERIC_MAX_PRECISION: i32 = 1000;
 const NUMERIC_MIN_SCALE: i32 = -1000;
 const NUMERIC_MAX_SCALE: i32 = 1000;

@@ -27,7 +27,7 @@ impl Replica {
         )
     }
 
-    pub fn open(
+    pub(crate) fn open(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         db_opts: DatabaseOpts,
@@ -35,7 +35,7 @@ impl Replica {
         Self::open_with_options(dir, server, replica_opts(db_opts))
     }
 
-    pub fn open_encrypted(
+    pub(crate) fn open_encrypted(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -43,7 +43,7 @@ impl Replica {
         Self::open_encrypted_with_io(dir, server, local_key, Arc::new(PlatformIO::new()?))
     }
 
-    pub fn open_encrypted_with_io(
+    pub(crate) fn open_encrypted_with_io(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -53,7 +53,7 @@ impl Replica {
         Self::open_encrypted_at_path(dir, server, local_key, io, &db_path)
     }
 
-    pub fn open_encrypted_at_path(
+    pub(crate) fn open_encrypted_at_path(
         dir: &Arc<TempDir>,
         server: InProcessServer,
         local_key: Option<[u8; 32]>,
@@ -105,7 +105,7 @@ impl Replica {
         })
     }
 
-    pub fn pull(&self) -> Result<()> {
+    pub(crate) fn pull(&self) -> Result<()> {
         drive(&self.io, async |coro| {
             self.engine.pull_changes_from_remote(coro).await
         })
@@ -113,7 +113,7 @@ impl Replica {
 
     /// Pulls, and calls `on_yield` each time the pull returns control to its caller, as the SDK
     /// does when the pull waits for IO or for a lock. Returns how many times that happened.
-    pub fn pull_calling_on_yield(&self, mut on_yield: impl FnMut()) -> (usize, Result<()>) {
+    pub(crate) fn pull_calling_on_yield(&self, mut on_yield: impl FnMut()) -> (usize, Result<()>) {
         let mut generator = genawaiter::sync::Gen::new(|co| async move {
             let coro: Coro<()> = co.into();
             self.engine.pull_changes_from_remote(&coro).await
@@ -133,25 +133,25 @@ impl Replica {
         }
     }
 
-    pub fn is_mvcc(&self) -> bool {
+    pub(crate) fn is_mvcc(&self) -> bool {
         drive(&self.io, async |coro| self.engine.connect_rw(coro).await)
             .unwrap()
             .mv_store()
             .is_some()
     }
 
-    pub fn execute(&self, sql: &str) -> Result<()> {
+    pub(crate) fn execute(&self, sql: &str) -> Result<()> {
         let conn = drive(&self.io, async |coro| self.engine.connect_rw(coro).await)?;
         conn.execute(sql)?;
         Ok(())
     }
 
-    pub fn pull_with_tampered_staging(&self) -> Result<()> {
+    pub(crate) fn pull_with_tampered_staging(&self) -> Result<()> {
         self.pull_with_tampered_staging_at(Some(40))
     }
 
     // None corrupts the final nonce byte, after all preceding records/chunks.
-    pub fn pull_with_tampered_staging_at(&self, offset: Option<usize>) -> Result<()> {
+    pub(crate) fn pull_with_tampered_staging_at(&self, offset: Option<usize>) -> Result<()> {
         drive(&self.io, async |coro| {
             let changes = self.engine.wait_changes_from_remote(coro).await?;
             let path = self._dir.path().join("replica.db-changes");
@@ -163,20 +163,20 @@ impl Replica {
         })
     }
 
-    pub fn snapshot(&self) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
         Snapshot::capture(&self.connect()?)
     }
 
-    pub fn connect(&self) -> Result<Arc<Connection>> {
+    pub(crate) fn connect(&self) -> Result<Arc<Connection>> {
         drive(&self.io, async |coro| self.engine.connect_rw(coro).await)
     }
 
     /// How many local changes are waiting to be pushed.
-    pub fn pending_local_changes(&self) -> Result<i64> {
+    pub(crate) fn pending_local_changes(&self) -> Result<i64> {
         drive(&self.io, async |coro| self.engine.stats(coro).await).map(|s| s.cdc_operations)
     }
 
-    pub fn checkpoint(&self) -> Result<()> {
+    pub(crate) fn checkpoint(&self) -> Result<()> {
         drive(&self.io, async |coro| self.engine.checkpoint(coro).await)
     }
 }

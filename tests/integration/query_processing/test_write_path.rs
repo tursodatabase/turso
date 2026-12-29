@@ -1,4 +1,4 @@
-use crate::assertions::{AssertProgram, NULL};
+use crate::assertions::{AssertProgram, AssertQueryPlan, NULL};
 use crate::common::{
     self, compute_dbhash, limbo_exec_rows, maybe_setup_tracing, rusqlite_integrity_check, ExecRows,
 };
@@ -395,6 +395,84 @@ fn test_write_delete_with_index(tmp_db: TempDatabase) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The UPDATE reads each row of the table, so it does not scan an index that has
+/// the columns of the SET clause.
+#[test]
+fn update_without_where_scans_the_table() {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    limbo_exec_rows(
+        &conn,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    limbo_exec_rows(&conn, "CREATE INDEX t_a ON t(a)");
+    for update in [
+        "UPDATE t SET a = a + 1",
+        "UPDATE t SET b = a",
+        "UPDATE t SET b = 1 WHERE 1",
+        "UPDATE t SET b = 1 WHERE 1 = 1",
+    ] {
+        assert_that!(limbo_exec_rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {update}")
+        ))
+        .described_as(update)
+        .scans_table("t")
+        .uses_no_index();
+    }
+    for update in [
+        "UPDATE t INDEXED BY t_a SET b = a",
+        "UPDATE t SET b = 1 WHERE a = 5",
+    ] {
+        assert_that!(limbo_exec_rows(
+            &conn,
+            &format!("EXPLAIN QUERY PLAN {update}")
+        ))
+        .described_as(update)
+        .uses_index("t_a");
+    }
+}
+
+/// FAIL keeps the changes of the rows before the row that fails. SQLite updates the rows in rowid
+/// order here, also when the WHERE clause can read an index.
+#[turso_macros::test(mvcc)]
+fn update_or_fail_keeps_the_rows_before_the_failing_row_in_rowid_order(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for (table, constraint, update) in [
+        ("t", "CHECK (c >= 0)", "UPDATE OR FAIL t SET c = 25 - a"),
+        (
+            "u",
+            "NOT NULL ON CONFLICT FAIL",
+            "UPDATE u SET c = nullif(25 - a, -5)",
+        ),
+        (
+            "g",
+            ", d AS (nullif(c, -5)) NOT NULL ON CONFLICT FAIL",
+            "UPDATE g SET c = 25 - a",
+        ),
+    ] {
+        for sql in [
+            format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, a INTEGER, c INTEGER {constraint})"
+            ),
+            format!("CREATE INDEX {table}_a ON {table}(a)"),
+            format!("INSERT INTO {table} VALUES (1, 20, 1), (2, 30, 2), (3, 10, 3)"),
+        ] {
+            conn.execute(sql).unwrap();
+        }
+
+        let result = conn.execute(format!("{update} WHERE a % 5 = 0"));
+
+        assert!(
+            matches!(result, Err(LimboError::Constraint(_))),
+            "{update}: {result:?}"
+        );
+        let rows: Vec<(i64, i64)> =
+            conn.exec_rows(&format!("SELECT id, c FROM {table} ORDER BY id"));
+        assert_eq!(rows, [(1, 5), (2, 2), (3, 3)], "{update}");
+    }
 }
 
 #[turso_macros::test(init_sql = "CREATE TABLE test (x REAL PRIMARY KEY, y TEXT);")]
@@ -797,7 +875,7 @@ impl ConnectionPlan {
         }
     }
 
-    pub fn is_finished(&self) -> bool {
+    fn is_finished(&self) -> bool {
         matches!(self.state, ConnectionState::Done)
     }
 }
@@ -920,7 +998,7 @@ fn test_wal_bad_frame(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 dbg!(&error);
                 let panic_msg = error.downcast_ref::<LimboError>().unwrap();
                 let msg = match panic_msg {
-                    LimboError::ParseError(message) => message,
+                    LimboError::UndefinedTable(message) => message,
                     _ => panic!("Unexpected panic message: {panic_msg}"),
                 };
 
@@ -973,7 +1051,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
         Ok(_) => panic!("Expected error but query succeeded."),
         Err(error) => {
             let error_msg = match error {
-                LimboError::ParseError(msg) => msg,
+                LimboError::UndefinedColumn(msg) => msg,
                 _ => panic!("Unexpected {error}"),
             };
 
@@ -985,7 +1063,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
 }
 
 #[turso_macros::test()]
-pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
+fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -1003,7 +1081,7 @@ pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn delete_eq_correct(limbo: TempDatabase) {
+fn delete_eq_correct(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -1022,7 +1100,7 @@ pub fn delete_eq_correct(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn upsert_conflict(limbo: TempDatabase) {
+fn upsert_conflict(limbo: TempDatabase) {
     let conn = limbo
         .db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -1069,7 +1147,7 @@ fn insert_continues_sqlite_created_mixed_case_autoincrement_sequence() -> anyhow
 }
 
 #[turso_macros::test]
-pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
+fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
     // Regression: qualified column refs in RETURNING (e.g. "users"."id")
     // failed with `no such table: users` when the table was created with
     // quoted identifiers, because INSERT stored the joined-table identifier
@@ -1103,7 +1181,7 @@ fn insert_select_temp_table_names_the_rowid_column(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
+fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
     let conn = limbo
         .db
@@ -1156,7 +1234,7 @@ pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
+fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
     let conn = limbo
         .db
@@ -1200,7 +1278,7 @@ pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
+fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1233,7 +1311,7 @@ pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) {
+fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1278,7 +1356,7 @@ pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) 
 }
 
 #[turso_macros::test]
-pub fn concurrent_rollback_and_insert_over_single_connection(limbo: TempDatabase) {
+fn concurrent_rollback_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1365,7 +1443,7 @@ fn test_unique_complex_key() {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_autocommit(limbo: TempDatabase) {
+fn test_conflict_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1391,7 +1469,7 @@ pub fn test_conflict_autocommit(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
+fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1419,7 +1497,7 @@ pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_conflict_inside_txn(limbo: TempDatabase) {
+fn test_conflict_inside_txn(limbo: TempDatabase) {
     let _ = env_logger::try_init();
     let conn1 = limbo
         .db
@@ -1457,9 +1535,7 @@ pub fn test_conflict_inside_txn(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
-pub fn test_savepoint_rollback_uses_current_wal_snapshot(
-    limbo: TempDatabase,
-) -> anyhow::Result<()> {
+fn test_savepoint_rollback_uses_current_wal_snapshot(limbo: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     let conn1 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     let conn2 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
@@ -1493,7 +1569,7 @@ pub fn test_savepoint_rollback_uses_current_wal_snapshot(
 }
 
 #[test]
-pub fn test_reopen_database_wal_restart() {
+fn test_reopen_database_wal_restart() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1537,7 +1613,7 @@ pub fn test_reopen_database_wal_restart() {
 /// It is slightly fragile and can be removed if it will be unclear how to maintain it
 ///
 /// Here, we simulate BusySnapshot condition when during IO in between of begin_read_tx and begin_write_tx, another connection commited some change
-pub fn test_busy_snapshot_immediate() {
+fn test_busy_snapshot_immediate() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1584,7 +1660,7 @@ pub fn test_busy_snapshot_immediate() {
 /// It is slightly fragile and can be removed if it will be unclear how to maintain it
 ///
 /// Here, we simulate BusySnapshot condition when transaction upgraded in the middle, but since its started another connection commited changes
-pub fn test_busy_snapshot_txn_upgrade() {
+fn test_busy_snapshot_txn_upgrade() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1621,7 +1697,7 @@ pub fn test_busy_snapshot_txn_upgrade() {
 ///
 /// Here, we check that page cache will not be reused for last checkpoint because it is stale (insert happened since last statement over connection)
 /// The tricky part is that auto-checkpoint happens in between which can result in reuse of a page if checkpoint epoch do not properly incremented during auto-checkpoint
-pub fn test_auto_checkpoint_restart() {
+fn test_auto_checkpoint_restart() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1663,7 +1739,7 @@ pub fn test_auto_checkpoint_restart() {
 }
 
 #[test]
-pub fn test_wal_truncate_checkpoint() {
+fn test_wal_truncate_checkpoint() {
     let mut stop = false;
     for interrupt_at in 1.. {
         tracing::info!("interrupt_at: {}", interrupt_at);
@@ -1715,7 +1791,7 @@ pub fn test_wal_truncate_checkpoint() {
 }
 
 #[test]
-pub fn test_empty_wal_truncate_checkpoint() {
+fn test_empty_wal_truncate_checkpoint() {
     let mut stop = false;
     for interrupt_at in 1.. {
         tracing::info!("interrupt_at: {}", interrupt_at);
@@ -1765,7 +1841,7 @@ pub fn test_empty_wal_truncate_checkpoint() {
 }
 
 #[test]
-pub fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
+fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -1812,7 +1888,7 @@ pub fn test_mvcc_reader_stale_snapshot_after_schema_updated_returns_ok() {
 }
 
 #[test]
-pub fn test_mvcc_writer_stale_snapshot_after_schema_updated() {
+fn test_mvcc_writer_stale_snapshot_after_schema_updated() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");
@@ -2337,7 +2413,7 @@ fn test_update_pk_on_attached_table_with_unique_index(tmp_db: TempDatabase) -> a
 /// should remain unchanged. Previously this caused count(*) to return 0.
 /// The bug reproduces when MVCC is enabled *after* table creation and inserts.
 #[test]
-pub fn test_mvcc_update_set_self_does_not_delete_rows() {
+fn test_mvcc_update_set_self_does_not_delete_rows() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("test.db");

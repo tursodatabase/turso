@@ -4,7 +4,7 @@ use std::{fs::File, io::Write, num::NonZero, path::PathBuf, sync::Arc};
 use turso_core::{Connection, LimboError, Statement, Value};
 
 #[derive(Debug, Clone, Args)]
-pub struct ImportArgs {
+pub(crate) struct ImportArgs {
     /// Use , and \n as column and row separators
     #[arg(long, default_value = "true")]
     csv: bool,
@@ -29,11 +29,11 @@ impl<'a> ImportFile<'a> {
         Self { conn, writer }
     }
 
-    pub fn import(&mut self, args: ImportArgs) {
+    pub(crate) fn import(&mut self, args: ImportArgs) {
         self.import_csv(args);
     }
 
-    pub fn import_csv(&mut self, args: ImportArgs) {
+    fn import_csv(&mut self, args: ImportArgs) {
         // Check if the target table exists. The user names the table, and
         // table names do not depend on case.
         let table_check_query = format!(
@@ -280,7 +280,7 @@ fn build_values_placeholder_sql(num_cols: usize, num_rows: usize) -> String {
 // https://sqlite.org/lang_keywords.html
 const QUOTE_PAIRS: &[(char, char)] = &[('"', '"'), ('[', ']'), ('`', '`')];
 
-pub fn normalize_ident(identifier: &str) -> String {
+fn normalize_ident(identifier: &str) -> String {
     let quote_pair = QUOTE_PAIRS
         .iter()
         .find(|&(start, end)| identifier.starts_with(*start) && identifier.ends_with(*end));

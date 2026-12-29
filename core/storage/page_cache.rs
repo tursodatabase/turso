@@ -24,7 +24,7 @@ const DEFAULT_PAGE_CACHE_SIZE_IN_PAGES: usize = 100000;
 /// - Balance operations (MAX_SIBLING_PAGES_TO_BALANCE = 5 new pages)
 /// - State machine pages (freelist operations, header refs, etc.)
 /// - Some buffer for concurrent operations
-pub const MINIMUM_PAGE_CACHE_SIZE_IN_PAGES: usize = 200;
+pub(super) const MINIMUM_PAGE_CACHE_SIZE_IN_PAGES: usize = 200;
 
 /// The spill threshold as a fraction of capacity.
 const DEFAULT_SPILL_THRESHOLD_PERCENT: usize = 90;
@@ -237,7 +237,7 @@ impl PageCache {
         captures: Arc::as_ptr(&value) as new_page,
         ensures: |out| out.is_err() || self.entry_page(&key).is_some_and(|p| Arc::as_ptr(p) == new_page),
     )]
-    pub fn force_upsert_page(
+    pub(super) fn force_upsert_page(
         &mut self,
         key: PageCacheKey,
         value: PageRef,
@@ -261,7 +261,7 @@ impl PageCache {
     #[spec(
         ensures: |out| out.is_err() || self.contains_key(&key),
     )]
-    pub fn force_insert_page(
+    pub(super) fn force_insert_page(
         &mut self,
         key: PageCacheKey,
         value: PageRef,
@@ -457,7 +457,7 @@ impl PageCache {
     /// pressure through `evict_one` eventually would (buffer taken, page unloaded),
     /// but deterministically and without the clock's second-chance heuristics.
     #[cfg(any(test, feature = "test_helper"))]
-    pub fn test_evict_all_unpinned_clean(&mut self) {
+    pub(super) fn test_evict_all_unpinned_clean(&mut self) {
         let keys: Vec<PageCacheKey> = self.map.keys().copied().collect();
         for key in keys {
             let _ = self._delete(key, true);
@@ -536,7 +536,7 @@ impl PageCache {
     /// Returns true if the cache is at or above the spill threshold and spilling is enabled.
     /// This indicates that dirty pages should be flushed to make room for new pages.
     #[inline]
-    pub fn needs_spill(&self) -> bool {
+    pub(super) fn needs_spill(&self) -> bool {
         let len = self.len();
 
         if len < self.spill_threshold || !self.spill_enabled {
@@ -583,12 +583,12 @@ impl PageCache {
 
     /// Check if spilling is enabled for this cache.
     #[inline]
-    pub fn is_spill_enabled(&self) -> bool {
+    pub(super) fn is_spill_enabled(&self) -> bool {
         self.spill_enabled
     }
 
     /// Enable or disable spilling for this cache.
-    pub fn set_spill_enabled(&mut self, enabled: bool) {
+    pub(super) fn set_spill_enabled(&mut self, enabled: bool) {
         self.spill_enabled = enabled;
     }
 
@@ -623,7 +623,7 @@ impl PageCache {
     #[spec(
         requires: self.entry_page(&key).is_none_or(|p| !p.is_dirty() || p.is_spilled()),
     )]
-    pub fn notify_page_dirty(&mut self, key: PageCacheKey) {
+    pub(super) fn notify_page_dirty(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
             let page = &entry.page;
@@ -643,7 +643,7 @@ impl PageCache {
     #[spec(
         requires: self.entry_page(&key).is_some_and(|p| p.is_dirty() && !p.is_spilled()),
     )]
-    pub fn notify_page_spilled(&mut self, key: PageCacheKey) {
+    pub(super) fn notify_page_spilled(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
             let page = &entry.page;
@@ -888,7 +888,10 @@ impl PageCache {
             |out| out.is_err() || self.clean_pages_after_wal_frame(max_frame).next().is_none(),
         ],
     )]
-    pub fn delete_clean_pages_after_wal_frame(&mut self, max_frame: u64) -> Result<(), CacheError> {
+    pub(super) fn delete_clean_pages_after_wal_frame(
+        &mut self,
+        max_frame: u64,
+    ) -> Result<(), CacheError> {
         for key in self
             .clean_pages_after_wal_frame(max_frame)
             .map(|(key, _)| key)
@@ -940,7 +943,7 @@ impl PageCache {
         }),
         ],
     )]
-    pub fn discard_uncommitted_pages(
+    pub(super) fn discard_uncommitted_pages(
         &mut self,
         tx_dirty_pages: &RoaringBitmap,
         committed_max_frame: u64,
@@ -1004,7 +1007,7 @@ impl PageCache {
     }
 
     #[cfg(test)]
-    pub fn keys(&mut self) -> Vec<PageCacheKey> {
+    fn keys(&mut self) -> Vec<PageCacheKey> {
         self.map.keys().copied().collect()
     }
 
@@ -1304,7 +1307,7 @@ mod tests {
         PageCacheKey::new(id)
     }
 
-    pub fn page_with_content(page_id: usize) -> PageRef {
+    fn page_with_content(page_id: usize) -> PageRef {
         let page = Arc::new(Page::new(page_id as i64));
         {
             let inner = page.get();
