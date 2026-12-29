@@ -64,7 +64,7 @@ mod pg_lsn;
 mod pg_publication;
 mod pg_strong_random;
 mod pqformat;
-mod pseudorandomfuncs;
+pub(crate) mod pseudorandomfuncs;
 mod pseudotypes;
 pub(crate) mod quote;
 mod rangetypes;

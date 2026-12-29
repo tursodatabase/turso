@@ -24,6 +24,7 @@ use crate::functions::lsyscache::{
     existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info,
     get_type_io_param, lookup_rowtype_tupdesc, TypeLookup, NAMEOID, OIDOID, RECORDOID,
 };
+use crate::functions::pseudorandomfuncs::BackendPrng;
 use crate::functions::rowtypes::{heap_form_tuple, HeapTupleHeader};
 use crate::functions::session::{Attribute, CatalogLookup, Session, SessionState};
 use crate::functions::{
@@ -153,6 +154,10 @@ impl SessionState for ConnectionSession<'_> {
 
     fn clock_timestamp(&self) -> i64 {
         self.now()
+    }
+
+    fn backend_prng(&self) -> &Mutex<BackendPrng> {
+        self.state.prng()
     }
 
     fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()> {
@@ -721,6 +726,13 @@ impl SessionState for ImmutableSession {
     fn clock_timestamp(&self) -> i64 {
         panic!(
             "the immutable function {} reads the clock",
+            self.row.proname
+        )
+    }
+
+    fn backend_prng(&self) -> &Mutex<BackendPrng> {
+        panic!(
+            "the immutable function {} reads the random generator",
             self.row.proname
         )
     }
