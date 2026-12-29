@@ -787,15 +787,22 @@ pub(super) fn emit_table_read_start(
             }
         }
         Operation::MultiIndexScan(multi_idx_op) => {
-            emit_multi_index_scan_loop(
+            let open = emit_multi_index_scan_loop(
                 program,
                 t_ctx,
                 table,
                 table_references,
                 multi_idx_op,
-                loop_start,
-                loop_end,
+                labels,
             )?;
+            turso_assert!(
+                t_ctx
+                    .open_table_reads
+                    .iter()
+                    .all(|(table_index, _)| *table_index != joined_table_index),
+                "a table has one open read at a time"
+            );
+            t_ctx.open_table_reads.push((joined_table_index, open));
         }
         Operation::HashJoin(_) => {
             unreachable!("a hash join starts its reads in HashProbeSetupEmitter")
