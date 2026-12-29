@@ -1609,10 +1609,14 @@ fn getarg_numeric<'a>(call: &Call<'a>, n: usize) -> Numeric<'a> {
 
 /// `DatumGetNumeric`: reads a value of the type `numeric`.
 pub(super) fn get_numeric(value: &Value) -> Numeric<'_> {
-    let bytes = datum::get_bytea(value);
+    numeric_from_bytes(datum::get_bytea(value))
+}
+
+/// Reads a `numeric` from the bytes of its stored form.
+pub(super) fn numeric_from_bytes(bytes: &[u8]) -> Numeric<'_> {
     assert!(
         bytes.len() >= NUMERIC_HDRSZ_SHORT && bytes.len() % 2 == 0,
-        "{value:?} is not a numeric datum"
+        "{bytes:?} is not a numeric"
     );
     let numeric = Numeric { bytes };
     // A special value has only its header, and a finite value has its
@@ -1622,7 +1626,7 @@ pub(super) fn get_numeric(value: &Value) -> Numeric<'_> {
     } else {
         bytes.len() >= NUMERIC_HDRSZ
     };
-    assert!(valid, "{value:?} is not a numeric datum");
+    assert!(valid, "{bytes:?} is not a numeric");
     numeric
 }
 
