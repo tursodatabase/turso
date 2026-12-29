@@ -1,6 +1,7 @@
 @database :memory:
 
 # In a condition, `(a, b) = (x, y)` is the same as `a = x AND b = y`, so an index can search it.
+# This is the same for IS.
 
 setup rows {
     CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c TEXT COLLATE NOCASE);
@@ -97,4 +98,40 @@ test row-value-equality-of-nested-row-values-in-having {
 }
 expect error {
     row value misused
+}
+
+@setup rows
+@skip-if sqlite "SQLite numbers the plan nodes in another way"
+test row-value-is-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE (a, b) IS (1, 'x');
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX t_ab (a=? AND b=?)
+}
+
+@setup rows
+test row-value-is {
+    SELECT id FROM t WHERE (a, b) IS (1, 'x');
+    SELECT id FROM t WHERE (a, b) IS (1, NULL);
+    SELECT id FROM t WHERE (b, a) IS ('x', NULL);
+    SELECT t.id, u.w FROM t JOIN u ON (t.a, t.b) IS (u.k, u.v) ORDER BY 1, 2;
+}
+expect {
+    1
+    4
+    5
+    1|10
+    3|30
+    5|40
+}
+
+# `a IS TRUE` is true for each number that is not 0, but a row value is compared with 1.
+@setup rows
+test row-value-is-true {
+    SELECT id FROM t WHERE (a, id) IS (TRUE, 1);
+    SELECT id FROM t WHERE (a, id) IS (TRUE, 3);
+    SELECT id FROM t WHERE (id, a) IS (3, (TRUE));
+}
+expect {
+    1
 }
