@@ -443,10 +443,13 @@ pub(crate) fn exec_alter_table_function(
                                 trigger_table: trigger_table_columns.as_deref(),
                             }),
                         );
-                        turso_assert!(
-                            kept_name.is_none(),
-                            "with two equal flags, no column name keeps the old name while the table of its command gets the new name"
-                        );
+                        // ALTER TABLE refuses a rename that breaks a
+                        // name of a TEMP trigger before this program
+                        // runs, see rewrite_trigger_sql_for_table_rename.
+                        // A trigger of another database names no table
+                        // of another database, and with two equal
+                        // flags, no column name keeps the old name.
+                        turso_assert!(kept_name.is_none(), "the rename breaks a name of a trigger");
 
                         Some(
                             ast::Stmt::CreateTrigger {

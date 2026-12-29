@@ -15718,10 +15718,7 @@ fn rewrite_trigger_for_table_rename(
     );
     // ALTER TABLE refuses such a rename before this program runs, see
     // rewrite_trigger_sql_for_table_rename.
-    turso_assert!(
-        kept_name.is_none(),
-        "a column name of a trigger keeps the old name while the table of its command gets the new name"
-    );
+    turso_assert!(kept_name.is_none(), "the rename breaks a name of a trigger");
     let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
     if new_sql != old_sql {
         trigger.sql = new_sql;

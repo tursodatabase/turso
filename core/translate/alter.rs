@@ -3439,10 +3439,11 @@ fn rewrite_trigger_sql_for_table_rename(
 
     // A TEMP trigger can read a table of another database with the same
     // name, as `main.t`, or as `t` when temp has a table `t`. As in SQLite,
-    // the table that a command changes gets the new name by its name, and
-    // SQLite refuses the rename when a column name of the command then names
-    // no table.
-    if let Some(column) = rewrite_trigger_table_refs(
+    // the table that a command changes, and a FROM item of an UPDATE, get the
+    // new name by their name, and SQLite refuses the rename when a column
+    // name of the command then names no table, or such an item names a table
+    // that does not exist.
+    if let Some(error) = rewrite_trigger_table_refs(
         dialect.ident_rules(),
         when_clause.as_deref_mut(),
         &mut commands,
@@ -3458,7 +3459,7 @@ fn rewrite_trigger_sql_for_table_rename(
         }),
     ) {
         return Err(LimboError::UndefinedColumn(format!(
-            "error in trigger {} after rename: no such column: {column}",
+            "error in trigger {} after rename: {error}",
             trigger_name.name.as_str()
         )));
     }

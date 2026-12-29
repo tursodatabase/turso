@@ -432,6 +432,95 @@ expect {
     u
 }
 
+# As in SQLite, a FROM item of the UPDATE itself, and not of a subquery,
+# gets the new name by its name, as the table of the command: also when the
+# search of the name finds a table of another database first, with an alias,
+# and in a group in parentheses. A column name such as `t.b` that names such
+# an item then names no table, and such an item with the database name of
+# another database names a table that does not exist, so SQLite refuses
+# these renames.
+test rename-table-of-main-renames-a-from-item-of-an-update-of-a-temp-trigger {
+    CREATE TABLE t(b);
+    INSERT INTO t VALUES (2);
+    CREATE TEMP TABLE t(b);
+    INSERT INTO temp.t VALUES (8);
+    CREATE TABLE l(z);
+    CREATE TABLE w(e);
+    INSERT INTO w VALUES (1);
+    CREATE TABLE log(m, n, o);
+    INSERT INTO log VALUES (0, 0, 0);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN
+        UPDATE log SET m = b FROM t;
+        UPDATE log SET n = k.b FROM t AS k WHERE k.b > 0;
+        UPDATE log SET o = b FROM w JOIN (t);
+    END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    2|2|2
+}
+
+test rename-table-of-main-keeps-a-from-item-of-a-subquery-of-an-update-of-a-temp-trigger {
+    CREATE TABLE t(b);
+    INSERT INTO t VALUES (2);
+    CREATE TEMP TABLE t(b);
+    INSERT INTO temp.t VALUES (8);
+    CREATE TABLE l(z);
+    CREATE TABLE log(m);
+    INSERT INTO log VALUES (0);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE log SET m = (SELECT b FROM t); END;
+    ALTER TABLE main.t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    8
+}
+
+test rename-attached-table-renames-a-from-item-of-an-update-of-a-temp-trigger {
+    ATTACH ':memory:' AS aux1;
+    CREATE TABLE t(b);
+    INSERT INTO t VALUES (2);
+    CREATE TABLE aux1.t(b);
+    INSERT INTO aux1.t VALUES (8);
+    CREATE TABLE l(z);
+    CREATE TABLE log(m);
+    INSERT INTO log VALUES (0);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE log SET m = b FROM t; END;
+    ALTER TABLE aux1.t RENAME TO u;
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    8
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-whose-update-names-a-renamed-from-item {
+    CREATE TABLE t(b);
+    CREATE TEMP TABLE t(b);
+    CREATE TABLE l(z);
+    CREATE TABLE log(m);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE log SET m = b FROM t WHERE t.b > 0; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such column: t.b
+}
+
+test rename-table-of-main-refuses-a-temp-trigger-whose-update-reads-the-temp-table-by-its-database-name {
+    CREATE TABLE t(b);
+    CREATE TEMP TABLE t(b);
+    CREATE TABLE l(z);
+    CREATE TABLE log(m);
+    CREATE TEMP TRIGGER g AFTER INSERT ON l BEGIN UPDATE log SET m = b FROM temp.t; END;
+    ALTER TABLE main.t RENAME TO u;
+}
+expect error {
+    error in trigger g after rename: no such table: temp.u
+}
+
 test rename-attached-table-keeps-a-name-of-a-table-of-main-in-a-temp-trigger {
     ATTACH ':memory:' AS aux1;
     CREATE TABLE t(a, b);

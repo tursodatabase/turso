@@ -1617,14 +1617,17 @@ pub(crate) fn rewrite_inline_col_fk_target_if_needed(
 /// such a qualifier names the table wherever a FROM item or the table of a
 /// command has the old name.
 ///
-/// Returns the first column name that keeps the old name while it names the
-/// table of a command that gets the new name, as `t.b` in `UPDATE t SET b =
-/// 1 WHERE t.b = 1` of a TEMP trigger when the search of `t` finds a TEMP
-/// table. As SQLite's lookupName finds it, such a name in a subquery of the
-/// command names the table of the command too, unless a FROM item of the
-/// command or of a subquery around the name has the old name. After the
-/// rename, the name names no table of the command, and SQLite refuses the
-/// rename.
+/// Returns the error of the first name that the rename breaks, which SQLite
+/// finds after the rename and refuses: a column name that keeps the old name
+/// while it names the table of a command that gets the new name, as `t.b`
+/// in `UPDATE t SET b = 1 WHERE t.b = 1` of a TEMP trigger when the search of
+/// `t` finds a TEMP table, or a FROM item of an UPDATE that gets the new name
+/// in a database that does not have the table, see
+/// [TableRenameScope::rename_update_from_items]. As SQLite's lookupName finds
+/// it, such a column name in a subquery of the command names the table of
+/// the command too, unless a FROM item of the command or of a subquery around
+/// the name has the old name. After the rename, the column name names no
+/// table of the command.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn rewrite_trigger_table_refs(
     rules: &dyn IdentRules,
@@ -1729,13 +1732,14 @@ fn rewrite_trigger_cmd_in_scope(cmd: &mut ast::TriggerCmd, scope: TableRenameSco
         } => {
             let target_scope = scope.inside_command_target(tbl_name);
             scope.rename_command_target(tbl_name);
-            let expr_scope = from
-                .as_ref()
-                .map_or(target_scope, |from| target_scope.inside_from_clause(from));
+            let expr_scope = from.as_ref().map_or(target_scope, |from| {
+                target_scope.inside_update_from_clause(from)
+            });
             for set in sets {
                 rewrite_expr_table_refs(&mut set.expr, expr_scope);
             }
             if let Some(ref mut from) = from {
+                scope.rename_update_from_items(from);
                 rewrite_from_clause_table_refs(from, scope);
             }
             if let Some(ref mut wc) = where_clause {
@@ -3755,6 +3759,118 @@ impl<'a> TableRenameScope<'a> {
         }
     }
 
+    /// The scope in the SET and WHERE clauses of an UPDATE of a trigger with
+    /// the FROM clause `from`. [Self::rename_update_from_items] gives a FROM
+    /// item of the UPDATE with the old name the new name by its name. So when
+    /// the first item that a column qualifier with the old name names is such
+    /// an item, the qualifier is the table only when the name of the item is,
+    /// and it can keep the old name while the item gets the new name, as for
+    /// the table of the command, see [Self::inside_command_target].
+    fn inside_update_from_clause(self, from: &ast::FromClause) -> Self {
+        let scope = self.inside_from_clause(from);
+        match self.update_item_renamed_by_name(from) {
+            Some(names_table) => Self {
+                qualifier_is_table: names_table,
+                qualifier_is_kept_target: !names_table,
+                qualifier_item_is_local: true,
+                ..scope
+            },
+            None => scope,
+        }
+    }
+
+    /// Whether the first FROM item of `from`, the FROM clause of an UPDATE,
+    /// that a column qualifier with the old name names is the table, when
+    /// [Self::rename_update_from_items] gives that item the new name by its
+    /// name: a table with the old name and without an alias or a database
+    /// name. None when the first such item is another item, or when no item
+    /// has the old name.
+    fn update_item_renamed_by_name(&self, from: &ast::FromClause) -> Option<bool> {
+        let items = from_scope_items(from, from.joins.len());
+        let table = items
+            .iter()
+            .map(|(table, _)| table.as_ref())
+            .find(|table| match table {
+                ast::SelectTable::Table(_, Some(alias), _)
+                | ast::SelectTable::TableCall(_, _, Some(alias), _)
+                | ast::SelectTable::Select {
+                    alias: Some(alias), ..
+                }
+                | ast::SelectTable::Sub(_, Some(alias)) => self.is_old_name(alias.name()),
+                ast::SelectTable::Table(name, None, _)
+                | ast::SelectTable::TableCall(name, _, None, _) => self.is_old_name(&name.name),
+                ast::SelectTable::Select { alias: None, .. } | ast::SelectTable::Sub(_, None) => {
+                    false
+                }
+            })?;
+        match table {
+            ast::SelectTable::Table(name, None, _)
+                if self.unqualified_targets_table && name.namespace.is_none() =>
+            {
+                Some(self.renames_table(name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Renames the FROM items of `from`, the FROM clause of an UPDATE of a
+    /// trigger, that SQLite gives the new name by their name
+    /// (sqlite_rename_table), as the table that the command changes: each
+    /// table with the old name that is an item of the list itself, and not a
+    /// table of a subquery or of a group of more items in parentheses. A
+    /// TEMP trigger finds such an item without a database name in another
+    /// database when that database has a table with the old name first. An
+    /// item with the database name of another database then names a table
+    /// that does not exist, so SQLite refuses the rename. The walk notes
+    /// such an item.
+    fn rename_update_from_items(&self, from: &mut ast::FromClause) {
+        self.rename_update_from_item(&mut from.select, true);
+        for join in &mut from.joins {
+            self.rename_update_from_item(&mut join.table, false);
+        }
+    }
+
+    /// [Self::rename_update_from_items] for `table`, an item of a FROM list,
+    /// as SQLite's parser builds the list ([from_group]). `starts_list` is
+    /// true for the first item of the list.
+    fn rename_update_from_item(&self, table: &mut ast::SelectTable, starts_list: bool) {
+        match from_group(table, starts_list) {
+            Some(FromGroup::PartOfList) => {
+                let ast::SelectTable::Sub(group, _) = table else {
+                    unreachable!("only a group in parentheses is a part of the list");
+                };
+                self.rename_update_from_items(group);
+            }
+            Some(FromGroup::OneItem) => {
+                let ast::SelectTable::Sub(group, _) = table else {
+                    unreachable!("only a group in parentheses has one item");
+                };
+                self.rename_update_from_item(&mut group.select, false);
+            }
+            Some(FromGroup::Nested) => {}
+            None => {
+                let ast::SelectTable::Table(name, _, _) = table else {
+                    return;
+                };
+                // The walk renames the table by its search.
+                if !self.unqualified_targets_table
+                    || !self.is_old_name(&name.name)
+                    || self.renames_table(name)
+                {
+                    return;
+                }
+                match &name.namespace {
+                    None => name.name = self.new_name(),
+                    Some(database) => self.note_broken_name(format!(
+                        "no such table: {}.{}",
+                        database.as_str(),
+                        self.new_tbl
+                    )),
+                }
+            }
+        }
+    }
+
     /// The scope in the DO UPDATE clause of an upsert. As in SQLite's
     /// lookupName, a qualifier `excluded` there that names no FROM item names
     /// the row that the INSERT did not insert. So a qualifier `excluded` that
@@ -3914,9 +4030,6 @@ impl<'a> TableRenameScope<'a> {
     /// while it names the table of a trigger command that gets the new name.
     /// The name then names no table of the command after the rename.
     fn note_kept_name(&self, schema: Option<&ast::Name>, tbl: &ast::Name, column: &ast::Name) {
-        let Some(kept_name) = self.kept_name else {
-            return;
-        };
         // As in SQLite's lookupName, a qualifier `new` or `old` of a trigger
         // that names no FROM item names the row of the trigger. So it does
         // not break when the table of the command gets the new name, if the
@@ -3925,16 +4038,27 @@ impl<'a> TableRenameScope<'a> {
         let names_trigger_row = schema.is_none()
             && self.old_name_is_trigger_row()
             && self.trigger_row_has_column(column);
-        if !self.qualifier_is_kept_target || !self.is_old_name(tbl) || names_trigger_row {
+        if self.kept_name.is_none()
+            || !self.qualifier_is_kept_target
+            || !self.is_old_name(tbl)
+            || names_trigger_row
+        {
             return;
         }
-        let mut kept_name = kept_name.borrow_mut();
-        if kept_name.is_none() {
-            *kept_name = Some(match schema {
-                Some(schema) => format!("{}.{}.{}", schema.as_str(), tbl.as_str(), column.as_str()),
-                None => format!("{}.{}", tbl.as_str(), column.as_str()),
-            });
-        }
+        let name = match schema {
+            Some(schema) => format!("{}.{}.{}", schema.as_str(), tbl.as_str(), column.as_str()),
+            None => format!("{}.{}", tbl.as_str(), column.as_str()),
+        };
+        self.note_broken_name(format!("no such column: {name}"));
+    }
+
+    /// Notes `error`, the error of a name that the rename breaks, when the
+    /// walk has noted no other one, see [rewrite_trigger_table_refs].
+    fn note_broken_name(&self, error: String) {
+        let Some(kept_name) = self.kept_name else {
+            return;
+        };
+        kept_name.borrow_mut().get_or_insert(error);
     }
 
     /// Whether the old name is `new` or `old`, which a trigger also gives to
