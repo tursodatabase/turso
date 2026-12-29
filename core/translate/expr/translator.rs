@@ -716,33 +716,21 @@ fn translate_case_expr(
     // generate the expression if needed.
     let return_label = program.allocate_label();
     let mut next_case_label = program.allocate_label();
-    // The registers of the base expression and of the WHEN value that it is compared with.
-    let base_regs = match base.as_deref() {
+    // Only allocate a reg to hold the base expression if one was provided.
+    let base = match base.as_deref() {
         Some(base_expr) => {
             let base_reg = program.alloc_register();
-            let when_reg = program.alloc_register();
             translate_expr(program, referenced_tables, base_expr, base_reg, resolver)?;
-            Some((base_expr, base_reg, when_reg))
+            Some((base_expr, base_reg))
         }
         None => None,
     };
     for (when_expr, then_expr) in when_then_pairs {
-        match base_regs {
+        match base {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
-            Some((base_expr, base_reg, when_reg)) => {
-                // As in SQLite, a literal is loaded one time and not for each row.
-                let when_reg = if matches!(when_expr.as_ref(), ast::Expr::Literal(_)) {
-                    resolve_expr(program, referenced_tables, when_expr, resolver)?
-                } else {
-                    translate_expr_no_constant_opt(
-                        program,
-                        referenced_tables,
-                        when_expr,
-                        when_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?
-                };
+            Some((base_expr, base_reg)) => {
+                // As in SQLite, a constant is computed one time and not for each row.
+                let when_reg = resolve_expr(program, referenced_tables, when_expr, resolver)?;
                 program.emit_insn(Insn::Ne {
                     lhs: base_reg,
                     rhs: when_reg,
