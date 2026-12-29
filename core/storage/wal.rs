@@ -754,6 +754,10 @@ pub trait Wal: Debug + Send + Sync {
     /// over that frame. The other pages are appended. Writing over a frame
     /// makes the checksums of that frame and of all later frames stale until
     /// [Wal::rewrite_stale_checksums] runs.
+    ///
+    /// When the write of a page finishes, the page gets the WAL tag of its
+    /// frame, unless the page changed during the write: the frame does not
+    /// have the content of such a page.
     fn write_frames_before_commit(
         &self,
         pages: Vec<PageRef>,
@@ -5050,6 +5054,11 @@ impl Wal for WalFile {
             matches!(tx_checksums.rewrite, ChecksumRewrite::Idle),
             "a spill must not change the frames of a checksum rewrite that is not finished"
         );
+        // `Pager::add_dirty` clears this mark, so the write completion can
+        // tell that a page changed after its frame was made.
+        for page in &pages {
+            page.set_write_pending();
+        }
 
         // The frames after the last committed frame belong to this write
         // transaction. Each call loads the last committed frame again,
@@ -5171,7 +5180,10 @@ impl Wal for WalFile {
                     { "bytes_written": bytes_written, "expected": total_len }
                 );
                 for (page, frame_id) in run_pages.iter().zip(run_first..) {
-                    page.set_wal_tag(frame_id, epoch);
+                    // A page that changed during the write gets no tag: the
+                    // frame does not have its content, so the page must stay
+                    // dirty.
+                    page.try_set_wal_tag(frame_id, epoch);
                     // The frame cache already maps an overwritten page to its
                     // frame.
                     if frame_id > local_max_frame {
@@ -7283,6 +7295,46 @@ pub mod test {
             wal.find_frame(7, None).unwrap(),
             Some(1),
             "frame must be visible once its write is durable"
+        );
+    }
+
+    /// A page can change while a spill writes it, because the spill yields
+    /// until the write finishes. The frame then does not have the content of
+    /// the page, so the write must not give the page the tag of the frame: the
+    /// pager takes the tag as proof that the WAL has the page.
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn write_frames_before_commit_does_not_tag_a_page_that_changed_during_the_write() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_yield_wal(page_size);
+        let changed = page_with_pattern(7, 0x70, &buffer_pool);
+        let unchanged = page_with_pattern(8, 0x80, &buffer_pool);
+        changed.set_dirty();
+        unchanged.set_dirty();
+
+        let completion = wal
+            .write_frames_before_commit(
+                vec![changed.clone(), unchanged.clone()],
+                PageSize::new(page_size).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            !completion.succeeded(),
+            "MemoryYieldIO must defer the write completion until io.step()"
+        );
+        // `Pager::add_dirty` does this before a statement changes a page.
+        changed.set_dirty();
+        io.step().unwrap();
+        assert!(completion.succeeded());
+
+        assert!(
+            !changed.has_wal_tag(),
+            "a page that changed during the write must not get the tag of its frame"
+        );
+        assert_eq!(
+            unchanged.wal_tag_pair().0,
+            2,
+            "a page that did not change must get the tag of its frame"
         );
     }
 

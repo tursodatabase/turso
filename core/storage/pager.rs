@@ -1331,7 +1331,7 @@ impl Page {
     /// Mark page as having a WAL write in progress.
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
-    fn set_write_pending(&self) {
+    pub(super) fn set_write_pending(&self) {
         tracing::debug!("set_write_pending(page={})", self.get().id());
         self.get()
             .wal_tag
@@ -1339,29 +1339,20 @@ impl Page {
     }
 
     #[inline]
-    /// Try to set the WAL tag, but only if the page wasn't modified during the write.
-    /// Returns true if the tag was set, false if the page was modified (wal_tag became TAG_UNSET).
-    pub fn try_set_wal_tag(&self, frame: u64, epoch: u32) -> bool {
-        let new_tag = pack_tag_pair(frame, epoch);
-        let page_id = self.get().id();
-        let current = self.get().wal_tag.load(Ordering::Acquire);
-        // Only set if current tag is not TAG_UNSET (meaning page wasn't modified during write)
-        // TAG_WRITE_PENDING is fine, it means the write was in progress and page wasn't modified
-        if current == TAG_UNSET {
-            tracing::debug!(
-                "try_set_wal_tag(page={}, frame={}) SKIPPED: wal_tag is TAG_UNSET (page was modified)",
-                page_id, frame
-            );
-            return false;
-        }
-        tracing::debug!(
-            "try_set_wal_tag(page={}, frame={}) SUCCESS: current={:x}",
-            page_id,
-            frame,
-            current
-        );
-        self.get().wal_tag.store(new_tag, Ordering::Release);
-        true
+    /// Sets the WAL tag when a write of the page to the WAL finishes, but
+    /// only if the page did not change during the write. The write starts
+    /// with [Self::set_write_pending], and a change to the page clears that
+    /// mark (see [Self::set_dirty]). Returns true if the tag was set.
+    pub(super) fn try_set_wal_tag(&self, frame: u64, epoch: u32) -> bool {
+        self.get()
+            .wal_tag
+            .compare_exchange(
+                TAG_WRITE_PENDING,
+                pack_tag_pair(frame, epoch & EPOCH_MAX),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     #[inline]
@@ -4455,10 +4446,6 @@ impl Pager {
         state: &mut CollectingState,
     ) -> Result<()> {
         let pages = std::mem::take(&mut state.collected_pages);
-        // Mark pages as write-pending to detect concurrent modifications
-        for page in &pages {
-            page.set_write_pending();
-        }
         match wal.write_frames_before_commit(pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
@@ -4656,9 +4643,6 @@ impl Pager {
             .iter()
             .map(|p| -> Result<PageRef> {
                 self.subjournal_page_if_required(p)?;
-                // Set write_pending on all pages before WAL write so callback can
-                // detect mid-write modifications.
-                p.set_write_pending();
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
