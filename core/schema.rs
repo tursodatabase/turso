@@ -20,6 +20,7 @@ use crate::util::{is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
 use crate::{turso_assert, turso_debug_assert};
+use compact_str::CompactString;
 use smallvec::SmallVec;
 
 /// Simple view structure for non-materialized views
@@ -4979,6 +4980,33 @@ impl ColumnLayout {
                 non_virtual_col_count,
                 ..
             } => *non_virtual_col_count,
+        }
+    }
+
+    /// The affinity of each stored column of `columns`, in the order of the
+    /// record and of the registers of a row. This is not always the order of
+    /// the declaration: the record of a WITHOUT ROWID table starts with the
+    /// primary key.
+    pub(crate) fn record_affinities(&self, columns: &[Column]) -> CompactString {
+        let affinity = |column: &Column| column.affinity().aff_mask();
+
+        match self {
+            Self::Identity { column_count: _ } => columns.iter().map(affinity).collect(),
+            Self::Mapped {
+                offsets,
+                non_virtual_col_count,
+            } => {
+                let mut affinities: SmallVec<[char; 16]> =
+                    smallvec::smallvec![Affinity::Blob.aff_mask(); *non_virtual_col_count];
+
+                for (column, offset) in columns.iter().zip(offsets) {
+                    if !column.is_virtual_generated() {
+                        affinities[*offset] = affinity(column);
+                    }
+                }
+
+                affinities.into_iter().collect()
+            }
         }
     }
 

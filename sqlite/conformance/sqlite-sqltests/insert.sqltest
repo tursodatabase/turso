@@ -2351,6 +2351,23 @@ expect {
     0
 }
 
+# Each value gets the affinity of its own column, also when the primary key is not the first column.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-into-without-rowid-table-converts-each-column-to-its-own-type {
+    CREATE TABLE t(b TEXT, id INTEGER PRIMARY KEY, CHECK (typeof(id) = 'integer')) WITHOUT ROWID;
+    INSERT INTO t VALUES ('y', 2), (3, '4');
+    SELECT quote(b), quote(id) FROM t;
+    CREATE TABLE g(x TEXT, s REAL AS (y) STORED, v TEXT AS (y), y INTEGER, k INTEGER, PRIMARY KEY(k, y)) WITHOUT ROWID;
+    INSERT INTO g(x, y, k) VALUES (1, '2', '3');
+    SELECT quote(x), quote(s), quote(v), quote(y), quote(k) FROM g;
+}
+expect {
+    'y'|2
+    '3'|4
+    '1'|2.0|'2'|2|3
+}
+
 # The source gives all columns in the order of the table. But the record of a WITHOUT ROWID table
 # starts with the primary key.
 @skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"

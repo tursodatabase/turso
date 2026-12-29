@@ -2980,7 +2980,7 @@ fn emit_rewrite_table_rows(
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
     let table_name = rewritten_table.name.key();
-    let affinity_str = non_virtual_affinity_str(rewritten_table);
+    let affinity_str = layout.record_affinities(rewritten_table.columns());
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree));
 
     program.emit_insn(Insn::OpenWrite {
@@ -3092,15 +3092,6 @@ fn emit_strict_column_conversion(
         table_reference: rewritten_table,
     });
     Ok(())
-}
-
-fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
-    table
-        .columns()
-        .iter()
-        .filter(|col| !col.is_virtual_generated())
-        .map(|col| col.affinity().aff_mask())
-        .collect()
 }
 
 #[expect(clippy::too_many_arguments)]

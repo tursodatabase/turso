@@ -1443,32 +1443,30 @@ pub(super) fn emit_cdc_patch_record(
         dst_reg: layout.to_register(columns_reg, rowid_alias_position),
         extra_amount: 0,
     });
-    emit_make_record(program, columns, columns_reg, record_reg);
+    emit_make_record(
+        program,
+        layout.record_affinities(columns),
+        columns_reg,
+        record_reg,
+    );
+
     Some(record_reg)
 }
 
-pub(super) fn emit_make_record<'a>(
+/// Makes a record from the registers that start at `start_reg`, one for each
+/// affinity of `affinities`.
+pub(super) fn emit_make_record(
     program: &mut ProgramBuilder,
-    cols: impl IntoIterator<Item = &'a Column>,
+    affinities: CompactString,
     start_reg: usize,
     dest_reg: usize,
 ) {
-    let mut storable_count = 0;
-    let affinity_str: CompactString = cols
-        .into_iter()
-        .filter(|c| !c.is_virtual_generated())
-        .map(|c| {
-            storable_count += 1;
-            c.affinity().aff_mask()
-        })
-        .collect();
-
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(start_reg),
-        count: to_u32(storable_count),
+        count: to_u32(affinities.len()),
         dest_reg: to_u32(dest_reg),
         index_name: None,
-        affinity_str: Some(affinity_str),
+        affinity_str: Some(affinities),
     });
 }
 
@@ -1502,7 +1500,14 @@ pub(super) fn emit_cdc_full_record(
         }
         slot += 1;
     }
-    emit_make_record(program, columns, columns_reg + 1, columns_reg);
+
+    // The loop above fills the registers in the order of the declaration.
+    let affinities = columns
+        .iter()
+        .filter(|column| !column.is_virtual_generated())
+        .map(|column| column.affinity().aff_mask())
+        .collect();
+    emit_make_record(program, affinities, columns_reg + 1, columns_reg);
     Ok(Some(columns_reg))
 }
 

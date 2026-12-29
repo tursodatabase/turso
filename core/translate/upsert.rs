@@ -1301,7 +1301,12 @@ pub(super) fn emit_upsert(
         program.emit_null(layout.to_register(new_start, alias_idx), None);
     }
     let record_reg = program.alloc_register();
-    emit_make_record(program, table.columns().iter(), new_start, record_reg);
+    emit_make_record(
+        program,
+        layout.record_affinities(table.columns()),
+        new_start,
+        record_reg,
+    );
 
     if let Some(before) = before_start {
         // Pass 2: every UNIQUE constraint holds, so the index mutations can

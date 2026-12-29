@@ -157,15 +157,13 @@ pub(in crate::translate) fn emit_input_conversion(
         });
         return Ok(());
     }
-    let affinities = table
+
+    // Typed columns have no affinity. The typer already converted their values.
+    if table
         .columns()
         .iter()
         .filter(|column| !column.is_virtual_generated())
-        .map(|column| column.affinity());
-    // Typed columns have no affinity. The typer already converted their values.
-    if affinities
-        .clone()
-        .all(|affinity| affinity == Affinity::Blob)
+        .all(|column| column.affinity() == Affinity::Blob)
     {
         return Ok(());
     }
@@ -173,7 +171,7 @@ pub(in crate::translate) fn emit_input_conversion(
         program.emit_insn(Insn::Affinity {
             start_reg,
             count,
-            affinities: affinities.map(|affinity| affinity.aff_mask()).collect(),
+            affinities: layout.record_affinities(table.columns()),
         });
     }
     Ok(())

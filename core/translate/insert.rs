@@ -1181,7 +1181,7 @@ pub(super) fn compile_insert(
     if let StatementValues::Stored = StatementValues::of_insert(program) {
         emit_make_record(
             program,
-            insertion.col_mappings.iter().map(|m| m.column),
+            layout.record_affinities(ctx.table.columns()),
             insertion.base_reg,
             insertion.record_register(),
         );
