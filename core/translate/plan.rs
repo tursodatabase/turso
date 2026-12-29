@@ -23,6 +23,7 @@ use crate::{
         expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
         optimizer::{
             constraints::{BinaryExprSide, SeekRangeConstraint},
+            unnest::collect_table_refs,
             AvailableIndexes,
         },
         planner::determine_where_to_eval_term,
@@ -2450,7 +2451,7 @@ impl TableReferences {
             return;
         };
         let proves_partial_index =
-            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term));
+            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term, self));
         if columns_mask.is_empty() {
             return;
         }
@@ -4113,17 +4114,27 @@ impl JoinedTable {
 
     /// Returns true if `term` can prove the predicate of a partial index on
     /// this table. A term can prove it only if it filters this table's rows.
-    pub(super) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
-        let Some(join_info) = &self.join_info else {
-            return !term.origin.is_outer_join();
-        };
-        if join_info.is_full_outer() {
-            return false;
+    pub(super) fn where_term_can_prove_partial_index(
+        &self,
+        term: &WhereTerm,
+        table_references: &TableReferences,
+    ) -> bool {
+        if let Some(join_info) = &self.join_info {
+            if join_info.is_full_outer() {
+                return false;
+            }
+            if join_info.is_outer() {
+                return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+            }
         }
-        if join_info.is_outer() {
-            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
-        }
-        true
+        // An outer join to a later table and a NOT EXISTS keep the rows of this
+        // table for which their terms are not true.
+        !term.origin.is_outer_join()
+            && !table_references.joined_tables().iter().any(|table| {
+                table.internal_id != self.internal_id
+                    && table.join_info.as_ref().is_some_and(JoinInfo::is_anti)
+                    && collect_table_refs(&term.expr).contains(&table.internal_id)
+            })
     }
 
     /// Provided an index that may contain expression keys, remove any
