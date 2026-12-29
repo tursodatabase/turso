@@ -16,6 +16,9 @@
 //!   Thus the code of such a statement must do everything that can fail before
 //!   its first write: the constraint checks, the key expressions and the
 //!   conditions of the indexes, and the records of the indexes and of the table.
+//!   If the database is full, the write itself fails. Then the transaction rolls
+//!   back, as in SQLite. A statement with RETURNING is always multi-write,
+//!   because SQLite implements RETURNING as an internal trigger.
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
@@ -101,44 +104,35 @@ fn any_index_method<'a>(mut indexes: impl Iterator<Item = &'a Arc<crate::schema:
     indexes.any(|index| index.index_method.is_some())
 }
 
-/// Check whether a statement that writes `target` can raise an error after it
-/// wrote its row. Then the statement needs a savepoint to undo the row.
+/// Check whether a statement on `target` needs a savepoint because it has a
+/// RETURNING clause. RETURNING evaluates its expressions after the row is
+/// written, so an expression error strikes mid-statement; the savepoint undoes
+/// the row. SQLite gets the same effect because it implements RETURNING as an
+/// internal trigger.
 ///
-/// RETURNING evaluates its expressions after the row is written. SQLite gets
-/// the same effect because it implements RETURNING as an internal trigger. A
-/// copy of a stored column or of the rowid cannot fail.
+/// A copy of a stored column or of the rowid cannot fail. Thus a statement that
+/// writes one row and returns only such copies needs no savepoint. If it writes
+/// more rows, a later row can fail, for example in the type check of a STRICT
+/// table.
 ///
-/// Change data capture also writes its record after the row, and this record
-/// can be too large, because it holds the row up to three times. A savepoint
-/// costs half of the time of a statement that writes one row. Thus only a
-/// statement with RETURNING or ON CONFLICT has a savepoint for this rare error.
-/// For another statement that writes one row, the error rolls back the
-/// transaction.
-fn may_abort_after_write(
-    program: &ProgramBuilder,
+/// SQLite also counts this type check and the function calls of the virtual
+/// columns, which its trigger computes. Such a table keeps the savepoint.
+fn returning_may_abort(
     target: &JoinedTable,
+    table: &crate::schema::BTreeTable,
     returning: &[ResultSetColumn],
-    has_upsert: bool,
+    writes_one_row: bool,
 ) -> bool {
-    let captures_changes = program.capture_data_changes_info().is_some();
-    if captures_changes && (has_upsert || !returning.is_empty()) {
-        return true;
+    if returning.is_empty() {
+        return false;
     }
-    !returning
-        .iter()
-        .all(|result_column| match &result_column.expr {
-            Expr::Column {
-                database: _database,
-                table,
-                column,
-                is_rowid_alias: _is_rowid_alias,
-            } => *table == target.internal_id && !target.columns()[*column].is_virtual_generated(),
-            Expr::RowId {
-                database: _database,
-                table,
-            } => *table == target.internal_id,
-            _ => false,
-        })
+    let copies_stored_values = returning.iter().all(|result_column| {
+        matches!(
+            &result_column.expr,
+            Expr::Column { table, .. } | Expr::RowId { table, .. } if *table == target.internal_id
+        )
+    });
+    !writes_one_row || !copies_stored_values || table.is_strict || table.has_virtual_columns()
 }
 
 /// Determine whether any constraint's effective resolution can trigger an
@@ -234,7 +228,25 @@ pub(super) fn set_insert_stmt_journal_flags(
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, table.name.as_str());
     let has_check = !table.check_constraints.is_empty();
-    let may_abort_after_write = may_abort_after_write(program, target, returning, has_upsert);
+    // A DO UPDATE arm writes its row only after all constraint checks, like an
+    // UPDATE of one row. Its foreign key actions and its triggers can write
+    // more rows. Change data capture writes a record after the row, and this
+    // record can be too large.
+    let captures_changes = program.capture_data_changes_info().is_some();
+    let upsert_is_multi_write = has_upsert && captures_changes
+        || has_upsert_do_update && (has_fks || do_update_has_triggers);
+    // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
+    let writes_one_row = !inserting_multiple_rows
+        && !has_triggers
+        && !has_materialized_views
+        && !has_index_method
+        && !any_replace
+        && !upsert_is_multi_write
+        && !has_autoincrement;
+    if writes_one_row && returning.is_empty() {
+        program.set_multi_write(false);
+    }
+
     // Multi-row AUTOINCREMENT inserts taint `may_abort` even when no
     // constraint clause is declared on the table: `op_sequence_compute_next`
     // returns `LimboError::DatabaseFull` on rowid exhaustion, and a second
@@ -252,7 +264,7 @@ pub(super) fn set_insert_stmt_journal_flags(
     // journal — even when e.g. INSERT OR REPLACE alone would never abort.
     // A trigger body that may abort marks the builder when it is compiled
     // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
-    let may_abort = may_abort_after_write
+    let may_abort = returning_may_abort(target, table, returning, writes_one_row)
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -267,23 +279,6 @@ pub(super) fn set_insert_stmt_journal_flags(
             has_check,
             has_unique,
         );
-
-    // A DO UPDATE arm writes its row only after all constraint checks, like an
-    // UPDATE of one row. Its foreign key actions and its triggers can write
-    // more rows.
-    let do_update_is_multi_write = has_upsert_do_update && (has_fks || do_update_has_triggers);
-    // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
-    if !inserting_multiple_rows
-        && !has_triggers
-        && !may_abort_after_write
-        && !has_materialized_views
-        && !has_index_method
-        && !any_replace
-        && !do_update_is_multi_write
-        && !has_autoincrement
-    {
-        program.set_multi_write(false);
-    }
     program.set_may_abort(may_abort);
 }
 
@@ -329,19 +324,17 @@ pub(super) fn set_update_stmt_journal_flags(
     // Ephemeral tables (used for key mutation / Halloween protection) always scan all
     // collected rows, so affects_max_1_row() returns false — multi_write stays true.
     let returning = plan.returning.as_deref().unwrap_or_default();
-    let may_abort_after_write = may_abort_after_write(program, target_table, returning, false);
     let has_materialized_views =
         table_has_materialized_views(resolver, namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes_to_update.iter());
     let is_single_row = target_table.op.affects_max_1_row();
-    if is_single_row
+    let writes_one_row = is_single_row
         && !has_triggers
-        && !may_abort_after_write
         && !has_materialized_views
         && !has_index_method
         && !any_replace
-        && !has_fks
-    {
+        && !has_fks;
+    if writes_one_row && returning.is_empty() {
         program.set_multi_write(false);
     }
 
@@ -365,7 +358,7 @@ pub(super) fn set_update_stmt_journal_flags(
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
     // Triggers mark the builder themselves; see set_insert_stmt_journal_flags.
-    let may_abort = may_abort_after_write
+    let may_abort = returning_may_abort(target_table, &btree_table, returning, writes_one_row)
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -430,19 +423,14 @@ pub(super) fn set_delete_stmt_journal_flags(
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.
-    let may_abort_after_write =
-        may_abort_after_write(program, target_table, &plan.result_columns, false);
+    let returning = &plan.result_columns;
     let has_materialized_views =
         table_has_materialized_views(resolver, target_table.namespace, btree_table.name.as_str());
     let has_index_method = any_index_method(plan.indexes.iter());
     let is_single_row = target_table.op.affects_max_1_row();
-    if is_single_row
-        && !has_triggers
-        && !may_abort_after_write
-        && !has_materialized_views
-        && !has_index_method
-        && !has_fks
-    {
+    let writes_one_row =
+        is_single_row && !has_triggers && !has_materialized_views && !has_index_method && !has_fks;
+    if writes_one_row && returning.is_empty() {
         program.set_multi_write(false);
     }
 
@@ -450,7 +438,11 @@ pub(super) fn set_delete_stmt_journal_flags(
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
     // trigger body that may abort marks the builder itself.
-    if !may_abort_after_write && !has_materialized_views && !has_index_method && !has_fks {
+    if !returning_may_abort(target_table, &btree_table, returning, writes_one_row)
+        && !has_materialized_views
+        && !has_index_method
+        && !has_fks
+    {
         program.set_may_abort(false);
     }
     Ok(())

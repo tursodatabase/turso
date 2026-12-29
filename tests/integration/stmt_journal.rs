@@ -847,9 +847,9 @@ fn insert_or_replace_expr_index_error_restores_row(tmp_db: TempDatabase) -> anyh
     Ok(())
 }
 
-/// A statement that writes one row has no statement journal. The key of an index and the
-/// condition of a partial index can give an error, so they must run before the first write, also
-/// if the statement writes the entry of another index first.
+/// A statement that writes one row and has no RETURNING clause has no statement journal. The key of
+/// an index and the condition of a partial index can give an error, so they must run before the
+/// first write, also if the statement writes the entry of another index first.
 #[turso_macros::test(mvcc)]
 fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -866,9 +866,11 @@ fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> a
             "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT DO NOTHING",
             "INSERT INTO t VALUES (3, 3, -9223372036854775808) ON CONFLICT(id) DO UPDATE SET a = 5",
             "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = -9223372036854775808",
+            "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1",
             "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1 RETURNING id",
         ] {
-            assert!(!needs_stmt_journal(&conn, sql), "{sql}");
+            let has_returning = sql.contains("RETURNING");
+            assert_eq!(needs_stmt_journal(&conn, sql), has_returning, "{sql}");
             let err = conn.execute(sql).expect_err(sql);
             assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
             assert_eq!(
@@ -902,7 +904,7 @@ fn row_that_is_too_large_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result
     // A value can have this size, but a record with this value is larger than the limit.
     let largest_value = vec![0; 1_000_000_000];
     for sql in [
-        "INSERT INTO t VALUES (3, 3, ?) RETURNING id",
+        "INSERT INTO t VALUES (3, 3, ?)",
         "INSERT INTO t VALUES (1, 3, 3) ON CONFLICT(id) DO UPDATE SET a = 5, b = ?",
         "UPDATE t SET a = 5, b = ? WHERE id = 1",
         "UPDATE t SET a = 5, b = ? WHERE id = 1 RETURNING id",
@@ -929,6 +931,44 @@ fn row_that_is_too_large_changes_nothing(tmp_db: TempDatabase) -> anyhow::Result
     Ok(())
 }
 
+/// A full database gives an error during a write. The statement journal then undoes only the
+/// statement. Without a journal, the transaction rolls back. As in SQLite, a statement with
+/// RETURNING has a journal if a constraint can abort it, also if it writes one row.
+#[turso_macros::test]
+fn full_database_undoes_only_the_statement_with_returning(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a NOT NULL)")?;
+    conn.execute("CREATE TABLE other(x)")?;
+    conn.execute("INSERT INTO t VALUES (1, 1)")?;
+    conn.execute("PRAGMA max_page_count = 4")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO other VALUES (1)")?;
+    for sql in [
+        "INSERT INTO t(a) VALUES (?) RETURNING id",
+        "INSERT INTO t VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET a = excluded.a RETURNING id",
+        "UPDATE t SET a = ? WHERE id = 1 RETURNING id",
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        stmt.bind_at(NonZero::<usize>::MIN, Value::from_slice(&[0; 20_000])?)?;
+        let err = stmt.run_ignore_rows().expect_err(sql);
+        assert!(matches!(err, LimboError::DatabaseFull), "{sql}: {err}");
+        drop(stmt);
+        assert_eq!(
+            query_rows(&conn, "SELECT x, id, a FROM other, t"),
+            vec!["1|1|1"],
+            "{sql}"
+        );
+    }
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT x, id, a FROM other, t"),
+        vec!["1|1|1"]
+    );
+    Ok(())
+}
+
 /// An INSERT of one row makes its index entries before it counts the violation of a deferred
 /// foreign key. A failed INSERT must not leave a violation for the COMMIT.
 #[turso_macros::test(mvcc)]
@@ -945,7 +985,8 @@ fn failed_index_expression_of_one_row_leaves_no_foreign_key_violation(
     for clause in ["", " RETURNING id", " ON CONFLICT DO NOTHING"] {
         conn.execute("BEGIN")?;
         let sql = format!("INSERT INTO t VALUES (1, -9223372036854775808, 9){clause}");
-        assert!(!needs_stmt_journal(&conn, &sql), "{sql}");
+        let has_returning = clause.contains("RETURNING");
+        assert_eq!(needs_stmt_journal(&conn, &sql), has_returning, "{sql}");
         let err = conn.execute(&sql).expect_err(&sql);
         assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
         conn.execute("COMMIT")?;
@@ -1142,6 +1183,46 @@ fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
         );
         conn.execute("COMMIT")?;
     }
+    Ok(())
+}
+
+/// A type error of a later row or of a trigger comes after the first write. A
+/// statement with RETURNING undoes this write, also if no constraint can abort
+/// the statement. The bundled SQLite 3.50.2 keeps it (sql_gen
+/// `KnownGap::DatatypeErrorKeepsEarlierRowsInBundledSqlite`).
+#[turso_macros::test(mvcc)]
+fn returning_undoes_earlier_writes_after_a_type_error(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c ANY) STRICT")?;
+    conn.execute("INSERT INTO t VALUES(1, 1, 5), (2, 2, 'x')")?;
+    conn.execute("CREATE TABLE logged(x)")?;
+    conn.execute("CREATE TABLE log(x INTEGER) STRICT")?;
+    conn.execute(
+        "CREATE TRIGGER tr AFTER INSERT ON logged BEGIN INSERT INTO log VALUES(new.x); END",
+    )?;
+    conn.execute("BEGIN")?;
+    for sql in [
+        "INSERT INTO t(b) VALUES(5), ('x') RETURNING a",
+        "UPDATE t SET b = c RETURNING a",
+        "INSERT INTO logged VALUES('x') RETURNING x",
+    ] {
+        let err = conn.execute(sql).expect_err(sql);
+        assert!(
+            err.to_string()
+                .contains("cannot store TEXT value in INTEGER column"),
+            "{sql}: {err}"
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT a, b FROM t"),
+            vec!["1|1", "2|2"],
+            "{sql}"
+        );
+        assert!(
+            query_rows(&conn, "SELECT x FROM logged").is_empty(),
+            "{sql}"
+        );
+    }
+    conn.execute("COMMIT")?;
     Ok(())
 }
 
@@ -1375,9 +1456,12 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.execute(
         "CREATE TABLE t (a, b);
-         CREATE TABLE v (a, b AS (abs(a)));
          CREATE TABLE k (x UNIQUE, y);
          CREATE TABLE u (x INTEGER PRIMARY KEY, y TEXT NOT NULL UNIQUE);
+         CREATE TABLE virtual_column (a, b AS (a + 1));
+         CREATE TABLE strict_types (a INTEGER) STRICT;
+         CREATE TABLE fires_trigger (a);
+         CREATE TRIGGER tr AFTER INSERT ON fires_trigger BEGIN DELETE FROM t; END;
          CREATE SEQUENCE s;",
     )?;
     assert_journal_decisions(
@@ -1386,17 +1470,22 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
             // RETURNING computes its expressions after the row is written,
             // also when the statement writes one row.
             ("INSERT INTO t VALUES (1, 2) RETURNING a, abs(b)", true),
-            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING abs(b)", true),
-            ("INSERT INTO v (a) VALUES (1) RETURNING b", true),
-            // A copy of a stored column or of the rowid cannot fail.
-            ("INSERT INTO t VALUES (1, 2) RETURNING a", false),
+            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", true),
+            // A copy of a stored column or of the rowid cannot fail, so only
+            // the other parts of a statement that writes one row count.
+            ("INSERT INTO t VALUES (1, 2) RETURNING *, rowid", false),
+            ("INSERT INTO t VALUES (abs(1), 2) RETURNING a", true),
+            ("INSERT INTO u VALUES (1, 'a') RETURNING y", true),
             (
-                "INSERT INTO t VALUES (1, 2), (3, 4) RETURNING *, rowid",
-                false,
+                "INSERT INTO k VALUES (1, 2) ON CONFLICT(x) DO UPDATE SET y = 3 RETURNING y",
+                true,
             ),
-            ("INSERT INTO v (a) VALUES (1) RETURNING a", false),
-            ("INSERT INTO u VALUES (1, 'a') RETURNING y", false),
-            ("INSERT INTO u VALUES (1, 'a'), (2, 'b') RETURNING y", true),
+            (
+                "INSERT INTO virtual_column (a) VALUES (1) RETURNING a",
+                true,
+            ),
+            ("INSERT INTO strict_types VALUES (1) RETURNING a", true),
+            ("INSERT INTO fires_trigger VALUES (1) RETURNING a", true),
             ("INSERT INTO t SELECT a, b FROM t", false),
             // A DO UPDATE always runs with ABORT. It checks all constraints
             // before it writes its row, so only an earlier row needs a journal.
@@ -1451,19 +1540,18 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     assert_journal_decisions(
         &conn,
         &[
-            ("UPDATE t SET a = 1 RETURNING abs(a)", true),
+            ("UPDATE t SET a = 1 RETURNING a", true),
             ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING abs(a)", true),
-            ("UPDATE t SET a = 1 RETURNING a", false),
-            ("UPDATE u SET y = 'z' RETURNING y", true),
-            ("UPDATE u SET y = 'z' WHERE x = 1 RETURNING y", false),
+            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING a", false),
+            ("UPDATE u SET y = 'z' WHERE x = 1 RETURNING y", true),
             ("UPDATE t SET a = abs(b)", true),
             ("UPDATE u SET y = 'z'", true),
             ("UPDATE OR IGNORE u SET y = 'z'", false),
             ("UPDATE OR FAIL u SET y = 'z'", false),
             ("UPDATE OR REPLACE u SET y = 'z'", true),
-            ("DELETE FROM t RETURNING abs(a)", true),
+            ("DELETE FROM t RETURNING a", true),
             ("DELETE FROM t WHERE rowid = 1 RETURNING abs(a)", true),
-            ("DELETE FROM t RETURNING a", false),
+            ("DELETE FROM t WHERE rowid = 1 RETURNING a", false),
             ("DELETE FROM t WHERE abs(a) = 1", true),
             // A DELETE does not check NOT NULL and UNIQUE constraints.
             ("DELETE FROM u", false),
@@ -1486,7 +1574,7 @@ fn change_data_capture_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result
             &conn,
             &[
                 ("INSERT INTO t VALUES (1, 2)", false),
-                ("INSERT INTO t VALUES (1, 2) RETURNING a", captures_changes),
+                ("INSERT INTO t (a) VALUES (2) RETURNING a", captures_changes),
                 (
                     "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING",
                     captures_changes,
