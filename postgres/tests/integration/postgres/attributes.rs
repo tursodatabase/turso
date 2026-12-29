@@ -100,8 +100,10 @@ fn a_table_without_its_column_rows_fails_the_load(db: TempDatabase) {
         .force_reparse_schema_without_publish()
         .unwrap_err();
     assert!(
+        // The load makes the table from its rows, and finds that the primary
+        // key names a column that the table does not have.
         matches!(&error, turso_core::LimboError::Corrupt(message)
-            if message.contains("pg_attribute for the table \"docs\"")),
+            if message.contains("pg_constraint has a constraint that does not fit its table")),
         "{error:?}"
     );
 }

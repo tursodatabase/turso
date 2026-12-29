@@ -92,6 +92,123 @@ fn a_row_that_does_not_fit_the_text_of_its_table_fails_the_load(db: TempDatabase
     );
 }
 
+/// The rows of a query, each as the texts of its values.
+fn rows(conn: &turso_pg::Connection, sql: &str) -> Vec<Vec<String>> {
+    conn.query(sql)
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row.iter().map(|value| value.to_string()).collect())
+        .collect()
+}
+
+/// A table that the rows of the catalog make has the typed tree of each
+/// expression, with the columns as numbers, and not the expression as the
+/// statement wrote it. The code that reads an expression of a table by the
+/// names in it must find the same things in the tree.
+#[turso_macros::test(mvcc)]
+fn a_table_of_the_rows_does_what_the_table_of_the_text_does(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE SEQUENCE counter",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE moods (mood mood DEFAULT 'ok', CHECK (mood <> 'sad'))",
+        "CREATE TABLE t (
+            id int PRIMARY KEY,
+            name text,
+            name_length int GENERATED ALWAYS AS (length(name)) STORED,
+            ticket int DEFAULT nextval('counter'),
+            CHECK (name_length < 10)
+        )",
+        "CREATE ROLE writer",
+        "GRANT INSERT, UPDATE, SELECT ON t TO writer",
+        "GRANT USAGE ON SEQUENCE counter TO writer",
+        "INSERT INTO t (id, name) VALUES (1, 'a')",
+    ] {
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    // An UPDATE of a column computes again the generated column that reads it.
+    conn.execute("UPDATE t SET name = 'abc' WHERE id = 1")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT name_length FROM t"), [["3"]]);
+    // The CHECK reads the generated column.
+    assert!(conn
+        .execute("UPDATE t SET name = 'abcdefghijkl' WHERE id = 1")
+        .is_err());
+    // A label that a default or a CHECK uses keeps its name.
+    for label in ["ok", "sad"] {
+        let rename = format!("ALTER TYPE mood RENAME VALUE '{label}' TO 'other'");
+        assert_eq!(
+            conn.execute(&rename).unwrap_err().sqlstate,
+            "0A000",
+            "{label}"
+        );
+    }
+    // The default of a column uses the sequence, so the sequence stays.
+    assert!(conn.execute("DROP SEQUENCE counter").is_err());
+    // Another role than the owner uses the default, the generated column
+    // and the CHECK.
+    conn.execute("SET ROLE writer").unwrap();
+    conn.execute("INSERT INTO t (id, name) VALUES (2, 'xy')")
+        .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT name_length, ticket FROM t WHERE id = 2"),
+        [["2", "2"]]
+    );
+    assert!(conn
+        .execute("INSERT INTO t (id, name) VALUES (3, 'abcdefghijkl')")
+        .is_err());
+}
+
+/// A row that fails two CHECKs names the CHECK whose name comes first, and
+/// DROP COLUMN drops a CHECK that uses only that column. PostgreSQL does
+/// both. The table of the statement and the table of the rows, after the
+/// database opens again, follow the same rules.
+#[turso_macros::test(mvcc)]
+fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        // `z_first` is written first, and `a_second` comes first by name.
+        "CREATE TABLE t (a int, b int, CONSTRAINT z_first CHECK (a > 0), \
+         CONSTRAINT a_second CHECK (a > 1), CONSTRAINT m_both CHECK (a < b))",
+        "CREATE TABLE u (a int, b int, CONSTRAINT only_b CHECK (b > 0))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let checks = |conn: &turso_pg::Connection| {
+        rows(
+            conn,
+            "SELECT conname FROM pg_constraint WHERE contype = 'c' AND conrelid >= 16384 ORDER BY 1",
+        )
+        .concat()
+    };
+    let assert_rules = |conn: &turso_pg::Connection| {
+        let error = conn
+            .execute("INSERT INTO t VALUES (0, 5)")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a_second"), "{error}");
+    };
+    assert_rules(&conn);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_rules(&conn);
+    // `m_both` also uses the column `a`.
+    let refused = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
+    assert_eq!(refused.sqlstate, "0A000");
+    // `only_b` was written after the columns, and uses only `b`.
+    conn.execute("ALTER TABLE u DROP COLUMN b").unwrap();
+    assert_eq!(checks(&conn), ["a_second", "m_both", "z_first"]);
+}
+
 /// The schema gives the automatic indexes of a table to its PRIMARY KEY and
 /// UNIQUE constraints in the order of the constraints in the text. The rows
 /// have the primary key first. So the row of each index says which

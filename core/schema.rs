@@ -5561,11 +5561,12 @@ impl BTreeTable {
                 .map(|set| (&set.columns, set.is_primary_key, set.conflict_clause))
                 .collect();
             parts.push(("the unique sets".to_string(), format!("{sets:?}")));
-            // FIXME(pg-stored-text): `REFERENCES p` without a list of columns
-            // is in the text as it was written, and the engine finds the
-            // columns of `p` when it uses the key. The rows have the columns
-            // that the statement found. So the referenced columns are
-            // compared only when the text has them.
+            // `REFERENCES p` without a list of columns is in the text as it
+            // was written, and the engine finds the columns of `p` when it
+            // uses the key. The rows have the columns that the statement
+            // found (`confkey`), as in PostgreSQL, and the table of the rows
+            // keeps them. So the referenced columns are compared only when
+            // the text has them.
             let keys: std::vec::Vec<_> = foreign_keys
                 .iter()
                 .zip(&of_text.foreign_keys)
@@ -5586,15 +5587,15 @@ impl BTreeTable {
                 "the foreign keys".to_string(),
                 format!("{:?}", (foreign_keys.len(), keys)),
             ));
-            // FIXME(pg-stored-text): the text has the CHECKs of the table
-            // before the CHECKs of its columns. The rows have them in the
-            // order of their oids. So the CHECKs are compared without their
-            // order, and only by their names: the rows have the typed tree
-            // of each condition, and the text has it as the statement wrote
-            // it.
-            let mut checks: std::vec::Vec<_> =
-                check_constraints.iter().map(|check| &check.name).collect();
-            checks.sort();
+            // Both tables have the CHECKs in the order of their names, and
+            // a CHECK belongs to the column that it uses when it uses only
+            // one. The conditions are not compared: the rows have the typed
+            // tree of each condition, and the text has it as the statement
+            // wrote it.
+            let checks: std::vec::Vec<_> = check_constraints
+                .iter()
+                .map(|check| (&check.name, &check.column))
+                .collect();
             parts.push(("the CHECK constraints".to_string(), format!("{checks:?}")));
             parts
         };

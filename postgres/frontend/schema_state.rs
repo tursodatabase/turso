@@ -20,7 +20,10 @@ use turso_core::{
     CatalogApply, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::{CatalogTable, PgConstraint, PgEnum, PgNamespace, PgType};
+use turso_pg_catalog::{
+    CatalogTable, PgAttrdef, PgAttribute, PgClass, PgConstraint, PgDepend, PgEnum, PgNamespace,
+    PgType,
+};
 
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::attributes::{self, StoredColumns};
@@ -35,6 +38,7 @@ use crate::indexes::{self, IndexKey};
 use crate::namespace::{self, acl::NamespaceAcls};
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
+use crate::table_of_rows::RowsOfTables;
 use crate::type_catalog::PgCatalog;
 use crate::typer::PgTyper;
 use crate::user_types::TypeCatalog;
@@ -49,6 +53,12 @@ pub(crate) struct SchemaState {
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
     pub(crate) types: Arc<TypeCatalog>,
     pub(crate) depends: Arc<DependCatalog>,
+    /// The rows of the catalog that the tables of the users are made from.
+    /// Only a load of the schema has them, from the read of the state
+    /// tables until it stores the state that it read with SQL. None at any
+    /// other time: a statement changes the rows in the file, and not this
+    /// copy.
+    pub(crate) table_rows: Option<Arc<RowsOfTables>>,
     /// The schemas that the typer knows, with their pg_namespace oids.
     namespaces: Arc<[(Oid, String)]>,
     /// Rebuilt on every change of the state, so it never reads old rows.
@@ -58,6 +68,16 @@ pub(crate) struct SchemaState {
 impl SchemaState {
     pub(crate) fn typer(&self) -> &PgTyper {
         &self.typer
+    }
+
+    /// The name of the schema `namespace`, None when the state has no such
+    /// schema.
+    pub(crate) fn namespace_name(&self, namespace: NamespaceId) -> Option<String> {
+        let oid = Oid::try_from(namespace::namespace_oid(namespace)).ok()?;
+        self.namespaces
+            .iter()
+            .find(|(other, _)| *other == oid)
+            .map(|(_, name)| name.clone())
     }
 
     /// Rebuilds the typer from `namespaces` and the rows of this state.
@@ -259,6 +279,7 @@ impl SchemaStateLoad {
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
             types,
             depends: Arc::new(std::mem::take(&mut self.depends)),
+            table_rows: None,
             namespaces: Arc::default(),
             typer: Arc::new(PgTyper::new(PgCatalog::default())),
         };
@@ -273,30 +294,41 @@ impl SchemaStateLoad {
         defaults.check(load.schema(), &state.classes)?;
         state.defaults = Arc::new(defaults);
         state.make_typer(load.schema().namespaces());
-        // The check makes each table a second time, so only a debug build
-        // pays for it. The tests run it on each load.
-        if cfg!(debug_assertions) {
-            crate::table_of_rows::CatalogRows {
-                classes: &state.classes,
-                columns: &self.columns,
-                defaults: &state.defaults,
-                constraints: &state.constraints,
-            }
-            .check_tables(load.schema(), state.typer())?;
+        // The load made the tables of the users from these rows. The check
+        // makes each table a second time, from its text, so only a debug
+        // build pays for it. The tests run it on each load.
+        let table_rows = schema_state(load.schema()).and_then(|read| read.table_rows.clone());
+        if let Some(table_rows) = table_rows.filter(|_| cfg!(debug_assertions)) {
+            let dialect = crate::catalog::PostgresDialect;
+            let schema = load.schema();
+            table_rows.check_tables(
+                schema,
+                state.typer(),
+                &|namespace| state.namespace_name(namespace),
+                &|text, root_page| {
+                    turso_core::dialect::Dialect::parse_table_sql(&dialect, schema, text, root_page)
+                },
+            )?;
         }
         load.schema_mut()?.dialect_schema = Some(Arc::new(state));
         Ok(())
     }
 }
 
-/// The tables that hold the schemas and types that stored table text names,
-/// with the constraints of the domains.
+/// The tables that a load reads before it builds the tables of the users:
+/// those that hold the schemas and the types, with the constraints of the
+/// domains, and those whose rows describe the tables
+/// ([`crate::table_of_rows::TABLES`]).
 pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgNamespace::NAME,
     TOMBSTONE_TABLE_NAME,
     PgType::NAME,
     PgEnum::NAME,
     PgConstraint::NAME,
+    PgClass::NAME,
+    PgAttribute::NAME,
+    PgAttrdef::NAME,
+    PgDepend::NAME,
 ];
 
 /// Applies rows of [`RECOVERED_TABLES`]: the rows that a logical log
@@ -308,6 +340,9 @@ pub(crate) fn apply_recovered_rows(
     schema: &mut Schema,
     rows: &[SchemaStateRow],
 ) -> turso_core::Result<()> {
+    // A schema without a state is new: `rows` has all rows of the tables.
+    // With a state, `rows` has only the rows that a transaction changed.
+    let has_all_rows = schema_state(schema).is_none();
     let mut state = match schema_state(schema) {
         Some(state) => state.clone(),
         None => {
@@ -320,6 +355,7 @@ pub(crate) fn apply_recovered_rows(
                 namespace_acls: Arc::default(),
                 types: Arc::default(),
                 depends: Arc::default(),
+                table_rows: None,
                 namespaces: Arc::default(),
                 typer: Arc::new(PgTyper::new(PgCatalog::default())),
             };
@@ -363,6 +399,15 @@ pub(crate) fn apply_recovered_rows(
         }
     }
     state.types = Arc::new(state.types.with_changed_rows(rows)?);
+    // The rows that describe the tables. A new schema gets all of them. For a
+    // transaction of the logical log, the rows that it changed are applied
+    // to the rows of the state. A state without these rows stays without
+    // them: a statement changed the rows in the file after the load.
+    state.table_rows = match (&state.table_rows, has_all_rows) {
+        (_, true) => Some(Arc::new(RowsOfTables::default().with_changed_rows(rows)?)),
+        (Some(table_rows), false) => Some(Arc::new(table_rows.with_changed_rows(rows)?)),
+        (None, false) => None,
+    };
     state.namespaces = namespaces.into();
     state.make_typer_of_namespaces();
     schema.dialect_schema = Some(Arc::new(state));

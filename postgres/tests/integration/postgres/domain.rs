@@ -278,8 +278,10 @@ fn alter_table_does_not_store_the_checks_of_a_domain_in_the_table() {
         .unwrap();
     conn.execute("ALTER TABLE t RENAME COLUMN b TO bb").unwrap();
 
-    // THEN: the table stores only its own CHECK, also after a reopen.
-    let expected = [None];
+    // THEN: the table stores only its own CHECK, also after a reopen. The
+    // CHECK uses only the column `bb`, so it belongs to that column, as its
+    // `conkey` says in PostgreSQL.
+    let expected = [Some("bb".to_string())];
     assert_eq!(stored_check_columns(&conn), expected);
     drop(conn);
     let db = db.reopen();
@@ -311,7 +313,8 @@ fn add_column_stores_no_check_of_a_domain_in_the_table() {
     // stores its definition again, and after the database is opened again.
     conn.execute("ALTER TABLE t ADD CONSTRAINT small CHECK (b < 100)")
         .unwrap();
-    let expected = [None, Some("b".to_string())];
+    // Each of the two CHECKs uses only the column `b`.
+    let expected = [Some("b".to_string()), Some("b".to_string())];
     assert_eq!(stored_check_columns(&conn), expected);
     drop(conn);
     let db = db.reopen();

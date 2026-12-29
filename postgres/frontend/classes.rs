@@ -154,7 +154,7 @@ pub(crate) fn relkind_letter(kind: RelationKind) -> char {
 }
 
 /// The relation kind that the `pg_class.relkind` letter `letter` stands for.
-fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
+pub(crate) fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
     const KINDS: [RelationKind; 5] = [
         RelationKind::Table,
         RelationKind::View,
@@ -185,7 +185,7 @@ pub(crate) struct RelationClass {
     /// For the index of a PRIMARY KEY or UNIQUE constraint that the schema
     /// names `sqlite_autoindex_<table>_<n>`: the number `<n>`. 0 for any
     /// other relation. It is `relfilenode` of the row.
-    pub(crate) automatic_index_number: u32,
+    automatic_index_number: u32,
     /// The oid of the table of an index, 0 for any other relation. It is
     /// `indrelid` of the row of the index in `pg_index`.
     pub(crate) relindrelid: i64,
@@ -511,7 +511,7 @@ impl ClassCatalog {
         rows: &[Vec<Value>],
         roles: &RoleCatalog,
     ) -> turso_core::Result<BTreeMap<i64, StoredColumns>> {
-        let relations = attributes::columns_of_relations(rows, roles)?;
+        let relations = attributes::columns_of_relations(rows, Some(roles))?;
         for (oid, columns) in &relations {
             let class = self.by_oid.get_mut(oid).ok_or_else(|| {
                 LimboError::Corrupt(format!(
@@ -630,23 +630,6 @@ impl ClassCatalog {
             .into_iter()
             .flatten()
             .map(|oid| self.by_oid.get(oid).expect("indexed class exists"))
-    }
-
-    /// The sequence of the identity column `number` of the table
-    /// `table_oid`. A column can own more sequences, from
-    /// `ALTER SEQUENCE ... OWNED BY`. Only the sequence of the identity has
-    /// an internal dependency on the column.
-    pub(crate) fn identity_sequence_of_column(
-        &self,
-        table_oid: i64,
-        number: AttrNumber,
-    ) -> Option<&RelationClass> {
-        self.owned_by(table_oid).find(|class| {
-            class.relkind == RelationKind::Sequence
-                && class.relownedby.is_some_and(|owner| {
-                    owner.column_number == number && owner.kind == DependencyKind::Internal
-                })
-        })
     }
 
     /// The relations the table with oid `table_oid` owns: the sequences of
@@ -920,7 +903,7 @@ pub(crate) fn is_unfinished_table(
 
 /// The namespace of the schema with the oid `oid` in a stored row of
 /// `pg_class`. None when `oid` is not the oid of a schema.
-fn stored_namespace(oid: i64) -> Option<NamespaceId> {
+pub(crate) fn stored_namespace(oid: i64) -> Option<NamespaceId> {
     u32::try_from(oid)
         .ok()
         .filter(|oid| *oid != 0)
@@ -1118,6 +1101,25 @@ pub(crate) struct PostgresCatalog;
 // ([`Catalog::stored_analysis`]).
 #[turso_macros::delegate(to = SqliteCatalog)]
 impl Catalog for PostgresCatalog {
+    /// Makes the table of a user from the rows of the catalog, when the
+    /// schema state has them ([`crate::table_of_rows`]). The row of
+    /// `sqlite_schema` gives only the root page. Any other object is made
+    /// from the text of its row, as the catalog of SQLite makes it.
+    fn add_stored_row(
+        &self,
+        schema: &mut Schema,
+        row: &turso_core::dialect::StoredSchemaRow<'_>,
+        syms: &turso_core::SymbolTable,
+        unbuilt: &mut turso_core::schema::UnbuiltViewsAndIndexes,
+        resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
+        dialect: &dyn turso_core::dialect::Dialect,
+    ) -> turso_core::Result<()> {
+        if let Some(table) = table_of_rows(schema, row)? {
+            return schema.add_stored_table(table, row.name, row.root_page, unbuilt);
+        }
+        SqliteCatalog.add_stored_row(schema, row, syms, unbuilt, resolve_attached_db, dialect)
+    }
+
     /// Gives the saved tree of an expression of `table`. For a default and for a
     /// generated column, the tree is in `adbin`. For a CHECK, it is in `conbin`. For
     /// an index, the keys are in `indexprs` and the WHERE condition is in `indpred`.
@@ -1707,6 +1709,48 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         crate::schema_state::apply_recovered_rows(schema, rows)
     }
+}
+
+/// The table of the row `row` of `sqlite_schema`, made from the rows of the
+/// catalog. None when `row` is not the row of a table of a user, or when
+/// the schema state does not have the rows of the catalog.
+fn table_of_rows(
+    schema: &Schema,
+    row: &turso_core::dialect::StoredSchemaRow<'_>,
+) -> turso_core::Result<Option<BTreeTable>> {
+    let text = match row.definition {
+        // The text of a table of a user has the mark of PostgreSQL text.
+        Some(text)
+            if row.kind == "table"
+                && row.root_page != 0
+                && crate::catalog::decode_stored_pg_schema_sql(text).is_some() =>
+        {
+            text
+        }
+        _ => return Ok(None),
+    };
+    let Some(state) = schema_state(schema) else {
+        return Ok(None);
+    };
+    let Some(rows) = &state.table_rows else {
+        return Ok(None);
+    };
+    let (namespace, name) = turso_core::namespace::demangle_name(true, row.name);
+    let Some(oid) = rows.table_oid(namespace, name) else {
+        return Ok(None);
+    };
+    let mut table = rows.table(
+        state.typer(),
+        &|namespace| state.namespace_name(namespace),
+        oid,
+        row.name,
+        row.root_page,
+    )?;
+    // FIXME(pg-stored-text): ALTER TABLE changes this text and makes the
+    // table from it again. When ALTER TABLE changes the rows of the catalog
+    // only, the table does not need the text.
+    table.dialect_sql = Some(text.into());
+    Ok(Some(table))
 }
 
 /// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does, and

@@ -246,6 +246,24 @@ const ATTNAME_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attname");
 const ATTNUM_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attnum");
 const ATTACL_COLUMN: usize = column_position(PgAttribute::COLUMNS, "attacl");
 
+/// The columns of `pg_attribute` that the schema state reads, in the order
+/// in which [`columns_of_relations`] gets them.
+pub(crate) const LOADED_COLUMNS: [&str; 13] = [
+    "attrelid",
+    "attnum",
+    "attname",
+    "atttypid",
+    "atttypmod",
+    "attcollation",
+    "attndims",
+    "attnotnull",
+    "atthasdef",
+    "attidentity",
+    "attgenerated",
+    "attisdropped",
+    "attacl",
+];
+
 /// The query that reads the stored rows of `pg_attribute` in the order of
 /// their keys, or None when the database has no such table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
@@ -253,9 +271,8 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(turso_core::NamespaceId::ROOT, PgAttribute::NAME)
         .then(|| {
             format!(
-                "SELECT attrelid, attnum, attname, atttypid, atttypmod, attcollation, attndims, \
-                 attnotnull, atthasdef, attidentity, attgenerated, attisdropped, attacl \
-                 FROM {} ORDER BY attrelid, attnum",
+                "SELECT {} FROM {} ORDER BY attrelid, attnum",
+                LOADED_COLUMNS.join(", "),
                 PgAttribute::NAME
             )
         })
@@ -297,10 +314,10 @@ impl StoredColumns {
 
 /// The columns of each relation, by the oid of the relation, from `rows`,
 /// the rows that [`schema_state_query`] read. `roles` has the roles that
-/// the privileges name.
+/// the privileges name. Without `roles`, the privileges are not read.
 pub(crate) fn columns_of_relations(
     rows: &[Vec<Value>],
-    roles: &RoleCatalog,
+    roles: Option<&RoleCatalog>,
 ) -> Result<BTreeMap<i64, StoredColumns>> {
     let mut relations: BTreeMap<i64, StoredColumns> = BTreeMap::new();
     let mut numbers: Vec<AttrNumber> = Vec::new();
@@ -354,7 +371,7 @@ struct StoredAttribute {
 
 /// Reads `row`, a row of [`schema_state_query`]. Stored rows are input from
 /// disk, so an invalid row is corruption.
-fn stored_attribute(row: &[Value], roles: &RoleCatalog) -> Result<StoredAttribute> {
+fn stored_attribute(row: &[Value], roles: Option<&RoleCatalog>) -> Result<StoredAttribute> {
     let corrupt =
         || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgAttribute::NAME));
     let [relation_oid, number, Value::Text(name), type_oid, typmod, collation, dimensions, not_null, has_default, Value::Text(identity), Value::Text(generated), dropped, acl] =
@@ -400,10 +417,14 @@ fn stored_attribute(row: &[Value], roles: &RoleCatalog) -> Result<StoredAttribut
     let acl = match acl {
         Value::Null => None,
         // The row of a dropped column has no privileges.
-        Value::Text(acl) if !dropped => Some(
-            Acl::parse_display(acl.as_str(), &|name| role_oid_by_name(roles, name))
-                .ok_or_else(corrupt)?,
-        ),
+        Value::Text(acl) if !dropped => match roles {
+            Some(roles) => Some(
+                Acl::parse_display(acl.as_str(), &|name| role_oid_by_name(roles, name))
+                    .ok_or_else(corrupt)?,
+            ),
+            // The caller does not read the privileges.
+            None => None,
+        },
         _ => return Err(corrupt()),
     };
     Ok(StoredAttribute {
@@ -1118,7 +1139,7 @@ mod tests {
             row(16390, 1, "a", 0),
         ];
 
-        let relations = columns_of_relations(&rows, &roles).unwrap();
+        let relations = columns_of_relations(&rows, Some(&roles)).unwrap();
 
         let table = &relations[&16384].numbers;
         assert_eq!(*table, ColumnNumbers::of_new_relation(2).without(number(1)));
@@ -1135,12 +1156,12 @@ mod tests {
 
         let with_a_gap = [row(16384, 1, "a", 0), row(16384, 3, "c", 0)];
         assert!(matches!(
-            columns_of_relations(&with_a_gap, &roles),
+            columns_of_relations(&with_a_gap, Some(&roles)),
             Err(LimboError::Corrupt(_))
         ));
         let from_two = [row(16384, 2, "b", 0)];
         assert!(matches!(
-            columns_of_relations(&from_two, &roles),
+            columns_of_relations(&from_two, Some(&roles)),
             Err(LimboError::Corrupt(_))
         ));
     }

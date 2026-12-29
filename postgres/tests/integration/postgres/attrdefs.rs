@@ -249,7 +249,9 @@ fn a_row_for_a_column_without_a_default_fails_the_load() {
     assert_reload_reports_corruption(
         &["CREATE TABLE t (a int, b int DEFAULT 2)"],
         "UPDATE pg_attrdef SET adnum = 1",
-        "pg_attrdef has a row for column 1 of the relation",
+        // The load makes the table from its rows, and finds first that the
+        // column with a default has no row.
+        "pg_attrdef has no row for the default of column 2 of \"t\"",
     );
 }
 

@@ -66,7 +66,7 @@ use crate::attributes::{AttrNumber, ColumnNumbers};
 use crate::catalog_array::parse_text_array_of_integers;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_text_around_oid, CatalogWriter};
-use crate::classes::{class_catalog, ClassCatalog, RelationClass};
+use crate::classes::{class_catalog, RelationClass};
 use crate::depends::{
     self, column_dependencies, Dependency, DependencyKind, ExpressionUses, ObjectAddress, Oid,
 };
@@ -209,19 +209,29 @@ impl ConstraintCatalog {
             .and_then(|constraint| constraint.check.clone())
     }
 
-    /// The constraints of the table `class` as a CREATE TABLE statement has
-    /// them. The PRIMARY KEY and the UNIQUE constraints are first, in the
-    /// order of the numbers of their automatic indexes: the schema gives
-    /// the automatic indexes of a table to its constraints in the order of
-    /// the constraints. The other constraints are in the order of their
-    /// oids. A NOT NULL is not here: the row of its column says it.
-    /// `column_name` gives the name of a column of a table, by the oid of
-    /// the table and the number of the column.
+    /// The constraints of the table with the oid `table_oid` as a CREATE
+    /// TABLE statement has them. A NOT NULL is not here: the row of its
+    /// column says it. `columns` has the numbers of the columns of the
+    /// table. `column_name` gives the name of a column of a table, by the
+    /// oid of the table and the number of the column. `stored_name` gives
+    /// the name that `sqlite_schema` has for a table, by its oid.
+    /// `index_number` gives the number of the automatic index of an index,
+    /// by the oid of the index.
+    ///
+    /// The PRIMARY KEY and the UNIQUE constraints are first, in the order
+    /// of the numbers of their automatic indexes: the schema gives the
+    /// automatic indexes of a table to its constraints in the order of the
+    /// constraints. The foreign keys are next, in the order of their oids.
+    /// The CHECKs come last, in the order of their names. PostgreSQL does
+    /// the CHECKs of a row in this order, so a row that fails two CHECKs
+    /// names the same one as in PostgreSQL.
     pub(crate) fn table_constraints(
         &self,
-        class: &RelationClass,
-        classes: &ClassCatalog,
+        table_oid: i64,
+        columns: &ColumnNumbers,
         column_name: &dyn Fn(i64, AttrNumber) -> Option<String>,
+        stored_name: &dyn Fn(i64) -> Option<String>,
+        index_number: &dyn Fn(i64) -> Option<u32>,
     ) -> Result<Vec<ast::NamedTableConstraint>> {
         let corrupt = |constraint: &Constraint| {
             LimboError::Corrupt(format!(
@@ -269,26 +279,27 @@ impl ConstraintCatalog {
         // place changes nothing. A constraint with no index is after the
         // constraints that have one.
         let mut constraints = Vec::new();
-        for constraint in self.of_table(class.oid) {
-            let columns = names(constraint, class.oid, &constraint.columns)?;
-            let index_number = match constraint.kind {
+        let mut checks = Vec::new();
+        for constraint in self.of_table(table_oid) {
+            if constraint.kind == ConstraintKind::NotNull {
+                continue;
+            }
+            let key_columns = names(constraint, table_oid, &constraint.columns)?;
+            let number = match constraint.kind {
                 ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
-                    classes
-                        .get_by_oid(constraint.index_oid)
-                        .ok_or_else(|| corrupt(constraint))?
-                        .automatic_index_number
+                    index_number(constraint.index_oid).ok_or_else(|| corrupt(constraint))?
                 }
                 _ => u32::MAX,
             };
             let made = match constraint.kind {
-                ConstraintKind::NotNull => continue,
+                ConstraintKind::NotNull => unreachable!("a NOT NULL is not made"),
                 ConstraintKind::PrimaryKey => ast::TableConstraint::PrimaryKey {
-                    columns: key(columns),
+                    columns: key(key_columns),
                     auto_increment: false,
                     conflict_clause: None,
                 },
                 ConstraintKind::Unique => ast::TableConstraint::Unique {
-                    columns: key(columns),
+                    columns: key(key_columns),
                     conflict_clause: None,
                 },
                 ConstraintKind::Check => {
@@ -296,9 +307,7 @@ impl ConstraintCatalog {
                         .check
                         .as_ref()
                         .ok_or_else(|| corrupt(constraint))?;
-                    let expr = tree
-                        .analyzed(&class.columns)
-                        .ok_or_else(|| corrupt(constraint))?;
+                    let expr = tree.analyzed(columns).ok_or_else(|| corrupt(constraint))?;
                     ast::TableConstraint::Check {
                         expr: Box::new(expr),
                         source: None,
@@ -309,9 +318,8 @@ impl ConstraintCatalog {
                         .reference
                         .as_ref()
                         .ok_or_else(|| corrupt(constraint))?;
-                    let parent = classes
-                        .get_by_oid(reference.table_oid)
-                        .ok_or_else(|| corrupt(constraint))?;
+                    let parent =
+                        stored_name(reference.table_oid).ok_or_else(|| corrupt(constraint))?;
                     let parent_columns =
                         names(constraint, reference.table_oid, &reference.columns)?;
                     let on_delete =
@@ -319,13 +327,10 @@ impl ConstraintCatalog {
                     let on_update =
                         action(reference.on_update).ok_or_else(|| corrupt(constraint))?;
                     ast::TableConstraint::ForeignKey {
-                        columns: indexed(columns),
+                        columns: indexed(key_columns),
                         clause: ast::ForeignKeyClause {
                             // The stored name of the table, which has its schema.
-                            tbl_name: ast::Name::exact(turso_core::namespace::mangle_name(
-                                parent.relnamespace,
-                                &parent.relname,
-                            )),
+                            tbl_name: ast::Name::exact(parent),
                             columns: indexed(parent_columns),
                             args: vec![
                                 ast::RefArg::OnDelete(on_delete),
@@ -339,20 +344,37 @@ impl ConstraintCatalog {
                     }
                 }
             };
-            constraints.push((
-                index_number,
-                ast::NamedTableConstraint {
-                    name: Some(ast::Name::exact(constraint.name.clone())),
-                    constraint: made,
-                },
-            ));
+            let named = ast::NamedTableConstraint {
+                name: Some(ast::Name::exact(constraint.name.clone())),
+                constraint: made,
+            };
+            match constraint.kind {
+                ConstraintKind::Check => checks.push(named),
+                _ => constraints.push((number, named)),
+            }
         }
         // The sort keeps the order of the oids for the same number.
-        constraints.sort_by_key(|(index_number, _)| *index_number);
-        Ok(constraints
+        constraints.sort_by_key(|(number, _)| *number);
+        let mut constraints: Vec<_> = constraints
             .into_iter()
             .map(|(_, constraint)| constraint)
-            .collect())
+            .collect();
+        checks.sort_by(|a, b| {
+            let name = |check: &ast::NamedTableConstraint| {
+                check.name.as_ref().map(|name| name.as_str().to_string())
+            };
+            name(a).cmp(&name(b))
+        });
+        constraints.extend(checks);
+        Ok(constraints)
+    }
+
+    /// `conkey` of the CHECK with the name `name` of the table with the oid
+    /// `table_oid`: the numbers of the columns that the condition uses.
+    pub(crate) fn check_columns(&self, table_oid: i64, name: &str) -> Option<&[AttrNumber]> {
+        self.of_table(table_oid)
+            .find(|constraint| constraint.kind == ConstraintKind::Check && constraint.name == name)
+            .map(|constraint| &constraint.columns[..])
     }
 
     /// The constraints of the table with the oid `table_oid`.
@@ -368,6 +390,26 @@ pub(crate) fn constraint_catalog(schema: &Schema) -> Option<&ConstraintCatalog> 
     Some(&schema_state(schema)?.constraints)
 }
 
+/// The columns of `pg_constraint` that the schema state reads for the
+/// constraints of tables, in the order in which
+/// [`ConstraintCatalog::from_rows`] gets them. A constraint of a domain has
+/// another `contypid` than 0, and is not read.
+pub(crate) const LOADED_COLUMNS: [&str; 13] = [
+    "oid",
+    "conname",
+    "connamespace",
+    "contype",
+    "condeferred",
+    "conrelid",
+    "conindid",
+    "confrelid",
+    "confupdtype",
+    "confdeltype",
+    "conkey",
+    "confkey",
+    "conbin",
+];
+
 /// The query that reads the rows of the constraints of tables in the stored
 /// table of `pg_constraint`, or None when the database has no such table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
@@ -375,7 +417,8 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(NamespaceId::ROOT, PgConstraint::NAME)
         .then(|| {
             format!(
-                "SELECT oid, conname, connamespace, contype, condeferred, conrelid, conindid, confrelid, confupdtype, confdeltype, conkey, confkey, conbin FROM {} WHERE contypid = 0",
+                "SELECT {} FROM {} WHERE contypid = 0",
+                LOADED_COLUMNS.join(", "),
                 PgConstraint::NAME
             )
         })
