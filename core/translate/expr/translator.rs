@@ -763,7 +763,7 @@ fn translate_case_expr(
                 });
             }
             // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => translate_when_condition(
+            None => translate_jump_if_not_true(
                 program,
                 referenced_tables,
                 when_expr,
@@ -1121,7 +1121,7 @@ fn translate_function_call_expr(
                         let value_expr = &pair[1];
                         let next_check_label = program.allocate_label();
 
-                        translate_when_condition(
+                        translate_jump_if_not_true(
                             program,
                             referenced_tables,
                             condition_expr,
@@ -1550,26 +1550,6 @@ fn translate_function_call_expr(
         }
         Func::AlterTable(_) => unreachable!(),
     }
-}
-
-/// Jumps to `not_true` when the condition of a WHEN term or of an iif() call is not true.
-///
-/// The terms before this term can skip it, so its constants move to the init section only if they
-/// cannot give an error there.
-fn translate_when_condition(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    condition: &ast::Expr,
-    not_true: BranchOffset,
-    resolver: &Resolver,
-) -> Result<()> {
-    let next_span_idx =
-        (!condition::only_compares_values(condition)).then(|| program.constants_in_place_start());
-    translate_jump_if_not_true(program, referenced_tables, condition, not_true, resolver)?;
-    if let Some(next_span_idx) = next_span_idx {
-        program.constant_spans_invalidate_after(next_span_idx);
-    }
-    Ok(())
 }
 
 #[inline(never)]

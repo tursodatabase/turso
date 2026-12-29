@@ -89,6 +89,128 @@ expect {
     first
 }
 
+# As in SQLite, an operand of AND, OR, NOT and BETWEEN does not run if it cannot change the result.
+# Here abs(b) gives an error for the first row.
+setup rows-with-an-error {
+    CREATE TABLE e(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO e VALUES (1, 0, -9223372036854775808), (2, 1, -5), (3, 7, 9);
+}
+
+@setup rows-with-an-error
+test case-when-does-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, CASE WHEN a > 0 AND abs(b) = 5 THEN 1 ELSE 0 END, CASE WHEN a = 0 OR abs(b) = 5 THEN 1 ELSE 0 END, CASE WHEN NOT (a = 0 OR abs(b) = 5) THEN 1 ELSE 0 END FROM e;
+}
+expect {
+    1|0|1|0
+    2|1|1|0
+    3|0|0|1
+}
+
+@setup rows-with-an-error
+test case-when-does-not-run-a-bound-that-cannot-change-the-result {
+    SELECT id, CASE WHEN a BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, CASE WHEN a NOT BETWEEN 1 AND abs(b) THEN 1 ELSE 0 END, iif((a, b) BETWEEN (1, -9) AND (7, abs(b)), 1, 0) FROM e;
+}
+expect {
+    1|0|1|0
+    2|1|0|1
+    3|1|0|1
+}
+
+@setup rows-with-an-error
+test case-when-truth-test-does-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, CASE WHEN (a > 0 AND abs(b) = 5) IS TRUE THEN 1 ELSE 0 END, CASE WHEN (a = 0 OR abs(b) = 5) IS NOT FALSE THEN 1 ELSE 0 END, iif((a > 0 AND abs(b) = 5) IS NOT TRUE, 1, 0), iif((a = 0 OR abs(b) = 5) IS FALSE, 1, 0) FROM e;
+}
+expect {
+    1|0|1|1|0
+    2|1|1|0|0
+    3|0|0|1|1
+}
+
+@setup rows-with-an-error
+test iif-and-filter-do-not-run-an-operand-that-cannot-change-the-result {
+    SELECT id, iif(a > 0 AND abs(b) = 5, 'yes', 'no') FROM e;
+    SELECT count(*) FILTER (WHERE a > 0 AND abs(b) = 5), sum(id) FILTER (WHERE a = 0 OR abs(b) > 5) FROM e;
+    SELECT a > 0, count(*) FILTER (WHERE a > 0 AND abs(b) = 5) FROM e GROUP BY a > 0;
+}
+expect {
+    1|no
+    2|yes
+    3|no
+    1|4
+    0|0
+    1|1
+}
+
+test case-when-without-a-table-does-not-run-an-operand-that-cannot-change-the-result {
+    CREATE TABLE r(x);
+    INSERT INTO r VALUES (CASE WHEN 0 AND abs(-9223372036854775808) THEN 1 ELSE 2 END), (iif(1 = 1 OR abs(-9223372036854775808), 3, 4));
+    SELECT x FROM r;
+}
+expect {
+    2
+    3
+}
+
+# A NULL operand of a truth test is not true and not false.
+@setup rows
+test truth-test-of-a-null-operand {
+    SELECT id, iif(a > 5 IS TRUE, 1, 0), iif((a > 5) IS NOT TRUE, 1, 0), iif((a > 5) IS FALSE, 1, 0), iif((a > 5) IS NOT FALSE, 1, 0), iif(NOT ((a > 5 AND b IS NOT NULL) IS TRUE), 1, 0) FROM t;
+    SELECT id FROM t WHERE (a > 5) IS NOT TRUE;
+    SELECT id FROM t WHERE (a > 5 OR b = 'y') IS TRUE;
+    SELECT id FROM t WHERE ((a > 5) IS NOT FALSE) IS FALSE;
+}
+expect {
+    1|0|1|1|0|1
+    2|0|1|0|1|1
+    3|1|0|0|1|1
+    4|1|0|0|1|0
+    1
+    2
+    2
+    3
+    4
+    1
+}
+
+# An expression with a collation is a condition too.
+@setup rows
+test collate-expression-as-a-condition {
+    SELECT id, iif(b COLLATE BINARY AND a, 1, 0) FROM t;
+    SELECT id FROM t WHERE b COLLATE BINARY;
+    SELECT id FROM t WHERE NOT b COLLATE BINARY OR a IS NULL;
+    SELECT id FROM t GROUP BY id HAVING b COLLATE BINARY;
+}
+expect {
+    1|0
+    2|0
+    3|0
+    4|1
+    4
+    1
+    2
+    4
+}
+
+# RAISE() is a condition too. It runs only for a row with a > 5.
+@setup rows
+test raise-as-a-condition-in-a-trigger {
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1 WHERE NEW.a > 5 AND RAISE(ABORT, 'a is too big'); END;
+    INSERT INTO t VALUES (5, 1, 'z');
+    SELECT count(*) FROM t;
+}
+expect {
+    5
+}
+
+@setup rows
+test raise-as-a-condition-in-a-trigger-gives-the-error {
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1 WHERE NEW.a > 5 AND RAISE(ABORT, 'a is too big'); END;
+    INSERT INTO t VALUES (5, 9, 'z');
+}
+expect error {
+    a is too big
+}
+
 # As in SQLite, an AND or OR does not read a virtual column that cannot change the result. Here the
 # column g gives an error for the first row.
 test case-when-does-not-read-a-virtual-column-with-an-error {

@@ -432,8 +432,8 @@ fn translate_schema_condition_expr(
 /// Jumps to `not_true` when `condition` is false or NULL, and continues with the next instruction
 /// when it is true. This is the jump of a WHEN term, an iif() condition and a FILTER clause.
 ///
-/// As in SQLite's sqlite3ExprIfFalse(), comparisons jump directly, and their result does not go
-/// through a register.
+/// As in SQLite's sqlite3ExprIfFalse(), comparisons jump directly, and an AND or OR does not run an
+/// operand that cannot change the result.
 pub(crate) fn translate_jump_if_not_true(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -441,86 +441,21 @@ pub(crate) fn translate_jump_if_not_true(
     not_true: BranchOffset,
     resolver: &Resolver,
 ) -> Result<()> {
-    // Both operands of one comparison run in each case. With direct jumps, an AND or OR skips an
-    // operand that cannot change the result. [translate_expr] runs such an operand, so a function
-    // call in it can give an error. Thus only an AND or OR without function calls jumps directly.
-    let jumps_directly = only_compares_values(condition)
-        || match unwrap_parens(condition)? {
-            ast::Expr::Binary(_, op, _) => op.is_comparison(),
-            ast::Expr::IsNull(_)
-            | ast::Expr::NotNull(_)
-            | ast::Expr::InList { .. }
-            | ast::Expr::Between { .. } => true,
-            _ => false,
-        };
-    if let Some(referenced_tables) = referenced_tables.filter(|_| jumps_directly) {
-        let is_true = program.allocate_label();
-        translate_condition_expr(
-            program,
-            referenced_tables,
-            condition,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: is_true,
-                jump_target_when_false: not_true,
-                jump_target_when_null: not_true,
-            },
-            resolver,
-        )?;
-        program.preassign_label_to_next_insn(is_true);
-    } else {
-        let reg = program.alloc_register();
-        translate_expr(program, referenced_tables, condition, reg, resolver)?;
-        program.emit_insn(Insn::IfNot {
-            reg,
-            target_pc: not_true,
-            jump_if_null: true,
-        });
-    }
+    let is_true = program.allocate_label();
+    translate_condition_expr(
+        program,
+        referenced_tables.unwrap_or(&TableReferences::new_empty()),
+        condition,
+        ConditionMetadata {
+            jump_if_condition_is_true: false,
+            jump_target_when_true: is_true,
+            jump_target_when_false: not_true,
+            jump_target_when_null: not_true,
+        },
+        resolver,
+    )?;
+    program.preassign_label_to_next_insn(is_true);
     Ok(())
-}
-
-/// Whether `condition` only compares columns, literals and parameters, also with AND, OR and NOT.
-/// Its literals and parameters cannot give an error, so they can run before the condition. Only a
-/// virtual column can give an error. As in SQLite, an AND or OR does not read a column that cannot
-/// change its result.
-pub(super) fn only_compares_values(condition: &ast::Expr) -> bool {
-    match condition {
-        ast::Expr::Parenthesized(exprs) => exprs.len() == 1 && only_compares_values(&exprs[0]),
-        ast::Expr::Binary(lhs, ast::Operator::And | ast::Operator::Or, rhs) => {
-            only_compares_values(lhs) && only_compares_values(rhs)
-        }
-        ast::Expr::Unary(ast::UnaryOperator::Not, operand) => only_compares_values(operand),
-        ast::Expr::Binary(lhs, op, rhs) => {
-            op.is_comparison() && is_plain_value(lhs) && is_plain_value(rhs)
-        }
-        ast::Expr::IsNull(operand) | ast::Expr::NotNull(operand) => is_plain_value(operand),
-        ast::Expr::InList {
-            lhs,
-            not: _not,
-            rhs,
-        } => is_plain_value(lhs) && rhs.iter().all(|value| is_plain_value(value)),
-        ast::Expr::Between {
-            lhs,
-            not: _not,
-            start,
-            end,
-        } => is_plain_value(lhs) && is_plain_value(start) && is_plain_value(end),
-        _ => false,
-    }
-}
-
-/// Whether `expr` is a column, a literal or a parameter, also with a sign or a collation.
-fn is_plain_value(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Column { .. }
-        | ast::Expr::RowId { .. }
-        | ast::Expr::Literal(_)
-        | ast::Expr::Parameter(_) => true,
-        ast::Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand)
-        | ast::Expr::Collate(operand, _) => is_plain_value(operand),
-        _ => false,
-    }
 }
 
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
@@ -660,6 +595,46 @@ pub fn translate_condition_expr(
             },
             resolver,
         ),
+        // SQLite also codes a truth test such as `x IS NOT TRUE` as jumps on x (TK_TRUTH). If x is
+        // NULL, IS gives false and IS NOT gives true.
+        ast::Expr::Binary(operand, op @ (ast::Operator::Is | ast::Operator::IsNot), literal)
+            if truth_test_rhs(literal).is_some() =>
+        {
+            let is_not = *op == ast::Operator::IsNot;
+            let ConditionMetadata {
+                jump_if_condition_is_true,
+                jump_target_when_true,
+                jump_target_when_false,
+                jump_target_when_null: _,
+            } = condition_metadata;
+            let jump_target_when_null = if is_not {
+                jump_target_when_true
+            } else {
+                jump_target_when_false
+            };
+            // `x IS FALSE` and `x IS NOT TRUE` are true if x is false.
+            let swaps_targets = (truth_test_rhs(literal) == Some(false)) != is_not;
+            let operand_metadata = if swaps_targets {
+                ConditionMetadata {
+                    jump_if_condition_is_true: !jump_if_condition_is_true,
+                    jump_target_when_true: jump_target_when_false,
+                    jump_target_when_false: jump_target_when_true,
+                    jump_target_when_null,
+                }
+            } else {
+                ConditionMetadata {
+                    jump_target_when_null,
+                    ..condition_metadata
+                }
+            };
+            translate_condition_expr(
+                program,
+                referenced_tables,
+                operand,
+                operand_metadata,
+                resolver,
+            )
+        }
         _ => translate_leaf_condition_expr(
             program,
             referenced_tables,
@@ -876,38 +851,12 @@ fn translate_leaf_condition_expr(
                 emit_cond_jump(program, condition_metadata, result_reg);
             }
         },
-        ast::Expr::Register { .. } => {
+        ast::Expr::DoublyQualified(_, _, _) | ast::Expr::Qualified(_, _) => {
             crate::bail_parse_error!(
-                "Register in WHERE clause is currently unused. Consider removing Resolver::expr_to_reg_cache and using Expr::Register instead"
+                "DoublyQualified/Qualified should have been rewritten to Column during binding"
             );
         }
-        ast::Expr::Collate(_, _) => {
-            crate::bail_parse_error!("Collate in WHERE clause is not supported");
-        }
-        ast::Expr::DoublyQualified(_, _, _) | ast::Expr::Id(_) | ast::Expr::Qualified(_, _) => {
-            crate::bail_parse_error!(
-                "DoublyQualified/Id/Qualified should have been rewritten to Column during binding"
-            );
-        }
-        ast::Expr::Exists(_) => {
-            crate::bail_parse_error!("EXISTS in WHERE clause is not supported");
-        }
-        ast::Expr::Subquery(_) => {
-            crate::bail_parse_error!("Subquery in WHERE clause is not supported");
-        }
-        ast::Expr::InSelect { .. } => {
-            crate::bail_parse_error!("IN (...subquery) in WHERE clause is not supported");
-        }
-        ast::Expr::InTable { .. } => {
-            crate::bail_parse_error!("Table expression in WHERE clause is not supported");
-        }
-        ast::Expr::FunctionCallStar { .. } => {
-            crate::bail_parse_error!("FunctionCallStar in WHERE clause is not supported");
-        }
-        ast::Expr::Raise(_, _) => {
-            crate::bail_parse_error!("RAISE in WHERE clause is not supported");
-        }
-        ast::Expr::Between { start, end, .. } if is_plain_value(start) && is_plain_value(end) => {
+        ast::Expr::Between { .. } => {
             translate_between_condition(
                 program,
                 referenced_tables,
@@ -916,37 +865,8 @@ fn translate_leaf_condition_expr(
                 resolver,
             )?;
         }
-        // Both bounds run in each case, because one of them can give an error.
-        ast::Expr::Between { .. } => {
-            let between_result_reg = program.alloc_register();
-            translate_between_expr(
-                program,
-                Some(referenced_tables),
-                expr,
-                between_result_reg,
-                resolver,
-            )?;
-            emit_cond_jump(program, condition_metadata, between_result_reg);
-        }
-        ast::Expr::Parameter(_) => {
-            let reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
-            emit_cond_jump(program, condition_metadata, reg);
-        }
-        ast::Expr::Name(_) => {
-            crate::bail_parse_error!("Name as a direct predicate in WHERE clause is not supported");
-        }
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition_expr()")
-        }
-        // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE in conditions
-        // Delegate to translate_expr which handles these correctly with IsTrue instruction
-        ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, e2)
-            if truth_test_rhs(e2).is_some() =>
-        {
-            let reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
-            emit_cond_jump(program, condition_metadata, reg);
         }
         // Handle IS NULL/IS NOT NULL in conditions using IsNull/NotNull opcodes.
         // "a IS NULL" is parsed as Binary(a, Is, Null), but we need to use the IsNull opcode
@@ -1001,15 +921,28 @@ fn translate_leaf_condition_expr(
         ast::Expr::Unresolved(_) => {
             unreachable!("name binding replaces each unresolved node")
         }
+        // These expressions give a value, and the jump tests this value. [translate_expr] refuses
+        // the ones that are not supported.
         ast::Expr::Literal(_)
+        | ast::Expr::Parameter(_)
         | ast::Expr::Typed(_)
         | ast::Expr::Cast { .. }
+        | ast::Expr::Collate(_, _)
         | ast::Expr::FunctionCall { .. }
+        | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
-        | ast::Expr::Case { .. } => {
+        | ast::Expr::Register { .. }
+        | ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Case { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. } => {
             let reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
             emit_cond_jump(program, condition_metadata, reg);
