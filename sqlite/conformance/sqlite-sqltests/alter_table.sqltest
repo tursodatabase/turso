@@ -4236,6 +4236,47 @@ expect error {
     error in trigger g after drop column: no such column: b
 }
 
+# As in SQLite, a group of one FROM item in parentheses is that item with the
+# alias of the group, so `(t) AS k` is `t AS k`. A group of more items keeps
+# the names of its items, and its alias also names its columns.
+test alter-table-drop-column-refuses-trigger-that-names-the-column-through-the-alias-of-a-group-of-one-item {
+    CREATE TABLE t(a, b);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT k.b FROM (t) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: k.b
+}
+
+test alter-table-drop-column-refuses-trigger-that-names-the-column-through-the-alias-of-a-group-of-more-items {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(e);
+    CREATE TABLE f(c);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN SELECT k.b FROM (t JOIN w) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger g after drop column: no such column: k.b
+}
+
+test alter-table-drop-column-keeps-trigger-that-names-other-columns-through-the-alias-of-a-group {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(e);
+    CREATE TABLE f(c);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO w VALUES (3);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT k.a + 10 FROM (t) AS k; INSERT INTO log SELECT k.e FROM (t JOIN w) AS k; END;
+    ALTER TABLE t DROP COLUMN b;
+    INSERT INTO f VALUES (1);
+    SELECT * FROM log ORDER BY x;
+}
+expect {
+    3
+    11
+}
+
 # As in SQLite, only the result columns and ORDER BY can name the alias of a
 # window function. So when a name of the dropped column then names such an
 # alias in another clause, also in a subquery there, the drop fails.

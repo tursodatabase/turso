@@ -5873,15 +5873,16 @@ impl DropColumnCheck<'_> {
         }
     }
 
+    /// The names that read the columns of the FROM items of `from_clause`,
+    /// as the planner reads the groups in parentheses among them
+    /// ([super::expand::from_scope_items]). So in `FROM x, (t) AS k`, `k.a`
+    /// names the column `a` of `t`, and `t.a` names no column, as in SQLite.
     fn columns_visible_in_from(&self, from_clause: &ast::FromClause) -> Vec<String> {
-        let mut visible_columns = self.select_table_visible_columns(&from_clause.select);
-        for join in &from_clause.joins {
-            visible_columns = merge_column_lists(
-                &visible_columns,
-                &self.select_table_visible_columns(&join.table),
-            );
-        }
-        visible_columns
+        super::expand::from_scope_items(from_clause, from_clause.joins.len())
+            .iter()
+            .fold(Vec::new(), |visible, (item, _)| {
+                merge_column_lists(&visible, &self.select_table_visible_columns(item))
+            })
     }
 
     fn select_table_visible_columns(&self, select_table: &ast::SelectTable) -> Vec<String> {
@@ -5920,7 +5921,25 @@ impl DropColumnCheck<'_> {
                     None => columns,
                 }
             }
-            ast::SelectTable::Sub(from_clause, _) => self.columns_visible_in_from(from_clause),
+            // A group of more items in parentheses keeps the names of its
+            // items. As in SQLite, its alias also names its columns: in `(t
+            // JOIN w) AS k`, `t.a` and `k.a` name the column `a` of `t`.
+            ast::SelectTable::Sub(from_clause, alias) => {
+                let columns = self.columns_visible_in_from(from_clause);
+                match alias {
+                    Some(alias) => {
+                        let names = self
+                            .select_table_column_names(select_table)
+                            .unwrap_or_default();
+                        let qualifier = normalize_ident(
+                            self.resolver.schema().ident_rules(),
+                            alias.name().as_str(),
+                        );
+                        merge_column_lists(&columns, &with_qualified_names(names, &qualifier))
+                    }
+                    None => columns,
+                }
+            }
         }
     }
 
