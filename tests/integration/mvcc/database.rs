@@ -6948,6 +6948,69 @@ fn test_scan_follows_rollback_to_savepoint_ahead_of_the_scan() {
     }
 }
 
+/// A statement that stays open after the end of its transaction can read its current row
+/// again. After `ROLLBACK`, it must not get a value that the transaction wrote.
+#[test]
+fn test_open_select_reads_its_row_again_after_the_transaction() {
+    for (setup, write, end, expected) in [
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'",
+            "ROLLBACK",
+            "new|1,old|2",
+        ),
+        (
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1, 'new')",
+            "ROLLBACK",
+            "new|1,|2",
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'old')",
+            "UPDATE t SET v = 'new'",
+            "COMMIT",
+            "new|1,new|2",
+        ),
+    ] {
+        let db = MvccTestDb::new();
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE s(x)").unwrap();
+        conn.execute("INSERT INTO s VALUES (1), (2)").unwrap();
+        conn.execute(setup).unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute(write).unwrap();
+        // The outer row stays the current row for both rows of `s`.
+        let scan_sql = "SELECT t.v, s.x FROM t CROSS JOIN s";
+        assert_eq!(
+            scan_with_write_after_rows(conn, scan_sql, 1, conn, end),
+            expected,
+            "{write}; {end}"
+        );
+    }
+}
+
+/// A statement that stays open after `ROLLBACK` returns the other rows of its snapshot, also
+/// if the connection writes a new row to the table.
+#[test]
+fn test_open_select_continues_after_a_rollback_and_a_write() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    let end_and_write = "ROLLBACK; INSERT INTO t VALUES (10, 'd')";
+    assert_eq!(
+        scan_with_write_after_rows(conn, "SELECT id, v FROM t", 1, conn, end_and_write),
+        "1|a,2|b,3|c"
+    );
+    assert_eq!(get_rows(conn, "SELECT id FROM t").len(), 4);
+}
+
 /// Steps `scan_sql` on `conn` and runs `write_sql` on `writer` once the scan has
 /// returned `rows_before_write` rows. Returns the rows, with columns joined by `|`.
 fn scan_with_write_after_rows(
