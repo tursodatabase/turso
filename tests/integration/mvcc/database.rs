@@ -12056,6 +12056,47 @@ fn test_nextval_inner_tx_retry_keeps_outer_concurrent_tx_committable() {
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
 
+/// A nextval() that conflicts with another write transaction repeats only the
+/// allocation. A retry that starts the statement again returns the first rows
+/// a second time.
+#[test]
+fn test_nextval_retry_does_not_restart_the_statement() {
+    let db = MvccTestDbNoConn::new();
+    let conn = db.connect();
+    let blocker = db.connect();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let mut select = conn.prepare("SELECT x, nextval('s') FROM t").unwrap();
+    let mut rows = Vec::new();
+    let mut blocked = false;
+    loop {
+        match select.step().unwrap() {
+            StepResult::Row => {
+                rows.push(select.row().unwrap().get::<i64>(0).unwrap());
+                if rows.len() == 1 {
+                    blocker.execute("BEGIN IMMEDIATE").unwrap();
+                }
+            }
+            StepResult::Busy => {
+                blocked = true;
+                blocker.execute("COMMIT").unwrap();
+            }
+            StepResult::IO | StepResult::Yield => conn.get_pager().io.step().unwrap(),
+            StepResult::Done => break,
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+    drop(select);
+    conn.execute("COMMIT").unwrap();
+
+    assert!(blocked, "nextval must conflict with the other transaction");
+    assert_eq!(rows, vec![1, 2, 3]);
+}
+
 #[test]
 fn test_sequence_write_conflict_rolls_back_outer_tx_and_rejects_commit() {
     let db = MvccTestDbNoConn::new();
