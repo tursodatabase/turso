@@ -1243,7 +1243,7 @@ pub struct ProgramState {
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
     /// Excludes new root statements while an explicit checkpoint is suspended.
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
-    pub parameters: Vec<Value>,
+    pub(crate) parameters: Vec<Value>,
     commit_state: CommitState,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
