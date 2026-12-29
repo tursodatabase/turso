@@ -735,6 +735,31 @@ impl PostgresDialect {
                         column_types: None,
                     },
                 )?;
+                // The CHECKs of a row are done in the order of their names, as in
+                // PostgreSQL. A table that the rows of the catalog make has the
+                // same order.
+                table.check_constraints.sort_by(|a, b| a.name.cmp(&b.name));
+                // PostgreSQL does not keep if a CHECK was written with a column
+                // or after the columns. DROP COLUMN drops a CHECK with the column
+                // that it uses. So a CHECK belongs to a column when it uses only
+                // that column, as its row of pg_constraint says with `conkey`.
+                let positions = ColumnNumbers::of_new_relation(table.columns().len());
+                let owners: Vec<Option<String>> = table
+                    .check_constraints
+                    .iter()
+                    .map(
+                        |check| match check_column_numbers(&check.expr, &table, &positions)[..] {
+                            [only] => {
+                                let position = positions.position(only)?;
+                                Some(table.columns()[position].name.clone())
+                            }
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                for (check, owner) in table.check_constraints.iter_mut().zip(owners) {
+                    check.column = owner;
+                }
                 // ALTER TABLE edits this text, not a print of the table.
                 table.dialect_sql = Some(sql.into());
                 Ok(table)
