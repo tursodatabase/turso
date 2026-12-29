@@ -1440,8 +1440,10 @@ pub(super) fn sequence_namespace(
 /// Translates `ALTER SEQUENCE name OWNED BY table.column`, or `OWNED BY
 /// NONE`: the dialect records which table the sequence belongs to in its
 /// own schema state, as PostgreSQL does for a `serial` column's sequence.
-/// The table must be in the sequence's namespace, have the column, and have
-/// the sequence's owner.
+/// The table must have the sequence's owner, be in the sequence's namespace
+/// and have the column. The checks run in the order of PostgreSQL's
+/// `process_owned_by`, so a statement that fails two of them gets
+/// PostgreSQL's error.
 pub(super) fn translate_alter_sequence_owned_by(
     seq_name: &ast::QualifiedName,
     owner: Option<&(ast::QualifiedName, ast::Name)>,
@@ -1455,9 +1457,6 @@ pub(super) fn translate_alter_sequence_owned_by(
             name: normalized_name,
         });
     };
-    if is_identity_sequence(resolver, namespace, &normalized_name) {
-        bail_error!(NotSupported, "cannot change ownership of identity sequence");
-    }
     let owner_column = match owner {
         Some((table_name, column)) => {
             let normalized_table =
@@ -1476,13 +1475,20 @@ pub(super) fn translate_alter_sequence_owned_by(
                     "relation \"{normalized_table}\" does not exist"
                 );
             };
+            let dialect = &resolver.catalog.dialect;
+            let sequence_owner = resolver.with_schema(namespace.database_id, |schema| {
+                dialect.relation_owner(schema, namespace.id, &normalized_name)
+            });
+            let table_owner = resolver.with_schema(table_namespace.database_id, |schema| {
+                dialect.relation_owner(schema, table_namespace.id, &normalized_table)
+            });
+            if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
+                return Err(dialect.refusal_error(Refusal::SequenceNotOwnedByOwnerOfTable));
+            }
             if table_namespace.database_id != namespace.database_id
                 || table_namespace.id != namespace.id
             {
-                return Err(resolver
-                    .catalog
-                    .dialect
-                    .refusal_error(Refusal::SequenceNotInSchemaOfTable));
+                return Err(dialect.refusal_error(Refusal::SequenceNotInSchemaOfTable));
             }
             let Some(column_name) = table
                 .get_column(column.as_str())
@@ -1494,17 +1500,6 @@ pub(super) fn translate_alter_sequence_owned_by(
                     column.as_str()
                 );
             };
-            let dialect = &resolver.catalog.dialect;
-            let (sequence_owner, table_owner) =
-                resolver.with_schema(namespace.database_id, |schema| {
-                    (
-                        dialect.relation_owner(schema, namespace.id, &normalized_name),
-                        dialect.relation_owner(schema, namespace.id, &normalized_table),
-                    )
-                });
-            if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
-                return Err(dialect.refusal_error(Refusal::SequenceNotOwnedByOwnerOfTable));
-            }
             Some(OwnerColumn {
                 table: normalized_table,
                 column: column_name,
@@ -1512,6 +1507,9 @@ pub(super) fn translate_alter_sequence_owned_by(
         }
         None => None,
     };
+    if is_identity_sequence(resolver, namespace, &normalized_name) {
+        bail_error!(NotSupported, "cannot change ownership of identity sequence");
+    }
     let cmd_context = CmdContext::new(connection, resolver, namespace.database_id);
     resolver.catalog.dialect.catalog().emit_access(
         program,

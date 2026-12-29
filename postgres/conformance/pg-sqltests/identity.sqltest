@@ -661,6 +661,38 @@ expect error {
     cannot change ownership of identity sequence
 }
 
+test alter-sequence-owned-by-a-missing-table-on-an-identity-sequence {
+    DROP TABLE IF EXISTS zz_own_missing;
+    CREATE TABLE zz_own_missing (id int GENERATED ALWAYS AS IDENTITY, v int);
+    ALTER SEQUENCE zz_own_missing_id_seq OWNED BY zz_own_no_such_table.v;
+}
+@sqlstate 42P01
+expect error {
+    relation "zz_own_no_such_table" does not exist
+}
+
+test alter-sequence-owned-by-a-missing-column-on-an-identity-sequence {
+    DROP TABLE IF EXISTS zz_own_nocol;
+    CREATE TABLE zz_own_nocol (id int GENERATED ALWAYS AS IDENTITY, v int);
+    ALTER SEQUENCE zz_own_nocol_id_seq OWNED BY zz_own_nocol.no_such_column;
+}
+@sqlstate 42703
+expect error {
+    column "no_such_column" of relation "zz_own_nocol" does not exist
+}
+
+test alter-sequence-owned-by-a-table-of-another-schema-on-an-identity-sequence {
+    DROP TABLE IF EXISTS zz_own_schema;
+    CREATE SCHEMA zz_own_schema_ns;
+    CREATE TABLE zz_own_schema (id int GENERATED ALWAYS AS IDENTITY, v int);
+    CREATE TABLE zz_own_schema_ns.t (v int);
+    ALTER SEQUENCE zz_own_schema_id_seq OWNED BY zz_own_schema_ns.t.v;
+}
+@sqlstate 55000
+expect error {
+    sequence must be in same schema as table it is linked to
+}
+
 test identity-rejects-an-as-option {
     DROP TABLE IF EXISTS zz_opt_as;
     CREATE TABLE zz_opt_as (id smallint GENERATED ALWAYS AS IDENTITY (AS bigint MAXVALUE 100000));

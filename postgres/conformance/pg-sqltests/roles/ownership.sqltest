@@ -513,6 +513,31 @@ expect error {
     sequence must have same owner as table it is linked to
 }
 
+test owned-by-checks-the-owner-before-the-column {
+    CREATE ROLE ro_owner_first;
+    CREATE SEQUENCE ro_owner_first_seq;
+    CREATE TABLE ro_owner_first_t (a int);
+    ALTER TABLE ro_owner_first_t OWNER TO ro_owner_first;
+    ALTER SEQUENCE ro_owner_first_seq OWNED BY ro_owner_first_t.no_such_column;
+}
+@sqlstate 55000
+expect error {
+    sequence must have same owner as table it is linked to
+}
+
+test owned-by-checks-the-owner-before-the-schema {
+    CREATE ROLE ro_owner_schema;
+    CREATE SCHEMA ro_owner_schema_ns;
+    CREATE SEQUENCE ro_owner_schema_seq;
+    CREATE TABLE ro_owner_schema_ns.t (a int);
+    ALTER TABLE ro_owner_schema_ns.t OWNER TO ro_owner_schema;
+    ALTER SEQUENCE ro_owner_schema_seq OWNED BY ro_owner_schema_ns.t.a;
+}
+@sqlstate 55000
+expect error {
+    sequence must have same owner as table it is linked to
+}
+
 test owned-by-a-missing-table-is-an-error {
     CREATE SEQUENCE ro_orphan_seq;
     ALTER SEQUENCE ro_orphan_seq OWNED BY ro_no_such_table.a;
