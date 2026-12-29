@@ -12517,19 +12517,12 @@ fn new_rowid_inner(
     const MAX_ROWID: i64 = i64::MAX;
     const MAX_ATTEMPTS: u32 = 100;
     let has_mv_store = state.mv_store(connection).is_some();
-    if !has_mv_store && state.active_op_state.is_idle() {
-        let cursor = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
-        let new_rowid = cursor
-            .downcast_mut::<BTreeCursor>()
-            .and_then(BTreeCursor::rowid_after_last_row_of_current_page);
-        if let Some(new_rowid) = new_rowid {
-            if *prev_largest_reg > 0 {
-                state.registers.set_int(*prev_largest_reg, new_rowid - 1);
-            }
-            state.registers.set_int(*rowid_reg, new_rowid);
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
+    if !has_mv_store
+        && state.active_op_state.is_idle()
+        && set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg)
+    {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
     }
     loop {
         match *state.active_op_state.new_rowid() {
@@ -12593,6 +12586,11 @@ fn new_rowid_inner(
                     let cursor = state.get_cursor(*cursor);
                     let cursor = cursor.as_btree_mut();
                     return_if_io!(state, cursor.seek_to_last());
+                }
+                if set_rowid_after_last_row(state, *cursor, *rowid_reg, *prev_largest_reg) {
+                    state.active_op_state.clear();
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
                 }
                 if mvcc_already_initialized {
                     *state.active_op_state.new_rowid() = OpNewRowidState::GoNext;
@@ -12743,6 +12741,31 @@ fn new_rowid_inner(
             }
         }
     }
+}
+
+/// Sets the registers of a `NewRowid` instruction, if its cursor is a B-tree cursor on the last page
+/// of the table. The cursor then is after the last row. Returns whether it did this.
+#[inline(always)]
+fn set_rowid_after_last_row(
+    state: &mut ProgramState,
+    cursor: usize,
+    rowid_reg: usize,
+    prev_largest_reg: usize,
+) -> bool {
+    // In MVCC mode, an ephemeral table and an attached database without MVCC have a B-tree
+    // cursor too. Such a cursor gets its new rowid as without MVCC.
+    let cursor = state.get_cursor(cursor).as_btree_mut() as &mut dyn Any;
+    let Some(new_rowid) = cursor
+        .downcast_mut::<BTreeCursor>()
+        .and_then(BTreeCursor::rowid_after_last_row_of_current_page)
+    else {
+        return false;
+    };
+    if prev_largest_reg > 0 {
+        state.registers.set_int(prev_largest_reg, new_rowid - 1);
+    }
+    state.registers.set_int(rowid_reg, new_rowid);
+    true
 }
 
 #[inline]
