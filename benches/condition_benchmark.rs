@@ -1,11 +1,12 @@
-//! SELECT statements that test a condition for each row of a table scan.
+//! SELECT statements that scan a table of 5,000 rows.
 //!
-//! No other benchmark measures these conditions: a comparison in CASE, iif() and FILTER, a
-//! long IN list on a column without an index, and LIKE with text that is not ASCII. One more
-//! statement reads several columns of each row in MVCC mode.
+//! Seven benchmarks test a condition for each row: a comparison in CASE, iif() or FILTER, an IN
+//! list on a column without an index, or LIKE with text that is not ASCII. One benchmark reads
+//! four columns of each row in MVCC mode. No other benchmark that CodSpeed runs measures these
+//! statements.
 //!
-//! Each measurement executes one prepared statement on a database on `MemoryIO` with
-//! 5,000 rows. The setup is not measured.
+//! Each measurement executes one prepared statement on a database on `MemoryIO`. The setup is not
+//! measured.
 //!
 //! Run:  cargo bench -p turso_benches --bench condition_benchmark
 
