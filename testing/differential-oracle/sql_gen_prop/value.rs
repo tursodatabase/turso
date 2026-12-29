@@ -18,9 +18,9 @@ pub struct ValueProfile {
     /// Maximum length for generated text values.
     pub text_max_length: usize,
     /// Maximum size for generated blob values.
-    pub blob_max_size: usize,
+    pub(crate) blob_max_size: usize,
     /// Pattern for text generation (regex pattern).
-    pub text_pattern: String,
+    text_pattern: String,
 }
 
 impl Default for ValueProfile {
@@ -35,7 +35,7 @@ impl Default for ValueProfile {
 
 impl ValueProfile {
     /// Builder method to create a profile with minimal value sizes (for faster tests).
-    pub fn minimal(self) -> Self {
+    pub(crate) fn minimal(self) -> Self {
         Self {
             text_max_length: 10,
             blob_max_size: 10,
@@ -44,7 +44,7 @@ impl ValueProfile {
     }
 
     /// Builder method to create a profile with large value sizes.
-    pub fn large(self) -> Self {
+    pub(crate) fn large(self) -> Self {
         Self {
             text_max_length: 1000,
             blob_max_size: 1000,
@@ -125,7 +125,7 @@ fn canonical_real_bits(value: f64) -> u64 {
 
 impl SqlValue {
     /// Returns the data type of this value.
-    pub fn data_type(&self) -> DataType {
+    pub(crate) fn data_type(&self) -> DataType {
         match self {
             SqlValue::Integer(_) => DataType::Integer,
             SqlValue::Real(_) => DataType::Real,

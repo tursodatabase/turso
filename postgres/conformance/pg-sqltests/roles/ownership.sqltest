@@ -163,10 +163,6 @@ test role-without-privileges-cannot-write-pg-description {
 expect error {
     permission denied for table pg_description
 }
-@sqlstate 42501
-expect @tursopg error {
-    cannot insert into pg_catalog table "pg_description"
-}
 
 test relowner-is-the-creating-role {
     CREATE TABLE ro_created (x int);

@@ -6,11 +6,9 @@ use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, FIRST_UNPINNED_OBJECT_ID};
 use crate::functions::call::Call;
 use crate::functions::datum;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![pg_relation_is_publishable];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `pg_relation_is_publishable(regclass)`: whether a publication can hold
 /// the relation. NULL when no relation has the oid.

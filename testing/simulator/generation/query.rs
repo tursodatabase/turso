@@ -222,7 +222,7 @@ fn random_setval<R: rand::Rng + ?Sized>(
 /// Possible queries that can be generated given the table state
 ///
 /// Does not take into account transactional statements
-pub const fn possible_queries(tables: &[Table]) -> &'static [QueryDiscriminants] {
+pub(super) const fn possible_queries(tables: &[Table]) -> &'static [QueryDiscriminants] {
     if tables.is_empty() {
         &[
             QueryDiscriminants::Select,

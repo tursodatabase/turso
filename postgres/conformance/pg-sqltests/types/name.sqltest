@@ -65,6 +65,14 @@ expect {
     t|t
 }
 
+# PostgreSQL gives a slice of a name the type name, which is a fixed-length
+# array, and its executor refuses such a slice.
+test a-slice-of-a-name-is-refused {
+    SELECT n[1:2] FROM (SELECT 'ab'::name AS n) s;
+}
+@sqlstate 0A000
+expect error {}
+
 test two-subscripts-of-a-name-array-are-not-a-name-subscript {
     SELECT ('{ab,cd}'::name[])[1][1] IS NULL, (ARRAY['ab'::name])[1][0] IS NULL;
 }

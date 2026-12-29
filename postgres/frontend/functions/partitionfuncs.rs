@@ -9,11 +9,9 @@ use turso_pg_catalog::Oid;
 use crate::functions::call::Call;
 use crate::functions::error::{ereport, ERRCODE_FEATURE_NOT_SUPPORTED};
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
-pub(super) const PORTS: &[Port] = ports![];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![pg_partition_ancestors];
+pub(super) const PORTS: &[Port] = ports![; set: pg_partition_ancestors];
 
 /// `check_rel_can_be_partition`: whether the relation `relid` exists and
 /// can be in a tree of partitions.

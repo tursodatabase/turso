@@ -953,7 +953,7 @@ fn parse_time_of_day_ms(z: &str) -> Option<i64> {
 /// Runs the date and time function `func`. Also returns whether the call read
 /// the clock or the local time zone, which SQLite's sqlite3NotPureFunc refuses
 /// in a CHECK constraint, an index or a generated column.
-pub fn exec_date_time_function<I, E, V>(
+pub(super) fn exec_date_time_function<I, E, V>(
     func: &ScalarFunc,
     clock: &dyn Clock,
     values: I,
@@ -978,7 +978,7 @@ where
 }
 
 #[cfg(any(test, feature = "fuzz", feature = "bench"))]
-pub fn exec_datetime_general<I, E, V>(clock: &dyn Clock, values: I, func_type: &str) -> Value
+fn exec_datetime_general<I, E, V>(clock: &dyn Clock, values: I, func_type: &str) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,

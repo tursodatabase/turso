@@ -75,12 +75,7 @@ fn sample(data_type: DataType) -> String {
         DataType::Real => "CAST(2.5 AS double precision)".to_string(),
         DataType::Text => "'abc'".to_string(),
         DataType::Boolean => "TRUE".to_string(),
-        DataType::Blob
-        | DataType::Null
-        | DataType::Any
-        | DataType::IntegerArray
-        | DataType::RealArray
-        | DataType::TextArray => {
+        DataType::Blob | DataType::Null | DataType::Any => {
             panic!("the PostgreSQL dialect does not generate {data_type:?}")
         }
     }

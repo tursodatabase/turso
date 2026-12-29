@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-pub type TableRef = Rc<Table>;
-pub type IndexRef = Rc<Index>;
-pub type ViewRef = Rc<View>;
-pub type TriggerRef = Rc<Trigger>;
+pub(crate) type TableRef = Rc<Table>;
+type IndexRef = Rc<Index>;
+type ViewRef = Rc<View>;
+type TriggerRef = Rc<Trigger>;
 
 /// SQL data types supported by the generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,13 +36,13 @@ impl fmt::Display for DataType {
 /// A column definition for table schemas and CREATE TABLE statements.
 #[derive(Debug, Clone, Serialize)]
 pub struct ColumnDef {
-    pub name: String,
-    pub data_type: DataType,
-    pub nullable: bool,
-    pub primary_key: bool,
-    pub unique: bool,
-    pub default: Option<String>,
-    pub check_constraint: Option<String>,
+    pub(crate) name: String,
+    pub(crate) data_type: DataType,
+    pub(crate) nullable: bool,
+    pub(crate) primary_key: bool,
+    pub(crate) unique: bool,
+    pub(crate) default: Option<String>,
+    pub(crate) check_constraint: Option<String>,
 }
 
 impl ColumnDef {
@@ -116,13 +116,13 @@ impl fmt::Display for ColumnDef {
 /// A table schema definition.
 #[derive(Debug, Clone, Serialize)]
 pub struct Table {
-    pub name: String,
-    pub columns: Vec<ColumnDef>,
+    pub(crate) name: String,
+    pub(crate) columns: Vec<ColumnDef>,
     /// The database this table belongs to (e.g. "temp" or "aux").
     /// `None` means the main database.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
-    pub strict: bool,
+    pub(crate) database: Option<String>,
+    pub(crate) strict: bool,
 }
 
 impl Table {
@@ -145,14 +145,14 @@ impl Table {
     }
 
     /// Returns the qualified table name (e.g. "aux.t1" or just "t1").
-    pub fn qualified_name(&self) -> String {
+    pub(crate) fn qualified_name(&self) -> String {
         match &self.database {
             Some(db) => format!("{}.{}", db, self.name),
             None => self.name.clone(),
         }
     }
 
-    pub fn unqualified_name(&self) -> &str {
+    pub(crate) fn unqualified_name(&self) -> &str {
         &self.name
     }
 
@@ -163,14 +163,14 @@ impl Table {
     }
 
     /// Returns columns that can be used in WHERE clauses (non-blob types).
-    pub fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
+    pub(crate) fn filterable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
         self.columns
             .iter()
             .filter(|c| c.data_type != DataType::Blob)
     }
 
     /// Returns columns that can be updated (non-primary key).
-    pub fn updatable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
+    pub(crate) fn updatable_columns(&self) -> impl Iterator<Item = &ColumnDef> {
         self.columns.iter().filter(|c| !c.primary_key)
     }
 }
@@ -178,12 +178,12 @@ impl Table {
 /// An index definition in a schema.
 #[derive(Debug, Clone, Serialize)]
 pub struct Index {
-    pub name: String,
-    pub table_name: String,
-    pub columns: Vec<String>,
-    pub unique: bool,
+    pub(crate) name: String,
+    table_name: String,
+    columns: Vec<String>,
+    unique: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    database: Option<String>,
 }
 
 impl Index {
@@ -211,7 +211,7 @@ impl Index {
         self
     }
 
-    pub fn qualified_name(&self) -> String {
+    pub(crate) fn qualified_name(&self) -> String {
         match &self.database {
             Some(db) => format!("{}.{}", db, self.name),
             None => self.name.clone(),
@@ -222,9 +222,9 @@ impl Index {
 /// A view definition in a schema.
 #[derive(Debug, Clone, Serialize)]
 pub struct View {
-    pub name: String,
+    pub(crate) name: String,
     /// The SELECT statement that defines the view.
-    pub select_sql: String,
+    select_sql: String,
 }
 
 impl View {
@@ -239,9 +239,9 @@ impl View {
 /// A trigger definition in a schema.
 #[derive(Debug, Clone, Serialize)]
 pub struct Trigger {
-    pub name: String,
-    pub table_name: String,
-    pub database: Option<String>,
+    pub(crate) name: String,
+    table_name: String,
+    database: Option<String>,
 }
 
 impl Trigger {
@@ -326,13 +326,13 @@ impl SchemaBuilder {
 #[derive(Debug, Clone, Serialize)]
 pub struct Schema {
     pub tables: Rc<Vec<TableRef>>,
-    pub indexes: Rc<Vec<IndexRef>>,
-    pub views: Rc<Vec<ViewRef>>,
-    pub triggers: Rc<Vec<TriggerRef>>,
+    pub(crate) indexes: Rc<Vec<IndexRef>>,
+    pub(crate) views: Rc<Vec<ViewRef>>,
+    pub(crate) triggers: Rc<Vec<TriggerRef>>,
     /// Names of attached databases (e.g. ["aux"]).
     /// Empty means only the main database is available.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub attached_databases: Vec<String>,
+    pub(crate) attached_databases: Vec<String>,
 }
 
 impl Default for Schema {
@@ -343,11 +343,11 @@ impl Default for Schema {
 
 impl Schema {
     /// Returns all table names in the schema.
-    pub fn table_names(&self) -> HashSet<String> {
+    pub(crate) fn table_names(&self) -> HashSet<String> {
         self.tables.iter().map(|t| t.name.clone()).collect()
     }
 
-    pub fn table_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
+    pub(crate) fn table_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
         self.tables
             .iter()
             .filter(|t| t.database.as_deref() == database)
@@ -360,7 +360,7 @@ impl Schema {
         self.indexes.iter().map(|i| i.name.clone()).collect()
     }
 
-    pub fn index_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
+    pub(crate) fn index_names_in_database(&self, database: Option<&str>) -> HashSet<String> {
         self.indexes
             .iter()
             .filter(|i| i.database.as_deref() == database)
@@ -369,7 +369,7 @@ impl Schema {
     }
 
     /// Returns all view names in the schema.
-    pub fn view_names(&self) -> HashSet<String> {
+    pub(crate) fn view_names(&self) -> HashSet<String> {
         self.views.iter().map(|v| v.name.clone()).collect()
     }
 
@@ -392,7 +392,7 @@ impl Schema {
     }
 
     /// Returns all trigger names in the schema.
-    pub fn trigger_names(&self) -> HashSet<String> {
+    pub(crate) fn trigger_names(&self) -> HashSet<String> {
         self.triggers.iter().map(|t| t.name.clone()).collect()
     }
 

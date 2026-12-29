@@ -56,6 +56,7 @@ mod seek;
 
 use body::emit_unmatched_row_conditions_and_loop;
 pub(crate) use body::LoopBodyEmitter;
+pub(super) use close::emit_null_rows;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
 use in_seek::{
@@ -65,51 +66,51 @@ use in_seek::{
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
-use seek::{encode_seek_keys_for_custom_types, InValuesSkip, SeekEmitter};
+use seek::{InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]
-pub struct LeftJoinMetadata {
-    pub reg_match_flag: usize,
-    pub label_match_flag_set_true: BranchOffset,
-    pub label_match_flag_check_value: BranchOffset,
+pub(super) struct LeftJoinMetadata {
+    reg_match_flag: usize,
+    label_match_flag_set_true: BranchOffset,
+    label_match_flag_check_value: BranchOffset,
 }
 
 #[derive(Debug, Clone)]
 /// State shared by the main join loop and the unmatched-right-row pass.
-pub struct RightJoinMetadata {
+pub(super) struct RightJoinMetadata {
     /// Ephemeral index that stores the key of each matched right-side row.
-    pub matched_rows_cursor_id: CursorID,
+    matched_rows_cursor_id: CursorID,
     /// First register of the current right-side row's key.
-    pub key_start_reg: usize,
+    key_start_reg: usize,
     /// Primary key column positions of a WITHOUT ROWID right table. The key
     /// is these columns, or the rowid when this is `None`.
-    pub primary_key_columns: Option<Vec<usize>>,
+    primary_key_columns: Option<Vec<usize>>,
     /// Return-address register for the shared result-row subroutine.
-    pub return_reg: usize,
+    return_reg: usize,
     /// Entry label for the result-row subroutine.
-    pub body_label: BranchOffset,
+    body_label: BranchOffset,
     /// Label that returns from the result-row subroutine to the main loop.
-    pub return_label: BranchOffset,
+    return_label: BranchOffset,
 }
 
 impl RightJoinMetadata {
-    pub fn key_len(&self) -> usize {
+    fn key_len(&self) -> usize {
         self.primary_key_columns.as_ref().map_or(1, Vec::len)
     }
 }
 
 #[derive(Debug)]
-pub struct SemiAntiJoinMetadata {
-    pub label_body: BranchOffset,
-    pub label_next_outer: BranchOffset,
-    pub outer_table_idx: usize,
+pub(super) struct SemiAntiJoinMetadata {
+    label_body: BranchOffset,
+    label_next_outer: BranchOffset,
+    outer_table_idx: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct LoopLabels {
-    pub loop_start: BranchOffset,
+    loop_start: BranchOffset,
     pub next: BranchOffset,
-    pub loop_end: BranchOffset,
+    loop_end: BranchOffset,
 }
 
 impl LoopLabels {

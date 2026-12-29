@@ -9,7 +9,7 @@ use std::{
 };
 use turso::{Builder, Database, Value};
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     // One OS thread per connection, each with its own single-threaded tokio
     // runtime. A shared multi-thread runtime does not work here: with the
     // syscall IO backend nothing in a transaction ever yields, so a task

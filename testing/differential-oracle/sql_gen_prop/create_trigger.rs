@@ -23,9 +23,9 @@ use crate::{DeleteStatement, InsertStatement, SelectStatement, StatementProfile,
 #[derive(Debug, Clone)]
 pub struct CreateTriggerContext<'a> {
     /// The table to create triggers on.
-    pub table: &'a TableRef,
+    table: &'a TableRef,
     /// The schema containing the table.
-    pub schema: &'a Schema,
+    schema: &'a Schema,
 }
 
 /// Trigger timing (when the trigger fires relative to the event).
@@ -77,7 +77,7 @@ pub enum CreateTriggerKind {
 
 impl CreateTriggerKind {
     /// Returns the timing for this trigger kind.
-    pub fn timing(&self) -> TriggerTiming {
+    fn timing(&self) -> TriggerTiming {
         match self {
             CreateTriggerKind::BeforeInsert
             | CreateTriggerKind::BeforeUpdate
@@ -89,7 +89,7 @@ impl CreateTriggerKind {
     }
 
     /// Returns the event for this trigger kind.
-    pub fn event(&self) -> TriggerEvent {
+    fn event(&self) -> TriggerEvent {
         match self {
             CreateTriggerKind::BeforeInsert | CreateTriggerKind::AfterInsert => {
                 TriggerEvent::Insert
@@ -145,12 +145,12 @@ impl SqlGeneratorKind for CreateTriggerKind {
 /// trigger type. A weight of 0 disables that trigger type entirely.
 #[derive(Debug, Clone)]
 pub struct CreateTriggerOpWeights {
-    pub before_insert: u32,
-    pub before_update: u32,
-    pub before_delete: u32,
-    pub after_insert: u32,
-    pub after_update: u32,
-    pub after_delete: u32,
+    before_insert: u32,
+    before_update: u32,
+    before_delete: u32,
+    after_insert: u32,
+    after_update: u32,
+    after_delete: u32,
 }
 
 impl Default for CreateTriggerOpWeights {
@@ -216,7 +216,7 @@ impl CreateTriggerOpWeights {
     }
 
     /// Returns the total weight (sum of all weights).
-    pub fn total_weight(&self) -> u32 {
+    fn total_weight(&self) -> u32 {
         self.before_insert
             + self.before_update
             + self.before_delete
@@ -231,7 +231,7 @@ impl CreateTriggerOpWeights {
     }
 
     /// Returns the weight for a given trigger kind.
-    pub fn weight_for(&self, kind: CreateTriggerKind) -> u32 {
+    fn weight_for(&self, kind: CreateTriggerKind) -> u32 {
         match kind {
             CreateTriggerKind::BeforeInsert => self.before_insert,
             CreateTriggerKind::BeforeUpdate => self.before_update,
@@ -243,7 +243,7 @@ impl CreateTriggerOpWeights {
     }
 
     /// Returns an iterator over all trigger kinds with weight > 0.
-    pub fn enabled_operations(&self) -> impl Iterator<Item = (CreateTriggerKind, u32)> + '_ {
+    fn enabled_operations(&self) -> impl Iterator<Item = (CreateTriggerKind, u32)> + '_ {
         CreateTriggerKind::iter()
             .map(|kind| (kind, self.weight_for(kind)))
             .filter(|(_, w)| *w > 0)
@@ -258,7 +258,7 @@ impl CreateTriggerOpWeights {
 #[derive(Debug, Clone)]
 pub struct CreateTriggerProfile {
     /// Operation weights for trigger types.
-    pub op_weights: CreateTriggerOpWeights,
+    op_weights: CreateTriggerOpWeights,
     /// Range for number of statements in trigger body.
     pub body_statement_count_range: std::ops::RangeInclusive<usize>,
 }
@@ -290,7 +290,7 @@ impl CreateTriggerProfile {
 }
 
 #[derive(Debug, Clone)]
-pub enum TriggerSqlStatement {
+enum TriggerSqlStatement {
     Select(SelectStatement),
     Insert(InsertStatement),
     Update(UpdateStatement),
@@ -312,25 +312,25 @@ impl Display for TriggerSqlStatement {
 #[derive(Debug, Clone)]
 pub struct CreateTriggerStatement {
     /// Trigger name.
-    pub name: String,
+    name: String,
     /// Whether to use IF NOT EXISTS.
-    pub if_not_exists: bool,
+    if_not_exists: bool,
     /// Whether this is a `CREATE TEMP TRIGGER`. TEMP triggers live in
     /// the temp schema regardless of any qualifier on the trigger
     /// name, and are the only way to target a temp table's name from
     /// a trigger (ordinary CREATE TRIGGER can't say `ON temp.t`).
-    pub temporary: bool,
+    temporary: bool,
     /// When the trigger fires (BEFORE, AFTER).
-    pub timing: TriggerTiming,
+    timing: TriggerTiming,
     /// What event fires the trigger (INSERT, UPDATE, DELETE).
-    pub event: TriggerEvent,
+    event: TriggerEvent,
     /// Table name the trigger is on. **Must be unqualified.** SQLite's
     /// grammar does not accept `CREATE TRIGGER ... ON temp.t`; the
     /// qualifier belongs on the trigger NAME or is implied by
     /// `CREATE TEMP TRIGGER`.
-    pub table_name: String,
+    table_name: String,
     /// The trigger body (SQL statements).
-    pub body: Vec<TriggerSqlStatement>,
+    body: Vec<TriggerSqlStatement>,
 }
 
 impl fmt::Display for CreateTriggerStatement {

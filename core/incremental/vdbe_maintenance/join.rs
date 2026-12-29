@@ -18,6 +18,7 @@ use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result};
+use compact_str::CompactString;
 
 const JOIN_ARITY: usize = 2;
 
@@ -812,7 +813,7 @@ pub(super) fn emit_semi_or_anti_join(
         key_reg: row_reg,
         record_reg: state_record_reg,
         flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-        table_name: state_name.clone(),
+        table_name: state_name.as_str().into(),
     });
     program.emit_insn(Insn::Goto {
         target_pc: visit_next,
@@ -825,7 +826,7 @@ pub(super) fn emit_semi_or_anti_join(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: state_cursor,
-        table_name: state_name,
+        table_name: state_name.into(),
         is_part_of_update: true,
     });
     program.preassign_label_to_next_insn(visit_next);
@@ -844,7 +845,9 @@ pub(super) fn emit_semi_or_anti_join(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!("materialized view {view_name} semi or anti join state is corrupted"),
+        description: compact_str::format_compact!(
+            "materialized view {view_name} semi or anti join state is corrupted"
+        ),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
@@ -924,7 +927,7 @@ fn emit_add_change_subroutine(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: String::new(),
+        table_name: CompactString::default(),
     });
     program.emit_insn(Insn::Return {
         return_reg,

@@ -1,0 +1,134 @@
+@database :memory:
+
+# The defaults that INSERT stores in the columns it does not name.
+
+test default-values-constant-and-expression {
+    CREATE TABLE d(a INTEGER DEFAULT 5, b TEXT DEFAULT ('x'||'y'), c);
+    INSERT INTO d DEFAULT VALUES;
+    SELECT a, b, c IS NULL FROM d;
+}
+expect {
+    5|xy|1
+}
+
+test omitted-columns-take-defaults {
+    CREATE TABLE d(a INTEGER DEFAULT 5, b TEXT DEFAULT ('x'||'y'), c);
+    INSERT INTO d(c) VALUES (7), (8);
+    SELECT * FROM d ORDER BY c;
+}
+expect {
+    5|xy|7
+    5|xy|8
+}
+
+test insert-select-omitted-columns-take-defaults {
+    CREATE TABLE d(a INTEGER DEFAULT 5, b TEXT DEFAULT ('x'||'y'), c);
+    INSERT INTO d(c) SELECT 1 UNION ALL SELECT 2;
+    SELECT * FROM d ORDER BY c;
+}
+expect {
+    5|xy|1
+    5|xy|2
+}
+
+test generated-column-reads-default-of-omitted-column {
+    CREATE TABLE g(a INTEGER DEFAULT 3, b AS (a*2), c);
+    INSERT INTO g(c) VALUES (1);
+    SELECT * FROM g;
+}
+expect {
+    3|6|1
+}
+
+test stored-generated-column-reads-default-of-omitted-column {
+    CREATE TABLE g(a INTEGER DEFAULT 3, b AS (a*2) STORED, c);
+    INSERT INTO g(c) VALUES (9);
+    SELECT * FROM g;
+}
+expect {
+    3|6|9
+}
+
+test non-constant-default-is-computed-for-each-row {
+    CREATE TABLE r(a DEFAULT (random()), b DEFAULT (datetime('now')), c);
+    INSERT INTO r(c) VALUES (1), (2);
+    SELECT typeof(a), typeof(b), length(b), c, (SELECT count(DISTINCT a) FROM r) FROM r ORDER BY c;
+}
+expect {
+    integer|text|19|1|2
+    integer|text|19|2|2
+}
+
+test current-timestamp-and-current-date-defaults {
+    CREATE TABLE r(a DEFAULT CURRENT_TIMESTAMP, b DEFAULT CURRENT_DATE, c);
+    INSERT INTO r(c) VALUES (1);
+    SELECT length(a), length(b), c FROM r;
+}
+expect {
+    19|10|1
+}
+
+test upsert-excluded-reads-default-of-omitted-column {
+    CREATE TABLE u(a INTEGER DEFAULT 7, b INTEGER UNIQUE);
+    INSERT INTO u VALUES (1, 2);
+    INSERT INTO u(b) VALUES (2) ON CONFLICT (b) DO UPDATE SET a = excluded.a + 1;
+    SELECT * FROM u;
+}
+expect {
+    8|2
+}
+
+test strict-default-is-converted-to-column-type {
+    CREATE TABLE st(a INTEGER DEFAULT '12', b TEXT DEFAULT 12) STRICT;
+    INSERT INTO st DEFAULT VALUES;
+    SELECT a, typeof(a), b, typeof(b) FROM st;
+}
+expect {
+    12|integer|12|text
+}
+
+test strict-real-default-into-integer-column {
+    CREATE TABLE st(a INTEGER DEFAULT 2, b REAL DEFAULT 2) STRICT;
+    INSERT INTO st DEFAULT VALUES;
+    SELECT a, typeof(a), typeof(b), b = 2.0 FROM st;
+}
+expect {
+    2|integer|real|1
+}
+
+test strict-default-of-wrong-type-fails-when-used {
+    CREATE TABLE st(a INTEGER DEFAULT 'abc', b TEXT) STRICT;
+    INSERT INTO st(a, b) VALUES (1, 'ok');
+    INSERT INTO st(b) VALUES ('x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column st.a
+}
+
+test strict-real-default-fails-in-integer-column {
+    CREATE TABLE st(a INTEGER DEFAULT 1.5, b REAL DEFAULT 2) STRICT;
+    INSERT INTO st DEFAULT VALUES;
+}
+expect error {
+    cannot store REAL value in INTEGER column st.a
+}
+
+test strict-unknown-datatype-with-default {
+    CREATE TABLE ct(a foo DEFAULT 3, b bar) STRICT;
+}
+expect error {
+    unknown datatype for ct.a: "foo"
+}
+
+test autoincrement-default-values {
+    CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v DEFAULT 'z');
+    INSERT INTO ai DEFAULT VALUES;
+    INSERT INTO ai(v) VALUES (1);
+    SELECT * FROM ai;
+    SELECT * FROM sqlite_sequence;
+}
+expect {
+    1|z
+    2|1
+    ai|2
+}

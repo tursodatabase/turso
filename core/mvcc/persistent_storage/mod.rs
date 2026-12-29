@@ -45,8 +45,7 @@ pub trait DurableStorage: Send + Sync + Debug {
     ///
     /// If `on_serialization_complete` is provided, it is called with shared
     /// ownership of the framed bytes and the frame's
-    /// [`logical_log::LogTxFrameInfo`] chain state (start offset, pre-frame
-    /// committed CRC, post-frame CRC) after framing but before the disk write.
+    /// [`logical_log::LogTxFrameInfo`] after framing but before the disk write.
     /// The callback runs while the internal write lock is held, so it should
     /// be fast.
     fn log_tx(
@@ -141,7 +140,7 @@ pub trait DurableStorage: Send + Sync + Debug {
 }
 
 pub struct Storage {
-    pub logical_log: RwLock<LogicalLog>,
+    logical_log: RwLock<LogicalLog>,
     /// Shadowed from LogicalLog::offset for lock-free should_checkpoint() reads.
     log_offset: AtomicU64,
     checkpoint_threshold: AtomicI64,

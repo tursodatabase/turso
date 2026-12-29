@@ -193,17 +193,7 @@ fn emit_in_seek_multi_index_branch(
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value_label = program.allocate_label();
     let seek_reg = program.alloc_register();
-    emit_in_seek_key(
-        program,
-        table_references,
-        &t_ctx.resolver,
-        branch.index.as_ref(),
-        source,
-        ephemeral_cursor_id,
-        next_value_label,
-        seek_reg,
-        0,
-    )?;
+    emit_in_seek_key(program, ephemeral_cursor_id, next_value_label, seek_reg);
 
     if let Some(branch_cursor_id) = branch_cursor_id {
         let branch_loop_start = program.allocate_label();

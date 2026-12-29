@@ -71,11 +71,16 @@ expect {
     a|3
 }
 
+@compat-gap "cast:char -> bpchar"
 test char-cast-of-an-escaped-byte-to-char {
     select octet_length('\377'::"char"::char), '\101'::"char"::char(2) = 'A '::char(2)
 }
 expect {
     1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot cast the "char" with the code 255 to character
 }
 
 test char-cast-of-quoted-char-to-varchar-and-text {

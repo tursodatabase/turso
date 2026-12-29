@@ -936,6 +936,39 @@ fn upsert_or_replace_do_update_unique_failure_no_index_corruption(
     Ok(())
 }
 
+/// A multi-row upsert that fails on a later row undoes the row that its DO
+/// UPDATE arm changed before, as SQLite 3.54 does. The bundled SQLite 3.50.2
+/// keeps the change, so the differential fuzzer avoids these statements (sql_gen
+/// `KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite`). With OR
+/// REPLACE, which the fuzzer found, only the DO UPDATE arm can abort.
+#[turso_macros::test]
+fn upsert_do_update_undoes_earlier_rows_after_a_type_error(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER) STRICT")?;
+    conn.execute("INSERT INTO t VALUES(4, 1)")?;
+    for insert in ["INSERT", "INSERT OR REPLACE"] {
+        conn.execute("BEGIN")?;
+        let err = conn
+            .execute(format!(
+                "{insert} INTO t VALUES(4, 8), (5, 1.5) ON CONFLICT(a) DO UPDATE SET b = excluded.b"
+            ))
+            .expect_err("the second row has the wrong type");
+        assert!(
+            format!("{err}").contains("cannot store REAL value in INTEGER column t.b"),
+            "{insert}: unexpected error: {err}"
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT a, b FROM t"),
+            vec!["4|1"],
+            "{insert}"
+        );
+        conn.execute("COMMIT")?;
+    }
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────
 // Regression: issue #13659 — nextval() exhaustion must roll back statement
 // ──────────────────────────────────────────────────────────

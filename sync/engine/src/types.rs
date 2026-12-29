@@ -69,7 +69,7 @@ pub struct PartialSyncOpts {
 }
 
 impl PartialSyncOpts {
-    pub fn segment_size(&self) -> usize {
+    pub(crate) fn segment_size(&self) -> usize {
         if self.segment_size == 0 {
             128 * 1024
         } else {
@@ -79,20 +79,20 @@ impl PartialSyncOpts {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct DbSyncInfo {
-    pub current_generation: u64,
+pub(crate) struct DbSyncInfo {
+    pub(crate) current_generation: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DbSyncStatus {
-    pub baton: Option<String>,
+    pub(crate) baton: Option<String>,
     pub status: String,
-    pub generation: u64,
-    pub max_frame_no: u64,
+    pub(crate) generation: u64,
+    pub(crate) max_frame_no: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DbChangesStreamKind {
+pub(crate) enum DbChangesStreamKind {
     LegacyPages,
     Pages,
     Logical,
@@ -101,9 +101,9 @@ pub enum DbChangesStreamKind {
 
 pub struct DbChangesStatus {
     pub time: turso_core::WallClockInstant,
-    pub revision: DatabasePullRevision,
+    pub(crate) revision: DatabasePullRevision,
     pub(crate) file_slot: Option<MutexSlot<crate::changes_file::ChangesFile>>,
-    pub stream_kind: DbChangesStreamKind,
+    pub(crate) stream_kind: DbChangesStreamKind,
 }
 
 impl DbChangesStatus {
@@ -143,7 +143,7 @@ pub enum DatabaseChangeType {
     Commit,
 }
 
-pub const DATABASE_METADATA_VERSION: &str = "v1";
+pub(crate) const DATABASE_METADATA_VERSION: &str = "v1";
 
 /// Sync protocol the remote database speaks for incremental pulls.
 ///
@@ -163,45 +163,45 @@ pub enum RemotePullProtocol {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DatabaseMetadata {
-    pub version: String,
+    pub(crate) version: String,
     /// Unique identifier of the client - generated on sync startup
-    pub client_unique_id: String,
+    pub(crate) client_unique_id: String,
     /// Latest generation from remote which was pulled locally to the Synced DB
-    pub synced_revision: Option<DatabasePullRevision>,
+    pub(crate) synced_revision: Option<DatabasePullRevision>,
     /// pair of frame_no for Draft and Synced DB such that content of the database file up to these frames is identical
-    pub revert_since_wal_salt: Option<Vec<u32>>,
-    pub revert_since_wal_watermark: u64,
+    pub(crate) revert_since_wal_salt: Option<Vec<u32>>,
+    pub(crate) revert_since_wal_watermark: u64,
     /// Unix time of last successful pull
-    pub last_pull_unix_time: Option<i64>,
+    pub(crate) last_pull_unix_time: Option<i64>,
     /// Unix time of last successful push
-    pub last_push_unix_time: Option<i64>,
-    pub last_pushed_pull_gen_hint: i64,
-    pub last_pushed_change_id_hint: i64,
+    pub(crate) last_push_unix_time: Option<i64>,
+    pub(crate) last_pushed_pull_gen_hint: i64,
+    pub(crate) last_pushed_change_id_hint: i64,
     #[serde(default)]
-    pub last_pushed_replay_floor_change_id_hint: i64,
+    pub(crate) last_pushed_replay_floor_change_id_hint: i64,
     pub partial_bootstrap_server_revision: Option<DatabasePullRevision>,
     #[serde(default)]
-    pub fresh_bootstrap_pending_cdc_ack: bool,
+    pub(crate) fresh_bootstrap_pending_cdc_ack: bool,
     #[serde(default)]
-    pub fresh_bootstrap_catch_up_pending: bool,
+    pub(crate) fresh_bootstrap_catch_up_pending: bool,
     /// Detected remote sync protocol; source of truth for pull dispatch.
     /// Metadata files written before this field existed deserialize to
     /// `Unknown` and are pinned to `Pages` in [`DatabaseMetadata::load`]
     /// (MVCC logical sync never shipped without this field).
     #[serde(default)]
-    pub remote_pull_protocol: RemotePullProtocol,
+    pub(crate) remote_pull_protocol: RemotePullProtocol,
     #[serde(default)]
-    pub logical_table_names_by_stable_id: BTreeMap<u64, String>,
+    pub(crate) logical_table_names_by_stable_id: BTreeMap<u64, String>,
     /// optional saved configuration
     /// this will be used by sync engine if some parameters were omitted
-    pub saved_configuration: Option<DatabaseSavedConfiguration>,
+    pub(crate) saved_configuration: Option<DatabaseSavedConfiguration>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct DatabaseSavedConfiguration {
-    pub remote_url: Option<String>,
-    pub partial_sync_prefetch: Option<bool>,
-    pub partial_sync_segment_size: Option<usize>,
+pub(crate) struct DatabaseSavedConfiguration {
+    pub(crate) remote_url: Option<String>,
+    pub(crate) partial_sync_prefetch: Option<bool>,
+    pub(crate) partial_sync_segment_size: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -223,7 +223,7 @@ pub enum DatabaseSyncEngineProtocolVersion {
 }
 
 impl DatabaseMetadata {
-    pub fn load_with_encryption(
+    pub(crate) fn load_with_encryption(
         data: &[u8],
         crypto: Option<&turso_core::EncryptionContext>,
     ) -> Result<Self> {
@@ -239,7 +239,7 @@ impl DatabaseMetadata {
         Self::load(&plaintext)
     }
 
-    pub fn dump_with_encryption(
+    pub(crate) fn dump_with_encryption(
         &self,
         crypto: Option<&turso_core::EncryptionContext>,
     ) -> Result<Vec<u8>> {
@@ -250,7 +250,7 @@ impl DatabaseMetadata {
         }
     }
 
-    pub fn remote_url(&self) -> Option<String> {
+    pub(crate) fn remote_url(&self) -> Option<String> {
         self.saved_configuration
             .as_ref()
             .and_then(|x| x.remote_url.as_deref())
@@ -276,7 +276,10 @@ impl DatabaseMetadata {
             Some(partial_sync_opts)
         }
     }
-    pub fn update_configuration(&mut self, configuration: DatabaseSavedConfiguration) -> bool {
+    pub(crate) fn update_configuration(
+        &mut self,
+        configuration: DatabaseSavedConfiguration,
+    ) -> bool {
         let Some(saved_configuration) = &mut self.saved_configuration else {
             self.saved_configuration = Some(configuration);
             return true;
@@ -332,12 +335,12 @@ impl DatabaseMetadata {
             )),
         }
     }
-    pub fn dump(&self) -> Result<Vec<u8>> {
+    pub(crate) fn dump(&self) -> Result<Vec<u8>> {
         let data = serde_json::to_string(self)?;
         Ok(data.into_bytes())
     }
     /// True when this replica syncs via MVCC logical-log pulls.
-    pub fn logical_mvcc_pull_active(&self) -> bool {
+    pub(crate) fn logical_mvcc_pull_active(&self) -> bool {
         self.remote_pull_protocol == RemotePullProtocol::MvccLogical
     }
 }
@@ -347,28 +350,28 @@ impl DatabaseMetadata {
 #[derive(Clone)]
 pub struct DatabaseChange {
     /// Monotonically incrementing change number
-    pub change_id: i64,
+    pub(crate) change_id: i64,
     /// Unix timestamp of the change (not guaranteed to be strictly monotonic as host clocks can drift)
-    pub change_time: u64,
+    change_time: u64,
     /// CDC v2: transaction ID for grouping CDC records by transaction. None for v1.
-    pub change_txn_id: Option<i64>,
+    change_txn_id: Option<i64>,
     /// Type of the change
-    pub change_type: DatabaseChangeType,
+    pub(crate) change_type: DatabaseChangeType,
     /// Table of the change
-    pub table_name: String,
+    table_name: String,
     /// Rowid of changed row
     pub id: i64,
     /// Binary record of the row before the change, if CDC pragma set to either 'before' or 'full'
     pub before: Option<Vec<u8>>,
     /// Binary record of the row after the change, if CDC pragma set to either 'after' or 'full'
-    pub after: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
     /// Binary record from "updates" column, if CDC pragma set to 'full'
-    pub updates: Option<Vec<u8>>,
+    updates: Option<Vec<u8>>,
 }
 
 impl DatabaseChange {
     /// Converts [DatabaseChange] into the operation which effect will be the application of the change
-    pub fn into_apply(self) -> Result<DatabaseTapeRowChange> {
+    pub(crate) fn into_apply(self) -> Result<DatabaseTapeRowChange> {
         let tape_change = match self.change_type {
             DatabaseChangeType::Delete => DatabaseTapeRowChangeType::Delete {
                 before: parse_bin_record(self.before.ok_or_else(|| {
@@ -413,7 +416,7 @@ impl DatabaseChange {
         })
     }
     /// Converts [DatabaseChange] into the operation which effect will be the revert of the change
-    pub fn into_revert(self) -> Result<DatabaseTapeRowChange> {
+    pub(crate) fn into_revert(self) -> Result<DatabaseTapeRowChange> {
         let tape_change = match self.change_type {
             DatabaseChangeType::Delete => DatabaseTapeRowChangeType::Insert {
                 after: parse_bin_record(self.before.ok_or_else(|| {
@@ -495,7 +498,7 @@ fn parse_change_type(value: i64) -> Result<DatabaseChangeType> {
 
 impl DatabaseChange {
     /// Parse a CDC row using v1 layout (8 columns, no change_txn_id).
-    pub fn from_row_v1(row: &turso_core::Row) -> Result<Self> {
+    fn from_row_v1(row: &turso_core::Row) -> Result<Self> {
         let change_id = get_core_value_i64(row, 0)?;
         let change_time = get_core_value_i64(row, 1)? as u64;
         let change_type = get_core_value_i64(row, 2)?;
@@ -519,7 +522,7 @@ impl DatabaseChange {
     }
 
     /// Parse a CDC row using v2 layout (9 columns, with change_txn_id).
-    pub fn from_row_v2(row: &turso_core::Row) -> Result<Self> {
+    fn from_row_v2(row: &turso_core::Row) -> Result<Self> {
         let change_id = get_core_value_i64(row, 0)?;
         let change_time = get_core_value_i64(row, 1)? as u64;
         let change_txn_id = get_core_value_i64_or_null(row, 2)?;
@@ -552,7 +555,10 @@ impl DatabaseChange {
         })
     }
 
-    pub fn from_row(row: &turso_core::Row, cdc_version: turso_core::CdcVersion) -> Result<Self> {
+    pub(crate) fn from_row(
+        row: &turso_core::Row,
+        cdc_version: turso_core::CdcVersion,
+    ) -> Result<Self> {
         match cdc_version {
             turso_core::CdcVersion::V2 => Self::from_row_v2(row),
             turso_core::CdcVersion::V1 => Self::from_row_v1(row),
@@ -657,10 +663,10 @@ pub enum DatabaseSchemaKind {
 /// [DatabaseTapeRowChange] is the specific operation over single row which can be performed on database
 #[derive(Debug, Clone)]
 pub struct DatabaseTapeRowChange {
-    pub change_id: i64,
-    pub change_time: u64,
-    pub change: DatabaseTapeRowChangeType,
-    pub table_name: String,
+    pub(crate) change_id: i64,
+    pub(crate) change_time: u64,
+    pub(crate) change: DatabaseTapeRowChangeType,
+    pub(crate) table_name: String,
     pub id: i64,
 }
 
@@ -743,7 +749,7 @@ pub enum SyncEngineIoResult {
     IO,
 }
 
-pub fn parse_bin_record(
+pub(crate) fn parse_bin_record(
     bin_record: impl AsRef<[u8]>,
 ) -> Result<crate::alloc::Vec<turso_core::Value>> {
     match turso_core::types::ImmutableRecordRef::from_bin_record(bin_record.as_ref())

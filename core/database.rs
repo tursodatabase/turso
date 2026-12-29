@@ -77,10 +77,10 @@ pub struct DatabaseOpts {
     /// Open the database in MVCC mode. A database that is not in MVCC mode
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
-    pub enable_mvcc: bool,
-    pub enable_experimental_mvcc_passive_checkpoint: bool,
-    pub unsafe_testing: bool,
-    pub(crate) enable_load_extension: bool,
+    enable_mvcc: bool,
+    enable_experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) unsafe_testing: bool,
+    enable_load_extension: bool,
 }
 
 impl DatabaseOpts {
@@ -203,7 +203,7 @@ impl EncryptionOpts {
 
     /// Parses the cipher name and the hex key, and checks that the key has the size that the
     /// cipher needs. It does not check the key against a database.
-    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
+    fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
         cipher.check_key_size(&key)?;
@@ -416,7 +416,7 @@ pub enum OpenDbAsyncPhase {
 }
 
 /// Result of [`Database::read_db_header_buf`].
-pub(crate) enum DbHeaderRead {
+enum DbHeaderRead {
     /// The full 512-byte header was read.
     Full(Arc<Buffer>),
     /// The file is shorter than the header. Only the first `len` bytes of
@@ -744,20 +744,43 @@ impl Drop for OpenDbAsyncState {
 
 impl OpenDbAsyncState {
     fn clear_open_resources(&mut self) {
-        self.schema_guard = None;
-        self.make_from_btree_state = schema::MakeFromBtreeState::new();
-        self.mvcc_convert_stmt = None;
-        self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
-        self.schema_loader = None;
-        self.mvcc_bootstrap_conn = None;
-        self.conn = None;
-        self.pager = None;
-        self.db = None;
-        self.building_db = None;
-        if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
+        // Name every field, with no `..`, so that a new field does not compile
+        // until its author decides whether a completed or failed open drops it.
+        let Self {
+            // The caller sets the phase.
+            phase: _,
+            db,
+            pager,
+            encryption_key,
+            make_from_btree_state,
+            schema_guard,
+            // `open_async` registers or removes the entry after this call.
+            registry_key: _,
+            building_db,
+            // A value from the options, which holds no resource.
+            requested_page_size: _,
+            header_validation_state,
+            mvcc_bootstrap_conn,
+            mvcc_bootstrap_state,
+            mvcc_convert_stmt,
+            schema_loader,
+            conn,
+        } = self;
+        *schema_guard = None;
+        *make_from_btree_state = schema::MakeFromBtreeState::new();
+        *mvcc_convert_stmt = None;
+        *mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
+        *schema_loader = None;
+        *mvcc_bootstrap_conn = None;
+        *conn = None;
+        *pager = None;
+        *db = None;
+        *building_db = None;
+        *encryption_key = None;
+        if let HeaderValidationState::Start { init, .. } = header_validation_state {
             init.cancel();
         }
-        self.header_validation_state = HeaderValidationState::default();
+        *header_validation_state = HeaderValidationState::default();
     }
 }
 
@@ -826,9 +849,6 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
-    /// The ranks of the enum types of this database, shared by all of its
-    /// schemas.
-    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -946,7 +966,7 @@ const CUSTOM_TYPES_REMOVED: &str =
 
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
-    pub fn is_in_memory_db(&self) -> bool {
+    pub(crate) fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
     }
 
@@ -964,7 +984,7 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
+        if opts.enable_custom_types {
             return Err(LimboError::InvalidArgument(
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
@@ -1003,20 +1023,16 @@ impl Database {
             None
         };
 
-        let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
-
-        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators: options.allocators.clone(),
             path,
             wal_path,
             schema: Arc::new(Mutex::new(Arc::new({
-                let mut schema = dialect.new_schema(enable_custom_types)?;
-                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                let mut schema = dialect.new_schema()?;
+                schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
-            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -1844,7 +1860,6 @@ impl Database {
                         pager,
                         &syms,
                         &dialect,
-                        conn.experimental_custom_types_enabled(),
                     );
 
                     match result {
@@ -1946,12 +1961,16 @@ impl Database {
                     db.replace_schema(loader.into_schema());
 
                     state.phase = OpenDbAsyncPhase::Done;
-                    return Ok(IOResult::Done(
-                        state
-                            .db
-                            .take()
-                            .expect("db must be initialized in Init phase"),
-                    ));
+                    let db = state
+                        .db
+                        .take()
+                        .expect("db must be initialized in Init phase");
+                    // A caller can keep the state after the open completes.
+                    // Release the connection, pager and key of the open now,
+                    // as a blocking open does when it drops its state, so that
+                    // a kept state does not keep a hidden connection open.
+                    state.clear_open_resources();
+                    return Ok(IOResult::Done(db));
                 }
 
                 OpenDbAsyncPhase::Done => {
@@ -2522,7 +2541,7 @@ impl Database {
         }
     }
 
-    pub fn get_database_canonical_path(&self) -> String {
+    pub(crate) fn get_database_canonical_path(&self) -> String {
         if self.is_in_memory_db() {
             // For in-memory databases, SQLite shows empty string
             String::new()
@@ -3298,7 +3317,7 @@ impl Database {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn open_shared_wal_coordination_for_open(
+    fn open_shared_wal_coordination_for_open(
         &self,
     ) -> Result<Option<Arc<MappedSharedWalCoordination>>> {
         self.open_shared_wal_coordination_inner()
@@ -3889,13 +3908,9 @@ impl Database {
         f(schema)
     }
 
-    /// An empty schema for this database, which shares the ranks of its enum
-    /// types with the others.
     pub(crate) fn new_schema(&self) -> Result<Schema> {
-        let mut schema = self
-            .dialect
-            .new_schema(self.experimental_custom_types_enabled())?;
-        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        let mut schema = self.dialect.new_schema()?;
+        schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }
 
@@ -3952,7 +3967,7 @@ impl Database {
         self.dialect.as_ref()
     }
 
-    pub fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
+    pub(crate) fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
         let name = table.name.clone();
         self.with_schema_mut(|schema| schema.add_virtual_table(NamespaceId::ROOT, table))?;
         Ok(name)
@@ -3986,43 +4001,39 @@ impl Database {
         self.mv_store.load()
     }
 
-    pub fn experimental_views_enabled(&self) -> bool {
+    pub(crate) fn experimental_views_enabled(&self) -> bool {
         self.opts.enable_views
     }
 
-    pub fn experimental_index_method_enabled(&self) -> bool {
+    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.opts.enable_index_method
     }
 
-    pub fn experimental_custom_types_enabled(&self) -> bool {
-        self.opts.enable_custom_types || self.dialect.requires_custom_types()
-    }
-
-    pub fn experimental_encryption_enabled(&self) -> bool {
+    pub(crate) fn experimental_encryption_enabled(&self) -> bool {
         self.opts.enable_encryption
     }
 
-    pub fn experimental_autovacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_autovacuum_enabled(&self) -> bool {
         self.opts.enable_autovacuum
     }
 
-    pub fn experimental_vacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
         self.opts.enable_vacuum
     }
 
-    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.opts.enable_experimental_mvcc_passive_checkpoint
     }
 
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.opts.enable_attach
     }
 
-    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.opts.enable_multiprocess_wal
     }
 
-    pub fn experimental_without_rowid_enabled(&self) -> bool {
+    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
     }
 
@@ -4283,6 +4294,36 @@ mod database_tests {
             assert_eq!(target.pager_state.page_size(), original_size);
             assert_eq!(target.encryption_cipher(), original_cipher);
         }
+    }
+
+    /// A caller that keeps its open state after the open completes must not
+    /// keep a connection, a pager or the encryption key of the database.
+    #[test]
+    fn completed_async_open_keeps_no_connection() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let path = ":memory:kept-open-state";
+        let file = io.open_file(path, OpenFlags::Create, true).unwrap();
+        let options = OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .storage(Arc::new(DatabaseFile::new(file)))
+            .flags(OpenFlags::Create)
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: "01".repeat(32),
+            });
+        let mut state = OpenDbAsyncState::new();
+        let db = loop {
+            match Database::open_async(&mut state, io.clone(), path, &options).unwrap() {
+                IOResult::Done(db) => break db,
+                IOResult::IO(completion) => completion.wait(&*io).unwrap(),
+            }
+        };
+        assert_eq!(
+            db.n_connections.load(crate::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(Arc::strong_count(&db.pager_state), 1);
+        assert!(state.encryption_key.is_none());
     }
 
     #[cfg(feature = "fs")]

@@ -164,9 +164,9 @@ jobs:
       matrix:
         include:
           - target: x86_64
-            runner: blacksmith-4vcpu-ubuntu-2404
+            runner: blacksmith-8vcpu-ubuntu-2404
           - target: aarch64
-            runner: blacksmith-4vcpu-ubuntu-2404-arm
+            runner: blacksmith-8vcpu-ubuntu-2404-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

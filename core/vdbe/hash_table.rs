@@ -2597,6 +2597,10 @@ impl HashTable {
     /// Probe a specific partition with the given keys. The partition must be loaded first via `load_spilled_partition`.
     /// VDBE *must* call load_spilled_partition(partition_idx) and get IOResult::Done before calling probe.
     /// Returns None immediately if any probe key is NULL since NULL != NULL in SQL.
+    #[turso_macros::spec(requires: has_null_key(probe_keys)
+        || self.spill_state.as_ref()
+            .and_then(|s| s.find_partition(partition_idx))
+            .is_none_or(|p| p.is_loaded()))]
     pub fn probe_partition(
         &mut self,
         partition_idx: usize,

@@ -1,6 +1,6 @@
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
-pub struct ProgressBars {
+pub(crate) struct ProgressBars {
     num_ticks: usize,
     multi_progress: MultiProgress,
 }
@@ -35,7 +35,7 @@ impl ProgressBars {
 }
 
 #[derive(Clone)]
-pub struct Progress {
+pub(crate) struct Progress {
     progress_bar: ProgressBar,
 }
 
@@ -46,11 +46,11 @@ impl Progress {
         Self { progress_bar }
     }
 
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         self.progress_bar.inc(1);
     }
 
-    pub fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.progress_bar.finish_with_message("done");
     }
 }

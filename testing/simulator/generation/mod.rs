@@ -4,7 +4,7 @@ use sql_generation::generation::GenerationContext;
 use crate::runner::env::ShadowTablesMut;
 
 mod lateral;
-pub mod plan;
+mod plan;
 pub mod property;
 pub mod query;
 
@@ -22,7 +22,7 @@ pub(crate) trait Shadow {
     fn shadow(&self, tables: &mut ShadowTablesMut<'_>) -> Self::Result;
 }
 
-pub(super) trait WeightedDistribution {
+trait WeightedDistribution {
     type Item;
     type GenItem;
     fn items(&self) -> &[Self::Item];

@@ -105,13 +105,13 @@ use crate::functions::error::{
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_UNDEFINED_FUNCTION,
 };
 use crate::functions::lsyscache::{
-    format_type_be, format_type_extended, get_array_type, get_element_type, get_type_io_data,
-    lookup_type_cache, FmgrInfo, IOFuncSelector, TypeCacheEntry, FLOAT8OID,
-    FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
+    format_type_be, format_type_extended, get_array_type, get_element_type,
+    get_type_binary_input_info, get_type_io_data, lookup_type_cache, FmgrInfo, IOFuncSelector,
+    TypeCacheEntry, FLOAT8OID, FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
 };
 use crate::functions::pqformat::Message;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     array_in,
@@ -163,10 +163,11 @@ pub(super) const PORTS: &[Port] = ports![
     btoidvectorcmp,
     hashoidvector,
     hashoidvectorextended,
+    ; set:
+    generate_subscripts,
+    generate_subscripts_nodir,
+    array_unnest,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_subscripts, generate_subscripts_nodir, array_unnest];
 
 /// `PG_GETARG_ARRAYTYPE_P`: the argument `n` of a call, which is an array.
 pub(super) fn getarg_arraytype<'a>(call: &Call<'a>, n: usize) -> ArrayType<'a> {
@@ -816,17 +817,8 @@ fn array_recv_internal(
     let nitems = array_get_n_items(dim)? as usize;
     array_check_bounds(dim, l_bound)?;
 
-    let io = get_type_io_data(call.session(), element_type, IOFuncSelector::Receive)?;
-    if io.func == INVALID_OID {
-        return Err(ereport(
-            ERRCODE_UNDEFINED_FUNCTION,
-            format!(
-                "no binary input function available for type {}",
-                format_type_be(call.session(), element_type)?
-            ),
-        ));
-    }
-    let receiveproc = FmgrInfo::new(call, io.func, INVALID_OID);
+    let (typreceive, typioparam) = get_type_binary_input_info(call.session(), element_type)?;
+    let receiveproc = FmgrInfo::new(call, typreceive, INVALID_OID);
 
     if nitems == 0 {
         return Ok(construct_empty_array(element_type));
@@ -856,8 +848,7 @@ fn array_recv_internal(
         // the bytes as a blob and does not say how many it read, so this
         // check is not made. A receive function that returns the number of
         // bytes it read replaces this.
-        let value =
-            receiveproc.call(&[element, datum::oid(io.typioparam), datum::int32(typmod)])?;
+        let value = receiveproc.call(&[element, datum::oid(typioparam), datum::int32(typmod)])?;
         values.push(if itemlen == -1 { Value::Null } else { value });
     }
     form::encode(
@@ -1555,7 +1546,7 @@ fn trim_array(call: &Call<'_>) -> Result<Value> {
 ///
 /// A NULL subscript is the caller's: PostgreSQL's executor gives NULL for
 /// a fetch with a NULL subscript and does not call this function.
-pub(super) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> ArrayElement<'a> {
+pub(crate) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> ArrayElement<'a> {
     let ndim = array.ndim();
     let (dim, lb) = (array.dims(), array.lbound());
     if ndim != indx.len() || ndim == 0 {
@@ -1581,7 +1572,7 @@ pub(super) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> Array
 ///
 /// A NULL bound is the caller's: PostgreSQL's executor gives NULL for a
 /// slice with a NULL bound and does not call this function.
-fn array_get_slice(
+pub(crate) fn array_get_slice(
     array: ArrayType<'_>,
     upper_indx: &[i32],
     lower_indx: &[i32],
@@ -1764,7 +1755,7 @@ pub(super) fn array_set_element(
 /// `construct_array`: an array of one dimension with the lower bound 1 and
 /// the elements `elems`, none of which is NULL. An array of no elements has
 /// no dimension.
-pub(super) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
+pub(crate) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
     assert!(
         elems.iter().all(|elem| !matches!(elem, Value::Null)),
         "construct_array takes no NULL"
@@ -1779,7 +1770,7 @@ pub(super) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
 ///
 /// `elems` can have more values than the array has elements: the rest is
 /// not used.
-pub(super) fn construct_md_array(
+pub(crate) fn construct_md_array(
     elems: &[Value],
     dims: &[i32],
     lbs: &[i32],
@@ -1813,13 +1804,13 @@ pub(super) fn construct_md_array_of<'e>(
 
 /// `deconstruct_array`: the elements of an array in the order of storage. A
 /// NULL element is `Value::Null`.
-pub(super) fn deconstruct_array(array: ArrayType<'_>) -> Vec<Value> {
+pub(crate) fn deconstruct_array(array: ArrayType<'_>) -> Vec<Value> {
     array.iter().map(ArrayElement::to_value).collect()
 }
 
 /// PostgreSQL's `ArrayBuildState`: the elements of an array of one
 /// dimension that a caller makes one element at a time.
-pub(super) struct ArrayBuildState {
+pub(crate) struct ArrayBuildState {
     element_type: Oid,
     dvalues: Vec<Value>,
 }
@@ -1892,7 +1883,7 @@ pub(super) fn make_md_array_result(
 /// PostgreSQL's `ArrayBuildStateArr`: the sub-arrays of an array that a
 /// caller makes one sub-array at a time. The result has one dimension more
 /// than the sub-arrays.
-pub(super) struct ArrayBuildStateArr {
+pub(crate) struct ArrayBuildStateArr {
     array_type: Oid,
     element_type: Oid,
     /// The stored form of each sub-array.
@@ -2051,13 +2042,16 @@ pub(super) fn make_array_result_arr(astate: &ArrayBuildStateArr) -> Result<Value
 
 /// PostgreSQL's `ArrayBuildStateAny`: an [ArrayBuildState] when the values
 /// to collect are not arrays, and an [ArrayBuildStateArr] when they are.
-pub(super) enum ArrayBuildStateAny {
+pub(crate) enum ArrayBuildStateAny {
     Scalar(ArrayBuildState),
     Array(ArrayBuildStateArr),
 }
 
 /// `initArrayResultAny`: a state for values of the type `input_type`.
-fn init_array_result_any(session: &dyn Session, input_type: Oid) -> Result<ArrayBuildStateAny> {
+pub(crate) fn init_array_result_any(
+    session: &dyn Session,
+    input_type: Oid,
+) -> Result<ArrayBuildStateAny> {
     // A type with no array type of its own is an array type, or the next
     // function fails.
     Ok(if get_array_type(session, input_type)? == INVALID_OID {
@@ -2069,7 +2063,7 @@ fn init_array_result_any(session: &dyn Session, input_type: Oid) -> Result<Array
 
 /// `accumArrayResultAny`: adds the value `dvalue` to the state. `astate` is
 /// None at the first call.
-pub(super) fn accum_array_result_any(
+pub(crate) fn accum_array_result_any(
     session: &dyn Session,
     astate: Option<ArrayBuildStateAny>,
     dvalue: &Value,
@@ -2095,7 +2089,7 @@ pub(super) fn accum_array_result_any(
 }
 
 /// `makeArrayResultAny`: the array of the values of the state.
-pub(super) fn make_array_result_any(astate: &ArrayBuildStateAny) -> Result<Value> {
+pub(crate) fn make_array_result_any(astate: &ArrayBuildStateAny) -> Result<Value> {
     match astate {
         ArrayBuildStateAny::Scalar(scalarstate) => make_array_result(scalarstate),
         ArrayBuildStateAny::Array(arraystate) => make_array_result_arr(arraystate),
@@ -2205,7 +2199,7 @@ fn delimiter(typdelim: char) -> u8 {
 
 /// `construct_empty_array`: the array of no elements, which has no
 /// dimension.
-pub(super) fn construct_empty_array(elmtype: Oid) -> Value {
+pub(crate) fn construct_empty_array(elmtype: Oid) -> Value {
     form::encode(elmtype, &[], &[], false, std::iter::empty())
         .expect("an empty array is not too large")
 }

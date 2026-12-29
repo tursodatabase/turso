@@ -1,0 +1,122 @@
+# Which other queries of its WITH clause a WITH query can read. Without
+# RECURSIVE it can read the queries before it. Its own name and the name of a
+# later query are then a table, or a query of an outer WITH clause. With
+# RECURSIVE it can read all queries of the clause.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE wy (a int);
+    INSERT INTO wy VALUES (1), (2);
+    CREATE TABLE wb (v int);
+    INSERT INTO wb VALUES (7);
+}
+
+test with-query-that-names-itself-without-a-table {
+    WITH wx(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM wx WHERE n < 3) SELECT * FROM wx;
+}
+@sqlstate 42P01
+expect error {
+    relation "wx" does not exist
+}
+
+@setup tables
+test with-query-that-names-itself-reads-the-table {
+    WITH wy AS (SELECT a + 10 AS a FROM wy) SELECT min(a), max(a), count(*) FROM wy;
+    WITH wy(a) AS (SELECT a + 10 FROM wy UNION ALL SELECT a + 100 FROM wy WHERE a < 100) SELECT min(a), max(a), count(*) FROM wy;
+    WITH wy AS (SELECT a FROM wy WHERE a IN (SELECT a FROM wy WHERE a > 1)) SELECT * FROM wy;
+    WITH q AS (SELECT 1 AS a), wy AS (SELECT wy.a + q.a AS a FROM wy, q) SELECT min(a), max(a), count(*) FROM wy;
+}
+expect {
+    11|12|2
+    11|102|4
+    2
+    2|3|2
+}
+
+test with-query-that-names-a-later-query-without-a-table {
+    WITH wa AS (SELECT * FROM wc), wc AS (SELECT 1) SELECT * FROM wa;
+}
+@sqlstate 42P01
+expect error {
+    relation "wc" does not exist
+}
+
+test with-query-that-names-a-later-query-in-a-nested-with {
+    WITH wa AS (WITH wi AS (SELECT * FROM wc) SELECT * FROM wi), wc AS (SELECT 1) SELECT * FROM wa;
+}
+@sqlstate 42P01
+expect error {
+    relation "wc" does not exist
+}
+
+# Each query reads the table wb, and the last query has its name.
+@setup tables
+test with-query-that-names-itself-after-a-chain-of-queries {
+    WITH wc AS (SELECT v FROM wb), wa AS (SELECT v + 1 AS v FROM wc), wb AS (SELECT v * 2 AS v FROM wa) SELECT v FROM wb;
+}
+expect {
+    16
+}
+
+@setup tables
+test with-query-that-names-the-target-table-of-insert-update-and-delete {
+    WITH wy AS (SELECT a + 5 AS a FROM wy) INSERT INTO wy SELECT a FROM wy;
+    SELECT a FROM wy ORDER BY a;
+    WITH wy AS (SELECT max(a) AS m FROM wy) UPDATE wy SET a = a + (SELECT m FROM wy) WHERE a = 1 RETURNING a;
+    WITH wy AS (SELECT a FROM wy WHERE a > 6) DELETE FROM wy WHERE a IN (SELECT a FROM wy);
+    SELECT a FROM wy ORDER BY a;
+}
+expect {
+    1
+    2
+    6
+    7
+    8
+    2
+    6
+}
+
+@setup tables
+test with-query-that-names-itself-is-read-twice {
+    WITH wy AS (SELECT a FROM wy) SELECT x.a, y.a FROM wy x JOIN wy y ON x.a = y.a ORDER BY x.a;
+    WITH wy AS MATERIALIZED (SELECT a FROM wy) SELECT x.a, y.a FROM wy x JOIN wy y ON x.a = y.a ORDER BY x.a;
+}
+expect {
+    1|1
+    2|2
+    1|1
+    2|2
+}
+
+@setup tables
+test with-query-that-names-a-later-query-reads-the-table {
+    WITH wa AS (SELECT v FROM wb), wb AS (SELECT 1 AS v) SELECT wa.v, wb.v FROM wa, wb;
+}
+expect {
+    7|1
+}
+
+@setup tables
+test with-recursive-query-sees-itself-and-later-queries {
+    WITH RECURSIVE wy(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM wy WHERE a < 3) SELECT * FROM wy;
+    WITH RECURSIVE wa AS (SELECT v FROM wb), wb AS (SELECT 1 AS v) SELECT wa.v, wb.v FROM wa, wb;
+}
+expect {
+    1
+    2
+    3
+    1|1
+}
+
+@setup tables
+test with-query-reads-the-with-clause-around-it-before-a-table {
+    WITH wb AS (SELECT 5 AS v) SELECT * FROM (WITH wa AS (SELECT v FROM wb), wb AS (SELECT 6 AS v) SELECT wa.v AS av, wb.v AS bv FROM wa, wb) s;
+    WITH wy AS (SELECT 1 AS a) SELECT * FROM (WITH wy AS (SELECT a + 1 AS a FROM wy) SELECT a FROM wy) s;
+    SELECT min(a), max(a), count(*) FROM (WITH wy AS (SELECT a + 1 AS a FROM wy) SELECT a FROM wy) s;
+}
+expect {
+    5|6
+    2
+    2|3|2
+}

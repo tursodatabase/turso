@@ -647,9 +647,8 @@ fn the_error_of_an_element_function_with_no_port_passes_through() {
         assert_eq!(error(call("array_send", &args)).0, "0A000");
     }
     let receive = |type_id: Oid| {
-        get_type_io_data(&FixedSession::default(), type_id, IOFuncSelector::Receive)
-            .unwrap()
-            .func
+        get_type_binary_input_info(&FixedSession::default(), type_id)
+            .map_or(INVALID_OID, |(typreceive, _)| typreceive)
     };
     if let Some(element_type) = type_with_no_port(receive) {
         // One dimension with one element of four bytes.
@@ -1831,8 +1830,7 @@ fn an_upper_bound_that_is_the_largest_integer() {
     // because the step from the largest integer wraps.
     let rows = run_set("generate_subscripts", &[a.clone(), i(1), datum::bool(true)]);
     assert_eq!(rows, [[i(2147483647)], [i(2147483646)]]);
-    let port =
-        crate::functions::set_implementation(row_of("generate_subscripts_nodir").oid).unwrap();
+    let port = crate::functions::tests::set_port(row_of("generate_subscripts_nodir").oid);
     let session = FixedSession::default();
     let args = [a, i(1)];
     let rows = port(&Call::new(&Site::DIRECT, &session, &args)).unwrap();

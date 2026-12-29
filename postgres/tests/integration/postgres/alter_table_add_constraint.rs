@@ -525,3 +525,69 @@ fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
 
     db.connect_postgres()
 }
+
+#[turso_macros::test]
+fn chosen_names_of_foreign_keys_of_create_table_are_kept_after_reopen(db: TempDatabase) {
+    // GIVEN: two unnamed foreign keys on `x`, and a CHECK with the name that PostgreSQL would
+    // choose for the second key.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE zp (a int PRIMARY KEY);
+         CREATE TABLE zc (x int REFERENCES zp, CONSTRAINT zc_x_fkey1 CHECK (x > 0),
+                          FOREIGN KEY (x) REFERENCES zp);",
+    )
+    .unwrap();
+    let query =
+        "SELECT conname FROM pg_constraint WHERE conrelid = 'zc'::regclass ORDER BY conname";
+    let names = rows(&conn, query);
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: the keys keep the names that PostgreSQL 18.7 chooses.
+    assert_eq!(names, "zc_x_fkey ; zc_x_fkey1 ; zc_x_fkey2");
+    assert_eq!(rows(&conn, query), names);
+}
+
+/// The `conbin` of a table CHECK holds the tree of the condition. The tree
+/// has the number of a column and not its name. So the row must stay the same
+/// when the column gets a new name, and when the table loses a column that
+/// comes before it. The test also opens the database again. In MVCC mode the
+/// rows of `pg_constraint` then come from the logical log.
+#[turso_macros::test(mvcc)]
+fn conbin_holds_a_tree_that_names_each_column_by_its_number(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE t (a int, b int, CONSTRAINT made CHECK (b > 0));
+         ALTER TABLE t ADD CONSTRAINT added CHECK (b < 9);",
+    )
+    .unwrap();
+    let stored = "SELECT conbin::text FROM pg_constraint WHERE conname = 'made'";
+    let conbin = rows(&conn, stored);
+    assert!(conbin.starts_with("(1 ["), "{conbin}");
+    let printed = "SELECT conname, pg_get_expr(conbin, conrelid), pg_get_constraintdef(oid) \
+                   FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname";
+    assert_eq!(
+        rows(&conn, printed),
+        "added|(b < 9)|CHECK ((b < 9)) ; made|(b > 0)|CHECK ((b > 0))"
+    );
+
+    conn.execute(
+        "ALTER TABLE t DROP COLUMN a;
+         ALTER TABLE t RENAME COLUMN b TO d;",
+    )
+    .unwrap();
+    let after = "added|(d < 9)|CHECK ((d < 9)) ; made|(d > 0)|CHECK ((d > 0))";
+    assert_eq!(rows(&conn, stored), conbin);
+    assert_eq!(rows(&conn, printed), after);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(rows(&conn, stored), conbin);
+    assert_eq!(rows(&conn, printed), after);
+    assert!(conn.execute("INSERT INTO t VALUES (0)").is_err());
+    conn.execute("INSERT INTO t VALUES (5)").unwrap();
+}

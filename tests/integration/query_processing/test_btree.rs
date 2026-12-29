@@ -13,7 +13,7 @@ use zerocopy::big_endian::{U16, U32, U64};
 use crate::common::{limbo_exec_rows, sqlite_exec_rows, TempDatabase};
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum BTreePageType {
+enum BTreePageType {
     Interior,
     Leaf,
 }
@@ -25,20 +25,20 @@ struct BTreeFreeBlock {
 }
 
 #[derive(Debug)]
-pub struct BTreeLeafCell {
+struct BTreeLeafCell {
     size: usize,
     rowid: u64,
     on_page_data: Vec<u8>,
     overflow_page: Option<Rc<BTreePageData>>,
 }
 #[derive(Debug)]
-pub struct BTreeInteriorCell {
+struct BTreeInteriorCell {
     left_child_pointer: Rc<BTreePageData>,
     rowid: u64,
 }
 
 #[derive(Debug)]
-pub enum BTreeCell {
+enum BTreeCell {
     Interior(BTreeInteriorCell),
     Leaf(BTreeLeafCell),
 }
@@ -58,13 +58,13 @@ impl BTreeCell {
 }
 
 #[derive(Debug)]
-pub struct BTreeOverflowPageData {
+struct BTreeOverflowPageData {
     next: Option<Rc<BTreePageData>>,
     payload: Vec<u8>,
 }
 
 #[derive(Debug)]
-pub struct BTreeTablePageData {
+struct BTreeTablePageData {
     page_type: BTreePageType,
     cell_content_area: u16,
     cell_right_pointer: Option<Rc<BTreePageData>>,
@@ -74,13 +74,13 @@ pub struct BTreeTablePageData {
 }
 
 #[derive(Debug)]
-pub enum BTreePageData {
+enum BTreePageData {
     Table(BTreeTablePageData),
     #[allow(dead_code)]
     Overflow(BTreeOverflowPageData),
 }
 
-pub fn list_pages(root: &Rc<BTreePageData>, pages: &mut Vec<Rc<BTreePageData>>) {
+fn list_pages(root: &Rc<BTreePageData>, pages: &mut Vec<Rc<BTreePageData>>) {
     pages.push(root.clone());
     match root.as_ref() {
         BTreePageData::Table(root) => {
@@ -107,7 +107,7 @@ pub fn list_pages(root: &Rc<BTreePageData>, pages: &mut Vec<Rc<BTreePageData>>) 
     }
 }
 
-pub fn write_varint(buf: &mut [u8], value: u64) -> usize {
+fn write_varint(buf: &mut [u8], value: u64) -> usize {
     if value <= 0x7f {
         buf[0] = (value & 0x7f) as u8;
         return 1;
@@ -146,7 +146,7 @@ pub fn write_varint(buf: &mut [u8], value: u64) -> usize {
     n
 }
 
-pub fn length_varint(value: u64) -> usize {
+fn length_varint(value: u64) -> usize {
     let mut buf = [0u8; 10];
     write_varint(&mut buf, value)
 }
@@ -188,7 +188,7 @@ struct BTreeGenerator<'a> {
 }
 
 impl BTreeGenerator<'_> {
-    pub fn create_page(
+    fn create_page(
         &self,
         page: &BTreePageData,
         page_numbers: &HashMap<*const BTreePageData, u32>,
@@ -198,7 +198,7 @@ impl BTreeGenerator<'_> {
             BTreePageData::Overflow(page) => self.create_overflow_page(page, page_numbers),
         }
     }
-    pub fn create_overflow_page(
+    fn create_overflow_page(
         &self,
         page: &BTreeOverflowPageData,
         page_numbers: &HashMap<*const BTreePageData, u32>,
@@ -213,7 +213,7 @@ impl BTreeGenerator<'_> {
         data[4..4 + page.payload.len()].copy_from_slice(&page.payload);
         data.to_vec()
     }
-    pub fn create_btree_page(
+    fn create_btree_page(
         &self,
         page: &BTreeTablePageData,
         page_numbers: &HashMap<*const BTreePageData, u32>,

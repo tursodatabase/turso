@@ -22,7 +22,7 @@ enum LoopEmitTarget {
 }
 
 /// Emits the select-loop body.
-pub struct LoopBodyEmitter;
+pub(crate) struct LoopBodyEmitter;
 
 /// Internal state for loop-body emission.
 ///
@@ -37,7 +37,7 @@ struct LoopBody<'prog, 'ctx, 'plan> {
 }
 
 impl LoopBodyEmitter {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         plan: &'a SelectPlan,
@@ -473,6 +473,9 @@ fn condition_operands_are_available(
 ) -> Result<bool> {
     let mut ok = true;
     walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if e.is_aggregate_of_enclosing_query() {
+            return Ok(WalkControl::SkipChildren);
+        }
         if let Expr::SubqueryResult { .. } = e {
             if !allowed.contains_all_set_bits_of(&table_mask_from_expr(
                 e,

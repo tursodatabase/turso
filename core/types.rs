@@ -33,17 +33,6 @@ use std::iter::{FusedIterator, Peekable};
 use std::ops::Deref;
 use std::task::{Poll, Waker};
 
-pub(crate) mod array_text;
-mod custom_type;
-mod enum_type;
-
-pub use custom_type::{
-    Conversion, ConversionFn, Order, Subscript, TextInput, TextOutput, TextOutputFn, Type, UserType,
-};
-pub use enum_type::{
-    alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,
-};
-
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
 /// But the hard limit of number of columns is 32,767 columns i16::MAX
@@ -321,6 +310,7 @@ pub(crate) trait Extendable<T> {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(requires: ranges_are_disjoint(src, dst, len))]
 unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
     // Record decoding frequently reuses registers for short values. Fixed-size
     // copies compile inline instead of calling the platform memcpy routine.
@@ -354,6 +344,13 @@ unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(
+    requires: ranges_are_disjoint(src, dst, len),
+    ensures: |out| out.to_le_bytes().iter().fold(0, |acc, b| acc | b)
+        == unsafe { std::slice::from_raw_parts(dst.cast_const(), len) }
+            .iter()
+            .fold(0, |acc, b| acc | b),
+)]
 unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
     unsafe {
         if len >= 16 {
@@ -396,6 +393,13 @@ unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
             0
         }
     }
+}
+
+/// Whether the `len` bytes at `src` and the `len` bytes at `dst` do not overlap.
+#[cfg(anodized_panic)]
+fn ranges_are_disjoint(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let (src, dst) = (src as usize, dst as usize);
+    len == 0 || src.saturating_add(len) <= dst || dst.saturating_add(len) <= src
 }
 
 impl Text {
@@ -586,12 +590,6 @@ impl From<Text> for String {
         value.value.into_owned()
     }
 }
-
-// Note: Struct and union values are serialized directly in VDBE instructions
-// (MakeArray for structs, op_union_pack for unions) using the SQLite record format for structs
-// and [tag_name_len: 1 byte][tag_name: N bytes][record] for unions.
-// No intermediate StructValue/UnionValue types are needed — blobs are
-// constructed from registers and extracted directly into registers.
 
 /// Owned bytes stored by [`Value::Blob`].
 ///
@@ -817,7 +815,7 @@ pub(crate) enum NanPolicy {
 
 impl NanPolicy {
     pub(crate) fn for_dialect(dialect: &dyn crate::Dialect) -> Self {
-        if dialect.nan_is_a_value() {
+        if dialect.facts().values.nan_is_a_value {
             Self::Preserve
         } else {
             Self::Null
@@ -1236,6 +1234,8 @@ pub enum AggContext {
     /// would inflate every `Register` in the register file.
     External(Box<ExternalAggState>),
     Native(crate::native_ext::AggregateState),
+    /// A typed dialect's state for one aggregate call.
+    Dialect(crate::dialect::DialectAggregateState),
 }
 
 impl AggContext {
@@ -1262,18 +1262,18 @@ impl AggContext {
     pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_mut() called on extension aggregate")
             }
         }
     }
 
     /// Get a mutable reference to the builtin payload Vec (for aggregates that
-    /// grow the payload, e.g. array_agg).
+    /// grow the payload, e.g. mode).
     pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
         }
@@ -1283,7 +1283,7 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload() called on extension aggregate")
             }
         }
@@ -1644,24 +1644,6 @@ mod immutable_record {
     /// inline capacity makes each move of the vector a larger copy.
     pub type InlineValues<'a> = SmallVec<[ValueRef<'a>; 8]>;
 
-    fn values_range(payload: &[u8], range: std::ops::Range<usize>) -> Result<Vec<ValueRef<'_>>> {
-        let mut iter = iter(payload)?;
-        let mut values = Vec::try_with_capacity_ext(range.end - range.start)?;
-        if let Some(value) = iter.nth(range.start) {
-            values.push(value?);
-        } else {
-            return Ok(values);
-        }
-        for _ in range.start + 1..range.end {
-            if let Some(value) = iter.next() {
-                values.push(value?);
-            } else {
-                break;
-            }
-        }
-        Ok(values)
-    }
-
     fn two_values(
         payload: &[u8],
         idx1: usize,
@@ -1759,17 +1741,54 @@ mod immutable_record {
         Ok(false)
     }
 
-    fn last_value(payload: &[u8]) -> Option<Result<ValueRef<'_>>> {
-        if unlikely(payload.is_empty()) {
-            return Some(Err(LimboError::InternalError(
-                "Record is invalidated".into(),
-            )));
-        }
-        let iter = match iter(payload) {
-            Ok(it) => it,
-            Err(e) => return Some(Err(e)),
+    /// The rowid that ends the record `payload` of an index entry. An entry that
+    /// does not end with an integer is corrupt.
+    pub(crate) fn index_rowid(payload: &[u8]) -> Result<i64> {
+        integer_at_end(payload).ok_or_else(|| {
+            LimboError::Corrupt("an index entry does not end with a rowid".to_string())
+        })
+    }
+
+    /// The last value of a record if it is an integer. This function reads the
+    /// ends of the header and of the data, without a walk over the other
+    /// columns, as sqlite3VdbeIdxRowid does. It is stricter than SQLite for a
+    /// damaged record: SQLite does not look at the byte before the serial type.
+    // The loops of an index search call this function for each entry with an equal first column.
+    #[inline(always)]
+    pub(crate) fn integer_at_end(payload: &[u8]) -> Option<i64> {
+        let (header_size, _) = read_varint(payload).ok()?;
+        let (header, data) = payload.split_at_checked(usize::try_from(header_size).ok()?)?;
+        // The serial type of an integer is one byte. The last byte of the
+        // header is a serial type only when the byte before it ends a varint.
+        let &[.., before, serial_type @ (1..=6 | 8 | 9)] = header else {
+            return None;
         };
-        iter.last()
+        if before >= 0x80 {
+            return None;
+        }
+        let size = get_serial_type_size(u64::from(serial_type)).ok()?;
+        let value = &data[data.len().checked_sub(size)?..];
+        try_read_integer(value, serial_type).map(|(value, _)| value)
+    }
+
+    /// The first value of a record if it is an integer, and the header size
+    /// and the first serial type take one byte each, as in most index keys.
+    /// Else None, also for a record that is not valid: the general
+    /// comparison then gives the order or the error. This function makes no
+    /// error value, because an error value adds code to each inlined copy
+    /// of the comparison.
+    #[inline(always)]
+    pub(crate) fn first_integer(payload: &[u8]) -> Option<i64> {
+        let &[header_size, serial_type, ..] = payload else {
+            return None;
+        };
+        // A header size of 0x80 or more takes more than one byte, and a
+        // header of fewer than two bytes has no serial type.
+        if !(2..0x80).contains(&header_size) {
+            return None;
+        }
+        let data = payload.get(usize::from(header_size)..)?;
+        try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
     fn first_value(payload: &[u8]) -> Result<ValueRef<'_>> {
@@ -1837,14 +1856,6 @@ mod immutable_record {
             values(self.get_payload())
         }
 
-        // Don't use this in performance critical paths, prefer using `iter()` instead
-        pub(crate) fn get_values_range(
-            &self,
-            range: std::ops::Range<usize>,
-        ) -> Result<Vec<ValueRef<'_>>> {
-            values_range(self.get_payload(), range)
-        }
-
         // Idx values must be sorted ascending
         pub fn get_two_values(
             &self,
@@ -1896,11 +1907,6 @@ mod immutable_record {
         /// without deserializing the data section.
         pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
-        }
-
-        #[inline]
-        pub fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
         }
 
         #[inline]
@@ -1973,11 +1979,6 @@ mod immutable_record {
         #[inline]
         pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
-        }
-
-        #[inline]
-        pub(crate) fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
-            last_value(self.get_payload())
         }
 
         #[inline]
@@ -2221,6 +2222,7 @@ mod immutable_record {
     }
 }
 
+pub(crate) use immutable_record::{first_integer, index_rowid, integer_at_end};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2426,49 +2428,6 @@ impl<'a> Iterator for ValueIterator<'a> {
             acc = f(acc, item);
         }
         acc
-    }
-
-    #[inline(always)]
-    fn last(self) -> Option<Self::Item> {
-        let mut header = self.header_section.get();
-        if unlikely(header.is_empty()) {
-            return None;
-        }
-        let mut data_offset = 0;
-        let last_serial_type = loop {
-            let (serial_type, bytes_read) = match read_varint(header) {
-                Ok(v) => v,
-                Err(e) => {
-                    mark_unlikely();
-                    return Some(Err(e));
-                }
-            };
-            header = &header[bytes_read..];
-            if header.is_empty() {
-                break serial_type;
-            }
-            data_offset += match get_serial_type_size(serial_type) {
-                Ok(size) => size,
-                Err(e) => {
-                    mark_unlikely();
-                    return Some(Err(e));
-                }
-            };
-        };
-
-        let data = self.data_section.get();
-        if unlikely(data_offset > data.len()) {
-            return Some(Err(LimboError::Corrupt(
-                "Data section too small for indicated serial type size".into(),
-            )));
-        }
-        match read_value_serial_type(&data[data_offset..], last_serial_type) {
-            Ok((value, _)) => Some(Ok(value)),
-            Err(e) => {
-                mark_unlikely();
-                Some(Err(e))
-            }
-        }
     }
 
     /// Returns the nth element of the iterator.
@@ -2879,11 +2838,12 @@ impl IndexInfo {
     }
 }
 
+/// Orders two keys. Fails when a typed dialect's comparison fails.
 pub(crate) fn compare_immutable<V1, V2, E1, E2, I1, I2>(
     l: I1,
     r: I2,
     column_info: &[KeyInfo],
-) -> std::cmp::Ordering
+) -> Result<std::cmp::Ordering>
 where
     V1: AsValueRef,
     V2: AsValueRef,
@@ -2907,12 +2867,17 @@ where
     );
     let (l, r) = (l.take(column_info.len()), r.take(column_info.len()));
     for (i, (l, r)) in l.zip(r).enumerate() {
-        let cmp = cmp_in_column(&l.as_value_ref(), &r.as_value_ref(), &column_info[i]);
+        let (l, r) = (l.as_value_ref(), r.as_value_ref());
+        let key = &column_info[i];
+        let cmp = match &key.collation {
+            CollationSeq::Dialect(_) => try_cmp_in_column(&l, &r, key)?,
+            _ => cmp_in_column(&l, &r, key),
+        };
         if !cmp.is_eq() {
-            return cmp;
+            return Ok(cmp);
         }
     }
-    std::cmp::Ordering::Equal
+    Ok(std::cmp::Ordering::Equal)
 }
 
 pub fn compare_immutable_iter<V, E1, E2>(
@@ -2942,11 +2907,10 @@ where
     Ok(std::cmp::Ordering::Equal)
 }
 
-/// [cmp_in_column] that fails for a stored value its type cannot read.
+/// [cmp_in_column] that fails for a stored value its type cannot read, or when a typed dialect's
+/// comparison fails.
 pub(crate) fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
-    key.collation.check_stored(*a)?;
-    key.collation.check_stored(*b)?;
-    Ok(cmp_in_column(a, b, key))
+    Ok(cmp_with_sort(key.collation.try_compare(*a, *b)?, a, b, key))
 }
 
 pub(crate) fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
@@ -3075,6 +3039,17 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
     }
 }
 
+/// Returns true if a cell with this order goes after the position of the seek.
+#[inline(always)]
+pub(crate) fn is_after_seek(cell_vs_key: std::cmp::Ordering, seek_op: SeekOp) -> bool {
+    // An index can have several cells that are equal to the key. GE goes to the
+    // first one, and LE goes to the last one.
+    match seek_op {
+        SeekOp::GE { .. } | SeekOp::LT => cell_vs_key.is_ge(),
+        SeekOp::GT | SeekOp::LE { .. } => cell_vs_key.is_gt(),
+    }
+}
+
 /// Optimized integer-first record comparison function.
 ///
 /// This function is an optimized version of `compare_payload_generic()` for the
@@ -3115,6 +3090,10 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
 #[inline(always)]
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_int<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3124,7 +3103,7 @@ fn compare_payload_int<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
-    I: ExactSizeIterator<Item = V>,
+    I: ExactSizeIterator<Item = V> + Clone,
 {
     if left_packed.len() < 2 {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
@@ -3211,6 +3190,10 @@ where
 /// 4. **Length comparison**: If strings are equal, compares lengths
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_string<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3252,6 +3235,30 @@ where
     compare_payload_string_slow(left_packed, right_unpacked, index_info, tie_breaker)
 }
 
+/// Whether `result` of a fast path of the record comparison is the result
+/// of [compare_payload_generic]. A pair with an error is not compared, since
+/// the two can find a corrupt record in different places.
+#[cfg(anodized_panic)]
+fn matches_generic_comparison<V, I>(
+    result: &Result<std::cmp::Ordering>,
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> bool
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V>,
+{
+    match (
+        result,
+        compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker),
+    ) {
+        (Ok(fast), Ok(generic)) => *fast == generic,
+        _ => true,
+    }
+}
+
 /// Compares the fields after the first one of `left_packed` and
 /// `right_unpacked`, for a first field that is equal. It is not inlined, so
 /// that [compare_payload_string] keeps a small stack frame.
@@ -3276,7 +3283,10 @@ where
 /// Thus this function does not need the code of the full UTF-8 validation and
 /// of the errors, and [compare_payload_string] keeps a small stack frame.
 #[inline(always)]
-fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_first_text_binary(
+    left_packed: &[u8],
+    rhs: &[u8],
+) -> Option<std::cmp::Ordering> {
     let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
     let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
     if serial_type < 13 || serial_type & 1 == 0 {
@@ -3487,9 +3497,7 @@ where
         };
 
         let key_info = &index_info.key_info[field_idx];
-        key_info.collation.check_stored(lhs_value)?;
-        key_info.collation.check_stored(*rhs_value)?;
-        let comparison = key_info.collation.compare(lhs_value, *rhs_value);
+        let comparison = key_info.collation.try_compare(lhs_value, *rhs_value)?;
 
         let final_comparison = cmp_with_sort(comparison, &lhs_value, rhs_value, key_info);
 
@@ -3809,7 +3817,9 @@ pub enum Cursor {
     IndexMethod(Box<dyn IndexMethodCursor>),
     Pseudo(Box<PseudoCursor>),
     Sorter(Box<Sorter>),
-    Virtual(VirtualTableCursor),
+    /// Boxed like the other cursors: a virtual table cursor is 72 bytes, and
+    /// each statement keeps a slot of the size of this enum for each cursor.
+    Virtual(Box<VirtualTableCursor>),
     /// Permanently-null placeholder installed by `NullRow` on a
     /// never-opened cursor slot; all reads yield NULL.
     NullRow,
@@ -4478,40 +4488,45 @@ mod tests {
     }
 
     #[test]
-    fn test_value_iterator_last_decodes_only_the_last_value() {
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![
+    fn index_rowid_reads_each_integer_size_after_each_serial_type_size() {
+        let rowids = [0, 1, 2, 7, 23, 31, 39, 47].into_iter().flat_map(|bits| {
+            let first = 1_i64 << bits;
+            [first - 1, first, -first, -first - 1]
+        });
+        for rowid in rowids.chain([i64::MAX, i64::MIN]) {
+            // The serial types of these texts take one, two and three bytes.
+            for text_len in [0, 1, 57, 58, 8185, 8186] {
+                let text = Value::build_text("a".repeat(text_len));
+                let rowid_value = Value::from_i64(rowid);
+                for values in [
+                    [&text, &rowid_value].as_slice(),
+                    [&Value::Null, &text, &Value::from_i64(1), &rowid_value].as_slice(),
+                ] {
+                    let record = ImmutableRecord::from_values(values.iter().copied(), values.len());
+                    assert_that!(index_rowid(record.unwrap().get_payload()).unwrap())
+                        .described_as(format!("rowid {rowid}, text length {text_len}"))
+                        .is_equal_to(rowid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_rowid_of_a_record_without_a_rowid_is_an_error() {
+        for last in [
             Value::Null,
-            Value::from_i64(100),
-            Value::from_f64(std::f64::consts::PI),
-            Value::Text(Text::new("test")),
-            Value::from_slice(&[1, 2, 3]).expect(crate::alloc::ALLOC_ERR_MSG),
-            Value::from_i64(0),
-            Value::from_i64(1),
-            Value::from_i64(-7_000_000_000),
-        ]);
-        record.serialize(&mut buf);
-
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert_eq!(
-            iter.last().unwrap().unwrap(),
-            ValueRef::from_i64(-7_000_000_000)
-        );
-
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![Value::Text(Text::new("only"))]);
-        record.serialize(&mut buf);
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert_eq!(
-            iter.last().unwrap().unwrap(),
-            ValueRef::Text(TextRef::new("only", TextSubtype::Text))
-        );
-
-        let mut buf = std::vec::Vec::new();
-        let record = Record::new(vec![]);
-        record.serialize(&mut buf);
-        let iter = ValueIterator::new(&buf).unwrap();
-        assert!(iter.last().is_none());
+            Value::from_f64(1.5),
+            Value::build_text("a"),
+            // The serial type is 129. Its second byte is 1, as the serial type of an integer.
+            Value::build_text("a".repeat(58)),
+            Value::from_blob(vec![0; 200]),
+        ] {
+            let values = [&Value::from_i64(5), &last];
+            let record = ImmutableRecord::from_values(values, values.len()).unwrap();
+            assert_that!(index_rowid(record.get_payload())).is_err();
+        }
+        let header_size_after_the_end = [127, 1, 1, 5, 7];
+        assert_that!(index_rowid(&header_size_after_the_end)).is_err();
     }
 
     #[test]

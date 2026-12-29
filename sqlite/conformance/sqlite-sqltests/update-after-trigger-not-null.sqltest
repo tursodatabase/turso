@@ -30,3 +30,23 @@ test after-update-trigger-or-replace-uses-default {
 expect {
     def
 }
+
+# The DEFAULT comes into the row after the BEFORE triggers. It must get the affinity of its column in
+# the table and in the index.
+@cross-check-integrity
+test before-update-trigger-or-replace-default-gets-the-affinity {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT NOT NULL DEFAULT '5', b TEXT NOT NULL DEFAULT 6);
+    CREATE INDEX i ON t(a, b);
+    INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y');
+    CREATE TRIGGER g BEFORE UPDATE ON t BEGIN SELECT 1; END;
+    UPDATE OR REPLACE t SET a = NULL, b = NULL WHERE id = 1;
+    UPDATE t SET a = '7', b = 8 WHERE id = 2;
+    SELECT *, typeof(a), typeof(b) FROM t NOT INDEXED;
+    SELECT a, b, typeof(a), typeof(b) FROM t INDEXED BY i WHERE a > 0;
+}
+expect {
+    1|5|6|integer|text
+    2|7|8|integer|text
+    5|6|integer|text
+    7|8|integer|text
+}

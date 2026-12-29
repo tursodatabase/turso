@@ -8,6 +8,12 @@ updates the JavaScript and WebAssembly bindings package.json and
 package-lock.json files, updates the Java bindings gradle.properties file,
 updates the .NET bindings Directory.Build.props file, uses cargo update to
 update Cargo.lock, creates a git commit, and adds a version tag.
+
+Nothing leaves this machine: pushing the tag is what builds the release, and
+the script ends by saying how to push the branch and the tag, and how to undo
+the commit and the tag.
+
+    scripts/update-version.py 0.9.0
 """
 
 import argparse
@@ -66,7 +72,13 @@ def iter_cargo_toml_files():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Update version in project files")
+    parser = argparse.ArgumentParser(
+        description="Set the version everywhere, commit it, and tag the commit",
+        epilog=(
+            "The commit and the tag stay on this machine. The script prints the "
+            "commands that publish them, and the commands that undo them."
+        ),
+    )
 
     # Version argument
     parser.add_argument("version", help="The new version to set (e.g., 0.1.0)")
@@ -77,19 +89,19 @@ def parse_args():
 
 def validate_version(version):
     pattern = r"^\d+\.\d+\.\d+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$"
-    if not re.match(pattern, version):
-        print(f"Error: invalid version format '{version}'", file=sys.stderr)
-        print("Expected format: MAJOR.MINOR.PATCH[-pre.RELEASE] (e.g., 0.6.0, 0.6.0-pre.123)", file=sys.stderr)
-        sys.exit(1)
     if version.startswith("v"):
-        print("Error: version should not start with 'v' (e.g., use 0.6.0, not v0.6.0)", file=sys.stderr)
-        sys.exit(1)
+        fail("version should not start with 'v' (e.g., use 0.6.0, not v0.6.0)")
+    if not re.match(pattern, version):
+        fail(
+            f"invalid version format '{version}'\n"
+            "Expected format: MAJOR.MINOR.PATCH[-pre.RELEASE] (e.g., 0.6.0, 0.6.0-pre.123)"
+        )
 
 def extract_current_version(content):
     """Extract the current version from Cargo.toml content."""
     match = re.search(r'workspace\.package\]\s*\nversion\s*=\s*"([^"]+)"', content)
     if not match:
-        sys.exit(1)
+        fail("could not find the version in [workspace.package] of Cargo.toml")
     return match.group(1)
 
 
@@ -97,10 +109,7 @@ def update_cargo_toml(new_version):
     """Update all version references in Cargo.toml to the new version."""
     try:
         cargo_path = Path("Cargo.toml")
-        if not cargo_path.exists():
-            sys.exit(1)
-
-        content = cargo_path.read_text()
+        content = read_root_manifest()
 
         current_version = extract_current_version(content)
 
@@ -127,8 +136,9 @@ def update_cargo_toml(new_version):
 
         cargo_path.write_text(updated_content)
         return True
-    except Exception:
-        sys.exit(1)
+    except Exception as e:
+        print(f"Error updating Cargo.toml: {e}", file=sys.stderr)
+        return False
 
 
 def update_member_cargo_toml(current_version, new_version):
@@ -155,11 +165,12 @@ def update_member_cargo_toml(current_version, new_version):
             if version != new_version
         ]
         if remaining:
+            # Return to main, which prints how to discard the changed files.
             print(
                 f"Error: could not update path dependencies in {cargo_path}: {remaining}",
                 file=sys.stderr,
             )
-            sys.exit(1)
+            return False
         cargo_path.write_text(content)
     return True
 
@@ -191,6 +202,7 @@ def update_package_json(dir_path, new_version):  # noqa: C901
     try:
         package_path = dir_path / "package.json"
         if not package_path.exists():
+            print(f"Error: {package_path} not found", file=sys.stderr)
             return False
 
         # Read and parse the package.json file
@@ -213,7 +225,8 @@ def update_package_json(dir_path, new_version):  # noqa: C901
         # Write updated package.json
         with open(package_path, "w") as f:
             json.dump(package_data, f, indent=2)
-    except Exception:
+    except Exception as e:
+        print(f"Error updating {package_path}: {e}", file=sys.stderr)
         return False
 
     # Update package-lock.json if it exists
@@ -247,17 +260,18 @@ def update_package_json(dir_path, new_version):  # noqa: C901
             json.dump(lock_data, f, indent=2)
 
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error updating {lock_path}: {e}", file=sys.stderr)
         return False
 
 def run_yarn_install(path):
     """Run yarn install to update yarn-lock.json"""
     try:
-        # Run cargo update showing its output with verbose flag
         print(f"Info: run yarn install at path {path}")
         subprocess.run(["yarn", "install"], check=True, cwd=path)
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error running yarn install in {path}: {e}", file=sys.stderr)
         return False
 
 def update_all_packages(new_version):
@@ -330,12 +344,16 @@ def run_cargo_update():
         print("Info: run cargo update")
         subprocess.run(["cargo", "update", "--workspace", "--verbose"], check=True)
         return True
-    except Exception:
+    except Exception as e:
+        print(f"Error running cargo update: {e}", file=sys.stderr)
         return False
 
 
 def create_git_commit_and_tag(version):
     """Create a git commit with all changes and add a version tag."""
+    tag_name = f"v{version}"
+    commit_message = f"Turso {version}"
+    head_before = git("rev-parse", "HEAD")
     try:
         # Add files that exist and have changes
         files_to_add = [str(path) for path in iter_cargo_toml_files()]
@@ -367,38 +385,164 @@ def create_git_commit_and_tag(version):
             subprocess.run(["git", "add", file], check=True)
 
         # Create commit
-        commit_message = f"Turso {version}"
         subprocess.run(["git", "commit", "-m", commit_message], check=True)
 
         # Create tag
-        tag_name = f"v{version}"
         subprocess.run(["git", "tag", "-a", tag_name, "-m", f"Version {version}"], check=True)
 
         return True
-    except Exception as e:
-        print(f"Error in git operations: {e}")
+    except (KeyboardInterrupt, Exception) as e:
+        # Ctrl-C while git waits, for example for a signature, must print
+        # the same advice as any other failure of this step.
+        error = e if isinstance(e, Exception) else "interrupted"
+        print(f"Error in git operations: {error}", file=sys.stderr)
+        print_git_failure_advice(head_before, commit_message, tag_name)
         return False
 
 
+def print_git_failure_advice(head_before, commit_message, tag_name):
+    """Say how to undo what is actually there: the tag step can fail after
+    the commit is made, and the commit step can fail with files staged."""
+    # Compare commit ids, not subjects: a hook can rewrite the subject, and
+    # log.showSignature adds lines to the output of git log.
+    if git("rev-parse", "HEAD") != head_before:
+        undo = "git reset --hard HEAD~1"
+        what = "the commit"
+        if git("tag", "--list", tag_name):
+            undo = f"git tag -d {tag_name} && {undo}"
+            what = "the commit and the tag"
+        print(
+            f'Nothing was pushed. HEAD is the "{commit_message}" commit.\n'
+            f"To undo {what}:\n\n"
+            f"    {undo}\n",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "Nothing was committed or tagged. The version changes are in\n"
+            "the working tree, some staged. To discard them:\n\n"
+            "    git reset --hard HEAD\n",
+            file=sys.stderr,
+        )
+
+
 def main():
+    # Show the script's own messages in order with the output of the commands
+    # it runs, also when the output goes to a pipe or a file.
+    sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
     new_version = args.version
-    current_version = extract_current_version(Path("Cargo.toml").read_text())
+    current_version = extract_current_version(read_root_manifest())
+    branch = check_release_ready(new_version, current_version)
 
-    if not update_cargo_toml(new_version):
-        sys.exit("Error updating Cargo.toml")
-    if not update_member_cargo_toml(current_version, new_version):
-        sys.exit("Error updating member Cargo.toml files")
-    if not update_all_packages(new_version):
-        sys.exit("Error updating npm packages")
-    if not update_gradle_properties(new_version):
-        sys.exit("Error updating Java version")
-    if not update_dotnet_props(new_version):
-        sys.exit("Error updating .NET version")
-    if not run_cargo_update():
-        sys.exit("Error updating Cargo.lock")
+    print(f"Info: update Turso {current_version} -> {new_version} on branch {branch}")
+
+    steps = [
+        ("update Cargo.toml", lambda: update_cargo_toml(new_version)),
+        (
+            "update the member Cargo.toml files",
+            lambda: update_member_cargo_toml(current_version, new_version),
+        ),
+        ("update the npm packages", lambda: update_all_packages(new_version)),
+        ("update the Java version", lambda: update_gradle_properties(new_version)),
+        ("update the .NET version", lambda: update_dotnet_props(new_version)),
+        ("update Cargo.lock", run_cargo_update),
+    ]
+    for description, step in steps:
+        # A step can also raise, for example on invalid TOML or Ctrl-C.
+        # The advice below must appear for that failure too.
+        try:
+            ok = step()
+        except KeyboardInterrupt:
+            print("Error: interrupted", file=sys.stderr)
+            ok = False
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            ok = False
+        if not ok:
+            print(
+                "Nothing was committed or tagged. The working tree holds the\n"
+                "changes the script made so far. To discard them:\n\n"
+                "    git restore .\n",
+                file=sys.stderr,
+            )
+            fail(f"could not {description}")
+
+    # The git step reports its own recovery advice: it can fail after the
+    # commit is made, when discarding the working tree would not undo it.
     if not create_git_commit_and_tag(new_version):
-        sys.exit("Error creating version commit and tag")
+        fail("could not create the version commit and tag")
+
+    print_next_steps(new_version, current_version, branch)
+
+
+def read_root_manifest():
+    """Return the text of the workspace manifest, or stop if it is not here."""
+    cargo_path = Path("Cargo.toml")
+    if not cargo_path.exists():
+        fail("Cargo.toml not found; run this script from the repository root")
+    return cargo_path.read_text()
+
+
+def check_release_ready(new_version, current_version):
+    """Stop before any file changes when the release cannot be made. Return the branch."""
+    tag = f"v{new_version}"
+    if new_version == current_version:
+        fail(f"the version is already {new_version}")
+    branch = git("branch", "--show-current")
+    if not branch:
+        fail("HEAD is detached; check out main or a release branch first")
+    # Untracked files count too: the commit step would stage an untracked
+    # Cargo.toml, and the printed undo command would then delete it. Ask for
+    # them explicitly, because status.showUntrackedFiles can hide them.
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        fail("the working tree has changes or untracked files; commit, stash or remove them first")
+    if git("tag", "--list", tag):
+        fail(f"tag {tag} already exists; delete it with 'git tag -d {tag}' if it is wrong")
+    return branch
+
+
+def print_next_steps(new_version, current_version, branch):
+    """Say how to publish the commit and the tag, and how to undo them."""
+    tag = f"v{new_version}"
+    print(f"\nCommitted and tagged Turso {tag} ({current_version} -> {new_version}) on {branch}.")
+    print(f"""Nothing has been pushed. To publish the release:
+
+    git push --atomic origin {branch} {tag}
+
+Pushing the tag starts the release workflow in CI, which builds the artifacts
+and creates the GitHub release. Push the branch and the tag together with
+--atomic: a tag that points to a commit the branch does not have would start
+a release from the wrong commit.""")
+    if branch == "main" and re.match(r"^\d+\.\d+\.0$", new_version):
+        release_branch = "v" + ".".join(new_version.split(".")[:2])
+        print(f"""
+A release also needs a release branch, which receives the bug fixes of
+{new_version.rsplit(".", 1)[0]}.x:
+
+    git branch {release_branch} {tag}
+    git push origin {release_branch}""")
+    print(f"""
+To undo the commit and the tag instead, as long as you have not pushed:
+
+    git tag -d {tag} && git reset --hard HEAD~1
+
+The "Release lifecycle" section of CONTRIBUTING.md describes which branch
+each kind of release is tagged on.""")
+
+
+def git(*args):
+    """Run git and return its output without the surrounding whitespace."""
+    result = subprocess.run(["git", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def fail(message):
+    """Stop with a message that says what went wrong."""
+    print(f"update-version: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 if __name__ == "__main__":

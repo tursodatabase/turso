@@ -25,6 +25,11 @@ pub struct GeneratedStatement {
     /// of an INSERT, UPDATE or DELETE, or the table of a DROP TABLE. The
     /// foreign key coverage report counts these writes.
     pub written_table: Option<String>,
+    /// The known gap that explains an "integer overflow" error of Turso
+    /// alone: [`KnownGap::SubqueryRunsWhereSqliteSkipsIt`] when the statement
+    /// contains a subquery expression and the run avoids that gap. The oracle
+    /// then accepts the error and does not run the statement on SQLite.
+    pub turso_overflow_gap: Option<KnownGap>,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -301,23 +306,23 @@ pub struct SqlGenBackend {
 
 /// How [`SqlGenBackend`] generates statements.
 #[derive(Debug, Clone)]
-pub struct SqlGenOptions {
+pub(crate) struct SqlGenOptions {
     /// Probability that each expression-list SELECT column is a window
     /// function.
-    pub window_function_probability: f64,
+    pub(crate) window_function_probability: f64,
     /// Named statement-weight mix.
-    pub profile: WeightProfile,
+    pub(crate) profile: WeightProfile,
     /// Leave out DROP TABLE and ALTER TABLE, which materialized views do not
     /// follow.
-    pub ivm: bool,
+    pub(crate) ivm: bool,
     /// Generate foreign keys, upserts and values that hit parent keys.
-    pub foreign_keys: bool,
+    pub(crate) foreign_keys: bool,
     /// The SQL dialect to generate.
-    pub dialect: Dialect,
+    pub(crate) dialect: Dialect,
     /// The known gaps that generation steers around.
-    pub avoided_gaps: AvoidedGaps,
+    pub(crate) avoided_gaps: AvoidedGaps,
     /// Turso runs in MVCC mode, where some known gaps show.
-    pub mvcc: bool,
+    pub(crate) mvcc: bool,
 }
 
 impl Default for SqlGenOptions {
@@ -362,7 +367,7 @@ fn schema_has_a_shadowed_table_name(schema: &sql_gen::Schema) -> bool {
 impl SqlGenBackend {
     /// Record the declared type name of `column` of the table with
     /// qualified name `table`, which limits the values generated for it.
-    pub fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
+    pub(crate) fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
         self.ctx.set_column_type_name(table, column, type_name);
     }
 
@@ -373,7 +378,7 @@ impl SqlGenBackend {
     /// Construct with a non-zero probability that each expression-list
     /// result column is a window function (used by the window-function-
     /// focused fuzzing path) and a chosen statement-weight profile.
-    pub fn new_with_window_weight(
+    fn new_with_window_weight(
         seed: u64,
         window_function_probability: f64,
         profile: WeightProfile,
@@ -388,7 +393,7 @@ impl SqlGenBackend {
         )
     }
 
-    pub fn new_with_options(seed: u64, options: SqlGenOptions) -> Self {
+    pub(crate) fn new_with_options(seed: u64, options: SqlGenOptions) -> Self {
         let SqlGenOptions {
             window_function_probability,
             profile,
@@ -522,6 +527,10 @@ impl SqlGenerator for SqlGenBackend {
             .or_else(|| stmt.non_unique_order_by_reason(schema))
             .map(str::to_string);
         let check_unnesting_invariant = self.ctx.take_generated_correlated_subquery();
+        let has_expression_subquery = self.ctx.take_generated_expression_subquery();
+        let gap = KnownGap::SubqueryRunsWhereSqliteSkipsIt;
+        let turso_overflow_gap =
+            (has_expression_subquery && self.policy.avoids(gap)).then_some(gap);
         Ok(GeneratedStatement {
             sql,
             is_ddl,
@@ -530,6 +539,7 @@ impl SqlGenerator for SqlGenBackend {
             unordered_limit_reason,
             check_unnesting_invariant,
             written_table: stmt.written_table().map(str::to_string),
+            turso_overflow_gap,
         })
     }
 
@@ -559,7 +569,11 @@ impl PropTestBackend {
         Self::new_with_options(seed_bytes, recursive_cte_focus, false)
     }
 
-    pub fn new_with_options(seed_bytes: [u8; 32], recursive_cte_focus: bool, ivm: bool) -> Self {
+    pub(crate) fn new_with_options(
+        seed_bytes: [u8; 32],
+        recursive_cte_focus: bool,
+        ivm: bool,
+    ) -> Self {
         let test_runner = TestRunner::new_with_rng(
             proptest::test_runner::Config::default(),
             proptest::test_runner::TestRng::from_seed(
@@ -651,6 +665,7 @@ impl SqlGenerator for PropTestBackend {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            turso_overflow_gap: None,
         })
     }
 }
@@ -677,10 +692,6 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Boolean => sql_gen_prop::DataType::Integer,
                     sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
                     sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
-                    // Array types have no prop equivalent — map to Blob
-                    sql_gen::DataType::IntegerArray
-                    | sql_gen::DataType::RealArray
-                    | sql_gen::DataType::TextArray => sql_gen_prop::DataType::Blob,
                 };
                 let mut col = sql_gen_prop::ColumnDef::new(c.name.clone(), dt);
                 if !c.nullable {

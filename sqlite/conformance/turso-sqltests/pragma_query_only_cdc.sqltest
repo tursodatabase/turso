@@ -1,0 +1,16 @@
+@database :memory:
+
+# COMMIT with change data capture adds a commit record to the write transaction
+# that is open. query_only does not refuse it: SQLite does not refuse a COMMIT.
+test pragma-query-only-allows-commit-with-change-data-capture {
+    CREATE TABLE t(a);
+    PRAGMA capture_data_changes_conn('full');
+    BEGIN;
+    INSERT INTO t VALUES (1);
+    PRAGMA query_only = 1;
+    COMMIT;
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}

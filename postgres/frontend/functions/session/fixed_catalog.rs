@@ -8,9 +8,10 @@ use crate::typing::{Builtins, Catalog, TypeRow};
 use turso_core::Result;
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 
-use super::{FixedSession, FuncCandidate, RangeVar, Session};
+use super::{CatalogLookup, FixedSession, FuncCandidate, RangeVar, SessionState};
 use crate::functions::call::INVALID_OID;
 use crate::functions::error::{ereport, SoftResult, ERRCODE_UNDEFINED_OBJECT};
+use crate::functions::lsyscache::TypeLookup;
 
 impl FixedSession {
     /// Gives the session the objects of `catalog`, for a test of a port
@@ -44,8 +45,8 @@ pub(crate) struct FixedCatalog {
     functions: Vec<FixedFunction>,
     /// The oid and the name of each role.
     roles: Vec<(Oid, String)>,
-    /// The domain and the name of each CHECK constraint of a domain.
-    domain_checks: Vec<(Oid, String)>,
+    /// The domains that have a CHECK constraint.
+    domains_with_check: Vec<Oid>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,9 +87,9 @@ impl FixedCatalog {
         self
     }
 
-    /// Adds the CHECK constraint `name` to the domain `domain`.
-    pub(in crate::functions) fn domain_check(mut self, domain: Oid, name: &str) -> Self {
-        self.domain_checks.push((domain, name.to_string()));
+    /// Adds a CHECK constraint to the domain `domain`.
+    pub(in crate::functions) fn domain_check(mut self, domain: Oid) -> Self {
+        self.domains_with_check.push(domain);
         self
     }
 
@@ -164,8 +165,7 @@ impl FixedCatalog {
     }
 }
 
-#[turso_macros::delegate(to = self.session)]
-impl Session for FixedCatalogSession {
+impl TypeLookup for FixedCatalogSession {
     fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
         if typid < FIRST_NORMAL_OBJECT_ID {
             return Ok(Builtins.type_by_oid(typid));
@@ -195,16 +195,23 @@ impl Session for FixedCatalogSession {
             .1)
     }
 
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>> {
-        let mut names: Vec<String> = self
+    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>> {
+        Ok(self
             .catalog
-            .domain_checks
+            .namespaces
             .iter()
-            .filter(|(of, _)| *of == domain)
-            .map(|(_, name)| name.clone())
-            .collect();
-        names.sort();
-        Ok(names)
+            .find(|(oid, _)| *oid == nspid)
+            .map(|(_, name)| name.clone()))
+    }
+}
+
+#[turso_macros::delegate(to = self.session)]
+impl SessionState for FixedCatalogSession {}
+
+#[turso_macros::delegate(to = self.session)]
+impl CatalogLookup for FixedCatalogSession {
+    fn domain_has_check(&self, domain: Oid) -> Result<bool> {
+        Ok(self.catalog.domains_with_check.contains(&domain))
     }
 
     fn parse_type_string(&self, str: &str, soft: bool) -> Result<SoftResult<(Oid, i32)>> {
@@ -281,15 +288,6 @@ impl Session for FixedCatalogSession {
             .relation_row(relid)
             .expect("the relation exists")
             .visible)
-    }
-
-    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>> {
-        Ok(self
-            .catalog
-            .namespaces
-            .iter()
-            .find(|(oid, _)| *oid == nspid)
-            .map(|(_, name)| name.clone()))
     }
 
     fn funcname_get_candidates(

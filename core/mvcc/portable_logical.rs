@@ -22,7 +22,7 @@ const SQLITE_INTERNAL_PREFIX: &str = "sqlite_";
 const TURSO_INTERNAL_PREFIX: &str = "__turso_internal_";
 const TURSO_SYNC_PREFIX: &str = "turso_sync_";
 
-pub(crate) fn is_portable_logical_name(name: &str) -> bool {
+pub(super) fn is_portable_logical_name(name: &str) -> bool {
     !name.starts_with(SQLITE_INTERNAL_PREFIX)
         && !name.starts_with(TURSO_INTERNAL_PREFIX)
         && !name.starts_with(TURSO_SYNC_PREFIX)
@@ -30,11 +30,11 @@ pub(crate) fn is_portable_logical_name(name: &str) -> bool {
         && name != TURSO_CDC_VERSION_TABLE_NAME
 }
 
-pub(crate) fn is_portable_table_schema_row(row: &SqliteSchemaRow) -> bool {
+pub(super) fn is_portable_table_schema_row(row: &SqliteSchemaRow) -> bool {
     row.root_page != 0 && row.row_type.eq_ignore_ascii_case("table") && is_portable_schema_row(row)
 }
 
-pub(crate) fn is_portable_schema_row(row: &SqliteSchemaRow) -> bool {
+pub(super) fn is_portable_schema_row(row: &SqliteSchemaRow) -> bool {
     is_portable_logical_name(row.name)
         && (row.row_type.eq_ignore_ascii_case("table")
             || row.row_type.eq_ignore_ascii_case("index")
@@ -63,7 +63,7 @@ impl Default for PortableLogicalBuilder<'_> {
 }
 
 pub(crate) struct PortableObjectMapEntry<'a> {
-    pub(crate) mv_table_id: i64,
+    pub(super) mv_table_id: i64,
     pub(crate) name: &'a str,
 }
 
@@ -82,7 +82,7 @@ impl<'a> PortableLogicalBuilder<'a> {
         Ok(idx)
     }
 
-    pub(crate) fn add_object_map(&mut self, entry: PortableObjectMapEntry<'a>) -> Result<bool> {
+    pub(super) fn add_object_map(&mut self, entry: PortableObjectMapEntry<'a>) -> Result<bool> {
         if !is_portable_logical_name(entry.name) || self.object_map_ids.contains(&entry.mv_table_id)
         {
             return Ok(false);
@@ -108,7 +108,7 @@ impl<'a> PortableLogicalBuilder<'a> {
         Ok(true)
     }
 
-    pub(crate) fn add_metadata(&mut self, key: &'a str, value: &'a str) -> Result<()> {
+    pub(super) fn add_metadata(&mut self, key: &'a str, value: &'a str) -> Result<()> {
         let key_ref = self.intern_string(key)?;
         let value_ref = self.intern_string(value)?;
         let mut meta = crate::alloc::vec![];

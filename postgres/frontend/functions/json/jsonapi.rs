@@ -17,11 +17,9 @@
 //! PostgreSQL only. `JSON_UNICODE_UNTRANSLATABLE` cannot happen when the
 //! encoding of the server is UTF8.
 
-use std::cell::Cell;
-
 use turso_core::{LimboError, Result};
 
-use crate::functions::error::{Report, ERRCODE_STATEMENT_TOO_COMPLEX};
+use crate::functions::stack_depth::{check_stack_depth, StackDepthGuard};
 
 /// `JsonTokenType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,12 +236,14 @@ pub(in crate::functions) fn pg_parse_json(
     lex: &mut JsonLexContext<'_>,
     sem: &mut dyn JsonSemAction,
 ) -> ParseResult {
+    let depth = check_stack_depth()?;
+
     // Get the first token.
     json_lex(lex)?;
 
     match lex_peek(lex) {
-        JsonTokenType::ObjectStart => parse_object(lex, sem)?,
-        JsonTokenType::ArrayStart => parse_array(lex, sem)?,
+        JsonTokenType::ObjectStart => parse_object(lex, sem, &depth)?,
+        JsonTokenType::ArrayStart => parse_array(lex, sem, &depth)?,
         // A JSON text can be one scalar.
         _ => parse_scalar(lex, sem)?,
     }
@@ -257,6 +257,8 @@ pub(in crate::functions) fn pg_parse_json(
 pub(in crate::functions) fn json_count_array_elements(
     lex: &JsonLexContext<'_>,
 ) -> std::result::Result<i32, JsonParseErrorType> {
+    let depth = check_stack_depth()?;
+
     // The copy does not need the texts of the strings.
     let mut copylex = JsonLexContext {
         input: lex.input,
@@ -280,7 +282,7 @@ pub(in crate::functions) fn json_count_array_elements(
     if lex_peek(&copylex) != JsonTokenType::ArrayEnd {
         loop {
             count += 1;
-            parse_array_element(&mut copylex, &mut NullSemAction)?;
+            parse_array_element(&mut copylex, &mut NullSemAction, &depth)?;
             if copylex.token_type != JsonTokenType::Comma {
                 break;
             }
@@ -352,7 +354,11 @@ fn parse_scalar(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> Pa
 
 /// An object field is `"name" : value`, where the value is a scalar, an
 /// object or an array.
-fn parse_object_field(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
+fn parse_object_field(
+    lex: &mut JsonLexContext<'_>,
+    sem: &mut dyn JsonSemAction,
+    depth: &StackDepthGuard,
+) -> ParseResult {
     if lex_peek(lex) != JsonTokenType::String {
         return Err(report_parse_error(JsonParseContext::String, lex));
     }
@@ -368,8 +374,8 @@ fn parse_object_field(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction)
     sem.object_field_start(lex, &mut fname, isnull)?;
 
     match tok {
-        JsonTokenType::ObjectStart => parse_object(lex, sem)?,
-        JsonTokenType::ArrayStart => parse_array(lex, sem)?,
+        JsonTokenType::ObjectStart => parse_object(lex, sem, depth)?,
+        JsonTokenType::ArrayStart => parse_array(lex, sem, depth)?,
         _ => parse_scalar(lex, sem)?,
     }
 
@@ -379,8 +385,12 @@ fn parse_object_field(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction)
 
 /// An object is a sequence of object fields between braces, with commas
 /// between the fields. It can be empty.
-fn parse_object(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
-    check_stack_depth()?;
+fn parse_object(
+    lex: &mut JsonLexContext<'_>,
+    sem: &mut dyn JsonSemAction,
+    depth: &StackDepthGuard,
+) -> ParseResult {
+    depth.check()?;
 
     sem.object_start(lex)?;
 
@@ -394,10 +404,10 @@ fn parse_object(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> Pa
 
     match lex_peek(lex) {
         JsonTokenType::String => {
-            parse_object_field(lex, sem)?;
+            parse_object_field(lex, sem, depth)?;
             while lex_peek(lex) == JsonTokenType::Comma {
                 json_lex(lex)?;
-                parse_object_field(lex, sem)?;
+                parse_object_field(lex, sem, depth)?;
             }
         }
         JsonTokenType::ObjectEnd => {}
@@ -413,7 +423,11 @@ fn parse_object(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> Pa
     Ok(())
 }
 
-fn parse_array_element(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
+fn parse_array_element(
+    lex: &mut JsonLexContext<'_>,
+    sem: &mut dyn JsonSemAction,
+    depth: &StackDepthGuard,
+) -> ParseResult {
     let tok = lex_peek(lex);
     let isnull = tok == JsonTokenType::Null;
 
@@ -421,8 +435,8 @@ fn parse_array_element(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction
 
     // An array element is an object, an array or a scalar.
     match tok {
-        JsonTokenType::ObjectStart => parse_object(lex, sem)?,
-        JsonTokenType::ArrayStart => parse_array(lex, sem)?,
+        JsonTokenType::ObjectStart => parse_object(lex, sem, depth)?,
+        JsonTokenType::ArrayStart => parse_array(lex, sem, depth)?,
         _ => parse_scalar(lex, sem)?,
     }
 
@@ -432,8 +446,12 @@ fn parse_array_element(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction
 
 /// An array is a sequence of array elements between brackets, with commas
 /// between the elements. It can be empty.
-fn parse_array(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> ParseResult {
-    check_stack_depth()?;
+fn parse_array(
+    lex: &mut JsonLexContext<'_>,
+    sem: &mut dyn JsonSemAction,
+    depth: &StackDepthGuard,
+) -> ParseResult {
+    depth.check()?;
 
     sem.array_start(lex)?;
 
@@ -444,11 +462,11 @@ fn parse_array(lex: &mut JsonLexContext<'_>, sem: &mut dyn JsonSemAction) -> Par
 
     lex_expect(JsonParseContext::ArrayStart, lex, JsonTokenType::ArrayStart)?;
     if lex_peek(lex) != JsonTokenType::ArrayEnd {
-        parse_array_element(lex, sem)?;
+        parse_array_element(lex, sem, depth)?;
 
         while lex_peek(lex) == JsonTokenType::Comma {
             json_lex(lex)?;
-            parse_array_element(lex, sem)?;
+            parse_array_element(lex, sem, depth)?;
         }
     }
 
@@ -883,57 +901,10 @@ pub(in crate::functions) fn json_errdetail(
     }
 }
 
-/// The bytes of stack that the ports of this family use before they fail.
-const STACK_DEPTH_LIMIT: usize = 1024 * 1024;
-
-thread_local! {
-    /// The address of the stack at the call of [check_stack_depth] that
-    /// was least deep, on this thread.
-    static STACK_BASE: Cell<usize> = const { Cell::new(0) };
-}
-
-/// `check_stack_depth` of `src/backend/utils/misc/stack_depth.c`: fails
-/// when the stack is too deep. A function that calls itself for each level
-/// of a JSON value calls it, so that a value with very many levels gives an
-/// error and does not end the process.
-// FIXME(pg-stack-depth): PostgreSQL compares the depth of the stack of the
-// process with the setting `max_stack_depth` (2MB when the server starts).
-// A port cannot read where the stack of its thread starts nor how large it
-// is, and a thread of the engine can have a stack of only 2MB. So the depth
-// here is from the least deep call of this function on the thread, and the
-// limit is 1MB, half of PostgreSQL's 2MB. PostgreSQL parses about 16000
-// levels of JSON arrays. The number of levels here is smaller and is not the
-// same in each build: a frame of a build without optimization is larger, so
-// that build reaches the limit at fewer levels (a debug build fails at 1000
-// levels, which PostgreSQL parses). A function of the engine that gives the
-// stack that is left, with the setting, replaces this.
-pub(in crate::functions) fn check_stack_depth() -> Result<()> {
-    let marker = 0u8;
-    let here = std::ptr::from_ref(&marker).addr();
-    let depth = STACK_BASE.with(|base| {
-        // The stack grows to lower addresses.
-        if here > base.get() {
-            base.set(here);
-        }
-        base.get() - here
-    });
-    if depth > STACK_DEPTH_LIMIT {
-        return Err(
-            Report::new(ERRCODE_STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
-                .hint(format!(
-                    "Increase the configuration parameter \"max_stack_depth\" (currently {}kB), \
-             after ensuring the platform's stack depth limit is adequate.",
-                    STACK_DEPTH_LIMIT / 1024
-                ))
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::stack_depth::STACK_DEPTH_LIMIT;
 
     #[test]
     fn count_array_elements() {
@@ -944,5 +915,54 @@ mod tests {
             // The lexer did not move.
             assert_eq!(lex.token_type, JsonTokenType::ArrayStart);
         }
+    }
+
+    /// An embedder can run the statements of one thread on several stacks.
+    /// Each stack is far from the other one, but no value here is deep.
+    /// The first stack runs again at the end, because the new stack can be
+    /// at a higher or at a lower address.
+    #[test]
+    fn the_depth_is_that_of_the_stack_that_runs() {
+        let (_io, db) = crate::open_database(
+            ":memory:",
+            None,
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = crate::Connection::connect(&db).unwrap();
+        let query = |sql: &str| {
+            let rows = conn.prepare(sql)?.run_collect_rows()?;
+            Ok::<_, crate::Error>(rows[0][0].to_string())
+        };
+        let check = |stack: &str| {
+            for (sql, expected) in [
+                (
+                    "SELECT row_to_json(t)::text FROM (SELECT 1 AS a) t",
+                    r#"{"a":1}"#,
+                ),
+                (
+                    "SELECT json_agg(a)::text FROM (VALUES (1), (2)) AS t(a)",
+                    "[1, 2]",
+                ),
+                ("SELECT '[[1]]'::json::text", "[[1]]"),
+                ("SELECT to_jsonb(ARRAY[1])::text", "[1]"),
+                (
+                    r#"SELECT jsonb_set('{"a":{"b":1}}', '{a,b}', '2')::text"#,
+                    r#"{"a": {"b": 2}}"#,
+                ),
+                (
+                    r#"SELECT ('{"a":[1]}'::jsonb @> '{"a":[1]}'::jsonb)::text"#,
+                    "true",
+                ),
+            ] {
+                assert_eq!(query(sql).unwrap(), expected, "{stack}: {sql}");
+            }
+            let sql = "SELECT (repeat('[', 100000) || repeat(']', 100000))::json";
+            assert_eq!(query(sql).unwrap_err().sqlstate, "54001", "{stack}");
+        };
+        check("the stack of the thread");
+        stacker::grow(8 * STACK_DEPTH_LIMIT, || check("a second stack"));
+        check("the stack of the thread, again");
     }
 }

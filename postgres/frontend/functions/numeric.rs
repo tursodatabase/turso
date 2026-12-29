@@ -50,6 +50,7 @@ mod var;
 use std::cmp::{max, min};
 
 use turso_core::{LimboError, Result, Value};
+use turso_pg_catalog::Oid;
 
 use crate::functions::arrayfuncs::getarg_arraytype;
 use crate::functions::arrayutils::array_get_integer_typmods;
@@ -63,7 +64,7 @@ use crate::functions::error::{
     ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 use crate::functions::numutils::isspace;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 use crate::functions::float::snprintf::pg_strfromd;
 use crate::functions::float::{float4in_internal, float8in_internal};
@@ -183,12 +184,15 @@ pub(super) const PORTS: &[Port] = ports![
     int4_avg_accum_inv,
     int8_avg,
     int2int4_sum,
+    ; set:
+    generate_series_numeric,
+    generate_series_step_numeric,
 ];
 
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_series_numeric, generate_series_step_numeric];
-
 /// The limits of the precision and of the scale of a typmod of `numeric`.
+/// The pg_proc row of `numeric_in`.
+pub(crate) const F_NUMERIC_IN: Oid = 1701;
+
 const NUMERIC_MAX_PRECISION: i32 = 1000;
 const NUMERIC_MIN_SCALE: i32 = -1000;
 const NUMERIC_MAX_SCALE: i32 = 1000;
@@ -1605,10 +1609,14 @@ fn getarg_numeric<'a>(call: &Call<'a>, n: usize) -> Numeric<'a> {
 
 /// `DatumGetNumeric`: reads a value of the type `numeric`.
 pub(super) fn get_numeric(value: &Value) -> Numeric<'_> {
-    let bytes = datum::get_bytea(value);
+    numeric_from_bytes(datum::get_bytea(value))
+}
+
+/// Reads a `numeric` from the bytes of its stored form.
+pub(super) fn numeric_from_bytes(bytes: &[u8]) -> Numeric<'_> {
     assert!(
         bytes.len() >= NUMERIC_HDRSZ_SHORT && bytes.len() % 2 == 0,
-        "{value:?} is not a numeric datum"
+        "{bytes:?} is not a numeric"
     );
     let numeric = Numeric { bytes };
     // A special value has only its header, and a finite value has its
@@ -1618,7 +1626,7 @@ pub(super) fn get_numeric(value: &Value) -> Numeric<'_> {
     } else {
         bytes.len() >= NUMERIC_HDRSZ
     };
-    assert!(valid, "{value:?} is not a numeric datum");
+    assert!(valid, "{bytes:?} is not a numeric");
     numeric
 }
 

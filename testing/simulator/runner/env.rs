@@ -78,7 +78,7 @@ pub(crate) enum SimulationPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TransactionMode {
+pub(crate) enum TransactionMode {
     Read = 0,
     Concurrent = 1,
     Write = 2,
@@ -86,7 +86,7 @@ pub enum TransactionMode {
 
 /// Represents a single operation during a transaction, applied in order.
 #[derive(Debug, Clone)]
-pub enum TxOperation {
+enum TxOperation {
     Insert {
         table_name: String,
         row: Vec<SimValue>,
@@ -152,7 +152,7 @@ pub enum TxOperation {
 
 /// Database snapshot
 #[derive(Debug, Clone)]
-pub struct Snapshot {
+struct Snapshot {
     /// The current state after applying transaction's changes (used for reads within the transaction)
     current_tables: Vec<Table>,
     /// The sequences as this transaction sees them, including its own changes
@@ -178,7 +178,7 @@ impl Snapshot {
 }
 
 #[derive(Debug, Clone)]
-pub struct ShadowSavepoint {
+struct ShadowSavepoint {
     name: String,
     current_tables: Vec<Table>,
     current_sequences: Vec<ShadowSequence>,
@@ -187,7 +187,7 @@ pub struct ShadowSavepoint {
 }
 
 #[derive(Debug, Clone)]
-pub enum TransactionTables {
+enum TransactionTables {
     /// Deferred transaction. Snapshot of the tables has not been taken yet
     Deferred,
     Snapshot(Snapshot),
@@ -231,14 +231,14 @@ impl TransactionTables {
     }
 
     #[inline]
-    pub fn record_insert(&mut self, table_name: String, row: Vec<SimValue>) {
+    fn record_insert(&mut self, table_name: String, row: Vec<SimValue>) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::Insert { table_name, row });
     }
 
     #[inline]
-    pub fn record_update(
+    fn record_update(
         &mut self,
         table_name: String,
         old_row: Vec<SimValue>,
@@ -254,19 +254,19 @@ impl TransactionTables {
     }
 
     #[inline]
-    pub fn record_delete(&mut self, table_name: String, row: Vec<SimValue>) {
+    fn record_delete(&mut self, table_name: String, row: Vec<SimValue>) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::Delete { table_name, row });
     }
 
-    pub fn record_create_table(&mut self, table: Table) {
+    fn record_create_table(&mut self, table: Table) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::CreateTable { table });
     }
 
-    pub fn record_create_index(
+    fn record_create_index(
         &mut self,
         table_name: String,
         index: sql_generation::model::table::Index,
@@ -276,7 +276,7 @@ impl TransactionTables {
             .push(TxOperation::CreateIndex { table_name, index });
     }
 
-    pub fn record_drop_index(&mut self, table_name: String, index_name: String) {
+    fn record_drop_index(&mut self, table_name: String, index_name: String) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::DropIndex {
@@ -286,20 +286,20 @@ impl TransactionTables {
     }
 
     #[inline]
-    pub fn record_drop_table(&mut self, table_name: String) {
+    fn record_drop_table(&mut self, table_name: String) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::DropTable { table_name });
     }
 
     #[inline]
-    pub fn record_rename_table(&mut self, old_name: String, new_name: String) {
+    fn record_rename_table(&mut self, old_name: String, new_name: String) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::RenameTable { old_name, new_name });
     }
 
-    pub fn record_add_column(
+    fn record_add_column(
         &mut self,
         table_name: String,
         column: sql_generation::model::table::Column,
@@ -309,7 +309,7 @@ impl TransactionTables {
             .push(TxOperation::AddColumn { table_name, column });
     }
 
-    pub fn record_drop_column(&mut self, table_name: String, column_index: usize) {
+    fn record_drop_column(&mut self, table_name: String, column_index: usize) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::DropColumn {
@@ -318,7 +318,7 @@ impl TransactionTables {
             });
     }
 
-    pub fn record_rename_column(&mut self, table_name: String, old_name: String, new_name: String) {
+    fn record_rename_column(&mut self, table_name: String, old_name: String, new_name: String) {
         self.expect_snapshot_mut()
             .operations
             .push(TxOperation::RenameColumn {
@@ -328,7 +328,7 @@ impl TransactionTables {
             });
     }
 
-    pub fn record_alter_column(
+    fn record_alter_column(
         &mut self,
         table_name: String,
         old_name: String,
@@ -345,14 +345,14 @@ impl TransactionTables {
 }
 
 #[derive(Debug)]
-pub struct ShadowTables<'a> {
+pub(crate) struct ShadowTables<'a> {
     commited_tables: &'a Vec<Table>,
     transaction_tables: Option<&'a TransactionTables>,
     commited_sequences: &'a Vec<ShadowSequence>,
 }
 
 #[derive(Debug)]
-pub struct ShadowTablesMut<'a> {
+pub(crate) struct ShadowTablesMut<'a> {
     commited_tables: &'a mut Vec<Table>,
     transaction_tables: &'a mut Option<TransactionTables>,
     commited_sequences: &'a mut Vec<ShadowSequence>,
@@ -399,13 +399,13 @@ where
     }
 
     /// Record that a row was inserted during the current transaction
-    pub fn record_insert(&mut self, table_name: String, row: Vec<SimValue>) {
+    pub(crate) fn record_insert(&mut self, table_name: String, row: Vec<SimValue>) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_insert(table_name, row);
         }
     }
 
-    pub fn record_update(
+    pub(crate) fn record_update(
         &mut self,
         table_name: String,
         old_row: Vec<SimValue>,
@@ -417,21 +417,21 @@ where
     }
 
     /// Record that a row was deleted during the current transaction
-    pub fn record_delete(&mut self, table_name: String, row: Vec<SimValue>) {
+    pub(crate) fn record_delete(&mut self, table_name: String, row: Vec<SimValue>) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_delete(table_name, row);
         }
     }
 
     /// Record that a table was created during the current transaction
-    pub fn record_create_table(&mut self, table: Table) {
+    pub(crate) fn record_create_table(&mut self, table: Table) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_create_table(table);
         }
     }
 
     /// Record that an index was created during the current transaction
-    pub fn record_create_index(
+    pub(crate) fn record_create_index(
         &mut self,
         table_name: String,
         index: sql_generation::model::table::Index,
@@ -442,28 +442,28 @@ where
     }
 
     /// Record that an index was dropped during the current transaction
-    pub fn record_drop_index(&mut self, table_name: String, index_name: String) {
+    pub(crate) fn record_drop_index(&mut self, table_name: String, index_name: String) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_drop_index(table_name, index_name);
         }
     }
 
     /// Record that a table was dropped during the current transaction
-    pub fn record_drop_table(&mut self, table_name: String) {
+    pub(crate) fn record_drop_table(&mut self, table_name: String) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_drop_table(table_name);
         }
     }
 
     /// Record that a table was renamed during the current transaction
-    pub fn record_rename_table(&mut self, old_name: String, new_name: String) {
+    pub(crate) fn record_rename_table(&mut self, old_name: String, new_name: String) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_rename_table(old_name, new_name);
         }
     }
 
     /// Record that a column was added during the current transaction
-    pub fn record_add_column(
+    pub(crate) fn record_add_column(
         &mut self,
         table_name: String,
         column: sql_generation::model::table::Column,
@@ -474,21 +474,26 @@ where
     }
 
     /// Record that a column was dropped during the current transaction
-    pub fn record_drop_column(&mut self, table_name: String, column_index: usize) {
+    pub(crate) fn record_drop_column(&mut self, table_name: String, column_index: usize) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_drop_column(table_name, column_index);
         }
     }
 
     /// Record that a column was renamed during the current transaction
-    pub fn record_rename_column(&mut self, table_name: String, old_name: String, new_name: String) {
+    pub(crate) fn record_rename_column(
+        &mut self,
+        table_name: String,
+        old_name: String,
+        new_name: String,
+    ) {
         if let Some(txn) = &mut *self.transaction_tables {
             txn.record_rename_column(table_name, old_name, new_name);
         }
     }
 
     /// Record that a column was altered during the current transaction
-    pub fn record_alter_column(
+    pub(crate) fn record_alter_column(
         &mut self,
         table_name: String,
         old_name: String,
@@ -523,7 +528,7 @@ where
     }
 
     /// Create a new sequence.
-    pub fn create_sequence(
+    pub(crate) fn create_sequence(
         &mut self,
         name: String,
         start: i64,
@@ -558,7 +563,7 @@ where
     }
 
     /// Drop a sequence.
-    pub fn drop_sequence(&mut self, name: &str) -> anyhow::Result<Vec<Vec<SimValue>>> {
+    pub(crate) fn drop_sequence(&mut self, name: &str) -> anyhow::Result<Vec<Vec<SimValue>>> {
         let pos = self
             .sequences()
             .iter()
@@ -572,7 +577,7 @@ where
     }
 
     /// Advance a sequence and return its next value. Mirrors core/schema.rs Sequence::nextval.
-    pub fn nextval(&mut self, name: &str) -> anyhow::Result<i64> {
+    pub(crate) fn nextval(&mut self, name: &str) -> anyhow::Result<i64> {
         let seq = self
             .sequences_mut()
             .iter_mut()
@@ -620,7 +625,12 @@ where
     }
 
     /// Set a sequence's current value.
-    pub fn setval(&mut self, name: &str, value: i64, is_called: bool) -> anyhow::Result<i64> {
+    pub(crate) fn setval(
+        &mut self,
+        name: &str,
+        value: i64,
+        is_called: bool,
+    ) -> anyhow::Result<i64> {
         let seq = self
             .sequences_mut()
             .iter_mut()
@@ -647,7 +657,7 @@ where
         Ok(value)
     }
 
-    pub fn savepoint(&mut self, name: String) {
+    pub(crate) fn savepoint(&mut self, name: String) {
         let starts_transaction = self.transaction_tables.is_none();
         if starts_transaction
             || matches!(
@@ -672,7 +682,7 @@ where
         });
     }
 
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> anyhow::Result<()> {
+    pub(crate) fn rollback_to_savepoint(&mut self, name: &str) -> anyhow::Result<()> {
         let Some(txn) = self.transaction_tables.as_mut() else {
             return Err(anyhow::anyhow!(
                 "cannot rollback to savepoint {name}: no active transaction"
@@ -691,7 +701,7 @@ where
         Ok(())
     }
 
-    pub fn release_savepoint(&mut self, name: &str) -> anyhow::Result<()> {
+    pub(crate) fn release_savepoint(&mut self, name: &str) -> anyhow::Result<()> {
         let Some(txn) = self.transaction_tables.as_mut() else {
             return Err(anyhow::anyhow!(
                 "cannot release savepoint {name}: no active transaction"
@@ -711,7 +721,7 @@ where
 
     /// Tries to upgrade the Transaction Mode
     #[inline]
-    pub fn upgrade_transaction(&mut self, query: &Query) {
+    pub(crate) fn upgrade_transaction(&mut self, query: &Query) {
         let transaction_mode = if query.is_write() {
             TransactionMode::Write
         } else if query.is_select() {
@@ -796,12 +806,12 @@ where
     }
 
     #[inline]
-    pub fn create_deferred_snapshot(&mut self) {
+    pub(crate) fn create_deferred_snapshot(&mut self) {
         *self.transaction_tables = Some(TransactionTables::Deferred);
     }
 
     #[inline]
-    pub fn create_snapshot(&mut self, transaction_mode: TransactionMode) {
+    pub(crate) fn create_snapshot(&mut self, transaction_mode: TransactionMode) {
         *self.transaction_tables = Some(TransactionTables::Snapshot(Snapshot {
             current_tables: self.commited_tables.clone(),
             current_sequences: self.commited_sequences.clone(),
@@ -812,7 +822,7 @@ where
         }));
     }
 
-    pub fn apply_snapshot(&mut self) {
+    pub(crate) fn apply_snapshot(&mut self) {
         if let Some(transaction_tables) = self
             .transaction_tables
             .take()
@@ -1060,7 +1070,7 @@ where
         }
     }
 
-    pub fn delete_snapshot(&mut self) {
+    pub(crate) fn delete_snapshot(&mut self) {
         *self.transaction_tables = None;
     }
 }
@@ -1670,19 +1680,19 @@ mod tests {
 /// Shadow model for a sequence. Like the engine, which stores each sequence in a
 /// backing table, a rollback undoes CREATE SEQUENCE, DROP SEQUENCE, nextval and setval.
 #[derive(Debug, Clone)]
-pub struct ShadowSequence {
-    pub name: String,
-    pub current_value: i64,
-    pub increment_by: i64,
-    pub min_value: i64,
-    pub max_value: i64,
-    pub is_called: bool,
-    pub cycle: bool,
+struct ShadowSequence {
+    name: String,
+    current_value: i64,
+    increment_by: i64,
+    min_value: i64,
+    max_value: i64,
+    is_called: bool,
+    cycle: bool,
 }
 
 pub(crate) struct SimulatorEnv {
     pub(crate) opts: SimulatorOpts,
-    pub profile: Profile,
+    pub(crate) profile: Profile,
     pub(crate) connections: Vec<SimConnection>,
     pub(crate) io: Arc<dyn SimIO>,
     pub(crate) db: Option<Arc<Database>>,
@@ -1691,11 +1701,11 @@ pub(crate) struct SimulatorEnv {
     seed: u64,
     pub(crate) paths: Paths,
     pub(crate) type_: SimulationType,
-    pub(crate) phase: SimulationPhase,
-    pub io_backend: IoBackend,
+    phase: SimulationPhase,
+    pub(crate) io_backend: IoBackend,
 
     /// If connection state is None, means we are not in a transaction
-    pub connection_tables: Vec<Option<TransactionTables>>,
+    connection_tables: Vec<Option<TransactionTables>>,
     /// Bit map indicating whether a connection has executed a query that is not transaction related
     ///
     /// E.g Select, Insert, Create
@@ -1703,17 +1713,17 @@ pub(crate) struct SimulatorEnv {
     /// Has max size of 64 to accomodate 64 connections
     connection_last_query: Bitmap<64>,
     // Table data that is committed into the database or wal
-    pub committed_tables: Vec<Table>,
+    committed_tables: Vec<Table>,
     /// Names of attached databases (e.g. ["aux0", "aux1", "aux2"])
     pub(crate) attached_dbs: Vec<String>,
     /// Sequences that are committed into the database or wal
-    pub committed_sequences: Vec<ShadowSequence>,
+    committed_sequences: Vec<ShadowSequence>,
 }
 
 impl UnwindSafe for SimulatorEnv {}
 
 impl SimulatorEnv {
-    pub(crate) fn clone_without_connections(&self) -> Self {
+    fn clone_without_connections(&self) -> Self {
         SimulatorEnv {
             opts: self.opts.clone(),
             io: self.io.clone(),
@@ -1867,7 +1877,7 @@ impl SimulatorEnv {
     }
 
     /// Name, MINVALUE and MAXVALUE of each sequence that connection `conn_index` sees.
-    pub fn sequence_info(&self, conn_index: usize) -> Vec<(String, i64, i64)> {
+    pub(crate) fn sequence_info(&self, conn_index: usize) -> Vec<(String, i64, i64)> {
         // Filter out sequences reserved by the SequenceMonotonicity
         // property — that property's assertion expects a fresh seq
         // returning `start` on the first nextval. If the regular
@@ -1883,7 +1893,7 @@ impl SimulatorEnv {
             .collect()
     }
 
-    pub fn choose_conn(&self, rng: &mut impl Rng) -> usize {
+    pub(crate) fn choose_conn(&self, rng: &mut impl Rng) -> usize {
         rng.random_range(0..self.connections.len())
     }
 
@@ -1895,7 +1905,7 @@ impl SimulatorEnv {
 
     /// Rng only used for generating interactions. By having a separate Rng we can guarantee that a particular seed
     /// will always create the same interactions plan, regardless of the changes that happen in the Database code
-    pub fn gen_rng(&self) -> ChaCha8Rng {
+    pub(crate) fn gen_rng(&self) -> ChaCha8Rng {
         // Seed + 1 so that there is no relation with the original seed, and so we have no way to accidently generate
         // the first Create statement twice in a row
         ChaCha8Rng::seed_from_u64(self.seed + 1)
@@ -2189,7 +2199,7 @@ impl SimulatorEnv {
     }
 
     /// Clears the commited tables, connection tables, and sequences
-    pub fn clear_tables(&mut self) {
+    pub(super) fn clear_tables(&mut self) {
         self.committed_tables.clear();
         self.connection_tables.iter_mut().for_each(|t| *t = None);
         self.connection_last_query = Bitmap::new();
@@ -2197,7 +2207,7 @@ impl SimulatorEnv {
     }
 
     // TODO: does not yet create the appropriate context to avoid WriteWriteConflitcs
-    pub fn connection_context(&self, conn_index: usize) -> impl GenerationContext {
+    pub(crate) fn connection_context(&self, conn_index: usize) -> impl GenerationContext {
         struct ConnectionGenContext<'a> {
             tables: &'a Vec<sql_generation::model::table::Table>,
             opts: &'a sql_generation::generation::Opts,
@@ -2221,14 +2231,14 @@ impl SimulatorEnv {
         }
     }
 
-    pub fn conn_in_transaction(&self, conn_index: usize) -> bool {
+    pub(crate) fn conn_in_transaction(&self, conn_index: usize) -> bool {
         self.connection_tables
             .get(conn_index)
             .is_some_and(|t| t.is_some())
     }
 
     /// Whether the underlying database connection is currently inside an explicit transaction
-    pub fn conn_db_in_transaction(&self, conn_index: usize) -> bool {
+    pub(crate) fn conn_db_in_transaction(&self, conn_index: usize) -> bool {
         match self.connections.get(conn_index) {
             Some(SimConnection::LimboConnection(conn)) => !conn.get_auto_commit(),
             Some(SimConnection::SQLiteConnection(conn)) => !conn.is_autocommit(),
@@ -2236,11 +2246,15 @@ impl SimulatorEnv {
         }
     }
 
-    pub fn has_conn_executed_query_after_transaction(&self, conn_index: usize) -> bool {
+    pub(crate) fn has_conn_executed_query_after_transaction(&self, conn_index: usize) -> bool {
         self.connection_last_query.get(conn_index)
     }
 
-    pub fn update_conn_last_interaction(&mut self, conn_index: usize, query: Option<&Query>) {
+    pub(super) fn update_conn_last_interaction(
+        &mut self,
+        conn_index: usize,
+        query: Option<&Query>,
+    ) {
         // If the conn will execute a transaction statement then we set the bitmap to false
         // to indicate we have not executed any queries yet after the transaction begun
         let value = query.is_some_and(|query| {
@@ -2257,12 +2271,12 @@ impl SimulatorEnv {
         self.connection_last_query.set(conn_index, value);
     }
 
-    pub fn rollback_conn(&mut self, conn_index: usize) {
+    pub(crate) fn rollback_conn(&mut self, conn_index: usize) {
         Rollback.shadow(&mut self.get_conn_tables_mut(conn_index));
         self.update_conn_last_interaction(conn_index, Some(&Query::Rollback(Rollback)));
     }
 
-    pub fn get_conn_tables(&self, conn_index: usize) -> ShadowTables<'_> {
+    pub(crate) fn get_conn_tables(&self, conn_index: usize) -> ShadowTables<'_> {
         ShadowTables {
             transaction_tables: self.connection_tables.get(conn_index).unwrap().as_ref(),
             commited_tables: &self.committed_tables,
@@ -2270,7 +2284,7 @@ impl SimulatorEnv {
         }
     }
 
-    pub fn get_conn_tables_mut(&mut self, conn_index: usize) -> ShadowTablesMut<'_> {
+    pub(crate) fn get_conn_tables_mut(&mut self, conn_index: usize) -> ShadowTablesMut<'_> {
         ShadowTablesMut {
             transaction_tables: self.connection_tables.get_mut(conn_index).unwrap(),
             commited_tables: &mut self.committed_tables,
@@ -2327,7 +2341,7 @@ impl Display for SimConnection {
 #[derive(Debug, Clone)]
 pub(crate) struct SimulatorOpts {
     pub(crate) seed: u64,
-    pub(crate) ticks: usize,
+    pub(super) ticks: usize,
 
     pub(crate) disable_select_optimizer: bool,
     pub(crate) disable_insert_values_select: bool,
@@ -2346,8 +2360,8 @@ pub(crate) struct SimulatorOpts {
 
     pub(crate) max_interactions: u32,
     pub(crate) page_size: usize,
-    pub(crate) cache_size: usize,
-    pub(crate) max_time_simulation: usize,
+    cache_size: usize,
+    pub(super) max_time_simulation: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2385,16 +2399,11 @@ impl Paths {
         }
     }
 
-    pub(crate) fn db(&self, type_: &SimulationType, phase: &SimulationPhase) -> PathBuf {
+    fn db(&self, type_: &SimulationType, phase: &SimulationPhase) -> PathBuf {
         self.path_(type_, phase).with_extension("db")
     }
 
-    pub(crate) fn aux_db(
-        &self,
-        type_: &SimulationType,
-        phase: &SimulationPhase,
-        name: &str,
-    ) -> PathBuf {
+    fn aux_db(&self, type_: &SimulationType, phase: &SimulationPhase, name: &str) -> PathBuf {
         self.path_(type_, phase)
             .with_extension(format!("{name}.db"))
     }
@@ -2403,7 +2412,7 @@ impl Paths {
         self.path_(type_, phase).with_extension("sql")
     }
 
-    pub fn delete_all_files(&self) {
+    pub(crate) fn delete_all_files(&self) {
         if self.base.exists() {
             let res = std::fs::remove_dir_all(&self.base);
             if res.is_err() {

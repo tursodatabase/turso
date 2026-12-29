@@ -51,11 +51,11 @@ fn emit_materialized_subquery_result_columns(
 
 /// Opens the main loop for each table in the join order, emitting instructions to initialize
 /// cursors and perform index seeks as necessary.
-pub struct OpenLoop;
+pub(crate) struct OpenLoop;
 
 impl OpenLoop {
     #[expect(clippy::too_many_arguments)]
-    pub fn emit(
+    pub(in crate::translate) fn emit(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
         table_references: &TableReferences,
@@ -383,11 +383,11 @@ pub(super) fn emit_row_filter(
 /// The cursors one table read uses.
 #[derive(Clone, Copy)]
 pub(super) struct TableReadCursors {
-    pub table_cursor_id: Option<CursorID>,
-    pub index_cursor_id: Option<CursorID>,
+    pub(super) table_cursor_id: Option<CursorID>,
+    pub(super) index_cursor_id: Option<CursorID>,
     /// A cursor that replaces the table or index cursor for the loop, such as
     /// the prebuilt copy that an UPDATE scans.
-    pub temp_cursor_id: Option<CursorID>,
+    pub(super) temp_cursor_id: Option<CursorID>,
 }
 
 /// Start reading one table with `operation`: move to the first row, or jump
@@ -516,6 +516,7 @@ pub(super) fn emit_table_read_start(
                             unreachable!("Subquery table with unexpected query destination")
                         }
                     }
+                    emit_subquery_is_on_a_row(program, table);
                 }
                 (Scan::RecursiveCteInput, Table::RecursiveCteInput(_)) => {
                     program.preassign_label_to_next_insn(loop_start);
@@ -727,6 +728,7 @@ pub(super) fn emit_table_read_start(
                                     table_cursor_id,
                                     None,
                                 );
+                                emit_subquery_is_on_a_row(program, table);
                             }
                             // Expressions read direct index columns when they need them.
                             // Copying all columns here would only write unused registers.
@@ -800,6 +802,17 @@ pub(super) fn emit_table_read_start(
         }
     }
     Ok(())
+}
+
+/// Records that the loop of the FROM subquery `table` is on a row, when an expression reads the
+/// row as one value.
+fn emit_subquery_is_on_a_row(program: &mut ProgramBuilder, table: &JoinedTable) {
+    if let Some(row_register) = program.subquery_row_register(table.internal_id) {
+        program.emit_insn(Insn::Integer {
+            value: 1,
+            dest: row_register,
+        });
+    }
 }
 
 /// Record one matched right-side row in the exact set and its bloom filter.

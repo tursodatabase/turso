@@ -8,7 +8,7 @@ use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::insn::{Cookie, Insn};
-use crate::{bail_parse_error, Connection, Result};
+use crate::{bail_error, bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
 #[expect(clippy::too_many_arguments)]
@@ -87,7 +87,7 @@ pub(crate) fn create_trigger_to_sql(
 
 /// Translate CREATE TRIGGER statement
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_trigger(
+pub(super) fn translate_create_trigger(
     trigger_name: QualifiedName,
     resolver: &Resolver,
     temporary: bool,
@@ -104,14 +104,15 @@ pub fn translate_create_trigger(
     let normalized_trigger_name =
         normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
     if is_reserved_object_name(
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.facts().schema.supports_namespaces,
         &normalized_trigger_name,
     ) && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            trigger_name.name.as_str()
-        );
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::ReservedObjectName {
+                name: trigger_name.name.as_str(),
+            },
+        ));
     }
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
@@ -192,7 +193,8 @@ pub fn translate_create_trigger(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            DuplicateObject,
             "trigger {} already exists",
             crate::util::identifier_token_for_error(&trigger_name.name)
         );
@@ -232,7 +234,8 @@ pub fn translate_create_trigger(
         // database ("no such table: main.t1"); temp triggers report the name
         // as the user wrote it.
         if temporary {
-            bail_parse_error!(
+            bail_error!(
+                UndefinedTable,
                 "no such table: {}",
                 crate::util::table_name_for_error(&tbl_name)
             );
@@ -240,7 +243,12 @@ pub fn translate_create_trigger(
         let db_name = resolver
             .namespace_name(target_table_database_id)
             .unwrap_or_else(|| "main".to_string());
-        bail_parse_error!("no such table: {}.{}", db_name, tbl_name.name.as_str());
+        bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            tbl_name.name.as_str()
+        );
     };
     if table.virtual_table().is_some() {
         bail_parse_error!("cannot create triggers on virtual tables");
@@ -424,10 +432,10 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Cast { .. }
                 | ast::Expr::Collate(..)
                 | ast::Expr::DoublyQualified(..)
-                | ast::Expr::FieldAccess { .. }
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
-                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Typed(_)
+                | ast::Expr::Unresolved(_)
                 | ast::Expr::MergedColumn(..)
                 | ast::Expr::Id(..)
                 | ast::Expr::Column { .. }
@@ -436,7 +444,6 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
-                | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)
                 | ast::Expr::Parenthesized(..)
@@ -445,9 +452,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Unary(..)
                 | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }
-                | ast::Expr::Default
-                | ast::Expr::Array { .. }
-                | ast::Expr::Subscript { .. } => {}
+                | ast::Expr::Default => {}
             }
             Ok(WalkControl::Continue)
         })?;
@@ -570,7 +575,7 @@ fn check_select_table_ref(
         ast::SelectTable::Table(qname, ..) => {
             check_qname(qname)?;
         }
-        ast::SelectTable::TableCall(qname, args, _) => {
+        ast::SelectTable::TableCall(qname, args, _, _) => {
             check_qname(qname)?;
             for arg in args {
                 check_expr(arg)?;
@@ -587,7 +592,7 @@ fn check_select_table_ref(
 }
 
 /// Translate DROP TRIGGER statement
-pub fn translate_drop_trigger(
+pub(super) fn translate_drop_trigger(
     resolver: &Resolver,
     trigger_name: &ast::QualifiedName,
     if_exists: bool,

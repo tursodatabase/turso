@@ -1,27 +1,35 @@
 //! What a port can read of the session that runs it: PostgreSQL's settings
-//! (GUC variables) and the clock of the transaction.
+//! (GUC variables), the clock of the transaction and the catalog.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::typing::{AggregateRow, Builtins, Catalog, ProcRow, TypeRow};
-use turso_core::{LimboError, Result};
+use turso_core::{LimboError, Result, Value};
 use turso_pg_catalog::{Oid, FIRST_NORMAL_OBJECT_ID, PG_CATALOG_NAMESPACE};
 use turso_pg_tz::FoundZone;
 
 use crate::functions::error::{ereport, SoftResult, ERRCODE_FEATURE_NOT_SUPPORTED};
+use crate::functions::lsyscache::TypeLookup;
+use crate::functions::pseudorandomfuncs::BackendPrng;
 
 #[cfg(test)]
 mod fixed_catalog;
 #[cfg(test)]
 pub(crate) use fixed_catalog::{FixedCatalog, FixedCatalogSession};
 
-/// The session of a call.
+/// The session of a call: its settings and clock, and the lookups in the
+/// catalog that its search path and its role decide.
+pub(crate) trait Session: SessionState + CatalogLookup {}
+
+impl<T: SessionState + CatalogLookup + ?Sized> Session for T {}
+
+/// The settings and the clock of a session.
 ///
 /// A timestamp here is a `TimestampTz` of PostgreSQL: microseconds since
 /// 2000-01-01 00:00:00 UTC.
 #[turso_macros::delegatable(module = crate::functions::session)]
-pub(crate) trait Session {
+pub(crate) trait SessionState {
     /// The value of the setting `name`, as `SHOW` gives it: PostgreSQL's
     /// `GetConfigOption`. The name is in lowercase. None when the session
     /// has no setting with the name.
@@ -39,6 +47,19 @@ pub(crate) trait Session {
     /// `GetCurrentTimestamp`: the time of the clock at the call.
     fn clock_timestamp(&self) -> i64;
 
+    /// The generator of `random()`, which `setseed` seeds.
+    fn backend_prng(&self) -> &Mutex<BackendPrng>;
+
+    /// The part of `domain_check_input` of `domains.c` that evaluates the CHECK constraints: fails
+    /// with 23514 when `value` violates a constraint of `domain` or of a domain that it is based
+    /// on. A session with no connection fails with 0A000, because it cannot evaluate an expression.
+    fn check_domain_value(&self, domain: Oid, value: &Value) -> Result<()>;
+}
+
+/// The lookups in the catalog that a port makes: by oid, or by a name that
+/// the search path finds.
+#[turso_macros::delegatable(module = crate::functions::session)]
+pub(crate) trait CatalogLookup: TypeLookup {
     /// `parseTypeString` of `parse_type.c`: the type and the type modifier
     /// that the text `str` names. The text is read as the SQL grammar reads
     /// a type name (`int`, `character varying(4)`, `pg_catalog.int4[]`,
@@ -98,10 +119,6 @@ pub(crate) trait Session {
     /// search path. The relation exists.
     fn relation_is_visible(&self, relid: Oid) -> Result<bool>;
 
-    /// `get_namespace_name` of `lsyscache.c`: the name of the schema with
-    /// the oid `nspid`, or None when no schema has the oid.
-    fn get_namespace_name(&self, nspid: Oid) -> Result<Option<String>>;
-
     /// `FuncnameGetCandidates(names, nargs, NIL, false, false, false,
     /// missing_ok)` of `namespace.c`: the functions that the name `names`
     /// (one, two or three names) finds, with no expansion of VARIADIC or of
@@ -155,22 +172,10 @@ pub(crate) trait Session {
     /// role `roleid`, or None when no role has the oid.
     fn get_user_name_from_id(&self, roleid: Oid) -> Result<Option<String>>;
 
-    /// `SearchSysCache1(TYPEOID, typid)`: the pg_type row with the oid
-    /// `typid`, or None when no type has the oid. The functions of
-    /// [crate::functions::lsyscache] ask the session only for the oid of a type that a
-    /// user created: a built-in oid names the same row in every database.
-    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>>;
-
-    /// `TypeIsVisible` of `namespace.c`: whether the name of the type
-    /// `typid` without its schema finds this type through the search path.
-    /// The type exists.
-    fn type_is_visible(&self, typid: Oid) -> Result<bool>;
-
-    /// The names of the CHECK constraints of the domain `domain` alone, not
-    /// of its base domains, in the order of their names: the rows of
-    /// pg_constraint with `contypid` = `domain` and `contype` = `c`, as
+    /// Whether the domain `domain` itself, not a domain that it is based on, has a CHECK
+    /// constraint: a row of pg_constraint with `contypid` = `domain` and `contype` = `c`, as
     /// `load_domaintype_info` of `typcache.c` reads them. The domain exists.
-    fn domain_check_constraints(&self, domain: Oid) -> Result<Vec<String>>;
+    fn domain_has_check(&self, domain: Oid) -> Result<bool>;
 
     /// The enum with the pg_type oid `type_oid` and its rows of pg_enum, as
     /// `lookup_type_cache` with `TYPECACHE_ENUM` reads them. None when no
@@ -181,6 +186,30 @@ pub(crate) trait Session {
     /// (`SearchSysCache1(ENUMOID)` and the enum of the row). None when no
     /// row has the oid.
     fn enum_type_of_label(&self, label: Oid) -> Option<Arc<EnumType>>;
+
+    /// The columns of the relation `relid` in the order of `attnum`: the
+    /// rows of pg_attribute with `attnum` > 0, as the tuple descriptor of
+    /// `relation_open(relid)` has them. The functions of
+    /// [crate::functions::lsyscache] ask the session only for the oid of a
+    /// relation that a user created: a built-in oid names the same rows in
+    /// every database. A relation that does not exist is the error of
+    /// `relation_open`.
+    fn relation_attributes(&self, relid: Oid) -> Result<Vec<Attribute>>;
+
+    /// `lookup_rowtype_tupdesc_internal` of `typcache.c` for the type
+    /// `record`: the columns of the anonymous row type that
+    /// `assign_record_type_typmod` gave the type modifier `typmod` in this
+    /// session. None when it gave no row type that modifier.
+    fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>>;
+}
+
+/// A column of a relation: the columns of its row of pg_attribute that the
+/// ports read ([CatalogLookup::relation_attributes]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Attribute {
+    pub(crate) attname: String,
+    pub(crate) atttypid: Oid,
+    pub(crate) attisdropped: bool,
 }
 
 /// A function that [Session::funcname_get_candidates] finds: a part of
@@ -188,9 +217,9 @@ pub(crate) trait Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FuncCandidate {
     /// The oid of the function.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The types of its arguments.
-    pub(super) args: Vec<Oid>,
+    pub(crate) args: Vec<Oid>,
 }
 
 /// A relation name as SQL writes it: PostgreSQL's `RangeVar` node, of
@@ -198,29 +227,29 @@ pub(crate) struct FuncCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RangeVar {
     /// The name of the database, or None.
-    pub(super) catalogname: Option<String>,
+    pub(crate) catalogname: Option<String>,
     /// The name of the schema, or None.
-    pub(super) schemaname: Option<String>,
-    pub(super) relname: String,
+    pub(crate) schemaname: Option<String>,
+    pub(crate) relname: String,
 }
 
 /// An enum: its pg_type row and its pg_enum rows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumType {
     /// The oid of the pg_type row.
-    pub(super) oid: Oid,
+    pub(crate) oid: Oid,
     /// The name of the type as `format_type_be` gives it.
-    pub(super) name: String,
+    pub(crate) name: String,
     /// The rows of pg_enum of the type, in the order of `enumsortorder`.
-    pub(super) labels: Vec<EnumLabel>,
+    pub(crate) labels: Vec<EnumLabel>,
 }
 
 /// A row of pg_enum.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnumLabel {
-    pub(super) oid: Oid,
-    pub(super) sort_order: f32,
-    pub(super) label: String,
+    pub(crate) oid: Oid,
+    pub(crate) sort_order: f32,
+    pub(crate) label: String,
 }
 
 impl EnumType {
@@ -244,6 +273,7 @@ pub(crate) struct FixedSession {
     settings: HashMap<String, String>,
     time_zone: Arc<FoundZone>,
     enums: Vec<Arc<EnumType>>,
+    prng: Mutex<BackendPrng>,
     /// The three timestamps of [Session].
     pub(super) now: i64,
 }
@@ -303,7 +333,7 @@ pub(crate) struct ProcDescription {
 impl ProcDescription {
     /// The description of the pg_proc row `row`, with the pg_aggregate row
     /// `aggregate` of an aggregate.
-    fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
+    pub(crate) fn of_row(row: &ProcRow, aggregate: Option<AggregateRow>) -> Self {
         let argtypes = row
             .proallargtypes
             .as_deref()
@@ -337,7 +367,7 @@ impl ProcDescription {
 
 /// The constants of `text`, literal constants with `, ` between two of
 /// them. A constant in quotes can hold `, `.
-fn split_constant_list(text: &str) -> Vec<String> {
+pub(crate) fn split_constant_list(text: &str) -> Vec<String> {
     let mut constants = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -378,12 +408,34 @@ impl Default for FixedSession {
                 .collect(),
             time_zone: Arc::new(turso_pg_tz::lookup("Etc/UTC").expect("UTC is a zone")),
             enums: Vec::new(),
+            prng: Mutex::default(),
             now: 0,
         }
     }
 }
 
-impl Session for FixedSession {
+impl TypeLookup for FixedSession {
+    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
+        if typid < FIRST_NORMAL_OBJECT_ID {
+            return Ok(Builtins.type_by_oid(typid));
+        }
+        Err(no_catalog())
+    }
+
+    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
+        if typid < FIRST_NORMAL_OBJECT_ID {
+            let row = Builtins.type_by_oid(typid).expect("the type exists");
+            return Ok(row.typnamespace == PG_CATALOG_NAMESPACE);
+        }
+        Err(no_catalog())
+    }
+
+    fn get_namespace_name(&self, _nspid: Oid) -> Result<Option<String>> {
+        Err(no_catalog())
+    }
+}
+
+impl SessionState for FixedSession {
     fn setting(&self, name: &str) -> Option<String> {
         self.settings.get(name).cloned()
     }
@@ -404,6 +456,24 @@ impl Session for FixedSession {
         self.now
     }
 
+    fn backend_prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
+    }
+
+    // FIXME(pg-stored-text): PostgreSQL folds `DEFAULT '{1}'::pos[]` to an array constant at CREATE
+    // TABLE and stores the expression tree. tursopg stores the SQL text and type-checks it again at
+    // each schema load, where no connection can evaluate the CHECK of `pos`. So it rejects such a
+    // constant in a stored definition. A stored expression tree with the folded constant would
+    // remove this restriction.
+    fn check_domain_value(&self, _domain: Oid, _value: &Value) -> Result<()> {
+        Err(ereport(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a value of a domain with a CHECK constraint is not supported in a constant of a stored definition",
+        ))
+    }
+}
+
+impl CatalogLookup for FixedSession {
     fn enum_type(&self, type_oid: Oid) -> Option<Arc<EnumType>> {
         self.enums
             .iter()
@@ -418,22 +488,7 @@ impl Session for FixedSession {
             .cloned()
     }
 
-    fn type_row(&self, typid: Oid) -> Result<Option<TypeRow>> {
-        if typid < FIRST_NORMAL_OBJECT_ID {
-            return Ok(Builtins.type_by_oid(typid));
-        }
-        Err(no_catalog())
-    }
-
-    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
-        if typid < FIRST_NORMAL_OBJECT_ID {
-            let row = Builtins.type_by_oid(typid).expect("the type exists");
-            return Ok(row.typnamespace == PG_CATALOG_NAMESPACE);
-        }
-        Err(no_catalog())
-    }
-
-    fn domain_check_constraints(&self, _domain: Oid) -> Result<Vec<String>> {
+    fn domain_has_check(&self, _domain: Oid) -> Result<bool> {
         Err(no_catalog())
     }
 
@@ -479,10 +534,6 @@ impl Session for FixedSession {
         Err(no_catalog())
     }
 
-    fn get_namespace_name(&self, _nspid: Oid) -> Result<Option<String>> {
-        Err(no_catalog())
-    }
-
     fn funcname_get_candidates(
         &self,
         _names: &[String],
@@ -525,6 +576,14 @@ impl Session for FixedSession {
 
     fn get_user_name_from_id(&self, _roleid: Oid) -> Result<Option<String>> {
         Err(no_catalog())
+    }
+
+    fn relation_attributes(&self, _relid: Oid) -> Result<Vec<Attribute>> {
+        Err(no_catalog())
+    }
+
+    fn record_type_attributes(&self, _typmod: i32) -> Option<Arc<[Attribute]>> {
+        None
     }
 }
 

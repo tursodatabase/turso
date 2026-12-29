@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
@@ -7,7 +8,9 @@ use turso_pg_tz::FoundZone;
 use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
-use crate::functions::parse_bool;
+use crate::functions::bool::parse_bool;
+use crate::functions::pseudorandomfuncs::BackendPrng;
+use crate::functions::session::Attribute;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -19,15 +22,79 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
-    prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// Each statement of `PREPARE`, with the start of the transaction of the `PREPARE`.
+    prepared: Mutex<
+        HashMap<
+            String,
+            (
+                turso_pg_parser::prepared::PgPrepareStmt,
+                turso_core::WallClockInstant,
+            ),
+        >,
+    >,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The stack of domains whose CHECK constraints are being evaluated by input functions. It
+    /// detects recursion.
+    checked_domains: Mutex<Vec<turso_pg_catalog::Oid>>,
+    backend_pid: BackendPid,
+    record_types: Mutex<RecordTypes>,
+    prng: Mutex<BackendPrng>,
+}
+
+/// The PostgreSQL backend process ID, as `pg_backend_pid()` returns it. tursopg runs all sessions
+/// in one process, so here it is a session number instead.
+struct BackendPid(i32);
+
+impl Default for BackendPid {
+    fn default() -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let earlier_sessions = SESSIONS.fetch_add(1, Ordering::Relaxed);
+        // Counts from 1 to i32::MAX, then wraps around to 1.
+        Self((earlier_sessions % i32::MAX as u32) as i32 + 1)
+    }
+}
+
+/// The anonymous row types of a session: the record cache of `typcache.c`. The type modifier of
+/// a value of the type `record` is the position of its row type in `by_typmod`.
+#[derive(Default)]
+struct RecordTypes {
+    by_typmod: Vec<Arc<[Attribute]>>,
+    typmods: HashMap<Arc<[Attribute]>, i32>,
 }
 
 impl PgSessionState {
+    /// See [`crate::PgConnection::backend_pid`].
+    pub(crate) fn backend_pid(&self) -> i32 {
+        self.backend_pid.0
+    }
+
+    /// See [`crate::functions::session::SessionState::backend_prng`].
+    pub(crate) fn prng(&self) -> &Mutex<BackendPrng> {
+        &self.prng
+    }
+
+    /// Runs `check` with `domain` on the stack of domains being checked. None when it is already on
+    /// the stack: the CHECK is recursive.
+    pub(crate) fn check_domain<T>(
+        &self,
+        domain: turso_pg_catalog::Oid,
+        check: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut checked = self.checked_domains.lock().unwrap();
+        if checked.contains(&domain) {
+            return None;
+        }
+        checked.push(domain);
+        drop(checked);
+        let result = check();
+        self.checked_domains.lock().unwrap().pop();
+        Some(result)
+    }
+
     /// Keeps what the CREATE FUNCTION statement with the text `sql`
     /// defines, for [`Self::take_created_function`].
     pub(crate) fn keep_created_function(
@@ -51,24 +118,52 @@ impl PgSessionState {
         }
     }
 
-    /// Keeps a statement of `PREPARE`. Fails when the session has one with
-    /// the name.
+    /// `assign_record_type_typmod` of `typcache.c`: the type modifier of the anonymous row type
+    /// with the columns `tupdesc`. Equal columns have the same type modifier.
+    pub(crate) fn assign_record_type_typmod(&self, tupdesc: Vec<Attribute>) -> i32 {
+        let mut types = self.record_types.lock().unwrap();
+        if let Some(typmod) = types.typmods.get(tupdesc.as_slice()) {
+            return *typmod;
+        }
+        let tupdesc: Arc<[Attribute]> = tupdesc.into();
+        let typmod = i32::try_from(types.by_typmod.len()).expect("a session has few row types");
+        types.by_typmod.push(tupdesc.clone());
+        types.typmods.insert(tupdesc, typmod);
+        typmod
+    }
+
+    /// The columns of the anonymous row type with the type modifier `typmod`, or None.
+    pub(crate) fn record_type_attributes(&self, typmod: i32) -> Option<Arc<[Attribute]>> {
+        let types = self.record_types.lock().unwrap();
+        types.by_typmod.get(usize::try_from(typmod).ok()?).cloned()
+    }
+
+    /// Keeps a statement of `PREPARE`, which runs in the transaction that starts at
+    /// `transaction`. Fails when the session has one with the name.
     pub(crate) fn prepare(
         &self,
         stmt: turso_pg_parser::prepared::PgPrepareStmt,
+        transaction: turso_core::WallClockInstant,
     ) -> Result<(), turso_pg_parser::ParseError> {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.contains_key(&stmt.name) {
             return Err(turso_pg_parser::prepared::already_prepared(&stmt.name));
         }
-        prepared.insert(stmt.name.clone(), stmt);
+        prepared.insert(stmt.name.clone(), (stmt, transaction));
         Ok(())
     }
 
+    /// The statement of `PREPARE` with the start of the transaction of the `PREPARE`.
     pub(crate) fn prepared(
         &self,
         name: &str,
-    ) -> Result<turso_pg_parser::prepared::PgPrepareStmt, turso_pg_parser::ParseError> {
+    ) -> Result<
+        (
+            turso_pg_parser::prepared::PgPrepareStmt,
+            turso_core::WallClockInstant,
+        ),
+        turso_pg_parser::ParseError,
+    > {
         self.prepared
             .lock()
             .unwrap()
@@ -124,7 +219,7 @@ impl PgSessionState {
 
     /// The name of the role set with SET ROLE, or `None` if the session's
     /// login role is current.
-    pub(crate) fn role_name(&self) -> Option<String> {
+    fn role_name(&self) -> Option<String> {
         let settings = self.settings.lock().unwrap();
         settings
             .current
@@ -202,7 +297,7 @@ pub(crate) struct ConnectionSettings {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SettingValues {
+struct SettingValues {
     search_path: Setting<Option<Vec<String>>>,
     /// The role set with SET ROLE, or `None` for the session's login role.
     role: Setting<Option<SetRole>>,
@@ -242,7 +337,7 @@ struct Setting<T> {
 }
 
 impl ConnectionSettings {
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+    fn get(&self, name: &str) -> Option<&str> {
         self.current
             .named
             .get(&*setting_key(name))?
@@ -250,25 +345,21 @@ impl ConnectionSettings {
             .as_deref()
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    fn contains(&self, name: &str) -> bool {
         self.current.named.contains_key(&*setting_key(name))
     }
 
-    pub(crate) fn current_values(&self) -> &SettingValues {
+    fn current_values(&self) -> &SettingValues {
         &self.current
     }
 
-    pub(crate) fn has_changes_to_end(&self) -> bool {
+    fn has_changes_to_end(&self) -> bool {
         self.memo_before_statement.is_some()
             || self.memo_before_transaction.is_some()
             || self.current.has_transaction_values
     }
 
-    pub(crate) fn save_memo_before_change(
-        &mut self,
-        statement_running: bool,
-        in_transaction: bool,
-    ) {
+    fn save_memo_before_change(&mut self, statement_running: bool, in_transaction: bool) {
         if statement_running && self.memo_before_statement.is_none() {
             self.memo_before_statement = Some(self.current.clone());
         }
@@ -577,7 +668,7 @@ impl FixedParameter {
             Ok(())
         } else {
             Err(crate::error::sqlstate_error(
-                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+                turso_pg_parser::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "invalid value for parameter \"{}\": \"{value}\"; supported value is \"{}\"",
                     self.name, self.value
@@ -594,7 +685,7 @@ impl FixedParameter {
 fn read_bool_setting(name: &str, value: &str) -> turso_core::Result<bool> {
     parse_bool(value).ok_or_else(|| {
         crate::error::sqlstate_error(
-            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
+            turso_pg_parser::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("parameter \"{name}\" requires a Boolean value"),
             None,
         )
@@ -657,6 +748,16 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         validation: FixedValidation::Bool(false),
     },
     FixedParameter {
+        name: "bytea_output",
+        value: "hex",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "array_nulls",
+        value: "on",
+        validation: FixedValidation::Bool(true),
+    },
+    FixedParameter {
         name: "quote_all_identifiers",
         value: "off",
         validation: FixedValidation::Bool(false),
@@ -686,6 +787,23 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         value: "warning",
         validation: FixedValidation::Exact,
     },
+    // The formatting.c ports know only the C locale's symbols, which are also C.UTF-8's, the
+    // database locale.
+    FixedParameter {
+        name: "lc_monetary",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_numeric",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_time",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
 ];
 
 fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
@@ -698,7 +816,32 @@ fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_parameter, ConfigParameter, Parameter, FIXED_PARAMETERS};
+    use super::{find_parameter, ConfigParameter, Parameter, PgSessionState, FIXED_PARAMETERS};
+    use crate::functions::session::Attribute;
+
+    /// A statement that runs again adds no row type to the session.
+    #[test]
+    fn equal_anonymous_row_types_have_one_type_modifier() {
+        let state = PgSessionState::default();
+        let columns = |name: &str, atttypid| {
+            vec![Attribute {
+                attname: name.to_string(),
+                atttypid,
+                attisdropped: false,
+            }]
+        };
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 23)), 0);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(state.assign_record_type_typmod(columns("a", 25)), 2);
+        assert_eq!(state.assign_record_type_typmod(columns("b", 23)), 1);
+        assert_eq!(
+            state.record_type_attributes(2).as_deref(),
+            Some(columns("a", 25).as_slice())
+        );
+        assert_eq!(state.record_type_attributes(3), None);
+        assert_eq!(state.record_type_attributes(-1), None);
+    }
 
     #[test]
     fn config_parameter_parses_sql_names() {

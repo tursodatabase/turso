@@ -29,8 +29,10 @@
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest
 //! outcome, and [`UnreliableIo::recover_image`] for any image.
 //!
-//! Other kinds of storage misbehavior tests need — injected write or fsync
-//! errors, reordered writeback — belong in this module too.
+//! [`UnreliableIo::fail_next_sync`] and [`UnreliableIo::fail_next_read`]
+//! inject fsync and read errors. Other kinds of storage misbehavior tests
+//! need — injected write errors, reordered writeback — belong in this module
+//! too.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -84,14 +86,14 @@ impl FileShadow {
 }
 
 /// The captured post-crash disk state.
-pub struct CrashSnapshot {
+pub(crate) struct CrashSnapshot {
     /// Per-file disk image at the crash point, with every second unsynced
     /// write to the crash-target file on disk.
-    pub files: HashMap<String, Vec<u8>>,
+    pub(crate) files: HashMap<String, Vec<u8>>,
     /// Unsynced writes to the crash-target file that made it to disk.
-    pub writes_persisted: usize,
+    pub(crate) writes_persisted: usize,
     /// Unsynced writes to the crash-target file that were lost.
-    pub writes_dropped: usize,
+    pub(crate) writes_dropped: usize,
     /// The durable bytes of each file at the crash point.
     durable: HashMap<String, Vec<u8>>,
     crash_path: String,
@@ -184,11 +186,13 @@ struct UnreliableIoState {
     /// The fsync that the next `step` fails and its error, for
     /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
     deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
+    /// When set, the next read of this file fails when the read is issued.
+    failing_read: Mutex<Option<String>>,
 }
 
 /// How an injected fsync failure reaches the caller.
 #[derive(Clone, Copy, Debug)]
-pub enum SyncFailure {
+pub(crate) enum SyncFailure {
     /// The fsync fails its completion before `File::sync` returns.
     Completion,
     /// The fsync fails its completion at the next `IO::step`, as with io_uring.
@@ -260,13 +264,14 @@ impl UnreliableIo {
                 snapshot: Mutex::new(None),
                 failing_sync: Mutex::new(None),
                 deferred_sync_failure: Mutex::new(None),
+                failing_read: Mutex::new(None),
             }),
         }
     }
 
     /// Settle: pretend everything written so far reached stable storage
     /// (baseline state before the scenario under test).
-    pub fn mark_all_durable(&self) {
+    pub(crate) fn mark_all_durable(&self) {
         for shadow in self.state.files.lock().unwrap().values() {
             shadow.lock().unwrap().promote_all();
         }
@@ -274,17 +279,28 @@ impl UnreliableIo {
 
     /// Arm the power-loss trigger: the next fsync of `path` that has
     /// pending (unsynced) writes captures the crash snapshot.
-    pub fn arm_crash_on_sync(&self, path: &str) {
+    pub(crate) fn arm_crash_on_sync(&self, path: &str) {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
     }
 
     /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
     /// none of the unsynced writes of the file durable.
-    pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
+    pub(crate) fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
         *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
     }
 
-    pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
+    /// Makes the next read of `path` fail: `File::pread` returns an I/O error.
+    pub(crate) fn fail_next_read(&self, path: &str) {
+        *self.state.failing_read.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// Returns true when a read failure that [`Self::fail_next_read`] injected
+    /// did not happen yet.
+    pub(crate) fn read_failure_pending(&self) -> bool {
+        self.state.failing_read.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
         self.state.snapshot.lock().unwrap().take()
     }
 
@@ -292,7 +308,7 @@ impl UnreliableIo {
     /// file is lost) and recovers the surviving image with a fresh database.
     /// The image has the database file, its WAL and its MVCC logical log.
     /// Returns the tempdir alongside the connection to keep the files alive.
-    pub fn crash_now_and_recover(
+    pub(crate) fn crash_now_and_recover(
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
@@ -342,7 +358,7 @@ impl UnreliableIo {
 
     /// Simulate power loss right now: return, for each file, only the bytes
     /// that were fsync-acknowledged. Every unsynced write is lost.
-    pub fn durable_files(&self) -> HashMap<String, Vec<u8>> {
+    pub(crate) fn durable_files(&self) -> HashMap<String, Vec<u8>> {
         self.state
             .files
             .lock()
@@ -353,7 +369,7 @@ impl UnreliableIo {
     }
 
     /// True when `path` has writes not yet covered by a successful fsync.
-    pub fn has_unsynced_writes(&self, path: &str) -> bool {
+    pub(crate) fn has_unsynced_writes(&self, path: &str) -> bool {
         self.state
             .files
             .lock()
@@ -440,6 +456,19 @@ impl File for UnreliableFile {
     }
 
     fn pread(&self, pos: u64, c: Completion) -> turso_core::Result<Completion> {
+        if self
+            .state
+            .failing_read
+            .lock()
+            .unwrap()
+            .take_if(|path| *path == self.path)
+            .is_some()
+        {
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "injected read error",
+            )));
+        }
         self.inner.pread(pos, c)
     }
 

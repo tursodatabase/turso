@@ -2,7 +2,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied, Reason}
 use turso_core::{
     ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
 };
-use turso_pg_catalog::errcodes::*;
+use turso_pg_parser::errcodes::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -22,6 +22,14 @@ impl Error {
 
     pub(crate) fn into_core_error(self) -> LimboError {
         self.0.source
+    }
+
+    /// The error of a statement that hit its timeout (`LimboError::Interrupt`), as PostgreSQL
+    /// words it. A cancel gets the message of [`ErrorReport::from`].
+    pub(crate) fn statement_timeout() -> Self {
+        let mut error = Self::from(LimboError::Interrupt);
+        error.0.report.message = "canceling statement due to statement timeout".into();
+        error
     }
 }
 
@@ -73,7 +81,7 @@ pub fn sqlstate_error(
 
 /// PostgreSQL's `feature_not_supported` error, reading "`what` is not
 /// supported".
-pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
+pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
     sqlstate_error(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("{what} is not supported"),
@@ -81,14 +89,24 @@ pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
     )
 }
 
-/// The error of a division by zero, which PostgreSQL raises with SQLSTATE 22012.
-pub(crate) fn division_by_zero() -> LimboError {
-    sqlstate_error(ERRCODE_DIVISION_BY_ZERO, "division by zero", None)
-}
-
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
-pub fn sqlstate_error_with_hint(
+/// An error with PostgreSQL's DETAIL and HINT.
+pub(crate) fn dialect_error(
+    code: &'static str,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
+        code,
+        message,
+        detail,
+        hint,
+    }))
+}
+
+pub(crate) fn sqlstate_error_with_hint(
     sqlstate: &'static str,
     message: impl Into<String>,
     hint: impl Into<String>,
@@ -105,7 +123,7 @@ const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent obje
 
 /// The error of a DROP of several objects that `error` refused because other
 /// objects depend on one of them. PostgreSQL does not say which one.
-pub fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError {
+pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError {
     let LimboError::DependentObjects(refusal) = error else {
         return error;
     };
@@ -119,7 +137,7 @@ pub fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError 
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
-pub fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
+pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
     LimboError::Dialect(Box::new(DialectError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
         message: format!("\"{name}\" is not a {expected_kind}"),
@@ -145,7 +163,10 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             detail: None,
             hint,
         })),
-        other => LimboError::ParseError(other.to_string()),
+        // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
+        error @ turso_pg_parser::ParseError::PgQuery(_) => {
+            sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
+        }
     }
 }
 
@@ -154,7 +175,7 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
 /// ends it.
 pub(crate) fn in_failed_sql_transaction_error() -> LimboError {
     sqlstate_error(
-        turso_pg_catalog::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
+        turso_pg_parser::errcodes::ERRCODE_IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of transaction block",
         None,
     )
@@ -173,6 +194,8 @@ pub struct ErrorReport {
 
 impl From<&LimboError> for ErrorReport {
     fn from(error: &LimboError) -> Self {
+        // FIXME(pg-engine-errors): unhandled variants send core's text. Typed errors that
+        // the dialect words replace this, variant by variant.
         let mut report = Self {
             sqlstate: sqlstate(error),
             message: error.to_string(),
@@ -190,20 +213,14 @@ impl From<&LimboError> for ErrorReport {
 
                 if let Some(ForeignKeyViolation::ReferencedParent {
                     child_table,
-                    child_columns,
                     restrict,
+                    ..
                 }) = &violation.foreign_key
                 {
-                    report.report_referenced_parent(
-                        violation,
-                        table,
-                        child_table,
-                        child_columns,
-                        *restrict,
-                    );
+                    report.report_referenced_parent(violation, table, child_table, *restrict);
                 } else {
                     report.table_name = Some(table.to_string());
-                    report.constraint_name = constraint_name(violation, table);
+                    report.constraint_name = constraint_name(violation);
 
                     if violation.kind == ConstraintKind::NotNull {
                         report.column_name = violation.column_names.first().cloned();
@@ -222,51 +239,23 @@ impl From<&LimboError> for ErrorReport {
             report.detail = Some(refusal.dependents.join("\n"));
             report.hint = Some(DROP_CASCADE_HINT.into());
         }
-        if let LimboError::InvalidEnumLabel(invalid) = error {
-            report.message = format!(
-                "invalid input value for enum {}: \"{}\"",
-                turso_pg_parser::quote_identifier(&invalid.type_name),
-                invalid.label
-            );
+        // A qualifier that core calls a database is a schema in PostgreSQL.
+        if let LimboError::UndefinedDatabase { name } = error {
+            report.message = format!("schema \"{name}\" does not exist");
         }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
+        }
+        if let LimboError::Interrupt = error {
+            // A cancel request. A timeout gets `Error::statement_timeout` instead.
+            report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
             report.detail.clone_from(&error.detail);
             report.hint.clone_from(&error.hint);
         }
         report
-    }
-}
-
-fn constraint_name(violation: &ConstraintViolation, table: &str) -> Option<String> {
-    if let Some(name) = &violation.constraint_name {
-        return Some(name.clone());
-    }
-    match violation.kind {
-        ConstraintKind::PrimaryKey => Some(format!("{table}_pkey")),
-        ConstraintKind::Unique => {
-            if let Some(index) = &violation.index_name {
-                if !index.starts_with("sqlite_autoindex_") {
-                    return Some(index.clone());
-                }
-            }
-            Some(format!(
-                "{}_{}_key",
-                table,
-                violation.column_names.join("_")
-            ))
-        }
-        ConstraintKind::ForeignKey => {
-            Some(default_fk_constraint_name(table, &violation.column_names))
-        }
-        ConstraintKind::Check => Some(format!("{table}_check")),
-        ConstraintKind::NotNull
-        | ConstraintKind::Trigger
-        | ConstraintKind::Datatype
-        | ConstraintKind::Other => None,
     }
 }
 
@@ -292,6 +281,10 @@ fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> 
         ConstraintKind::ForeignKey => format!(
             "insert or update on table \"{table}\" violates foreign key constraint \"{constraint}\""
         ),
+        ConstraintKind::NotNull if violation.existing_row => {
+            let column = report.column_name.as_deref().unwrap_or("");
+            format!("column \"{column}\" of relation \"{table}\" contains null values")
+        }
         ConstraintKind::NotNull => {
             let column = report.column_name.as_deref().unwrap_or("");
             format!("null value in column \"{column}\" of relation \"{table}\" violates not-null constraint")
@@ -311,10 +304,17 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
     if violation.existing_row && violation.kind == ConstraintKind::Check {
         return None;
     }
-    let values = format_values(&violation.values);
     if violation.row_values {
-        Some(format!("Failing row contains ({values})."))
-    } else if !violation.values.is_empty() {
+        let values = violation
+            .values
+            .iter()
+            .map(|value| clip_row_value(format_value(value)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("Failing row contains ({values})."));
+    }
+    let values = format_values(&violation.values);
+    if !violation.values.is_empty() {
         let columns = violation.column_names.join(", ");
 
         if let Some(ForeignKeyViolation::MissingParent { parent_table }) = &violation.foreign_key {
@@ -341,14 +341,13 @@ impl ErrorReport {
         violation: &ConstraintViolation,
         parent: &str,
         child_table: &str,
-        child_columns: &[String],
         restrict: bool,
     ) {
         let child = turso_core::namespace::demangle_name(true, child_table).1;
         let constraint = violation
             .constraint_name
             .clone()
-            .unwrap_or_else(|| default_fk_constraint_name(child, child_columns));
+            .expect("the translator names each foreign key");
 
         let (setting, referenced) = if restrict {
             ("RESTRICT setting of ", "referenced")
@@ -373,8 +372,43 @@ impl ErrorReport {
     }
 }
 
-pub(crate) fn default_fk_constraint_name(table: &str, columns: &[String]) -> String {
-    format!("{table}_{}_fkey", columns.join("_"))
+/// The pg_constraint name of the constraint that `violation` breaks.
+fn constraint_name(violation: &ConstraintViolation) -> Option<String> {
+    match violation.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Check => Some(
+            violation
+                .constraint_name
+                .clone()
+                .expect("a violated constraint of a PostgreSQL table has a name"),
+        ),
+        ConstraintKind::ForeignKey => Some(
+            violation
+                .constraint_name
+                .clone()
+                .expect("the translator names each foreign key"),
+        ),
+        ConstraintKind::NotNull
+        | ConstraintKind::Trigger
+        | ConstraintKind::Datatype
+        | ConstraintKind::Other => None,
+    }
+}
+
+/// The most bytes of one value that "Failing row contains" shows, as in PostgreSQL.
+const ROW_VALUE_MAX_LEN: usize = 64;
+
+/// `text` clipped to [ROW_VALUE_MAX_LEN] bytes on a character boundary, plus "...".
+fn clip_row_value(mut text: String) -> String {
+    if text.len() <= ROW_VALUE_MAX_LEN {
+        return text;
+    }
+    let mut end = ROW_VALUE_MAX_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+    text
 }
 
 fn format_values(values: &[Value]) -> String {
@@ -435,49 +469,61 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
-        LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
+        // FIXME(pg-engine-errors): SQLSTATE chosen from the text. A typed boolean input error
+        // replaces this.
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
+        // FIXME(pg-engine-errors): the next five variants get a SQLSTATE from their text. Typed
+        // `Refusal` variants or `DialectChecks` methods at each site in core replace these
+        // functions.
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedTable(_) | LimboError::UndefinedSequence { .. } => {
+            ERRCODE_UNDEFINED_TABLE
+        }
         LimboError::UndefinedColumn(_) => ERRCODE_UNDEFINED_COLUMN,
+        LimboError::UndefinedFunction(_) => ERRCODE_UNDEFINED_FUNCTION,
+        LimboError::UndefinedParameter(_) => ERRCODE_UNDEFINED_PARAMETER,
+        LimboError::AmbiguousColumn(_) => ERRCODE_AMBIGUOUS_COLUMN,
+        LimboError::DuplicateTable(_) => ERRCODE_DUPLICATE_TABLE,
+        LimboError::DuplicateColumn(_) => ERRCODE_DUPLICATE_COLUMN,
+        LimboError::DuplicateSchema(_) => ERRCODE_DUPLICATE_SCHEMA,
+        LimboError::DuplicateObject(_) => ERRCODE_DUPLICATE_OBJECT,
+        LimboError::UndefinedDatabase { .. } | LimboError::NoSchemaToCreateIn => {
+            ERRCODE_INVALID_SCHEMA_NAME
+        }
+        LimboError::MisusedAggregate(_) => ERRCODE_GROUPING_ERROR,
+        LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
+        LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
+        // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
+        LimboError::InvalidTextRepresentation(_) | LimboError::MalformedJson => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
             ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
         }
         LimboError::TooBig => ERRCODE_STRING_DATA_RIGHT_TRUNCATION,
-        LimboError::ArrayBoundTooLarge { .. }
-        | LimboError::ArrayTooManyDimensions { .. }
-        | LimboError::ArraySizeTooLarge => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-        LimboError::ArrayShape(_) => ERRCODE_ARRAY_SUBSCRIPT_ERROR,
-        LimboError::ArrayOperand(_) => ERRCODE_DATA_EXCEPTION,
-        LimboError::ArrayDimensionsUnsupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
-        LimboError::MalformedArrayLiteral(_) => ERRCODE_INVALID_TEXT_REPRESENTATION,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => ERRCODE_INVALID_DATETIME_FORMAT,
-        LimboError::DatetimeFieldOverflow(_) => ERRCODE_DATETIME_FIELD_OVERFLOW,
-        LimboError::InvalidArgument(msg) => invalid_argument_sqlstate(msg),
-        LimboError::ConversionError(_) | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
+        LimboError::InvalidArgument(_)
+        | LimboError::ConversionError(_)
+        | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
         LimboError::ParseIntError(_) | LimboError::ParseFloatError(_) => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
-        LimboError::NullValue | LimboError::ArrayNullInput => ERRCODE_NULL_VALUE_NOT_ALLOWED,
+        LimboError::NullValue => ERRCODE_NULL_VALUE_NOT_ALLOWED,
         LimboError::InvalidColumnType
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => ERRCODE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted(_) => ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
-        LimboError::TxError(msg) => tx_error_sqlstate(msg),
+        LimboError::UndefinedSavepoint { .. } => ERRCODE_S_E_INVALID_SPECIFICATION,
         LimboError::NoActiveTransaction { .. } => ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => ERRCODE_ACTIVE_SQL_TRANSACTION,
         LimboError::ReadOnly => ERRCODE_READ_ONLY_SQL_TRANSACTION,
-        LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
+        LimboError::TxError(_) | LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
             ERRCODE_INVALID_TRANSACTION_STATE
         }
         LimboError::WriteWriteConflict
@@ -497,166 +543,38 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        LimboError::UndefinedObject { .. } => ERRCODE_UNDEFINED_OBJECT,
+        LimboError::UndefinedObject { .. } | LimboError::UndefinedIndex { .. } => {
+            ERRCODE_UNDEFINED_OBJECT
+        }
         LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
             ERRCODE_WRONG_OBJECT_TYPE
         }
+        // FIXME(pg-engine-errors): unnamed variants get XX000. One arm per variant, with no
+        // default, replaces this.
         _ => ERRCODE_INTERNAL_ERROR,
     }
 }
 
-/// The SQLSTATE of a parse error that the engine raised. The rules that look
-/// at the start of the message cannot match a name in the message, for
-/// example a column named "no such object". The checks for dependent objects
-/// come first, because their messages end with the error that the dependent
-/// object gives, for example "no such column". A duplicate object is checked
-/// before the "no such ..." rules, because its name sits inside the message, for
-/// example a table named "no such table". A role is not a relation, so a
-/// duplicate role has its own SQLSTATE.
+/// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
-        ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("no such type: ") {
-        ERRCODE_UNDEFINED_OBJECT
-    } else if msg.starts_with("cannot rename value ")
-        || msg.starts_with("cannot index an expression of enum type ")
-        || msg.contains(" cannot be a key: the elements of an array of an enum type")
-        || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
-        || is_refused_trigger_assignment(msg)
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || msg.starts_with("cannot drop type")
-        || msg.starts_with("cannot drop built-in type: ")
-        || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
-    {
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
-    } else if msg.starts_with("cannot INSERT into generated column ")
+    if msg.starts_with("cannot INSERT into generated column ")
         || msg.starts_with("cannot UPDATE generated column ")
         || is_identity_write_error(msg)
     {
         ERRCODE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("type ") && msg.ends_with(" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if is_duplicate_object_error(msg) {
-        ERRCODE_DUPLICATE_TABLE
-    } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
-        ERRCODE_DUPLICATE_OBJECT
-    } else if msg.contains("no such table")
-        || msg.starts_with("no such view")
-        || msg.contains("table not found")
-        || msg.starts_with("no such object")
-        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
-    {
-        ERRCODE_UNDEFINED_TABLE
-    } else if msg.contains("no such column")
-        || msg.contains("column not found")
-        || msg.starts_with("cannot join using column ")
-    {
-        ERRCODE_UNDEFINED_COLUMN
-    } else if msg.contains("no such function") || msg.contains("no such window") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("cannot cast type ") {
-        ERRCODE_CANNOT_COERCE
-    } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
-    {
-        // FIXME(pg-catalog): HACK. Raised for a timestamp compared with a timestamptz in a
-        // schema expression; delete together with timestamp_compared_with_timestamptz.
-        ERRCODE_INVALID_OBJECT_DEFINITION
-    } else if msg.starts_with("cannot compare type ") {
-        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
-        // which ones. PostgreSQL itself reports 42883 for some of these, so this
-        // code differs from 42883 only where PostgreSQL also refuses.
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.contains("already exists") {
-        ERRCODE_DUPLICATE_TABLE
-    } else if msg.starts_with("ambiguous column name") || msg.ends_with("\" is ambiguous") {
-        ERRCODE_AMBIGUOUS_COLUMN
-    } else if msg.starts_with("misuse of aggregate")
-        || msg.starts_with("aggregate functions are not allowed")
-    {
-        ERRCODE_GROUPING_ERROR
-    } else if msg.starts_with("misuse of window function")
-        || msg.starts_with("window functions are not allowed")
-    {
-        ERRCODE_WINDOWING_ERROR
-    } else if msg.starts_with("invalid reference to FROM-clause entry")
-        || msg == "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
-        || msg == "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
-        || msg.contains(" term out of range - should be between ")
-    {
-        ERRCODE_INVALID_COLUMN_REFERENCE
-    } else if msg == "malformed JSON" {
-        ERRCODE_INVALID_TEXT_REPRESENTATION
-    } else if (msg.starts_with("sequence \"") || msg.starts_with("relation \""))
-        && msg.ends_with("\" does not exist")
-    {
-        ERRCODE_UNDEFINED_TABLE
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence") {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("column \"") && msg.ends_with("\" does not exist") {
-        ERRCODE_UNDEFINED_COLUMN
-    } else if msg.starts_with("function ") && msg.ends_with(" does not exist") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("there is no parameter $") {
-        ERRCODE_UNDEFINED_PARAMETER
-    } else if msg == "subqueries in policies are not supported"
-        || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if msg == "no schema has been selected to create in" {
-        ERRCODE_INVALID_SCHEMA_NAME
-    } else if msg.contains("query_only mode") {
-        ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
+        // FIXME(pg-engine-errors): no rule matched. When core raises typed errors, this gets
+        // 0A000.
         ERRCODE_SYNTAX_ERROR
     }
-}
-
-/// Whether a parse error refuses an assignment to NEW that PostgreSQL runs:
-/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, or to the
-/// rowid or a generated column.
-fn is_refused_trigger_assignment(msg: &str) -> bool {
-    (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
-        || msg.starts_with("a trigger cannot set the ")
-}
-
-/// Whether a parse error reports that an object already exists, for example
-/// `table t already exists`. The kind at the start and the suffix are checked,
-/// so the name in between can contain the "no such ..." phrases. The message
-/// for a missing INSERT column (`table t has no column named c`) has the same
-/// start and can end with ` already exists` when the column name does, so it
-/// is excluded.
-fn is_duplicate_object_error(msg: &str) -> bool {
-    const KINDS: [&str; 7] = [
-        "table ",
-        "view ",
-        "View ",
-        "index ",
-        "trigger ",
-        "schema ",
-        "sequence ",
-    ];
-    msg.ends_with(" already exists")
-        && KINDS.iter().any(|kind| msg.starts_with(kind))
-        && !msg.contains(" has no column named ")
 }
 
 fn is_identity_write_error(msg: &str) -> bool {
@@ -670,15 +588,11 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
-fn invalid_argument_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("no such database") {
-        ERRCODE_INVALID_SCHEMA_NAME
-    } else {
-        ERRCODE_DATA_EXCEPTION
-    }
-}
-
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed
+// `Refusal::MissingNamespace { name }` replaces this.
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
+// dialect's error replaces this.
 fn sql_error_sqlstate(msg: &str) -> &'static str {
     if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
         || msg.contains("more than one row returned by a subquery used as an expression")
@@ -687,12 +601,15 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
     } else if msg == "NOT NULL constraint failed" {
         ERRCODE_NOT_NULL_VIOLATION
     } else {
+        // FIXME(pg-engine-errors): no rule matched, so 42000 with core's text.
         ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
     }
 }
 
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
+// replaces this.
 fn raise_sqlstate(msg: &str) -> &'static str {
     if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -701,14 +618,8 @@ fn raise_sqlstate(msg: &str) -> &'static str {
     }
 }
 
-fn tx_error_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("no such savepoint") {
-        ERRCODE_S_E_INVALID_SPECIFICATION
-    } else {
-        ERRCODE_INVALID_TRANSACTION_STATE
-    }
-}
-
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed `Refusal` for a
+// missing savepoint replaces this.
 fn permission_denied_message(denial: &PermissionDenied) -> String {
     match (&denial.reason, &denial.object) {
         (Reason::Owner, object) => return format!("must be owner of {}", object_name(object)),
@@ -815,6 +726,10 @@ mod tests {
             ),
             (LimboError::DatabaseFull, ERRCODE_DISK_FULL),
             (LimboError::OutOfMemory, ERRCODE_OUT_OF_MEMORY),
+            (
+                LimboError::MalformedJson,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
+            ),
             (LimboError::Busy, ERRCODE_LOCK_NOT_AVAILABLE),
             (LimboError::ReadOnly, ERRCODE_READ_ONLY_SQL_TRANSACTION),
             (
@@ -867,114 +782,12 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            ("no such table: t", ERRCODE_UNDEFINED_TABLE),
-            ("no such view: v", ERRCODE_UNDEFINED_TABLE),
-            (
-                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
-                ERRCODE_UNDEFINED_TABLE,
-            ),
-            ("no such column: c", ERRCODE_UNDEFINED_COLUMN),
-            (
-                "cannot join using column c - column not present in both tables",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("no such function: f", ERRCODE_UNDEFINED_FUNCTION),
-            ("table t already exists", ERRCODE_DUPLICATE_TABLE),
-            ("type t already exists", ERRCODE_DUPLICATE_OBJECT),
-            ("relation \"t\" already exists", ERRCODE_DUPLICATE_TABLE),
-            ("role \"r\" already exists", ERRCODE_DUPLICATE_OBJECT),
-            (
-                "role \"no such table\" already exists",
-                ERRCODE_DUPLICATE_OBJECT,
-            ),
-            (
-                "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-            ),
-            (
-                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-            ),
-            (
-                "1st DISTINCT ON term out of range - should be between 1 and 2",
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-            ),
-            (
-                "1st ORDER BY term out of range - should be between 1 and 2",
-                ERRCODE_INVALID_COLUMN_REFERENCE,
-            ),
-            ("ORDER BY \"a\" is ambiguous", ERRCODE_AMBIGUOUS_COLUMN),
-            (
-                "SELECT DISTINCT ON with a volatile function in the select list is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
             ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
             (
-                "cannot change ownership of identity sequence",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "column \"c\" of relation \"t\" does not exist",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("column \"c\" does not exist", ERRCODE_UNDEFINED_COLUMN),
-            ("function f does not exist", ERRCODE_UNDEFINED_FUNCTION),
-            ("there is no parameter $1", ERRCODE_UNDEFINED_PARAMETER),
-            (
-                "window functions are not allowed in policy expressions",
-                ERRCODE_WINDOWING_ERROR,
-            ),
-            (
-                "subqueries in policies are not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "cannot change column \"c\" of table \"t\" because policy \"p\" uses it",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
-            (
-                "table no such table already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "table \"table not found\" already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "index no such column already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            (
-                "view no such function already exists",
-                ERRCODE_DUPLICATE_TABLE,
-            ),
-            ("no such table: already exists", ERRCODE_UNDEFINED_TABLE),
-            (
-                "table plain has no column named no such column already exists",
-                ERRCODE_UNDEFINED_COLUMN,
-            ),
-            ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
-            (
-                "error in table t after drop column: no such column: a",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
             ),
             (
                 "cannot INSERT into generated column \"b\"",
@@ -984,41 +797,17 @@ mod tests {
                 "cannot UPDATE generated column \"b\"",
                 ERRCODE_GENERATED_ALWAYS,
             ),
-            ("sequence \"s.q\" does not exist", ERRCODE_UNDEFINED_TABLE),
-            (
-                "no schema has been selected to create in",
-                ERRCODE_INVALID_SCHEMA_NAME,
-            ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",
                 ERRCODE_SYNTAX_ERROR,
             ),
             ("unexpected token", ERRCODE_SYNTAX_ERROR),
-            (
-                "Cannot execute write statement in query_only mode",
-                ERRCODE_READ_ONLY_SQL_TRANSACTION,
-            ),
         ] {
             let e = LimboError::ParseError(msg.to_string());
             assert_eq!(
                 ErrorReport::from(&e).sqlstate,
                 code,
                 "wrong SQLSTATE for parse error {msg:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_errors_classify_by_message() {
-        for (msg, code) in [
-            ("no such savepoint: sp", ERRCODE_S_E_INVALID_SPECIFICATION),
-            ("transaction is busy", ERRCODE_INVALID_TRANSACTION_STATE),
-        ] {
-            let e = LimboError::TxError(msg.to_string());
-            assert_eq!(
-                ErrorReport::from(&e).sqlstate,
-                code,
-                "wrong SQLSTATE for tx error {msg:?}"
             );
         }
     }

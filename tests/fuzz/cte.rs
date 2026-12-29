@@ -159,7 +159,7 @@ mod cte_tests {
     }
 
     #[turso_macros::test]
-    pub fn cte_dml_scenario(db: TempDatabase) {
+    fn cte_dml_scenario(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_dml_scenario");
         let builder = helpers::builder_from_db(&db);
         let sqlite_builder = helpers::sqlite_builder_from_db(&db);
@@ -237,7 +237,7 @@ mod cte_tests {
     }
 
     #[turso_macros::test]
-    pub fn cte_quoted_names_scenario(db: TempDatabase) {
+    fn cte_quoted_names_scenario(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_quoted_names_scenario");
 
         let limbo_conn = db.connect_limbo();
@@ -287,7 +287,7 @@ mod cte_tests {
     /// Tests complex feature interactions: CTE chains with compound selects,
     /// aggregates on CTE joins, multiple references with different operations.
     #[turso_macros::test]
-    pub fn cte_feature_interaction_scenario(db: TempDatabase) {
+    fn cte_feature_interaction_scenario(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_feature_interaction_scenario");
 
         let limbo_conn = db.connect_limbo();
@@ -577,7 +577,7 @@ mod cte_tests {
 
     /// Tests CTEs with persistent tables and indexes to exercise query planner paths.
     #[turso_macros::test]
-    pub fn cte_with_real_tables_scenario(db: TempDatabase) {
+    fn cte_with_real_tables_scenario(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_with_real_tables_scenario");
         let builder = helpers::builder_from_db(&db);
         let sqlite_builder = helpers::sqlite_builder_from_db(&db);
@@ -734,7 +734,7 @@ mod cte_tests {
 
     /// Comprehensive CTE fuzz test combining multiple features in each query.
     #[turso_macros::test]
-    pub fn cte_comprehensive_scenario(db: TempDatabase) {
+    fn cte_comprehensive_scenario(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_comprehensive_scenario");
 
         let limbo_conn = db.connect_limbo();
@@ -1673,7 +1673,7 @@ mod cte_tests {
 
     /// RNG-driven CTE fuzzer that generates truly random CTE queries
     #[turso_macros::test]
-    pub fn cte_fuzz(db: TempDatabase) {
+    fn cte_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_fuzz");
         let verbose = std::env::var("VERBOSE").is_ok();
         println!("cte_fuzz seed: {seed}");

@@ -294,13 +294,10 @@ test jsonb-path-of-nul-escape-errors {
 @sqlstate 22P05
 expect error {}
 
-# The operators run functions of the PostgreSQL frontend. Thus tursopg
-# refuses them with 0A000 in an index expression and in a generation
-# expression, which can use only core functions.
+# The operators run functions of the PostgreSQL frontend. An index
+# expression, an index predicate and a generation expression can use them.
 
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
-@compat-gap "syntax:create-index"
 test jsonb-has-key-in-index-expression {
     CREATE INDEX items_noted ON items ((data ? 'note'));
     SELECT id FROM items WHERE data ? 'note';
@@ -308,12 +305,8 @@ test jsonb-has-key-in-index-expression {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-# TODO let expression indexes use frontend functions
 @setup items_with_jsonb_rows
-@compat-gap "syntax:create-index"
 test jsonb-path-in-partial-index {
     CREATE INDEX items_wide ON items (id) WHERE data #>> '{dims,w}' = '20';
     SELECT id FROM items WHERE data #>> '{dims,w}' = '20';
@@ -321,11 +314,7 @@ test jsonb-path-in-partial-index {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-# TODO let generated columns use frontend functions
-@compat-gap "syntax:generated-column"
 test jsonb-path-in-generated-column {
     CREATE TABLE gen_items_3 (data text, w text GENERATED ALWAYS AS (data::jsonb #>> '{dims,w}') STORED);
     INSERT INTO gen_items_3 (data) VALUES ('{"dims":{"w":3}}');
@@ -334,8 +323,6 @@ test jsonb-path-in-generated-column {
 expect {
     3
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # PostgreSQL roles belong to the whole server, so the test uses its own role
 # and table names.
@@ -370,59 +357,39 @@ expect error {}
 
 # tursopg reads a json value on the left of ?| and ?& as jsonb, where
 # PostgreSQL has these operators only for jsonb.
-@compat-gap "operator:json ?| _text"
 test json-has-any-key {
     SELECT '{"a":1}'::json ?| array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
-@compat-gap "operator:json ?& _text"
 test json-has-all-keys {
     SELECT '{"a":1}'::json ?& array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 # tursopg casts the right operand of ? to text. Thus a number works there,
 # where PostgreSQL has ? only for text.
-@compat-gap "operator:jsonb ? int4"
 test jsonb-has-integer-key {
     SELECT '{"1":0}'::jsonb ? 1;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 # PostgreSQL has #> and #>> for json and for jsonb, so it cannot choose one
 # for two string literals. tursopg reads the left one as JSON.
-@compat-gap "operator:unknown #> unknown"
 test path-of-two-string-literals {
     SELECT '{"a":{"b":1}}' #> '{a,b}';
 }
 @sqlstate 42725
 expect error {}
-expect @tursopg {
-    1
-}
 
-@compat-gap "operator:unknown #>> unknown"
 test text-path-of-two-string-literals {
     SELECT '{"a":{"b":1}}' #>> '{a,b}';
 }
 @sqlstate 42725
 expect error {}
-expect @tursopg {
-    1
-}
 
 test jsonb-has-any-key-of-text-value {
     SELECT '{"a":1}'::jsonb ?| '{a}'::text;
@@ -432,15 +399,11 @@ expect error {}
 
 # tursopg reads a text value on the right of #> and #>> as a text array
 # literal, where PostgreSQL has these operators only for text arrays.
-@compat-gap "operator:jsonb #> text"
 test jsonb-path-of-text-value {
     SELECT '{"a":1}'::jsonb #> '{a}'::text;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    1
-}
 
 test jsonb-path-with-unquoted-element-with-a-space {
     SELECT coalesce('[1,2]'::jsonb #>> '{- 1}', 'none');
@@ -458,15 +421,11 @@ expect {
 
 # #> returns text in tursopg, not jsonb, as -> does, so || joins text on its
 # result, where PostgreSQL joins jsonb values.
-@compat-gap "operator:jsonb #> _text"
 test jsonb-path-result-is-text {
     SELECT ('{"a":[1]}'::jsonb #> '{a}') || '[2]';
 }
 expect {
     [1, 2]
-}
-expect @tursopg {
-    [1][2]
 }
 
 test path-text-of-a-json-boolean-is-the-text-true-or-false {

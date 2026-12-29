@@ -1028,6 +1028,38 @@ test fk-self-unique-parent-affinity-does-not-coerce-same-row-child {
 expect error {
 }
 
+# An UPDATE that sets the key of a row to its own parent key passes when the
+# affinity of the parent column makes the values equal, as the documented rule
+# and `PRAGMA foreign_key_check` say. For INSERT, Turso copies SQLite: see
+# fk-self-unique-parent-affinity-does-not-coerce-same-row-child.
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b));
+    INSERT INTO t VALUES (5, NULL);
+    UPDATE t SET d = 5;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
+@skip-if sqlite "SQLite deletes the row's own index entry before it checks the new key, and compares the row's own key without affinity; KnownGap::SelfReferenceUpdateComparesOwnKeyWithoutAffinityInSqlite in testing/differential-oracle/sql_gen/src/known_gap.rs records this"
+@cross-check-integrity
+test fk-self-unique-parent-affinity-matches-same-row-child-on-update-deferred {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (b INTEGER UNIQUE, d TEXT REFERENCES t(b) DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO t VALUES (5, NULL);
+    BEGIN;
+    UPDATE t SET d = 5;
+    COMMIT;
+    SELECT b, d FROM t;
+}
+expect {
+    5|5
+}
+
 @cross-check-integrity
 test fk-self-unique-parent-text-does-not-coerce-same-row-child {
     PRAGMA foreign_keys=ON;
@@ -3883,6 +3915,106 @@ test fk-restrict-null-child-ok {
     INSERT INTO child VALUES(10, NULL);
     DELETE FROM parent WHERE id=1;
     SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+# SQLite's RESTRICT trigger compares `OLD.parent_col = child_col`. OLD has no
+# affinity, so the TEXT affinity of the child column applies and the text ' 2'
+# does not match the key 2. The count of the statement finds the match, but
+# the DELETE of the child row in the same statement cancels that violation.
+@cross-check-integrity
+test fk-delete-restrict-self-ref-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@cross-check-integrity
+test fk-update-restrict-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t (a INTEGER UNIQUE, c TEXT REFERENCES t(a) ON UPDATE RESTRICT);
+    INSERT INTO t VALUES (2, NULL), (5, ' 2');
+    UPDATE t SET a = a + 10, c = NULL;
+    SELECT a, quote(c) FROM t ORDER BY a;
+}
+expect {
+    12|NULL
+    15|NULL
+}
+
+@cross-check-integrity
+test fk-delete-restrict-deferred-compares-with-child-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+    INSERT INTO p VALUES (2);
+    COMMIT;
+    SELECT a FROM p;
+}
+expect {
+    2
+}
+
+# The count of violations compares the key 2 and the child value ' 2' with
+# NUMERIC affinity, so ' 2' is a child of 2. The TEXT index of the child
+# column cannot find it, and SQLite scans the table instead.
+@cross-check-integrity
+test fk-delete-count-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The RESTRICT trigger of SQLite gives a rowid parent key INTEGER affinity,
+# so it compares the key 2 and the child value ' 2' with NUMERIC affinity
+# and finds the child row. The TEXT index of the child column cannot find it.
+@cross-check-integrity
+test fk-delete-restrict-rowid-parent-skips-child-index-of-other-affinity {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (a INTEGER PRIMARY KEY);
+    CREATE TABLE c (x TEXT REFERENCES p(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (' 2');
+    BEGIN;
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# A parent column without a type and a TEXT child column compare with no
+# affinity, so the integer key 2 does not match the text '2'. A search in
+# the index of the child column must not convert the key to text.
+@cross-check-integrity
+test fk-delete-count-child-index-keeps-key-without-affinity {
+    PRAGMA foreign_keys=OFF;
+    CREATE TABLE p (a UNIQUE);
+    CREATE TABLE c (x TEXT REFERENCES p(a));
+    CREATE INDEX ci ON c(x);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES ('2');
+    PRAGMA foreign_keys=ON;
+    DELETE FROM p;
+    SELECT count(*) FROM p;
 }
 expect {
     0

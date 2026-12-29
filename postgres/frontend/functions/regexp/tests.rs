@@ -120,8 +120,7 @@ fn eq_error_hint(symbol: &str, args: &[Value], code: &str, message: &str, hint: 
 fn set(symbol: &str, args: &[Value]) -> Result<Vec<Value>> {
     let row = row_of(symbol);
     assert_eq!(row.pronargs as usize, args.len(), "arguments of {symbol}");
-    let port = crate::functions::set_implementation(row.oid)
-        .unwrap_or_else(|| panic!("no port of {symbol}"));
+    let port = crate::functions::tests::set_port(row.oid);
     let site = Site::with_collation(COLLATION.get());
     let session = FixedSession::default();
     port(&Call::new(&site, &session, args))?
@@ -377,7 +376,7 @@ fn the_cache_keeps_the_patterns_used_last() {
     assert_eq!(cached(), before);
 }
 
-/// The limit of nesting is lower than in PostgreSQL (see `MAX_STACK_DEPTH`),
+/// The limit of nesting is lower than in PostgreSQL (see `STACK_DEPTH_LIMIT`),
 /// but a pattern past it gives the error of PostgreSQL and does not crash.
 #[test]
 fn the_nesting_limit() {
