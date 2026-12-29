@@ -291,7 +291,8 @@ fn vacuum_temp_db_encryption(
     };
     let encryption_key = source_conn
         .encryption_key
-        .as_deref()
+        .get()
+        .map(Box::as_ref)
         .cloned()
         .ok_or_else(|| {
             LimboError::InternalError(
@@ -3076,7 +3077,7 @@ mod tests {
             temp.conn.get_encryption_cipher_mode(),
             source_conn.get_encryption_cipher_mode()
         );
-        assert!(temp.conn.encryption_key.is_some());
+        assert!(temp.conn.encryption_key.get().is_some());
         assert_eq!(temp.conn.get_reserved_bytes(), Some(reserved_space));
 
         Ok(())

@@ -334,7 +334,7 @@ impl Connection {
 
         attached_db_pager.set_initial_page_size(target_page_size)?;
         if let Some(reserved_space) = target_reserved_space {
-            attached_db_pager.set_reserved_space_bytes(reserved_space);
+            attached_db_pager.set_reserved_space_bytes(reserved_space)?;
         }
         Ok(())
     }
