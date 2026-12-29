@@ -540,23 +540,8 @@ impl Statement {
             if let Some(hooks) = conn.hooks() {
                 hooks.root_statement_ended(conn, statement_failed);
             }
-            // Blob count drops before the root count so a concurrent
-            // checkpoint-guard read never sees fewer non-blob statements
-            // than are really active (a stale-high read only causes a
-            // spurious StatementsInProgress, never a missed one).
-            if self.is_blob_handle {
-                self.connection
-                    .n_active_blob_statements
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
             self.state.end_read(conn);
-            let previous = self
-                .connection
-                .n_active_root_statements
-                .fetch_sub(1, Ordering::SeqCst);
-            if previous == 1 {
-                self.connection.clear_interrupt_if_idle();
-            }
+            conn.end_root_statement(self.is_blob_handle);
             self.counted_as_active_root = false;
         }
     }
@@ -658,15 +643,8 @@ impl Statement {
     #[inline(never)]
     fn prepare_step(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         if !self.counted_as_active_root && self.origin.is_top_level() {
-            self.connection.start_root_statement()?;
+            self.connection.begin_root_statement(self.is_blob_handle)?;
             self.counted_as_active_root = true;
-            // After the root count, so the checkpoint guard's subtraction
-            // can only read stale-high (see release_active_root_if_counted).
-            if self.is_blob_handle {
-                self.connection
-                    .n_active_blob_statements
-                    .fetch_add(1, Ordering::SeqCst);
-            }
         }
         if matches!(self.state.execution_state, ProgramExecutionState::Init)
             && self.origin != StatementOrigin::InternalHelper
