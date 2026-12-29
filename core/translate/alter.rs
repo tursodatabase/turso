@@ -1919,6 +1919,8 @@ pub(super) fn translate_alter_table(
                     rename,
                     rewritten_triggers: triggers_to_rewrite,
                     renamed_index_methods,
+                    schema_version,
+                    temp_schema_version,
                 }),
             });
         }

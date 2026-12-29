@@ -394,6 +394,12 @@ pub struct AlterColumnData {
     pub(crate) rewritten_triggers: Vec<(NamespaceRef, String, String)>,
     pub(crate) renamed_index_methods:
         Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    /// The version of the schema of `db` before the statement. A change that fails puts it
+    /// back, because the rollback of the statement also puts back the cookie on disk.
+    pub(crate) schema_version: u32,
+    /// The version of the schema of temp before the statement, when the statement sets the
+    /// cookie of temp, because it rewrites TEMP triggers or views of another database.
+    pub(crate) temp_schema_version: Option<u32>,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).

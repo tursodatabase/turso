@@ -16096,7 +16096,7 @@ pub(super) fn op_drop_column(
         stored_definition,
     );
     if let Err(error) = dropped {
-        restore_schema_of_refused_drop(&conn, *db, &schema_before, *schema_version)?;
+        restore_schema_of_refused_change(&conn, *db, &schema_before, *schema_version)?;
         return Err(error.into());
     }
 
@@ -16254,10 +16254,10 @@ fn refuse_drop_that_breaks_views(
     Ok(())
 }
 
-/// Puts back `before` as the schema of database `db` after a refused drop, with
-/// `schema_version`: SetCookie gave the schema the version of the drop, and the rollback of
-/// the statement puts back the old cookie on disk.
-fn restore_schema_of_refused_drop(
+/// Puts back `before` as the schema of database `db` after a refused change, with
+/// `schema_version`: SetCookie gave the schema the version of the change, and the rollback
+/// of the statement puts back the old cookie on disk.
+fn restore_schema_of_refused_change(
     conn: &Arc<Connection>,
     db: usize,
     before: &crate::schema::Schema,
@@ -16387,6 +16387,41 @@ pub(super) fn op_alter_column(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AlterColumn { data }, insn);
+    let conn = connection.clone();
+    // A change that fails puts back the schemas in memory: those of the database of the
+    // table, and of temp, whose views and triggers can read the table, when the connection has
+    // a temp database. In a transaction, the error rolls back only this statement, which puts
+    // back the cookie on disk but not the schemas in memory, and each later statement would
+    // then fail with "Database schema changed".
+    let schemas_before: Vec<(usize, Arc<Schema>)> = std::iter::once(data.db)
+        .chain(
+            (data.db != crate::TEMP_DB_ID && conn.has_temp_database()).then_some(crate::TEMP_DB_ID),
+        )
+        .map(|db| (db, conn.database_schema(db)))
+        .collect();
+    if let Err(error) = alter_column_in_schemas(&conn, data.as_ref()) {
+        for (db, before) in &schemas_before {
+            // SetCookie gave each schema whose cookie the statement sets the version of the
+            // change.
+            let schema_version = if *db == data.db {
+                data.schema_version
+            } else {
+                data.temp_schema_version.unwrap_or(before.schema_version)
+            };
+            restore_schema_of_refused_change(&conn, *db, before, schema_version)?;
+        }
+        return Err(error.into());
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Applies the change of `data`, an AlterColumn instruction, to the schemas in memory: to the
+/// table, and for a rename, to the triggers and views that read the column. Refuses a rename
+/// that leaves a view of an attached or TEMP database that cannot be prepared.
+fn alter_column_in_schemas(conn: &Arc<Connection>, data: &AlterColumnData) -> crate::Result<()> {
+    let connection = conn;
     let AlterColumnData {
         db,
         namespace,
@@ -16396,9 +16431,9 @@ pub(super) fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
-    } = data.as_ref();
-
-    let conn = connection.clone();
+        schema_version: _,
+        temp_schema_version: _,
+    } = data;
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     // Use the connection's search order, as the statement did when it checked the column.
@@ -16779,7 +16814,7 @@ pub(super) fn op_alter_column(
                 conn.check_views(|| -> crate::Result<()> {
                     for (view_name, view) in schema.views(NamespaceId::ROOT) {
                         let view_select_sql =
-                            select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
+                            select_from_view_sql(conn, *db, schema, NamespaceId::ROOT, view_name);
                         let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
                             LimboError::ParseError(format!(
                             "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
@@ -16793,8 +16828,7 @@ pub(super) fn op_alter_column(
         }
     }
 
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    Ok(())
 }
 
 fn replace_trigger_sql(
