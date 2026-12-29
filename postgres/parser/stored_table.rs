@@ -43,20 +43,76 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
         }
         Ok(AlterTableType::AtDropColumn) => {
             let columns = create.table_elts.len();
-            create
-                .table_elts
-                .retain(|element| match element.node.as_ref() {
-                    Some(NodeEnum::ColumnDef(column)) => column.colname != cmd.name,
-                    // PostgreSQL drops a foreign key with one of its columns.
+            // PostgreSQL does not keep if a CHECK was written with a column or
+            // after the columns. It drops a CHECK with the one column that the
+            // CHECK uses. So a CHECK goes when it uses only the dropped column,
+            // also when it was written after the columns or with another column.
+            let goes_with_the_column = |constraint: &mut Constraint| {
+                Ok::<_, ParseError>(
+                    columns_of_check(constraint)?
+                        .is_some_and(|used| used.len() == 1 && used.contains(&cmd.name)),
+                )
+            };
+            let mut kept = Vec::new();
+            for mut element in std::mem::take(&mut create.table_elts) {
+                let keep = match element.node.as_mut() {
+                    Some(NodeEnum::ColumnDef(column)) if column.colname == cmd.name => {
+                        for constraint in &mut column.constraints {
+                            let Some(NodeEnum::Constraint(constraint)) = constraint.node.as_mut()
+                            else {
+                                continue;
+                            };
+                            // FIXME(pg-stored-text): PostgreSQL keeps a CHECK that was
+                            // written with the dropped column and does not use only
+                            // that column, such as `a int CHECK (b > 0)`. The text
+                            // has the CHECK in the column, so the CHECK would go with
+                            // it. When the table is not made from its text, remove
+                            // this refusal.
+                            if columns_of_check(constraint)?.is_some()
+                                && !goes_with_the_column(constraint)?
+                            {
+                                return Err(ParseError::not_supported(format!(
+                                    "DROP COLUMN of \"{}\", which was written with a CHECK \
+                                     that does not use only this column",
+                                    cmd.name
+                                )));
+                            }
+                        }
+                        false
+                    }
+                    Some(NodeEnum::ColumnDef(column)) => {
+                        let mut constraints = Vec::new();
+                        for mut constraint in std::mem::take(&mut column.constraints) {
+                            let goes = match constraint.node.as_mut() {
+                                Some(NodeEnum::Constraint(constraint)) => {
+                                    goes_with_the_column(constraint)?
+                                }
+                                _ => false,
+                            };
+                            if !goes {
+                                constraints.push(constraint);
+                            }
+                        }
+                        column.constraints = constraints;
+                        true
+                    }
                     Some(NodeEnum::Constraint(constraint)) => {
-                        constraint.contype != ConstrType::ConstrForeign as i32
-                            || !constraint
+                        // PostgreSQL drops a foreign key with one of its columns.
+                        let is_key_of_the_column = constraint.contype
+                            == ConstrType::ConstrForeign as i32
+                            && constraint
                                 .fk_attrs
                                 .iter()
-                                .any(|key| string_value(key) == Some(cmd.name.as_str()))
+                                .any(|key| string_value(key) == Some(cmd.name.as_str()));
+                        !is_key_of_the_column && !goes_with_the_column(constraint)?
                     }
                     _ => true,
-                });
+                };
+                if keep {
+                    kept.push(element);
+                }
+            }
+            create.table_elts = kept;
             if create.table_elts.len() == columns {
                 return Err(ParseError::internal_error(format!(
                     "the stored text of the table has no column \"{}\"",
@@ -433,6 +489,28 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
     removed
 }
 
+/// The names of the columns that the condition of `constraint` uses, None when it is
+/// not a CHECK. Refuses an unknown node, because it can have a column in it.
+fn columns_of_check(
+    constraint: &mut Constraint,
+) -> Result<Option<std::collections::BTreeSet<String>>, ParseError> {
+    if constraint.contype != ConstrType::ConstrCheck as i32 {
+        return Ok(None);
+    }
+    let mut columns = std::collections::BTreeSet::new();
+    if let Some(condition) = constraint.raw_expr.as_deref_mut() {
+        for_each_node(condition, &mut |node| {
+            if let NodeEnum::ColumnRef(column) = node {
+                // The last part is the column: a CHECK can write `t.a` for `a`.
+                if let Some(name) = column.fields.last().and_then(string_value) {
+                    columns.insert(name.to_string());
+                }
+            }
+        })?;
+    }
+    Ok(Some(columns))
+}
+
 pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
     NodeEnum::CreateStmt(create)
         .deparse(pg_query::DeparseOptions::default())
@@ -624,6 +702,27 @@ mod tests {
             format!("CREATE TABLE {T} (id int, q int, CHECK (q > 0))")
         );
         assert!(alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN z").is_err());
+    }
+
+    #[test]
+    fn drop_column_takes_each_check_that_uses_only_the_column() {
+        let stored = format!(
+            "CREATE TABLE {T} (a int CHECK (b > 0), b int, c int, \
+             CHECK (b < 9), CHECK (b < c), CHECK (t.b <> 5))"
+        );
+        // The CHECKs of `b` go, also the one that was written with `a`. The
+        // CHECK of `b` and `c` stays: the engine refuses that drop.
+        assert_eq!(
+            alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN b").unwrap(),
+            format!("CREATE TABLE {T} (a int, c int, CHECK (b < c))")
+        );
+        // PostgreSQL keeps the CHECK of `b` that was written with `a`. The
+        // text cannot, so the drop is refused.
+        let error = alter_stored_table(&stored, "ALTER TABLE t DROP COLUMN a").unwrap_err();
+        assert!(
+            error.to_string().contains("written with a CHECK"),
+            "{error}"
+        );
     }
 
     #[test]

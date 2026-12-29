@@ -774,3 +774,78 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
 //         ]
 //     );
 // }
+
+/// PostgreSQL does not keep where a statement wrote a CHECK. It does the
+/// CHECKs of a row in the order of their names, and `DROP COLUMN` drops a
+/// CHECK with the one column that the CHECK uses. The test opens the
+/// database again after each change, so the stored text and the rows of
+/// the catalog must agree.
+#[turso_macros::test(mvcc)]
+fn checks_follow_the_rules_of_postgresql(db: TempDatabase) {
+    let checks = |conn: &turso_pg::Connection| -> Vec<String> {
+        conn.query(
+            "SELECT conname FROM pg_constraint
+             WHERE contype = 'c' AND conrelid >= 16384 ORDER BY 1",
+        )
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].to_string())
+        .collect()
+    };
+    let conn = db.connect_postgres();
+    for sql in [
+        // `z_first` is written first, and `a_second` comes first by name.
+        "CREATE TABLE t (a int, b int, CONSTRAINT z_first CHECK (a > 0), \
+         CONSTRAINT a_second CHECK (a > 1), CONSTRAINT m_both CHECK (a < b))",
+        // `only_b` was written after the columns, and `k` with another column.
+        "CREATE TABLE u (a int CONSTRAINT k CHECK (b < 9), b int, c int, \
+         CONSTRAINT only_b CHECK (b > 0))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let names_the_first_by_name = |conn: &turso_pg::Connection| {
+        let error = conn
+            .execute("INSERT INTO t VALUES (0, 5)")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a_second"), "{error}");
+    };
+    names_the_first_by_name(&conn);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    names_the_first_by_name(&conn);
+    // `m_both` also uses the column `a`.
+    let refused = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
+    assert_eq!(refused.sqlstate, "0A000");
+    // PostgreSQL keeps `k`, which uses only `b`. The stored text has it in
+    // the column `a`, so tursopg refuses the drop.
+    let refused = conn.execute("ALTER TABLE u DROP COLUMN a").unwrap_err();
+    assert_eq!(refused.sqlstate, "0A000");
+    assert_eq!(
+        checks(&conn),
+        ["a_second", "k", "m_both", "only_b", "z_first"]
+    );
+    // `only_b` and `k` use only `b`, so they go with it.
+    conn.execute("ALTER TABLE u DROP COLUMN b").unwrap();
+    assert_eq!(checks(&conn), ["a_second", "m_both", "z_first"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(checks(&conn), ["a_second", "m_both", "z_first"]);
+    // The stored text has no CHECK of the dropped column, so it takes a
+    // new constraint and a row that the dropped CHECKs refused.
+    conn.execute("ALTER TABLE u ADD CONSTRAINT c_small CHECK (c < 100)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 2)").unwrap();
+    let error = conn
+        .execute("INSERT INTO u VALUES (1, 200)")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("c_small"), "{error}");
+}
