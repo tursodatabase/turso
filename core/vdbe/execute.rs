@@ -14255,7 +14255,7 @@ pub(super) fn op_sequence_begin_inner_tx(
         .set_value(*saved_outer_reg, Value::Blob(saved));
     // Record the in-flight inner-tx state so a statement reset / abort
     // before the matching SequenceCommitInnerTx can roll it back. See
-    // `Statement::cleanup_orphaned_seq_inner_tx`.
+    // `ProgramState::end_sequence_inner_tx`.
     state.sequence_inner_tx_pending = Some(crate::vdbe::SequenceInnerTxState {
         db: *db,
         inner_tx_id,

@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use rusqlite::types::Value;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::sync::atomic::{AtomicUsize, Ordering};
 use turso_core::types::ImmutableRecord;
-use turso_core::CDC_VERSION_CURRENT;
+use turso_core::{Connection, Statement, StepResult, CDC_VERSION_CURRENT};
 
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, limbo_exec_rows_fallible, TempDatabase};
@@ -1964,6 +1966,156 @@ fn test_cdc_mvcc_failed_insert_then_empty_commit(db: TempDatabase) {
         &rows[rows.len() - 2..],
         &[vec![Value::Integer(1)], vec![Value::Integer(2)],]
     );
+}
+
+/// Whether each CDC row belongs to the transaction of the first row, and its
+/// change type, table and rowid.
+const CDC_TXN_ROWS: &str = "SELECT change_txn_id = (SELECT min(change_id) FROM turso_cdc), \
+                            change_type, table_name, id FROM turso_cdc ORDER BY change_id";
+
+/// A write statement outside a transaction that is interrupted or dropped
+/// commits all its rows or none, and leaves no transaction open.
+#[turso_macros::test(mvcc)]
+fn test_cdc_v2_stopped_autocommit_statement_leaves_no_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let observer = db.connect_limbo();
+    let rows_before = create_stop_test_tables(&conn, &observer);
+    let all_cdc_rows = [
+        cdc_change_row("t", 3),
+        cdc_change_row("t", 4),
+        cdc_commit_row(),
+    ];
+    for stop in [stop_by_interrupt, stop_by_drop] {
+        let mut undone = 0;
+        for point in 0.. {
+            let stopped = stop(&conn, "INSERT INTO t VALUES (3, 3), (4, 4)", point);
+            assert!(conn.get_auto_commit(), "point {point}");
+            let cdc_rows = limbo_exec_rows(&observer, CDC_TXN_ROWS);
+            if limbo_exec_rows(&observer, STOP_TEST_ROWS) == rows_before {
+                assert!(stopped);
+                assert!(cdc_rows.is_empty(), "point {point}: {cdc_rows:?}");
+                undone += 1;
+            } else {
+                assert_eq!(cdc_rows, all_cdc_rows, "point {point}");
+                observer.execute("DELETE FROM t WHERE x > 2").unwrap();
+                observer.execute("DELETE FROM turso_cdc").unwrap();
+            }
+            if !stopped {
+                break;
+            }
+        }
+        assert!(undone > 0);
+    }
+}
+
+const STOP_TEST_ROWS: &str = "SELECT 't', x, y FROM t UNION ALL SELECT 'src', x, 0 FROM src \
+                              UNION ALL SELECT 'log', x, 0 FROM log";
+
+/// Creates the tables of [STOP_TEST_ROWS] and returns their rows. Only `conn`
+/// captures its changes.
+fn create_stop_test_tables(conn: &Arc<Connection>, observer: &Arc<Connection>) -> Vec<Vec<Value>> {
+    for conn in [conn, observer] {
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+    }
+    for sql in [
+        "CREATE TABLE t (x INTEGER PRIMARY KEY, y)",
+        "CREATE TABLE src (x INTEGER PRIMARY KEY)",
+        "CREATE TABLE log (x INTEGER PRIMARY KEY)",
+        "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO log VALUES (new.x); END",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "PRAGMA capture_data_changes_conn('full')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    limbo_exec_rows(observer, STOP_TEST_ROWS)
+}
+
+/// Interrupts `sql` before its instruction number `point`. Returns false if
+/// the statement finishes before that.
+fn stop_by_interrupt(conn: &Arc<Connection>, sql: &str, point: usize) -> bool {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let calls_left = AtomicUsize::new(point);
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            calls_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+        })),
+    );
+    let interrupted = loop {
+        match stmt.step().unwrap() {
+            StepResult::Interrupt => break true,
+            StepResult::Done => break false,
+            StepResult::IO | StepResult::Yield => stmt._io().step().unwrap(),
+            result => panic!("unexpected result of {sql}: {result:?}"),
+        }
+    };
+    conn.set_progress_handler(0, None);
+    interrupted
+}
+
+/// Drops `sql` at its yield point number `point`. Returns false if the
+/// statement finishes before that.
+fn stop_by_drop(conn: &Arc<Connection>, sql: &str, point: usize) -> bool {
+    pause_statement(conn, sql, point).is_some()
+}
+
+/// Runs `sql` until its yield point number `pause`, counted from 0. Returns
+/// `None` if the statement ends before that point.
+fn pause_statement(conn: &Arc<Connection>, sql: &str, pause: usize) -> Option<Statement> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    conn.set_yield_injector(Some(Arc::new(YieldOnce {
+        points_left: AtomicUsize::new(pause + 1),
+    })));
+    let paused = loop {
+        match stmt.step().unwrap() {
+            StepResult::Yield => break true,
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Done => break false,
+            result => panic!("unexpected result of {sql}: {result:?}"),
+        }
+    };
+    conn.set_yield_injector(None);
+    paused.then_some(stmt)
+}
+
+/// Yields one time, when `points_left` goes from 1 to 0.
+#[derive(Debug)]
+struct YieldOnce {
+    points_left: AtomicUsize,
+}
+
+impl YieldInjector for YieldOnce {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, _point: YieldPoint) -> bool {
+        self.points_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            == Ok(1)
+    }
+}
+
+/// The row of [CDC_TXN_ROWS] for an INSERT in the first transaction.
+fn cdc_change_row(table: &str, rowid: i64) -> Vec<Value> {
+    vec![
+        Value::Integer(1),
+        Value::Integer(1),
+        Value::Text(table.to_string()),
+        Value::Integer(rowid),
+    ]
+}
+
+/// The row of [CDC_TXN_ROWS] for the COMMIT record of the first transaction.
+fn cdc_commit_row() -> Vec<Value> {
+    vec![
+        Value::Integer(1),
+        Value::Integer(2),
+        Value::Null,
+        Value::Null,
+    ]
 }
 
 /// Regression test for https://github.com/tursodatabase/turso/issues/7677.
