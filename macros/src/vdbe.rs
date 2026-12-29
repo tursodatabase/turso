@@ -106,10 +106,12 @@
 //! `Result<()>`.
 //!
 //! The code is built before any Rust emitter runs, so two emitters cannot
-//! both capture one mutable reference. A statement
-//! `emit(|program, resolver| ..);` gets the `Resolver` when it runs
-//! instead: the caller lowers the code with `code.emit_with(program,
-//! resolver)`, and each such emitter gets that resolver in its turn.
+//! both capture one mutable reference. An emitter with a parameter
+//! `resolver` after `program` gets the `Resolver` when it runs instead:
+//! `emit(|program, resolver| ..)` and `emit(|program, resolver, dest| ..)`.
+//! The caller lowers the code with `code.emit_with(program, resolver)`,
+//! and each such emitter gets that resolver in its turn. The names
+//! `resolver` and `dest` say what a parameter is.
 //!
 //! Conditions that Rust knows. A Rust `bool` in `{ }` is a condition that
 //! is known when the code is built: `if {has_index} { .. }`. The program
@@ -443,7 +445,7 @@ impl Parse for Stmt {
             parenthesized!(content in input);
             let mut closure: syn::ExprClosure = content.parse()?;
             closure.capture = Some(Token![move](closure.or1_token.span));
-            if !matches!(closure.inputs.len(), 1 | 2) {
+            if EmitterParams::of(&closure)?.dest {
                 return Err(syn::Error::new_spanned(
                     &closure.inputs,
                     "expected `|program|` or `|program, resolver|`: Rust code that is a statement emits instructions and gives no value",
@@ -613,6 +615,7 @@ impl Stmt {
             },
             Self::Emit(closure) => {
                 let new = if closure.inputs.len() == 2 {
+                    // The parser accepted only `|program, resolver|`.
                     quote!(with_resolver)
                 } else {
                     quote!(new)
@@ -669,6 +672,42 @@ impl Stmt {
                 quote!(__code.push(#tree::Stmt::Block(#tree::Code::from(#value)));)
             }
         }
+    }
+}
+
+/// What the Rust code of an `emit(..)` gets, which the names of its
+/// parameters say: `|program|`, then `resolver`, then `dest`.
+struct EmitterParams {
+    resolver: bool,
+    dest: bool,
+}
+
+impl EmitterParams {
+    fn of(closure: &syn::ExprClosure) -> syn::Result<Self> {
+        let error = || {
+            syn::Error::new_spanned(
+                &closure.inputs,
+                "expected `|program|`, then `resolver` for code that needs the resolver, then `dest` for code that writes the register `dest`",
+            )
+        };
+        let mut names = closure.inputs.iter().map(|input| match input {
+            syn::Pat::Ident(name) => Ok(name.ident.to_string()),
+            _ => Err(error()),
+        });
+        // The first parameter is the program, with any name.
+        names.next().ok_or_else(error)??;
+        let mut params = Self {
+            resolver: false,
+            dest: false,
+        };
+        for name in names {
+            match name?.trim_start_matches('_') {
+                "resolver" if !params.resolver && !params.dest => params.resolver = true,
+                "dest" if !params.dest => params.dest = true,
+                _ => return Err(error()),
+            }
+        }
+        Ok(params)
     }
 }
 
@@ -898,12 +937,7 @@ impl Expr {
             // The closure runs when the code is lowered, which can be after
             // the function that builds the code returns.
             closure.capture = Some(Token![move](closure.or1_token.span));
-            if !matches!(closure.inputs.len(), 1 | 2) {
-                return Err(syn::Error::new_spanned(
-                    &closure.inputs,
-                    "expected `|program|`, for code that returns its register, or `|program, dest|`, for code that writes the register `dest`",
-                ));
-            }
+            EmitterParams::of(&closure)?;
             Ok(Self::Emit(closure))
         } else if input.peek(Token![!]) {
             input.parse::<Token![!]>()?;
@@ -1000,10 +1034,13 @@ impl Expr {
             Self::Null => quote!(#tree::Expr::Null),
             Self::Register(register) => quote!(#tree::Expr::Register(#register)),
             Self::Emit(closure) => {
-                let constructor = if closure.inputs.len() == 1 {
-                    quote!(register)
-                } else {
-                    quote!(into)
+                let params = EmitterParams::of(closure)
+                    .expect("the parser checked the parameters of the closure");
+                let constructor = match (params.resolver, params.dest) {
+                    (false, false) => quote!(register),
+                    (false, true) => quote!(into),
+                    (true, false) => quote!(register_with_resolver),
+                    (true, true) => quote!(into_with_resolver),
                 };
                 quote!(#tree::Expr::Emit(#tree::Emit::#constructor(#closure)))
             }

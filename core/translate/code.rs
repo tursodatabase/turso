@@ -362,6 +362,12 @@ pub(crate) enum Emit<'a> {
     Register(Box<EmitRegister<'a>>),
     /// The Rust code computes the value into the register that it gets.
     Into(Box<EmitInto<'a>>),
+    /// As `Register`, and the Rust code gets the resolver of
+    /// [Code::emit_with].
+    RegisterWithResolver(Box<EmitRegisterWithResolver<'a>>),
+    /// As `Into`, and the Rust code gets the resolver of
+    /// [Code::emit_with].
+    IntoWithResolver(Box<EmitIntoWithResolver<'a>>),
 }
 
 /// Rust code that emits a value and returns its register.
@@ -370,7 +376,26 @@ type EmitRegister<'a> = dyn FnOnce(&mut ProgramBuilder) -> Result<usize> + 'a;
 /// Rust code that emits a value into the register that it gets.
 type EmitInto<'a> = dyn FnOnce(&mut ProgramBuilder, usize) -> Result<()> + 'a;
 
+type EmitRegisterWithResolver<'a> =
+    dyn FnOnce(&mut ProgramBuilder, &mut Resolver) -> Result<usize> + 'a;
+
+type EmitIntoWithResolver<'a> =
+    dyn FnOnce(&mut ProgramBuilder, &mut Resolver, usize) -> Result<()> + 'a;
+
 impl<'a> Emit<'a> {
+    pub(super) fn register_with_resolver(
+        emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver) -> Result<usize> + 'a,
+    ) -> Self {
+        Self::RegisterWithResolver(Box::new(emit))
+    }
+
+    pub(super) fn into_with_resolver(
+        emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, usize) -> Result<()> + 'a,
+    ) -> Self {
+        Self::IntoWithResolver(Box::new(emit))
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "no translator uses it now"))]
     pub(crate) fn register(emit: impl FnOnce(&mut ProgramBuilder) -> Result<usize> + 'a) -> Self {
         Self::Register(Box::new(emit))
     }
@@ -385,6 +410,8 @@ impl std::fmt::Debug for Emit<'_> {
         f.write_str(match self {
             Self::Register(_) => "Emit::Register",
             Self::Into(_) => "Emit::Into",
+            Self::RegisterWithResolver(_) => "Emit::RegisterWithResolver",
+            Self::IntoWithResolver(_) => "Emit::IntoWithResolver",
         })
     }
 }
@@ -1074,7 +1101,19 @@ struct Lowering<'a, 'r, 's> {
     labels: Vec<DeclaredLabel>,
 }
 
-impl Lowering<'_, '_, '_> {
+impl<'s> Lowering<'_, '_, 's> {
+    /// The program and the resolver, for a Rust emitter that needs the
+    /// resolver.
+    fn program_and_resolver(&mut self) -> Result<(&mut ProgramBuilder, &mut Resolver<'s>)> {
+        match self.resolver.as_deref_mut() {
+            Some(resolver) => Ok((self.program, resolver)),
+            None => bail_error!(
+                InternalError,
+                "vdbe code: an `emit` with a `resolver` parameter needs `Code::emit_with`"
+            ),
+        }
+    }
+
     fn block(&mut self, code: Code) -> Result<()> {
         let scope_start = self.bindings.len();
         for stmt in code.stmts {
@@ -1157,13 +1196,8 @@ impl Lowering<'_, '_, '_> {
             }
             Stmt::Emit(EmitCode::Plain(emit)) => emit(self.program)?,
             Stmt::Emit(EmitCode::WithResolver(emit)) => {
-                let Some(resolver) = self.resolver.as_deref_mut() else {
-                    bail_error!(
-                        InternalError,
-                        "vdbe code: `emit(|program, resolver| ..)` needs `Code::emit_with`"
-                    );
-                };
-                emit(self.program, resolver)?
+                let (program, resolver) = self.program_and_resolver()?;
+                emit(program, resolver)?
             }
             Stmt::Op(op) => self.op(op, ())?,
             Stmt::Insert {
@@ -1733,6 +1767,10 @@ impl Lowering<'_, '_, '_> {
         }
         let expr = match expr {
             Expr::Emit(Emit::Register(emit)) => return emit(self.program),
+            Expr::Emit(Emit::RegisterWithResolver(emit)) => {
+                let (program, resolver) = self.program_and_resolver()?;
+                return emit(program, resolver);
+            }
             Expr::Record { cursor, values } => return self.record(cursor, values, None),
             expr => expr,
         };
@@ -1768,8 +1806,12 @@ impl Lowering<'_, '_, '_> {
                 self.record(cursor, values, Some(dest))?;
             }
             Expr::Emit(Emit::Into(emit)) => emit(self.program, dest)?,
-            Expr::Emit(Emit::Register(emit)) => {
-                let src_reg = emit(self.program)?;
+            Expr::Emit(Emit::IntoWithResolver(emit)) => {
+                let (program, resolver) = self.program_and_resolver()?;
+                emit(program, resolver, dest)?
+            }
+            Expr::Emit(emit @ (Emit::Register(_) | Emit::RegisterWithResolver(_))) => {
+                let src_reg = self.value(Expr::Emit(emit))?;
                 self.program.emit_insn(Insn::Copy {
                     src_reg,
                     dst_reg: dest,
@@ -2128,12 +2170,24 @@ mod tests {
 
     #[test]
     fn emitter_with_a_resolver_needs_emit_with() {
-        let no_resolver = lower(|_| {
+        let statement = lower(|_| {
             vdbe! {
                 emit(|_program, _resolver| Ok(()));
             }
         });
-        assert!(no_resolver.is_err_and(|err| err.to_string().contains("`Code::emit_with`")));
+        let register = lower(|_| {
+            vdbe! {
+                let a = emit(|_program, _resolver| Ok(1));
+            }
+        });
+        let into = lower(|_| {
+            vdbe! {
+                let mut a = emit(|_program, _resolver, _dest| Ok(()));
+            }
+        });
+        for no_resolver in [statement, register, into] {
+            assert!(no_resolver.is_err_and(|err| err.to_string().contains("`Code::emit_with`")));
+        }
     }
 
     #[test]

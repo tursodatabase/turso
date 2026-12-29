@@ -772,10 +772,10 @@ fn emit_delete_insns<'a>(
         _ => None,
     };
 
+    let indexes = row_delete_indexes(program, &t_ctx.resolver, table_reference, iteration_index);
     row_delete(
         connection,
-        program,
-        &t_ctx.resolver,
+        &indexes,
         t_ctx.cdc_cursor_id,
         table_references,
         non_from_clause_subqueries,
@@ -784,7 +784,6 @@ fn emit_delete_insns<'a>(
         rowid_reg,
         columns_start_reg,
         main_table_cursor_id,
-        iteration_index,
         Some(cursor_id), // Use the cursor_id from the operation for virtual tables
         returning_buffer,
         checks_fks,
@@ -824,8 +823,7 @@ fn emit_delete_insns<'a>(
 #[expect(clippy::too_many_arguments)]
 fn row_delete<'a>(
     connection: &'a Arc<Connection>,
-    program: &ProgramBuilder,
-    resolver: &Resolver,
+    indexes: &'a [(Arc<Index>, usize)],
     cdc_cursor_id: Option<usize>,
     table_references: &'a TableReferences,
     non_from_clause_subqueries: &'a mut [NonFromClauseSubquery],
@@ -834,7 +832,6 @@ fn row_delete<'a>(
     rowid_reg: usize,
     columns_start_reg: Option<usize>, // must be provided when there are triggers or RETURNING
     main_table_cursor_id: usize,
-    skip_iteration_index: Option<&Arc<crate::schema::Index>>,
     virtual_table_cursor_id: Option<usize>,
     returning_buffer: Option<&'a ReturningBufferCtx>,
     checks_fks: bool,
@@ -842,27 +839,6 @@ fn row_delete<'a>(
     let internal_id = table_reference.internal_id;
     let is_virtual = table_reference.virtual_table().is_some();
     let virtual_cursor_id = virtual_table_cursor_id.unwrap_or(main_table_cursor_id);
-
-    // The indexes that the DELETE writes, without the index that the DELETE
-    // iterates over.
-    let indexes = if is_virtual {
-        Vec::new()
-    } else {
-        indexes_written_by_delete(
-            program,
-            resolver,
-            table_reference.namespace,
-            &table_reference.table.legacy_name(),
-        )
-        .into_iter()
-        .filter(|index| skip_iteration_index.is_none_or(|skip_idx| !Arc::ptr_eq(skip_idx, index)))
-        .map(|index| {
-            let cursor_id =
-                program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
-            (index, cursor_id)
-        })
-        .collect::<Vec<_>>()
-    };
 
     // The first emitter prepares the foreign key actions, and the last one
     // fires them.
@@ -893,21 +869,16 @@ fn row_delete<'a>(
             delete_virtual_row(virtual_cursor_id, rowid_reg);
         } else {
             // The index entries go before the row of the table.
-            emit(|program, resolver| {
-                for (index, index_cursor_id) in indexes {
-                    index_entry_delete(
-                        resolver,
-                        table_references,
-                        main_table_cursor_id,
-                        internal_id,
-                        &index,
-                        index_cursor_id,
-                        rowid(main_table_cursor_id),
-                    )
-                    .emit(program)?;
-                }
-                Ok(())
-            });
+            for i in 0..indexes.len() {
+                index_entry_delete(
+                    table_references,
+                    main_table_cursor_id,
+                    internal_id,
+                    {&indexes[i].0},
+                    {indexes[i].1},
+                    rowid(main_table_cursor_id),
+                );
+            }
             // The CDC table gets the row before the delete removes it.
             if let Some(cdc_cursor_id) = cdc_cursor_id {
                 emit(|program, resolver| emit_cdc_delete(
@@ -989,6 +960,34 @@ fn row_delete<'a>(
     }
 }
 
+/// The indexes whose entries [row_delete] deletes, with their cursors:
+/// the indexes that the DELETE writes, without `skip_iteration_index`, the
+/// index that the DELETE iterates over. A virtual table has none.
+fn row_delete_indexes(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    table_reference: &JoinedTable,
+    skip_iteration_index: Option<&Arc<Index>>,
+) -> Vec<(Arc<Index>, usize)> {
+    if table_reference.virtual_table().is_some() {
+        return Vec::new();
+    }
+    let internal_id = table_reference.internal_id;
+    indexes_written_by_delete(
+        program,
+        resolver,
+        table_reference.namespace,
+        &table_reference.table.legacy_name(),
+    )
+    .into_iter()
+    .filter(|index| skip_iteration_index.is_none_or(|skip_idx| !Arc::ptr_eq(skip_idx, index)))
+    .map(|index| {
+        let cursor_id = program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
+        (index, cursor_id)
+    })
+    .collect()
+}
+
 #[expect(clippy::too_many_arguments)]
 /// Helper function to delete a row when we've already seeked to it (e.g., from a RowSet).
 /// This is similar to emit_delete_insns but assumes the cursor is already positioned at the row.
@@ -1042,6 +1041,8 @@ fn emit_delete_insns_when_triggers_present(
         .filter(|_| has_delete_triggers)
         .map(|btree_table| delete_firing_statement(btree_table, namespace));
 
+    // A delete of a RowSet row skips no index.
+    let indexes = row_delete_indexes(program, &t_ctx.resolver, table_reference, None);
     let code = vdbe! {
         // A rowid of the RowSet can have no row in the table any more.
         for row in main_table_cursor_id.row_at(Expr::Register(rowid_reg)) {
@@ -1072,8 +1073,7 @@ fn emit_delete_insns_when_triggers_present(
             }
             row_delete(
                 connection,
-                program,
-                {&t_ctx.resolver},
+                {&indexes},
                 {t_ctx.cdc_cursor_id},
                 table_references,
                 non_from_clause_subqueries,
@@ -1082,7 +1082,6 @@ fn emit_delete_insns_when_triggers_present(
                 rowid_reg,
                 columns_start_reg,
                 main_table_cursor_id,
-                {None}, // Don't skip any indexes when deleting from RowSet
                 {None}, // Use main_table_cursor_id for virtual tables
                 returning_buffer,
                 checks_fks,
@@ -1245,7 +1244,6 @@ pub(in crate::translate) fn emit_replace_delete(
 
     for (index, index_cursor_id) in index_cursors {
         index_entry_delete(
-            resolver,
             table_references,
             table_cursor_id,
             table_internal_id,
@@ -1253,7 +1251,7 @@ pub(in crate::translate) fn emit_replace_delete(
             *index_cursor_id,
             Expr::Register(conflicting_rowid_reg),
         )
-        .emit(program)?;
+        .emit_with(program, resolver)?;
     }
 
     if let Some(cdc_cursor_id) = cdc_cursor_id {
