@@ -1339,10 +1339,7 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
                 unreachable!("row_value_len accepts only lists of expressions");
             };
             for (left, right) in left.drain(..).zip(right.drain(..)) {
-                push_and_parts(
-                    Expr::Binary(left, ast::Operator::Equals, right),
-                    out_predicates,
-                );
+                out_predicates.push(Expr::Binary(left, ast::Operator::Equals, right).into());
             }
         }
         predicate => {
@@ -1352,11 +1349,18 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
 }
 
 /// The number of columns of the row values `left` and `right`. `None` if they
-/// are not two lists of expressions with the same length.
+/// are not two lists with the same number of single values. A column that is
+/// a row value or a subquery gives `None`: the check of the complete
+/// comparison must see it, because it can be an error.
 fn row_value_len(left: &Expr, right: &Expr) -> Option<usize> {
     match (left, right) {
         (Expr::Parenthesized(left), Expr::Parenthesized(right))
-            if left.len() > 1 && left.len() == right.len() =>
+            if left.len() > 1
+                && left.len() == right.len()
+                && left
+                    .iter()
+                    .chain(right)
+                    .all(|column| matches!(expr_vector_size(column), Ok(1))) =>
         {
             Some(left.len())
         }
