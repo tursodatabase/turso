@@ -797,6 +797,17 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 row_id,
                 versions,
             } => {
+                // Each move of the cursor invalidates the record. While the cursor stays on
+                // the row, only a write of the own transaction can change what it sees.
+                let has_current_record = self
+                    .reusable_immutable_record
+                    .as_ref()
+                    .is_some_and(|record| !record.is_invalidated())
+                    && self.tx_shared.writes.load(AtomicOrdering::SeqCst)
+                        == self.mvcc_peek_tx_writes;
+                if has_current_record {
+                    return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
+                }
                 if self.reusable_immutable_record.is_none() {
                     // Each read below reserves the size of its row, so an empty record
                     // gets the room of the first row, not a guess.
