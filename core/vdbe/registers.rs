@@ -34,13 +34,10 @@ impl Registers {
         self.values = values.into_boxed_slice();
     }
 
-    pub(crate) fn swap(&mut self, left: usize, right: usize) {
-        self.values.swap(left, right);
-    }
-
     #[inline]
-    pub(super) fn set_value(&mut self, index: usize, value: Value) {
-        self.write(index).set_value(value)
+    pub(super) fn set_value(&mut self, index: usize, mut value: Value) {
+        self.nan_policy.normalize(&mut value);
+        self.values[index].set_value(value)
     }
 
     #[inline]
@@ -50,7 +47,11 @@ impl Registers {
 
     #[inline]
     pub(super) fn set_float(&mut self, index: usize, value: crate::Double) {
-        self.write(index).set_float(value)
+        if value.is_nan() && self.nan_policy == NanPolicy::Null {
+            self.set_null(index);
+        } else {
+            self.values[index].set_float(value)
+        }
     }
 
     #[inline]
@@ -263,21 +264,18 @@ impl Registers {
     /// write needs no guard.
     #[inline]
     pub(super) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
-        if src == dst {
-            return Ok(());
+        // A number or NULL holds no heap memory, so its copy cannot fail.
+        match self.values[src] {
+            Register::Value(Value::Numeric(number)) => self.values[dst].set_numeric(number),
+            Register::Value(Value::Null) => self.values[dst].set_null(),
+            _ => return self.copy_heap_value(src, dst),
         }
-        // A number or NULL holds no heap memory, so the copy writes it over a
-        // number or NULL in place, without a call to try_clone_from.
-        let heapless = match &self.values[src] {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
-        };
-        if let Some(value) = heapless {
-            match &mut self.values[dst] {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
-            }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn copy_heap_value(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+        if src == dst {
             return Ok(());
         }
         let [src, dst] = self
@@ -285,6 +283,17 @@ impl Registers {
             .get_disjoint_mut([src, dst])
             .expect("Copy source and destination registers are distinct");
         dst.try_clone_from(src)
+    }
+
+    /// Moves the contents of register `src` to register `dst`, and leaves NULL
+    /// in register `src`. The contents of `src` follow the NaN rule already.
+    #[inline]
+    pub(super) fn move_register(&mut self, src: usize, dst: usize) {
+        match self.values[src] {
+            Register::Value(Value::Numeric(number)) => self.values[dst].set_numeric(number),
+            _ => self.values.swap(src, dst),
+        }
+        self.values[src].set_null();
     }
 
     /// Applies the affinity characters in `affinities` to the registers that
