@@ -10789,7 +10789,9 @@ fn add_cell(
     }
     page.write_u16_no_offset(pointer, cell_start as u16);
     page.write_cell_count((header.cell_count + 1) as u16);
-    Ok(Some(&mut buf[cell_start..cell_start + size]))
+    let cell = buf.get_mut(cell_start..cell_start + size);
+    turso_assert!(cell.is_some(), "the new cell must be in the page");
+    Ok(cell)
 }
 
 /// Normally in [insert_into_cell()], if a page already has overflow cells, all
