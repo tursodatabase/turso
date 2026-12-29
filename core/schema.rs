@@ -6836,7 +6836,9 @@ pub fn collect_column_dependencies_of_expr(rules: &dyn IdentRules, expr: &Expr) 
 }
 
 /// Sets in `out` the position in `columns` of each column that `expr`, a
-/// generation expression as written, names.
+/// generation expression, reads. An expression as written names its columns.
+/// An expression that a catalog stored as a typed tree has the position of
+/// each column ([`crate::dialect::Catalog::stored_analysis`]).
 fn collect_column_dependencies_of_gencol(
     rules: &dyn IdentRules,
     expr: &Expr,
@@ -6855,6 +6857,8 @@ fn collect_column_dependencies_of_gencol(
                     out.set(idx)?;
                 }
             }
+            // A generation expression reads only the columns of its own table.
+            Expr::Column { column, .. } => out.set(*column)?,
             // A subquery reads no column of this row. CREATE TABLE refuses it
             // when it binds the expression, after the table is built.
             Expr::Subquery(_)
