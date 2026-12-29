@@ -9823,18 +9823,22 @@ pub(super) fn op_function(
         },
         insn
     );
+    let start_reg = *start_reg as usize;
+    let dest = *dest as usize;
+    let arg_count = func.arg_count as usize;
+    // The other calls are in functions that are never inlined. Their code needs a large stack
+    // frame, which costs more than a call of a short scalar function.
     let scalar_func = match &func.func {
-        crate::function::Func::Scalar(
-            ScalarFunc::Coalesce
-            | ScalarFunc::IfNull
-            | ScalarFunc::Iif
-            | ScalarFunc::TursoVersion
-            | ScalarFunc::Attach,
-        ) => return op_other_function(state, insn, connection, pager),
+        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
+            return op_turso_version(state, dest, connection, pager)
+        }
         #[cfg(feature = "fs")]
         #[cfg(not(target_family = "wasm"))]
         crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
-            return op_other_function(state, insn, connection, pager)
+            return op_load_extension(state, start_reg, connection)
+        }
+        crate::function::Func::Scalar(ScalarFunc::Attach) => {
+            return op_attach(state, start_reg, arg_count, dest, connection)
         }
         crate::function::Func::Scalar(scalar_func) => scalar_func,
         _ => return op_other_function(state, insn, connection, pager),
@@ -9848,19 +9852,121 @@ pub(super) fn op_function(
         collation: &func.collation,
         pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
     };
-    let start_reg = *start_reg as usize;
-    let args = &state.registers[start_reg..start_reg + func.arg_count as usize];
+    let args = &state.registers[start_reg..start_reg + arg_count];
     let value = connection
         .dialect_ref()
         .call_scalar(&context, scalar_func, args)?;
     value.check_length_limit()?;
-    state.registers.set_value(*dest as usize, value);
+    state.registers.set_value(dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// The calls that [op_function] does not do itself. Their code needs a large stack frame, which
-/// costs more than a call of a short scalar function, so it is not in [op_function].
+#[inline(never)]
+fn op_turso_version(
+    state: &mut ProgramState,
+    dest: usize,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    if !connection.is_db_initialized() {
+        state
+            .registers
+            .set_text(dest, Text::new(info::build::PKG_VERSION))?;
+    } else {
+        let version_integer =
+            return_if_io!(state, pager.with_header(|header| header.version_number)).get() as i64;
+        let version = execute_turso_version(version_integer);
+        state.registers.set_text(dest, Text::new(version))?;
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[cfg(feature = "fs")]
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn op_load_extension(
+    state: &mut ProgramState,
+    start_reg: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    if !connection.can_load_extensions() {
+        crate::bail_parse_error!("runtime extension loading is disabled");
+    }
+    if !connection.current_role_is_superuser() {
+        return Err(
+            LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
+                Action::Execute,
+                Object::Function("load_extension".to_string()),
+            )))
+            .into(),
+        );
+    }
+    let extension = &state.registers[start_reg];
+    let ext = resolve_ext_path(&extension.get_value().to_string())?;
+    connection.load_extension(ext)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_attach(
+    state: &mut ProgramState,
+    start_reg: usize,
+    arg_count: usize,
+    dest: usize,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    assert_eq!(arg_count, 3);
+    let filename = state.registers[start_reg].get_value();
+    let dbname = state.registers[start_reg + 1].get_value();
+    let key = state.registers[start_reg + 2].get_value();
+    if !matches!(key, Value::Null) {
+        return Err(LimboError::InvalidArgument(
+            "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI"
+                .into(),
+        )
+        .into());
+    }
+
+    let Value::Text(filename_str) = filename else {
+        return Err(LimboError::InvalidArgument(
+            "attach: filename argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    let Value::Text(dbname_str) = dbname else {
+        return Err(LimboError::InvalidArgument(
+            "attach: database name argument must be text".to_string(),
+        )
+        .into());
+    };
+
+    return_if_io!(
+        state,
+        connection.attach_database(
+            filename_str.as_str(),
+            dbname_str.as_str(),
+            state.active_op_state.attach(),
+        )
+    );
+    // Sequence descriptors for the attached database are
+    // loaded lazily by `maybe_reparse_schema` on the next
+    // statement (ATTACH bumps the schema cookie, so the
+    // very next prepare reparses). Issuing a SQL load via
+    // `prepare_internal` from inside this opcode handler
+    // would drive `pager.io.step()` synchronously and break
+    // the vdbe async contract.
+
+    state.active_op_state.clear();
+    state.registers.set_null(dest);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// The calls of functions that are not scalar functions.
 #[inline(never)]
 fn op_other_function(
     state: &mut ProgramState,
@@ -10109,88 +10215,6 @@ fn op_other_function(
                 }
             }
         },
-        crate::function::Func::Scalar(ScalarFunc::Coalesce) => {}
-        crate::function::Func::Scalar(ScalarFunc::IfNull) => {}
-        crate::function::Func::Scalar(ScalarFunc::Iif) => {}
-        crate::function::Func::Scalar(ScalarFunc::TursoVersion) => {
-            if !connection.is_db_initialized() {
-                state
-                    .registers
-                    .set_text(*dest, Text::new(info::build::PKG_VERSION))?;
-            } else {
-                let version_integer =
-                    return_if_io!(state, pager.with_header(|header| header.version_number)).get()
-                        as i64;
-                let version = execute_turso_version(version_integer);
-                state.registers.set_text(*dest, Text::new(version))?;
-            }
-        }
-        #[cfg(feature = "fs")]
-        #[cfg(not(target_family = "wasm"))]
-        crate::function::Func::Scalar(ScalarFunc::LoadExtension) => {
-            if !connection.can_load_extensions() {
-                crate::bail_parse_error!("runtime extension loading is disabled");
-            }
-            if !connection.current_role_is_superuser() {
-                return Err(
-                    LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
-                        Action::Execute,
-                        Object::Function("load_extension".to_string()),
-                    )))
-                    .into(),
-                );
-            }
-            let extension = &state.registers[*start_reg];
-            let ext = resolve_ext_path(&extension.get_value().to_string())?;
-            connection.load_extension(ext)?;
-        }
-        crate::function::Func::Scalar(ScalarFunc::Attach) => {
-            assert_eq!(arg_count, 3);
-            let filename = state.registers[*start_reg].get_value();
-            let dbname = state.registers[*start_reg + 1].get_value();
-            let key = state.registers[*start_reg + 2].get_value();
-            if !matches!(key, Value::Null) {
-                return Err(LimboError::InvalidArgument(
-                    "ATTACH KEY is not supported; provide cipher and hexkey in the attached database URI".into(),
-                ).into());
-            }
-
-            let Value::Text(filename_str) = filename else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: filename argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            let Value::Text(dbname_str) = dbname else {
-                return Err(LimboError::InvalidArgument(
-                    "attach: database name argument must be text".to_string(),
-                )
-                .into());
-            };
-
-            return_if_io!(
-                state,
-                connection.attach_database(
-                    filename_str.as_str(),
-                    dbname_str.as_str(),
-                    state.active_op_state.attach(),
-                )
-            );
-            // Sequence descriptors for the attached database are
-            // loaded lazily by `maybe_reparse_schema` on the next
-            // statement (ATTACH bumps the schema cookie, so the
-            // very next prepare reparses). Issuing a SQL load via
-            // `prepare_internal` from inside this opcode handler
-            // would drive `pager.io.step()` synchronously and break
-            // the vdbe async contract.
-
-            state.active_op_state.clear();
-            state.registers.set_null(*dest);
-        }
-        crate::function::Func::Scalar(_) => {
-            unreachable!("op_function calls the other scalar functions")
-        }
         crate::function::Func::Vector(vector_func) => {
             let args = &state.registers[*start_reg..*start_reg + arg_count];
             match vector_func {
@@ -11154,6 +11178,9 @@ fn op_other_function(
                     }
                 }
             }
+        }
+        crate::function::Func::Scalar(_) => {
+            unreachable!("Scalar functions should not be handled here")
         }
         crate::function::Func::Agg(_) => {
             unreachable!("Aggregate functions should not be handled here")
