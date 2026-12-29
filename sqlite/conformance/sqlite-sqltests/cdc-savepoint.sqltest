@@ -1,0 +1,55 @@
+@database :memory:
+@skip-file-if sqlite "change data capture is a turso-specific feature"
+
+# ROLLBACK TO removes the only captured change, so COMMIT writes no COMMIT
+# record.
+test cdc-rollback-to-only-change-writes-no-commit-record {
+    CREATE TABLE t(x INTEGER PRIMARY KEY);
+    PRAGMA capture_data_changes_conn('full');
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (1);
+    ROLLBACK TO s1;
+    COMMIT;
+    SELECT count(*) FROM turso_cdc;
+}
+expect {
+    0
+}
+
+# The same for a savepoint inside BEGIN, with a nested savepoint.
+test cdc-rollback-to-outer-savepoint-writes-no-commit-record {
+    CREATE TABLE t(x INTEGER PRIMARY KEY);
+    PRAGMA capture_data_changes_conn('full');
+    BEGIN;
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (1);
+    SAVEPOINT s2;
+    INSERT INTO t VALUES (2);
+    ROLLBACK TO s1;
+    COMMIT;
+    SELECT count(*) FROM turso_cdc;
+}
+expect {
+    0
+}
+
+# Rows captured before the savepoint remain. They share one transaction id with
+# the rows captured after ROLLBACK TO and with the COMMIT record.
+test cdc-rollback-to-keeps-transaction-id-of-earlier-rows {
+    CREATE TABLE t(x INTEGER PRIMARY KEY);
+    PRAGMA capture_data_changes_conn('full');
+    BEGIN;
+    INSERT INTO t VALUES (1);
+    SAVEPOINT s1;
+    INSERT INTO t VALUES (2);
+    ROLLBACK TO s1;
+    INSERT INTO t VALUES (3);
+    COMMIT;
+    SELECT change_txn_id = (SELECT min(change_id) FROM turso_cdc), change_type, table_name, id
+        FROM turso_cdc ORDER BY change_id;
+}
+expect {
+    1|1|t|1
+    1|1|t|3
+    1|2||
+}
