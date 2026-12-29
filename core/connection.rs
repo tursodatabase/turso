@@ -5905,7 +5905,7 @@ impl SymbolTable {
 
     /// Resolves a virtual table module by ASCII case-insensitive name,
     /// matching SQLite's module lookup rules.
-    pub fn resolve_vtab_module(&self, name: &str) -> Option<&Arc<crate::ext::VTabImpl>> {
+    pub(crate) fn resolve_vtab_module(&self, name: &str) -> Option<&Arc<crate::ext::VTabImpl>> {
         self.vtab_modules.get(name).or_else(|| {
             self.vtab_modules
                 .iter()
@@ -5926,7 +5926,7 @@ impl SymbolTable {
 
     /// Registers a virtual table module, replacing any existing entry whose
     /// name matches ASCII case-insensitively.
-    pub fn insert_vtab_module(&mut self, name: String, module: Arc<crate::ext::VTabImpl>) {
+    pub(crate) fn insert_vtab_module(&mut self, name: String, module: Arc<crate::ext::VTabImpl>) {
         let vtab_modules = Arc::make_mut(&mut self.vtab_modules);
         if let Some(existing_key) = vtab_modules
             .keys()
