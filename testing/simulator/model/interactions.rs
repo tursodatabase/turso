@@ -21,6 +21,7 @@ use crate::{
     model::{
         Query, ResultSet,
         metrics::InteractionStats,
+        name_case::sql_with_other_name_case,
         property::{Property, PropertyDiscriminants},
     },
     runner::env::{ShadowTablesMut, SimConnection, SimulationType, SimulatorEnv},
@@ -482,6 +483,11 @@ pub(crate) struct Interaction {
     pub ignore_error: bool,
     #[builder(setter(strip_option), default)]
     pub property_meta: Option<PropertyMetadata>,
+    /// If set, the SQL text of the query has some names in a different case than the query
+    /// holds them. The seed decides which names and which case, so every run of this
+    /// interaction uses the same text.
+    #[builder(default)]
+    pub name_case_seed: Option<u64>,
     /// 0 id means the ID was not set
     id: NonZeroUsize,
 }
@@ -493,6 +499,7 @@ impl InteractionBuilder {
             .connection_index(interaction.connection_index)
             .id(interaction.id())
             .ignore_error(interaction.ignore_error)
+            .name_case_seed(interaction.name_case_seed)
             .interaction(interaction.interaction.clone());
         if let Some(property_meta) = interaction.property_meta {
             builder.property_meta(property_meta);
@@ -542,6 +549,14 @@ impl Interaction {
             _ => vec![],
         }
     }
+
+    /// The SQL text to run for `query`, which is the query of this interaction.
+    pub(crate) fn sql(&self, query: &Query) -> String {
+        match self.name_case_seed {
+            Some(seed) => sql_with_other_name_case(query, seed),
+            None => query.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -564,25 +579,20 @@ pub(crate) struct FsyncQueryOutcome {
 // FIXME: add the connection index here later
 impl Display for Interaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}; -- {}", self.interaction, self.connection_index)
-    }
-}
-
-impl Display for InteractionType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Query(query) => write!(f, "{query}"),
-            Self::Assumption(assumption) => write!(f, "-- ASSUME {}", assumption.name),
-            Self::Assertion(assertion) => {
-                write!(f, "-- ASSERT {};", assertion.name)
-            }
-            Self::Fault(fault) => write!(f, "-- FAULT '{fault}'"),
-            Self::FsyncQuery(query) => {
+        match &self.interaction {
+            InteractionType::Query(query) => write!(f, "{}", self.sql(query))?,
+            InteractionType::Assumption(assumption) => write!(f, "-- ASSUME {}", assumption.name)?,
+            InteractionType::Assertion(assertion) => write!(f, "-- ASSERT {};", assertion.name)?,
+            InteractionType::Fault(fault) => write!(f, "-- FAULT '{fault}'")?,
+            InteractionType::FsyncQuery(query) => {
                 writeln!(f, "-- FSYNC QUERY: retry only after injected power loss")?;
-                write!(f, "{query};")
+                write!(f, "{};", self.sql(query))?;
             }
-            Self::FaultyQuery(query) => write!(f, "{query}; -- FAULTY QUERY"),
+            InteractionType::FaultyQuery(query) => {
+                write!(f, "{}; -- FAULTY QUERY", self.sql(query))?;
+            }
         }
+        write!(f, "; -- {}", self.connection_index)
     }
 }
 
@@ -611,15 +621,17 @@ impl InteractionType {
             _ => false,
         }
     }
+}
 
+impl Interaction {
     pub(crate) fn execute_query(&self, conn: &mut Arc<Connection>) -> ResultSet {
-        if let Self::Query(query) = self {
+        if let InteractionType::Query(query) = &self.interaction {
             assert!(
                 !matches!(query, Query::Placeholder),
                 "simulation cannot have a placeholder Query for execution"
             );
 
-            let query_str = query.to_string();
+            let query_str = self.sql(query);
             let rows = conn.query(&query_str);
             if rows.is_err() {
                 let err = rows.err();
@@ -657,8 +669,8 @@ impl InteractionType {
         stack: &Vec<ResultSet>,
         env: &mut SimulatorEnv,
     ) -> Result<()> {
-        match self {
-            Self::Assertion(assertion) => {
+        match &self.interaction {
+            InteractionType::Assertion(assertion) => {
                 let result = assertion.func.as_ref()(stack, env);
                 match result {
                     Ok(Ok(())) => Ok(()),
@@ -683,8 +695,8 @@ impl InteractionType {
         stack: &Vec<ResultSet>,
         env: &mut SimulatorEnv,
     ) -> Result<()> {
-        match self {
-            Self::Assumption(assumption) => {
+        match &self.interaction {
+            InteractionType::Assumption(assumption) => {
                 let result = assumption.func.as_ref()(stack, env);
                 match result {
                     Ok(Ok(())) => Ok(()),
@@ -705,8 +717,8 @@ impl InteractionType {
     }
 
     pub(crate) fn execute_fault(&self, env: &mut SimulatorEnv, conn_index: usize) -> Result<()> {
-        match self {
-            Self::Fault(fault) => {
+        match &self.interaction {
+            InteractionType::Fault(fault) => {
                 match fault {
                     Fault::Disconnect => {
                         if env.connections[conn_index].is_connected() {
@@ -746,7 +758,7 @@ impl InteractionType {
         conn: Arc<Connection>,
         env: &mut SimulatorEnv,
     ) -> FsyncQueryOutcome {
-        if let Self::FsyncQuery(query) = self {
+        if let InteractionType::FsyncQuery(query) = &self.interaction {
             assert!(
                 env.can_simulate_power_loss(),
                 "FsyncNoWait requires a non-MVCC default simulation using memory I/O"
@@ -754,7 +766,7 @@ impl InteractionType {
 
             let mut power_lost = false;
             let result = (|| {
-                let query_str = query.to_string();
+                let query_str = self.sql(query);
                 let rows = conn.query(&query_str);
                 if rows.is_err() {
                     let err = rows.err();
@@ -817,8 +829,8 @@ impl InteractionType {
         env: &mut SimulatorEnv,
     ) -> ResultSet {
         use rand::Rng;
-        if let Self::FaultyQuery(query) = self {
-            let query_str = query.to_string();
+        if let InteractionType::FaultyQuery(query) = &self.interaction {
+            let query_str = self.sql(query);
             let rows = conn.query(&query_str);
             if rows.is_err() {
                 let err = rows.err();

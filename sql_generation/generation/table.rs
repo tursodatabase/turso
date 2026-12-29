@@ -12,8 +12,21 @@ use crate::model::table::{Column, ColumnType, Name, Table};
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl Arbitrary for Name {
-    fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, _c: &C) -> Self {
-        let base = readable_name_custom("_", rng).replace("-", "_");
+    fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
+        let mut base = readable_name_custom("_", &mut *rng).replace("-", "_");
+        if rng.random_bool(context.opts().name_case.mixed_case_prob) {
+            base = base
+                .chars()
+                .map(|c| {
+                    if rng.random_bool(0.5) {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+        }
+        // The number keeps the name unique when case is ignored.
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         Name(format!("{base}_{id}"))
     }

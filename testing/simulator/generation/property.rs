@@ -771,7 +771,7 @@ impl Property {
                                         // error in SQLite/Turso; it does NOT roll back an active transaction.
                                         // The shadow model must mirror that and leave the connection's
                                         // transaction state (and its uncommitted rows) untouched.
-                                        if e.to_string().to_lowercase().contains(&format!("table {table_name} already exists")) {
+                                        if e.to_string().to_lowercase().contains(&format!("table {table_name} already exists").to_lowercase()) {
                                             Ok(Ok(()))
                                         } else {
                                             Ok(Err(format!("expected table already exists error, got: {e}")))
@@ -895,10 +895,7 @@ impl Property {
                     predicate: predicate.clone(),
                 }));
 
-                let select = InteractionType::Query(Query::Select(Select::simple(
-                    table.clone(),
-                    predicate.clone(),
-                )));
+                let select = Query::Select(Select::simple(table.clone(), predicate.clone()));
 
                 let assertion = InteractionType::Assertion(Assertion::new(
                     format!("`{select}` should return no values for table `{table}`",),
@@ -934,7 +931,9 @@ impl Property {
                     builder.property_meta(PropertyMetadata::new(self, true));
                     builder
                 }));
-                interactions.push(InteractionBuilder::with_interaction(select));
+                interactions.push(InteractionBuilder::with_interaction(
+                    InteractionType::Query(select),
+                ));
                 interactions.push(InteractionBuilder::with_interaction(assertion));
 
                 interactions
@@ -977,7 +976,9 @@ impl Property {
                                 "expected table creation to fail but it succeeded: {success:?}"
                             ))),
                             Err(e) => {
-                                let err_str = e.to_string();
+                                // The error can have the name in the case of the SELECT.
+                                let err_str = e.to_string().to_lowercase();
+                                let table_name = table_name.to_lowercase();
                                 // Match both qualified ("no such table: aux1.foo")
                                 // and bare ("no such table: foo") error messages
                                 let bare_name = table_name

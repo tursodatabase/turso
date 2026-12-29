@@ -24,10 +24,34 @@ pub struct Opts {
     pub table: TableOpts,
     #[garde(dive)]
     pub query: QueryOpts,
+    #[garde(dive)]
+    pub name_case: NameCaseOpts,
     #[garde(skip)]
     /// Generate arbitrary INSERT INTO ... SELECT queries. This is disabled by default, as it makes
     /// the simulator very slow and generates huge databases.
     pub arbitrary_insert_into_select: bool,
+}
+
+/// Options for the case of the letters in table, column and index names
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields, default)]
+pub struct NameCaseOpts {
+    /// Probability (0.0–1.0) that a new name has upper-case letters.
+    #[garde(range(min = 0.0, max = 1.0))]
+    pub(super) mixed_case_prob: f64,
+    /// Probability (0.0–1.0) that a statement writes the names that it refers to in a
+    /// different case than the statement that created them.
+    #[garde(range(min = 0.0, max = 1.0))]
+    pub other_case_reference_prob: f64,
+}
+
+impl Default for NameCaseOpts {
+    fn default() -> Self {
+        Self {
+            mixed_case_prob: 0.3,
+            other_case_reference_prob: 0.3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
