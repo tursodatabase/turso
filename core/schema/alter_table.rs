@@ -828,6 +828,7 @@ mod rename_column_view {
                             databases,
                             columns: None,
                             join_info: None,
+                            nested: Vec::new(),
                         });
                     };
                     let schema = location.schemas.schema();
@@ -866,6 +867,7 @@ mod rename_column_view {
                             renames_through_query: renames_column,
                             natural: false,
                             join_info: None,
+                            nested: Vec::new(),
                         });
                     }
                     let columns =
@@ -887,6 +889,7 @@ mod rename_column_view {
                         databases: location.databases,
                         columns,
                         join_info: None,
+                        nested: Vec::new(),
                     })
                 }
                 ast::SelectTable::Select {
@@ -912,9 +915,13 @@ mod rename_column_view {
                 }
                 ast::SelectTable::Sub(from_clause, alias) => {
                     let before_cols = self.column_names_of_from_clause(from_clause, false, ctes)?;
-                    self.rewrite_from_clause(from_clause, ctes, outer_scopes, None, changed)?;
+                    let nested =
+                        self.rewrite_from_clause(from_clause, ctes, outer_scopes, None, changed)?;
                     let after_cols = self.column_names_of_from_clause(from_clause, true, ctes)?;
-                    Ok(self.derived_item(alias, before_cols, &after_cols))
+                    Ok(RenameFromItem {
+                        nested,
+                        ..self.derived_item(alias, before_cols, &after_cols)
+                    })
                 }
                 ast::SelectTable::TableCall(name, args, alias, _) => {
                     let arg_scopes = with_alias_scope(aliases, outer_scopes);
@@ -945,6 +952,7 @@ mod rename_column_view {
                         renames_through_query: false,
                         natural: false,
                         join_info: None,
+                        nested: Vec::new(),
                     })
                 }
             }
@@ -998,6 +1006,7 @@ mod rename_column_view {
                 natural: false,
                 columns: Some(normalized_names(rules, &before)),
                 join_info: None,
+                nested: Vec::new(),
             }
         }
 
@@ -1553,6 +1562,12 @@ pub(crate) struct RenameFromItem {
     /// None for the first item of a FROM list, and for an item that no FROM
     /// list has, such as `excluded` of an upsert.
     pub(crate) join_info: Option<JoinInfo>,
+    /// For a group of more items in parentheses that its FROM list reads as
+    /// one item ([FromGroup::Nested]), the items of the group, as `t` and `w`
+    /// of `(t JOIN w ON t.a = w.a)` in `FROM u JOIN (t JOIN w ON t.a = w.a)`.
+    /// As in SQLite's lookupName (isNestedFrom), a name with a table
+    /// qualifier, as `t.b`, can name such an item. Empty for other items.
+    pub(crate) nested: Vec<RenameFromItem>,
 }
 
 impl RenameFromItem {
@@ -1644,6 +1659,29 @@ impl RenameFromItem {
             .is_some_and(|columns| columns.contains(column))
     }
 
+    /// Whether the item has the column `column`, normalized, before the
+    /// rename and not after it, see [Self::keeps_column].
+    fn loses_column(&self, column: &str) -> bool {
+        if self.nested.is_empty() {
+            self.renames_column && self.has_column(column)
+        } else {
+            !self.keeps_column(column) && self.nested.iter().any(|item| item.loses_column(column))
+        }
+    }
+
+    /// Whether the item has the column `column`, normalized, also after the
+    /// rename: it has the column and does not give it the new name. A group
+    /// in parentheses ([Self::nested]) keeps the column when one of its items
+    /// keeps it, as `w` keeps `c` in `(t JOIN w ON 1)` when `t.c` takes a new
+    /// name: the group then still has a column `c`.
+    fn keeps_column(&self, column: &str) -> bool {
+        if self.nested.is_empty() {
+            !self.renames_column && self.has_column(column)
+        } else {
+            self.nested.iter().any(|item| item.keeps_column(column))
+        }
+    }
+
     /// Whether the item gives the renamed column `old_column` the new name
     /// `new_column`, both normalized, which another column of the item
     /// already has, as `(SELECT b AS q, a FROM t)` does in a rename of `a` to
@@ -1663,7 +1701,8 @@ impl RenameFromItem {
 /// sqlite3ProcessJoin needs the column in the joined item and in one item on
 /// the left. So the rename fails when the joined item gives the column the
 /// new name, or when an item on the left does, and no other item on the left
-/// has the column.
+/// has the column. A group in parentheses still has the column when one of
+/// its items keeps it (see [RenameFromItem::keeps_column]).
 pub(crate) fn check_using_columns(
     rules: &dyn IdentRules,
     names: &[ast::Name],
@@ -1679,9 +1718,10 @@ pub(crate) fn check_using_columns(
     let Some((joined, left)) = items.split_last() else {
         return Ok(());
     };
-    let loses_column = |item: &RenameFromItem| item.renames_column && item.has_column(old_column);
-    let keeps_column = |item: &RenameFromItem| !item.renames_column && item.has_column(old_column);
-    if loses_column(joined) || (left.iter().any(loses_column) && !left.iter().any(keeps_column)) {
+    if joined.loses_column(old_column)
+        || (left.iter().any(|item| item.loses_column(old_column))
+            && !left.iter().any(|item| item.keeps_column(old_column)))
+    {
         return Err(LimboError::UndefinedColumn(format!(
             "cannot join using column {} - column not present in both tables",
             name.as_str()
@@ -1779,13 +1819,21 @@ pub(crate) fn check_renamed_name(
     if item.renames_into_used_name(old_column, new_column) {
         return no_such_column();
     }
-    let (scope, index) =
-        item_position(scopes, item).expect("find_from_item gives an item of the scopes");
+    let position = item_position(scopes, item).expect("find_from_item gives an item of the scopes");
+    // SQLite's rename does not look into a group in parentheses that its
+    // FROM list reads as one item, so it refuses to change a name of an item
+    // of such a group, as `t.a` in `FROM x, (t NATURAL JOIN w)`. Such a
+    // change could also change the join of the group.
+    if position.len() > 2 {
+        return no_such_column();
+    }
     let renamed = renamed_scopes(rules, scopes, old_column, new_column);
     let renamed_scopes: Vec<&[RenameFromItem]> = renamed.iter().map(Vec::as_slice).collect();
+    let (items, index) = items_at(scopes, &position);
+    let (renamed_items, _) = items_at(&renamed_scopes, &position);
     if item.renames_through_query
-        && (joins_naturally_on(scopes[scope], index, old_column)
-            || joins_naturally_on(renamed_scopes[scope], index, new_column))
+        && (joins_naturally_on(items, index, old_column)
+            || joins_naturally_on(renamed_items, index, new_column))
     {
         return no_such_column();
     }
@@ -1801,7 +1849,7 @@ pub(crate) fn check_renamed_name(
             "ambiguous column name: {new_column}"
         ))),
         FoundFromItem::Item(found)
-            if item_position(&renamed_scopes, found) != Some((scope, index)) =>
+            if item_position(&renamed_scopes, found).as_ref() != Some(&position) =>
         {
             if item.renames_through_query {
                 return no_such_column();
@@ -1865,6 +1913,18 @@ pub(crate) fn check_name_of_new_column(
             )));
         }
         (FoundFromItem::Item(before), FoundFromItem::Item(after)) => {
+            // A group in parentheses that its FROM list reads as one item has
+            // the columns of the items of the group, so a name without a table
+            // name that two of them have is ambiguous, as in SQLite.
+            if name.qualifier.is_none()
+                && is_ambiguous_in_group(rules, after, new_column)
+                && !is_ambiguous_in_group(rules, before, new_column)
+            {
+                return Err(LimboError::UndefinedColumn(format!(
+                    "ambiguous column name: {}",
+                    name.written
+                )));
+            }
             before.renames_into_used_name(old_column, new_column)
                 || item_position(scopes, before) != item_position(&renamed_scopes, after)
         }
@@ -1874,6 +1934,23 @@ pub(crate) fn check_name_of_new_column(
         checks.reads_other_data.set(true);
     }
     Ok(())
+}
+
+/// Whether two items of `item`, a group in parentheses that its FROM list
+/// reads as one item ([RenameFromItem::nested]), have the column `column`, so
+/// that a name of the column without a table name is ambiguous. A USING
+/// clause or a NATURAL join of the group merges such columns.
+fn is_ambiguous_in_group(rules: &dyn IdentRules, item: &RenameFromItem, column: &str) -> bool {
+    matches!(
+        find_from_item(
+            rules,
+            std::iter::once(item.nested.as_slice()),
+            None,
+            None,
+            column
+        ),
+        FoundFromItem::Ambiguous
+    )
 }
 
 /// The items of each scope of `scopes` after the rename of `old_column` to
@@ -1938,15 +2015,50 @@ pub(crate) fn order_by_term_looks_up_names(
     before.is_none() && after.is_none()
 }
 
-/// The index of the scope of `item` in `scopes`, and the index of `item` in
-/// that scope. None when no scope holds `item` itself.
-fn item_position(scopes: &[&[RenameFromItem]], item: &RenameFromItem) -> Option<(usize, usize)> {
+/// Where `item` is among `scopes`: the index of its scope, the index of the
+/// item in the scope, and for an item of a group in parentheses
+/// ([RenameFromItem::nested]), the index of the item in the group, and so on
+/// for a group in a group. None when no scope holds `item` itself.
+fn item_position(scopes: &[&[RenameFromItem]], item: &RenameFromItem) -> Option<Vec<usize>> {
     scopes.iter().enumerate().find_map(|(scope_index, scope)| {
-        scope
-            .iter()
-            .position(|candidate| std::ptr::eq(candidate, item))
-            .map(|index| (scope_index, index))
+        position_in_items(scope, item).map(|mut path| {
+            path.insert(0, scope_index);
+            path
+        })
     })
+}
+
+/// Where `item` is among `items` and the items of the groups in parentheses
+/// among them, as [item_position] gives it without the index of the scope.
+fn position_in_items(items: &[RenameFromItem], item: &RenameFromItem) -> Option<Vec<usize>> {
+    items.iter().enumerate().find_map(|(index, candidate)| {
+        if std::ptr::eq(candidate, item) {
+            return Some(vec![index]);
+        }
+        position_in_items(&candidate.nested, item).map(|mut path| {
+            path.insert(0, index);
+            path
+        })
+    })
+}
+
+/// The items of the FROM list or of the group in parentheses that has the
+/// item at `position` among `scopes` ([item_position]), and the index of the
+/// item among them.
+fn items_at<'a>(
+    scopes: &[&'a [RenameFromItem]],
+    position: &[usize],
+) -> (&'a [RenameFromItem], usize) {
+    let (scope, path) = position
+        .split_first()
+        .expect("a position starts with the index of a scope");
+    let (index, groups) = path
+        .split_last()
+        .expect("a position ends with the index of an item");
+    let items = groups.iter().fold(scopes[*scope], |items, group| {
+        items[*group].nested.as_slice()
+    });
+    (items, *index)
 }
 
 /// Whether a NATURAL join of `scope` joins its item `index` on the column
@@ -2075,6 +2187,7 @@ fn renamed_items(
                 columns.insert(new_column.to_string());
             }
         }
+        item.nested = renamed_items(rules, &item.nested, old_column, new_column);
     }
     for index in 0..items.len() {
         let (left, right) = items.split_at_mut(index);
@@ -2145,6 +2258,13 @@ pub(crate) enum FoundFromItem<'a> {
 /// between the items that have the column ([unqualified_column_sources]):
 /// the name names the leftmost item, or the rightmost for a RIGHT JOIN.
 /// Names are normalized.
+///
+/// A name with a table qualifier that names no such item can name an item of
+/// a group in parentheses ([RenameFromItem::nested]), as `t.b` in `FROM u
+/// JOIN (t JOIN w ON t.a = w.a)`, which the statement reads when it runs
+/// (isNestedFrom). SQLite's rename does not look into such a group: it
+/// changes a name that an item around the group can name, and refuses the
+/// rename when no item can. So the rename looks into the groups only then.
 pub(crate) fn find_from_item<'a>(
     rules: &dyn IdentRules,
     scopes: impl IntoIterator<Item = &'a [RenameFromItem]>,
@@ -2152,7 +2272,8 @@ pub(crate) fn find_from_item<'a>(
     qualifier: Option<&str>,
     column: &str,
 ) -> FoundFromItem<'a> {
-    for scope in scopes {
+    let scopes: Vec<&'a [RenameFromItem]> = scopes.into_iter().collect();
+    for scope in &scopes {
         // The qualifiers choose the items first, as in lookupName, and the
         // rule of the merged columns decides between them.
         let found = unqualified_column_sources(
@@ -2175,6 +2296,27 @@ pub(crate) fn find_from_item<'a>(
             [] => {}
             &[(index, _)] => return FoundFromItem::Item(&scope[index]),
             _ => return FoundFromItem::Ambiguous,
+        }
+    }
+    if qualifier.is_some() {
+        for scope in &scopes {
+            let mut in_groups = scope
+                .iter()
+                .map(|item| {
+                    find_from_item(
+                        rules,
+                        std::iter::once(item.nested.as_slice()),
+                        database,
+                        qualifier,
+                        column,
+                    )
+                })
+                .filter(|found| !matches!(found, FoundFromItem::NotFound));
+            match (in_groups.next(), in_groups.next()) {
+                (None, _) => {}
+                (Some(found), None) => return found,
+                (Some(_), Some(_)) => return FoundFromItem::Ambiguous,
+            }
         }
     }
     FoundFromItem::NotFound
@@ -2211,6 +2353,7 @@ pub(crate) fn result_alias_item(
         renames_through_query: false,
         natural: false,
         join_info: None,
+        nested: Vec::new(),
     })
 }
 
@@ -2431,8 +2574,8 @@ fn resolve_order_by_term_in(
                 }),
             ast::ResultColumn::Star => term_source.is_some(),
             ast::ResultColumn::TableStar(qualifier) => {
-                term_source.as_ref().is_some_and(|(source, _)| {
-                    scope[*source].is_named(None, &normalize_ident(rules, qualifier.as_str()))
+                term_source.as_ref().is_some_and(|(item, _)| {
+                    item.is_named(None, &normalize_ident(rules, qualifier.as_str()))
                 })
             }
         })
@@ -2477,10 +2620,11 @@ fn output_column_named(
 }
 
 /// `expr` without the parentheses and COLLATE around it, and with each
-/// column reference in one form for the FROM item of `scope` and the column
-/// that it names. So two expressions that SQLite resolves to the same
-/// columns compare equal. None when a column reference outside subqueries
-/// names no FROM item of `scope`, or more than one.
+/// column reference in one form for the FROM item of `scope`, also of a
+/// group in parentheses, and the column that it names. So two expressions
+/// that SQLite resolves to the same columns compare equal. None when a
+/// column reference outside subqueries names no FROM item of `scope`, or
+/// more than one.
 fn canonical_order_by_expr(
     rules: &dyn IdentRules,
     scope: &[RenameFromItem],
@@ -2491,11 +2635,15 @@ fn canonical_order_by_expr(
     walk_expr_mut(
         &mut canonical,
         &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-            if let Some((source, column)) = order_by_column_source(rules, scope, e) {
-                *e = ast::Expr::Qualified(
-                    ast::Name::exact(source.to_string()),
-                    ast::Name::exact(column),
-                );
+            if let Some((item, column)) = order_by_column_source(rules, scope, e) {
+                // The position of the item names it, also in a group.
+                let source = position_in_items(scope, item)
+                    .expect("find_from_item finds an item of the scope or of its groups")
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                *e = ast::Expr::Qualified(ast::Name::exact(source), ast::Name::exact(column));
             } else if matches!(
                 e,
                 ast::Expr::Id(_)
@@ -2512,15 +2660,15 @@ fn canonical_order_by_expr(
     resolved.then_some(canonical)
 }
 
-/// The FROM item of `scope` that the column reference `expr` names, as
-/// [find_from_item] finds it, by its index, and the normalized name of the
-/// column. None when `expr` is not a column reference, or when it names no
-/// item of `scope`.
-fn order_by_column_source(
+/// The FROM item of `scope`, or of a group in parentheses among its items
+/// ([RenameFromItem::nested]), that the column reference `expr` names, as
+/// [find_from_item] finds it, and the normalized name of the column. None
+/// when `expr` is not a column reference, or when it names no such item.
+fn order_by_column_source<'a>(
     rules: &dyn IdentRules,
-    scope: &[RenameFromItem],
+    scope: &'a [RenameFromItem],
     expr: &ast::Expr,
-) -> Option<(usize, String)> {
+) -> Option<(&'a RenameFromItem, String)> {
     let (database, qualifier, column) = match expr {
         ast::Expr::Id(column) | ast::Expr::Name(column) => (None, None, column),
         ast::Expr::Qualified(qualifier, column) => (None, Some(qualifier), column),
@@ -2542,11 +2690,7 @@ fn order_by_column_source(
     ) else {
         return None;
     };
-    let source = scope
-        .iter()
-        .position(|candidate| std::ptr::eq(candidate, item))
-        .expect("find_from_item finds an item of the scope");
-    Some((source, column))
+    Some((item, column))
 }
 
 /// The SELECTs of the compound `body`, in order.

@@ -2618,6 +2618,46 @@ expect error {
     cannot join using column a - column not present in both tables
 }
 
+# SQLite reads a group in parentheses as a subquery with the columns of each
+# of its tables. So the group still has a column that one of its tables
+# keeps, and a USING clause with the group on either side finds the column
+# `c` of `w` after `t.c` takes a new name.
+test rename-column-keeps-a-using-clause-that-another-table-of-a-group-joins {
+    CREATE TABLE u(k, c);
+    CREATE TABLE t(c, x);
+    CREATE TABLE w(c, y);
+    CREATE TABLE l(k);
+    CREATE TABLE post(a, b);
+    INSERT INTO u VALUES (1, 5);
+    INSERT INTO t VALUES (7, 0);
+    INSERT INTO w VALUES (5, 0);
+    CREATE VIEW v AS SELECT u.k FROM u JOIN (t JOIN w ON 1) USING(c);
+    CREATE VIEW v2 AS SELECT u.k FROM (t JOIN w ON 1) JOIN u USING(c);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO post SELECT 'post', new.k FROM u JOIN (t JOIN w ON 1) USING(c); END;
+    ALTER TABLE t RENAME COLUMN c TO d;
+    INSERT INTO l VALUES (2);
+    SELECT * FROM v;
+    SELECT * FROM v2;
+    SELECT * FROM post;
+}
+expect {
+    1
+    1
+    post|2
+}
+
+test rename-column-refuses-a-using-clause-whose-group-loses-the-column {
+    CREATE TABLE u(k, c);
+    CREATE TABLE t(c, x);
+    CREATE TABLE w(e, y);
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN SELECT new.k FROM u JOIN (t JOIN w ON 1) USING(c); END;
+    ALTER TABLE t RENAME COLUMN c TO d;
+}
+expect error {
+    cannot join using column c - column not present in both tables
+}
+
 # The rename changes `NEW.a` and `OLD.a` in the subqueries of a WHEN clause,
 # and the names of the FROM items of these subqueries, as in SQLite.
 test rename-column-renames-names-in-subqueries-of-a-when-clause {
@@ -2847,4 +2887,123 @@ test rename-column-renames-the-names-of-an-update-with-a-from-clause {
 expect {
     1|9
     CREATE TRIGGER tr AFTER INSERT ON f BEGIN UPDATE t SET b = u.d FROM u WHERE t.e = 1 AND e > 0; END
+}
+
+# As when the statement runs (isNestedFrom in SQLite's lookupName), a name
+# with a table name can name a table of a group in parentheses that its FROM
+# list reads as one item, as `t.b` in `FROM u JOIN (t JOIN w ON t.a = w.a)`.
+# SQLite's rename cannot resolve a name that reaches into such a group, so it
+# refuses each RENAME COLUMN while a view or a trigger has one. The rename
+# refuses a rename that changes such a name, as SQLite does.
+test rename-column-refuses-a-name-of-a-table-of-a-group-in-parentheses-in-a-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE w(a);
+    CREATE VIEW o AS SELECT u.c, t.b FROM u LEFT JOIN (t JOIN w ON t.a = w.a) ON u.c = t.a;
+    ALTER TABLE t RENAME COLUMN b TO q;
+}
+expect error {
+    no such column: t.b
+}
+
+test rename-column-refuses-a-name-of-a-table-of-a-group-in-parentheses-in-a-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE w(a);
+    CREATE TABLE f(z);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER g AFTER INSERT ON f BEGIN INSERT INTO log SELECT u.c, t.b FROM u LEFT JOIN (t JOIN w ON t.a = w.a) ON u.c = t.a; END;
+    ALTER TABLE t RENAME COLUMN b TO q;
+}
+expect error {
+    no such column: t.b
+}
+
+# Such a change could also change the join of the group, as the NATURAL join
+# of `(t NATURAL JOIN w)` when `t.a` gets another name.
+test rename-column-refuses-a-name-of-a-table-of-a-natural-join-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(a, c);
+    CREATE TABLE x(k);
+    CREATE TABLE u(z);
+    CREATE TABLE l(k);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN DELETE FROM u WHERE EXISTS (SELECT 1 FROM x, (t NATURAL JOIN w) WHERE t.a = 5); END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+}
+expect error {
+    no such column: t.a
+}
+
+# The rename of another column keeps such a name, and the view still works.
+@skip-if sqlite "sqlite3 refuses each RENAME COLUMN while a view names a table of a group in parentheses that is not the first FROM item"
+test rename-column-keeps-other-names-of-a-table-of-a-group-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(c);
+    CREATE TABLE w(a);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (1);
+    INSERT INTO w VALUES (1);
+    CREATE VIEW o AS SELECT u.c, t.a FROM u LEFT JOIN (t JOIN w ON t.a = w.a) ON u.c = t.a;
+    ALTER TABLE t RENAME COLUMN b TO q;
+    SELECT * FROM o;
+}
+expect {
+    1|1
+}
+
+# The rename compares an ORDER BY term with the result columns. A result
+# column can name a table of a group in parentheses, and the rename still
+# gives the term the new name.
+@skip-if sqlite "sqlite3 refuses each RENAME COLUMN while a view names a table of a group in parentheses that is not the first FROM item"
+test rename-column-renames-an-order-by-term-of-a-view-that-reads-a-group-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE TABLE w(e);
+    INSERT INTO t VALUES (2, 20), (1, 10);
+    INSERT INTO u VALUES (7);
+    INSERT INTO w VALUES (8);
+    CREATE VIEW r AS SELECT u.d, t.b FROM t JOIN (u JOIN w ON 1) ORDER BY t.a;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'r';
+    SELECT * FROM r;
+}
+expect {
+    CREATE VIEW r AS SELECT u.d, t.b FROM t JOIN (u JOIN w ON 1) ORDER BY t.q
+    7|10
+    7|20
+}
+
+@skip-if sqlite "sqlite3 refuses each RENAME COLUMN while a trigger names a table of a group in parentheses that is not the first FROM item"
+test rename-column-renames-an-order-by-term-of-a-trigger-that-reads-a-group-in-parentheses {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(d);
+    CREATE TABLE w(e);
+    CREATE TABLE l(x);
+    CREATE TABLE log(m, n);
+    INSERT INTO t VALUES (2, 20), (1, 10);
+    INSERT INTO u VALUES (7);
+    INSERT INTO w VALUES (8);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT u.d, t.b FROM t JOIN (u JOIN w ON 1) ORDER BY t.a; END;
+    ALTER TABLE t RENAME COLUMN a TO q;
+    SELECT sql FROM sqlite_schema WHERE name = 'g';
+    INSERT INTO l VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT u.d, t.b FROM t JOIN (u JOIN w ON 1) ORDER BY t.q; END
+    7|10
+    7|20
+}
+
+# The new name makes a name ambiguous when two tables of a group in
+# parentheses then have it. SQLite refuses this rename too.
+test rename-column-refuses-a-new-name-that-two-tables-of-a-group-have {
+    CREATE TABLE u(x);
+    CREATE TABLE t(a, b);
+    CREATE TABLE w(e);
+    CREATE VIEW v AS SELECT b FROM u, (t JOIN w ON 1);
+    ALTER TABLE w RENAME COLUMN e TO b;
+}
+expect error {
+    column(?: name)?: b
 }

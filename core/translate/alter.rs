@@ -3952,6 +3952,7 @@ impl TriggerColumnRename<'_> {
             renames_through_query: false,
             natural: false,
             join_info: None,
+            nested: Vec::new(),
         };
         TargetQualifiers {
             scopes: vec![vec![table]],
@@ -4187,6 +4188,14 @@ impl TriggerColumnRename<'_> {
             // subquery or a CTE that reads it.
             let reads_renamed_table = schema_table_of(select_table, ctes, rules)
                 .is_some_and(|name| self.is_renamed_table(name));
+            // The items of a group in parentheses that the list reads as one
+            // item, which a name with a table qualifier can name.
+            let nested = match select_table {
+                ast::SelectTable::Sub(group, _) => {
+                    self.items_in_scope(&[], group, group.joins.len(), ctes)?
+                }
+                _ => Vec::new(),
+            };
             let mut item = RenameFromItem {
                 qualifier: item_qualifier(
                     rules,
@@ -4200,6 +4209,7 @@ impl TriggerColumnRename<'_> {
                 renames_through_query: renames_column && !reads_renamed_table,
                 natural: false,
                 join_info: None,
+                nested,
             };
             if let Some(join) = join {
                 item.set_join(rules, join, &items);
