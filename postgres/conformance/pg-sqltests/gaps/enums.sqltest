@@ -273,7 +273,6 @@ expect error {
 }
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
     BEGIN;
     ALTER TYPE mood ADD VALUE 'meh';
@@ -283,10 +282,6 @@ test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
 @sqlstate 55P04
 expect error {
     unsafe use of new value "meh" of enum type mood
-}
-@sqlstate 0A000
-expect @tursopg error {
-    ALTER TYPE ... ADD VALUE inside a transaction block is not supported
 }
 
 test alter-type-rename-value-of-an-empty-label {
