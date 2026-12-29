@@ -164,3 +164,64 @@ test drop-type-of-a-built-in-type-before-a-missing-type-names-the-missing-type {
 expect error {
     type "nope" does not exist
 }
+
+test drop-type-of-an-enum-and-the-array-of-a-domain-over-it-fails {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, d[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-an-enum-and-its-array-under-a-domain-fails {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, e[];
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-an-enum-under-a-domain-twice-fails {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, e;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test drop-type-of-an-array-before-a-type-with-a-domain-names-the-array {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE TYPE f AS ENUM ('a');
+    CREATE DOMAIN d AS f;
+    DROP TYPE _e, f CASCADE;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type e\[\] because type e requires it
+}
+
+test drop-type-cascade-of-the-array-of-a-domain-before-its-enum-fails {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE d[], e CASCADE;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type d\[\] because type d requires it
+}
+
+test drop-type-cascade-of-an-enum-before-the-array-of-a-domain-over-it {
+    CREATE TYPE e AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, d[] CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', '_e', 'd', '_d');
+}
+expect {
+    0
+}

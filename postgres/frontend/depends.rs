@@ -62,13 +62,12 @@ use turso_core::CatalogApply;
 
 use turso_core::schema::RelationKind;
 use turso_core::Connection;
-use turso_pg_parser::errcodes::ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST;
 
 use crate::attributes::AttrNumber;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_int_new_reg, emit_skip_row_unless_equal, CatalogWriter};
 use crate::classes::RelationClass;
-use crate::error::dialect_error;
+use crate::error::several_dropped_objects_have_dependents;
 use crate::functions::lsyscache::TypeLookup as _;
 use crate::functions::lsyscache::{REGCLASSOID, REGPROCEDUREOID, REGPROCOID, REGTYPEOID};
 use crate::functions::CatalogLookup as _;
@@ -700,25 +699,26 @@ fn add_reasons(objects: &mut [DroppedObject], object: Address, reasons: DropReas
     is_present
 }
 
-/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP without
-/// CASCADE of `dropped`, such as `type d`, when `dependents` has a normal
-/// dependent.
+/// Fails as PostgreSQL's `reportDependentObjects` does for a DROP of
+/// `targets` without CASCADE, when `dependents` has a normal dependent.
+/// PostgreSQL names the dropped object only when there is one.
 pub(crate) fn refuse_drop_with_dependents(
     conn: &Connection,
     state: &SchemaState,
-    dropped: &str,
+    targets: &[Address],
     dependents: &Dependents,
 ) -> Result<()> {
     if dependents.normal.is_empty() {
         return Ok(());
     }
     let lines = dependent_lines(conn, state, dependents)?;
-    Err(dialect_error(
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        format!("cannot drop {dropped} because other objects depend on it"),
-        Some(lines.join("\n")),
-        Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-    ))
+    Err(match targets {
+        [target] => LimboError::dependent_objects(object_description(conn, state, *target)?, lines),
+        _ => several_dropped_objects_have_dependents(LimboError::dependent_objects(
+            String::new(),
+            lines,
+        )),
+    })
 }
 
 /// The DETAIL lines of PostgreSQL's `reportDependentObjects`, such as
@@ -901,14 +901,8 @@ pub(crate) fn refuse_drop_of_used_relation(
                 .is_some_and(|class| scope.removes(class.relnamespace, &class.relname))
         });
     }
-    if dependents.normal.is_empty() {
-        return Ok(());
-    }
     // A DROP of several relations turns this error into its own.
-    Err(LimboError::dependent_objects(
-        object_description(conn, state, target)?,
-        dependent_lines(conn, state, &dependents)?,
-    ))
+    refuse_drop_with_dependents(conn, state, &[target], &dependents)
 }
 
 /// The table or view that `object` is a part of, or None when it is not a

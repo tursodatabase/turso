@@ -424,17 +424,8 @@ pub(crate) fn check_drop(
                 depends::object_description(conn, state, *referenced)?
             )));
         }
-    } else if !dependents.normal.is_empty() {
-        let lines = depends::dependent_lines(conn, state, &dependents)?;
-        return Err(match targets.as_slice() {
-            [function] => LimboError::dependent_objects(
-                depends::object_description(conn, state, *function)?,
-                lines,
-            ),
-            _ => crate::error::several_dropped_objects_have_dependents(
-                LimboError::dependent_objects(String::new(), lines),
-            ),
-        });
+    } else {
+        depends::refuse_drop_with_dependents(conn, state, &targets, &dependents)?;
     }
     Ok(dropped.iter().map(|function| function.oid).collect())
 }

@@ -155,3 +155,69 @@ test drop-enum-of-a-function-body {
 expect {
     0
 }
+
+# DROP ... CASCADE drops the domains over the type, with their array types and
+# their constraints, and each domain over them.
+test drop-enum-cascade-drops-the-domain-over-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e CHECK (VALUE <> 'a');
+    DROP TYPE e CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', '_e', 'd', '_d')
+    UNION ALL
+    SELECT count(*) FROM pg_constraint WHERE conname = 'd_check';
+}
+expect {
+    0
+    0
+}
+
+# PostgreSQL also drops the constraint. Turso drops no constraint of another
+# domain in a CASCADE.
+@compat-gap "syntax:drop-type"
+test drop-enum-cascade-drops-a-domain-check-that-names-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS text CHECK (VALUE::e <> 'a');
+    DROP TYPE e CASCADE;
+    SELECT 'a'::d;
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TYPE e of a type that other objects may depend on is not supported
+}
+
+# PostgreSQL looks for the dependent objects of all the types of the statement
+# at once, so a domain that the statement also drops does not stop it.
+test drop-type-of-an-enum-and-the-domain-over-it {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, d;
+    SELECT count(*) FROM pg_type WHERE typname IN ('e', 'd');
+}
+expect {
+    0
+}
+
+test drop-type-of-two-types-names-no-type-in-its-error {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TYPE f AS ENUM ('a');
+    CREATE DOMAIN d AS e;
+    DROP TYPE e, f;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+# CASCADE drops the domain, so naming its array type is not an error.
+test drop-type-cascade-names-the-array-of-a-dependent-domain {
+    CREATE TYPE dep_e AS ENUM ('a');
+    CREATE DOMAIN dep_d AS dep_e;
+    DROP TYPE dep_e, dep_d[] CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('dep_e', '_dep_e', 'dep_d', '_dep_d');
+}
+expect {
+    0
+}

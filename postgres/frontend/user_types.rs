@@ -1745,7 +1745,14 @@ fn emit_drop_types(
             }
         };
         if is_array_of_its_element(state, stored) {
-            if named.contains(&type_address(stored.typelem)) {
+            // CASCADE of an earlier name can reach the element, and then the array type goes with it.
+            let earlier: Vec<Address> = dropped.iter().map(|ty| type_address(ty.oid)).collect();
+            let goes_with_an_earlier_type = state
+                .depends
+                .dependents(&earlier)
+                .parts
+                .contains(&type_address(stored.oid));
+            if named.contains(&type_address(stored.typelem)) || goes_with_an_earlier_type {
                 continue;
             }
             let element = format_type(ctx.connection, state, stored.typelem)?;
@@ -1780,12 +1787,10 @@ fn emit_drop_types(
             dropped.push(stored);
         }
     }
-    for stored in &dropped {
-        check_no_dependents(ctx.connection, state, stored, cascade)?;
-    }
     if dropped.is_empty() {
         return Ok(CatalogEffect::ChangesNothing);
     }
+    let dropped = with_dependent_domains(ctx.connection, state, &named, dropped, cascade)?;
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
     for stored in dropped {
@@ -2284,45 +2289,81 @@ fn check_owner(
     ))
 }
 
-/// Fails as PostgreSQL does when the rows of pg_depend say that another
-/// object depends on the type `stored` or on its array type: with 2BP01, or
-/// with 0A000 for CASCADE, which would drop the other objects too.
-fn check_no_dependents(
+/// The types that DROP TYPE of the types `dropped` deletes: `dropped`, and with CASCADE the
+/// domains that depend on them in pg_depend. Without CASCADE, fails with 2BP01 when another
+/// object depends on one of them. With CASCADE, fails with 0A000 when an object that is not a
+/// domain depends on one of them. `named` has each name of the statement, also an array type and
+/// a type that is named twice, because PostgreSQL chooses the text of the error by their number.
+fn with_dependent_domains<'a>(
     conn: &Connection,
-    state: &SchemaState,
-    stored: &StoredType,
+    state: &'a SchemaState,
+    named: &[Address],
+    mut dropped: Vec<&'a StoredType>,
     cascade: bool,
-) -> turso_core::Result<()> {
-    let type_address = |oid: Oid| Address::whole(i64::from(PgType::OID), i64::from(oid));
-    let dependents = state.depends.dependents(&[type_address(stored.oid)]);
-    let name = format_type(conn, state, stored.oid)?;
-    if dependents.normal.is_empty() {
-        let constraints = state.types.domain_constraints(stored.oid);
-        assert!(
-            dependents.parts.iter().all(|part| {
-                *part == type_address(stored.typarray)
-                    || part.catalog_oid == i64::from(PgConstraint::OID)
-                        && constraints
-                            .iter()
-                            .any(|constraint| i64::from(constraint.oid) == part.oid)
-            }),
-            "only the array type and the constraints of a domain go with it: {:?}",
-            dependents.parts
-        );
+) -> turso_core::Result<Vec<&'a StoredType>> {
+    let targets: Vec<Address> = dropped
+        .iter()
+        .map(|stored| type_address(stored.oid))
+        .collect();
+    let dependents = state.depends.dependents(&targets);
+    let as_domain = |object: Address| {
+        if object.catalog_oid != i64::from(PgType::OID) {
+            return None;
+        }
+        let oid = Oid::try_from(object.oid).expect("the oid of a type is an oid");
+        state
+            .types
+            .by_oid(oid)
+            .filter(|stored| stored.typtype == 'd')
+    };
+    // None when an object that is not a domain depends on the types.
+    let domains: Option<Vec<&StoredType>> = dependents
+        .normal
+        .iter()
+        .map(|(object, _)| as_domain(*object))
+        .collect();
+    if !cascade {
+        depends::refuse_drop_with_dependents(conn, state, named, &dependents)?;
     }
-    if cascade && !dependents.normal.is_empty() {
+    let Some(domains) = domains else {
+        // FIXME(pg-depend): PostgreSQL drops each object that depends on the type. Here
+        // CASCADE drops only domains. The drop of a column, a default, a constraint and the
+        // other kinds of objects replaces this refusal.
         let objects = dependents
             .normal
             .iter()
-            .map(|(object, _)| crate::depends::object_description(conn, state, *object))
+            .map(|(object, _)| depends::object_description(conn, state, *object))
+            .collect::<turso_core::Result<Vec<_>>>()?;
+        let names = dropped
+            .iter()
+            .map(|stored| format_type(conn, state, stored.oid))
             .collect::<turso_core::Result<Vec<_>>>()?;
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("DROP TYPE {name} of a type that other objects may depend on is not supported"),
+            format!(
+                "DROP TYPE {} of a type that other objects may depend on is not supported",
+                names.join(", ")
+            ),
             Some(objects.join("\n")),
         ));
-    }
-    crate::depends::refuse_drop_with_dependents(conn, state, &format!("type {name}"), &dependents)
+    };
+    dropped.extend(domains);
+    assert!(
+        dependents.parts.iter().all(|part| {
+            dropped.iter().any(|stored| {
+                *part == type_address(stored.typarray)
+                    || part.catalog_oid == i64::from(PgConstraint::OID)
+                        && state
+                            .types
+                            .domain_constraints(stored.oid)
+                            .iter()
+                            .any(|constraint| i64::from(constraint.oid) == part.oid)
+            })
+        }),
+        "only the array types and the constraints of the domains go with them: {:?}",
+        dependents.parts
+    );
+    Ok(dropped)
 }
 
 fn type_address(oid: Oid) -> Address {
