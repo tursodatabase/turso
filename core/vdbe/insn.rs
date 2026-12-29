@@ -342,6 +342,9 @@ pub struct DropColumnData {
     /// What the dialect stores for the table without the column
     /// ([`crate::schema::BTreeTable::stored_definition`]).
     pub(crate) stored_definition: StoredDefinition,
+    /// The version of the schema before the statement. A drop that a view refuses puts it
+    /// back, because the rollback of the statement also puts back the cookie on disk.
+    pub(crate) schema_version: u32,
 }
 
 /// Data for SetColumn instruction (boxed to keep Insn small).

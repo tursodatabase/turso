@@ -62,6 +62,81 @@ fn test_fail_drop_partial_index_column(tmp_db: TempDatabase) -> anyhow::Result<(
     Ok(())
 }
 
+#[turso_macros::test(mvcc)]
+fn test_drop_column_refused_by_a_temp_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_refused_by_a_view_in_a_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_of_an_attached_table_refused_by_a_temp_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "ATTACH ':memory:' AS aux;
+         CREATE TABLE aux.t(a, b);
+         INSERT INTO aux.t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM aux.t;",
+        "aux.t",
+    )
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_column_of_a_temp_table_refused_by_a_view_in_a_transaction(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    check_drop_column_refused_by_a_view_in_a_transaction(
+        &tmp_db,
+        "CREATE TEMP TABLE t(a, b);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TEMP VIEW v AS SELECT b FROM t;",
+        "t",
+    )
+}
+
+/// Runs `setup`, which creates the table `table` with the row (1, 2) and a view `v` that reads
+/// its column b. Then, in a transaction, a DROP COLUMN b that the view refuses, an UPDATE and
+/// the commit. As in SQLite, the error rolls back only the statement, and the connection keeps
+/// the table as it was, so the next statements and the commit work. Before, the connection kept
+/// the schema after the drop in memory, and each later statement failed with "Database schema
+/// changed".
+fn check_drop_column_refused_by_a_view_in_a_transaction(
+    tmp_db: &TempDatabase,
+    setup: &str,
+    table: &str,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(setup)?;
+    conn.execute("BEGIN")?;
+    assert_that!(conn.execute(format!("ALTER TABLE {table} DROP COLUMN b"))).is_err();
+    conn.execute(format!("UPDATE {table} SET a = a + 10"))?;
+    conn.execute("COMMIT")?;
+    let rows: Vec<(i64, i64)> = conn.exec_rows(&format!("SELECT * FROM {table}"));
+    assert_eq!(rows, vec![(11, 2)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT * FROM v");
+    assert_eq!(rows, vec![(2,)]);
+    Ok(())
+}
+
 #[test]
 fn test_drop_sqlite_created_mixed_case_index() -> anyhow::Result<()> {
     for drop_sql in [

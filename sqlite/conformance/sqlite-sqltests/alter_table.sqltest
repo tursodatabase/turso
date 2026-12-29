@@ -3338,6 +3338,40 @@ expect {
     2
 }
 
+# As in SQLite, DROP COLUMN also checks the TEMP views, since a TEMP view can
+# read a table of each database. The drop fails when a TEMP view then fails.
+test alter-table-drop-column-checks-temp-views {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT b FROM t;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    no such column: b
+}
+
+test alter-table-drop-column-checks-temp-views-of-an-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    INSERT INTO aux.t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT b FROM aux.t;
+    ALTER TABLE aux.t DROP COLUMN b;
+}
+expect error {
+    no such column: b
+}
+
+test alter-table-drop-column-keeps-temp-views-that-still-work {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT * FROM v;
+}
+expect {
+    1
+}
+
 @backend cli
 @setup dqs_dml_off
 test alter-table-drop-column-temp-trigger-when-with-a-string-in-double-quotes-off {

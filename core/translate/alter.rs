@@ -958,6 +958,7 @@ pub(super) fn translate_alter_table(
                     table: btree.name.key(),
                     column_index: dropped_index,
                     stored_definition: btree.stored_definition.clone(),
+                    schema_version,
                 }),
             });
         }

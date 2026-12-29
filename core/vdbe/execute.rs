@@ -16064,6 +16064,7 @@ pub(super) fn op_drop_column(
         table,
         column_index,
         stored_definition,
+        schema_version,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -16081,12 +16082,45 @@ pub(super) fn op_drop_column(
             .clone()
     });
 
-    conn.with_schema(*db, |schema| -> crate::Result<()> {
-        for index in schema.indices_including_backing(*namespace, &normalized_table_name) {
+    // A refused drop puts back the schema in memory. In a transaction, the error rolls back
+    // only this statement, which puts back the cookie on disk but not the schema in memory,
+    // and each later statement would then fail with "Database schema changed".
+    let schema_before = conn.database_schema(*db);
+    let dropped = drop_column_from_schema(
+        &conn,
+        *db,
+        *namespace,
+        &normalized_table_name,
+        *column_index,
+        &column_name,
+        stored_definition,
+    );
+    if let Err(error) = dropped {
+        restore_schema_of_refused_drop(&conn, *db, &schema_before, *schema_version)?;
+        return Err(error.into());
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Drops column `column_index`, named `column_name`, of `table` in the schema of database `db`
+/// in memory, and refuses the drop when an index or a view reads the column.
+fn drop_column_from_schema(
+    conn: &Arc<Connection>,
+    db: usize,
+    namespace: NamespaceId,
+    table: &str,
+    column_index: usize,
+    column_name: &str,
+    stored_definition: &crate::schema::stored_text::StoredDefinition,
+) -> crate::Result<()> {
+    conn.with_schema(db, |schema| -> crate::Result<()> {
+        for index in schema.indices_including_backing(namespace, table) {
             if index
                 .columns
                 .iter()
-                .any(|column| column.pos_in_table == *column_index)
+                .any(|column| column.pos_in_table == column_index)
             {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": indexed"
@@ -16096,23 +16130,33 @@ pub(super) fn op_drop_column(
         Ok(())
     })?;
 
+    // As in SQLite, the check after the drop also reads the TEMP views, since
+    // a TEMP view can read a table of each database. A TEMP view that fails
+    // before the drop does not stop it, so the check reads only those that
+    // work now.
+    let temp_views = if db == crate::TEMP_DB_ID {
+        Vec::new()
+    } else {
+        temp_views_that_prepare(conn)
+    };
+
     let dialect = conn.dialect();
-    conn.with_database_schema_mut(*db, |schema| {
+    conn.with_database_schema_mut(db, |schema| {
         schema.alter_table(
-            *namespace,
-            &normalized_table_name,
+            namespace,
+            table,
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
                 btree.stored_definition.clone_from(stored_definition);
-                btree.columns_mut().remove(*column_index);
+                btree.columns_mut().remove(column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
                     c.column.as_ref().is_none_or(|col| {
-                        !crate::schema::ident::same(connection.ident_rules(), col, &column_name)
+                        !crate::schema::ident::same(conn.ident_rules(), col, column_name)
                     })
                 });
-                btree.drop_foreign_keys_of_column(&column_name);
+                btree.drop_foreign_keys_of_column(column_name);
 
                 // Shift left pos_in_table in all indexes to account for the dropped column.
                 // For example, if the dropped column had index 2, then anything that was
@@ -16122,7 +16166,7 @@ pub(super) fn op_drop_column(
                     let index = Arc::make_mut(index);
                     for index_column in index.columns.iter_mut() {
                         if index_column.pos_in_table != EXPR_INDEX_SENTINEL
-                            && index_column.pos_in_table > *column_index
+                            && index_column.pos_in_table > column_index
                         {
                             index_column.pos_in_table -= 1;
                         }
@@ -16133,44 +16177,95 @@ pub(super) fn op_drop_column(
         )
     })??;
 
-    conn.with_schema(*db, |schema| -> crate::Result<()> {
+    conn.with_schema(db, |schema| -> crate::Result<()> {
         let dropped = format!(
             "column {column_name} of table {}",
-            conn.dialect().relation_name_in_messages(
-                &conn,
-                schema,
-                *namespace,
-                &normalized_table_name
-            )
+            conn.dialect()
+                .relation_name_in_messages(conn, schema, namespace, table)
         );
         conn.check_views(|| -> crate::Result<()> {
-            let dependents = views_broken_by_dropped_column(
-                &conn,
-                schema,
-                *db,
-                *namespace,
-                &normalized_table_name,
-                &dropped,
-            );
+            let dependents =
+                views_broken_by_dropped_column(conn, schema, db, namespace, table, &dropped);
             if !dependents.is_empty() {
                 return Err(LimboError::dependent_objects(dropped, dependents));
             }
-            for (view_name, view) in schema.views(*namespace) {
-                let view_select_sql =
-                    select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-                let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                    LimboError::ParseError(format!(
-                        "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                        column_name, view.sql,
-                    ))
-                })?;
-            }
-            Ok(())
+            refuse_drop_that_breaks_views(conn, db, schema, namespace, None, column_name)
         })
     })?;
 
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    if !temp_views.is_empty() {
+        let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
+        conn.with_schema(crate::TEMP_DB_ID, |schema| {
+            conn.check_views(|| {
+                refuse_drop_that_breaks_views(
+                    conn,
+                    crate::TEMP_DB_ID,
+                    schema,
+                    temp.id,
+                    Some(temp_views.as_slice()),
+                    column_name,
+                )
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// The names of the TEMP views of `conn` that can be read now.
+fn temp_views_that_prepare(conn: &Arc<Connection>) -> Vec<String> {
+    let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
+    conn.with_schema(crate::TEMP_DB_ID, |schema| {
+        conn.check_views(|| {
+            schema
+                .views(temp.id)
+                .filter(|(view_name, _)| {
+                    let view_select_sql =
+                        select_from_view_sql(conn, crate::TEMP_DB_ID, schema, temp.id, view_name);
+                    conn.prepare_sqlite(view_select_sql.as_str()).is_ok()
+                })
+                .map(|(view_name, _)| view_name.to_string())
+                .collect()
+        })
+    })
+}
+
+/// Prepares each view of `namespace` in database `db`, or only those that `views` names when
+/// it is given, and refuses the drop of column `column_name` when one of them fails.
+fn refuse_drop_that_breaks_views(
+    conn: &Arc<Connection>,
+    db: usize,
+    schema: &crate::schema::Schema,
+    namespace: NamespaceId,
+    views: Option<&[String]>,
+    column_name: &str,
+) -> crate::Result<()> {
+    for (view_name, view) in schema.views(namespace) {
+        if views.is_some_and(|names| !names.iter().any(|name| name == view_name)) {
+            continue;
+        }
+        let view_select_sql = select_from_view_sql(conn, db, schema, namespace, view_name);
+        let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
+            LimboError::ParseError(format!(
+                "cannot drop column \"{column_name}\": referenced in VIEW {view_name}: {}. {e}",
+                view.sql,
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Puts back `before` as the schema of database `db` after a refused drop, with
+/// `schema_version`: SetCookie gave the schema the version of the drop, and the rollback of
+/// the statement puts back the old cookie on disk.
+fn restore_schema_of_refused_drop(
+    conn: &Arc<Connection>,
+    db: usize,
+    before: &crate::schema::Schema,
+    schema_version: u32,
+) -> crate::Result<()> {
+    let mut schema = before.try_clone()?;
+    schema.schema_version = schema_version;
+    conn.with_database_schema_mut(db, |current| *current = schema)
 }
 
 /// A description of each view that the dialect says depends on `table` of

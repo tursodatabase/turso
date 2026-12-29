@@ -244,6 +244,8 @@ A column cannot be dropped if any of the following conditions are true:
 
 When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
 
+As in SQLite, the views include the TEMP views, since a TEMP view can read a table of each database. A TEMP view that already fails before the drop does not stop it, but SQLite refuses such a drop, as when the view reads a table that does not exist.
+
 A trigger can also read the column through a view, as `SELECT b FROM v` when `v` is `SELECT * FROM t`. The drop then fails, as in SQLite. A trigger that reads only other columns of a view does not stop the drop.
 
 As in SQLite, the drop also fails when the upsert of an INSERT of a trigger reads the column: in its conflict target, or in the SET or WHERE of its `DO UPDATE`, also as `excluded.b` or `NEW.b`. Turso checks each `ON CONFLICT` clause of the upsert. SQLite checks only the first one, so when only a later clause reads the column, SQLite drops it, and the trigger then fails each time it runs. Turso refuses this drop.

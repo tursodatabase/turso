@@ -3705,6 +3705,15 @@ impl Connection {
             .attached_schemas(|database_id| self.cached_non_main_schema(database_id))
     }
 
+    /// The schema of database `database_id` that this connection uses now.
+    pub(crate) fn database_schema(&self, database_id: usize) -> Arc<Schema> {
+        if database_id == crate::MAIN_DB_ID {
+            self.current_schema()
+        } else {
+            self.cached_non_main_schema(database_id)
+        }
+    }
+
     fn cached_non_main_schema(&self, database_id: usize) -> Arc<Schema> {
         turso_assert_ne!(database_id, crate::MAIN_DB_ID);
         // TEMP is the sole source-of-truth path: writes go directly to
