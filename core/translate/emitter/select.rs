@@ -15,7 +15,9 @@ use crate::{
         expr_context::ExprContext,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
-        optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
+        optimizer::{
+            constraints::partial_index, mark_partial_index_predicate_terms_consumed_from_source,
+        },
         order_by::EmitOrderBy,
         plan::NameSource,
         plan::{
@@ -1134,9 +1136,16 @@ fn build_materialized_build_input_plan(
                 .join_info
                 .as_ref()
                 .is_some_and(|join_info| join_info.is_outer());
-            mark_partial_index_predicate_terms_consumed(
+            // Prove the predicate against the full query's WHERE clause: terms
+            // referencing tables outside `included_tables` (e.g. a hash-join
+            // equality like `t.d = u.b`) were replaced with `1` above, even
+            // though they still guarantee rows outside the partial index cannot
+            // survive the join.
+            mark_partial_index_predicate_terms_consumed_from_source(
                 index,
                 joined_table,
+                &plan.table_references,
+                &plan.where_clause,
                 &mut where_clause,
                 is_outer_join,
             );
