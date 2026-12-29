@@ -409,8 +409,12 @@ mod rename_column_view {
                 {
                     // As a subquery in a FROM clause, the SELECT of a CTE
                     // reads the FROM items of the SELECTs around the SELECT
-                    // of its WITH clause.
-                    changed |= self.rewrite_select(&mut cte.select, outer_scopes, &ctes)?;
+                    // of its WITH clause. The rename checks no name of a CTE
+                    // that no SELECT reads, see [NewNameChecks::in_unread_cte].
+                    let outer = self.new_name_checks.enter_cte(is_read);
+                    let rewritten = self.rewrite_select(&mut cte.select, outer_scopes, &ctes);
+                    self.new_name_checks.leave_cte(outer);
+                    changed |= rewritten?;
                     let after_cols = self.cte_column_names(cte, true, &ctes, is_read)?;
                     ctes.items
                         .insert(name, self.derived_item(&None, before_cols, &after_cols));
@@ -665,6 +669,7 @@ mod rename_column_view {
                 &sources,
                 &self.old_column_norm,
                 &self.new_column_norm,
+                &self.new_name_checks,
             )?;
             Ok(sources)
         }
@@ -728,6 +733,7 @@ mod rename_column_view {
                     sources,
                     &self.old_column_norm,
                     Some(&self.new_column_norm),
+                    &self.new_name_checks,
                 )?;
             }
             Ok(())
@@ -1275,6 +1281,7 @@ mod rename_column_view {
                         &name,
                         &self.old_column_norm,
                         &self.new_column_norm,
+                        &self.new_name_checks,
                     )?;
                     return Ok(false);
                 }
@@ -1785,7 +1792,9 @@ impl RenameFromItem {
 /// the left. So the rename fails when the joined item gives the column the
 /// new name, or when an item on the left does, and no other item on the left
 /// has the column. A group in parentheses still has the column when one of
-/// its items keeps it (see [RenameFromItem::keeps_column]).
+/// its items keeps it (see [RenameFromItem::keeps_column]). In a CTE that no
+/// SELECT reads, it accepts each USING clause, see
+/// [NewNameChecks::in_unread_cte].
 ///
 /// A rename that changes only the case of the name, as `a` to `A`, keeps the
 /// normalized name `new_column`. The USING clause then still names the
@@ -1797,8 +1806,9 @@ pub(crate) fn check_using_columns(
     items: &[RenameFromItem],
     old_column: &str,
     new_column: Option<&str>,
+    checks: &NewNameChecks,
 ) -> Result<()> {
-    if new_column == Some(old_column) {
+    if new_column == Some(old_column) || checks.in_unread_cte.get() {
         return Ok(());
     }
     let Some(name) = names
@@ -1829,13 +1839,18 @@ pub(crate) fn check_using_columns(
 /// result has each column of such a join as a name without a table name
 /// (selectExpander), so the group fails when another table of the group also
 /// has the column, as `b` in `FROM l, (x NATURAL JOIN u JOIN t)` when `x` and
-/// `t` have `b`, and `u.d` takes the name `b`.
+/// `t` have `b`, and `u.d` takes the name `b`. In a CTE that no SELECT
+/// reads, it accepts each group, see [NewNameChecks::in_unread_cte].
 pub(crate) fn check_using_columns_of_groups(
     rules: &dyn IdentRules,
     items: &[RenameFromItem],
     old_column: &str,
     new_column: &str,
+    checks: &NewNameChecks,
 ) -> Result<()> {
+    if checks.in_unread_cte.get() {
+        return Ok(());
+    }
     for group in items.iter().filter(|item| !item.nested.is_empty()) {
         let renamed = renamed_items(rules, std::slice::from_ref(group), old_column, new_column);
         let ambiguous_before = ambiguous_join_columns(rules, group);
@@ -1847,7 +1862,7 @@ pub(crate) fn check_using_columns_of_groups(
                 "ambiguous column name: {column}"
             )));
         }
-        check_using_columns_of_groups(rules, &group.nested, old_column, new_column)?;
+        check_using_columns_of_groups(rules, &group.nested, old_column, new_column, checks)?;
     }
     Ok(())
 }
@@ -1891,6 +1906,11 @@ pub(crate) struct NewNameChecks {
     /// (see [check_renamed_name]), or a join that then joins on other
     /// columns (see [note_join_changes]).
     reads_other_data: std::cell::Cell<bool>,
+    /// Whether the rename is in a CTE that no SELECT reads (see [read_ctes]).
+    /// SQLite's test after the rename does not resolve the names of such a
+    /// CTE, so the checks then accept each name and note nothing. The rename
+    /// still changes the names of such a CTE, as SQLite does.
+    in_unread_cte: std::cell::Cell<bool>,
 }
 
 impl NewNameChecks {
@@ -1914,9 +1934,34 @@ impl NewNameChecks {
     /// Notes `written`, a name as written that the rename changes and that
     /// SQLite keeps, see [Self::check].
     pub(crate) fn note_name_sqlite_keeps(&self, written: &str) {
+        if self.in_unread_cte.get() {
+            return;
+        }
         self.name_sqlite_keeps
             .borrow_mut()
             .get_or_insert_with(|| written.to_string());
+    }
+
+    /// Notes that the view or trigger reads other data after the rename, see
+    /// [Self::reads_other_data].
+    fn note_reads_other_data(&self) {
+        if !self.in_unread_cte.get() {
+            self.reads_other_data.set(true);
+        }
+    }
+
+    /// Starts the rename of the SELECT of a CTE, which a SELECT reads when
+    /// `is_read` is true, see [Self::in_unread_cte]. Returns the value to
+    /// give to [Self::leave_cte] after that rename.
+    pub(crate) fn enter_cte(&self, is_read: bool) -> bool {
+        let outer = self.in_unread_cte.get();
+        self.in_unread_cte.set(outer || !is_read);
+        outer
+    }
+
+    /// Ends the rename of the SELECT of a CTE that [Self::enter_cte] started.
+    pub(crate) fn leave_cte(&self, outer: bool) {
+        self.in_unread_cte.set(outer);
     }
 }
 
@@ -1933,7 +1978,8 @@ impl NewNameChecks {
 /// the new name, which it did not do before, or when the new name names
 /// another item, as an item of a SELECT inside. `checks` notes such a name
 /// that the rename changes, and a name of another item that then names
-/// another item, see [NewNameChecks::check].
+/// another item, see [NewNameChecks::check]. In a CTE that no SELECT reads,
+/// it accepts each name, see [NewNameChecks::in_unread_cte].
 ///
 /// Returns whether the rename changes the name: false when `item` does not
 /// rename the column, or for a name that SQLite keeps, see
@@ -1955,6 +2001,13 @@ pub(crate) fn check_renamed_name(
     };
     if !item.renames_column {
         return Ok(false);
+    }
+    // The rename checks no name of a CTE that no SELECT reads. A name that
+    // SQLite keeps keeps its name there too.
+    if checks.in_unread_cte.get() {
+        return Ok(
+            !(name.qualifier.is_none() && names_column_merged_in_group(rules, item, old_column))
+        );
     }
     if item.renames_into_used_name(old_column, new_column) {
         return no_such_column();
@@ -2011,7 +2064,7 @@ pub(crate) fn check_renamed_name(
             )
             .is_some() =>
         {
-            checks.reads_other_data.set(true);
+            checks.note_reads_other_data();
             Ok(true)
         }
         FoundFromItem::Ambiguous => Err(LimboError::UndefinedColumn(format!(
@@ -2027,7 +2080,7 @@ pub(crate) fn check_renamed_name(
             // as `a` in `(SELECT max(a + d) FROM u)` when `u` has a column
             // `d`. So the rename refuses it only with a name that it changes
             // through a view, a subquery or a CTE, see [NewNameChecks::check].
-            checks.reads_other_data.set(true);
+            checks.note_reads_other_data();
             Ok(true)
         }
         FoundFromItem::Item(_) | FoundFromItem::NotFound => {
@@ -2106,14 +2159,19 @@ fn merged_name_resolves_after_rename(
 /// items, as `c` in `SELECT c FROM u NATURAL FULL JOIN u AS k`, and each of
 /// these items gives the column the new name. SQLite's rename does not change
 /// such a name, which then names no column, so SQLite refuses the rename. Both
-/// column names are normalized.
+/// column names are normalized. In a CTE that no SELECT reads, it accepts each
+/// name, see [NewNameChecks::in_unread_cte].
 pub(crate) fn check_merged_name(
     rules: &dyn IdentRules,
     scopes: &[&[RenameFromItem]],
     name: &RenamedName,
     old_column: &str,
     new_column: &str,
+    checks: &NewNameChecks,
 ) -> Result<()> {
+    if checks.in_unread_cte.get() {
+        return Ok(());
+    }
     if merged_value_items(rules, scopes, name.database, name.qualifier, old_column).is_none() {
         return Ok(());
     }
@@ -2142,6 +2200,8 @@ pub(crate) fn check_merged_name(
 /// reads another column: a column of another item, or the column that takes
 /// the new name in an item that already has a column with that name, as `q`
 /// in `SELECT q FROM (SELECT a, b AS q FROM v)`. See [NewNameChecks::check].
+/// In a CTE that no SELECT reads, it accepts each name, see
+/// [NewNameChecks::in_unread_cte].
 pub(crate) fn check_name_of_new_column(
     rules: &dyn IdentRules,
     scopes: &[&[RenameFromItem]],
@@ -2150,6 +2210,9 @@ pub(crate) fn check_name_of_new_column(
     new_column: &str,
     checks: &NewNameChecks,
 ) -> Result<()> {
+    if checks.in_unread_cte.get() {
+        return Ok(());
+    }
     let before = find_from_item(
         rules,
         scopes.iter().copied(),
@@ -2209,7 +2272,7 @@ pub(crate) fn check_name_of_new_column(
         (FoundFromItem::NotFound | FoundFromItem::Ambiguous, FoundFromItem::Item(_)) => true,
     };
     if reads_another_column {
-        checks.reads_other_data.set(true);
+        checks.note_reads_other_data();
     }
     Ok(())
 }
@@ -2284,7 +2347,7 @@ pub(crate) fn order_by_term_looks_up_names(
         item.is_some_and(|item| items[item].renames_into_used_name(old_column, new_column))
     });
     if after != before || names_used_name {
-        checks.reads_other_data.set(true);
+        checks.note_reads_other_data();
     }
     before.is_none() && after.is_none()
 }
@@ -2366,7 +2429,8 @@ fn joins_naturally_on(scope: &[RenameFromItem], index: usize, column: &str) -> b
 /// column and one of them does not merge it, as `u` and `x` in `u JOIN x ON
 /// 1 FULL JOIN w USING (b)` when the column of `u` takes the name `b`. SQLite
 /// does not change the join, which then fails, so SQLite refuses the rename
-/// with this error.
+/// with this error. In a CTE that no SELECT reads, it returns no error, see
+/// [NewNameChecks::in_unread_cte].
 pub(crate) fn note_join_changes(
     rules: &dyn IdentRules,
     items: &[RenameFromItem],
@@ -2415,7 +2479,7 @@ pub(crate) fn note_join_changes(
             continue;
         };
         if before.natural && join_columns(before) != join_columns(after) {
-            checks.reads_other_data.set(true);
+            checks.note_reads_other_data();
         }
         // [renamed_items] gives a USING clause its names in order, and a
         // NATURAL join the columns that it joins on after the rename.
@@ -2435,17 +2499,19 @@ pub(crate) fn note_join_changes(
                 // The join was already ambiguous before the rename.
                 (Some(None), None) => {}
                 (_, None) => {
-                    return Err(LimboError::UndefinedColumn(format!(
-                        "ambiguous reference to {} in USING()",
-                        name_after.as_str()
-                    )));
+                    if !checks.in_unread_cte.get() {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "ambiguous reference to {} in USING()",
+                            name_after.as_str()
+                        )));
+                    }
                 }
                 // A NATURAL join that joins on the column only after the
                 // rename joins on other columns, which the check above notes.
                 (None, Some(_)) => {}
                 (Some(sources_before), sources_after) => {
                     if sources_before != sources_after {
-                        checks.reads_other_data.set(true);
+                        checks.note_reads_other_data();
                     }
                 }
             }

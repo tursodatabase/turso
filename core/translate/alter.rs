@@ -4052,9 +4052,21 @@ impl TriggerColumnRename<'_> {
             })
             .collect();
 
-        if let Some(ref mut with_clause) = select.with {
-            for cte in &mut with_clause.ctes {
-                self.select(&mut cte.select, outer_target_qualifiers)?;
+        if let Some(with_clause) = &select.with {
+            let read = crate::schema::view::read_ctes(rules, select, with_clause);
+            let with_clause = select.with.as_mut().expect("the SELECT has a WITH clause");
+            for (cte, is_read) in with_clause.ctes.iter_mut().zip(read) {
+                // SQLite's test after the rename does not resolve the names
+                // of a CTE that no SELECT reads, so the rename checks none of
+                // them, see [NewNameChecks::in_unread_cte]. It still renames
+                // them, so the validation, which only checks, skips the CTE.
+                if !is_read && self.mode.rewritten_name().is_none() {
+                    continue;
+                }
+                let outer = self.new_name_checks.enter_cte(is_read);
+                let renamed = self.select(&mut cte.select, outer_target_qualifiers);
+                self.new_name_checks.leave_cte(outer);
+                renamed?;
             }
         }
 
@@ -4550,6 +4562,7 @@ impl TriggerColumnRename<'_> {
                 &items,
                 self.old_col_norm,
                 new_col_norm,
+                self.new_name_checks,
             )?;
         }
         Ok(())
@@ -4588,6 +4601,7 @@ impl TriggerColumnRename<'_> {
             &items,
             self.old_col_norm,
             self.mode.rewritten_name(),
+            self.new_name_checks,
         )
     }
 
@@ -4786,6 +4800,7 @@ impl TriggerColumnRename<'_> {
                                 },
                                 old_col_norm,
                                 new_col_norm,
+                                self.new_name_checks,
                             )?;
                         }
                         return Ok(());
@@ -4897,6 +4912,7 @@ impl TriggerColumnRename<'_> {
                                 },
                                 old_col_norm,
                                 new_col_norm,
+                                self.new_name_checks,
                             )?;
                         }
                         false

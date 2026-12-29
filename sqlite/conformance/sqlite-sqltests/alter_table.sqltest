@@ -5437,6 +5437,135 @@ expect {
     a
 }
 
+# SQLite's test after RENAME COLUMN does not resolve the names of a CTE that no
+# SELECT reads. So a name that the new name makes ambiguous there, as `c` in
+# `c2`, does not stop the rename. The rename still changes the names of such
+# a CTE, as SQLite does.
+test alter-table-rename-column-keeps-view-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    INSERT INTO t VALUES (1);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t;
+    CREATE VIEW w AS WITH c2 AS (SELECT a FROM t, u) SELECT 2;
+    CREATE VIEW x AS WITH c2 AS (WITH c3 AS (SELECT c FROM t, u) SELECT * FROM c3) SELECT 3;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v', 'w', 'x') ORDER BY name;
+    SELECT * FROM v;
+    SELECT * FROM w;
+    SELECT * FROM x;
+}
+expect {
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT c FROM t
+    CREATE VIEW w AS WITH c2 AS (SELECT c FROM t, u) SELECT 2
+    CREATE VIEW x AS WITH c2 AS (WITH c3 AS (SELECT c FROM t, u) SELECT * FROM c3) SELECT 3
+    1
+    2
+    3
+}
+
+test alter-table-rename-column-keeps-trigger-with-a-cte-that-no-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE TABLE l(k);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (1);
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT * FROM (WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t); END;
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.a) AS s) SELECT 1); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE name IN ('g', 'h') ORDER BY name;
+    INSERT INTO l VALUES (1);
+    INSERT INTO t VALUES (5);
+    SELECT x FROM log;
+}
+expect {
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO log SELECT * FROM (WITH c2 AS (SELECT c FROM t, u) SELECT c FROM t); END
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.c) AS s) SELECT 1); END
+    1
+    2
+}
+
+# A column of a NATURAL join in a group in parentheses that the new name makes
+# ambiguous in a CTE that no SELECT reads does not stop the rename either.
+test alter-table-rename-column-keeps-a-group-join-in-a-cte-that-no-select-reads {
+    CREATE TABLE l(k);
+    CREATE TABLE x(e, b);
+    CREATE TABLE u(c, d);
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS WITH c2 AS (SELECT 1 FROM l, (x NATURAL JOIN u JOIN t)) SELECT 7;
+    CREATE TRIGGER g AFTER INSERT ON l BEGIN INSERT INTO l SELECT * FROM (WITH c2 AS (SELECT 1 FROM l, (x NATURAL JOIN u JOIN t)) SELECT 8) WHERE new.k = 1; END;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    SELECT * FROM v;
+    INSERT INTO l VALUES (1);
+    SELECT k FROM l ORDER BY k;
+}
+expect {
+    7
+    1
+    8
+}
+
+# A USING column of a FULL join that the new name makes ambiguous, or the value
+# that a FULL join merges from columns that each take the new name, in a CTE
+# that no SELECT reads does not stop the rename either.
+test alter-table-rename-column-keeps-full-joins-in-a-cte-that-no-select-reads {
+    CREATE TABLE u(c, d);
+    CREATE TABLE x(b);
+    CREATE TABLE w(b);
+    CREATE TABLE s(c, d);
+    CREATE VIEW v1 AS WITH k AS (SELECT u.c FROM u JOIN x ON 1 FULL JOIN w USING (b)) SELECT 1;
+    CREATE VIEW v2 AS WITH k AS (SELECT c FROM s NATURAL FULL JOIN s AS k2) SELECT 2;
+    ALTER TABLE s RENAME COLUMN c TO q;
+    ALTER TABLE u RENAME COLUMN d TO b;
+    SELECT * FROM v1;
+    SELECT * FROM v2;
+}
+expect {
+    1
+    2
+}
+
+# A CTE that a SELECT reads, in FROM, after IN or through another CTE, is
+# resolved, so the name is ambiguous there, and the rename fails as in SQLite.
+test alter-table-rename-column-refuses-view-with-a-cte-that-a-select-reads-in-from {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t, c2;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-view-with-a-cte-that-a-select-reads-after-in {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u) SELECT a FROM t WHERE 1 IN c2;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-view-with-a-cte-that-another-cte-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE u(c);
+    CREATE VIEW v AS WITH c2 AS (SELECT c FROM t, u), c3 AS (SELECT * FROM c2) SELECT a FROM t, c3;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    ambiguous column name: c
+}
+
+test alter-table-rename-column-refuses-trigger-with-a-cte-that-a-select-reads {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TRIGGER h AFTER INSERT ON t BEGIN INSERT INTO log SELECT 2 FROM (WITH c2 AS (SELECT s.a FROM (SELECT new.a) AS s) SELECT * FROM c2); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    no such column: s.a
+}
+
 # As in SQLite's lookupName, a name without a table name that two FROM items
 # of a SELECT have is ambiguous there, also in a subquery that does not have
 # it. So after the drop, `c` in the subquery is ambiguous, and the drop fails,
