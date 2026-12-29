@@ -2453,6 +2453,107 @@ fn test_cdc_mvcc_busy_first_statement_leaves_no_changes(db: TempDatabase) {
     }
 }
 
+/// With change capture on, a statement that writes an attached or temp database
+/// also writes the main database. When it returns Busy as the first statement of
+/// a transaction, its changes are undone in both, whether it is dropped or
+/// stepped again.
+#[test]
+fn test_cdc_mvcc_busy_first_statement_undoes_changes_in_other_databases() {
+    let attached_dir = tempfile::TempDir::new().unwrap();
+    let db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    let blocker = db.connect_limbo();
+    let observer = db.connect_limbo();
+    let attached_path = attached_dir.path().join("a.db");
+    let attach = format!("ATTACH '{}' AS a", attached_path.display());
+    conn.execute(&attach).unwrap();
+    for sql in [
+        "CREATE TABLE a.t (x INTEGER PRIMARY KEY, y)",
+        "INSERT INTO a.t VALUES (1, 0), (2, 0)",
+        "CREATE TABLE m (x INTEGER PRIMARY KEY)",
+        "CREATE TEMP TABLE log (x)",
+        "CREATE TEMP TRIGGER copy BEFORE INSERT ON m BEGIN INSERT INTO log VALUES (new.x); END",
+        "PRAGMA capture_data_changes_conn('full')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    observer.execute(&attach).unwrap();
+
+    const ATTACHED_ROWS: &str = "SELECT x, y FROM a.t ORDER BY x";
+    const LOG_ROWS: &str = "SELECT x, 0 FROM log";
+    // The changes of each statement show in the rows of the query.
+    for (sql, query, captured) in [
+        ("INSERT INTO a.t VALUES (3, 0)", ATTACHED_ROWS, 1),
+        ("UPDATE a.t SET y = 9 WHERE x = 1", ATTACHED_ROWS, 1),
+        ("UPDATE a.t SET y = 8", ATTACHED_ROWS, 3),
+        ("DELETE FROM a.t WHERE x = 1", ATTACHED_ROWS, 1),
+        ("INSERT INTO m VALUES (1)", LOG_ROWS, 1),
+    ] {
+        let before = limbo_exec_rows(&conn, query);
+        // Returns the statement after it returned Busy at a yield point, or
+        // `None` if it is not blocked at that point.
+        let blocked_statement = |pause| {
+            let mut stmt = pause_statement(&conn, sql, pause)?;
+            // The BEGIN is refused while the change id is committed.
+            let mut busy = false;
+            if blocker.execute("BEGIN IMMEDIATE").is_ok() {
+                let result = step_until_busy_or_done(&mut stmt).unwrap();
+                busy = matches!(result, StepResult::Busy);
+                blocker.execute("COMMIT").unwrap();
+            }
+            Some(busy.then_some(stmt))
+        };
+
+        let mut busy_pauses = vec![];
+        for pause in 0.. {
+            conn.execute("BEGIN CONCURRENT").unwrap();
+            let Some(stmt) = blocked_statement(pause) else {
+                conn.execute("ROLLBACK").unwrap();
+                break;
+            };
+            let Some(stmt) = stmt else {
+                conn.execute("ROLLBACK").unwrap();
+                continue;
+            };
+            drop(stmt);
+            conn.execute("COMMIT").unwrap();
+            let context = format!("{sql}, pause {pause}");
+            assert_eq!(limbo_exec_rows(&conn, query), before, "{context}");
+            assert!(
+                limbo_exec_rows(&observer, CDC_TXN_ROWS).is_empty(),
+                "{context}"
+            );
+            busy_pauses.push(pause);
+        }
+
+        let last_pause = *busy_pauses.last().expect("the statement must be blocked");
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let mut stmt = blocked_statement(last_pause).unwrap().unwrap();
+        stmt.run_ignore_rows().unwrap();
+        drop(stmt);
+        conn.execute("COMMIT").unwrap();
+        let context = format!("{sql}, run again");
+        let after = limbo_exec_rows(&conn, query);
+        assert_ne!(after, before, "{context}");
+        if query == ATTACHED_ROWS {
+            assert_eq!(limbo_exec_rows(&observer, query), after, "{context}");
+        }
+        assert_eq!(
+            limbo_exec_rows(
+                &observer,
+                "SELECT count(*), sum(change_type = 2), count(DISTINCT change_txn_id) \
+                     FROM turso_cdc"
+            ),
+            [[captured + 1, 1, 1].map(Value::Integer)],
+            "{context}"
+        );
+        conn.execute("DELETE FROM turso_cdc").unwrap();
+    }
+}
+
 /// A write statement in a transaction that is interrupted at any instruction,
 /// or dropped at any yield point, leaves no rows and no CDC rows. In MVCC mode,
 /// some of these points are in the separate transaction that allocates the
@@ -2525,6 +2626,67 @@ fn test_cdc_v2_stopped_statement_is_undone_with_its_cdc_rows(db: TempDatabase) {
         limbo_exec_rows(&conn, "PRAGMA integrity_check"),
         vec![vec![Value::Text("ok".to_string())]]
     );
+}
+
+/// A write of one row to an attached database that is interrupted or dropped
+/// leaves no row there and no CDC row in the main database, and the changes of
+/// the statement before it stay.
+#[test]
+fn test_cdc_v2_stopped_statement_is_undone_in_attached_database() {
+    for (journal_mode, begin) in [("wal", "BEGIN"), ("mvcc", "BEGIN CONCURRENT")] {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(format!("PRAGMA journal_mode = '{journal_mode}'"))
+            .unwrap();
+        let observer = db.connect_limbo();
+        let attached_dir = tempfile::TempDir::new().unwrap();
+        let attach = format!(
+            "ATTACH '{}' AS a",
+            attached_dir.path().join("a.db").display()
+        );
+        for sql in [
+            attach.as_str(),
+            "CREATE TABLE a.t (x INTEGER PRIMARY KEY, y)",
+            "INSERT INTO a.t VALUES (1, 0)",
+            "PRAGMA capture_data_changes_conn('full')",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        observer.execute(&attach).unwrap();
+
+        for sql in [
+            "INSERT INTO a.t VALUES (3, 0)",
+            "UPDATE a.t SET y = 9 WHERE x = 1",
+        ] {
+            for stop in [stop_by_interrupt, stop_by_drop] {
+                for point in 0.. {
+                    let context = format!("{journal_mode}, {sql}, point {point}");
+                    conn.execute(begin).unwrap();
+                    conn.execute("INSERT INTO a.t VALUES (2, 0)").unwrap();
+                    if !stop(&conn, sql, point) {
+                        assert!(point > 0, "{context}: the statement never stopped");
+                        conn.execute("ROLLBACK").unwrap();
+                        break;
+                    }
+                    conn.execute("COMMIT").unwrap();
+                    assert_eq!(
+                        limbo_exec_rows(&observer, "SELECT x, y FROM a.t ORDER BY x"),
+                        [[1, 0], [2, 0]].map(|row| row.map(Value::Integer).to_vec()),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        limbo_exec_rows(&observer, CDC_TXN_ROWS),
+                        [cdc_change_row("t", 2), cdc_commit_row()],
+                        "{context}"
+                    );
+                    observer.execute("DELETE FROM a.t WHERE x = 2").unwrap();
+                    observer.execute("DELETE FROM turso_cdc").unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// A write statement outside a transaction that is interrupted or dropped
