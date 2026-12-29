@@ -5638,7 +5638,11 @@ impl Connection {
         entries
     }
 
+    #[inline]
     pub(crate) fn index_methods_on_transaction_committed(&self) {
+        if !self.has_index_method_tx_cursors.load(Ordering::Acquire) {
+            return;
+        }
         let entries = self.take_index_method_transaction_cursors();
         tracing::trace!(
             attachments = entries.len(),

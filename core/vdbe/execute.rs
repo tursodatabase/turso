@@ -4763,13 +4763,7 @@ pub(super) fn op_auto_commit(
     // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
     // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(
-            connection,
-            pager.clone(),
-            state,
-            mv_store.as_ref(),
-            *rollback,
-        );
+        let res = program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback);
         let res = state.done_or_suspend(res);
         if matches!(
             res,
@@ -4922,13 +4916,7 @@ pub(super) fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(
-        connection,
-        pager.clone(),
-        state,
-        mv_store.as_ref(),
-        *rollback,
-    )? {
+    let res = match program.commit_txn(connection, pager, state, mv_store.as_ref(), *rollback)? {
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
