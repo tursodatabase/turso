@@ -8,6 +8,12 @@ updates the JavaScript and WebAssembly bindings package.json and
 package-lock.json files, updates the Java bindings gradle.properties file,
 updates the .NET bindings Directory.Build.props file, uses cargo update to
 update Cargo.lock, creates a git commit, and adds a version tag.
+
+Nothing leaves this machine: pushing the tag is what builds the release, and
+the script ends by saying how to push the branch and the tag, and how to undo
+the commit and the tag.
+
+    scripts/update-version.py 0.9.0
 """
 
 import argparse
@@ -66,7 +72,13 @@ def iter_cargo_toml_files():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Update version in project files")
+    parser = argparse.ArgumentParser(
+        description="Set the version everywhere, commit it, and tag the commit",
+        epilog=(
+            "The commit and the tag stay on this machine. The script prints the "
+            "commands that publish them, and the commands that undo them."
+        ),
+    )
 
     # Version argument
     parser.add_argument("version", help="The new version to set (e.g., 0.1.0)")
@@ -461,6 +473,8 @@ def main():
     if not create_git_commit_and_tag(new_version):
         fail("could not create the version commit and tag")
 
+    print_next_steps(new_version, current_version, branch)
+
 
 def read_root_manifest():
     """Return the text of the workspace manifest, or stop if it is not here."""
@@ -486,6 +500,35 @@ def check_release_ready(new_version, current_version):
     if git("tag", "--list", tag):
         fail(f"tag {tag} already exists; delete it with 'git tag -d {tag}' if it is wrong")
     return branch
+
+
+def print_next_steps(new_version, current_version, branch):
+    """Say how to publish the commit and the tag, and how to undo them."""
+    tag = f"v{new_version}"
+    print(f"\nCommitted and tagged Turso {tag} ({current_version} -> {new_version}) on {branch}.")
+    print(f"""Nothing has been pushed. To publish the release:
+
+    git push --atomic origin {branch} {tag}
+
+Pushing the tag starts the release workflow in CI, which builds the artifacts
+and creates the GitHub release. Push the branch and the tag together with
+--atomic: a tag that points to a commit the branch does not have would start
+a release from the wrong commit.""")
+    if branch == "main" and re.match(r"^\d+\.\d+\.0$", new_version):
+        release_branch = "v" + ".".join(new_version.split(".")[:2])
+        print(f"""
+A release also needs a release branch, which receives the bug fixes of
+{new_version.rsplit(".", 1)[0]}.x:
+
+    git branch {release_branch} {tag}
+    git push origin {release_branch}""")
+    print(f"""
+To undo the commit and the tag instead, as long as you have not pushed:
+
+    git tag -d {tag} && git reset --hard HEAD~1
+
+The "Release lifecycle" section of CONTRIBUTING.md describes which branch
+each kind of release is tagged on.""")
 
 
 def git(*args):

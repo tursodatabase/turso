@@ -605,10 +605,11 @@ current one, that the tag does not exist, that `HEAD` is on a branch, and that
 the working tree has no changed or untracked files. It stops with a message
 that names the problem when a check fails.
 
-Pushing the tag starts the release workflow in CI. Push the branch and the tag
-with `--atomic` so that either both are pushed or neither is: a tag that points
-to a commit the branch does not have would start a release from the wrong
-commit.
+The script does not push. It ends by printing the commands that publish the
+commit and the tag, and the commands that undo them. Pushing the tag starts the
+release workflow in CI. Push the branch and the tag with `--atomic` so that
+either both are pushed or neither is: a tag that points to a commit the branch
+does not have would start a release from the wrong commit.
 
 For a pre-release or a release, run the script on `main`:
 
