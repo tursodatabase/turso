@@ -898,6 +898,11 @@ pub fn keep_visibility(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The field attribute is the same as `#[turso_macros::keep_visibility]` on an
 /// item, but Rust does not allow an attribute macro on a field.
 ///
+/// The fields of a struct that has methods are private, and the fields of a
+/// struct that has no methods have the visibility of the struct. A field with
+/// the attribute is the exception. Thus a field of a struct can have the
+/// attribute also without `pub`.
+///
 /// The derive adds no code. It checks the field attributes, so that a mistake
 /// fails the build. If no field has the attribute, the derive also fails the
 /// build, so that the code does not keep derives that have no use.

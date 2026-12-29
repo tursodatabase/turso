@@ -90,9 +90,11 @@ pub(crate) fn derive(item: TokenStream) -> TokenStream {
 
 fn check_derive(item: TokenStream) -> syn::Result<()> {
     let input = syn::parse2::<DeriveInput>(item)?;
-    let fields = match &input.data {
-        Data::Struct(data) => data.fields.iter(),
-        Data::Union(data) => data.fields.named.iter(),
+    // The fields of a struct without methods have the visibility of the
+    // struct. There the attribute keeps a field private.
+    let (fields, private_fields) = match &input.data {
+        Data::Struct(data) => (data.fields.iter(), true),
+        Data::Union(data) => (data.fields.named.iter(), false),
         Data::Enum(_) => {
             return Err(syn::Error::new(
                 Span::call_site(),
@@ -102,10 +104,10 @@ fn check_derive(item: TokenStream) -> syn::Result<()> {
     };
     // Below the derive, a bare `#[keep_visibility]` on the struct or the union is
     // the helper attribute. Then the attribute macro does not check it.
-    check_marks(&input.attrs, &input.vis)?;
+    check_marks(&input.attrs, &input.vis, false)?;
     let mut marked = false;
     for Field { attrs, vis, .. } in fields {
-        marked |= check_marks(attrs, vis)?;
+        marked |= check_marks(attrs, vis, private_fields)?;
     }
     if !marked {
         return Err(syn::Error::new(
@@ -118,8 +120,9 @@ fn check_derive(item: TokenStream) -> syn::Result<()> {
 }
 
 /// Checks the `#[keep_visibility]` attributes of a struct, a union or a field.
-/// Returns true if there is one.
-fn check_marks(attrs: &[Attribute], vis: &Visibility) -> syn::Result<bool> {
+/// Returns true if there is one. `private` says if an item without `pub` can
+/// have the attribute.
+fn check_marks(attrs: &[Attribute], vis: &Visibility, private: bool) -> syn::Result<bool> {
     let mut marks = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("keep_visibility"));
@@ -133,7 +136,7 @@ fn check_marks(attrs: &[Attribute], vis: &Visibility) -> syn::Result<bool> {
         ));
     }
     mark.parse_args::<Reason>()?;
-    if is_private(vis) {
+    if !private && is_private(vis) {
         return Err(syn::Error::new_spanned(mark, NO_PUB));
     }
     Ok(true)
@@ -315,6 +318,15 @@ mod tests {
             pub struct T(u32, #[keep_visibility("r")] pub u32);
         ))
         .unwrap();
+        // The struct has no methods, so `b` is private only with the attribute.
+        check_derive(quote!(
+            pub struct P {
+                pub a: u32,
+                #[keep_visibility("r")]
+                b: u32,
+            }
+        ))
+        .unwrap();
         check_derive(quote!(
             pub union U {
                 #[keep_visibility("r")]
@@ -352,7 +364,7 @@ mod tests {
             ),
             (
                 quote!(
-                    pub struct S {
+                    pub union U {
                         #[keep_visibility("r")]
                         a: u32,
                     }
