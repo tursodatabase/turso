@@ -345,6 +345,88 @@ fn translate_schema_condition_expr(
     Ok(())
 }
 
+/// Jumps to `not_true` when `condition` is false or NULL, and continues with the next instruction
+/// when it is true. This is the jump of a WHEN term, an iif() condition and a FILTER clause.
+///
+/// As in SQLite's sqlite3ExprIfFalse(), comparisons jump directly, and their result does not go
+/// through a register.
+pub(crate) fn translate_jump_if_not_true(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    condition: &ast::Expr,
+    not_true: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    // Both operands of one comparison run in each case. An AND or OR skips an operand that cannot
+    // change the result, which makes no difference only if this operand cannot give an error.
+    let jumps_directly = only_compares_values(condition)
+        || match unwrap_parens(condition)? {
+            ast::Expr::Binary(_, op, _) => op.is_comparison(),
+            ast::Expr::IsNull(_) | ast::Expr::NotNull(_) | ast::Expr::InList { .. } => true,
+            _ => false,
+        };
+    if let Some(referenced_tables) = referenced_tables.filter(|_| jumps_directly) {
+        let is_true = program.allocate_label();
+        translate_condition_expr(
+            program,
+            referenced_tables,
+            condition,
+            ConditionMetadata {
+                jump_if_condition_is_true: false,
+                jump_target_when_true: is_true,
+                jump_target_when_false: not_true,
+                jump_target_when_null: not_true,
+            },
+            resolver,
+        )?;
+        program.preassign_label_to_next_insn(is_true);
+    } else {
+        let reg = program.alloc_register();
+        translate_expr(program, referenced_tables, condition, reg, resolver)?;
+        program.emit_insn(Insn::IfNot {
+            reg,
+            target_pc: not_true,
+            jump_if_null: true,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `condition` only compares columns, literals and parameters, also with AND, OR and NOT.
+/// Such a condition cannot give an error, so a part of it can run too early or not at all.
+pub(super) fn only_compares_values(condition: &ast::Expr) -> bool {
+    match condition {
+        ast::Expr::Parenthesized(exprs) => exprs.len() == 1 && only_compares_values(&exprs[0]),
+        ast::Expr::Binary(lhs, ast::Operator::And | ast::Operator::Or, rhs) => {
+            only_compares_values(lhs) && only_compares_values(rhs)
+        }
+        ast::Expr::Unary(ast::UnaryOperator::Not, operand) => only_compares_values(operand),
+        ast::Expr::Binary(lhs, op, rhs) => {
+            op.is_comparison() && is_plain_value(lhs) && is_plain_value(rhs)
+        }
+        ast::Expr::IsNull(operand) | ast::Expr::NotNull(operand) => is_plain_value(operand),
+        ast::Expr::InList {
+            lhs,
+            not: _not,
+            rhs,
+        } => is_plain_value(lhs) && rhs.iter().all(|value| is_plain_value(value)),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a column, a literal or a parameter, also with a sign or a collation.
+fn is_plain_value(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Literal(_)
+        | ast::Expr::Parameter(_) => true,
+        ast::Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, operand)
+        | ast::Expr::Collate(operand, _) => is_plain_value(operand),
+        _ => false,
+    }
+}
+
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
 pub fn translate_condition_expr(
     program: &mut ProgramBuilder,

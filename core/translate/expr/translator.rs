@@ -716,57 +716,60 @@ fn translate_case_expr(
     // generate the expression if needed.
     let return_label = program.allocate_label();
     let mut next_case_label = program.allocate_label();
-    // Only allocate a reg to hold the base expression if one was provided.
-    // And base_reg then becomes the flag we check to see which sort of
-    // case statement we're processing.
-    let base_reg = base.as_ref().map(|_| program.alloc_register());
-    let expr_reg = program.alloc_register();
-    if let Some(base_expr) = base {
-        translate_expr(
-            program,
-            referenced_tables,
-            base_expr,
-            base_reg.unwrap(),
-            resolver,
-        )?;
+    // The registers of the base expression and of the WHEN value that it is compared with.
+    let base_regs = match base.as_deref() {
+        Some(base_expr) => {
+            let base_reg = program.alloc_register();
+            let when_reg = program.alloc_register();
+            translate_expr(program, referenced_tables, base_expr, base_reg, resolver)?;
+            Some((base_expr, base_reg, when_reg))
+        }
+        None => None,
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_reg = translate_expr_no_constant_opt(
-            program,
-            referenced_tables,
-            when_expr,
-            expr_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-        match base_reg {
+        match base_regs {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
-            Some(base_reg) => program.emit_insn(Insn::Ne {
-                lhs: base_reg,
-                rhs: when_reg,
-                target_pc: next_case_label,
-                // A NULL result is considered untrue when evaluating WHEN terms.
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(comparison_affinity(
-                        base.as_deref()
-                            .expect("base_reg is set only with a base expression"),
-                        when_expr.as_ref(),
+            Some((base_expr, base_reg, when_reg)) => {
+                // As in SQLite, a literal is loaded one time and not for each row.
+                let when_reg = if matches!(when_expr.as_ref(), ast::Expr::Literal(_)) {
+                    resolve_expr(program, referenced_tables, when_expr, resolver)?
+                } else {
+                    translate_expr_no_constant_opt(
+                        program,
+                        referenced_tables,
+                        when_expr,
+                        when_reg,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?
+                };
+                program.emit_insn(Insn::Ne {
+                    lhs: base_reg,
+                    rhs: when_reg,
+                    target_pc: next_case_label,
+                    // A NULL result is considered untrue when evaluating WHEN terms.
+                    flags: CmpInsFlags::default().jump_if_null().with_affinity(
+                        comparison_affinity(
+                            base_expr,
+                            when_expr.as_ref(),
+                            &ExprContext::new(referenced_tables, resolver),
+                        ),
+                    ),
+                    collation: comparison_collation(
+                        base_expr,
+                        when_expr,
                         &ExprContext::new(referenced_tables, resolver),
-                    )),
-                collation: comparison_collation(
-                    base.as_deref()
-                        .expect("base_reg is set only with a base expression"),
-                    when_expr,
-                    &ExprContext::new(referenced_tables, resolver),
-                )?,
-            }),
+                    )?,
+                });
+            }
             // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => program.emit_insn(Insn::IfNot {
-                reg: when_reg,
-                target_pc: next_case_label,
-                jump_if_null: true,
-            }),
+            None => translate_when_condition(
+                program,
+                referenced_tables,
+                when_expr,
+                next_case_label,
+                resolver,
+            )?,
         };
         // THEN...
         translate_expr_no_constant_opt(
@@ -1144,27 +1147,19 @@ fn translate_function_call_expr(
                     let args = expect_arguments_min!(args, 2, srf);
 
                     let iif_end_label = program.allocate_label();
-                    let condition_reg = program.alloc_register();
 
                     for pair in args.chunks_exact(2) {
                         let condition_expr = &pair[0];
                         let value_expr = &pair[1];
                         let next_check_label = program.allocate_label();
 
-                        translate_expr_no_constant_opt(
+                        translate_when_condition(
                             program,
                             referenced_tables,
                             condition_expr,
-                            condition_reg,
+                            next_check_label,
                             resolver,
-                            NoConstantOptReason::RegisterReuse,
                         )?;
-
-                        program.emit_insn(Insn::IfNot {
-                            reg: condition_reg,
-                            target_pc: next_check_label,
-                            jump_if_null: true,
-                        });
 
                         translate_expr_no_constant_opt(
                             program,
@@ -1587,6 +1582,26 @@ fn translate_function_call_expr(
         }
         Func::AlterTable(_) => unreachable!(),
     }
+}
+
+/// Jumps to `not_true` when the condition of a WHEN term or of an iif() call is not true.
+///
+/// The terms before this term can skip it, so its constants move to the init section only if they
+/// cannot give an error there.
+fn translate_when_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    condition: &ast::Expr,
+    not_true: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let next_span_idx =
+        (!condition::only_compares_values(condition)).then(|| program.constants_in_place_start());
+    translate_jump_if_not_true(program, referenced_tables, condition, not_true, resolver)?;
+    if let Some(next_span_idx) = next_span_idx {
+        program.constant_spans_invalidate_after(next_span_idx);
+    }
+    Ok(())
 }
 
 #[inline(never)]

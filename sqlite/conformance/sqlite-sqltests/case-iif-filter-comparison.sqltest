@@ -1,0 +1,105 @@
+@database :memory:
+
+# A comparison and a NULL test in a WHEN term, in iif() and in a FILTER clause jump
+# directly. A result that is NULL counts as not true.
+
+setup rows {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE NOCASE);
+    INSERT INTO t VALUES (1, 1, 'x'), (2, NULL, 'Y'), (3, 7, NULL), (4, 10, '10');
+}
+
+@setup rows
+test case-when-comparison-with-null {
+    SELECT id, CASE WHEN a < 5 THEN 'low' WHEN a >= 10 THEN 'high' WHEN a IS NULL THEN 'null' ELSE 'mid' END FROM t;
+}
+expect {
+    1|low
+    2|null
+    3|mid
+    4|high
+}
+
+@setup rows
+test case-when-comparison-uses-affinity-and-collation {
+    SELECT id, CASE WHEN b = 'X' THEN 'x' WHEN b = a THEN 'same' END, CASE WHEN (a, b) = (1, 'X') THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1|x|1
+    2||0
+    3||0
+    4|same|0
+}
+
+@setup rows
+test case-when-is-null-and-is-not {
+    SELECT id, CASE WHEN b IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN a IS NOT 1 THEN 1 ELSE 0 END, CASE WHEN (a < 5) IS TRUE THEN 1 ELSE 0 END FROM t;
+}
+expect {
+    1|1|0|1
+    2|1|1|0
+    3|0|1|0
+    4|1|1|0
+}
+
+@setup rows
+test iif-comparison {
+    SELECT id, iif(a > 5, 'big', 'small'), iif(b IS NULL, 'none'), iif(a = 1, 'one', a = 10, 'ten', 'other') FROM t;
+}
+expect {
+    1|small||one
+    2|small||other
+    3|big|none|other
+    4|big||ten
+}
+
+@setup rows
+test filter-comparison {
+    SELECT count(*) FILTER (WHERE a > 5), sum(id) FILTER (WHERE b IS NULL), count(*) FILTER (WHERE a <> 1) FROM t;
+}
+expect {
+    2|3|2
+}
+
+@setup rows
+test filter-comparison-group-by {
+    SELECT id % 2, count(*) FILTER (WHERE a > 5), group_concat(id) FILTER (WHERE a IS NOT NULL) FROM t GROUP BY id % 2;
+}
+expect {
+    0|1|4
+    1|1|1,3
+}
+
+@setup rows
+test case-when-comparison-reads-expression-index {
+    CREATE INDEX t_small ON t(a < 5);
+    SELECT count(*), CASE WHEN a < 5 THEN 'low' ELSE 'other' END FROM t GROUP BY a < 5;
+}
+expect {
+    1|other
+    2|other
+    1|low
+}
+
+# A term that is skipped must not run, so a function call of it cannot give an error.
+@setup rows
+test case-when-skipped-term-does-not-run {
+    SELECT CASE WHEN id = 1 THEN 'first' WHEN 0 < abs(-9223372036854775808) THEN 'never' END FROM t WHERE id = 1;
+}
+expect {
+    first
+}
+
+@setup rows
+test case-when-comparison-in-trigger {
+    CREATE TABLE log(what, old_a);
+    CREATE TRIGGER tr AFTER UPDATE ON t WHEN CASE WHEN NEW.a > 5 THEN 1 END BEGIN
+        INSERT INTO log VALUES (CASE WHEN NEW.a > 10 THEN 'big' ELSE 'mid' END, iif(OLD.a IS NULL, 'null', OLD.a));
+    END;
+    UPDATE t SET a = coalesce(a, 50) + 1;
+    SELECT * FROM log;
+}
+expect {
+    big|null
+    mid|7
+    big|10
+}
