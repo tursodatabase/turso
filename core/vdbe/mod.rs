@@ -1208,7 +1208,7 @@ pub struct ProgramState {
     check_interval: u64,
     pub(crate) io_completions: Option<IOCompletions>,
     extension_state: crate::native_ext::ExtensionState,
-    pub pc: InsnReference,
+    pc: InsnReference,
     cursors: Vec<Option<Cursor>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
     /// cursors have no database id. Most statements have one cursor, which
@@ -1243,7 +1243,7 @@ pub struct ProgramState {
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
     /// Excludes new root statements while an explicit checkpoint is suspended.
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
-    pub parameters: Vec<Value>,
+    pub(crate) parameters: Vec<Value>,
     commit_state: CommitState,
     /// In-flight commit-state-machine for an autonomous sequence
     /// inner-tx. `Insn::SequenceCommitInnerTx` constructs this on first
@@ -1518,11 +1518,13 @@ impl ProgramState {
         }
     }
 
-    pub fn set_register(&mut self, idx: usize, value: Register) {
+    #[cfg(test)]
+    fn set_register(&mut self, idx: usize, value: Register) {
         *self.registers.write(idx) = value;
     }
 
-    pub fn get_register(&self, idx: usize) -> &Register {
+    #[cfg(test)]
+    fn get_register(&self, idx: usize) -> &Register {
         &self.registers[idx]
     }
 
