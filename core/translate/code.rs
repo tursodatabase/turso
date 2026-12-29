@@ -596,6 +596,47 @@ pub(super) fn fk_counter_is_zero<'a>(counter: FkCounterKind) -> Expr<'a> {
     }
 }
 
+/// The condition that moves `cursor_id` to the row of its table that has
+/// the rowid `rowid`. It is true when the table has the row.
+pub(super) fn row_exists<'a>(cursor_id: CursorID, rowid: impl Into<Expr<'a>>) -> Expr<'a> {
+    Expr::Jump {
+        op: Op::new(vec![rowid.into()], move |_, operands, target_pc| {
+            Ok(Insn::NotExists {
+                cursor: cursor_id,
+                rowid_reg: operands[0],
+                target_pc,
+            })
+        }),
+        true_when_it_jumps: false,
+    }
+}
+
+/// Deletes the current row of the table of `cursor_id`, for a cursor that
+/// has no `for` loop.
+pub(super) fn delete_row_of<'a>(cursor_id: CursorID) -> Code<'a> {
+    Code::op(vec![], move |scope, _| {
+        Ok(Insn::Delete {
+            cursor_id,
+            table_name: scope.table_name(cursor_id)?,
+            is_part_of_update: false,
+        })
+    })
+}
+
+/// Deletes the row of the virtual table of `cursor_id` whose rowid is in
+/// the register `rowid_reg`. The register after it holds NULL, which says
+/// that there is no new row.
+pub(super) fn delete_virtual_row<'a>(cursor_id: CursorID, rowid_reg: usize) -> Code<'a> {
+    Code::op(vec![], move |_, _| {
+        Ok(Insn::VUpdate {
+            cursor_id,
+            arg_count: 2,
+            start_reg: rowid_reg,
+            conflict_action: 0,
+        })
+    })
+}
+
 /// Opens `cursor_id` for reads on the B-tree with the root page
 /// `root_page` in the database `db`.
 pub(super) fn open_read<'a>(cursor_id: CursorID, root_page: i64, db: usize) -> Code<'a> {
@@ -2002,6 +2043,43 @@ mod tests {
         // `continue` and the end of the body both go to the read.
         assert_eq!(target_pc, back);
         assert_ne!(pc_if_empty, back);
+    }
+
+    #[test]
+    fn row_exists_finds_a_row_again_and_a_cursor_deletes_its_row() {
+        let insns = lower_on_table(|cursor| {
+            vdbe! {
+                for row in cursor.row_at(Expr::Register(4)) {
+                    if !row_exists(cursor, reg(4)) {
+                        break;
+                    }
+                    delete_row_of(cursor);
+                }
+                delete_virtual_row(cursor, 4);
+            }
+        })
+        .unwrap();
+        let [Insn::NotExists {
+            rowid_reg: 4,
+            target_pc: no_row,
+            ..
+        }, Insn::NotExists {
+            rowid_reg: 4,
+            target_pc: gone,
+            ..
+        }, Insn::Delete {
+            is_part_of_update: false,
+            ..
+        }, Insn::VUpdate {
+            start_reg: 4,
+            arg_count: 2,
+            ..
+        }] = insns.as_slice()
+        else {
+            panic!("unexpected instructions: {insns:?}");
+        };
+        // `break` leaves the body of the one row.
+        assert_eq!(no_row, gone);
     }
 
     #[test]
